@@ -4,6 +4,421 @@ use crate::session::{GroupKind, Session, WorktreeGroup};
 use std::fmt::Write as _;
 
 #[test]
+fn git_observed_branches_exclude_detached_and_unavailable_rows() {
+    let observations = std::collections::HashMap::from([
+        (
+            "/wt/branch".to_string(),
+            crate::worktree_snapshot::BranchObservation::Branch("feat/a".to_string()),
+        ),
+        (
+            "/wt/detached".to_string(),
+            crate::worktree_snapshot::BranchObservation::Detached,
+        ),
+        (
+            "/wt/unavailable".to_string(),
+            crate::worktree_snapshot::BranchObservation::Unavailable,
+        ),
+    ]);
+
+    assert_eq!(
+        super::git_observed_branches(&observations),
+        std::collections::BTreeMap::from([("/wt/branch".to_string(), "feat/a".to_string())])
+    );
+}
+
+/// Real Git fixture at the size that exposed per-registry-row subprocesses.
+/// Creating 2,000 linked worktrees is intentionally reserved for Mac perf runs.
+#[test]
+fn git_spawn_budget_at_two_thousand_worktrees() {
+    if !cfg!(target_os = "macos")
+        || std::env::var_os("THEGN_RUN_GIT_BUDGET_PERF").as_deref()
+            != Some(std::ffi::OsStr::new("1"))
+    {
+        return;
+    }
+    std::thread::Builder::new()
+        .name("git-budget".into())
+        .spawn(|| {
+            crate::platform::qos::set_self(crate::platform::qos::Qos::Utility);
+            git_spawn_budget_probe();
+        })
+        .expect("spawn git budget probe")
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+}
+
+/// Serializes tests in this crate that read the process-wide spawn window.
+static SPAWN_STATS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the test measures a raw Command launch through git_cmd"
+)]
+fn raw_git_cmd_launch_is_counted_once_with_its_source_site() {
+    std::thread::Builder::new()
+        .name("rawgitprobe".into())
+        .spawn(|| {
+            crate::platform::qos::set_self(crate::platform::qos::Qos::Utility);
+            let repo = tempfile::tempdir().expect("temporary raw Git repository");
+            let _guard = SPAWN_STATS_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            drop(thegn_core::git_spawn_stats::take_window());
+            let before = thegn_core::util::core_git_spawn_count();
+            let output = thegn_core::util::git_cmd(repo.path())
+                .arg("--version")
+                .output()
+                .expect("launch raw Git command");
+            assert!(output.status.success());
+            assert_eq!(thegn_core::util::core_git_spawn_count() - before, 1);
+            let entries = thegn_core::git_spawn_stats::take_window();
+            let matching: Vec<_> = entries
+                .iter()
+                .filter(|(site, thread, _, _)| {
+                    site.starts_with("hydrate_tests.rs:") && thread == "rawgitprobe"
+                })
+                .collect();
+            assert_eq!(
+                matching.len(),
+                1,
+                "expected exactly one raw Git source site"
+            );
+            assert_eq!(matching[0].2, "?");
+            assert_eq!(matching[0].3, 1);
+        })
+        .expect("spawn raw Git probe")
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "this Mac-only perf gate creates its real Git fixture"
+)]
+fn git_spawn_budget_probe() {
+    use thegn_core::store::WorkspaceStore;
+
+    fn init_repo(path: &std::path::Path) {
+        std::fs::create_dir_all(path).expect("create fixture repository");
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["config", "user.email", "fixture@example.test"],
+            &["config", "user.name", "fixture"],
+            &["config", "commit.gpgsign", "false"],
+            &["commit", "--allow-empty", "-q", "-m", "init"],
+        ] {
+            let status = thegn_core::util::git_cmd(path)
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_COUNT", "1")
+                .env("GIT_CONFIG_KEY_0", "core.hooksPath")
+                .env("GIT_CONFIG_VALUE_0", "/dev/null")
+                .status()
+                .expect("run fixture git command");
+            assert!(status.success(), "fixture git {args:?} failed");
+        }
+    }
+
+    fn take_probe_stats() -> Vec<thegn_core::git_spawn_stats::SpawnEntry> {
+        thegn_core::git_spawn_stats::take_window()
+    }
+
+    let temp = tempfile::tempdir().expect("temporary fixture directory");
+    let repo = temp.path().join("busy-repo");
+    let dormant = temp.path().join("dormant-repo");
+    init_repo(&repo);
+    init_repo(&dormant);
+
+    let db = thegn_core::db::Db::open_memory().expect("temporary database");
+    let cfg = thegn_core::config::Config::default();
+    let repo_s = repo.to_string_lossy().into_owned();
+    let dormant_s = dormant.to_string_lossy().into_owned();
+    db.put_workspace(&repo_s, "busy-repo", "repo")
+        .expect("register busy workspace");
+    db.put_workspace(&dormant_s, "dormant-repo", "repo")
+        .expect("register dormant workspace");
+    let repo_slug = thegn_core::repo::repo_slug_with(&db, &repo);
+    for index in 0..2_000 {
+        let branch = format!("feature-{index}");
+        let worktree = temp.path().join(&branch);
+        let status = thegn_core::util::git_cmd(&repo)
+            .args(["worktree", "add", "-q", "--detach"])
+            .arg(&worktree)
+            .arg("HEAD")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "core.hooksPath")
+            .env("GIT_CONFIG_VALUE_0", "/dev/null")
+            .status()
+            .expect("create linked fixture worktree");
+        assert!(status.success(), "could not create {branch}");
+        db.put_worktree(
+            &format!("{repo_slug}/{branch}"),
+            &repo_s,
+            &worktree.to_string_lossy(),
+            &branch,
+            None,
+            None,
+        )
+        .expect("register fixture worktree");
+    }
+    assert_eq!(db.worktrees().expect("read fixture registry").len(), 2_000);
+
+    drop(thegn_core::git_spawn_stats::take_window());
+    let before_session_load = thegn_core::util::core_git_spawn_count();
+    let session =
+        Session::resurrect_with_cfg(&db, &repo_s, &cfg).expect("load session from registry");
+    let session_load_spawns =
+        thegn_core::util::core_git_spawn_count().saturating_sub(before_session_load);
+    let session_load_stats = take_probe_stats();
+    assert_eq!(session.worktrees.len(), 2_000);
+    assert!(
+        session_load_spawns <= 4,
+        "busy session load used {session_load_spawns} git spawns; budget is four per repo; \
+         stats: {}",
+        thegn_core::git_spawn_stats::top_text(&session_load_stats, 16)
+    );
+    drop(thegn_core::git_spawn_stats::take_window());
+    let before_dormant_load = thegn_core::util::core_git_spawn_count();
+    let dormant_session = Session::resurrect_with_cfg(&db, &dormant_s, &cfg)
+        .expect("load dormant session from registry");
+    let dormant_load_spawns =
+        thegn_core::util::core_git_spawn_count().saturating_sub(before_dormant_load);
+    let dormant_load_stats = take_probe_stats();
+    assert!(
+        dormant_load_spawns <= 4,
+        "dormant session load used {dormant_load_spawns} git spawns; budget is four per repo; \
+         stats: {}",
+        thegn_core::git_spawn_stats::top_text(&dormant_load_stats, 16)
+    );
+    drop(dormant_session);
+
+    // Run the production model refresh twice with both workspaces registered.
+    // This includes workspace discovery, glyph collection, and status scans.
+    let _ = super::build_model(&session, &db, super::HydrateHints::default());
+    drop(thegn_core::git_spawn_stats::take_window());
+    let before_sidebar_refresh = thegn_core::util::core_git_spawn_count();
+    let sidebar_model = super::build_model(&session, &db, super::HydrateHints::default());
+    let sidebar_refresh_spawns =
+        thegn_core::util::core_git_spawn_count().saturating_sub(before_sidebar_refresh);
+    let sidebar_refresh_stats = take_probe_stats();
+    assert!(sidebar_model.sidebar_rows.len() >= 2_000);
+    assert!(
+        sidebar_refresh_spawns <= 10,
+        "second sidebar refresh used {sidebar_refresh_spawns} git spawns for 2,000 rows; stats: {}",
+        thegn_core::git_spawn_stats::top_text(&sidebar_refresh_stats, 16)
+    );
+
+    let worktree = temp.path().join("busy-feature");
+    let status = thegn_core::util::git_cmd(&repo)
+        .args(["worktree", "add", "-q", "--detach"])
+        .arg(&worktree)
+        .arg("HEAD")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", "core.hooksPath")
+        .env("GIT_CONFIG_VALUE_0", "/dev/null")
+        .status()
+        .expect("create adopted worktree");
+    assert!(status.success(), "could not create busy worktree");
+    db.put_worktree(
+        &format!("{repo_slug}/busy-feature"),
+        &repo_s,
+        &worktree.to_string_lossy(),
+        "busy-feature",
+        None,
+        None,
+    )
+    .expect("register adopted worktree");
+
+    drop(thegn_core::git_spawn_stats::take_window());
+    let before_adoption = thegn_core::util::core_git_spawn_count();
+    let adopted = Session::prepare_registered_adoption(&repo_s, &session.worktrees, &db, &cfg);
+    let adoption_spawns = thegn_core::util::core_git_spawn_count().saturating_sub(before_adoption);
+    let adoption_stats = take_probe_stats();
+    assert_eq!(adopted.len(), 1);
+    assert!(
+        adoption_spawns <= 4,
+        "adopting one group used {adoption_spawns} git spawns; stats: {}",
+        thegn_core::git_spawn_stats::top_text(&adoption_stats, 16)
+    );
+}
+
+#[test]
+fn active_or_live_agent_worktrees_are_the_fresh_git_scope() {
+    let live_agents = std::collections::HashSet::from(["/repo/agent".to_string()]);
+
+    assert!(is_active_or_live_agent(
+        "/repo/active",
+        Some("/repo/active"),
+        &live_agents
+    ));
+    assert!(is_active_or_live_agent(
+        "/repo/agent",
+        Some("/repo/active"),
+        &live_agents
+    ));
+    assert!(!is_active_or_live_agent(
+        "/repo/dormant",
+        Some("/repo/active"),
+        &live_agents
+    ));
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test fixture: isolated git worktree mutation, never on the event loop"
+)]
+#[test]
+fn dormant_missing_checkout_membership_is_cached_until_prune_probe_refresh() {
+    use thegn_core::store::WorkspaceStore;
+
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    let linked = temp.path().join("linked");
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = |dir: &std::path::Path, args: &[&str]| {
+        let output = thegn_core::util::git_cmd(dir).args(args).output().unwrap();
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+    };
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["config", "user.name", "Test"]);
+    git(&repo, &["config", "user.email", "test@example.invalid"]);
+    git(
+        &repo,
+        &[
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "init",
+        ],
+    );
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "dormant",
+            linked.to_str().unwrap(),
+        ],
+    );
+    std::fs::remove_dir_all(&linked).unwrap();
+
+    let db = thegn_core::db::Db::open_memory().unwrap();
+    let repo_s = repo.to_string_lossy().into_owned();
+    let linked_s = linked.to_string_lossy().into_owned();
+    db.put_worktree("app/dormant", &repo_s, &linked_s, "dormant", None, None)
+        .unwrap();
+    let cfg = thegn_core::config::Config::default();
+
+    // The first dormant refresh observes Git's stale registration and caches it.
+    let (_initial_rows, _) = super::db_worktree_list_with_snapshot_scoped(
+        &db,
+        &cfg,
+        None,
+        &std::collections::HashSet::new(),
+        false,
+    );
+    git(&repo, &["worktree", "prune"]);
+
+    // A reconciliation refresh sees the external prune and retains the row as
+    // an explicitly forgettable missing checkout.
+    let (rows, observations) = super::db_worktree_list_with_snapshot_scoped(
+        &db,
+        &cfg,
+        None,
+        &std::collections::HashSet::new(),
+        true,
+    );
+    assert!(
+        rows.iter()
+            .find(|row| row.path == linked_s)
+            .unwrap()
+            .folder_gone
+    );
+
+    let before = thegn_core::util::core_git_spawn_count();
+    for _ in 0..3 {
+        let (rows, _) = super::db_worktree_list_with_snapshot_scoped(
+            &db,
+            &cfg,
+            None,
+            &std::collections::HashSet::new(),
+            false,
+        );
+        assert!(
+            rows.iter()
+                .find(|row| row.path == linked_s)
+                .unwrap()
+                .folder_gone
+        );
+    }
+    assert_eq!(
+        thegn_core::util::core_git_spawn_count() - before,
+        0,
+        "steady-state dormant refresh must preserve the cached missing-checkout status without Git"
+    );
+
+    let mut main_env_cfg = cfg.clone();
+    main_env_cfg.sandbox.main_env = "main-host".into();
+    let session = Session::default();
+    let lifecycle = thegn_core::config::LifecycleConfig::default();
+    let before_status = thegn_core::util::core_git_spawn_count();
+    for _ in 0..3 {
+        let _status = super::collect_sidebar_status(
+            &session,
+            &db,
+            &main_env_cfg,
+            &[],
+            &[],
+            &lifecycle,
+            &observations,
+        );
+    }
+    assert_eq!(
+        thegn_core::util::core_git_spawn_count() - before_status,
+        0,
+        "main_env must not probe Git for a dormant row during sidebar status refresh"
+    );
+
+    db.del_worktree(&linked_s).unwrap();
+    let (_empty_rows, _) = super::db_worktree_list_with_snapshot_scoped(
+        &db,
+        &cfg,
+        None,
+        &std::collections::HashSet::new(),
+        false,
+    );
+    assert!(
+        !super::stale_row_git_listing_cache()
+            .lock()
+            .unwrap()
+            .contains_key(&(repo_s, linked_s))
+    );
+}
+
+#[test]
+fn review_issue_identity_retains_host_and_marks_legacy_rows_ambiguous() {
+    assert_eq!(
+        parse_review_issue_id("pr:ghe@example-host|acme/widget#22"),
+        Some(("ghe", Some("example-host"), "acme/widget", 22))
+    );
+    assert_eq!(
+        parse_review_issue_id("pr:ghe:acme/widget#22"),
+        Some(("ghe", None, "acme/widget", 22))
+    );
+}
+
+#[test]
 fn local_repo_presence_recognizes_nested_worktrees_and_plain_directories() {
     let ancestor_repo = tempfile::tempdir().unwrap();
     std::fs::create_dir(ancestor_repo.path().join(".git")).unwrap();
@@ -22,6 +437,120 @@ fn local_repo_presence_recognizes_nested_worktrees_and_plain_directories() {
     let linked = tempfile::tempdir().unwrap();
     std::fs::write(linked.path().join(".git"), "gitdir: /some/worktree").unwrap();
     assert!(local_repo_presence_from(linked.path(), Some(linked.path())));
+}
+
+#[test]
+fn local_repo_presence_cache_prunes_expired_working_directories_on_insert() {
+    let now = Instant::now();
+    let mut cache = std::collections::HashMap::from([
+        (
+            std::path::PathBuf::from("/tmp/expired"),
+            (now - LOCAL_REPO_PRESENCE_CACHE_TTL, true),
+        ),
+        (std::path::PathBuf::from("/tmp/current"), (now, false)),
+    ]);
+
+    let inserted = std::path::PathBuf::from("/tmp/inserted");
+    assert!(local_repo_presence_cached(
+        &inserted,
+        now,
+        &mut cache,
+        || true
+    ));
+
+    assert!(!cache.contains_key(std::path::Path::new("/tmp/expired")));
+    assert_eq!(
+        cache.get(std::path::Path::new("/tmp/current")),
+        Some(&(now, false))
+    );
+    assert_eq!(cache.get(&inserted), Some(&(now, true)));
+}
+
+#[test]
+fn hydration_reports_quarantine_reconcile_failure_and_keeps_uncontested_rows() {
+    // Regression: hydration used to discard the reconcile error with `let _ =`.
+    use std::io::{self, Write};
+    use std::sync::{Arc, Mutex};
+    use thegn_core::store::WorkspaceStore;
+
+    #[derive(Clone)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Capture {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let db_path = temp.path().join("state.db");
+    let db = thegn_core::db::Db::open_at(&db_path).unwrap();
+    db.put_worktree(
+        "app/feat-a",
+        "/repo/app",
+        "/repo/.worktrees/feat-a",
+        "feat/a",
+        None,
+        None,
+    )
+    .unwrap();
+    db.put_worktree(
+        "app/feat-a",
+        "/repo/app",
+        "/repo/.worktrees/feat-a-2",
+        "feat-a",
+        None,
+        None,
+    )
+    .unwrap();
+    db.put_worktree(
+        "app/solo",
+        "/repo/app",
+        "/repo/.worktrees/solo",
+        "solo",
+        None,
+        None,
+    )
+    .unwrap();
+    rusqlite::Connection::open(&db_path)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER reject_quarantine_stamp BEFORE UPDATE OF identity_state ON worktrees
+             BEGIN SELECT RAISE(ABORT, 'quarantine stamp rejected'); END;",
+        )
+        .unwrap();
+    let capture = Capture(Arc::new(Mutex::new(Vec::new())));
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .without_time()
+        .with_ansi(false)
+        .with_writer(capture.clone())
+        .finish();
+    tracing::subscriber::with_default(subscriber, || {
+        let (listed, _) =
+            super::db_worktree_list_with_snapshot(&db, &thegn_core::config::Config::default());
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].path, "/repo/.worktrees/solo");
+    });
+    let log = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    assert!(log.contains("WARN thegn::db:"), "log: {log}");
+    assert!(
+        log.contains("legacy tab quarantine reconcile failed"),
+        "log: {log}"
+    );
 }
 
 #[test]
@@ -1050,49 +1579,6 @@ fn ticker_pr_cadence_is_a_multiple_of_the_model_cadence() {
 }
 
 #[test]
-fn weather_emits_no_slot_when_disabled() {
-    // The 0%-idle contract for `[weather]`: with the feature off the config
-    // yields no poll interval, the ticker derives no slot count, and the emit
-    // guard (`weather_every.is_some_and(…)`) can therefore never fire — not even
-    // on `WEATHER_FIRST_SLOT`.
-    let off = thegn_core::config_weather::WeatherConfig::default();
-    assert_eq!(off.poll_secs(), None, "the shipped default is off");
-    assert_eq!(weather_every_slots(off.poll_secs()), None);
-    assert_eq!(weather_every_slots(None), None);
-    // The guard the ticker actually runs, over the startup slot and a long run.
-    let every = weather_every_slots(off.poll_secs());
-    for ticks in [0u64, WEATHER_FIRST_SLOT, 1_000, 100_000] {
-        assert!(
-            !every.is_some_and(|n| ticks == WEATHER_FIRST_SLOT || ticks.is_multiple_of(n)),
-            "a disabled `[weather]` must emit no slot at tick {ticks}"
-        );
-    }
-}
-
-#[test]
-fn a_stray_zero_interval_is_floored() {
-    use thegn_core::config_weather::{MIN_REFRESH_SECS, WeatherConfig};
-    // 600s at a 500ms tick.
-    let floor_slots = (MIN_REFRESH_SECS * 1000) / 500;
-    let spinny = WeatherConfig {
-        enabled: true,
-        refresh_interval_secs: 0,
-        ..Default::default()
-    };
-    // Floored by the config accessor…
-    assert_eq!(spinny.poll_secs(), Some(MIN_REFRESH_SECS));
-    // …and again at the one place that loops, so neither alone is load-bearing.
-    assert_eq!(weather_every_slots(spinny.poll_secs()), Some(floor_slots));
-    assert_eq!(weather_every_slots(Some(0)), Some(floor_slots));
-    // The shipped default interval (30 min) is not floored away.
-    let default_on = WeatherConfig {
-        enabled: true,
-        ..Default::default()
-    };
-    assert_eq!(weather_every_slots(default_on.poll_secs()), Some(3_600));
-}
-
-#[test]
 fn load_or_seed_session_registers_bootstrap_workspace() {
     // The bootstrap workspace must land in the `workspaces` table: without
     // a row it exists only as a live fallback in `workspace_list` and
@@ -1130,6 +1616,49 @@ fn load_or_seed_session_registers_bootstrap_workspace() {
     drop(_env);
     let _ = std::fs::remove_dir_all(&state_home); // best-effort: test cleanup: scratch removal must never fail the test
     let _ = std::fs::remove_dir_all(&ws_dir); // best-effort: test cleanup: scratch removal must never fail the test
+}
+
+#[test]
+fn switched_profile_uses_its_own_active_workspace_after_source_selector_scrub() {
+    use thegn_core::store::WorkspaceStore;
+
+    let state_home = tempfile::tempdir().unwrap();
+    let source_workspace = tempfile::tempdir().unwrap();
+    let target_workspace = tempfile::tempdir().unwrap();
+    let source_path = source_workspace.path().to_string_lossy().into_owned();
+    let target_path = target_workspace.path().to_string_lossy().into_owned();
+    let target_state = state_home.path().to_str().unwrap();
+
+    // The profile-switch child uses this exact scrubber before it starts. A
+    // source session selector must be treated like the other source-profile
+    // selectors so target startup can consult its own DB pointer.
+    let clear = thegn_core::profile::switch_env_vars_to_clear(["THEGN_SESSION".to_string()]);
+    assert!(clear.iter().any(|name| name == "THEGN_SESSION"));
+    let mut child = std::process::Command::new("thegn");
+    child.env("THEGN_SESSION", &source_path);
+    for name in clear {
+        child.env_remove(name);
+    }
+    assert!(
+        child.get_envs().any(|(name, value)| {
+            name == std::ffi::OsStr::new("THEGN_SESSION") && value.is_none()
+        })
+    );
+
+    std::fs::create_dir_all(state_home.path().join("thegn")).unwrap();
+    let target_db = thegn_core::db::Db::open_at(&state_home.path().join("thegn/thegn.db")).unwrap();
+    target_db.set_active_workspace(&target_path).unwrap();
+    drop(target_db);
+
+    // Model the child environment after run.rs removes the listed selector.
+    let _env = crate::testenv::EnvVarGuard::set_and_unset(
+        &[("XDG_STATE_HOME", target_state)],
+        &["THEGN_SESSION"],
+    );
+    let (session, _seeded) = load_or_seed_session(source_workspace.path(), &Default::default());
+
+    assert_eq!(session.id, target_path);
+    assert!(crate::db_task::flush(std::time::Duration::from_secs(10)));
 }
 
 #[test]
@@ -1476,13 +2005,18 @@ fn cached_pr_applies_only_to_the_same_worktree_branch_and_repo() {
 #[test]
 fn plan_log_scan_covers_rotation_append_and_idle() {
     // First scan of the process (prev_len == 0): read everything.
-    assert_eq!(plan_log_scan(0, 500), LogScanPlan::FromStart);
+    assert_eq!(plan_log_scan(0, 500, true), LogScanPlan::FromStart);
     // Unchanged length: nothing new — reuse the running total (no re-read).
-    assert_eq!(plan_log_scan(500, 500), LogScanPlan::Unchanged);
+    assert_eq!(plan_log_scan(500, 500, false), LogScanPlan::Unchanged);
     // Grew: scan ONLY the appended suffix, not the whole file (the fix).
-    assert_eq!(plan_log_scan(500, 900), LogScanPlan::Append { offset: 500 });
+    assert_eq!(
+        plan_log_scan(500, 900, false),
+        LogScanPlan::Append { offset: 500 }
+    );
     // Shrank (log rotated/truncated): reset and re-scan from the start.
-    assert_eq!(plan_log_scan(900, 100), LogScanPlan::FromStart);
+    assert_eq!(plan_log_scan(900, 100, false), LogScanPlan::FromStart);
+    // A replacement can be larger than the old file before the next pass.
+    assert_eq!(plan_log_scan(500, 900, true), LogScanPlan::FromStart);
 }
 
 #[test]
@@ -1501,53 +2035,79 @@ fn update_log_error_total_is_incremental_and_resets_on_rotation() {
     // must fold in only the appended errors, and reset when the file shrinks.
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("thegn.log");
-    let state = std::sync::Mutex::new((0, 0));
+    let state = std::sync::Mutex::new((0, 0, None));
 
     std::fs::write(&path, b"").unwrap();
-    let len0 = std::fs::metadata(&path).unwrap().len();
-    let base = update_log_error_total_in(&state, &path, len0);
+    let base = update_log_error_total_in(&state, &path);
 
     // Append two ERRORs.
     let a = "2026-06-05T12:00:01  ERROR thegn::a  one\n\
                  2026-06-05T12:00:02  INFO  thegn::a  fine\n\
                  2026-06-05T12:00:03  ERROR thegn::a  two\n";
     std::fs::write(&path, a.as_bytes()).unwrap();
-    let len1 = std::fs::metadata(&path).unwrap().len();
-    let t1 = update_log_error_total_in(&state, &path, len1);
+    let t1 = update_log_error_total_in(&state, &path);
     assert_eq!(t1, base + 2, "both appended errors counted");
 
     // Idle pass (no growth): total unchanged, and no re-scan of old bytes.
-    let t_idle = update_log_error_total_in(&state, &path, len1);
+    let t_idle = update_log_error_total_in(&state, &path);
     assert_eq!(t_idle, t1);
 
     // Append one more ERROR — only the suffix should be scanned, adding 1.
     let mut full = a.to_string();
     full.push_str("2026-06-05T12:00:04  ERROR thegn::a  three\n");
     std::fs::write(&path, full.as_bytes()).unwrap();
-    let len2 = std::fs::metadata(&path).unwrap().len();
-    let t2 = update_log_error_total_in(&state, &path, len2);
+    let t2 = update_log_error_total_in(&state, &path);
     assert_eq!(t2, t1 + 1, "only the appended error is added");
 
     // Rotation: file shrinks to a single ERROR → total resets to that count.
     let rotated = "2026-06-05T13:00:00  ERROR thegn::a  fresh\n";
     std::fs::write(&path, rotated.as_bytes()).unwrap();
-    let len3 = std::fs::metadata(&path).unwrap().len();
-    let t3 = update_log_error_total_in(&state, &path, len3);
+    let t3 = update_log_error_total_in(&state, &path);
     assert_eq!(t3, 1, "rotation resets the running total");
+}
+
+#[test]
+fn log_scan_resets_when_replacement_file_is_larger_than_previous_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("thegn.log");
+    let state = std::sync::Mutex::new((0, 0, None));
+    let shared = "2026-06-05T12:00:00  INFO  thegn::a  shared first record\n";
+    let previous = format!(
+        "{shared}2026-06-05T12:00:01  INFO  thegn::a  {}\n",
+        "old record ".repeat(5)
+    );
+    let old_path = dir.path().join("thegn.log.old");
+    std::fs::write(&path, previous.as_bytes()).unwrap();
+    assert_eq!(update_log_error_total_in(&state, &path), 0);
+
+    let replacement = format!(
+        "{shared}2026-06-06T12:00:01  ERROR thegn::b  first\n\
+         2026-06-06T12:00:02  ERROR thegn::b  second\n\
+         2026-06-06T12:00:03  INFO  thegn::b  {}\n",
+        "replacement is longer ".repeat(10)
+    );
+    assert!(replacement.len() > previous.len());
+    std::fs::rename(&path, &old_path).unwrap();
+    std::fs::write(&path, replacement).unwrap();
+    assert_eq!(
+        update_log_error_total_in(&state, &path),
+        2,
+        "the replacement is scanned from byte zero and the prior ERROR is discarded"
+    );
 }
 
 #[test]
 fn log_scan_read_failure_keeps_offset_for_recovery() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("thegn.log");
-    let state = std::sync::Mutex::new((0, 0));
-    assert_eq!(update_log_error_total_in(&state, &path, 40), 0);
-    assert_eq!(*state.lock().unwrap(), (0, 0));
+    let state = std::sync::Mutex::new((0, 0, None));
+    assert_eq!(update_log_error_total_in(&state, &path), 0);
+    assert_eq!(*state.lock().unwrap(), (0, 0, None));
 
     let content = "2026-06-05T12:00:01  ERROR thegn::a  one\n";
     std::fs::write(&path, content).unwrap();
     assert_eq!(
-        update_log_error_total_in(&state, &path, content.len() as u64),
+        update_log_error_total_in(&state, &path),
         1,
         "the error remains countable after the failed read"
     );
@@ -1557,13 +2117,10 @@ fn log_scan_read_failure_keeps_offset_for_recovery() {
 fn log_scan_retains_partial_error_record_until_newline() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("thegn.log");
-    let state = std::sync::Mutex::new((0, 0));
+    let state = std::sync::Mutex::new((0, 0, None));
     let first = "2026-06-05T12:00:01  ERROR thegn::a  one\n2026-06-05T12:00:02  ERR";
     std::fs::write(&path, first).unwrap();
-    assert_eq!(
-        update_log_error_total_in(&state, &path, first.len() as u64),
-        1
-    );
+    assert_eq!(update_log_error_total_in(&state, &path), 1);
     assert_eq!(
         state.lock().unwrap().0,
         "2026-06-05T12:00:01  ERROR thegn::a  one\n".len() as u64
@@ -1571,18 +2128,15 @@ fn log_scan_retains_partial_error_record_until_newline() {
 
     let full = format!("{first}OR thegn::a  two\n");
     std::fs::write(&path, &full).unwrap();
-    assert_eq!(
-        update_log_error_total_in(&state, &path, full.len() as u64),
-        2
-    );
+    assert_eq!(update_log_error_total_in(&state, &path), 2);
 }
 
 #[test]
 fn log_scan_commit_rejects_a_stale_snapshot() {
-    let state = std::sync::Mutex::new((10, 2));
-    *state.lock().unwrap() = (20, 3);
-    assert!(!commit_log_scan(&state, (10, 2), (30, 4)));
-    assert_eq!(*state.lock().unwrap(), (20, 3));
+    let state = std::sync::Mutex::new((10, 2, None));
+    *state.lock().unwrap() = (20, 3, None);
+    assert!(!commit_log_scan(&state, (10, 2, None), (30, 4, None)));
+    assert_eq!(*state.lock().unwrap(), (20, 3, None));
 }
 
 #[test]
@@ -1612,6 +2166,74 @@ fn read_log_tail_lines_is_bounded_and_snaps_to_line() {
     assert_eq!(lines.last().unwrap().message, "line 1999");
     // Every parsed row is well-formed (no partial first line).
     assert!(lines.iter().all(|l| l.message.starts_with("line ")));
+}
+
+/// A tail window that starts exactly on a line boundary must keep that first
+/// (complete) line; only a genuinely partial first line may be dropped.
+#[test]
+fn read_log_tail_lines_keeps_a_whole_first_line_at_the_window_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("thegn.log");
+    let first = "2026-06-05T12:00:00  INFO  thegn::x  line 0\n";
+    let rest = "2026-06-05T12:00:01  ERROR thegn::x  line 1\n\
+                2026-06-05T12:00:02  INFO  thegn::x  line 2\n";
+    std::fs::write(&path, format!("{first}{rest}")).unwrap();
+    let len = std::fs::metadata(&path).unwrap().len();
+
+    let lines = read_log_tail_lines(&path, len, rest.len() as u64);
+    let messages: Vec<&str> = lines.iter().map(|l| l.message.as_str()).collect();
+    assert_eq!(messages, ["line 1", "line 2"]);
+
+    // One byte less: the window now starts mid-record, which is dropped.
+    let lines = read_log_tail_lines(&path, len, rest.len() as u64 - 1);
+    let messages: Vec<&str> = lines.iter().map(|l| l.message.as_str()).collect();
+    assert_eq!(messages, ["line 2"]);
+}
+
+#[test]
+fn read_log_tail_lines_stops_at_the_sampled_length() {
+    use std::io::Write as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("thegn.log");
+    std::fs::write(&path, "2026-06-05T12:00:00  INFO  thegn::x  snapshot\n").unwrap();
+    let sampled_len = std::fs::metadata(&path).unwrap().len();
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap()
+        .write_all(b"2026-06-05T12:00:01  INFO  thegn::x  appended\n")
+        .unwrap();
+
+    let lines = read_log_tail_lines(&path, sampled_len, 1024);
+    let messages: Vec<&str> = lines.iter().map(|line| line.message.as_str()).collect();
+    assert_eq!(messages, ["snapshot"]);
+}
+
+/// The glyph cache is a process-global mutex shared with the event loop and
+/// the remote poller, which all recover a poisoned guard. A panic caught by
+/// hydration's `catch_unwind` while holding it must not turn every later
+/// hydration (or the Across aggregation) into a panic too.
+#[test]
+fn glyph_cache_readers_tolerate_a_poisoned_lock() {
+    let mutex = std::sync::Mutex::new(());
+    let panic_result = std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let _guard = super::lock_recover(&mutex);
+                panic!("poison the test-owned mutex");
+            })
+            .join()
+    });
+    assert!(panic_result.is_err(), "the intentional panic must occur");
+    assert!(mutex.is_poisoned());
+    let _guard = super::lock_recover(&mutex);
+
+    let src = include_str!("hydrate.rs");
+    assert!(
+        src.matches("lock_recover(glyph_cache())").count() == 6,
+        "all repaired glyph-cache acquisition sites must use poison recovery"
+    );
 }
 
 #[test]
@@ -1734,9 +2356,27 @@ fn db_worktree_list_marks_missing_local_rows_but_never_marks_remote_rows() {
     assert!(rows.iter().any(|row| row.worktree == ssh));
     assert!(rows.iter().any(|row| row.worktree == kubernetes));
     assert!(rows.iter().any(|row| row.worktree == dormant_local));
-    assert!(listed.iter().find(|row| row.path == dormant_local).unwrap().folder_gone);
-    assert!(!listed.iter().find(|row| row.path == ssh).unwrap().folder_gone);
-    assert!(!listed.iter().find(|row| row.path == kubernetes).unwrap().folder_gone);
+    assert!(
+        listed
+            .iter()
+            .find(|row| row.path == dormant_local)
+            .unwrap()
+            .folder_gone
+    );
+    assert!(
+        !listed
+            .iter()
+            .find(|row| row.path == ssh)
+            .unwrap()
+            .folder_gone
+    );
+    assert!(
+        !listed
+            .iter()
+            .find(|row| row.path == kubernetes)
+            .unwrap()
+            .folder_gone
+    );
 }
 
 #[test]
@@ -2194,7 +2834,11 @@ fn prune_reaps_a_branch_group_whose_dir_is_a_dot_git_less_remnant() {
         1
     );
     assert!(session.worktrees.is_empty());
-    assert_eq!(db.worktrees().unwrap().len(), 1, "the gone registry row remains available for explicit Forget");
+    assert_eq!(
+        db.worktrees().unwrap().len(),
+        1,
+        "the gone registry row remains available for explicit Forget"
+    );
 
     let _ = std::fs::remove_dir_all(&base); // best-effort: test cleanup: scratch removal must never fail the test
 }
@@ -2230,6 +2874,48 @@ fn prune_keeps_the_home_group_of_a_plain_dir_workspace() {
         &WorktreeGroup::new("app/x", GroupKind::Branch, p),
         None,
     ));
+}
+
+#[test]
+fn prune_skips_session_pruning_when_worktree_registry_has_a_malformed_row() {
+    use thegn_core::store::WorkspaceStore;
+
+    let db = thegn_core::db::Db::open_memory().unwrap();
+    db.put_worktree(
+        "repo/remote",
+        "/repo",
+        "/remote/wt",
+        "remote",
+        Some(r#"{"host":"build-host-1","path":"/srv/wt","port":22,"forward_agent":false}"#),
+        None,
+    )
+    .unwrap();
+    db.put_worktree("repo/local", "/repo", "/wt/local", "local", None, None)
+        .unwrap();
+    db.conn_for_test()
+        .execute(
+            "UPDATE worktrees SET position='malformed' WHERE worktree='/wt/local'",
+            [],
+        )
+        .unwrap();
+    assert!(db.worktrees().is_err());
+
+    let mut session = Session {
+        id: "/repo".into(),
+        worktrees: vec![WorktreeGroup::new(
+            "repo/remote",
+            GroupKind::Branch,
+            "/remote/wt",
+        )],
+        active: 0,
+    };
+
+    assert_eq!(
+        prune_stale_worktree_groups(&mut session, &db, "s", &Default::default()),
+        0
+    );
+    assert_eq!(session.worktrees.len(), 1);
+    assert_eq!(session.worktrees[0].path, "/remote/wt");
 }
 
 #[test]
@@ -2281,7 +2967,10 @@ fn db_worktree_list_keeps_a_remnant_row_git_still_lists() {
     let listed = db_worktree_list(&db, &thegn_core::config::Config::default());
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].path, far_s);
-    assert!(listed[0].folder_gone, "a .git-less remnant is not a live checkout");
+    assert!(
+        listed[0].folder_gone,
+        "a .git-less remnant is not a live checkout"
+    );
     assert_eq!(db.worktrees().unwrap().len(), 1);
 }
 
@@ -2370,20 +3059,26 @@ fn test_branch(name: &str) -> thegn_core::gitrefs::BranchInfo {
 #[test]
 fn failed_branch_fetch_preserves_cached_observation() {
     let good = vec![test_branch("main")];
-    let branches =
-        apply_branch_refresh(None, true, Some(Err("failure".into())), Some(good.clone()));
+    let branches = apply_branch_refresh(
+        None,
+        true,
+        None,
+        Some(Err("failure".into())),
+        Some(good.clone()),
+    );
     assert_eq!(branches, good);
 
-    let branches = apply_branch_refresh(None, true, Some(Err("failure".into())), None);
+    let branches = apply_branch_refresh(None, true, None, Some(Err("failure".into())), None);
     assert!(branches.is_empty(), "cold failure has no fabricated data");
 
     let fresh = vec![test_branch("feature")];
-    let branches = apply_branch_refresh(None, true, Some(Ok(fresh.clone())), None);
+    let branches = apply_branch_refresh(None, true, None, Some(Ok(fresh.clone())), None);
     assert_eq!(branches, fresh);
 }
 
 #[test]
 fn failed_branch_fetch_does_not_poison_shared_cache() {
+    let _lock = crate::branch_cache::test_lock();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let good = vec![test_branch("main")];
@@ -2391,6 +3086,7 @@ fn failed_branch_fetch_does_not_poison_shared_cache() {
     let branches = apply_branch_refresh(
         Some(root),
         true,
+        None,
         Some(Err("malformed branch row".into())),
         crate::branch_cache::get(root).map(|(branches, _)| branches),
     );
@@ -2400,11 +3096,44 @@ fn failed_branch_fetch_does_not_poison_shared_cache() {
     assert_eq!(cached, good);
 
     let fresh = vec![test_branch("feature")];
-    let branches = apply_branch_refresh(Some(root), true, Some(Ok(fresh.clone())), None);
+    let branches = apply_branch_refresh(
+        Some(root),
+        true,
+        Some(crate::branch_cache::generation()),
+        Some(Ok(fresh.clone())),
+        None,
+    );
     assert_eq!(branches, fresh);
     assert!(branch_failure_age(root, std::time::Instant::now()).is_none());
     let (cached, _) = crate::branch_cache::get(root).expect("successful refresh updates cache");
     assert_eq!(cached, fresh);
+}
+
+#[test]
+fn stale_branch_refresh_is_not_stored_after_ref_invalidation() {
+    let _lock = crate::branch_cache::test_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let fetched_generation = crate::branch_cache::generation();
+    crate::branch_cache::invalidate_all();
+
+    let fetched = vec![test_branch("stale-feature")];
+    let returned = apply_branch_refresh(
+        Some(root),
+        true,
+        Some(fetched_generation),
+        Some(Ok(fetched.clone())),
+        None,
+    );
+
+    assert_eq!(
+        returned, fetched,
+        "the completed fetch may still serve this caller"
+    );
+    assert!(
+        crate::branch_cache::get(root).is_none(),
+        "a stale completion must not repopulate the shared list"
+    );
 }
 
 #[test]
@@ -2974,6 +3703,89 @@ fn ambiguous_legacy_tabs_are_quarantined_from_the_registry_list() {
     assert!(ambiguous.contains(&("/r/app".to_string(), "app/feat-a".to_string())));
 }
 
+/// Rows with an empty repo root or tab name carry no legacy tab key: several
+/// of them must not read as an ambiguous claim, or every hydrate pass warns
+/// and rewrites the quarantine stamp.
+#[test]
+fn rows_with_empty_repo_root_or_tab_name_are_never_ambiguous() {
+    use thegn_core::store::WorkspaceStore;
+    let db = thegn_core::db::Db::open_memory().unwrap();
+    db.put_worktree("", "/r/app", "/wt/one", "one", None, None)
+        .unwrap();
+    db.put_worktree("", "/r/app", "/wt/two", "two", None, None)
+        .unwrap();
+    db.put_worktree("app/x", "", "/wt/three", "three", None, None)
+        .unwrap();
+    db.put_worktree("app/x", "", "/wt/four", "four", None, None)
+        .unwrap();
+    let rows = db.worktrees().unwrap();
+    assert_eq!(rows.len(), 4, "fixture rows must all be stored");
+    assert!(super::ambiguous_registry_tabs(&rows).is_empty());
+}
+
+/// Minimal pipeline rows have no legacy tab identity and must not produce a
+/// quarantine warning or stamp during the hydrate registry pass.
+#[test]
+fn empty_pipeline_registry_rows_do_not_warn_or_write_quarantine() {
+    use std::io::{self, Write};
+    use std::sync::{Arc, Mutex};
+    use thegn_core::store::WorkspaceStore;
+
+    #[derive(Clone)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Capture {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    let db = thegn_core::db::Db::open_memory().unwrap();
+    for (index, path) in ["/pipeline/one", "/pipeline/two", "/pipeline/three"]
+        .iter()
+        .enumerate()
+    {
+        db.set_worktree_env(path, "pipeline").unwrap();
+        assert_eq!(index + 1, db.worktrees().unwrap().len());
+    }
+
+    let capture = Capture(Arc::new(Mutex::new(Vec::new())));
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .without_time()
+        .with_ansi(false)
+        .with_writer(capture.clone())
+        .finish();
+    tracing::subscriber::with_default(subscriber, || {
+        let (listed, _) =
+            super::db_worktree_list_with_snapshot(&db, &thegn_core::config::Config::default());
+        assert!(listed.is_empty(), "empty tab names are not sidebar tabs");
+    });
+
+    let log = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    assert!(
+        !log.contains("quarantined ambiguous legacy tab"),
+        "empty pipeline rows must not be reported as ambiguous: {log}"
+    );
+    assert!(
+        db.quarantined_worktree_rows().unwrap().is_empty(),
+        "empty pipeline rows must not receive quarantine stamps"
+    );
+}
+
 /// THE-516: `db_worktree_list` omits EXACTLY the contested rows (so nothing
 /// routes to an arbitrary claimant), keeps every other row, deletes nothing,
 /// and stamps the contested rows so the startup notice and `thegn doctor` can
@@ -3176,6 +3988,18 @@ fn branch_list_load_distinguishes_cache_fetch_failure_backoff_and_pending() {
         branch_list_load(false, None, false, false),
         DocLoad::Pending
     );
+}
+
+#[test]
+fn typed_branch_ref_failure_does_not_report_local_list_as_ready() {
+    use crate::hydrate::{branch_list_load, branch_refs_load};
+    use crate::panel::gitui::DocLoad;
+
+    let local_load = branch_list_load(false, None, true, false);
+    let load = branch_refs_load(Some(&"typed refs unavailable".to_string()));
+
+    assert_eq!(local_load, DocLoad::Ready);
+    assert_eq!(load, Some(DocLoad::Failed("typed refs unavailable".into())));
 }
 
 #[test]
@@ -3892,17 +4716,34 @@ fn files_load_from_table() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
-fn ls_files_errors_are_single_line_and_capped() {
-    assert_eq!(
-        ls_files_exit_error(Some(128), b""),
-        "git ls-files exited 128"
+fn ls_files_supervisor_stops_overflow_and_closes_inherited_stderr_promptly() {
+    let dir = tempfile::tempdir().unwrap();
+    let pid_file = dir.path().join("producer.pid");
+    let script = format!(
+        "echo $$ > '{}'; sleep 30 >&2 & exec yes x",
+        pid_file.display()
     );
+    let loc = thegn_core::remote::GitLoc::Provider {
+        control_prefix: vec!["/bin/sh".into(), "-c".into(), script],
+        path: "/workspace".into(),
+    };
+    let started = Instant::now();
+    let error = bounded_ls_files_output(&loc).unwrap_err();
     assert_eq!(
-        ls_files_exit_error(Some(128), b"fatal: bad index\nsecond"),
-        "git ls-files exited 128: fatal: bad index"
+        error.to_string(),
+        "git ls-files output exceeds the path-list byte limit"
     );
-    assert!(ls_files_spawn_error(&"x".repeat(500)).len() < 150);
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "overflow must not wait for a descendant holding stderr open"
+    );
+    let pid = std::fs::read_to_string(pid_file).unwrap();
+    assert!(
+        !std::path::Path::new("/proc").join(pid.trim()).exists(),
+        "supervisor must reap the direct producer process"
+    );
 }
 
 #[test]
@@ -3926,6 +4767,116 @@ fn workspace_list_gives_the_sessions_own_fallback_its_root() {
 #[test]
 fn my_work_branch_evidence_requires_a_matching_tracker_issue_key() {
     assert!(super::branch_names_issue("the-3036-fix", "THE-3036"));
-    assert!(!super::branch_names_issue("release-2026.12", "RELEASE-2026"));
+    assert!(super::branch_names_issue("the-123/the-12", "THE-12"));
+    assert!(!super::branch_names_issue("the-1/xthe-12", "THE-12"));
+    assert!(super::branch_names_issue("fix-the-12", "THE-12"));
+    assert!(super::branch_names_issue("ops-123/the-12", "THE-12"));
+    assert!(super::branch_names_issue("feature/the-12-fix", "THE-12"));
+    assert!(!super::branch_names_issue(
+        "release-2026.12",
+        "RELEASE-2026"
+    ));
     assert!(!super::branch_names_issue("the-3036-fix", "THE-3037"));
+}
+#[test]
+fn forget_requires_confirmed_absence_and_accepts_git_listed_remnants() {
+    let root = tempfile::tempdir().expect("temporary root");
+    let remnant = root.path().join("remnant");
+    std::fs::create_dir(&remnant).expect("create remnant");
+    assert!(crate::hydrate::confirmed_gone_forget(
+        remnant.to_str().expect("utf8 path"),
+        root.path().to_str().expect("utf8 root"),
+        Some(true),
+    ));
+    assert!(!crate::hydrate::confirmed_gone_forget(
+        remnant.to_str().expect("utf8 path"),
+        root.path().to_str().expect("utf8 root"),
+        None,
+    ));
+
+    let live = root.path().join("live");
+    std::fs::create_dir(&live).expect("create live checkout");
+    std::fs::write(live.join(".git"), "gitdir: ../.git/worktrees/live").expect("git marker");
+    assert!(!crate::hydrate::confirmed_gone_forget(
+        live.to_str().expect("utf8 path"),
+        root.path().to_str().expect("utf8 root"),
+        Some(false),
+    ));
+
+    let missing = root.path().join("missing");
+    let missing = missing.to_str().expect("utf8 path");
+    let repo = root.path().to_str().expect("utf8 root");
+    assert!(crate::hydrate::confirmed_gone_forget(
+        missing,
+        repo,
+        Some(false)
+    ));
+    assert!(!crate::hydrate::confirmed_gone_forget(
+        missing,
+        repo,
+        Some(true)
+    ));
+    assert!(!crate::hydrate::confirmed_gone_forget(missing, repo, None));
+    assert!(!crate::hydrate::confirmed_gone_forget(
+        "/bad\0path",
+        repo,
+        Some(false)
+    ));
+}
+
+#[test]
+fn notification_scope_is_per_hydrated_panel() {
+    // Lives here, not in hydrate_feed.rs: the UI-writer ratchet scans non-test
+    // sources, and this fixture seeds worktree rows.
+    use thegn_core::store::{NotificationStore, WorkspaceStore};
+
+    let db = thegn_core::db::Db::open_memory().unwrap();
+    db.put_worktree("pane-a", "/repo-a", "/repo-a/wt", "main", None, None)
+        .unwrap();
+    db.put_worktree("pane-b", "/repo-b", "/repo-b/wt", "main", None, None)
+        .unwrap();
+    db.put_notification("assigned", "A-1", "repo a", "/repo-a/wt")
+        .unwrap();
+    db.put_notification("assigned", "B-1", "repo b", "/repo-b/wt")
+        .unwrap();
+
+    let config = thegn_core::config::Config::default();
+    let mut pane_a = crate::panel::PanelData::default();
+    let mut pane_b = crate::panel::PanelData::default();
+    let scope_a = crate::panel::scope::PanelScope::default();
+    let scope_b = crate::panel::scope::PanelScope::default();
+    crate::hydrate_feed::populate_notifications(
+        &db,
+        std::path::Path::new("/repo-a"),
+        &config,
+        &scope_a,
+        &mut pane_a,
+    );
+    crate::hydrate_feed::populate_notifications(
+        &db,
+        std::path::Path::new("/repo-b"),
+        &config,
+        &scope_b,
+        &mut pane_b,
+    );
+    assert_eq!(pane_a.notifications.len(), 1);
+    assert_eq!(pane_a.notifications[0].source_ref, "A-1");
+    assert_eq!(pane_b.notifications.len(), 1);
+    assert_eq!(pane_b.notifications[0].source_ref, "B-1");
+
+    let mut widened_a = crate::panel::PanelData::default();
+    let widened_scope = crate::panel::scope::PanelScope {
+        system_all: true,
+        ..Default::default()
+    };
+    crate::hydrate_feed::populate_notifications(
+        &db,
+        std::path::Path::new("/repo-a"),
+        &config,
+        &widened_scope,
+        &mut widened_a,
+    );
+    assert_eq!(widened_a.notifications.len(), 2);
+    assert_eq!(pane_b.notifications.len(), 1);
+    assert_eq!(pane_b.notifications[0].source_ref, "B-1");
 }

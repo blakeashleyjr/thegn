@@ -3,6 +3,11 @@ use anyhow::{Context, Result, bail, ensure};
 use std::collections::BTreeSet;
 use std::num::NonZeroU32;
 
+/// Policy ceiling for the run deadline and every step deadline: 7 days.
+pub const MAX_TIMEOUT_MS: u64 = 7 * 24 * 3_600_000;
+/// Policy ceiling for `shards`.
+pub const MAX_SHARDS: u32 = 1024;
+
 impl JobSpec {
     pub fn parse_yaml(input: &str) -> Result<Self> {
         let spec: Self = serde_saphyr::with_deserializer_from_str(input, |de| {
@@ -16,8 +21,15 @@ impl JobSpec {
     /// accepting a structured request must also validate it before resolving it.
     pub fn validate(&self) -> Result<()> {
         ensure!(
-            !self.metadata.name.trim().is_empty(),
-            "metadata.name is empty"
+            !self.metadata.name.trim().is_empty()
+                && !self.metadata.name.chars().any(char::is_control),
+            "metadata.name is empty or contains a control character"
+        );
+        ensure!(
+            self.metadata.labels.iter().all(|(key, value)| {
+                !key.chars().any(char::is_control) && !value.chars().any(char::is_control)
+            }),
+            "metadata.labels contains a control character"
         );
         if self.recipe.is_some() {
             ensure!(
@@ -45,12 +57,13 @@ impl JobSpec {
             ensure!(!self.steps.is_empty(), "steps must contain a command");
         }
         match &self.environment {
-            Environment::Image { image } => {
-                ensure!(!image.trim().is_empty(), "environment.image is empty")
-            }
+            Environment::Image { image } => ensure!(
+                !image.trim().is_empty() && !image.chars().any(char::is_control),
+                "environment.image is empty or contains a control character"
+            ),
             Environment::Nix { nix } => ensure!(
-                !nix.flake.trim().is_empty(),
-                "environment.nix.flake is empty"
+                !nix.flake.trim().is_empty() && !nix.flake.chars().any(char::is_control),
+                "environment.nix.flake is empty or contains a control character"
             ),
         }
         for (name, value) in [
@@ -62,9 +75,16 @@ impl JobSpec {
                 byte_quantity(value).with_context(|| format!("resources.{name}"))?;
             }
         }
-        duration_ms(&self.timeout).context("timeout")?;
+        check_timeout(&self.timeout).context("timeout")?;
+        ensure!(
+            self.shards.get() <= MAX_SHARDS,
+            "shards exceeds the policy limit of {MAX_SHARDS}"
+        );
         for (i, step) in self.steps.iter().enumerate() {
-            ensure!(!step.name.trim().is_empty(), "steps[{i}].name is empty");
+            ensure!(
+                !step.name.trim().is_empty() && !step.name.chars().any(char::is_control),
+                "steps[{i}].name is empty or contains a control character"
+            );
             let valid = match (&step.run, &step.argv) {
                 (Some(script), None) => !script.trim().is_empty() && !script.contains('\0'),
                 (None, Some(argv)) => {
@@ -81,7 +101,7 @@ impl JobSpec {
                 check_path(cwd, false).with_context(|| format!("steps[{i}].cwd"))?;
             }
             if let Some(timeout) = &step.timeout {
-                duration_ms(timeout).with_context(|| format!("steps[{i}].timeout"))?;
+                check_timeout(timeout).with_context(|| format!("steps[{i}].timeout"))?;
             }
         }
         check_env(&self.env).context("env")?;
@@ -94,12 +114,14 @@ impl JobSpec {
         let mut names = BTreeSet::new();
         for (i, service) in self.services.iter().enumerate() {
             ensure!(
-                !service.name.trim().is_empty() && names.insert(&service.name),
-                "services[{i}].name is empty or duplicated"
+                !service.name.trim().is_empty()
+                    && !service.name.chars().any(char::is_control)
+                    && names.insert(&service.name),
+                "services[{i}].name is empty, duplicated or contains a control character"
             );
             ensure!(
-                !service.image.trim().is_empty(),
-                "services[{i}].image is empty"
+                !service.image.trim().is_empty() && !service.image.chars().any(char::is_control),
+                "services[{i}].image is empty or contains a control character"
             );
             check_env(&service.env).with_context(|| format!("services[{i}].env"))?;
         }
@@ -112,8 +134,11 @@ impl JobSpec {
             {
                 ensure!(
                     !key.trim().is_empty()
+                        && !key.chars().any(char::is_control)
                         && !paths.is_empty()
-                        && restore_keys.iter().all(|k| !k.is_empty()),
+                        && restore_keys.iter().all(|k| {
+                            !k.is_empty() && !k.contains("${") && !k.chars().any(char::is_control)
+                        }),
                     "invalid caches[{i}] key, paths or restoreKeys"
                 );
                 check_cache_key(key).with_context(|| format!("caches[{i}].key"))?;
@@ -196,10 +221,24 @@ impl JobSpec {
 
     /// Return the unmet feature names for this particular offering. The caller
     /// can include these directly in a rejection or placement trace.
+    ///
+    /// This rebuilds [`JobSpec::required_features`] on every call. A broker
+    /// comparing one spec against many offerings should compute that set once
+    /// and use [`JobSpec::unmet_features`] per offering instead.
     pub fn missing_features(&self, offered: &BTreeSet<String>) -> Vec<&'static str> {
-        self.required_features()
-            .into_iter()
-            .map(Feature::wire_name)
+        Self::unmet_features(&self.required_features(), offered)
+    }
+
+    /// Return the feature names in a precomputed `required` set (from
+    /// [`JobSpec::required_features`]) that `offered` does not provide, in the
+    /// same order as [`JobSpec::missing_features`].
+    pub fn unmet_features(
+        required: &BTreeSet<Feature>,
+        offered: &BTreeSet<String>,
+    ) -> Vec<&'static str> {
+        required
+            .iter()
+            .map(|feature| feature.wire_name())
             .filter(|name| !offered.contains(*name))
             .collect()
     }
@@ -243,9 +282,23 @@ fn check_cache_key(mut key: &str) -> Result<()> {
             .strip_prefix("hash(")
             .and_then(|s| s.strip_suffix(')'))
             .context("expected hash(file) in cache key")?;
+        ensure!(
+            !file.ends_with('/'),
+            "cache key hash expects a snapshot-relative file"
+        );
         check_path(file, false)?;
         key = remaining;
     }
+    Ok(())
+}
+
+fn check_timeout(input: &str) -> Result<()> {
+    let ms = duration_ms(input)?;
+    ensure!(
+        ms <= MAX_TIMEOUT_MS,
+        "exceeds the policy limit of {}h",
+        MAX_TIMEOUT_MS / 3_600_000
+    );
     Ok(())
 }
 
@@ -276,21 +329,39 @@ fn check_env(env: &Env) -> Result<()> {
     Ok(())
 }
 
+const MAX_GUEST_PATH_BYTES: usize = 1024;
+const MAX_GUEST_COMPONENT_BYTES: usize = 255;
+
 // Lexical check only. The executor separately confines symlink resolution.
-fn check_path(path: &str, guest_home: bool) -> Result<()> {
-    let path = if guest_home {
+pub(crate) fn check_path(path: &str, guest_home: bool) -> Result<()> {
+    let relative = if guest_home {
         path.strip_prefix("~/").unwrap_or(path)
     } else {
         path
     };
     ensure!(
-        !path.is_empty()
-            && !path.starts_with(['/', '~'])
-            && !path.contains(['\0', '\\', ':'])
-            && !path.split('/').any(|part| part == ".."),
+        path.len() <= MAX_GUEST_PATH_BYTES
+            && !relative.is_empty()
+            && !relative.starts_with(['/', '~'])
+            && !relative.contains(['\0', '\\', ':'])
+            && !relative.chars().any(char::is_control)
+            && relative.trim() == relative
+            && valid_components(relative),
         "expected a confined guest path"
     );
     Ok(())
+}
+
+// Rejects `..`, `.`, blank and overlong components. A single trailing `/`
+// marks a directory and is allowed.
+fn valid_components(path: &str) -> bool {
+    let path = path.strip_suffix('/').unwrap_or(path);
+    path.split('/').all(|part| {
+        !part.trim().is_empty()
+            && part.len() <= MAX_GUEST_COMPONENT_BYTES
+            && part != "."
+            && part != ".."
+    })
 }
 
 fn quantity(input: &str, units: &[(&str, u64)]) -> Result<u64> {

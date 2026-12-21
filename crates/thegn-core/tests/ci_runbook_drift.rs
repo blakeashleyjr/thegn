@@ -351,6 +351,10 @@ fn validate_claims_ledger(ledger: &str, inventory: &HashSet<(PathBuf, String)>) 
         match status {
             "evidence-backed" => {
                 if let Some(test_reference) = evidence.strip_prefix("test:") {
+                    // A row may append `; detail:` pointers after the cited test.
+                    let test_reference = test_reference
+                        .split_once("; detail:")
+                        .map_or(test_reference, |(test, _)| test);
                     let Some((path, test_name)) = test_reference.trim_matches('`').split_once('#')
                     else {
                         panic!("claim {claim_id} test reference must be path#name: `{evidence}`");

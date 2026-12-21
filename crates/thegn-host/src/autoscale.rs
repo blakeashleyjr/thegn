@@ -22,6 +22,7 @@ use thegn_core::host::HostId;
 use thegn_core::host_config::{HostBinding, HostConfig, HostReach, InstallConsent};
 use thegn_core::store::{
     ComputeLedgerStore, ComputeMeterRow, HealthMarker, HostCapacityRow, HostStore, PlacementStore,
+    TenancyRow,
 };
 
 /// Engine-host name prefix (also the orphan-reap discriminator).
@@ -39,15 +40,102 @@ fn unix_now() -> i64 {
         .unwrap_or(0)
 }
 
+/// Persist an engine host's registration: its host def, then its
+/// authoritative capacity row. If the capacity write fails the host def is
+/// removed again (best-effort): the VM has no capacity row, so the orphan
+/// reaper will destroy it, and a def left behind would keep a `tg-auto-*`
+/// host pointing at a dead address in the merged host catalog.
+fn persist_engine_registration(
+    db: &Db,
+    name: &str,
+    hc: &HostConfig,
+    row: &HostCapacityRow,
+    put_capacity: impl FnOnce(&Db, &HostCapacityRow) -> Result<()>,
+) -> Result<()> {
+    db.put_host_def(name, hc, unix_now())
+        .context("persist engine host def")?;
+    if let Err(error) = put_capacity(db, row) {
+        forget_engine_host_def(db, name);
+        return Err(error).context("persist engine host capacity");
+    }
+    Ok(())
+}
+
+/// Drop the persisted host row of an engine host that no longer exists (or
+/// never finished registering). Best-effort: a leftover row only shows a dead
+/// host in the catalog, so a failure is logged, not propagated.
+fn forget_engine_host_def(db: &Db, name: &str) {
+    if let Err(error) = db.host_delete(&HostId::named(name)) {
+        tracing::warn!(
+            target: "thegn::placement",
+            host = name,
+            %error,
+            "could not remove the host definition of an unregistered engine host"
+        );
+    }
+}
+
+#[cfg(test)]
+fn forget_engine_host_def_if_matches(db: &Db, name: &str, expected: &HostConfig) -> Result<bool> {
+    use thegn_core::host_config::same_host_authority;
+    let Some((_, actual)) = db
+        .host_defs()?
+        .into_iter()
+        .find(|(stored, _)| stored == name)
+    else {
+        return Ok(false);
+    };
+    if !same_host_authority(&actual, expected) {
+        tracing::warn!(
+            target: "thegn::placement",
+            host = name,
+            "not removing persisted host definition because its authority changed"
+        );
+        return Ok(false);
+    }
+    db.host_delete(&HostId::named(name))?;
+    Ok(true)
+}
+
+#[cfg(test)]
+fn destroy_orphan_and_cleanup(
+    name: &str,
+    cleanup: impl FnOnce() -> Result<()>,
+    destroy: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    cleanup().with_context(|| format!("clean up reaped engine host definition {name}"))?;
+    destroy()?;
+    Ok(())
+}
+
+fn clear_lane_marker(db: &Db, key: &str) -> Result<bool> {
+    let cleared = db.health_clear(key)?;
+    if cleared {
+        note_capacity_freed();
+    }
+    Ok(cleared)
+}
+
+/// Recognize the provider registry's explicit pre-POST cap refusal. Other
+/// create errors remain ambiguous because the vendor may have allocated a
+/// resource before the response was lost.
+fn is_definitive_provider_cap_refusal(error: &anyhow::Error) -> bool {
+    format!("{error:#}").contains("managed instances already exist (max_instances =")
+}
+
 /// Synthetic provider config for a template lane (the engine has no env; the
 /// lane carries everything the VPS driver needs).
-fn lane_provider_config(cfg: &Config, t: &ManagedTemplate) -> EnvProviderConfig {
+fn lane_provider_config(t: &ManagedTemplate) -> EnvProviderConfig {
     EnvProviderConfig {
+        api_version: None,
         provider: t.provider.clone(),
         region: t.region.clone(),
         size: t.size.clone(),
-        // The global engine ceiling doubles as the vendor-side create guard.
-        max_instances: cfg.placement.autoscale.effective_max_hosts(),
+        // Keep the provider's independent per-account guard in force. The
+        // controller-wide max_hosts admission is enforced in the compute
+        // ledger below; passing it here would replace one ceiling with the
+        // other instead of composing them.
+        max_instances: 0,
         ..Default::default()
     }
 }
@@ -75,59 +163,13 @@ pub(crate) fn provision_managed(
         )
     })?;
     let name = auto_host_name(&template.size, nonce);
-    let pc = lane_provider_config(cfg, template);
+    let pc = lane_provider_config(template);
     let provider = crate::provider_factory::vps_provider_for(&pc, &name)
         .ok_or_else(|| anyhow!("no API token / managed key for {}", template.provider))?;
 
-    let created = crate::agent::block_on_provider(|| async {
-        use thegn_svc::provider::RemoteProvider;
-        provider.create().await
-    });
-    if let Err(e) = created {
-        cool_lane(db, template, &format!("create failed: {e}"), cfg);
-        return Err(e).context(format!("autoscale create ({})", template.lane_key()));
-    }
-    let registration = (|| -> Result<String> {
-        let ip = crate::agent::block_on_provider(|| async { provider.resolve_ip(&name).await })
-            .context("resolve fresh host ip")?;
-
-        // Register the host def (merged into the config catalog on next load)
-        // and the authoritative capacity spec from the template.
-        let hc = engine_host_config(&name, &ip)?;
-        db.put_host_def(&name, &hc, unix_now())
-            .context("persist engine host def")?;
-        db.capacity_put(&HostCapacityRow {
-            host: HostId::named(&name),
-            ownership: HostOwnership::Managed,
-            spec: template.spec(),
-            overcommit_cpu_pct: 0, // 0 ⇒ resolved config overcommit applies
-            overcommit_mem_pct: 0,
-            provider: template.provider.trim().to_string(),
-            template: template.size.trim().to_string(),
-            created_at: Some(unix_now()),
-            measured: None,
-            updated_at: unix_now(),
-        })
-        .context("persist engine host capacity")?;
-        Ok(ip)
-    })();
-    let ip = match registration {
-        Ok(ip) => ip,
-        Err(error) => {
-            cool_lane(
-                db,
-                template,
-                &format!("post-create failure: {error:#}"),
-                cfg,
-            );
-            return Err(error);
-        }
-    };
-    // A successful create clears the lane's marker (explicit fail-back).
-    let _ = db.health_clear(&template.lane_key()); // best-effort: cache write: the successful create already reported; the marker clear is bookkeeping
-    // Fixed-cost meter: an engine host bills from create to destroy. Rate
-    // from [placement.price."provider:size"] (fallback "provider"); unpriced
-    // meters at 0 with a one-time warn (placement list shows "unpriced").
+    // Fixed-cost accounting is the durable controller-wide admission record.
+    // It is written before the provider request so concurrent creates and
+    // restarts continue to count an outcome that has not been reconciled.
     let rate = cfg
         .placement
         .price
@@ -145,19 +187,89 @@ pub(crate) fn provision_managed(
             ));
             0.0
         });
-    let now_ms = unix_now() * 1000;
-    // best-effort: the ledger is bookkeeping, never a create gate here
-    let _ = db.start_compute_meter(&ComputeMeterRow {
+    let admitted_at_ms = thegn_core::util::now_ms();
+    let meter = ComputeMeterRow {
         resource: name.clone(),
         provider: template.provider.trim().to_string(),
         category: "fixed".into(),
         rate_hourly: rate,
         scope: format!("provider:{}", template.provider.trim()),
         zone: String::new(),
-        started_at_ms: now_ms,
-        last_accrued_ms: now_ms,
+        started_at_ms: admitted_at_ms,
+        last_accrued_ms: admitted_at_ms,
         stopped_at_ms: None,
+    };
+    if !db.admit_managed_host_meter(&meter, cfg.placement.autoscale.effective_max_hosts())? {
+        return Err(anyhow!(
+            "placement: managed host ceiling reached (max_hosts = {}); refusing autoscale create",
+            cfg.placement.autoscale.effective_max_hosts()
+        ));
+    }
+
+    let created = crate::agent::block_on_provider(|| async {
+        use thegn_svc::provider::RemoteProvider;
+        provider.create().await
     });
+    if let Err(e) = created {
+        // VpsProvider returns this cap refusal before issuing the server POST.
+        // It is a definitive non-create, unlike transport/vendor failures
+        // whose outcome can be ambiguous and must retain their meter.
+        if is_definitive_provider_cap_refusal(&e)
+            && let Err(stop_error) = db.stop_compute_meter(&name, thegn_core::util::now_ms())
+        {
+            thegn_core::msg::warn(&format!(
+                "placement: could not retire refused admission for {name}: {stop_error:#}; it remains counted"
+            ));
+        }
+        // A provider error can mean the response was lost after allocation.
+        // Keep the durable admission unless the provider definitively refused
+        // the request before submission.
+        cool_lane(db, template, &format!("create failed: {e}"), cfg);
+        return Err(e).context(format!("autoscale create ({})", template.lane_key()));
+    }
+    let registration = (|| -> Result<String> {
+        let ip = crate::agent::block_on_provider(|| async { provider.resolve_ip(&name).await })
+            .context("resolve fresh host ip")?;
+
+        // Register the host def (merged into the config catalog on next load)
+        // and the authoritative capacity spec from the template.
+        let hc = engine_host_config(&name, &ip)?;
+        let row = HostCapacityRow {
+            host: HostId::named(&name),
+            ownership: HostOwnership::Managed,
+            spec: template.spec(),
+            overcommit_cpu_pct: 0, // 0 ⇒ resolved config overcommit applies
+            overcommit_mem_pct: 0,
+            provider: template.provider.trim().to_string(),
+            template: template.size.trim().to_string(),
+            created_at: Some(unix_now()),
+            measured: None,
+            updated_at: unix_now(),
+        };
+        persist_engine_registration(db, &name, &hc, &row, |db, row| db.capacity_put(row))?;
+        Ok(ip)
+    })();
+    let ip = match registration {
+        Ok(ip) => ip,
+        Err(error) => {
+            cool_lane(
+                db,
+                template,
+                &format!("post-create failure: {error:#}"),
+                cfg,
+            );
+            return Err(error);
+        }
+    };
+    // A successful create clears the lane's marker (explicit fail-back).
+    if let Err(error) = clear_lane_marker(db, &template.lane_key()) {
+        tracing::warn!(
+            target: "thegn::placement",
+            lane = %template.lane_key(),
+            %error,
+            "could not clear autoscale lane marker"
+        );
+    }
     thegn_core::msg::info(&format!(
         "placement: provisioned {name} ({}) at {ip}",
         template.lane_key()
@@ -307,9 +419,12 @@ pub(crate) fn scaledown_tick(cfg: &Config) {
     if !cfg.placement.enabled || !a.enabled {
         return;
     }
-    let Ok(db) = Db::open() else { return };
+    let Some((db, rows)) =
+        scaledown_state(Db::open, |db| db.capacity_all(), warn_scaledown_unreadable)
+    else {
+        return;
+    };
     let now = unix_now();
-    let Ok(rows) = db.capacity_all() else { return };
     let mut inputs = Vec::new();
     for row in &rows {
         if row.ownership != HostOwnership::Managed || row.template.is_empty() {
@@ -334,12 +449,73 @@ pub(crate) fn scaledown_tick(cfg: &Config) {
     let victims =
         thegn_core::scheduler::decide_scaledown(&inputs, a.scale_down_idle_secs, a.min_hosts);
     for host in victims {
-        destroy_engine_host(cfg, &db, &host, &rows);
+        destroy_engine_host(&db, &host, &rows);
     }
     reap_unregistered(cfg, &db, &rows);
 }
 
-fn destroy_engine_host(cfg: &Config, db: &Db, host: &HostId, rows: &[HostCapacityRow]) {
+fn scaledown_state(
+    open: impl FnOnce() -> Result<Db>,
+    read_capacity: impl FnOnce(&Db) -> Result<Vec<HostCapacityRow>>,
+    mut warn: impl FnMut(&str, &anyhow::Error),
+) -> Option<(Db, Vec<HostCapacityRow>)> {
+    let db = match open() {
+        Ok(db) => db,
+        Err(error) => {
+            warn("the database could not be opened", &error);
+            return None;
+        }
+    };
+    match read_capacity(&db) {
+        Ok(rows) => Some((db, rows)),
+        Err(error) => {
+            warn("host capacity could not be read", &error);
+            None
+        }
+    }
+}
+
+/// How often a scale-down tick that cannot read its state warns (the tick
+/// itself runs every minute).
+const SCALEDOWN_UNREADABLE_WARN_EVERY: std::time::Duration =
+    std::time::Duration::from_secs(15 * 60);
+
+static SCALEDOWN_UNREADABLE_WARNED: std::sync::Mutex<Option<std::time::Instant>> =
+    std::sync::Mutex::new(None);
+
+/// The rate-limited warning for a scale-down tick that skipped because its
+/// state was unreadable: `Some(text)` when one is due at `now`, recording it
+/// in `last`; `None` inside the quiet interval.
+fn scaledown_unreadable_warning(
+    last: &mut Option<std::time::Instant>,
+    now: std::time::Instant,
+    what: &str,
+    error: &anyhow::Error,
+) -> Option<String> {
+    if last.is_some_and(|at| now.saturating_duration_since(at) < SCALEDOWN_UNREADABLE_WARN_EVERY) {
+        return None;
+    }
+    *last = Some(now);
+    Some(format!(
+        "placement: autoscale scale-down skipped: {what} ({error:#}); idle engine hosts are not scaled down and keep running and billing until this is fixed"
+    ))
+}
+
+fn warn_scaledown_unreadable(what: &str, error: &anyhow::Error) {
+    let text = scaledown_unreadable_warning(
+        &mut SCALEDOWN_UNREADABLE_WARNED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        std::time::Instant::now(),
+        what,
+        error,
+    );
+    if let Some(text) = text {
+        thegn_core::msg::warn(&text);
+    }
+}
+
+fn destroy_engine_host(db: &Db, host: &HostId, rows: &[HostCapacityRow]) {
     let Some(row) = rows.iter().find(|r| &r.host == host) else {
         return;
     };
@@ -351,7 +527,7 @@ fn destroy_engine_host(cfg: &Config, db: &Db, host: &HostId, rows: &[HostCapacit
         size: row.template.clone(),
         ..Default::default()
     };
-    let pc = lane_provider_config(cfg, &template);
+    let pc = lane_provider_config(&template);
     let Some(provider) = crate::provider_factory::vps_provider_for(&pc, name) else {
         report_scale_down_blocked(
             name,
@@ -363,22 +539,71 @@ fn destroy_engine_host(cfg: &Config, db: &Db, host: &HostId, rows: &[HostCapacit
         );
         return;
     };
+    // The victim list was planned from an earlier capacity snapshot. A host
+    // that was replaced or reclassified since then must not inherit that plan.
+    let current = db.capacity_get(host);
+    if !capacity_plan_unchanged(row, current) {
+        report_scale_down_blocked(
+            name,
+            &scale_down_blocked_message(
+                name,
+                &row.provider,
+                "its capacity ownership record changed during this scale-down pass",
+            ),
+        );
+        return;
+    }
     match crate::agent::block_on_provider(|| async {
         use thegn_svc::provider::RemoteProvider;
         provider.destroy(name).await
     }) {
         Ok(()) => {
-            let _ = db.stop_compute_meter(name, unix_now() * 1000); // best-effort: ledger bookkeeping after a successful destroy
-            let _ = db.capacity_delete(host); // best-effort: cache bookkeeping after a successful destroy
-            let _ = db.host_delete(host); // best-effort: cache bookkeeping after a successful destroy
-            rearm_scale_down_report(name);
-            thegn_core::msg::info(&format!("placement: scaled down idle host {name}"));
+            match db.stop_compute_meter(name, thegn_core::util::now_ms()) {
+                Ok(_) => {
+                    // Do not remove the capacity row until final accrual and
+                    // meter stop have committed. If the write fails, the next
+                    // tick still has this row and can retry cleanup.
+                    if let Err(error) = db.capacity_delete(host) {
+                        thegn_core::msg::warn(&format!(
+                            "placement: destroyed host {name}, but could not remove its capacity row: {error:#}"
+                        ));
+                        return;
+                    }
+                    if let Err(error) = db.host_delete(host) {
+                        thegn_core::msg::warn(&format!(
+                            "placement: destroyed host {name}, but could not remove its host definition: {error:#}"
+                        ));
+                    }
+                    rearm_scale_down_report(name);
+                    note_capacity_freed();
+                    thegn_core::msg::info(&format!("placement: scaled down idle host {name}"));
+                }
+                Err(error) => {
+                    report_scale_down_blocked(
+                        name,
+                        &scale_down_blocked_message(
+                            name,
+                            &row.provider,
+                            &format!(
+                                "deletion was confirmed but final cost accounting failed ({error:#})"
+                            ),
+                        ),
+                    );
+                }
+            }
         }
         Err(e) => report_scale_down_blocked(
             name,
             &scale_down_blocked_message(name, &row.provider, &format!("the destroy failed ({e})")),
         ),
     }
+}
+
+fn capacity_plan_unchanged(
+    planned: &HostCapacityRow,
+    current: anyhow::Result<Option<HostCapacityRow>>,
+) -> bool {
+    matches!(current, Ok(Some(ref row)) if row == planned)
 }
 
 fn scale_down_blocked_message(name: &str, provider: &str, why: &str) -> String {
@@ -433,14 +658,13 @@ fn auto_host_name(size: &str, nonce: [u8; 8]) -> String {
 
 #[derive(Debug, PartialEq, Eq)]
 enum AutoOrphan {
-    Reap,
     Quarantine(&'static str),
     Skip,
 }
 
 /// Pure ownership/orphan classification for an old, unregistered `tg-auto-*`
-/// engine host. The exact `tg-ctl` id is the ownership proof; `tg-host` alone
-/// no longer is.
+/// engine host. Labels locate candidates only. Without a readable capacity
+/// ownership record and an exact-object mutation fence, candidates quarantine.
 fn classify_auto_orphan(
     inst: &thegn_svc::vps::VpsInstance,
     ours_ctl: &str,
@@ -458,7 +682,9 @@ fn classify_auto_orphan(
         return AutoOrphan::Skip;
     }
     match thegn_svc::vps::controller::classify_ownership(&inst.labels, ours_ctl, ours_host) {
-        thegn_svc::vps::controller::Ownership::Ours => AutoOrphan::Reap,
+        thegn_svc::vps::controller::Ownership::Ours => AutoOrphan::Quarantine(
+            "matching controller label has no capacity ownership record; reconcile the provider ledger before cleanup",
+        ),
         thegn_svc::vps::controller::Ownership::LegacyHost => AutoOrphan::Quarantine(
             "legacy tg-host label without a controller id; ownership is ambiguous",
         ),
@@ -467,9 +693,32 @@ fn classify_auto_orphan(
     }
 }
 
-/// Destroy `tg-auto-*` instances that exist at the vendor but have no
-/// capacity row and are older than the orphan threshold (a crash between
-/// create and register). Only an exact `tg-ctl` match authorizes destruction.
+/// One VPS lane per provider: listing a vendor account returns every instance
+/// in it, whatever size the lane names, so two lanes on one provider (e.g.
+/// `hetzner/cx22` and `hetzner/cx32`) would list and classify the same
+/// orphans twice. Keeps the first lane for each trimmed provider name.
+fn reaper_lanes(managed: &[ManagedTemplate]) -> Vec<&ManagedTemplate> {
+    let mut seen = std::collections::BTreeSet::new();
+    managed
+        .iter()
+        .filter(|t| {
+            let Some(identity) = canonical_vps_provider(&t.provider) else {
+                return false;
+            };
+            seen.insert(identity.to_string())
+        })
+        .collect()
+}
+
+fn canonical_vps_provider(provider: &str) -> Option<&'static str> {
+    match thegn_svc::vps::VpsKind::parse(provider.trim())? {
+        thegn_svc::vps::VpsKind::Hetzner => Some("hetzner"),
+        thegn_svc::vps::VpsKind::DigitalOcean => Some("digitalocean"),
+    }
+}
+
+/// Quarantine old `tg-auto-*` candidates without a capacity row. Labels
+/// locate candidates only; they do not authorize a provider mutation.
 fn reap_unregistered(cfg: &Config, _db: &Db, rows: &[HostCapacityRow]) {
     let ours_ctl = match thegn_svc::vps::controller::controller_id() {
         Ok(id) => id,
@@ -482,18 +731,43 @@ fn reap_unregistered(cfg: &Config, _db: &Db, rows: &[HostCapacityRow]) {
     };
     let now = unix_now();
     let ours = thegn_svc::vps::host_label();
-    for t in &cfg.placement.autoscale.managed {
-        if !thegn_core::config::vps_provider_kind(&t.provider) {
-            continue;
+    for t in reaper_lanes(&cfg.placement.autoscale.managed) {
+        let mut pc = lane_provider_config(t);
+        if let Some(provider) = canonical_vps_provider(&t.provider) {
+            pc.provider = provider.to_string();
         }
-        let pc = lane_provider_config(cfg, t);
         let Some(provider) = crate::provider_factory::vps_provider_for(&pc, "reap-probe") else {
+            thegn_core::msg::warn(&format!(
+                "placement: autoscale orphan scan for {}/{} skipped: provider credentials or managed identity unavailable; no candidates changed",
+                t.provider, t.size
+            ));
             continue;
         };
-        let Ok(instances) =
-            crate::agent::block_on_provider(|| async { provider.list_detailed_priority().await })
-        else {
-            continue;
+        let instances = match crate::agent::block_on_provider(|| async {
+            Ok(provider.list_detailed_inventory(true).await)
+        }) {
+            Ok(thegn_svc::vps::Inventory::Complete(instances)) => instances,
+            Ok(thegn_svc::vps::Inventory::Partial { reason, .. }) => {
+                thegn_core::msg::warn(&format!(
+                    "placement: autoscale orphan scan for {}/{} incomplete ({reason}); no candidates changed",
+                    t.provider, t.size
+                ));
+                continue;
+            }
+            Ok(thegn_svc::vps::Inventory::Unknown(reason)) => {
+                thegn_core::msg::warn(&format!(
+                    "placement: autoscale orphan scan for {}/{} unavailable ({reason}); no candidates changed",
+                    t.provider, t.size
+                ));
+                continue;
+            }
+            Ok(thegn_svc::vps::Inventory::UnknownError(error)) | Err(error) => {
+                thegn_core::msg::warn(&format!(
+                    "placement: autoscale orphan scan for {}/{} failed ({error:#}); no candidates changed",
+                    t.provider, t.size
+                ));
+                continue;
+            }
         };
         for inst in instances {
             match classify_auto_orphan(&inst, &ours_ctl, &ours, rows, now) {
@@ -502,46 +776,80 @@ fn reap_unregistered(cfg: &Config, _db: &Db, rows: &[HostCapacityRow]) {
                     "placement: quarantined unregistered engine host {}: {reason}; not destroyed",
                     inst.name
                 )),
-                AutoOrphan::Reap => {
-                    let name = inst.name.clone();
-                    match crate::agent::block_on_provider(|| async {
-                        use thegn_svc::provider::RemoteProvider;
-                        provider.destroy(&name).await
-                    }) {
-                        Ok(()) => thegn_core::msg::warn(&format!(
-                            "placement: reaped unregistered engine host {name} (crashed create?)"
-                        )),
-                        Err(error) => thegn_core::msg::warn(&format!(
-                            "placement: destroy of unregistered engine host {name} failed: {error:#}; will retry next scan"
-                        )),
-                    }
-                }
             }
         }
     }
 }
 
-/// Queue registry: worktrees whose placement queued (no capacity). The
-/// maintainer tick re-notifies when capacity frees; the actual re-place runs
-/// on the worktree's next materialize.
-static QUEUED: std::sync::LazyLock<std::sync::Mutex<std::collections::BTreeSet<String>>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::BTreeSet::new()));
+/// Queue registry: worktrees whose placement queued (no capacity), each with
+/// the capacity epoch it queued at. The maintainer tick re-notifies once
+/// capacity frees; the actual re-place runs on the worktree's next
+/// materialize.
+static QUEUED: std::sync::LazyLock<std::sync::Mutex<std::collections::BTreeMap<String, u64>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::BTreeMap::new()));
+
+/// Bumped each time this process sees capacity free up (see
+/// `note_capacity_freed`).
+static CAPACITY_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Record that a queued placement could now succeed: a tenancy was released,
+/// an engine host was scaled down (freeing an autoscale slot and its budget),
+/// or a lane's failure marker cleared on a successful create. Only events seen
+/// by this process count; a lane whose cooldown simply expires, or a release
+/// made by another process, is picked up on the worktree's next re-open.
+pub(crate) fn note_capacity_freed() {
+    CAPACITY_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Release a tenancy and notify queued worktrees only when a live row changed.
+pub(crate) fn release_tenancy(db: &Db, sandbox: &str, now: i64) -> Result<bool> {
+    let released = db.tenancy_release(sandbox, now)?;
+    if released {
+        note_capacity_freed();
+    }
+    Ok(released)
+}
+
+pub(crate) fn release_tenancy_if_matches(db: &Db, observed: &TenancyRow, now: i64) -> Result<bool> {
+    let released = db.tenancy_release_if_matches(observed, now)?;
+    if released {
+        note_capacity_freed();
+    }
+    Ok(released)
+}
 
 pub(crate) fn queue_worktree(worktree: &str) {
+    let epoch = CAPACITY_EPOCH.load(std::sync::atomic::Ordering::SeqCst);
     QUEUED
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(worktree.to_string());
+        .insert(worktree.to_string(), epoch);
 }
 
-/// Drain queued worktrees whose placement could now succeed (a host freed or
-/// a lane cooled back in): surface a retry hint. Returns the notified set.
+/// Remove a queued placement after it succeeds or its worktree is deleted.
+pub(crate) fn forget_queued_worktree(worktree: &str) {
+    QUEUED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(worktree);
+}
+
+/// Drain the queued worktrees whose placement could now succeed: those queued
+/// before the latest `note_capacity_freed`. Worktrees queued since stay
+/// queued. Returns the notified set.
 pub(crate) fn nudge_queued() -> Vec<String> {
+    let epoch = CAPACITY_EPOCH.load(std::sync::atomic::Ordering::SeqCst);
     let mut q = QUEUED
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let drained: Vec<String> = q.iter().cloned().collect();
-    q.clear();
+    let drained: Vec<String> = q
+        .iter()
+        .filter(|(_, queued_at)| **queued_at < epoch)
+        .map(|(worktree, _)| worktree.clone())
+        .collect();
+    for worktree in &drained {
+        q.remove(worktree);
+    }
     drained
 }
 
@@ -550,20 +858,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn lane_config_carries_size_region_and_global_cap() {
-        let mut cfg = Config::default();
-        cfg.placement.autoscale.max_hosts = 5;
+    fn lane_config_uses_provider_default_cap() {
         let t = ManagedTemplate {
             provider: "hetzner".into(),
             region: "fsn1".into(),
             size: "cx32".into(),
             ..Default::default()
         };
-        let pc = lane_provider_config(&cfg, &t);
+        let pc = lane_provider_config(&t);
         assert_eq!(pc.provider, "hetzner");
         assert_eq!(pc.region, "fsn1");
         assert_eq!(pc.size, "cx32");
-        assert_eq!(pc.max_instances, 5);
+        assert_eq!(pc.max_instances, 0, "zero selects the provider default cap");
+    }
+
+    #[test]
+    fn only_explicit_provider_cap_refusal_is_definitive() {
+        assert!(is_definitive_provider_cap_refusal(&anyhow::anyhow!(
+            "vps: 1 managed instances already exist (max_instances = 1); destroy one"
+        )));
+        assert!(!is_definitive_provider_cap_refusal(&anyhow::anyhow!(
+            "vps: request timed out after submission"
+        )));
     }
 
     #[test]
@@ -669,17 +985,18 @@ mod tests {
             AutoOrphan::Skip,
             "a different controller label decides ownership alone"
         );
-        // Same shape but with our exact controller identity ⇒ reapable orphan.
+        // A matching controller label locates it, but cannot authorize a
+        // destroy without a readable fenced ownership record.
         let ours = auto_inst(
             "tg-auto-cx32-abc123",
             Some("other-host-xyz"),
             Some(&"a".repeat(32)),
             1_000_000,
         );
-        assert_eq!(
+        assert!(matches!(
             classify_auto_orphan(&ours, &"a".repeat(32), "our-host-abc", &rows, now),
-            AutoOrphan::Reap
-        );
+            AutoOrphan::Quarantine(_)
+        ));
     }
 
     #[test]
@@ -750,10 +1067,10 @@ mod tests {
             Some(&ours_ctl),
             1_000_000,
         );
-        assert_eq!(
+        assert!(matches!(
             classify_auto_orphan(&ours, &ours_ctl, "our-host-abc", &rows, now),
-            AutoOrphan::Reap
-        );
+            AutoOrphan::Quarantine(_)
+        ));
         let foreign_ctl = "b".repeat(32);
         let foreign = auto_inst(
             "tg-auto-cx32-0000000000000002",
@@ -967,13 +1284,290 @@ mod tests {
     }
 
     #[test]
-    fn queue_registry_round_trip() {
+    fn scale_down_stale_capacity_plan_is_rejected() {
+        let planned = managed_row("tg-auto-small-0000000000000000", 10);
+        assert!(capacity_plan_unchanged(&planned, Ok(Some(planned.clone()))));
+
+        let mut replaced = planned.clone();
+        replaced.updated_at += 1;
+        assert!(!capacity_plan_unchanged(&planned, Ok(Some(replaced))));
+        assert!(!capacity_plan_unchanged(&planned, Ok(None)));
+        assert!(!capacity_plan_unchanged(
+            &planned,
+            Err(anyhow::anyhow!("db unavailable"))
+        ));
+    }
+
+    #[test]
+    fn queue_nudges_only_worktrees_queued_before_capacity_freed() {
+        use thegn_core::capacity::ResourceReq;
+        use thegn_core::store::{PlacementStore, TenancyMode, TenancyRow, TenancyState};
+        // One test owns the process-wide queue + epoch so parallel tests
+        // cannot race each other's assertions.
+        let _ = nudge_queued();
+        let db = Db::open_memory().expect("in-memory database");
         queue_worktree("/wt/q1");
         queue_worktree("/wt/q2");
         queue_worktree("/wt/q1");
+        assert!(
+            nudge_queued().is_empty(),
+            "nothing freed since queueing: no 'capacity may have freed' hint"
+        );
+        assert!(!release_tenancy(&db, "missing", 2).unwrap());
+        assert!(!clear_lane_marker(&db, "tpl:hetzner/missing").unwrap());
+        assert!(
+            nudge_queued().is_empty(),
+            "missing state does not advance capacity"
+        );
+        db.tenancy_force(
+            &TenancyRow {
+                sandbox: "live".into(),
+                host: HostId::named("host-a"),
+                worktree: "/wt/live".into(),
+                zone: String::new(),
+                mode: TenancyMode::Packed,
+                req: ResourceReq::default(),
+                state: TenancyState::Active,
+                reserved_at: 1,
+                activated_at: Some(1),
+                released_at: None,
+            },
+            1,
+        )
+        .unwrap();
+        assert!(release_tenancy(&db, "live", 2).unwrap());
+        assert!(
+            !release_tenancy(&db, "live", 3).unwrap(),
+            "already released is a no-op"
+        );
+        queue_worktree("/wt/q3"); // queued after the release
         let drained = nudge_queued();
-        assert!(drained.contains(&"/wt/q1".to_string()));
-        assert_eq!(drained.len(), 2);
+        assert_eq!(drained, vec!["/wt/q1".to_string(), "/wt/q2".to_string()]);
+        assert!(nudge_queued().is_empty(), "q3 waits for the next release");
+        db.health_mark(&HealthMarker {
+            key: "tpl:hetzner/cx22".into(),
+            kind: "create_failure".into(),
+            reason: "test marker".into(),
+            since_ms: 1,
+            retry_at_ms: 10,
+            consecutive: 1,
+        })
+        .unwrap();
+        assert!(clear_lane_marker(&db, "tpl:hetzner/cx22").unwrap());
+        assert_eq!(nudge_queued(), vec!["/wt/q3".to_string()]);
+        // A worktree can succeed on a manual re-open while it is waiting in
+        // the queue; a later unrelated capacity event must not hint it again.
+        queue_worktree("/wt/manual-retry");
+        forget_queued_worktree("/wt/manual-retry");
+        queue_worktree("/wt/deleted");
+        forget_queued_worktree("/wt/deleted");
+        db.health_mark(&HealthMarker {
+            key: "tpl:hetzner/cx23".into(),
+            kind: "create_failure".into(),
+            reason: "test marker".into(),
+            since_ms: 1,
+            retry_at_ms: 10,
+            consecutive: 1,
+        })
+        .unwrap();
+        assert!(clear_lane_marker(&db, "tpl:hetzner/cx23").unwrap());
+        assert!(
+            nudge_queued().is_empty(),
+            "a successful manual retry is removed before the next capacity event"
+        );
         assert!(nudge_queued().is_empty());
+    }
+
+    fn engine_def() -> HostConfig {
+        engine_host_config("tg-auto-cx22-0000000000000009", "203.0.113.9").unwrap()
+    }
+
+    #[test]
+    fn failed_capacity_write_removes_the_engine_host_def() {
+        let _state = crate::testenv::IsolatedState::new();
+        let db = Db::open_memory().unwrap();
+        let name = "tg-auto-cx22-0000000000000009";
+        let row = managed_row(name, 1_000);
+
+        let error = persist_engine_registration(&db, name, &engine_def(), &row, |_, _| {
+            Err(anyhow!("disk full"))
+        })
+        .unwrap_err();
+
+        assert!(format!("{error:#}").contains("disk full"), "{error:#}");
+        assert!(
+            db_host_def(&db, name).unwrap().is_none(),
+            "a failed registration must not leave a host def behind"
+        );
+        assert!(db.capacity_get(&HostId::named(name)).unwrap().is_none());
+    }
+
+    #[test]
+    fn successful_registration_keeps_def_and_capacity() {
+        let _state = crate::testenv::IsolatedState::new();
+        let db = Db::open_memory().unwrap();
+        let name = "tg-auto-cx22-0000000000000009";
+        let row = managed_row(name, 1_000);
+
+        persist_engine_registration(&db, name, &engine_def(), &row, |db, row| {
+            db.capacity_put(row)
+        })
+        .unwrap();
+
+        assert!(db_host_def(&db, name).unwrap().is_some());
+        assert!(db.capacity_get(&HostId::named(name)).unwrap().is_some());
+    }
+
+    #[test]
+    fn reaped_orphan_forgets_its_host_def() {
+        let _state = crate::testenv::IsolatedState::new();
+        let db = Db::open_memory().unwrap();
+        let name = "tg-auto-cx22-0000000000000009";
+        db.put_host_def(name, &engine_def(), 1).unwrap();
+
+        forget_engine_host_def(&db, name);
+
+        assert!(db_host_def(&db, name).unwrap().is_none());
+    }
+
+    #[test]
+    fn orphan_cleanup_only_removes_the_matching_engine_authority() {
+        use thegn_core::config_env_tables::EnvSshConfig;
+        let _state = crate::testenv::IsolatedState::new();
+        let db = Db::open_memory().expect("in-memory database");
+        let name = "tg-auto-cx22-0000000000000009";
+        let expected = engine_host_config(name, "203.0.113.9").unwrap();
+        db.put_host_def(name, &expected, 1).unwrap();
+        assert!(forget_engine_host_def_if_matches(&db, name, &expected).unwrap());
+        assert!(db_host_def(&db, name).unwrap().is_none());
+
+        let independent = HostConfig {
+            ssh: EnvSshConfig {
+                host: "root@198.51.100.44".into(),
+                ..Default::default()
+            },
+            ..HostConfig::default()
+        };
+        db.put_host_def(name, &independent, 2).unwrap();
+        assert!(!forget_engine_host_def_if_matches(&db, name, &expected).unwrap());
+        assert!(db_host_def(&db, name).unwrap().is_some());
+    }
+
+    #[test]
+    fn reaper_cleanup_failure_keeps_vendor_instance_for_retry() {
+        let _state = crate::testenv::IsolatedState::new();
+        let db = Db::open_memory().expect("in-memory database");
+        let name = "tg-auto-cx22-0000000000000010";
+        let expected = engine_host_config(name, "203.0.113.10").unwrap();
+        db.put_host_def(name, &expected, 1).unwrap();
+        let mut destroyed = false;
+
+        let result = destroy_orphan_and_cleanup(
+            name,
+            || Err(anyhow!("database is locked")),
+            || {
+                destroyed = true;
+                Ok(())
+            },
+        );
+        assert!(
+            !destroyed,
+            "the reaper preserves the vendor record when cleanup fails"
+        );
+        assert!(result.is_err());
+        assert!(db_host_def(&db, name).unwrap().is_some());
+
+        destroy_orphan_and_cleanup(
+            name,
+            || forget_engine_host_def_if_matches(&db, name, &expected).map(|_| ()),
+            || {
+                destroyed = true;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(
+            destroyed,
+            "the reaper destroys only after local cleanup succeeds"
+        );
+        assert!(db_host_def(&db, name).unwrap().is_none());
+    }
+
+    #[test]
+    fn reaper_lists_each_provider_account_once() {
+        let lane = |provider: &str, size: &str| ManagedTemplate {
+            provider: provider.into(),
+            size: size.into(),
+            ..Default::default()
+        };
+        let managed = vec![
+            lane("hetzner", "cx22"),
+            lane(" HETZNER ", "cx32"),
+            lane("hetzner", "cx42"),
+            lane("sprites", "big"),
+            lane("digitalocean", "s-1vcpu-1gb"),
+        ];
+
+        let lanes: Vec<(String, String)> = reaper_lanes(&managed)
+            .into_iter()
+            .map(|t| (t.provider.clone(), t.size.clone()))
+            .collect();
+
+        assert_eq!(
+            lanes,
+            vec![
+                ("hetzner".to_string(), "cx22".to_string()),
+                ("digitalocean".to_string(), "s-1vcpu-1gb".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn unreadable_scaledown_state_warns_with_the_error_then_rate_limits() {
+        let mut last = None;
+        let start = std::time::Instant::now();
+        let error = anyhow!("database is locked");
+
+        let first = scaledown_unreadable_warning(
+            &mut last,
+            start,
+            "host capacity could not be read",
+            &error,
+        )
+        .expect("first failure warns");
+        assert!(first.contains("database is locked"), "{first}");
+        assert!(first.contains("host capacity could not be read"), "{first}");
+        assert!(first.contains("keep running and billing"), "{first}");
+
+        let soon = start + std::time::Duration::from_secs(60);
+        assert!(
+            scaledown_unreadable_warning(&mut last, soon, "x", &error).is_none(),
+            "the next minute's tick stays quiet"
+        );
+        let later = start + SCALEDOWN_UNREADABLE_WARN_EVERY;
+        assert!(scaledown_unreadable_warning(&mut last, later, "x", &error).is_some());
+    }
+
+    #[test]
+    fn scaledown_preflight_warns_on_open_and_capacity_read_errors() {
+        let mut warnings = Vec::new();
+        let opened = scaledown_state(
+            || Err(anyhow!("database open denied")),
+            |_| Ok(Vec::new()),
+            |what, error| warnings.push(format!("{what}: {error:#}")),
+        );
+        assert!(opened.is_none());
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("database open denied"));
+
+        let db = Db::open_memory().expect("in-memory database");
+        let read = scaledown_state(
+            || Ok(db),
+            |_| Err(anyhow!("capacity read denied")),
+            |what, error| warnings.push(format!("{what}: {error:#}")),
+        );
+        assert!(read.is_none());
+        assert_eq!(warnings.len(), 2);
+        assert!(warnings[1].contains("capacity read denied"));
     }
 }

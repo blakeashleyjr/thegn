@@ -6,7 +6,6 @@ use crate::issue::{AgentDispatch, DispatchNote};
 use std::collections::HashMap;
 use std::fmt;
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthChar;
 use unicode_width::UnicodeWidthStr;
 
 // --- text validation --------------------------------------------------------
@@ -85,16 +84,30 @@ pub fn display_cell(s: &str) -> String {
     crate::terminal_text::display_text(s).into_owned()
 }
 
-/// Escape control and Unicode format characters in a compact JSON document
-/// produced by serde_json. The returned document parses to the same value;
-/// terminal-sensitive characters are represented with lowercase `\u` escapes
-/// so they are never sent raw to a terminal.
+/// Escape control and Unicode format characters inside the strings of a JSON
+/// document produced by serde_json (compact or pretty). The returned document
+/// parses to the same value; terminal-sensitive characters are represented
+/// with lowercase `\u` escapes so they are never sent raw to a terminal, while
+/// the layout whitespace between tokens is kept.
 pub fn json_terminal_safe(json: &str) -> std::borrow::Cow<'_, str> {
     let mut output = None::<String>;
     let mut copied_until = 0;
+    let mut in_string = false;
+    let mut after_backslash = false;
 
     for (byte_index, c) in json.char_indices() {
-        if crate::terminal_text::is_terminal_sensitive(c) {
+        if in_string {
+            if after_backslash {
+                after_backslash = false;
+            } else if c == '\\' {
+                after_backslash = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+        } else if c == '"' {
+            in_string = true;
+        }
+        if in_string && crate::terminal_text::is_terminal_sensitive(c) {
             let escaped =
                 output.get_or_insert_with(|| String::with_capacity(json.len().saturating_add(16)));
             escaped.push_str(&json[copied_until..byte_index]);
@@ -125,39 +138,17 @@ pub fn json_terminal_safe(json: &str) -> std::borrow::Cow<'_, str> {
 /// Render untrusted text into a terminal cell with a fixed display width.
 /// Controls and format characters are replaced, leading zero-width characters
 /// are dropped, and truncation reserves one column for an ellipsis.
+/// Grapheme clusters are measured and kept whole (a ZWJ emoji sequence is
+/// the width the terminal draws, not the sum of its parts), and the output is
+/// byte-bounded so an unbounded zero-width run cannot inflate a cell.
 pub fn display_fit(s: &str, cells: usize) -> String {
     if cells == 0 {
         return String::new();
     }
-
-    let safe = display_cell(s);
-    let mut output = String::new();
-    let mut width = 0;
-    let mut truncated = false;
-
-    for c in safe.chars() {
-        let char_width = UnicodeWidthChar::width(c).unwrap_or(0);
-        if output.is_empty() && char_width == 0 {
-            continue;
-        }
-        if width + char_width > cells {
-            truncated = true;
-            break;
-        }
-        output.push(c);
-        width += char_width;
-    }
-
-    if truncated {
-        while width + 1 > cells
-            && let Some(last) = output.pop()
-        {
-            width -= UnicodeWidthChar::width(last).unwrap_or(0);
-        }
-        output.push('…');
-        width += 1;
-    }
-    output.push_str(&" ".repeat(cells - width));
+    let clipped = display_clip_meta(s, cells);
+    let mut output = clipped.text;
+    let shown_cells = UnicodeWidthStr::width(output.as_str());
+    output.push_str(&" ".repeat(cells.saturating_sub(shown_cells)));
     output
 }
 
@@ -257,6 +248,8 @@ impl fmt::Display for ReportError {
     }
 }
 
+impl std::error::Error for ReportError {}
+
 /// A progress note that cannot be stored.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NoteError {
@@ -272,6 +265,8 @@ impl fmt::Display for NoteError {
         }
     }
 }
+
+impl std::error::Error for NoteError {}
 
 /// Encode hostile characters visibly, then trim and validate a multiline
 /// report. LF is preserved, CRLF is normalized, tabs become spaces, a trailing
@@ -386,7 +381,11 @@ impl fmt::Display for Verdict {
 ///
 /// Workers are told to lead with the verdict and overwhelmingly do, but the
 /// shapes vary in practice — `PASS`, `PASS (ready for the merge queue)`,
-/// `verdict: done`, `done; commits: …`, `REVISE; …`. Only the FIRST line is
+/// `verdict: done`, `done; commits: …`, `REVISE; …`, `PASSED`, `**PASS**`,
+/// `Verdict - PASS`. Leading markdown emphasis (`*`, `_`, `` ` ``) and a
+/// `verdict` lead-in separated by `:` or a dash are ignored; the
+/// accepted tokens are `pass`, `passed`, `approved`, `done`, `complete`,
+/// `revise`, `fail`, `failed` and `blocked`. Only the FIRST line is
 /// considered, and only its leading token: a report body that merely discusses
 /// a failure ("no remaining blocking defect was found") must never read as one.
 pub fn verdict_of(report: Option<&str>) -> Verdict {
@@ -397,21 +396,36 @@ pub fn verdict_of(report: Option<&str>) -> Verdict {
     else {
         return Verdict::None;
     };
-    // Strip a `verdict:` lead-in, then take the first word, unpunctuated.
-    let line = line.trim();
-    let rest = line
-        .strip_prefix("verdict:")
-        .or_else(|| line.strip_prefix("Verdict:"))
-        .or_else(|| line.strip_prefix("VERDICT:"))
-        .unwrap_or(line)
-        .trim_start();
+    // Strip markdown emphasis and a `verdict` lead-in (`verdict:`,
+    // `Verdict - `, `**Verdict:**`), then take the first word, unpunctuated.
+    const EMPHASIS: &[char] = &['*', '_', '`'];
+    let line = line.trim().trim_start_matches(EMPHASIS);
+    let rest = match line.get(..7) {
+        Some(head) if head.eq_ignore_ascii_case("verdict") => {
+            let after = &line[7..];
+            let after_label = after.trim_start_matches(EMPHASIS).trim_start();
+            let delimiter = after_label
+                .chars()
+                .next()
+                .filter(|c| matches!(c, ':' | '-' | '–' | '—'));
+            if delimiter.is_some() {
+                after_label[delimiter.map_or(0, char::len_utf8)..].trim_start()
+            } else {
+                // `verdicts`/`verdicted` and prose such as `Verdict passed`
+                // are not labels: whitespace alone is not a delimiter.
+                line
+            }
+        }
+        _ => line,
+    };
+    let rest = rest.trim_start_matches(EMPHASIS).trim_start();
     let token: String = rest
         .chars()
         .take_while(|c| c.is_alphabetic())
         .collect::<String>()
         .to_ascii_lowercase();
     match token.as_str() {
-        "pass" | "approved" | "done" | "complete" => Verdict::Pass,
+        "pass" | "passed" | "approved" | "done" | "complete" => Verdict::Pass,
         "revise" => Verdict::Revise,
         "fail" | "failed" => Verdict::Fail,
         "blocked" => Verdict::Blocked,
@@ -485,21 +499,37 @@ fn meaningful_gate_citation(cited: &str) -> bool {
     let lower = cited.to_ascii_lowercase();
     // The documented wire shape separates the command from a machine-shaped
     // result. Free prose containing a positive word ("trust me, passed") is
-    // not evidence: there is no command/result boundary to audit.
-    let Some((command, result)) = lower
-        .rsplit_once(" -- ")
-        .or_else(|| lower.rsplit_once(" — "))
-    else {
+    // not evidence: there is no command/result boundary to audit. The result
+    // follows the LAST separator of either spelling, so a command that itself
+    // contains ` -- ` (passing runner args) still splits at its result.
+    let separators = [" -- ", " — "];
+    let mut split = Vec::new();
+    for sep in separators {
+        for (at, _) in lower.match_indices(sep) {
+            split.push((at, sep.len()));
+        }
+    }
+    split.sort_unstable_by_key(|(at, _)| *at);
+    let Some(&(last_separator, last_separator_len)) = split.last() else {
         return false;
     };
+    // A later successful-looking suffix cannot erase a failure explicitly
+    // recorded after an earlier command/result boundary.
+    if split.iter().enumerate().any(|(i, (at, separator_len))| {
+        let Some((next_at, _)) = split.get(i + 1) else {
+            return false;
+        };
+        is_explicit_gate_failure(&lower[*at + *separator_len..*next_at])
+    }) {
+        return false;
+    }
+    let command = &lower[..last_separator];
+    let result = &lower[last_separator + last_separator_len..];
     if command.trim().is_empty() {
         return false;
     }
     let result = result.trim();
-    if ["not run", "did not run", "failed", "failure", " red"]
-        .iter()
-        .any(|bad| result.contains(bad))
-    {
+    if is_explicit_gate_failure(result) {
         return false;
     }
     let command_words: Vec<_> = command
@@ -549,6 +579,12 @@ fn meaningful_gate_citation(cited: &str) -> bool {
             .and_then(|n| n.trim().parse::<u64>().ok())
             .is_some()
     })
+}
+
+fn is_explicit_gate_failure(result: &str) -> bool {
+    ["not run", "did not run", "failed", "failure", " red"]
+        .iter()
+        .any(|bad| result.contains(bad))
 }
 
 /// A report claiming PASS while citing no gate result.
@@ -757,7 +793,7 @@ mod tests {
         assert!(
             encoded
                 .chars()
-                .all(|c| !(c.is_control() && c != '\n') && !is_format_control(c))
+                .all(|c| !(is_format_control(c) || c.is_control() && c != '\n'))
         );
     }
 
@@ -801,6 +837,13 @@ mod tests {
     }
 
     #[test]
+    fn display_fit_pads_based_on_the_whole_rendered_width() {
+        let shown = display_fit("لا", 6);
+        assert_eq!(UnicodeWidthStr::width(shown.as_str()), 6);
+        assert!(shown.starts_with("لا"));
+    }
+
+    #[test]
     fn display_fit_truncates_to_the_requested_display_width() {
         let shown = display_fit("abcdefgh", 5);
         assert_eq!(shown, "abcd…");
@@ -825,6 +868,34 @@ mod tests {
         assert!(!shown.contains('\x1b'));
         assert!(!shown.contains('\x07'));
         assert!(!shown.contains('\u{202e}'));
+    }
+
+    #[test]
+    fn display_fit_measures_a_zwj_sequence_as_the_terminal_draws_it() {
+        // Regression: a char-by-char sum counted the family emoji as 8 cells
+        // while it renders as 2, so the cell came out 6 columns short.
+        let family = "👩‍👩‍👧‍👦";
+        let shown = display_fit(family, 6);
+        assert_eq!(
+            UnicodeWidthStr::width(shown.as_str()),
+            6,
+            "{shown:?} must fill exactly 6 cells"
+        );
+        assert!(shown.starts_with(family), "{shown:?}");
+        assert!(
+            !shown.contains('…'),
+            "a 2-cell cluster fits in 6: {shown:?}"
+        );
+    }
+
+    #[test]
+    fn display_fit_is_byte_bounded_on_an_unbounded_zero_width_run() {
+        // Regression: zero-width combining marks were copied without limit,
+        // so a 16-cell column could carry megabytes.
+        let hostile = format!("a{}", "\u{301}".repeat(1_048_576));
+        let shown = display_fit(&hostile, 16);
+        assert!(shown.len() <= 16 * 16 + 16, "len {}", shown.len());
+        assert_eq!(UnicodeWidthStr::width(shown.as_str()), 16);
     }
 
     #[test]
@@ -1015,6 +1086,30 @@ mod tests {
     }
 
     #[test]
+    fn verdict_accepts_passed_emphasis_and_dashed_lead_ins() {
+        for (report, want) in [
+            ("PASSED", Verdict::Pass),
+            ("**PASS**", Verdict::Pass),
+            ("**PASS** — gate green", Verdict::Pass),
+            ("Verdict - PASS", Verdict::Pass),
+            ("**Verdict:** PASS", Verdict::Pass),
+            ("**Verdict**: PASS", Verdict::Pass),
+            ("Verdict : PASS", Verdict::Pass),
+            ("Verdict passed to the Lead for review", Verdict::None),
+            ("verdict: **FAIL**", Verdict::Fail),
+            ("_BLOCKED_ on credentials", Verdict::Blocked),
+            // A word that merely starts with `verdict` is not a lead-in.
+            ("verdicts pending", Verdict::None),
+        ] {
+            assert_eq!(verdict_of(Some(report)), want, "report: {report:?}");
+        }
+        // The point of reading these: an emphasised PASS without a gate line
+        // is flagged instead of silently skipped.
+        assert!(pass_without_gate_evidence("**PASS**\nlooks good"));
+        assert!(pass_without_gate_evidence("PASSED"));
+    }
+
+    #[test]
     fn verdict_only_reads_the_opening_token() {
         // The dangerous direction: prose that MENTIONS a failure must not be
         // read as one. This body is from a real PASS verdict.
@@ -1115,6 +1210,30 @@ mod tests {
         ));
         assert!(!pass_without_gate_evidence(
             "PASS\ngate: just ci — exit 0\n"
+        ));
+    }
+
+    #[test]
+    fn gate_result_follows_the_last_separator_of_either_spelling() {
+        // Regression: ` -- ` was always preferred over ` — `, so a command
+        // carrying runner args (`cargo test -- --nocapture`) split at the
+        // args and a genuine em-dash result was rejected.
+        let cited = "cargo test -- --nocapture — 12 passed, 1 skipped";
+        assert_eq!(
+            gate_evidence(&format!("PASS\ngate: {cited}\n")).map(|g| g.cited),
+            Some(cited.to_string())
+        );
+        assert!(!pass_without_gate_evidence(
+            "PASS\ngate: cargo nextest run — --no-fail-fast -- 5 passed\n"
+        ));
+        // A failure after the last separator is still a failure.
+        assert!(pass_without_gate_evidence(
+            "PASS\ngate: cargo test -- 5 passed — failed\n"
+        ));
+        // Regression: an explicit failure after a runner-argument separator
+        // remains a failure even when a later separator introduces a success.
+        assert!(pass_without_gate_evidence(
+            "PASS\ngate: just ci -- exit 1 (gate failed) — 12 passed\n"
         ));
     }
 

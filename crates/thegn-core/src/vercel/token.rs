@@ -85,6 +85,8 @@ pub fn describe(kind: TokenKind, now_s: i64) -> String {
             let left = exp.saturating_sub(now_s);
             if left <= 0 {
                 "OIDC, expired".to_string()
+            } else if left < 60 {
+                "OIDC, expires in under 1m".to_string()
             } else if left >= 3600 {
                 format!("OIDC, expires in {}h", left / 3600)
             } else {
@@ -178,6 +180,9 @@ mod tests {
         let k = |e| TokenKind::Oidc { exp_s: e };
         assert_eq!(describe(k(Some(3 * 3600 + 5)), 0), "OIDC, expires in 3h");
         assert_eq!(describe(k(Some(600)), 0), "OIDC, expires in 10m");
+        assert_eq!(describe(k(Some(1)), 0), "OIDC, expires in under 1m");
+        assert_eq!(describe(k(Some(59)), 0), "OIDC, expires in under 1m");
+        assert_eq!(describe(k(Some(60)), 0), "OIDC, expires in 1m");
         assert_eq!(describe(k(Some(5)), 10), "OIDC, expired");
         assert_eq!(describe(k(None), 0), "OIDC, expiry unknown");
         assert_eq!(describe(k(Some(i64::MIN)), 1), "OIDC, expired");

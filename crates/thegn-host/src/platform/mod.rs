@@ -13,15 +13,38 @@
 //!   `killpg`) and a kill-on-close Job Object on Windows — there, dropping the
 //!   last [`GroupHandle`] also reaps the tree (orphan hygiene beyond pgids).
 
+mod gate_socket;
+pub(crate) use gate_socket::{SocketScan, scan_for_socket};
+
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
 pub use unix::*;
 
+mod tcp_socket;
+pub(crate) use tcp_socket::configure_tcp_stream;
+
+#[cfg(all(test, unix))]
+#[path = "forward_bridge_tests.rs"]
+mod forward_bridge_tests;
+
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
 pub use windows::*;
+
+/// Whether this host can read the unified macOS log stream used for Seatbelt
+/// violations. Keep the OS selection here so daemon call sites stay portable.
+pub(crate) const fn seatbelt_log_supported() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        true
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "../lead/netbridge.rs"]
@@ -49,6 +72,10 @@ pub(crate) fn symlink_dir_for_test(
 ) -> std::io::Result<()> {
     std::os::unix::fs::symlink(target, link)
 }
+
+#[cfg(all(test, unix))]
+#[path = "nav_tests.rs"]
+mod nav_tests;
 
 #[cfg(all(test, windows))]
 pub(crate) fn symlink_dir_for_test(
@@ -82,6 +109,37 @@ pub(crate) fn terminal_input_error_is_lost(error: &std::io::Error) -> bool {
     #[cfg(not(any(unix, windows)))]
     {
         error.kind() == std::io::ErrorKind::UnexpectedEof
+    }
+}
+
+pub(crate) mod scrub {
+    use std::fs::{File, Metadata};
+
+    pub(crate) fn same_file(left: &Metadata, right: &Metadata) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            left.dev() == right.dev() && left.ino() == right.ino()
+        }
+        #[cfg(not(unix))]
+        {
+            left.len() == right.len() && left.modified().ok() == right.modified().ok()
+        }
+    }
+
+    pub(crate) fn preserve_mode(metadata: &Metadata, file: &File) -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(
+                metadata.permissions().mode(),
+            ))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (metadata, file);
+            Ok(())
+        }
     }
 }
 
@@ -164,6 +222,41 @@ pub(crate) fn path_from_git_bytes(bytes: &[u8]) -> anyhow::Result<std::path::Pat
     }
 }
 
+#[cfg(all(test, unix))]
+pub(crate) fn non_utf8_root_for_test(parent: &std::path::Path) -> Option<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStringExt as _;
+
+    let root = parent.join(std::ffi::OsString::from_vec(b"repo-\xff".to_vec()));
+    match std::fs::create_dir(&root) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => return None,
+        Err(error) => panic!("could not create non-UTF-8 fixture directory: {error}"),
+    }
+    let canonical = root
+        .canonicalize()
+        .expect("created non-UTF-8 fixture directory must canonicalize");
+    if canonical.file_name() != root.file_name() {
+        std::fs::remove_dir(&root).expect("unsupported fixture directory must be removable");
+        None
+    } else {
+        Some(canonical)
+    }
+}
+
+#[cfg(all(test, not(unix)))]
+pub(crate) fn non_utf8_root_for_test(_parent: &std::path::Path) -> Option<std::path::PathBuf> {
+    None
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn path_from_git_bytes_preserves_non_utf8_root_bytes() {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let path = path_from_git_bytes(b"repo-\xff").expect("Unix paths accept arbitrary bytes");
+    assert_eq!(path.as_os_str().as_bytes(), b"repo-\xff");
+}
+
 /// The bytes of an OS string for stable hashing: the raw bytes on unix, the
 /// lossy UTF-8 form elsewhere.
 pub(crate) fn os_str_hash_bytes(value: &std::ffi::OsStr) -> std::borrow::Cow<'_, [u8]> {
@@ -175,6 +268,26 @@ pub(crate) fn os_str_hash_bytes(value: &std::ffi::OsStr) -> std::borrow::Cow<'_,
     #[cfg(not(unix))]
     {
         std::borrow::Cow::Owned(value.to_string_lossy().into_owned().into_bytes())
+    }
+}
+
+/// A canonical path without the Windows verbatim prefix (`\\?\`, `\\?\UNC\`),
+/// so it hashes like the spelling a shell prints; unchanged elsewhere.
+pub(crate) fn without_verbatim_prefix(path: std::path::PathBuf) -> std::path::PathBuf {
+    #[cfg(windows)]
+    {
+        let canonical = path.to_string_lossy();
+        if let Some(ordinary) = canonical.strip_prefix(r"\\?\UNC\") {
+            std::path::PathBuf::from(format!(r"\\{ordinary}"))
+        } else if let Some(ordinary) = canonical.strip_prefix(r"\\?\") {
+            std::path::PathBuf::from(ordinary)
+        } else {
+            path.clone()
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        path
     }
 }
 
@@ -438,6 +551,58 @@ pub(crate) fn pty_group(_child: &dyn portable_pty::Child) -> Option<GroupHandle>
     None
 }
 
+#[cfg(unix)]
+pub(crate) fn pty_child_exited(child: &mut dyn portable_pty::Child) -> std::io::Result<bool> {
+    unix::pty_child_exited(child)
+}
+
+#[cfg(windows)]
+pub(crate) fn pty_child_exited(child: &mut dyn portable_pty::Child) -> std::io::Result<bool> {
+    child.try_wait().map(|status| status.is_some())
+}
+
+/// Suspend a PTY process group only on transports with an owned, signalable
+/// group. Other platforms fail closed instead of claiming resumability.
+pub(crate) const fn pty_group_suspend_supported() -> bool {
+    cfg!(target_os = "linux")
+}
+
+pub(crate) fn suspend_pty_group(group: &GroupHandle) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        unix::set_pty_group_stopped(group, true)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = group;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "PTY process-group suspension is unsupported on this transport",
+        ))
+    }
+}
+
+/// Resume a PTY process group previously stopped by this owner.
+pub(crate) fn resume_pty_group(group: &GroupHandle) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        unix::set_pty_group_stopped(group, false)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = group;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "PTY process-group resume is unsupported on this transport",
+        ))
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn pty_child_exited(child: &mut dyn portable_pty::Child) -> std::io::Result<bool> {
+    child.try_wait().map(|status| status.is_some())
+}
+
 /// The account (passwd) home directory, independent of `$HOME` (which agent
 /// shells repoint at a profile dir). `None` where unavailable.
 #[cfg(unix)]
@@ -491,6 +656,21 @@ pub fn proxy_process_start_time(pid: u32) -> Option<u64> {
 
 #[cfg(not(unix))]
 pub fn proxy_process_start_time(_pid: u32) -> Option<u64> {
+    None
+}
+
+/// Return the kernel boot identity used to scope Linux process start ticks.
+#[cfg(target_os = "linux")]
+pub fn process_boot_id() -> Option<String> {
+    std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .ok()
+        .map(|boot_id| boot_id.trim().to_owned())
+        .filter(|boot_id| !boot_id.is_empty())
+}
+
+/// Non-Linux platforms do not expose the Linux boot identity used by status snapshots.
+#[cfg(not(target_os = "linux"))]
+pub fn process_boot_id() -> Option<String> {
     None
 }
 
@@ -712,7 +892,8 @@ mod signal_identity;
 pub use signal_identity::{ProcStart, SignalError, process_start_ticks, signal_identity};
 mod priority;
 pub(crate) use priority::{
-    IONICE_SUPPORTED, IoClass, PriorityError, get_ioprio, get_nice, set_ioprio, set_nice,
+    IONICE_SUPPORTED, IoClass, PriorityError, current_nice, get_ioprio, get_nice, set_ioprio,
+    set_nice,
 };
 
 /// Bounded, self-process thread attribution for the opt-in perf rollup.
@@ -1022,6 +1203,21 @@ pub(crate) fn write_state_file(path: &std::path::Path, value: &str) {
     }
 }
 
+/// A file name that is not valid UTF-8 (`caf\xe9.txt`), where the OS allows
+/// one: Unix names are arbitrary bytes; Windows and others carry only Unicode.
+#[cfg(test)]
+pub(crate) fn test_non_utf8_file_name() -> Option<std::ffi::OsString> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Some(std::ffi::OsStr::from_bytes(b"caf\xe9.txt").to_os_string())
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn test_symlink_supported() -> bool {
     cfg!(unix)
@@ -1201,6 +1397,34 @@ pub(crate) fn gate_test_shell(script: &str) -> Option<std::process::Command> {
     }
 }
 
+/// An explicit POSIX shell for tests whose scripts use shell syntax. Keep OS
+/// selection here so ordinary host test modules stay platform-neutral.
+#[cfg(test)]
+pub(crate) fn known_test_shell() -> Option<&'static str> {
+    #[cfg(unix)]
+    {
+        Some("/bin/sh")
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
+/// Invalid UTF-8 path component for native-path regression tests.
+#[cfg(test)]
+pub(crate) fn non_utf8_path_component_for_test() -> Option<std::ffi::OsString> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        Some(std::ffi::OsString::from_vec(vec![b'h', 0xff, b'm', b'e']))
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
 /// Placeholder for targets without a process-group/job implementation. The
 /// desktop dispatcher still drains its bounded channel there, but has no
 /// platform notifier to launch.
@@ -1220,21 +1444,104 @@ impl DesktopChild {
     pub fn reap_owned(&mut self) -> std::io::Result<()> {
         Ok(())
     }
+
+    pub fn is_reaped(&self) -> bool {
+        true
+    }
 }
 
-/// Redirect process stderr to `$XDG_STATE_HOME/thegn/logs/thegn-stderr.log`
-/// for the compositor's lifetime. Returns a guard whose `Drop` restores the
-/// original stderr. `None` (no redirect) if any step fails — never blocks
-/// startup.
-pub fn redirect_stderr_to_logfile() -> Option<StderrGuard> {
-    let dir = thegn_core::util::xdg_state_home().join("thegn/logs");
-    std::fs::create_dir_all(&dir).ok()?;
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(dir.join("thegn-stderr.log"))
-        .ok()?;
-    redirect_stderr_to(file)
+/// Redirect process stderr to `thegn-stderr.log` in the configured log
+/// directory (`[log] dir` / `THEGN_LOG_DIR`, default
+/// `$XDG_STATE_HOME/thegn/logs`) for the compositor's lifetime. Returns a
+/// guard whose `Drop` restores the original stderr. `None` (no redirect) if
+/// any step fails — never blocks startup.
+pub fn redirect_stderr_to_logfile(
+    log_dir: &std::path::Path,
+    configured: bool,
+) -> Option<StderrGuard> {
+    redirect_stderr_to(open_stderr_logfile(log_dir, configured)?)
+}
+
+/// The stderr capture file, opened for append in `log_dir` — the same path
+/// startup rotation and `doctor` use, so the configured cap applies to it.
+fn open_stderr_logfile(log_dir: &std::path::Path, configured: bool) -> Option<std::fs::File> {
+    let default_log_dir = thegn_core::util::xdg_state_home().join("thegn/logs");
+    open_stderr_logfile_with_default(log_dir, &default_log_dir, configured)
+}
+
+fn open_stderr_logfile_with_default(
+    log_dir: &std::path::Path,
+    default_log_dir: &std::path::Path,
+    configured: bool,
+) -> Option<std::fs::File> {
+    ensure_stderr_log_dir(log_dir, default_log_dir, configured).ok()?;
+    let path = log_dir.join("thegn-stderr.log");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_NOFOLLOW)
+            .open(path)
+            .ok()?;
+        let metadata = file.metadata().ok()?;
+        if !metadata.is_file() || !thegn_core::fsperm::owned_by_current_user(&metadata) {
+            return None;
+        }
+        if metadata.permissions().mode() & 0o7777 != 0o600 {
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .ok()?;
+        }
+        Some(file)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .ok()?;
+        let metadata = file.metadata().ok()?;
+        (metadata.is_file() && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0)
+            .then_some(file)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .ok()?;
+        file.metadata().ok()?.is_file().then_some(file)
+    }
+}
+
+fn ensure_stderr_log_dir(
+    log_dir: &std::path::Path,
+    default_log_dir: &std::path::Path,
+    configured: bool,
+) -> std::io::Result<()> {
+    if !configured {
+        let anchor = default_log_dir
+            .parent()
+            .and_then(std::path::Path::parent)
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "default log directory has no state root",
+                )
+            })?;
+        thegn_core::fsperm::ensure_private_dir_beneath(anchor, std::path::Path::new("thegn/logs"))?;
+        Ok(())
+    } else {
+        std::fs::create_dir_all(log_dir)
+    }
 }
 
 /// Whether a cached state file is restricted to its owner. Unix checks the
@@ -1269,11 +1576,11 @@ pub fn restrict_file_owner_only(path: &std::path::Path) {
     }
 }
 
-/// Non-Unix stub: the console delivers Ctrl-C to the child's console already.
-#[cfg(not(unix))]
+/// Stub for targets without Unix signals or a Windows console handler.
+#[cfg(not(any(unix, windows)))]
 pub struct InterruptGuard;
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 impl InterruptGuard {
     pub fn install() -> Self {
         Self
@@ -1289,6 +1596,187 @@ impl InterruptGuard {
     pub fn flag(&self) -> &'static std::sync::atomic::AtomicBool {
         static NEVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         &NEVER
+    }
+}
+
+#[cfg(test)]
+mod stderr_log_tests {
+    /// Regression: the stderr capture used to hard-code
+    /// `$XDG_STATE_HOME/thegn/logs`, so with `[log] dir` / `THEGN_LOG_DIR` set
+    /// the startup rotation and `doctor` looked at a file that was never
+    /// written and the real capture grew without its cap.
+    #[test]
+    fn stderr_capture_lands_in_the_configured_log_dir() {
+        let root = tempfile::tempdir().unwrap();
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.log.dir = root.path().join("custom-logs").display().to_string();
+        let log_dir = cfg.log.dir_path();
+        assert!(super::open_stderr_logfile(&log_dir, true).is_some());
+        let sink = crate::cmd::doctor::log_sinks(&cfg)
+            .into_iter()
+            .find(|sink| sink.name == "thegn-stderr.log")
+            .unwrap();
+        assert_eq!(sink.path, log_dir.join("thegn-stderr.log"));
+        assert!(sink.path.is_file(), "doctor's stderr sink was not created");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod stderr_log_destination_tests {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn stderr_default_directory_and_log_are_owner_only() {
+        let root = tempfile::tempdir().expect("temporary log root");
+        let log_dir = root.path().join("state/thegn/logs");
+        std::fs::create_dir_all(root.path().join("state")).expect("create state root");
+        let file = super::open_stderr_logfile_with_default(&log_dir, &log_dir, false)
+            .expect("open stderr log");
+        drop(file);
+        assert_eq!(
+            std::fs::metadata(&log_dir)
+                .expect("dir metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(log_dir.join("thegn-stderr.log"))
+                .expect("stderr log metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+
+    #[test]
+    fn stderr_configured_parent_mode_is_preserved_and_file_is_private() {
+        let root = tempfile::tempdir().expect("temporary log root");
+        let log_dir = root.path().join("shared-logs");
+        std::fs::create_dir(&log_dir).expect("create configured log directory");
+        std::fs::set_permissions(&log_dir, std::fs::Permissions::from_mode(0o755))
+            .expect("set shared parent mode");
+        let file = super::open_stderr_logfile(&log_dir, true).expect("open configured stderr log");
+        drop(file);
+        assert_eq!(
+            std::fs::metadata(&log_dir)
+                .expect("parent metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+        assert_eq!(
+            std::fs::metadata(log_dir.join("thegn-stderr.log"))
+                .expect("stderr log metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+
+    #[test]
+    fn explicit_default_destination_keeps_its_parent_mode() {
+        let root = tempfile::tempdir().expect("temporary log root");
+        let log_dir = root.path().join("logs");
+        std::fs::create_dir(&log_dir).expect("create configured log directory");
+        std::fs::set_permissions(&log_dir, std::fs::Permissions::from_mode(0o755))
+            .expect("set shared parent mode");
+        super::ensure_stderr_log_dir(&log_dir, &log_dir, true)
+            .expect("preserve explicit default destination");
+        assert_eq!(
+            std::fs::metadata(&log_dir).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+    }
+
+    #[test]
+    fn stderr_reopen_tightens_loose_file_and_retains_records() {
+        let root = tempfile::tempdir().expect("temporary log root");
+        let log_dir = root.path().join("logs");
+        std::fs::create_dir(&log_dir).expect("create log directory");
+        let path = log_dir.join("thegn-stderr.log");
+        std::fs::write(&path, b"prior stderr record\n").expect("write prior record");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))
+            .expect("make stderr file loose");
+        let mut file = super::open_stderr_logfile(&log_dir, true).expect("reopen stderr log");
+        use std::io::Write;
+        writeln!(file, "new stderr record").expect("append stderr record");
+        drop(file);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let records = std::fs::read_to_string(&path).unwrap();
+        assert!(records.contains("prior stderr record"), "{records}");
+        assert!(records.contains("new stderr record"), "{records}");
+    }
+
+    #[test]
+    fn startup_rotation_secures_loose_stderr_generation_and_replacement() {
+        let root = tempfile::tempdir().expect("temporary log root");
+        let log_dir = root.path().join("logs");
+        std::fs::create_dir(&log_dir).expect("create log directory");
+        let active = log_dir.join("thegn-stderr.log");
+        std::fs::write(&active, vec![b'x'; 2 * 1024 * 1024]).expect("create oversized log");
+        std::fs::set_permissions(&active, std::fs::Permissions::from_mode(0o644))
+            .expect("make fixture loose");
+
+        thegn_core::log_trace::rotate_if_over(&active, 1);
+        let replacement = super::open_stderr_logfile(&log_dir, true).expect("open replacement log");
+        drop(replacement);
+
+        for path in [active, log_dir.join("thegn-stderr.log.1")] {
+            assert_eq!(
+                std::fs::metadata(&path)
+                    .expect("generation metadata")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+        assert_eq!(
+            std::fs::metadata(log_dir.join("thegn-stderr.log.1"))
+                .expect("rotated stderr metadata")
+                .len(),
+            2 * 1024 * 1024
+        );
+    }
+
+    #[test]
+    fn stderr_capture_refuses_a_symlink_destination() {
+        let root = tempfile::tempdir().expect("temporary log root");
+        let target = root.path().join("outside.log");
+        std::fs::write(&target, b"sentinel").expect("create symlink target");
+        let log_dir = root.path().join("logs");
+        std::fs::create_dir_all(&log_dir).expect("create log directory");
+        std::os::unix::fs::symlink(&target, log_dir.join("thegn-stderr.log"))
+            .expect("create log symlink");
+
+        assert!(super::open_stderr_logfile(&log_dir, true).is_none());
+        assert_eq!(
+            std::fs::read(target).expect("read symlink target"),
+            b"sentinel"
+        );
+    }
+
+    #[test]
+    fn stderr_capture_refuses_a_fifo_without_blocking() {
+        let root = tempfile::tempdir().expect("temporary log root");
+        let log_dir = root.path().join("logs");
+        std::fs::create_dir_all(&log_dir).expect("create log directory");
+        let fifo = log_dir.join("thegn-stderr.log");
+        let fifo_c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).expect("FIFO path");
+        // SAFETY: `fifo_c` is a valid NUL-terminated path and mkfifo does not retain it.
+        let result = unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) };
+        assert_eq!(result, 0, "create log FIFO");
+
+        assert!(super::open_stderr_logfile(&log_dir, true).is_none());
     }
 }
 

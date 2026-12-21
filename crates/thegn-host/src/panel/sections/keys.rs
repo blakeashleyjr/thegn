@@ -37,19 +37,25 @@ fn panel_group(ui: &PanelUi) -> KeyGroup {
     };
     let n = ui.tab_sections().len();
     let jump = match n {
-        0..=9 => format!("1-{n}"),
-        _ => "1-9,0".to_string(),
+        0 => None,
+        1 => Some("1".to_string()),
+        2..=9 => Some(format!("1-{n}")),
+        _ => Some("1-9,0".to_string()),
     };
+    let mut rows = Vec::new();
+    if let Some(jump) = jump {
+        rows.push(row(&jump, "jump to section (this tab)"));
+    }
+    rows.extend([
+        row("e", "cycle width"),
+        row("j/k", "walk rows"),
+        row("J/K", "hop sections"),
+        row("↵", "select row"),
+        row("esc", "back"),
+    ]);
     KeyGroup {
         title: "Panel".into(),
-        rows: vec![
-            row(&jump, "jump to section (this tab)"),
-            row("e", "cycle width"),
-            row("j/k", "walk rows"),
-            row("J/K", "hop sections"),
-            row("↵", "select row"),
-            row("esc", "back"),
-        ],
+        rows,
     }
 }
 
@@ -441,6 +447,31 @@ mod tests {
     }
 
     #[test]
+    fn panel_jump_keys_match_the_active_tab_section_count() {
+        let mut ui = test_ui();
+        ui.order = vec![Section::Keys];
+        ui.tab = Section::Help.tab();
+        let empty = panel_group(&ui);
+        assert!(
+            !empty
+                .rows
+                .iter()
+                .any(|row| row.label == "jump to section (this tab)")
+        );
+
+        ui.tab = Section::Keys.tab();
+        let single = panel_group(&ui);
+        assert_eq!(
+            single
+                .rows
+                .iter()
+                .find(|row| row.label == "jump to section (this tab)")
+                .map(|row| row.chord.as_str()),
+            Some("1")
+        );
+    }
+
+    #[test]
     fn where_bound_names_each_source() {
         let bindings = crate::keymap_merge::collect(&thegn_core::config::Config::default());
         let registry = bindings
@@ -506,6 +537,7 @@ mod tests {
             ui.keys_filter = "stage".into();
             let model = crate::chrome::FrameModel::default();
             let ctx = SectionCtx {
+                pipeline_lane: None,
                 model: &model,
                 ui: &ui,
                 cols: 80,
@@ -541,6 +573,7 @@ mod tests {
             assert!(visible > 0, "test geometry has visible body rows");
             ui.scroll = extent.max;
             let rendered = content(&SectionCtx {
+                pipeline_lane: None,
                 model: &model,
                 ui: &ui,
                 cols: cols - 2,

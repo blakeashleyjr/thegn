@@ -3,4 +3,5 @@
 - [x] Reject missing, contended, sibling, stale, and replaced synthetic records; release on teardown.
 - [x] Exercise owner RPCs over the supported duplex bridge path with a private fixture.
 - [x] Preserve refusal of remote Git mutation without parent transaction composition.
+- [x] Validate and normalize owner capability tokens during deserialization.
 - [ ] Parent issue: prove an end-to-end remote Git mutation while holding this owner.

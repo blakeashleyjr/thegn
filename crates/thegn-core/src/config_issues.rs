@@ -42,6 +42,8 @@ pub struct IssuesConfig {
     pub github_issues: GitHubIssuesConfig,
     pub jira: JiraConfig,
     pub kaneo: KaneoConfig,
+    /// `[issues.start]` — what the work panel's `s` (start) key does.
+    pub start: IssueStartConfig,
     /// Set by a repo `[issues]` overlay that supplies an explicit `accounts`
     /// restriction (including `accounts = []`): once a repo has restricted its
     /// accounts, the legacy single-provider synthesis in `active_accounts` is
@@ -49,6 +51,11 @@ pub struct IssuesConfig {
     /// Runtime-only; never read from / written to a config file.
     #[serde(skip)]
     pub accounts_restricted: bool,
+    /// Account names selected by the repo overlay, including names owned by
+    /// live plugin providers that have no native `IssueAccount` config row.
+    /// Runtime-only: never read from / written to a config file.
+    #[serde(skip)]
+    pub account_scope_names: Vec<String>,
 }
 
 impl Default for IssuesConfig {
@@ -65,7 +72,39 @@ impl Default for IssuesConfig {
             github_issues: GitHubIssuesConfig::default(),
             jira: JiraConfig::default(),
             kaneo: KaneoConfig::default(),
+            start: IssueStartConfig::default(),
             accounts_restricted: false,
+            account_scope_names: Vec::new(),
+        }
+    }
+}
+
+/// `[issues.start]` — the Issues/Mine `s` (start) action: create or focus the
+/// issue's linked worktree, and optionally launch an agent in it. The defaults
+/// are AI-free: start creates the worktree and launches no agent.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct IssueStartConfig {
+    /// Create a worktree when the issue has no linked worktree yet. Off: start
+    /// only focuses an already-linked worktree and otherwise refuses.
+    pub auto_create_worktree: bool,
+    /// Launch the first configured `[[agents]]` entry as a visible pane in the
+    /// new worktree, seeded with the issue's title, body and URL. Off by
+    /// default; skipped when no agent besides the shell is configured.
+    pub auto_launch_agent: bool,
+    /// Branch-name template for a started issue. Tokens: `{identifier}` (the
+    /// tracker key), `{slug}` (the title) and `{provider}`. The result is
+    /// sanitized to `[a-z0-9-]`, capped at 48 characters, prefixed with
+    /// `branch_prefix` and suffixed `-1`, `-2`, … on collision.
+    pub session_name_template: String,
+}
+
+impl Default for IssueStartConfig {
+    fn default() -> Self {
+        IssueStartConfig {
+            auto_create_worktree: true,
+            auto_launch_agent: false,
+            session_name_template: crate::worktree::DEFAULT_ISSUE_BRANCH_TEMPLATE.to_string(),
         }
     }
 }
@@ -139,6 +178,8 @@ impl IssuesConfig {
                 a.base_url = self.jira.base_url.clone();
                 a.email = self.jira.email.clone();
                 a.project_key = self.jira.project_key.clone();
+                a.api_version = self.jira.api_version;
+                a.issue_type = self.jira.issue_type.clone();
             }
             IssueProviderKind::Github => {
                 a.extra_flags = self.github_issues.extra_flags.clone();
@@ -182,10 +223,15 @@ pub struct IssueAccount {
     /// Jira / Kaneo: instance base URL, e.g. `"https://myorg.atlassian.net"` or
     /// `"https://kaneo.example.com"`.
     pub base_url: String,
-    /// Jira: user email (Basic-auth identity).
+    /// Jira: Cloud email or Server/Data Center username for Basic auth. Leave
+    /// empty for a Server/Data Center personal access token (Bearer auth).
     pub email: String,
     /// Jira: restrict to a single project key (`""` = all).
     pub project_key: String,
+    /// Jira REST API version: `"3"` for Cloud or `"2"` for Server/Data Center.
+    pub api_version: JiraApiVersion,
+    /// Jira issue type name used when creating issues.
+    pub issue_type: String,
     /// Kaneo: restrict to a single workspace id (`""` = the first workspace).
     pub workspace_id: String,
     /// Kaneo: restrict to a single project id (`""` = all projects in the
@@ -213,6 +259,8 @@ impl Default for IssueAccount {
             base_url: String::new(),
             email: String::new(),
             project_key: String::new(),
+            api_version: JiraApiVersion::V3,
+            issue_type: "Task".into(),
             workspace_id: String::new(),
             project_id: String::new(),
             extra_flags: Vec::new(),
@@ -230,6 +278,14 @@ config_enum! {
         Jira    = "jira",
         Kaneo   = "kaneo",
     } default = None;
+}
+
+config_enum! {
+    /// Which Jira REST API version this account uses.
+    pub enum JiraApiVersion : "Jira API version" {
+        V2 = "2",
+        V3 = "3",
+    } default = V3;
 }
 
 /// `[issues.linear]` — Linear.app configuration.
@@ -269,12 +325,18 @@ pub struct GitHubIssuesConfig {
 pub struct JiraConfig {
     /// Jira instance base URL, e.g. `"https://myorg.atlassian.net"`.
     pub base_url: String,
-    /// Jira user email.
+    /// Jira Cloud email or Server/Data Center username for Basic auth. Leave
+    /// empty for a Server/Data Center personal access token (Bearer auth).
     pub email: String,
-    /// API token. Use `"env:JIRA_API_TOKEN"` to read from the environment.
+    /// Cloud API token or Server/Data Center password/PAT. Use
+    /// `"env:JIRA_API_TOKEN"` to read from the environment.
     pub api_token: String,
     /// Restrict to a single project key, e.g. `"PROJ"`. `""` = all projects.
     pub project_key: String,
+    /// Jira REST API version: `"3"` for Cloud or `"2"` for Server/Data Center.
+    pub api_version: JiraApiVersion,
+    /// Issue type name used when creating issues (Jira default: `"Task"`).
+    pub issue_type: String,
 }
 
 impl Default for JiraConfig {
@@ -284,6 +346,8 @@ impl Default for JiraConfig {
             email: String::new(),
             api_token: "env:JIRA_API_TOKEN".into(),
             project_key: String::new(),
+            api_version: JiraApiVersion::V3,
+            issue_type: "Task".into(),
         }
     }
 }
@@ -495,6 +559,7 @@ impl IssuesOverlay {
             base.providers = kept;
         }
         if let Some(names) = self.accounts {
+            base.account_scope_names = names.clone();
             base.issue_accounts.retain(|a| names.contains(&a.name));
             // Mark the accounts restricted so `active_accounts` skips the legacy
             // synthesis fallback (an empty/typo'd restriction ⇒ zero accounts).
@@ -646,6 +711,8 @@ mod tests {
                 email: "me@x".into(),
                 api_token: "jt".into(),
                 project_key: "PROJ".into(),
+                api_version: JiraApiVersion::V2,
+                issue_type: "Story".into(),
             },
             ..Default::default()
         };
@@ -666,6 +733,8 @@ mod tests {
         assert_eq!(jira.token, "jt");
         assert_eq!(jira.base_url, "https://x");
         assert_eq!(jira.project_key, "PROJ");
+        assert_eq!(jira.api_version, JiraApiVersion::V2);
+        assert_eq!(jira.issue_type, "Story");
     }
 
     #[test]
@@ -767,6 +836,7 @@ mod tests {
                 email: "me@work".into(),
                 api_token: "jira-token".into(),
                 project_key: "PROJ".into(),
+                ..Default::default()
             },
             ..Default::default()
         };

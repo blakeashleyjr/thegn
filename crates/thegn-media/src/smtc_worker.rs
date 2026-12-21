@@ -2,11 +2,12 @@
 //! SMTC/WinRT calls; pure and Linux-tested.
 
 use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::MediaError;
 
 type Job = Box<dyn FnOnce() + Send + 'static>;
+static NEXT_REQUEST_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 pub(crate) struct OpWorker {
     tx: Option<SyncSender<Job>>,
@@ -44,9 +45,30 @@ impl OpWorker {
         F: FnOnce() -> Result<T, MediaError> + Send + 'static,
         T: Send + 'static,
     {
+        self.submit_before(None, f)
+    }
+
+    fn submit_before<T, F>(
+        &self,
+        deadline: Option<Instant>,
+        f: F,
+    ) -> Result<tokio::sync::oneshot::Receiver<Result<T, MediaError>>, MediaError>
+    where
+        F: FnOnce() -> Result<T, MediaError> + Send + 'static,
+        T: Send + 'static,
+    {
+        let request_id = NEXT_REQUEST_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (reply, rx) = tokio::sync::oneshot::channel();
         let job: Job = Box::new(move || {
             if reply.is_closed() {
+                return;
+            }
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                match reply.send(Err(MediaError::Timeout(format!(
+                    "request {request_id} expired before execution"
+                )))) {
+                    Ok(()) | Err(_) => {}
+                }
                 return;
             }
             let out = f();
@@ -55,17 +77,15 @@ impl OpWorker {
             }
         });
         let Some(tx) = self.tx.as_ref() else {
-            return Err(MediaError::Backend(format!("{} stopped", self.name)));
+            return Err(MediaError::Shutdown(self.name.to_owned()));
         };
         match tx.try_send(job) {
             Ok(()) => Ok(rx),
-            Err(TrySendError::Full(_)) => Err(MediaError::Backend(format!(
-                "{} busy: {} operations already queued",
+            Err(TrySendError::Full(_)) => Err(MediaError::Busy(format!(
+                "{} request queue full: {} operations already queued",
                 self.name, self.capacity
             ))),
-            Err(TrySendError::Disconnected(_)) => {
-                Err(MediaError::Backend(format!("{} stopped", self.name)))
-            }
+            Err(TrySendError::Disconnected(_)) => Err(MediaError::Shutdown(self.name.to_owned())),
         }
     }
 
@@ -74,14 +94,15 @@ impl OpWorker {
         F: FnOnce() -> Result<T, MediaError> + Send + 'static,
         T: Send + 'static,
     {
-        let rx = self.submit(f)?;
+        let expires_at = Instant::now() + deadline;
+        let rx = self.submit_before(Some(expires_at), f)?;
         match tokio::time::timeout(deadline, rx).await {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(MediaError::Backend(format!(
-                "{} operation failed before replying",
+                "{} worker stopped before replying",
                 self.name
             ))),
-            Err(_) => Err(MediaError::Backend(format!(
+            Err(_) => Err(MediaError::Timeout(format!(
                 "{} operation timed out after {} ms",
                 self.name,
                 deadline.as_millis()
@@ -161,10 +182,10 @@ mod tests {
             })
             .await;
         assert!(
-            matches!(result, Err(MediaError::Backend(message)) if message.contains("timed out"))
+            matches!(result, Err(MediaError::Timeout(message)) if message.contains("timed out"))
         );
         let further = worker.submit(|| Ok(()));
-        assert!(matches!(further, Err(MediaError::Backend(message)) if message.contains("busy")));
+        assert!(matches!(further, Err(MediaError::Busy(_))));
         gate_tx.send(()).unwrap();
         // The worker still has to dequeue (and skip) the abandoned job, so the
         // single slot may stay busy briefly after the gate opens.
@@ -172,9 +193,7 @@ mod tests {
         loop {
             match worker.run(Duration::from_secs(2), || Ok(())).await {
                 Ok(()) => break,
-                Err(MediaError::Backend(message))
-                    if message.contains("busy") && std::time::Instant::now() < deadline =>
-                {
+                Err(MediaError::Busy(_)) if std::time::Instant::now() < deadline => {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
                 Err(error) => panic!("worker did not recover: {error:?}"),
@@ -226,9 +245,7 @@ mod tests {
                 panic!("operation panic")
             })
             .await;
-        assert!(
-            matches!(failed, Err(MediaError::Backend(message)) if message.contains("failed before replying"))
-        );
+        assert!(matches!(failed, Err(MediaError::Backend(_))));
         let first_id = worker
             .run(Duration::from_secs(2), || Ok(std::thread::current().id()))
             .await
@@ -250,7 +267,7 @@ mod tests {
         let mut worker = spawn("thegn-smtc-test", 1).unwrap();
         worker.close();
         let result = worker.submit(|| Ok(()));
-        assert!(matches!(result, Err(MediaError::Backend(message)) if message.contains("stopped")));
+        assert!(matches!(result, Err(MediaError::Shutdown(_))));
         worker.stop_and_join().unwrap();
     }
 }

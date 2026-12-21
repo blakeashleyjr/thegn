@@ -42,6 +42,35 @@ fn navigation_a_b_c_only_c_is_current() {
 }
 
 #[test]
+fn month_request_fences_are_bounded_to_recent_months() {
+    let mut first = None;
+    let mut latest = None;
+    for index in 0..40 {
+        let month = (2100 + index, 1);
+        let request = register_month_request(month);
+        first.get_or_insert((month, request));
+        latest = Some((month, request));
+    }
+
+    let requests = calendar_requests()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    assert!(requests.latest.len() <= MAX_TRACKED_MONTH_REQUESTS);
+    let (first_month, first_request) = first.expect("the loop registers a request");
+    assert!(!request_is_latest(
+        &requests.latest,
+        first_month,
+        first_request
+    ));
+    let (latest_month, latest_request) = latest.expect("the loop registers a request");
+    assert!(request_is_latest(
+        &requests.latest,
+        latest_month,
+        latest_request
+    ));
+}
+
+#[test]
 fn a_superseded_month_fetch_delivers_nothing_and_never_opens_db() {
     let month = (2072, 4);
     let request = register_month_request(month);
@@ -59,6 +88,7 @@ fn a_superseded_month_fetch_delivers_nothing_and_never_opens_db() {
             covered: widen(from, to),
         },
         request,
+        false,
         tx,
         None,
         || {
@@ -1832,9 +1862,9 @@ fn calendar_token_reload_rebinds_audit_events_to_their_own_accounts() {
     assert!(beta[0].contains(&literal_ref), "{evidence}");
     assert!(
         lines.iter().all(|line| {
-            !(line.contains("consumer=calendar:alpha") && line.contains(&literal_ref))
-                && !(line.contains("consumer=calendar:beta")
-                    && line.contains(&format!("file:{}", token_path.display())))
+            !((line.contains("consumer=calendar:alpha") && line.contains(&literal_ref))
+                || (line.contains("consumer=calendar:beta")
+                    && line.contains(&format!("file:{}", token_path.display()))))
         }),
         "{evidence}"
     );
@@ -2242,12 +2272,22 @@ fn coalescing_claims_skip_non_forced_overlap_and_release_on_drop() {
     assert_eq!(different_names, vec!["coalesce-u-x"]);
     assert!(different_coalesced.is_empty());
 
-    let (_forced, forced_names, forced_coalesced) =
-        claim_accounts(vec!["coalesce-u-x".into()], from, to, true);
+    // A forced pass never coalesces: it waits for the held claim, then fetches.
+    let forced = std::thread::spawn(move || {
+        let (_claim, names, coalesced) =
+            claim_accounts(vec!["coalesce-u-x".into()], from, to, true);
+        (names, coalesced)
+    });
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert!(
+        !forced.is_finished(),
+        "a forced pass waits for the held claim"
+    );
+    drop(a);
+    let (forced_names, forced_coalesced) = forced.join().unwrap();
     assert_eq!(forced_names, vec!["coalesce-u-x"]);
     assert!(forced_coalesced.is_empty());
 
-    drop(a);
     let (_after_drop, after_drop_names, after_drop_coalesced) =
         claim_accounts(vec!["coalesce-u-y".into()], from, to, false);
     assert_eq!(after_drop_names, vec!["coalesce-u-y"]);
@@ -2271,6 +2311,39 @@ fn coalescing_claim_is_released_when_the_holder_panics() {
     let (_claim, names, coalesced) = claim_accounts(vec!["coalesce-p-x".into()], from, to, false);
     assert_eq!(names, vec!["coalesce-p-x"]);
     assert!(coalesced.is_empty());
+}
+
+#[test]
+fn forced_claim_waits_for_active_sync_then_claims_a_fresh_fetch() {
+    let from = d(2026, 10, 1);
+    let to = d(2026, 10, 31);
+    let account = "force-order-regression";
+    let (older_claim, older_names, older_coalesced) =
+        claim_accounts(vec![account.into()], from, to, false);
+    assert_eq!(older_names, vec![account]);
+    assert!(older_coalesced.is_empty());
+
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (claimed_tx, claimed_rx) = std::sync::mpsc::channel();
+    let manual = std::thread::spawn(move || {
+        started_tx.send(()).unwrap();
+        let (_manual_claim, names, coalesced) =
+            claim_accounts(vec![account.into()], from, to, true);
+        claimed_tx.send((names, coalesced)).unwrap();
+    });
+    started_rx.recv().unwrap();
+    assert!(
+        claimed_rx.try_recv().is_err(),
+        "manual sync must wait for old result"
+    );
+
+    // The periodic result finishes first. Only then may the forced sync claim
+    // the account and fetch a fresh result instead of racing the older snapshot.
+    drop(older_claim);
+    let (names, coalesced) = claimed_rx.recv().unwrap();
+    assert_eq!(names, vec![account]);
+    assert!(coalesced.is_empty());
+    manual.join().unwrap();
 }
 
 fn coalescing_ics_fixture(account_name: &str) -> (TmpDb, CalendarConfig, tempfile::TempDir) {
@@ -2322,7 +2395,7 @@ fn coalescing_non_forced_sync_skips_an_account_being_fetched() {
 }
 
 #[test]
-fn coalescing_forced_sync_runs_even_while_another_pass_holds_the_account() {
+fn forced_sync_runs_after_an_active_claim_is_released() {
     if !crate::platform::sound_process::test_support::UNIX {
         return;
     }
@@ -2330,11 +2403,94 @@ fn coalescing_forced_sync_runs_even_while_another_pass_holds_the_account() {
     let (t, cfg, _fixture) = coalescing_ics_fixture(account);
     let from = d(2026, 10, 1);
     let to = d(2026, 10, 31);
-    let (_claim, names, coalesced) = claim_accounts(vec![account.into()], from, to, false);
+    let (claim, names, coalesced) = claim_accounts(vec![account.into()], from, to, false);
     assert_eq!(names, vec![account]);
     assert!(coalesced.is_empty());
 
+    drop(claim);
     assert!(sync_accounts(&t.db, &cfg, from, to, true, &mut |_| {},));
     assert!(t.db.get_calendar_sync(account).unwrap().is_some());
     assert!(t.db.has_calendar_events(account).unwrap());
+}
+
+/// One `.ics` VEVENT starting at 09:00 UTC on `date`.
+fn refetch_vevent(uid: &str, date: NaiveDate) -> String {
+    let day = date.format("%Y%m%d");
+    format!(
+        "BEGIN:VEVENT\r\nUID:{uid}@example.test\r\nDTSTAMP:{day}T000000Z\r\nDTSTART:{day}T090000Z\r\nDTEND:{day}T100000Z\r\nSUMMARY:{uid}\r\nEND:VEVENT\r\n"
+    )
+}
+
+fn write_refetch_ics(path: &std::path::Path, events: &[String]) {
+    let mut body = String::from("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//thegn//test//EN\r\n");
+    for event in events {
+        body.push_str(event);
+    }
+    body.push_str("END:VCALENDAR\r\n");
+    std::fs::write(path, body).unwrap();
+}
+
+#[test]
+fn forced_month_fetch_refetches_an_account_inside_its_ttl() {
+    if !crate::platform::sound_process::test_support::UNIX {
+        return;
+    }
+    let account = "refetch-r-ics";
+    let fixture = tempfile::tempdir_in("/tmp").unwrap();
+    let ics = fixture.path().join("calendar.ics");
+    // The month fetch syncs the configured horizon around the real today.
+    let today = chrono::Utc::now().date_naive();
+    write_refetch_ics(&ics, &[refetch_vevent("first", today)]);
+    let cfg = CalendarConfig {
+        accounts: vec![thegn_core::config_calendar::CalendarAccount {
+            name: account.into(),
+            provider: thegn_core::config_calendar::CalendarProviderKind::Ics,
+            path: ics.display().to_string(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let t = TmpDb::new(account);
+    let db_path = t.dir.join("thegn.db");
+    let (from, to) = thegn_core::calendar::month_bounds(today.year(), today.month()).unwrap();
+    let fetch = |force: bool| {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let request = register_month_request((today.year(), today.month()));
+        run_month_fetch(
+            cfg.clone(),
+            MonthCoverage {
+                year: today.year(),
+                month: today.month(),
+                covered: widen(from, to),
+            },
+            request,
+            force,
+            tx,
+            None,
+            || Db::open_at(&db_path).ok(),
+        );
+    };
+    let cached = || {
+        t.db.get_calendar_events(i64::MIN / 2, i64::MAX / 2, &[])
+            .unwrap()
+            .len()
+    };
+
+    fetch(false);
+    assert_eq!(cached(), 1, "the first fetch fills the cache");
+
+    // A meeting is added upstream while the account is still fresh.
+    write_refetch_ics(
+        &ics,
+        &[
+            refetch_vevent("first", today),
+            refetch_vevent("second", today),
+        ],
+    );
+    fetch(false);
+    assert_eq!(cached(), 1, "a plain month change honours ttl_secs");
+
+    // The `r` key: the fresh account is fetched again.
+    fetch(true);
+    assert_eq!(cached(), 2, "`r` must re-fetch, not just re-read the cache");
 }

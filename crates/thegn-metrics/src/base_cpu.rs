@@ -87,6 +87,10 @@ impl BaseCpu {
 
     fn fill_parsed(&mut self, primed: &mut bool) -> (Option<f32>, Vec<f32>) {
         let Some(global) = self.raw.total else {
+            // Drop the baseline so the next valid sample primes instead of
+            // reporting an average across the gap.
+            self.previous_global = None;
+            self.previous_cpus.clear();
             *primed = true;
             return (None, Vec::new());
         };

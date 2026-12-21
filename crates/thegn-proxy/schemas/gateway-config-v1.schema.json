@@ -1,0 +1,200 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Gateway hook configuration v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "hooks"
+  ],
+  "properties": {
+    "hooks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "class",
+          "executable",
+          "api_major",
+          "failure_policy",
+          "capabilities",
+          "granted_fields"
+        ],
+        "properties": {
+          "class": {
+            "enum": [
+              "request.redact",
+              "route.advise",
+              "response.observe",
+              "completion.sink"
+            ]
+          },
+          "executable": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S"
+          },
+          "api_major": {
+            "const": 1
+          },
+          "failure_policy": {
+            "enum": [
+              "required",
+              "optional",
+              "fallback",
+              "skip",
+              "retry-best-effort"
+            ]
+          },
+          "capabilities": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {
+              "enum": [
+                "content.redact",
+                "route.advise",
+                "response.observe",
+                "completion.sink"
+              ]
+            }
+          },
+          "granted_fields": {
+            "type": "array",
+            "uniqueItems": true,
+            "items": {
+              "enum": [
+                "request.system",
+                "request.messages[].content",
+                "response.body",
+                "completion.content"
+              ]
+            }
+          }
+        },
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "class": {
+                  "const": "request.redact"
+                }
+              },
+              "required": [
+                "class"
+              ]
+            },
+            "then": {
+              "properties": {
+                "failure_policy": {
+                  "enum": [
+                    "required",
+                    "optional"
+                  ]
+                },
+                "capabilities": {
+                  "const": [
+                    "content.redact"
+                  ]
+                },
+                "granted_fields": {
+                  "items": {
+                    "enum": [
+                      "request.system",
+                      "request.messages[].content"
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "class": {
+                  "const": "route.advise"
+                }
+              },
+              "required": [
+                "class"
+              ]
+            },
+            "then": {
+              "properties": {
+                "failure_policy": {
+                  "const": "fallback"
+                },
+                "capabilities": {
+                  "const": [
+                    "route.advise"
+                  ]
+                },
+                "granted_fields": {
+                  "maxItems": 0
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "class": {
+                  "const": "response.observe"
+                }
+              },
+              "required": [
+                "class"
+              ]
+            },
+            "then": {
+              "properties": {
+                "failure_policy": {
+                  "const": "skip"
+                },
+                "capabilities": {
+                  "const": [
+                    "response.observe"
+                  ]
+                },
+                "granted_fields": {
+                  "items": {
+                    "const": "response.body"
+                  }
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "class": {
+                  "const": "completion.sink"
+                }
+              },
+              "required": [
+                "class"
+              ]
+            },
+            "then": {
+              "properties": {
+                "failure_policy": {
+                  "const": "retry-best-effort"
+                },
+                "capabilities": {
+                  "const": [
+                    "completion.sink"
+                  ]
+                },
+                "granted_fields": {
+                  "items": {
+                    "const": "completion.content"
+                  }
+                }
+              }
+            }
+          }
+        ]
+      }
+    }
+  }
+}

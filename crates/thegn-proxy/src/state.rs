@@ -74,8 +74,14 @@ impl AppState {
             limiter: Arc::new(RateLimiter::new()),
             inflight: Arc::new(InflightTracker::new()),
             metrics: Arc::new(Metrics::new()),
-            client: reqwest::Client::builder()
+            client: thegn_svc::reqwest_client_builder()
                 .connect_timeout(deadlines.connect)
+                // Upstream credentials travel in provider headers (`Authorization`,
+                // `x-api-key`, `api-key`); following a redirect could replay them to
+                // another host, so every redirect is refused as a dispatch error.
+                .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                    attempt.error("upstream redirects are refused")
+                }))
                 .build()
                 .expect("upstream deadline policy builds a reqwest client"),
             deadlines,
@@ -111,5 +117,72 @@ impl AppState {
             .read()
             .ok()
             .and_then(|g| g.get(provider).copied())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use thegn_core::db::Db;
+
+    #[tokio::test]
+    async fn proxy_client_refuses_upstream_redirects() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target.local_addr().unwrap();
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let hits = target_hits.clone();
+        let target_task = tokio::spawn(async move {
+            let (mut socket, _) = target.accept().await.unwrap();
+            hits.fetch_add(1, Ordering::SeqCst);
+            let mut scratch = [0_u8; 1024];
+            assert!(socket.read(&mut scratch).await.unwrap() > 0);
+            assert!(
+                socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok"
+                    )
+                    .await
+                    .is_ok()
+            );
+        });
+        let redirect = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redirect_addr = redirect.local_addr().unwrap();
+        let redirect_task = tokio::spawn(async move {
+            let (mut socket, _) = redirect.accept().await.unwrap();
+            let mut scratch = [0_u8; 1024];
+            assert!(socket.read(&mut scratch).await.unwrap() > 0);
+            let response = format!(
+                "HTTP/1.1 302 Found\r\nlocation: http://{target_addr}/leaked\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+            );
+            assert!(socket.write_all(response.as_bytes()).await.is_ok());
+        });
+        let config = crate::model::ProxyConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            routes: Vec::new(),
+            relay: Default::default(),
+            aliases: Default::default(),
+            last_resort: false,
+            usage_aware: false,
+            auto_tiers: Vec::new(),
+            price_table: Default::default(),
+            budget: Default::default(),
+        };
+        let state = AppState::new(config, Arc::new(Mutex::new(Db::open_memory().unwrap())), 0);
+
+        let response = state
+            .client
+            .get(format!("http://{redirect_addr}/"))
+            .header("x-api-key", "fixture-secret")
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), reqwest::StatusCode::FOUND);
+        assert_eq!(target_hits.load(Ordering::SeqCst), 0);
+        redirect_task.abort();
+        target_task.abort();
     }
 }

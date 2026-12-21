@@ -14,7 +14,7 @@
 //! [`remembered_agent_relaunch`] is the whole decision: a fail-open ladder
 //! over the remembered `worktrees.agent` row that composes the agent's spec
 //! through the SAME machinery an interactive launch uses
-//! ([`crate::direnv_warm::launch_spec_synced_with`] — sandbox, credentials,
+//! (`crate::direnv_warm::launch_spec_synced_with` — sandbox, credentials,
 //! bundles, the CPU cap and daemon-persistence by construction), optionally
 //! resumed through the harness's resume form when the `[[agents]]` entry
 //! opted in. [`apply_relaunch`] is the call-site fold the three spec workers
@@ -323,6 +323,10 @@ pub(crate) fn remembered_agent_relaunch(
             stage: stage.as_deref(),
             permissions: &[],
             widen_permissions: false,
+            interactive_session_identity: None,
+            working_directory: None,
+            env: &[],
+            handoff_issue: None,
         },
     )
     // Fail open: an unresolvable agent spec (provider down, sandbox error)
@@ -372,6 +376,7 @@ fn resume_command_override(
     if !entry.resume {
         return None;
     }
+    let effective_harness = crate::daemon::agent_open::harness_for_agent_stage(cfg, name, stage)?;
     // The walker sorts newest-first and bounds itself (MAX_SESSIONS reads);
     // it never errors — an unreadable store contributes nothing. `known` only
     // sets each record's unlinked flag; a DB miss is an empty set.
@@ -379,11 +384,14 @@ fn resume_command_override(
         .worktrees()
         .map(|rows| rows.into_iter().map(|r| r.worktree).collect())
         .unwrap_or_default();
+    // Filter by the harness that will actually render the resume command
+    // (`effective_harness`): a recorded pipeline stage may override the
+    // remembered entry's harness.
     let newest = thegn_svc::sessions::discover(
         cfg,
         &thegn_svc::sessions::SessionFilter {
             worktree: Some(worktree),
-            harness: None,
+            harness: Some(effective_harness.id()),
         },
         &known,
     )
@@ -535,6 +543,8 @@ mod tests {
         for (name, resume) in agents {
             c.agents.push(thegn_core::config::NamedCommand {
                 backends: Vec::new(),
+                failover: Default::default(),
+                params: Default::default(),
                 name: (*name).into(),
                 command: (*name).into(),
                 hints: Vec::new(),
@@ -608,6 +618,19 @@ mod tests {
         .unwrap();
     }
 
+    /// Seed a Codex rollout whose recorded cwd is `wt`.
+    fn seed_codex_session(home: &std::path::Path, wt: &str, id: &str) -> std::path::PathBuf {
+        let sessions = home.join("sessions").join("2026").join("12");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let path = sessions.join(format!("{id}.jsonl"));
+        std::fs::write(
+            &path,
+            format!(r#"{{"type":"session_meta","payload":{{"cwd":"{wt}"}}}}"#),
+        )
+        .unwrap();
+        path
+    }
+
     #[test]
     fn shell_record_never_relaunches() {
         with_state("shell-record", |_| {
@@ -632,6 +655,8 @@ mod tests {
             let mut cfg = cfg_with(&[("claude", false)]);
             cfg.tools.push(thegn_core::config::NamedCommand {
                 backends: Vec::new(),
+                failover: Default::default(),
+                params: Default::default(),
                 name: "yazi".into(),
                 command: "yazi".into(),
                 hints: Vec::new(),
@@ -666,6 +691,8 @@ mod tests {
             let mut cfg = cfg_with(&[("claude", false)]);
             cfg.tools.push(thegn_core::config::NamedCommand {
                 backends: Vec::new(),
+                failover: Default::default(),
+                params: Default::default(),
                 name: "yazi".into(),
                 command: "yazi".into(),
                 hints: Vec::new(),
@@ -750,6 +777,66 @@ mod tests {
     }
 
     #[test]
+    fn resume_discovery_ignores_newer_sessions_from_other_harnesses() {
+        with_state("resume-mixed-harness", |state| {
+            let mut cfg = cfg_with(&[("claude", true)]);
+            let home = state.join("mixed-harness-home");
+            cfg.usage = UsageConfig {
+                enabled: true,
+                allow_network: false,
+                discover_profiles: false,
+                profile_roots: Vec::new(),
+                providers: vec!["claude".into(), "codex".into()],
+                accounts: ["claude", "codex"]
+                    .into_iter()
+                    .map(|provider| thegn_core::usage::UsageAccount {
+                        name: provider.into(),
+                        provider: provider.into(),
+                        dir: home.display().to_string(),
+                        enabled: true,
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            let wt = worktree_path("resume-mixed-harness");
+            register(&wt, "claude");
+            seed_session(&home, &wt, "claude-older-session");
+            let claude_path = home
+                .join("projects")
+                .join("seeded")
+                .join("claude-older-session.jsonl");
+            std::fs::File::options()
+                .write(true)
+                .open(&claude_path)
+                .unwrap()
+                .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(30))
+                .unwrap();
+
+            let codex_path = seed_codex_session(&home, &wt, "rollout-2026-12-13T10-00-00-abc");
+            std::fs::File::options()
+                .write(true)
+                .open(&codex_path)
+                .unwrap()
+                .set_modified(std::time::SystemTime::now())
+                .unwrap();
+
+            let (_, spec) = remembered_agent_relaunch(&cfg, &wt, 3)
+                .unwrap()
+                .expect("relaunches");
+            let argv = spec.argv.join(" ");
+            assert!(
+                argv.contains("--resume claude-older-session"),
+                "the Claude transcript must be selected: {argv}"
+            );
+            assert!(
+                !argv.contains("rollout-2026-12-13T10-00-00-abc"),
+                "a Codex rollout must not reach Claude's resume form: {argv}"
+            );
+        });
+    }
+
+    #[test]
     fn resume_without_a_session_launches_cold() {
         with_state("resume-empty", |state| {
             let mut cfg = cfg_with(&[("claude", true)]);
@@ -810,10 +897,12 @@ mod tests {
                 ],
                 cwd: None,
                 env: Vec::new(),
+                secret_env_file: None,
                 backend: "host".into(),
                 warnings: Vec::new(),
                 degraded: false,
                 remote: false,
+                provider_sandbox: false,
             };
             let mut batch: Result<Vec<(u32, LaunchSpec)>, SpecError> =
                 Ok(vec![(3, shell()), (5, shell())]);
@@ -881,10 +970,12 @@ mod tests {
             ],
             cwd: None,
             env: Vec::new(),
+            secret_env_file: None,
             backend: "host".into(),
             warnings: Vec::new(),
             degraded: false,
             remote: false,
+            provider_sandbox: false,
         }
     }
 
@@ -928,10 +1019,12 @@ mod tests {
                     argv: vec![shell_launcher.display().to_string()],
                     cwd: Some(std::path::PathBuf::from(worktree.clone())),
                     env: Vec::new(),
+                    secret_env_file: None,
                     backend: "host".into(),
                     warnings: Vec::new(),
                     degraded: false,
                     remote: false,
+                    provider_sandbox: false,
                 },
             )]);
             assert_eq!(
@@ -1292,6 +1385,53 @@ mod tests {
                 argv.contains("--setting-sources user"),
                 "resumed stage launch must disable project hooks; argv: {argv}"
             );
+        });
+    }
+
+    #[test]
+    fn resume_discovery_ignores_newer_transcripts_from_other_harnesses() {
+        with_state("mixed-harness-resume", |state| {
+            let mut cfg = cfg_with(&[("claude", true)]);
+            let claude_home = state.join("claude-home");
+            let codex_home = state.join("codex-home");
+            cfg.usage = UsageConfig {
+                enabled: true,
+                allow_network: false,
+                discover_profiles: false,
+                profile_roots: Vec::new(),
+                providers: vec!["claude".into(), "codex".into()],
+                accounts: vec![
+                    thegn_core::usage::UsageAccount {
+                        name: "claude-test".into(),
+                        provider: "claude".into(),
+                        dir: claude_home.display().to_string(),
+                        enabled: true,
+                        ..Default::default()
+                    },
+                    thegn_core::usage::UsageAccount {
+                        name: "codex-test".into(),
+                        provider: "codex".into(),
+                        dir: codex_home.display().to_string(),
+                        enabled: true,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            };
+            let wt = worktree_path("mixed-harness-resume");
+            seed_session(&claude_home, &wt, "claude-session");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            seed_codex_session(&codex_home, &wt, "codex-session");
+
+            let db = Db::open().unwrap();
+            let command = resume_command_override(&cfg, "claude", &wt, &db, None)
+                .expect("the remembered Claude harness has a resumable session");
+
+            assert!(
+                command.contains("claude --resume claude-session"),
+                "{command}"
+            );
+            assert!(!command.contains("codex-session"), "{command}");
         });
     }
 

@@ -8,13 +8,15 @@
 //! written from the published docs and NOT verified live (unverified until
 //! live step I-2).
 //!
-//! Transport policy mirrors `issue/http.rs`: 20 s operation deadline, 5 s
-//! connect, 1 MiB body cap, no redirects, no ambient proxy. The token is
+//! Transport policy mirrors `issue/http.rs`: 20 s async operation deadline
+//! (one deadline across every page of timed I/O, not per request), 5 s connect,
+//! 1 MiB body cap, no redirects, no ambient proxy. The token is
 //! resolved per fetch and never appears in an error string.
 
 use super::{InboxBackend, InboxCaps, InboxError};
 use futures_util::future::BoxFuture;
 use serde::Deserialize;
+use std::collections::HashSet;
 use std::time::Duration;
 use thegn_core::config::InboxAccount;
 use thegn_core::inbox::{InboxItem, InboxPage, PageMode};
@@ -22,6 +24,7 @@ use thegn_core::secretref::BareAs;
 
 const DEFAULT_BASE: &str = "https://api.todoist.com";
 const OPERATION_TIMEOUT: Duration = Duration::from_secs(20);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_BODY_BYTES: usize = 1024 * 1024;
 const PAGE_LIMIT: usize = 200;
@@ -33,6 +36,8 @@ pub(super) struct TodoistBackend {
     token: String,
     filter: String,
     base: String,
+    /// The deadline for timed async I/O across every page.
+    operation_timeout: Duration,
 }
 
 impl TodoistBackend {
@@ -44,7 +49,16 @@ impl TodoistBackend {
             token: account.token.clone(),
             filter: account.filter.clone(),
             base: base.to_string(),
+            operation_timeout: OPERATION_TIMEOUT,
         })
+    }
+
+    /// The async fetch under one operation deadline, so a slow or endlessly
+    /// paginating server cannot hold it for `MAX_PAGES` request timeouts.
+    async fn fetch_bounded(&self, max_items: usize) -> Result<InboxPage, InboxError> {
+        tokio::time::timeout(self.operation_timeout, self.fetch_inner(max_items))
+            .await
+            .unwrap_or(Err(InboxError::Timeout))
     }
 
     async fn fetch_inner(&self, max_items: usize) -> Result<InboxPage, InboxError> {
@@ -55,21 +69,26 @@ impl TodoistBackend {
         )
         .filter(|t| !t.trim().is_empty())
         .ok_or_else(|| InboxError::Auth("token could not be resolved".into()))?;
-        let client = reqwest::Client::builder()
+        let client = crate::reqwest_client_builder()
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
             .no_gzip()
             .no_brotli()
             .no_deflate()
             .connect_timeout(CONNECT_TIMEOUT)
-            .timeout(OPERATION_TIMEOUT)
+            .timeout(REQUEST_TIMEOUT)
             .build()
             .map_err(|_| InboxError::Network("http client configuration failed".into()))?;
         let mut items = Vec::new();
+        let mut seen_ids = HashSet::new();
         let mut truncated = false;
         let mut cursor: Option<String> = None;
+        // The last page fetched named a next page that was not fetched (the
+        // page cap stopped the loop). `cursor` alone cannot say this: it
+        // keeps the previous page's cursor after the final page.
+        let mut more_pending = false;
         for _ in 0..MAX_PAGES {
-            let limit = PAGE_LIMIT.min(max_items.max(1) + 1);
+            let limit = max_items.clamp(1, PAGE_LIMIT - 1) + 1;
             let mut query = vec![("query", self.filter.clone()), ("limit", limit.to_string())];
             if let Some(c) = &cursor {
                 query.push(("cursor", c.clone()));
@@ -103,23 +122,33 @@ impl TodoistBackend {
             let page: TaskPage = serde_json::from_slice(&body)
                 .map_err(|_| InboxError::Parse("unexpected Todoist response shape".into()))?;
             for task in page.results {
+                let item = task.into_item();
+                if !seen_ids.insert(item.id.clone()) {
+                    continue;
+                }
                 if items.len() >= max_items {
                     truncated = true;
                     break;
                 }
-                items.push(task.into_item());
+                items.push(item);
             }
             if truncated {
                 break;
             }
             match page.next_cursor.filter(|c| !c.is_empty()) {
-                Some(c) => cursor = Some(c),
-                None => break,
+                Some(c) => {
+                    cursor = Some(c);
+                    more_pending = true;
+                }
+                None => {
+                    more_pending = false;
+                    break;
+                }
             }
         }
-        if !truncated && cursor.is_some() && items.len() >= max_items {
-            truncated = true;
-        }
+        // Pages left unfetched at the cap mean the snapshot is incomplete,
+        // however many items it holds.
+        truncated |= more_pending;
         Ok(InboxPage {
             items,
             removed: Vec::new(),
@@ -215,7 +244,7 @@ impl InboxBackend for TodoistBackend {
         _cursor: &'a str,
         max_items: usize,
     ) -> BoxFuture<'a, Result<InboxPage, InboxError>> {
-        Box::pin(self.fetch_inner(max_items))
+        Box::pin(self.fetch_bounded(max_items))
     }
 }
 

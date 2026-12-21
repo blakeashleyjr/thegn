@@ -13,6 +13,7 @@
 //!
 //! A small on-disk `(ip,user)` cache keeps control reads off the MCP hot path.
 
+use std::fs::{self, File, OpenOptions};
 use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -21,7 +22,7 @@ use std::time::{Duration, SystemTime};
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use thegn_core::config::{Config, RemoteTransport};
-use thegn_svc::vps::ssh_shim;
+use thegn_svc::vps::{registry, ssh_shim};
 
 /// Cached `(ip, user)` for a machine0 sandbox — avoids a `vm_get` per chrome
 /// git-tick. Written on every resolve; cleared on suspend/destroy (see [`clear`]).
@@ -29,6 +30,8 @@ use thegn_svc::vps::ssh_shim;
 struct Endpoint {
     ip: String,
     user: String,
+    #[serde(default)]
+    updated_at_ns: u128,
 }
 
 fn cache_dir() -> PathBuf {
@@ -39,16 +42,114 @@ fn cache_path(name: &str) -> PathBuf {
     cache_dir().join(format!("{name}.json"))
 }
 
-fn read_cache(name: &str) -> Option<(String, String)> {
+fn with_cache_lock<T>(f: impl FnOnce() -> T) -> Option<T> {
+    fs::create_dir_all(cache_dir()).ok()?;
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(cache_dir().join(".lock"))
+        .ok()?;
+    let _guard = lock_cache_file(&lock).ok()?;
+    let result = f();
+    Some(result)
+}
+
+#[cfg(unix)]
+struct CacheLockGuard<'a>(&'a File);
+
+#[cfg(unix)]
+fn lock_cache_file(file: &File) -> std::io::Result<CacheLockGuard<'_>> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: `file` is an open descriptor and remains alive for the lock's
+    // entire scope. The lock file is persistent, so processes share its inode.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+        Ok(CacheLockGuard(file))
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(unix)]
+impl Drop for CacheLockGuard<'_> {
+    fn drop(&mut self) {
+        use std::os::fd::AsRawFd;
+        // SAFETY: this is the same still-open descriptor that acquired LOCK_EX.
+        let _ = unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
+#[cfg(windows)]
+struct CacheLockGuard<'a> {
+    file: &'a File,
+    overlapped: windows_sys::Win32::System::IO::OVERLAPPED,
+}
+
+#[cfg(windows)]
+fn lock_cache_file(file: &File) -> std::io::Result<CacheLockGuard<'_>> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{LOCKFILE_EXCLUSIVE_LOCK, LockFileEx};
+    use windows_sys::Win32::System::IO::OVERLAPPED;
+
+    let mut overlapped = OVERLAPPED::default();
+    // SAFETY: the handle is open for this guard's lifetime, and `overlapped`
+    // remains stored in the guard until the matching unlock.
+    let locked = unsafe {
+        LockFileEx(
+            file.as_raw_handle(),
+            LOCKFILE_EXCLUSIVE_LOCK,
+            0,
+            1,
+            0,
+            &mut overlapped,
+        )
+    };
+    if locked != 0 {
+        Ok(CacheLockGuard { file, overlapped })
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(windows)]
+impl Drop for CacheLockGuard<'_> {
+    fn drop(&mut self) {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::UnlockFileEx;
+        // SAFETY: this guard holds the open handle and matching OVERLAPPED that
+        // acquired the exclusive byte-range lock.
+        let _ = unsafe { UnlockFileEx(self.file.as_raw_handle(), 0, 1, 0, &mut self.overlapped) };
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+struct CacheLockGuard<'a> {
+    _file: &'a File,
+}
+
+#[cfg(not(any(unix, windows)))]
+fn lock_cache_file(file: &File) -> std::io::Result<CacheLockGuard<'_>> {
+    Ok(CacheLockGuard { _file: file })
+}
+
+fn read_cache_unlocked(name: &str) -> Option<(String, String)> {
     let ep: Endpoint = serde_json::from_slice(&std::fs::read(cache_path(name)).ok()?).ok()?;
     (!ep.ip.is_empty()).then_some((ep.ip, ep.user))
 }
 
+#[cfg(test)]
 fn write_cache(name: &str, ip: &str, user: &str) {
-    let _ = std::fs::create_dir_all(cache_dir()); // best-effort: dir prep: a later write reports the real failure
+    let _ = with_cache_lock(|| write_cache_unlocked(name, ip, user));
+}
+
+fn write_cache_unlocked(name: &str, ip: &str, user: &str) {
     if let Ok(js) = serde_json::to_vec(&Endpoint {
         ip: ip.to_string(),
         user: user.to_string(),
+        updated_at_ns: SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos(),
     }) {
         // best-effort: the cache is an optimization; a miss re-resolves via MCP.
         let _ = std::fs::write(cache_path(name), js);
@@ -84,10 +185,27 @@ fn read_down(name: &str) -> Option<String> {
     Some(std::fs::read_to_string(&p).ok()?.trim().to_string())
 }
 
-fn note_down(name: &str, reason: &str) {
-    let _ = std::fs::create_dir_all(cache_dir()); // best-effort: dir prep: a later write reports the real failure
+fn note_down_unlocked(name: &str, reason: &str) {
     // best-effort: the marker is an optimization; a miss just re-resolves.
     let _ = std::fs::write(down_path(name), reason);
+}
+
+/// Record a failed provider resolve: prime the down-marker AND drop the cached
+/// endpoint. Control reads consult the cache before the marker, so a surviving
+/// cache entry would keep sending every poll to the dead VM's old address and
+/// the backoff would never apply.
+fn note_resolve_failure(name: &str, reason: &str, started_at_ns: u128) {
+    let _ = with_cache_lock(|| {
+        let newer_endpoint = std::fs::read(cache_path(name))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Endpoint>(&bytes).ok())
+            .is_some_and(|endpoint| endpoint.updated_at_ns >= started_at_ns);
+        if newer_endpoint {
+            return;
+        }
+        note_down_unlocked(name, reason);
+        let _ = std::fs::remove_file(cache_path(name)); // best-effort: the entry may already be gone
+    });
 }
 
 /// Path of the "mosh doesn't work on this VM's network" marker (sibling of the
@@ -108,26 +226,36 @@ fn should_skip_mosh(marker_present: bool) -> bool {
 }
 
 fn nomosh_present(name: &str) -> bool {
-    nomosh_path(name).exists()
+    with_cache_lock(|| nomosh_path(name).exists()).unwrap_or(false)
 }
 
 fn note_nomosh(name: &str) {
-    let _ = std::fs::create_dir_all(cache_dir()); // best-effort: dir prep: a later write reports the real failure
-    // best-effort: a miss just re-probes mosh next open (pays the ~18s timeout again).
-    let _ = std::fs::write(nomosh_path(name), "mosh session failed to establish");
+    let _ = with_cache_lock(|| {
+        // best-effort: a miss just re-probes mosh next open (pays the ~18s timeout again).
+        let _ = std::fs::write(nomosh_path(name), "mosh session failed to establish");
+    });
 }
 
 fn clear_nomosh(name: &str) {
-    let _ = std::fs::remove_file(nomosh_path(name)); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
+    let _ = with_cache_lock(|| {
+        let _ = std::fs::remove_file(nomosh_path(name)); // best-effort cleanup
+    });
 }
 
 /// Drop a machine0 sandbox's cached endpoint (call on suspend/destroy so a parked
 /// or gone VM's stale IP is never served to a control read). Also wipes the
 /// `nomosh` marker so a recreated VM at the same name re-probes mosh.
+/// An invalid name (e.g. `../x`) is ignored: it could never have produced a
+/// cache file, and joining it would reach outside the cache directory.
 pub fn clear(name: &str) {
-    let _ = std::fs::remove_file(down_path(name)); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
-    let _ = std::fs::remove_file(nomosh_path(name)); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
-    let _ = std::fs::remove_file(cache_path(name)); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
+    if registry::checked_name(name).is_err() {
+        return;
+    }
+    let _ = with_cache_lock(|| {
+        let _ = std::fs::remove_file(down_path(name)); // best-effort cleanup
+        let _ = std::fs::remove_file(nomosh_path(name)); // best-effort cleanup
+        let _ = std::fs::remove_file(cache_path(name)); // best-effort cleanup
+    });
 }
 
 /// Resolve `(ip, ssh user, pane transport)` for the named sandbox. `wake`
@@ -135,59 +263,84 @@ pub fn clear(name: &str) {
 /// waking, using the cache fast-path first. The transport is the owning env's
 /// `[env.<name>.provider] transport` (default mosh).
 fn resolve(cfg: &Config, name: &str, wake: bool) -> Result<(String, String, RemoteTransport)> {
-    let mut transport = RemoteTransport::Mosh;
+    let transport = RemoteTransport::Mosh;
     // Control reads: trust the cache (cheap; a stale entry just fails the ssh and
     // the chrome falls back to cached glyphs). Interactive attaches always
     // re-resolve so a suspended VM is woken and the cache refreshed. (The cache
     // never drives the pane, so its lack of a transport is fine.)
-    if !wake && let Some((ip, user)) = read_cache(name) {
-        return Ok((ip, user, transport));
-    }
-    // Control reads back off while a fresh down-marker stands — one `stat` +
-    // small read instead of a per-poll MCP call against a VM that just failed.
-    if !wake && let Some(reason) = read_down(name) {
-        return Err(anyhow!(
-            "machine0-ssh: {name} recently unreachable ({reason}); backing off"
-        ));
-    }
-    // Keep the last real provider error so the failure the user sees names the
-    // actual cause (quota/limit, not-RUNNING, ssh-auth) instead of a generic
-    // "could not resolve" — the true reason (e.g. MACHINE_LIMIT_REACHED) would
-    // otherwise be swallowed here after only priming the down-marker.
-    let mut last_err: Option<String> = None;
-    for envc in cfg.env.values() {
-        let pc = &envc.provider;
-        if pc.provider.trim() != "machine0" {
-            continue;
+    if !wake
+        && let Some((cached, down)) =
+            with_cache_lock(|| (read_cache_unlocked(name), read_down(name)))
+    {
+        if let Some((ip, user)) = cached {
+            return Ok((ip, user, transport));
         }
-        transport = pc.transport;
-        // Sandbox names are globally unique per account, so any machine0 env with
-        // a resolvable key works (mirrors `vps_bridge::resolve_ip`).
+        if let Some(reason) = down {
+            return Err(anyhow!(
+                "machine0-ssh: {name} recently unreachable ({reason}); backing off"
+            ));
+        }
+    }
+    resolve_providers(cfg.env.values().map(|env| &env.provider), name, |pc| {
+        if pc.provider.trim() != "machine0" {
+            return Ok(None);
+        }
         let Some(provider) = crate::provider_factory::machine0_provider_for(pc, name) else {
-            continue;
+            return Ok(None);
         };
         // Current-thread: one network call does not need a worker per core.
         // See `agent::provider_runtime`.
         let rt = crate::agent::provider_runtime()?;
-        let res = if wake {
+        Ok(Some(if wake {
             rt.block_on(provider.resolve_endpoint(name))
         } else {
             rt.block_on(provider.peek_endpoint(name))
+        }))
+    })
+}
+
+fn resolve_providers<'a>(
+    providers: impl IntoIterator<Item = &'a thegn_core::config::EnvProviderConfig>,
+    name: &str,
+    mut lookup: impl FnMut(
+        &thegn_core::config::EnvProviderConfig,
+    ) -> Result<Option<Result<(String, String)>>>,
+) -> Result<(String, String, RemoteTransport)> {
+    // Keep the last real provider error so the failure the user sees names the
+    // actual cause instead of a generic "could not resolve".
+    let mut last_err: Option<String> = None;
+    let started_at_ns = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    for pc in providers {
+        if pc.provider.trim() != "machine0" {
+            continue;
+        }
+        let transport = pc.transport;
+        // Sandbox names are globally unique per account, so any matching
+        // machine0 account can own the VM.
+        let Some(res) = lookup(pc)? else {
+            continue;
         };
         match res {
             Ok((ip, user)) => {
-                write_cache(name, &ip, &user);
-                let _ = std::fs::remove_file(down_path(name)); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
+                let _ = with_cache_lock(|| {
+                    write_cache_unlocked(name, &ip, &user);
+                    let _ = std::fs::remove_file(down_path(name)); // best-effort cleanup
+                });
                 return Ok((ip, user, transport));
             }
             // Both wake and control failures prime the backoff (a failed
             // interactive attach is the same dead VM the next poll would hit).
             Err(e) => {
                 let msg = format!("{e:#}");
-                note_down(name, &msg);
                 last_err = Some(msg);
             }
         }
+    }
+    if let Some(cause) = &last_err {
+        note_resolve_failure(name, cause, started_at_ns);
     }
     match last_err {
         Some(cause) => Err(anyhow!(
@@ -292,6 +445,9 @@ fn reset_terminal() {
 /// live pane instead of leaving a dead pane; a sticky `nomosh` marker then makes
 /// the next open skip mosh outright.
 pub fn run(cfg: &Config, name: &str, cmd: &[String]) -> Result<()> {
+    // Validate before the name reaches any cache/marker path or the provider:
+    // `../x` would otherwise read, write and delete files outside the cache dir.
+    let name = registry::checked_name(name).context("machine0-ssh: invalid VM name")?;
     let interactive = std::io::stdin().is_terminal();
     let (ip, user, transport) = resolve(cfg, name, interactive)?;
     let key = thegn_core::managed_ssh::read_unique_instance("machine0", name)?
@@ -304,6 +460,7 @@ pub fn run(cfg: &Config, name: &str, cmd: &[String]) -> Result<()> {
         ip,
         user,
         key_path: key,
+        scope: None,
     };
     shim.prepare_known_hosts()
         .context("machine0-ssh: prepare the per-instance known_hosts pin")?;
@@ -318,33 +475,20 @@ pub fn run(cfg: &Config, name: &str, cmd: &[String]) -> Result<()> {
 
     if try_mosh {
         let margv = mosh_argv(&shim, cmd)?;
-        // SPAWN (not exec) so we survive a mosh failure and can fall back to ssh
-        // in this same live pane. mosh owns our stdio/TTY while it runs; this
-        // bridge is an off-loop CLI process, so a blocking child wait is fine.
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "off-loop CLI bridge: block on the mosh child so a UDP-blocked \
-                      timeout falls back to ssh instead of killing the pane"
-        )]
-        let status = std::process::Command::new(&margv[0])
-            .args(&margv[1..])
-            .status();
-        match status {
-            // Clean mosh session (incl. a normal logout) → mosh works here; drop
-            // any stale marker and close the pane as usual.
-            Ok(s) if s.success() => {
-                clear_nomosh(name);
-                return Ok(());
-            }
-            // Non-zero exit (the UDP-blocked "Timed out waiting for server" case
-            // exits non-zero after ~18s) or a spawn error → remember mosh is bad
-            // for this VM, reset the terminal mosh may have dirtied, and fall
-            // through to the plain-ssh exec below.
-            _ => {
+        // A client diagnostic cannot prove the remote command did not start:
+        // UDP loss can hide the server's state after it releases the command.
+        // Only a local spawn failure is unambiguous evidence that mosh never
+        // ran, so only that case may retry the command over ssh.
+        return run_mosh_attempt(
+            &margv,
+            || {
                 note_nomosh(name);
                 reset_terminal();
-            }
-        }
+                let argv = ssh_argv(&shim, cmd, true)?;
+                exec_ssh(&argv)
+            },
+            || clear_nomosh(name),
+        );
     }
 
     // Plain ssh: chosen up front (non-mosh transport, mosh-less image, or a
@@ -352,6 +496,32 @@ pub fn run(cfg: &Config, name: &str, cmd: &[String]) -> Result<()> {
     let argv = ssh_argv(&shim, cmd, interactive)?;
     // CLI bridge process: hand the PTY/stdio to ssh from here.
     exec_ssh(&argv)
+}
+
+fn run_mosh_attempt(
+    margv: &[String],
+    on_spawn_failure: impl FnOnce() -> Result<()>,
+    on_success: impl FnOnce(),
+) -> Result<()> {
+    let mut child = match std::process::Command::new(&margv[0])
+        .args(&margv[1..])
+        .stderr(Stdio::inherit())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(_) => return on_spawn_failure(),
+    };
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "off-loop CLI bridge: wait for mosh to finish"
+    )]
+    let status = child.wait().context("machine0-ssh: wait for mosh")?;
+    if status.success() {
+        on_success();
+        Ok(())
+    } else {
+        Err(anyhow!("machine0-ssh: mosh session exited with {status}"))
+    }
 }
 
 /// Replace this process with ssh (Unix: `exec` — ssh owns the PTY/stdio and we
@@ -397,12 +567,64 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn mosh_nonzero_exit_with_ambiguous_diagnostic_does_not_replay_command() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let ssh_invocations = AtomicUsize::new(0);
+        let marker_written = AtomicBool::new(false);
+        let margv = [
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "printf '%s\\n' 'mosh: Did not find mosh server startup message.' >&2; exit 1"
+                .to_string(),
+        ];
+        let result = run_mosh_attempt(
+            &margv,
+            || {
+                marker_written.store(true, Ordering::SeqCst);
+                ssh_invocations.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+            || {},
+        );
+
+        assert!(result.is_err());
+        assert_eq!(ssh_invocations.load(Ordering::SeqCst), 0);
+        assert!(!marker_written.load(Ordering::SeqCst));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mosh_spawn_failure_falls_back_to_ssh_and_marks_unavailable() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let ssh_invocations = AtomicUsize::new(0);
+        let marker_written = AtomicBool::new(false);
+        let margv = ["/missing/machine0-mosh-client".to_string()];
+        let result = run_mosh_attempt(
+            &margv,
+            || {
+                marker_written.store(true, Ordering::SeqCst);
+                ssh_invocations.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+            || {},
+        );
+
+        assert!(result.is_ok());
+        assert_eq!(ssh_invocations.load(Ordering::SeqCst), 1);
+        assert!(marker_written.load(Ordering::SeqCst));
+    }
+
+    #[test]
     fn ssh_argv_forces_tty_and_appends_cmd() {
         let shim = ssh_shim::SshShim {
             name: "m0-dev".into(),
             ip: "203.0.113.9".into(),
             user: "root".into(),
             key_path: "/state/ssh/id".into(),
+            scope: None,
         };
         // Interactive: -tt injected right after "ssh"; host trails.
         let argv = ssh_argv(&shim, &[], true).unwrap();
@@ -433,6 +655,7 @@ mod tests {
             ip: "203.0.113.9".into(),
             user: "root".into(),
             key_path: "/state/ssh/id".into(),
+            scope: None,
         };
         let argv = mosh_argv(&shim, &[]).unwrap();
         assert_eq!(argv[0], "mosh");
@@ -450,12 +673,118 @@ mod tests {
     }
 
     #[test]
+    fn clear_ignores_a_name_that_escapes_the_cache_dir() {
+        let state = crate::testenv::IsolatedState::new();
+        std::fs::create_dir_all(cache_dir()).unwrap();
+        // cache_dir() is <thegn_dir>/machine0, so "../victim" names
+        // <thegn_dir>/victim.json — a file the bridge does not own.
+        let victim = state.thegn_dir().join("victim.json");
+        std::fs::write(&victim, b"{}").unwrap();
+        clear("../victim");
+        assert!(
+            victim.exists(),
+            "clear must not delete outside the cache dir"
+        );
+        // A valid name is still cleared.
+        write_cache("m0-dev", "203.0.113.9", "root");
+        std::fs::write(down_path("m0-dev"), "unreachable").unwrap();
+        note_nomosh("m0-dev");
+        assert!(cache_path("m0-dev").exists());
+        clear("m0-dev");
+        assert!(!cache_path("m0-dev").exists());
+        assert!(!down_path("m0-dev").exists());
+        assert!(!nomosh_path("m0-dev").exists());
+    }
+
+    #[test]
+    fn run_refuses_an_invalid_name_before_touching_the_cache() {
+        let state = crate::testenv::IsolatedState::new();
+        std::fs::create_dir_all(cache_dir()).unwrap();
+        let planted = state.thegn_dir().join("planted.json");
+        std::fs::write(&planted, br#"{"ip":"203.0.113.9","user":"root"}"#).unwrap();
+        let err = run(&Config::default(), "../planted", &[]).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("invalid VM name"),
+            "refused up front: {err:#}"
+        );
+    }
+
+    #[test]
+    fn a_failed_resolve_makes_control_reads_back_off_instead_of_using_the_cache() {
+        let _state = crate::testenv::IsolatedState::new();
+        // An earlier successful resolve cached the endpoint…
+        write_cache("m0-dev", "203.0.113.9", "root");
+        // …then the provider search failed. The failure path itself retires it.
+        let provider = thegn_core::config::EnvProviderConfig {
+            api_version: None,
+            provider: "machine0".into(),
+            ..Default::default()
+        };
+        let result = resolve_providers([&provider], "m0-dev", |_| {
+            Ok(Some(Err(anyhow!("VM not RUNNING"))))
+        });
+        assert!(result.is_err());
+        let err = resolve(&Config::default(), "m0-dev", false).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("backing off"),
+            "control read must honour the down-marker, not the stale cache: {err:#}"
+        );
+    }
+
+    #[test]
+    fn a_later_provider_account_can_succeed_after_an_earlier_miss() {
+        let _state = crate::testenv::IsolatedState::new();
+        let providers = [
+            thegn_core::config::EnvProviderConfig {
+                api_version: None,
+                provider: "machine0".into(),
+                ..Default::default()
+            },
+            thegn_core::config::EnvProviderConfig {
+                api_version: None,
+                provider: "machine0".into(),
+                ..Default::default()
+            },
+        ];
+        let mut calls = 0;
+        let resolved = resolve_providers(providers.iter(), "m0-dev", |_| {
+            calls += 1;
+            if calls == 1 {
+                Ok(Some(Err(anyhow!("VM not found in this account"))))
+            } else {
+                Ok(Some(Ok(("203.0.113.10".into(), "root".into()))))
+            }
+        })
+        .unwrap();
+        assert_eq!(resolved.0, "203.0.113.10");
+        assert_eq!(calls, 2);
+        assert_eq!(
+            read_cache_unlocked("m0-dev"),
+            Some(("203.0.113.10".into(), "root".into()))
+        );
+        assert!(!down_path("m0-dev").exists());
+    }
+
+    #[test]
+    fn an_older_failed_lookup_cannot_remove_a_newer_success() {
+        let _state = crate::testenv::IsolatedState::new();
+        write_cache("m0-dev", "203.0.113.10", "root");
+        note_resolve_failure("m0-dev", "older lookup failed", 0);
+        assert_eq!(
+            read_cache_unlocked("m0-dev"),
+            Some(("203.0.113.10".into(), "root".into()))
+        );
+        assert!(!down_path("m0-dev").exists());
+    }
+
+    #[test]
     fn argv_builders_refuse_an_invalid_name() {
         let shim = ssh_shim::SshShim {
             name: "../m0".into(),
             ip: "203.0.113.9".into(),
             user: "root".into(),
             key_path: "/state/ssh/id".into(),
+            scope: None,
         };
 
         assert!(ssh_argv(&shim, &[], true).is_err());

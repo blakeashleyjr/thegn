@@ -31,17 +31,73 @@ impl ImportedLayout {
     /// Offer this import as a new-worktree template: each window's command
     /// becomes one pane of the `commands` even-split (an empty command is a
     /// plain shell), riding the existing `[[worktree_templates]]` apply path.
+    ///
+    /// The new worktree stands in for the project `root`, and template
+    /// commands are typed into a shell already in the worktree, so a window
+    /// cwd becomes a leading `cd` (THE-3389): a cwd at or under `root`, or a
+    /// relative one (tmuxinator resolves those against `root`), is entered
+    /// relative to the worktree; any other cwd is entered as written.
     pub fn to_worktree_template(&self) -> crate::config::WorktreeTemplate {
         crate::config::WorktreeTemplate {
             name: self.name.clone(),
             commands: self
                 .windows
                 .iter()
-                .map(|w| w.command.clone().unwrap_or_default())
+                .map(|w| {
+                    let command = w.command.clone().unwrap_or_default();
+                    match w.cwd.as_deref().and_then(|cwd| cd_for(&self.root, cwd)) {
+                        Some(cd) if command.trim().is_empty() => cd,
+                        // Group the full command list so a failed `cd` gates
+                        // every startup command, including semicolon lists.
+                        Some(cd) => format!("{cd} && {{ {command}; }}"),
+                        None => command,
+                    }
+                })
                 .collect(),
             ..Default::default()
         }
     }
+}
+
+/// The `cd` that moves a worktree shell to window `cwd` of a project rooted at
+/// `root`, or `None` when the window runs in the root itself.
+fn cd_for(root: &str, cwd: &str) -> Option<String> {
+    if cwd.chars().any(|c| c.is_control()) {
+        // Template commands are sent as PTY keystrokes. Never put terminal
+        // controls from a path into that input stream.
+        return Some("false".to_string());
+    }
+    let root_path = Path::new(root);
+    let cwd_path = Path::new(cwd);
+    let absolute = cwd_path.is_absolute() || cwd == "~" || cwd.starts_with("~/");
+    if cwd.is_empty() || cwd == "." || cwd_path == root_path {
+        return None;
+    }
+    if !absolute {
+        return Some(format!("cd {}", sh_quote(&format!("./{cwd}"))));
+    }
+    if !root.is_empty()
+        && let Ok(relative) = cwd_path.strip_prefix(root_path)
+    {
+        if relative.as_os_str().is_empty() {
+            return None;
+        }
+        if let Some(relative) = relative.to_str() {
+            return Some(format!("cd {}", sh_quote(&format!("./{relative}"))));
+        }
+    }
+    // Outside the project: preserve an absolute path, or leave a leading `~`
+    // unquoted so the interactive shell expands it.
+    Some(match cwd.strip_prefix("~/") {
+        Some(rest) => format!("cd ~/{}", sh_quote(rest)),
+        None if cwd == "~" => "cd ~".to_string(),
+        None => format!("cd {}", sh_quote(cwd)),
+    })
+}
+
+/// POSIX single-quote `s` for a shell command line.
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
 }
 
 /// Parse a tmuxinator project file (YAML): `name`, `root`, and a `windows`
@@ -143,10 +199,38 @@ pub fn parse_any(path: &Path, src: &str) -> Result<Vec<ImportedLayout>> {
     }
 }
 
+/// The largest project file discovery reads. Real tmuxinator/sesh files are a
+/// few KiB; anything bigger is skipped rather than slurped.
+pub const MAX_LAYOUT_FILE_BYTES: u64 = 1024 * 1024;
+
+/// Read `path` only if it is a regular file (symlinks followed) no larger than
+/// [`MAX_LAYOUT_FILE_BYTES`]. A FIFO, socket or device named `*.yml` would
+/// otherwise block `read_to_string` forever (opening a FIFO for reading waits
+/// for a writer) or read without bound, on the thread that opened the picker.
+fn read_layout_file(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let file = open_layout_file(path)?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX_LAYOUT_FILE_BYTES {
+        return None;
+    }
+    let mut src = String::new();
+    file.take(MAX_LAYOUT_FILE_BYTES + 1)
+        .read_to_string(&mut src)
+        .ok()?;
+    (src.len() as u64 <= MAX_LAYOUT_FILE_BYTES).then_some(src)
+}
+
+/// Open a discovery candidate with the regular-file check applied to its descriptor.
+fn open_layout_file(path: &Path) -> Option<std::fs::File> {
+    crate::fsperm::open_regular_file_following(path).ok()
+}
+
 /// Discover importable layouts under the conventional config locations:
 /// `<config_home>/tmuxinator/*.yml|*.yaml` and `<config_home>/sesh/sesh.toml`.
-/// Best-effort: unreadable or malformed files are skipped (an import offer
-/// must never break the new-worktree flow). Sorted by name for a stable list.
+/// Best-effort: unreadable, malformed, oversized or non-regular files are
+/// skipped (an import offer must never break or hang the new-worktree flow).
+/// Sorted by name for a stable list.
 pub fn discover_layouts(config_home: &Path) -> Vec<ImportedLayout> {
     let mut out: Vec<ImportedLayout> = Vec::new();
     let tmuxinator_dir = config_home.join("tmuxinator");
@@ -161,7 +245,7 @@ pub fn discover_layouts(config_home: &Path) -> Vec<ImportedLayout> {
             if ext != "yml" && ext != "yaml" {
                 continue;
             }
-            if let Ok(src) = std::fs::read_to_string(&path)
+            if let Some(src) = read_layout_file(&path)
                 && let Ok(layout) = parse_tmuxinator(&src)
             {
                 out.push(layout);
@@ -169,7 +253,7 @@ pub fn discover_layouts(config_home: &Path) -> Vec<ImportedLayout> {
         }
     }
     let sesh_file = config_home.join("sesh/sesh.toml");
-    if let Ok(src) = std::fs::read_to_string(&sesh_file)
+    if let Some(src) = read_layout_file(&sesh_file)
         && let Ok(layouts) = parse_sesh(&src)
     {
         out.extend(layouts);
@@ -312,10 +396,115 @@ name = "scratch"
         let l = parse_tmuxinator(TMUXINATOR).unwrap();
         let t = l.to_worktree_template();
         assert_eq!(t.name, "widget");
-        assert_eq!(t.commands, vec!["nvim", "cargo run", ""]);
+        // THE-3389: the server window's cwd is carried (relative to the
+        // project root, which the new worktree stands in for).
+        assert_eq!(t.commands, vec!["nvim", "cd './api' && { cargo run; }", ""]);
         assert!(
             t.layout.is_none(),
             "imports use commands, not named layouts"
+        );
+    }
+
+    /// THE-3389: every window cwd shape becomes a `cd` the worktree shell
+    /// runs before the command (or alone, for a plain shell).
+    #[test]
+    fn to_worktree_template_carries_window_cwd() {
+        let win = |cwd: Option<&str>, command: Option<&str>| ImportedWindow {
+            name: "w".into(),
+            cwd: cwd.map(Into::into),
+            command: command.map(Into::into),
+        };
+        let layout = ImportedLayout {
+            name: "p".into(),
+            root: "~/code/widget/".into(),
+            windows: vec![
+                // The project root itself: the worktree root, no `cd`.
+                win(Some("~/code/widget"), Some("make")),
+                // Under the root: relative to the worktree.
+                win(Some("~/code/widget/api/v2"), Some("cargo run")),
+                // Relative: tmuxinator resolves it against the project root.
+                win(Some("web"), None),
+                // Outside the root: kept as written, `~` left to the shell.
+                win(Some("~/notes dir"), Some("nvim")),
+                win(Some("/srv/it's"), Some("ls")),
+                // A sibling that merely shares the root's prefix.
+                win(Some("~/code/widgets"), None),
+                win(None, Some("htop")),
+            ],
+        };
+        assert_eq!(
+            layout.to_worktree_template().commands,
+            vec![
+                "make",
+                "cd './api/v2' && { cargo run; }",
+                "cd './web'",
+                "cd ~/'notes dir' && { nvim; }",
+                "cd '/srv/it'\\''s' && { ls; }",
+                "cd ~/'code/widgets'",
+                "htop",
+            ]
+        );
+        // sesh's configured path is the imported project root. A template
+        // uses the selected worktree as that root, even when its path differs.
+        let sesh = parse_sesh(
+            "[[session]]\nname = \"d\"\npath = \"~/dotfiles\"\nstartup_command = \"nvim\"\n",
+        )
+        .unwrap();
+        assert_eq!(sesh[0].root, "~/dotfiles");
+        assert_eq!(sesh[0].to_worktree_template().commands, vec!["nvim"]);
+    }
+
+    #[test]
+    fn to_worktree_template_normalizes_paths_and_gates_startup_commands() {
+        let layout = ImportedLayout {
+            name: "p".into(),
+            root: "/repo".into(),
+            windows: vec![
+                ImportedWindow {
+                    name: "repeated".into(),
+                    cwd: Some("/repo//api".into()),
+                    command: Some("prepare; start".into()),
+                },
+                ImportedWindow {
+                    name: "root".into(),
+                    cwd: Some("/".into()),
+                    command: Some("make".into()),
+                },
+                ImportedWindow {
+                    name: "relative".into(),
+                    cwd: Some("api dir".into()),
+                    command: Some("run".into()),
+                },
+                ImportedWindow {
+                    name: "control".into(),
+                    cwd: Some("api\u{1b}[31m".into()),
+                    command: Some("start".into()),
+                },
+            ],
+        };
+        assert_eq!(
+            layout.to_worktree_template().commands,
+            vec![
+                "cd './api' && { prepare; start; }",
+                "cd '/' && { make; }",
+                "cd './api dir' && { run; }",
+                "false && { start; }",
+            ]
+        );
+
+        // A project rooted at `/` still rebases an absolute child directory.
+        let root = ImportedLayout {
+            name: "rooted".into(),
+            root: "/".into(),
+            windows: vec![ImportedWindow {
+                name: "api".into(),
+                cwd: Some("/api".into()),
+                command: Some("cargo run".into()),
+            }],
+        };
+        assert_eq!(
+            root.to_worktree_template().commands,
+            vec!["cd './api' && { cargo run; }"]
         );
     }
 
@@ -342,5 +531,58 @@ name = "scratch"
         // A missing config home is just an empty offer.
         assert!(discover_layouts(&home.join("missing")).is_empty());
         let _ = std::fs::remove_dir_all(&home); // best-effort: test cleanup: scratch removal must never fail the test
+    }
+
+    #[test]
+    fn discover_layouts_skips_oversized_files() {
+        let home = std::env::temp_dir().join(format!("tg-layouts-big-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home); // best-effort: test setup: fresh scratch dir
+        std::fs::create_dir_all(home.join("tmuxinator")).unwrap();
+        std::fs::create_dir_all(home.join("sesh")).unwrap();
+        // Valid YAML/TOML, padded past the cap with a comment.
+        let pad = "#".repeat(MAX_LAYOUT_FILE_BYTES as usize);
+        std::fs::write(
+            home.join("tmuxinator/huge.yml"),
+            format!("name: huge\nwindows:\n  - a: ls\n{pad}\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            home.join("sesh/sesh.toml"),
+            format!("[[session]]\nname = \"bigsesh\"\n{pad}\n"),
+        )
+        .unwrap();
+        std::fs::write(home.join("tmuxinator/small.yml"), "name: small\n").unwrap();
+        let found = discover_layouts(&home);
+        assert_eq!(
+            found.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(),
+            vec!["small"],
+            "files over MAX_LAYOUT_FILE_BYTES are skipped"
+        );
+        let _ = std::fs::remove_dir_all(&home); // best-effort: test cleanup: scratch removal must never fail the test
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn layout_file_open_does_not_block_on_a_fifo() {
+        use nix::fcntl::{OFlag, open};
+        use nix::sys::stat::Mode;
+
+        let home = tempfile::tempdir().unwrap();
+        let fifo = home.path().join("pipe.yml");
+        nix::unistd::mkfifo(&fifo, Mode::from_bits_truncate(0o600)).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader_fifo = fifo.clone();
+        std::thread::spawn(move || {
+            tx.send(open_layout_file(&reader_fifo)).unwrap();
+        });
+        let found = rx.recv_timeout(std::time::Duration::from_secs(5));
+        if found.is_err() {
+            // Unblock a stuck FIFO reader without blocking if it has already exited.
+            if let Ok(fd) = open(&fifo, OFlag::O_WRONLY | OFlag::O_NONBLOCK, Mode::empty()) {
+                drop(fd);
+            }
+        }
+        let file = found.expect("opening a FIFO discovery candidate blocked");
+        assert!(file.is_none(), "FIFO candidates must be refused");
     }
 }

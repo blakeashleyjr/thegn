@@ -149,7 +149,7 @@ impl S3SnapshotStore {
             .enable_all()
             .build()
             .context("snapshot store runtime")?;
-        let http = reqwest::Client::builder()
+        let http = crate::reqwest_client_builder()
             .timeout(HTTP_TIMEOUT)
             .https_only(!loopback)
             .redirect(reqwest::redirect::Policy::none())
@@ -364,8 +364,22 @@ impl SnapshotStore for S3SnapshotStore {
     }
 
     fn delete(&self, key: &SnapshotKey, id: &str) -> Result<()> {
+        let root = self.key_root(key);
+        let manifest_key = format!("{root}{id}/manifest.json");
+        anyhow::ensure!(
+            manifest_id_from_key(&root, &manifest_key) == Some(id),
+            "invalid snapshot id {id:?}"
+        );
         let prefix = format!("{}{id}/", self.key_root(key));
         for k in self.list_keys(&prefix)? {
+            let relative = k.strip_prefix(&prefix).ok_or_else(|| {
+                anyhow::anyhow!("LIST returned key outside requested generation: {k}")
+            })?;
+            anyhow::ensure!(
+                !relative.contains('/')
+                    && matches!(relative, "manifest.json" | "bundle" | "patch" | "tar"),
+                "LIST returned unexpected key for snapshot generation: {k}"
+            );
             self.delete_object(&k)?;
         }
         Ok(())
@@ -539,7 +553,7 @@ mod tests {
         let s = S3SnapshotStore::new(&cfg("https://minio.local:9000"), &resolver).unwrap();
         assert_eq!(
             s.object_key(&key(), "00000000000000000001-abc", "bundle"),
-            "thegn/repo/wt/hetzner/00000000000000000001-abc/bundle"
+            "thegn/v2/repo/wt/hetzner/00000000000000000001-abc/bundle"
         );
         let url = s
             .bucket
@@ -549,7 +563,7 @@ mod tests {
         // Path style: bucket in the path, followed by the object key.
         assert!(
             url.path()
-                .starts_with("/tg-snaps/thegn/repo/wt/hetzner/id1/tar")
+                .starts_with("/tg-snaps/thegn/v2/repo/wt/hetzner/id1/tar")
         );
         assert!(
             url.query().unwrap_or("").contains("X-Amz-Signature"),
@@ -638,24 +652,24 @@ mod tests {
         let s = S3SnapshotStore::new(&c, &resolver).unwrap();
         assert_eq!(
             s.object_key(&key(), "id", "patch"),
-            "repo/wt/hetzner/id/patch"
+            "v2/repo/wt/hetzner/id/patch"
         );
-        assert_eq!(s.key_root(&key()), "repo/wt/hetzner/");
+        assert_eq!(s.key_root(&key()), "v2/repo/wt/hetzner/");
     }
 
     #[test]
     fn manifest_key_binding_accepts_only_a_direct_child_id() {
-        let root = "thegn/repo/wt/hetzner/";
+        let root = "thegn/v2/repo/wt/hetzner/";
         assert_eq!(
-            manifest_id_from_key(root, "thegn/repo/wt/hetzner/id1/manifest.json"),
+            manifest_id_from_key(root, "thegn/v2/repo/wt/hetzner/id1/manifest.json"),
             Some("id1")
         );
         for object in [
-            "thegn/repo/wt/hetzner/a/b/manifest.json",
-            "thegn/repo/wt/hetzner//manifest.json",
-            "thegn/repo/wt/hetzner/../manifest.json",
+            "thegn/v2/repo/wt/hetzner/a/b/manifest.json",
+            "thegn/v2/repo/wt/hetzner//manifest.json",
+            "thegn/v2/repo/wt/hetzner/../manifest.json",
             "other/id1/manifest.json",
-            "thegn/repo/wt/hetzner/id1/bundle",
+            "thegn/v2/repo/wt/hetzner/id1/bundle",
         ] {
             assert_eq!(manifest_id_from_key(root, object), None, "{object}");
         }

@@ -7,6 +7,75 @@ thread_local! {
     static OBSERVATION: RefCell<Option<Observation>> = const { RefCell::new(None) };
 }
 
+type ProviderOverride = (
+    PathBuf,
+    Result<(), String>,
+    Result<(Vec<String>, bool), String>,
+    Result<crate::agent_teardown::Teardown, String>,
+    Rc<Cell<usize>>,
+);
+thread_local! {
+    static PROVIDER_OVERRIDE: RefCell<Option<ProviderOverride>> = const { RefCell::new(None) };
+}
+
+pub(crate) struct ProviderTeardownOverride {
+    previous: Option<ProviderOverride>,
+    calls: Rc<Cell<usize>>,
+}
+
+impl ProviderTeardownOverride {
+    pub(crate) fn install(
+        path: &Path,
+        sync: Result<(), String>,
+        pull_guard: Result<(Vec<String>, bool), String>,
+        destroy: Result<crate::agent_teardown::Teardown, String>,
+    ) -> Self {
+        let calls = Rc::new(Cell::new(0));
+        let previous = PROVIDER_OVERRIDE.with(|slot| {
+            slot.replace(Some((
+                path.into(),
+                sync,
+                pull_guard,
+                destroy,
+                calls.clone(),
+            )))
+        });
+        Self { previous, calls }
+    }
+
+    pub(crate) fn destroy_calls(&self) -> usize {
+        self.calls.get()
+    }
+}
+
+impl Drop for ProviderTeardownOverride {
+    fn drop(&mut self) {
+        PROVIDER_OVERRIDE.with(|slot| {
+            slot.replace(self.previous.take());
+        });
+    }
+}
+
+/// A fixture's provider sync result, pull guard, destroy result and destroy
+/// call counter for one worktree path.
+pub(crate) type ProviderTeardownFixture = (
+    Result<(), String>,
+    Result<(Vec<String>, bool), String>,
+    Result<crate::agent_teardown::Teardown, String>,
+    Rc<Cell<usize>>,
+);
+
+pub(crate) fn provider_teardown_override(path: &str) -> Option<ProviderTeardownFixture> {
+    PROVIDER_OVERRIDE.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .and_then(|(expected, sync, guard, destroy, calls)| {
+                (expected == Path::new(path))
+                    .then(|| (sync.clone(), guard.clone(), destroy.clone(), calls.clone()))
+            })
+    })
+}
+
 pub(crate) struct RuntimeTeardownObservation {
     previous: Option<Observation>,
     calls: Rc<Cell<usize>>,

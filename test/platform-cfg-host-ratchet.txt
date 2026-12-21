@@ -54,11 +54,24 @@ config_startup_tests.rs
 # metadata identity and alias checks live behind src/platform/.
 cmd/db.rs
 daemon/mod.rs
+# TEST-ONLY cfg: the child reaping regressions execute `/bin/sh`, `sleep`, and
+# `kill` to prove cancellation waits for the owned process and inherited pipes
+# do not delay exit notification. Production OS selection is behind
+# `platform::seatbelt_log_supported()`.
+daemon/seatbelt_log.rs
 # TEST-ONLY cfg, not per-OS production code: the daemon fork integration test
 # uses a real Unix PTY and Unix owner-permission bits to verify the handoff
 # lifecycle. The production fork path is platform-free; moving the test behind
 # a platform helper would stop it from asserting the actual daemon seam.
 daemon/service.rs
+# TEST-ONLY cfg, not per-OS production code: `collect_command` (the metrics
+# command collector, daemon/view_metrics.rs; it moved from metrics.rs when the
+# scrape became the service's) runs whatever argv the config supplies and is
+# platform-free; the smoke tests around it need a real program that
+# prints/sleeps/floods stdout, and use `sh`/`sleep`, which Windows has no
+# unprivileged equivalent for. Nothing here to move behind a `platform::`
+# function — the production path already is one.
+daemon/view_metrics_tests.rs
 # TEST-ONLY cfg, not per-OS production code: the failed-final-flush case
 # opens `/dev/full` to reproduce ENOSPC deterministically (and skips itself
 # when it is absent). There is no call site to make platform-free here —
@@ -90,12 +103,6 @@ mem.rs
 # every OS.
 merge_cleanup_tests.rs
 merge_driver.rs
-# TEST-ONLY cfg, not per-OS production code: `collect_command` runs whatever
-# argv the config supplies and is platform-free; the smoke tests around it need
-# a real program that prints/sleeps/floods stdout, and use `sh`/`sleep`, which
-# Windows has no unprivileged equivalent for. Nothing here to move behind a
-# `platform::` function — the production path already is one.
-metrics.rs
 # TEST-ONLY cfg, not production platform code: the notification routing tests
 # need a Unix PTY solely to obtain a real TerminalWaker and exercise bell
 # latching; moving this harness behind the sound provider would obscure the
@@ -113,9 +120,20 @@ parity.rs
 # does not belong behind src/platform/. This is explicit shrink-only debt.
 profile.rs
 probe.rs
+# TEST-ONLY cfg: the missing-executable spawn regression asserts the OS-specific
+# error text (CreateProcessW on Windows, ENOENT on Unix); production pins code is platform-free.
+pins.rs
 # TEST-ONLY cfg: the ssh pull-back / worktree-removal regressions run a fake `ssh`
 # POSIX shell script on PATH. The provider-git production code is platform-free.
 provider_git.rs
+# provider_workdir.rs: TEST-ONLY `#[cfg(unix)]` cache-permission and
+# symlink regressions (PermissionsExt, os::unix::fs::symlink).
+provider_workdir.rs
+# rasterize.rs: one TEST-ONLY `#[cfg(unix)]` symlink regression for the
+# renderer's home binds.
+rasterize.rs
+# recorder.rs: TEST-ONLY `#[cfg(windows)]` recordings-dir fallback tests.
+recorder.rs
 # TEST-ONLY cfg: the remote enqueue credential installer regression executes a
 # real POSIX shell and inspects Unix permission bits to prove the streamed
 # secret never lands in argv and is published owner-only. Production credential
@@ -165,3 +183,135 @@ perf_workloads_pty.rs
 # provider_identity_marker.rs: the marker write uses Unix mode bits (owner-only)
 # with a Windows ACL arm; explicit shrink-only debt to move behind `platform::`.
 provider_identity_marker.rs
+
+# TEST-ONLY cfg, not per-OS production code (cint-4 integration): a non-UTF-8 path fixture (THE-3403)
+mcp_proxy/context.rs
+# TEST-ONLY cfg (cmd/session_track.rs, THE-3310): the whitespace-basename tracking
+# regression also creates a basename ending in `:`, which Windows cannot name.
+cmd/session_track.rs
+# TEST-ONLY cfg (cmd/bundle.rs, THE-3652): the archive-replacement regression
+# sets a Unix mode on the previous archive to prove it is preserved.
+cmd/bundle.rs
+# TEST-ONLY cfg (ssh_shim.rs, THE-3477): a Linux-only fake-ssh fixture test.
+ssh_shim.rs
+# TEST-ONLY cfg (dint-2 integration, THE-514-S1): a symlinked drawer worktree identity test.
+drawer_state.rs
+# hibernator.rs (dint-2 integration, THE-442): path_authority encodes raw Unix path bytes
+# for snapshot authority keys; move behind a platform:: helper.
+hibernator.rs
+# eint-2 integration (THE-3540): unix-only generated-shell-script fixture tests.
+shell_snippet.rs
+# eint-2 integration (THE-3572/THE-3574): unix pipe fixtures in tests, and a
+# non-blocking cancellation write via fcntl; move behind a platform:: helper.
+mcp_proxy/hub.rs
+mcp_proxy/upstream.rs
+
+# THE-3584 / THE-3591 (eint-3): unix-only process-fixture tests (shell scripts,
+# file modes) behind #[cfg(unix)]; move behind platform:: helpers when touched next.
+gate_capture.rs
+handlers/merge_queue.rs
+# fint-2 integration: unix-only fixture tests (file modes, symlinks, fake ssh and
+# setup scripts) behind #[cfg(unix)] / target_os; no production cfg.
+agent_home.rs
+cmd/doctor.rs
+host_provision.rs
+remote_sync.rs
+# fint-2 integration (THE-3118/THE-3119/THE-3120): same-file identity for the
+# atomic MCP settings write (dev/ino on unix, len+mtime fallback), plus unix
+# fixture tests; move behind a platform:: helper.
+cmd/mcp_proxy_cmd.rs
+
+# fint-1 integration pins for new lane code:
+# blast_radius.rs: TEST-ONLY `#[cfg(unix)]` symlink-escape regression (THE-338).
+blast_radius.rs
+# cmd/scrub.rs: guard paths arrive as raw bytes; Unix rebuilds them with
+# OsStringExt, other targets require UTF-8 (THE-2976). Debt: move behind platform::.
+cmd/scrub.rs
+# integrate_gate_tests.rs: TEST-ONLY `#[cfg(unix)]` gate fallback warning test (THE-3092).
+integrate_gate_tests.rs
+
+# TEST-ONLY cfgs (fint-3 lane merges): doctor_exposure.rs linux-only symlinked
+# mount tests (HUNT-host-25), env_sync_retry.rs and map.rs unix-only path tests
+# (HUNT-host-28, HUNT-host-31), job_shim_tests.rs unix non-UTF-8 install-dir test
+# (HUNT-host-30); move behind platform:: helpers when touched next.
+cmd/doctor_exposure.rs
+cmd/env_sync_retry.rs
+cmd/job_shim_tests.rs
+cmd/map.rs
+
+# fint-4 lane pins. TEST-ONLY `#[cfg(unix)]` regressions that set Unix mode
+# bits or symlinks on fixtures (no production per-OS code):
+cmd/wt.rs
+completions_health.rs
+diff_watch.rs
+image_baseline.rs
+iroh_home.rs
+# handlers/cast_export.rs: PRODUCTION per-OS code (HUNT-host-67). The cast
+# export creates its file through a retained directory fd (openat O_EXCL |
+# O_NOFOLLOW, owner-only) on Unix and falls back to a path create elsewhere.
+# Debt: move open_export_directory/create_export_file_at behind a platform::
+# function.
+handlers/cast_export.rs
+
+# fint-5 lane tests: TEST-ONLY `#[cfg(unix)]`/`cfg(windows)` blocks (Unix mode
+# bits, symlinks, fake executables, non-UTF-8 paths); no production per-OS code.
+bounded_git_probe_tests.rs
+detail/usage_dash.rs
+devcontainer_probe_cache_tests.rs
+lead/login.rs
+loc_scan.rs
+managed_ssh_rotation.rs
+mise_provider.rs
+model_proxy_daemon.rs
+nixcache.rs
+search_everywhere.rs
+statusbar_badges.rs
+# fff_backend.rs (fint-5 lane): path_identity/path_from_identity encode a
+# non-UTF-8 Unix path as raw bytes so distinct paths keep distinct frecency
+# keys; move behind a platform:: OsStr-bytes helper.
+fff_backend.rs
+
+# TEST-ONLY cfgs (fint-6 lane merges): worktree_delete.rs unix openpty lead
+# refusal test (THE-3615), hydrate_tests.rs linux ls-files supervisor test
+# (THE-3620), merge_ops.rs unix symlink-alias enqueue test (THE-230-S1),
+# pane_pty.rs unix child-exit tests (THE-3622); production code in these files
+# stays platform-free. Move behind platform:: helpers when touched next.
+# cmd/api.rs (fint-7, THE-3671): TEST-ONLY `#[cfg(unix)]` scope/channel test
+# serves a fake daemon over a UnixListener. No production cfg.
+cmd/api.rs
+handlers/worktree_delete.rs
+hydrate_tests.rs
+merge_ops.rs
+pane_pty.rs
+
+# lead/launch.rs (THE-3639): TEST-ONLY `#[cfg(unix)]` test that clears the
+# execute bit to prove an explicit program path must be executable; production
+# uses thegn_core::util::is_executable_file.
+lead/launch.rs
+# pane.rs (THE-1988-S1): TEST-ONLY `#[cfg(unix)]` secret-ownership test and
+# its helper (0600/0700 env-file modes, /bin/sh children); production is
+# platform-free.
+pane.rs
+# secret.rs (HUNT-host-171): TEST-ONLY `#[cfg(unix)]` test building a
+# non-UTF-8 directory name with OsStrExt; production is platform-free.
+secret.rs
+# TEST-ONLY cfg (fint-12 lane merge): the active-dispatch refusal test serves a
+# fake daemon on a Unix socket; production code is platform-free.
+cmd/agent_spawn.rs
+# TEST-ONLY cfg (THE-3095, fint-12): the per-attempt CI log cache test fakes
+# `gh` with a /bin/sh script; production code is platform-free.
+cmd/ci.rs
+# daemon/producers/inbox.rs (THE-2214): TEST-ONLY Linux acceptance fixture
+# inspects /proc to distinguish a terminated zombie descendant from a live
+# process and to verify the command leader was reaped; producer logic is
+# platform-free.
+daemon/producers/inbox.rs
+# monitor/tabs/cpu/cpu_view_tests.rs (THE-844): TEST-ONLY cfg(not(linux))
+# proves the unsupported frequency collector reports NotOnThisOs through
+# coverage and both renderers; the renderer itself is platform-free.
+monitor/tabs/cpu/cpu_view_tests.rs
+# repo_index.rs (THE-376): TEST-ONLY cfg(unix) fixtures build non-UTF-8 and
+# newline/tab-bearing file names, which need std::os::unix::ffi or are not
+# legal Windows names. Production validation adds one cfg!(windows) rule
+# (backslash/drive-letter paths) evaluated as data, not a #[cfg] arm.
+repo_index.rs

@@ -46,6 +46,9 @@ was given should still deliver what it can. An incompatible API version MUST be
 refused, since neither side can interpret the other.
 
 A plugin that declares no manifest MUST be treated as requesting nothing.
+Calendar account capability grants SHALL use the plugin capability syntax
+`kind:target`; malformed configured grants SHALL be rejected during config
+validation with the account index and without echoing the configured value.
 
 #### Scenario: A capability that was not granted
 
@@ -127,17 +130,9 @@ plugin written for an older thegn keeps working as fields are added.
 ### Requirement: The control plane exposes calendar data to authorized clients
 
 The control API SHALL let an authorized client read the merged calendar over a
-date window and the resolved world clocks, and SHALL let a client push events
-into a named source's cache. Reading MUST require the read scope and pushing the
-write scope. Pushing MUST be ingest into thegn's own cache for that source, not
-a write to any upstream provider.
+date window and the resolved world clocks. Reading MUST require the read scope.
 
 #### Scenario: Reading the calendar
 
 - **WHEN** a client with the read scope requests events for a date range
 - **THEN** the merged, expanded events for that range are returned
-
-#### Scenario: Pushing without the write scope
-
-- **WHEN** a client with only the read scope attempts to push events
-- **THEN** the request is refused and nothing is stored

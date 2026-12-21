@@ -657,7 +657,7 @@ pub struct SandboxSpec {
     /// sibling git repositories (`crate::sandbox_hidden::standard_hidden_paths`).
     /// bwrap and local podman/docker mask each one exposed by a bind; systemd
     /// makes it inaccessible. Empty for every other profile and placement.
-    pub hidden_paths: Vec<String>,
+    pub hidden_paths: Vec<PathBuf>,
     /// Named volumes bound to a devcontainer owner id; empty for every non-devcontainer launch.
     pub volume_owners: Vec<(String, String)>,
     /// The launch's resolved egress plan. Added by WS00-P1-03 and always `None`
@@ -797,6 +797,10 @@ pub enum RefusalClass {
     /// The backend has no verified way to express the requested network mode
     /// (Apple `container`, which has no `host` or `none` network keyword).
     NetworkUnexpressible,
+    /// An environment override or blocked environment name cannot be rendered safely.
+    InvalidEnvironment,
+    /// A hidden host path contains bytes the backend argv can only represent lossily.
+    HiddenPathUnrepresentable,
 }
 
 impl RefusalClass {
@@ -819,6 +823,8 @@ impl RefusalClass {
             Self::StrictUnsupported => "strict-unsupported",
             Self::ContainerOwner => "container-owner",
             Self::NetworkUnexpressible => "network-unexpressible",
+            Self::InvalidEnvironment => "invalid-environment",
+            Self::HiddenPathUnrepresentable => "hidden-path-unrepresentable",
         }
     }
 
@@ -874,6 +880,12 @@ impl RefusalClass {
             Self::NetworkUnexpressible => {
                 "apple `container` has no host network and cannot honour `network = \"none\"` (its internal network still reaches Mac services): use podman or docker for offline or sealed worktrees, or set `network = \"nat\"`"
             }
+            Self::InvalidEnvironment => {
+                "use environment variable names matching [A-Za-z_][A-Za-z0-9_]* and values without NUL bytes"
+            }
+            Self::HiddenPathUnrepresentable => {
+                "rename the hidden path so its name is valid UTF-8, then relaunch"
+            }
         }
     }
 }
@@ -892,6 +904,8 @@ impl std::fmt::Display for Refusal {
         f.write_str(&self.message)
     }
 }
+
+impl std::error::Error for Refusal {}
 
 /// Why [`enter_argv`] refused to build a launch command.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -919,7 +933,11 @@ impl EnterError {
                 "sandbox entry refused [{}]{}: {}",
                 refusal.class.label(),
                 match refusal.path.as_deref() {
-                    Some(path) => format!(" at `{}`", path.escape_debug()),
+                    // escape_debug keeps U+FFFD; spell it out so a lossy path is visible.
+                    Some(path) => format!(
+                        " at `{}`",
+                        path.escape_debug().to_string().replace('\u{fffd}', "\\u{fffd}")
+                    ),
                     None => String::new(),
                 },
                 refusal.class.remediation()
@@ -1121,10 +1139,16 @@ pub fn sealed_view(spec: &SandboxSpec) -> std::borrow::Cow<'_, SandboxSpec> {
         return std::borrow::Cow::Borrowed(spec);
     };
     let home = std::path::Path::new(home);
+    let allow_issue_handoff = spec.backend == Backend::Bwrap && spec.placement.is_local();
     // Warn once per path per process, and never for the built-in agent-config
     // carve (`~/.claude`/`~/.codex`), which a sealed launch always drops.
     let ok = |m: &Mount| {
-        let keep = crate::sandbox_mounts::sealed_mount_still_ok(m, home);
+        let keep = crate::sandbox_mounts::sealed_mount_still_ok_for_worktree(
+            m,
+            home,
+            &spec.worktree,
+            allow_issue_handoff,
+        );
         if !keep && !crate::sandbox_mounts::is_builtin_agent_carve(&m.host) {
             warn_dropped_mount_once(
                 &m.host,
@@ -1134,11 +1158,14 @@ pub fn sealed_view(spec: &SandboxSpec) -> std::borrow::Cow<'_, SandboxSpec> {
         }
         keep
     };
-    if spec
-        .mounts
-        .iter()
-        .all(|m| crate::sandbox_mounts::sealed_mount_still_ok(m, home))
-    {
+    if spec.mounts.iter().all(|m| {
+        crate::sandbox_mounts::sealed_mount_still_ok_for_worktree(
+            m,
+            home,
+            &spec.worktree,
+            allow_issue_handoff,
+        )
+    }) {
         return std::borrow::Cow::Borrowed(spec);
     }
     let mut v = spec.clone();
@@ -1181,11 +1208,18 @@ fn launchable(spec: &SandboxSpec) -> Result<std::borrow::Cow<'_, SandboxSpec>, E
     )
 }
 
+/// Validate the policy and mount plan that sandbox entry will enforce, without
+/// starting a runtime or creating a container.
+pub fn admit_launch_plan(spec: &SandboxSpec) -> Result<(), EnterError> {
+    launchable(spec).map(|_| ())
+}
+
 fn launchable_guarded<'a>(
     spec: &'a SandboxSpec,
     control_dirs: &[std::path::PathBuf],
     protected_dirs: &[std::path::PathBuf],
 ) -> Result<std::borrow::Cow<'a, SandboxSpec>, EnterError> {
+    validate_hidden_paths(spec)?;
     admit_volumes(spec)?;
     if let Some(message) = compose_policy_refusal(spec) {
         return Err(refusal(spec, RefusalClass::ComposePolicy, None, message));
@@ -1303,6 +1337,25 @@ fn launchable_guarded<'a>(
             ),
         ));
     }
+    // `[sandbox] volumes` are emitted as `-v <name>:<dest>` too; a destination
+    // like `/data:ro,exec` would smuggle extra `-v` options past the gate above.
+    // The name is admitted by `admit_volumes`; the destination is checked here.
+    if view.backend.profile().family == BackendFamily::Oci
+        && let Some((_, dest)) = view
+            .volumes
+            .iter()
+            .find(|(_, dest)| crate::sandbox_mounts::mount_path_unsafe(dest))
+    {
+        return Err(refusal(
+            spec,
+            RefusalClass::UnsafeMountPath,
+            Some(dest.clone()),
+            format!(
+                "OCI volume destination `{dest}` contains whitespace, a quote, a backslash or ':' \
+                 which a `-v` spec cannot express safely"
+            ),
+        ));
+    }
     if view.backend.profile().family == BackendFamily::Systemd {
         systemd_mount_props(&view).map_err(|message| {
             refusal(
@@ -1314,6 +1367,27 @@ fn launchable_guarded<'a>(
         })?;
     }
     Ok(view)
+}
+
+/// Refuse a sandbox whose hidden host paths cannot be represented losslessly
+/// in backend arguments. Host preparation calls this before reusing a cached
+/// runtime failure, because this is a policy decision rather than a probe miss.
+pub fn validate_hidden_paths(spec: &SandboxSpec) -> Result<(), EnterError> {
+    if let Some(path) = spec
+        .hidden_paths
+        .iter()
+        .find(|path| path.to_str().is_none())
+    {
+        let display = path.to_string_lossy().into_owned();
+        return Err(refusal(
+            spec,
+            RefusalClass::HiddenPathUnrepresentable,
+            Some(display),
+            "a hidden host path cannot be expressed losslessly by sandbox backend arguments"
+                .to_string(),
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1438,6 +1512,9 @@ pub fn compose_policy_refusal(spec: &SandboxSpec) -> Option<String> {
     })
 }
 
+// Aggregate ceilings (`cpu_total`, `memory_total`, `memory_swap_total`) are
+// not listed: they live on thegn's shared host slice, which no OCI container
+// joins, Compose or not, and the automatic CPU ceiling is on by default.
 fn compose_cannot_enforce(spec: &SandboxSpec) -> bool {
     spec.read_only_root
         || spec.no_new_privileges
@@ -1704,11 +1781,18 @@ pub fn build_vpn_spec(cfg: &VpnConfig, name: &str, profile: SandboxProfile) -> O
         VpnParams::Netbird(n) if !n.hostname.trim().is_empty() => n.hostname.clone(),
         _ => name.to_string(),
     };
+    let hostname = bounded_vpn_hostname(&hostname);
     Some(VpnSpec {
         provider: cfg.provider,
         mode: cfg.mode,
         on_error: cfg.on_error,
-        dns_mode: cfg.dns,
+        // Reserved `filter-front` survives the lenient load (so validation can
+        // name it) but behaves as `tunnel` at runtime, fingerprint included.
+        dns_mode: if crate::seam::Kind::is_reserved(cfg.dns) {
+            VpnDnsMode::Tunnel
+        } else {
+            cfg.dns
+        },
         ready_timeout: Duration::from_secs(cfg.ready_timeout_secs),
         ephemeral: cfg.ephemeral,
         sidecar_image: {
@@ -1719,6 +1803,15 @@ pub fn build_vpn_spec(cfg: &VpnConfig, name: &str, profile: SandboxProfile) -> O
         tunnel_only: profile == SandboxProfile::SealedTunnel,
         params,
     })
+}
+
+fn bounded_vpn_hostname(hostname: &str) -> String {
+    if hostname.len() <= 63 {
+        return hostname.to_string();
+    }
+    let prefix = sandbox_name_prefix(hostname, 20);
+    let digest = compact_name_digest(b"thegn.vpn-hostname.v1\0", hostname.as_bytes());
+    format!("{prefix}-{digest}")
 }
 
 /// Refusal message for a tunnel-only VPN request that cannot be enforced.
@@ -1788,6 +1881,13 @@ pub fn resolve_placed_exact(
     resolve_placed_with(cfg, loc, name, profile, placement, Fallthrough::Exact)
 }
 
+fn passthrough_key_allowed_for_placement(placement: &Placement, key: &str) -> bool {
+    placement.is_local()
+        || !crate::account::providers()
+            .iter()
+            .any(|provider| provider.home_env == key)
+}
+
 /// Warn once per path when a USER-authored `[sandbox] mounts` entry is dropped.
 /// Built-in defaults are listed by `thegn doctor` instead.
 fn warn_dropped_mount_once(raw: &str, host: &str, reason: &str) {
@@ -1843,6 +1943,9 @@ pub(crate) struct GitProbe {
     pub(crate) target: Option<String>,
     /// The repository's default branch, when known (never `HEAD`).
     pub(crate) default: Option<String>,
+    /// `core.ignorecase`, or `true` when the probe failed so ref policy is
+    /// conservative; case-insensitive comparisons then protect shared refs.
+    pub(crate) ignore_case: bool,
     /// `objects/info/alternates` lists at least one non-comment path (read
     /// before the read-only pin creates the file empty).
     pub(crate) alternates_nonempty: bool,
@@ -1957,6 +2060,7 @@ fn probe_git(loc: &GitLoc, worktree: &std::path::Path, common: &std::path::Path)
         .filter(|t| !t.is_empty() && t != "auto")
         .or_else(|| default.clone());
     let identity = cached_git_identity(repo_root, &|args| loc.git_out(args));
+    let ignore_case = git_ignore_case(loc.git_text(&["config", "--bool", "core.ignorecase"]));
     let (alternates, objects_symlinks, commondir_outside) =
         probe_object_store(common, admin.as_deref());
     GitProbe {
@@ -1965,11 +2069,30 @@ fn probe_git(loc: &GitLoc, worktree: &std::path::Path, common: &std::path::Path)
         branch,
         target,
         default,
+        ignore_case,
         alternates_nonempty: !alternates.is_empty(),
         alternates,
         objects_symlinks,
         commondir_outside,
         identity,
+    }
+}
+
+/// Treat a failed `core.ignorecase` probe conservatively: a case-insensitive
+/// comparison can only reduce a writable ref carve-out. Exit status 1 is git's
+/// successful indication that the setting is unset.
+fn git_ignore_case(result: Result<String, crate::git_run::GitTextError>) -> bool {
+    match result {
+        Ok(value) => match value.as_str() {
+            "true" => true,
+            "false" => false,
+            _ => true,
+        },
+        Err(crate::git_run::GitTextError::Failed(crate::git_run::GitOutcome::Exit {
+            code: Some(1),
+            ..
+        })) => false,
+        Err(_) => true,
     }
 }
 
@@ -2019,14 +2142,18 @@ fn pin_target_facts(
 /// Today's (pre-THE-2009) binds: the worktree and the common dir read-write,
 /// with the git control files (`hooks`, `config`, `info`, the gitfile, and the
 /// per-worktree `commondir`, `gitdir`, `config.worktree`) pinned read-only on
-/// top, so no mode or placement leaves them writable (THE-2147).
+/// top, so no mode or placement leaves them writable (THE-2147). Sibling
+/// worktrees' admin dirs (`<common>/worktrees`) and submodule git dirs
+/// (`<common>/modules`) are bound read-only too, with only the current
+/// worktree's admin dir re-opened read-write (THE-3653).
 ///
 /// `verify` is true for a local worktree: pin targets are checked without
-/// following symlinks and a missing `hooks`/`info` directory or linked-worktree
-/// `config.worktree` is created; an unsafe or uncreatable target fails closed
-/// by binding the whole common dir read-only. For a remote placement the paths
-/// are the remote's and cannot be checked here, so every pin is emitted as is
-/// (the caller drops the ones the remote reports absent).
+/// following symlinks and a missing `hooks`/`info`/`worktrees`/`modules`
+/// directory or linked-worktree `config.worktree` is created; an unsafe or
+/// uncreatable fence fails closed by binding the common dir and current admin
+/// dir read-only, and also makes the worktree read-only when the fence source
+/// may alias it. For remote placements the caller probes fences with bounded
+/// remote execution and drops absent or unverified fence sources.
 fn legacy_git_mounts(
     worktree: &std::path::Path,
     common: Option<&std::path::Path>,
@@ -2040,6 +2167,46 @@ fn legacy_git_mounts(
     let common_index = mounts.len();
     mounts.push(path_mount(gc, false));
     let admin = admin.unwrap_or(gc);
+    // THE-3653: fence the other worktrees' admin dirs and the submodule git
+    // dirs (host git runs their config and hooks), then re-open the current
+    // admin dir (HEAD, index, logs) read-write; its own control files are
+    // re-pinned below.
+    for fence in crate::config_sandbox::git_policy::shared_admin_fences(gc) {
+        if verify {
+            if std::fs::symlink_metadata(&fence).is_err()
+                && let Err(error) = std::fs::create_dir(&fence)
+            {
+                // A failed create fails closed in the check below.
+                tracing::debug!(target: "thegn::sandbox", path = %fence.display(), %error, "could not create git admin dir");
+            }
+            let real_dir = std::fs::symlink_metadata(&fence).is_ok_and(|m| m.file_type().is_dir());
+            if !real_dir {
+                tracing::warn!(
+                    target: "thegn::sandbox",
+                    path = %fence.display(),
+                    "git admin dir is not a real directory; shared .git mounted read-only"
+                );
+                mounts[common_index].ro = true;
+                mounts[0].ro = true;
+                continue;
+            }
+        }
+        mounts.push(path_mount(&fence, true));
+    }
+    let mut admin_index = None;
+    if admin != gc && admin.parent() == Some(gc.join("worktrees").as_path()) {
+        if !verify || std::fs::symlink_metadata(admin).is_ok_and(|m| m.file_type().is_dir()) {
+            admin_index = Some(mounts.len());
+            mounts.push(path_mount(admin, false));
+        } else {
+            tracing::warn!(
+                target: "thegn::sandbox",
+                path = %admin.display(),
+                "worktree admin dir is not a real directory; shared .git mounted read-only"
+            );
+            mounts[common_index].ro = true;
+        }
+    }
     for pin in crate::config_sandbox::git_policy::control_pins(gc, admin, worktree) {
         if !verify {
             mounts.push(path_mount(&pin, true));
@@ -2096,7 +2263,79 @@ fn legacy_git_mounts(
             mounts[common_index].ro = true;
         }
     }
+    // Failing closed covers the re-opened admin dir too.
+    if mounts[common_index].ro
+        && let Some(i) = admin_index
+    {
+        mounts[i].ro = true;
+    }
     mounts
+}
+
+/// What `remote_ensure_real_dir` found at a remote git admin dir.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RemoteDir {
+    /// A real directory (possibly just created).
+    Real,
+    /// Missing and could not be created: protect the common dir instead.
+    Absent,
+    /// A symlink or a non-directory: binding it would follow or fail.
+    Unsafe,
+}
+
+/// The remote script behind `remote_ensure_real_dir`: prints `D` for a real
+/// directory (creating a missing one), `A` when it is still missing, `U` for
+/// a symlink or other file.
+fn remote_ensure_dir_script(path: &std::path::Path) -> String {
+    let quoted = crate::util::sh_quote(&path.to_string_lossy());
+    format!(
+        "p={quoted}; if [ -L \"$p\" ]; then printf U; exit 0; fi; \
+         [ -e \"$p\" ] || mkdir -- \"$p\" 2>/dev/null; \
+         if [ -L \"$p\" ]; then printf U; elif [ -d \"$p\" ]; then printf D; \
+         elif [ -e \"$p\" ]; then printf U; else printf A; fi"
+    )
+}
+
+/// Run the probe explicitly with POSIX `sh`; an SSH account may use a shell
+/// such as fish that cannot parse the probe script itself.
+fn remote_ensure_dir_ssh_command(script: &str) -> String {
+    format!("sh -c {}", crate::util::sh_quote(script))
+}
+
+/// Make sure `path` on a remote placement is a real directory, creating it
+/// when missing. `None` when the remote could not be asked or the result was
+/// malformed; callers drop the unverified bind and close writable mounts.
+fn remote_ensure_real_dir(
+    loc: &crate::remote::GitLoc,
+    path: &std::path::Path,
+) -> Option<RemoteDir> {
+    let script = remote_ensure_dir_script(path);
+    let command = loc.sh_command(&remote_ensure_dir_ssh_command(&script));
+    let mut argv = vec![command.get_program().to_str()?.to_owned()];
+    argv.extend(
+        command
+            .get_args()
+            .map(|arg| arg.to_str().map(str::to_owned))
+            .collect::<Option<Vec<_>>>()?,
+    );
+    let (success, output) = proc::run_bounded(
+        &argv,
+        REMOTE_PROBE_TIMEOUT,
+        proc::Capture {
+            stdout: Some(16),
+            stderr: None,
+        },
+    )
+    .into_stdout()?;
+    if !success {
+        return None;
+    }
+    match output.as_bytes() {
+        b"D" => Some(RemoteDir::Real),
+        b"A" => Some(RemoteDir::Absent),
+        b"U" => Some(RemoteDir::Unsafe),
+        _ => None,
+    }
 }
 
 /// Read-only pins for the worktree files the host later executes (`.claude/`,
@@ -2167,7 +2406,7 @@ fn git_policy_mounts(
     let plan = match (&structural, &probe.admin, &probe.branch) {
         // `read-only` confines nothing per lane, so any worktree qualifies.
         _ if git.mode == SandboxGitMode::ReadOnly => {
-            plan_git_mounts(git, common, common, worktree, "", None, None)
+            plan_git_mounts(git, common, common, worktree, "", None, None, false)
         }
         (None, Some(admin), Some(branch)) => plan_git_mounts(
             git,
@@ -2177,6 +2416,7 @@ fn git_policy_mounts(
             branch,
             probe.target.as_deref(),
             probe.default.as_deref(),
+            probe.ignore_case,
         ),
         (Some(reason), ..) => Err(reason.clone()),
         _ => Err("the lane branch could not be read".to_string()),
@@ -2194,8 +2434,9 @@ fn git_policy_mounts(
         Err(reason) => {
             let mut ro_git = git.clone();
             ro_git.mode = SandboxGitMode::ReadOnly;
-            let mut plan = plan_git_mounts(&ro_git, common, common, worktree, "", None, None)
-                .unwrap_or_default();
+            let mut plan =
+                plan_git_mounts(&ro_git, common, common, worktree, "", None, None, false)
+                    .unwrap_or_default();
             // Read-only git for the SHARED .git only: the worktree stays
             // writable unless the configured mode is itself `read-only`.
             plan.worktree_ro = git.mode == SandboxGitMode::ReadOnly;
@@ -2553,6 +2794,35 @@ fn resolve_placed_with(
                     {
                         absent.push(admin.join("config.worktree"));
                     }
+                    // THE-3653: create a missing `worktrees/`/`modules/` on
+                    // the remote (as the local path does) so the read-only
+                    // fence has a source; absent fences protect the common
+                    // dir, while unsafe or unverified sources also protect
+                    // the worktree mount and are omitted.
+                    for fence in crate::config_sandbox::git_policy::shared_admin_fences(common) {
+                        let result = remote_ensure_real_dir(loc, &fence);
+                        if protect_remote_fence_failure(
+                            &mut git_mounts,
+                            common,
+                            admin.as_deref(),
+                            result,
+                        ) {
+                            if matches!(result, None | Some(RemoteDir::Unsafe)) {
+                                tracing::warn!(
+                                    target: "thegn::sandbox",
+                                    path = %fence.display(),
+                                    "remote git admin dir could not be verified; writable git mounts disabled"
+                                );
+                            } else {
+                                tracing::warn!(
+                                    target: "thegn::sandbox",
+                                    path = %fence.display(),
+                                    "remote git admin dir could not be created; shared .git mounted read-only"
+                                );
+                            }
+                            absent.push(fence);
+                        }
+                    }
                     git_mounts.retain(|m| {
                         !m.ro || !absent.iter().any(|p| p.as_os_str() == m.dest.as_str())
                     });
@@ -2707,6 +2977,22 @@ fn resolve_placed_with(
         ));
     }
 
+    let private_atuin_home = if let Some(home) = seal_home.as_deref()
+        && placement.is_local()
+        && matches!(
+            cfg.file_access,
+            FileAccess::Worktree | FileAccess::WorktreePlusCaches
+        ) {
+        crate::sandbox_mounts::sealed_atuin_store(std::path::Path::new(home), &worktree).map(
+            |mount| {
+                mounts.push(mount);
+                format!("{home}/.atuin")
+            },
+        )
+    } else {
+        None
+    };
+
     for m in &cfg.mounts {
         let parsed = match parse_mount_checked(m) {
             Ok(parsed) => parsed,
@@ -2773,6 +3059,10 @@ fn resolve_placed_with(
         .env_passthrough
         .iter()
         .filter(|k| firewall.admits(k))
+        // A provider home belongs to this host's filesystem. Remote SSH/K8s
+        // containers must use their own home or a separately generated account
+        // export, never this host path.
+        .filter(|k| passthrough_key_allowed_for_placement(&placement, k))
         // No GitHub token unless `[sandbox.git]` grants one (owner default:
         // credentials stay with thegn).
         .filter(|k| cfg.git.admits_env(k))
@@ -2869,8 +3159,8 @@ fn resolve_placed_with(
             cfg.file_access,
             FileAccess::Worktree | FileAccess::WorktreePlusCaches
         ) {
-        let home = std::env::var("HOME").unwrap_or_default();
-        crate::sandbox_hidden::standard_hidden_paths(
+        let home = std::env::var_os("HOME").unwrap_or_default();
+        crate::sandbox_hidden::standard_hidden_paths_with_env(
             std::path::Path::new(&home),
             crate::sandbox_backend::host_os(),
             &worktree,
@@ -2879,10 +3169,29 @@ fn resolve_placed_with(
             std::env::var_os("CLAUDE_CONFIG_DIR")
                 .as_deref()
                 .map(std::path::Path::new),
+            &|key| std::env::var_os(key),
         )
     } else {
         Vec::new()
     };
+    let mut env_overrides = std::collections::HashMap::new();
+    let mut env_block: Vec<String> = crate::util::GIT_ENV_VARS
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    if let Some(atuin_home) = private_atuin_home {
+        env_overrides.insert("ATUIN_HOME".into(), atuin_home.clone());
+        env_overrides.insert("ATUIN_CONFIG_DIR".into(), atuin_home);
+        env_overrides.insert("ATUIN_AUTO_SYNC".into(), "false".into());
+        env_block.extend([
+            "ATUIN_DATA_DIR".into(),
+            "ATUIN_DB_PATH".into(),
+            "ATUIN_RECORD_STORE_PATH".into(),
+            "ATUIN_KEY_PATH".into(),
+            "ATUIN_META__DB_PATH".into(),
+            "ATUIN_DAEMON__ADDRESS".into(),
+        ]);
+    }
 
     let mut spec = SandboxSpec {
         backend,
@@ -2891,15 +3200,12 @@ fn resolve_placed_with(
         worktree,
         mounts,
         env,
-        env_overrides: std::collections::HashMap::new(),
+        env_overrides,
         // Strip the repo-targeting git env inside the sandbox: bwrap/systemd
         // inherit the host env, so an `unset GIT_DIR …` at the top of the wrapped
         // script ensures a sandboxed shell/agent can't be misdirected at the
         // shared `.git` (defense in depth atop the read-only `.git/config` mount).
-        env_block: crate::util::GIT_ENV_VARS
-            .iter()
-            .map(|s| s.to_string())
-            .collect(),
+        env_block,
         // A profile with a no-network floor (sealed) overrides the configured
         // network mode; otherwise the worktree's `[sandbox] network` stands.
         network: lower_universal_deny(
@@ -3000,6 +3306,50 @@ fn resolve_placed_with(
     Some(spec)
 }
 
+/// Close every writable mount that could expose an unverified shared-admin
+/// fence source. An unsafe source can alias the worktree, so protect that mount
+/// too; common/admin read-only alone would leave the alias writable.
+fn fail_closed_git_mounts(
+    mounts: &mut [Mount],
+    common: &std::path::Path,
+    admin: Option<&std::path::Path>,
+    protect_worktree: bool,
+) {
+    let worktree_dest = mounts.first().map(|m| m.dest.clone());
+    for mount in mounts {
+        if mount.dest.as_str() == common.as_os_str()
+            || admin.is_some_and(|path| mount.dest.as_str() == path.as_os_str())
+            || (protect_worktree
+                && worktree_dest
+                    .as_deref()
+                    .is_some_and(|path| mount.dest == path))
+        {
+            mount.ro = true;
+        }
+    }
+}
+
+/// Apply the fail-closed mount plan for a remote fence result. `true` means
+/// the unresolved fence source must be removed from the bind list.
+fn protect_remote_fence_failure(
+    mounts: &mut [Mount],
+    common: &std::path::Path,
+    admin: Option<&std::path::Path>,
+    result: Option<RemoteDir>,
+) -> bool {
+    match result {
+        Some(RemoteDir::Real) => false,
+        Some(RemoteDir::Absent) => {
+            fail_closed_git_mounts(mounts, common, admin, false);
+            true
+        }
+        Some(RemoteDir::Unsafe) | None => {
+            fail_closed_git_mounts(mounts, common, admin, true);
+            true
+        }
+    }
+}
+
 /// Add the path-preserving daemon socket mount and `NIX_REMOTE=daemon` to a
 /// resolved sandbox spec. Returns false when this host has no Nix daemon socket.
 /// Host callers that use this for automatic access must first establish the
@@ -3023,26 +3373,103 @@ pub fn add_nix_daemon_access(spec: &mut SandboxSpec) -> bool {
 /// Name prefix for every container thegn creates (per-worktree sandboxes).
 pub const CONTAINER_PREFIX: &str = "thegn-";
 
-/// The deterministic per-worktree container name, derived from the worktree path
-/// so the create site (pick_agent) and `teardown` (close_worktree) always agree —
-/// local or remote, no DB slug lookup needed.
-pub fn container_name(worktree: &str) -> String {
-    format!("{CONTAINER_PREFIX}{}", util::slugify(worktree))
+/// Return a versioned SHA-256 token for a worktree's exact platform path bytes.
+/// The token is stable across process restarts and does not normalize case,
+/// separators, punctuation, or Unicode.
+fn worktree_name_digest(worktree: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"thegn.sandbox-worktree-name.v2\0");
+    hasher.update((worktree.len() as u64).to_be_bytes());
+    hasher.update(worktree);
+    crate::util::hex_lower(hasher.finalize())
 }
 
-/// Per-profile variant: `thegn-{profile}-{slug}` when a profile is active.
-/// Falls back to [`container_name`] when `profile` is `None` or `"default"`.
-pub fn container_name_with_profile(worktree: &str, profile: Option<&str>) -> String {
-    match profile {
-        Some(p) if !p.is_empty() && p != "default" => {
-            format!(
-                "{CONTAINER_PREFIX}{}-{}",
-                util::slugify(p),
-                util::slugify(worktree)
+fn compact_name_digest(domain: &[u8], identity: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut hasher = Sha256::new();
+    hasher.update(domain);
+    hasher.update((identity.len() as u64).to_be_bytes());
+    hasher.update(identity);
+    let digest = crate::util::hex_lower(hasher.finalize());
+    digest[..32].to_string()
+}
+
+fn sandbox_name_prefix(value: &str, max_chars: usize) -> String {
+    let slug = util::slugify(value);
+    let prefix: String = slug.chars().take(max_chars).collect();
+    if prefix.is_empty() {
+        "sandbox".to_string()
+    } else {
+        prefix
+    }
+}
+
+/// The deterministic, bounded per-worktree container name. The readable prefix
+/// is only a hint; the versioned digest binds the name to the exact path bytes.
+pub fn container_name(worktree: &str) -> String {
+    container_name_for_identity(worktree.as_bytes(), worktree, None)
+}
+
+fn container_name_for_identity(worktree: &[u8], display: &str, profile: Option<&str>) -> String {
+    let (prefix, digest) = match profile {
+        Some(profile) if !profile.is_empty() && profile != "default" => {
+            let mut identity = Vec::with_capacity(16 + profile.len() + worktree.len());
+            identity.extend_from_slice(&(profile.len() as u64).to_be_bytes());
+            identity.extend_from_slice(profile.as_bytes());
+            identity.extend_from_slice(&(worktree.len() as u64).to_be_bytes());
+            identity.extend_from_slice(worktree);
+            (
+                format!(
+                    "{}-{}",
+                    sandbox_name_prefix(profile, 2)
+                        .chars()
+                        .take(2)
+                        .collect::<String>(),
+                    &worktree_name_digest(worktree)[..13]
+                ),
+                compact_name_digest(b"thegn.sandbox-profile-name.v2\0", &identity)[..28]
+                    .to_string(),
             )
         }
-        _ => container_name(worktree),
-    }
+        _ => (
+            sandbox_name_prefix(display, 8),
+            compact_name_digest(b"thegn.sandbox-worktree-name.v2\0", worktree),
+        ),
+    };
+    format!("{CONTAINER_PREFIX}v2-{prefix}-{digest}")
+}
+
+/// Per-profile variant when a profile is active. It binds the profile and
+/// worktree together in a length-delimited digest. Falls back to `container_name`
+/// when `profile` is `None` or `"default"`.
+pub fn container_name_with_profile(worktree: &str, profile: Option<&str>) -> String {
+    container_name_for_identity(worktree.as_bytes(), worktree, profile)
+}
+
+/// Construct a name from a platform path without requiring it to be UTF-8.
+/// This is the lossless entry point for callers that already hold a `Path`.
+pub fn container_name_for_path(worktree: &std::path::Path) -> String {
+    let bytes = worktree.as_os_str().as_encoded_bytes();
+    let display = worktree.to_string_lossy();
+    container_name_for_identity(bytes, &display, None)
+}
+
+/// Construct a bounded name from the exact platform path bytes and profile.
+pub fn container_name_for_path_with_profile(
+    worktree: &std::path::Path,
+    profile: Option<&str>,
+) -> String {
+    let bytes = worktree.as_os_str().as_encoded_bytes();
+    let display = worktree.to_string_lossy();
+    container_name_for_identity(bytes, &display, profile)
+}
+
+pub(crate) fn worktree_name_token_for_path(worktree: &std::path::Path) -> String {
+    let digest = worktree_name_digest(worktree.as_os_str().as_encoded_bytes());
+    digest[..13].to_string()
 }
 
 /// Container name derived from the config profile used by the create site.
@@ -3246,7 +3673,15 @@ fn running_containers_impl(with_stats: bool) -> Vec<ContainerInfo> {
         crate::sandbox_backend::available_for_listing,
         |backend, args| run_local_output(&backend_prefix(backend), args),
         oci_stats,
+        docker_resolves_to_podman,
     )
+}
+
+fn docker_resolves_to_podman() -> bool {
+    let mut argv = backend_prefix(Backend::Docker);
+    argv.push("--version".into());
+    output_with_timeout(&argv, PROBE_TIMEOUT)
+        .is_some_and(|(ok, stdout)| ok && stdout.to_ascii_lowercase().contains("podman"))
 }
 
 fn running_containers_with(
@@ -3254,6 +3689,7 @@ fn running_containers_with(
     mut available: impl FnMut(Backend) -> RuntimeProbe,
     mut run: impl FnMut(Backend, &[&str]) -> Option<String>,
     mut stats: impl FnMut(Backend) -> std::collections::HashMap<String, ContainerStat>,
+    mut docker_resolves_to_podman: impl FnMut() -> bool,
 ) -> Vec<ContainerInfo> {
     let mut out = Vec::new();
     if available(Backend::Podman) == RuntimeProbe::Present
@@ -3277,11 +3713,18 @@ fn running_containers_with(
         }
         out.extend(rows);
     }
-    if out.is_empty()
-        && available(Backend::Docker) == RuntimeProbe::Present
+    // Docker is listed even when podman returned rows: a host can run both
+    // engines. Only suppress same-name rows when the docker command resolves to
+    // the podman-docker shim; real engines can own same-named containers.
+    if available(Backend::Docker) == RuntimeProbe::Present
         && let Some(stdout) = run(Backend::Docker, &["ps", "--format", "{{json .}}"])
     {
         let mut rows = parse_docker_ps(&stdout);
+        if !out.is_empty() && docker_resolves_to_podman() {
+            let seen: std::collections::HashSet<String> =
+                out.iter().map(|c: &ContainerInfo| c.name.clone()).collect();
+            rows.retain(|c| !seen.contains(&c.name));
+        }
         if with_stats {
             apply_stats(&mut rows, &stats(Backend::Docker));
         }
@@ -3326,7 +3769,7 @@ pub fn container_footprint() -> crate::sandbox_manage::ContainerFootprint {
         if let Some(argv) = m::mgmt_image_list_argv(backend)
             && let Some(out) = run(&prefix, &argv)
         {
-            fp.images += m::parse_owned_images(&out).len() as u64;
+            fp.images += m::owned_image_count(&m::parse_owned_images(&out));
         }
         if let Some(argv) = m::mgmt_volume_list_argv(backend)
             && let Some(out) = run(&prefix, &argv)
@@ -3336,12 +3779,7 @@ pub fn container_footprint() -> crate::sandbox_manage::ContainerFootprint {
         match m::mgmt_df_argv(backend).and_then(|argv| run(&prefix, &argv)) {
             Some(out) => {
                 let du = m::parse_system_df(&out);
-                fp.disk.images.0 += du.images.0;
-                fp.disk.images.1 += du.images.1;
-                fp.disk.containers.0 += du.containers.0;
-                fp.disk.containers.1 += du.containers.1;
-                fp.disk.volumes.0 += du.volumes.0;
-                fp.disk.volumes.1 += du.volumes.1;
+                fp.add_disk_usage(du);
             }
             None => fp.partial = true,
         }
@@ -3685,6 +4123,12 @@ fn parse_apple_inspect_sealed(
     (true, mounts_match(&req, &active, sealed, nix_expected))
 }
 
+fn apple_policy_reusable(_expected: &str, _observed: &str, _mounts_match: bool) -> bool {
+    // The runtime does not expose a verifiable policy identity. A label-shaped
+    // value supplied by a caller cannot authorize retained reuse.
+    false
+}
+
 /// Force-remove this spec's container on the SAME daemon `run -d` creates it on.
 ///
 /// Must go through `oci_prefix` (which carries `sudo -n` for rootful, and
@@ -3695,12 +4139,130 @@ fn parse_apple_inspect_sealed(
 /// Fires even for a `daemon_persistent` spec. A container whose bind is wrong
 /// can never become right — its mount namespace was fixed at create — so
 /// persisting it is strictly worse than paying for a recreate.
-pub(crate) fn remove_container(spec: &SandboxSpec) {
+pub(crate) fn remove_container(spec: &SandboxSpec) -> Option<bool> {
     let mut rm = oci_prefix(spec);
     rm.extend(["rm".into(), "-f".into(), spec.name.clone()]);
-    // best-effort: a missing container is a harmless no-op, and the caller is
-    // about to recreate or fail anyway.
-    let _ = run_control_owned(spec, &rm, PROBE_TIMEOUT);
+    run_control_owned(spec, &rm, PROBE_TIMEOUT)
+}
+
+/// Best-effort removal for cleanup callers that do not need to report status.
+/// The post-create drift path uses `remove_and_confirm_container` instead.
+pub(crate) fn remove_container_best_effort(spec: &SandboxSpec) {
+    if remove_container(spec).is_none() {
+        tracing::debug!(
+            target: "thegn::sandbox",
+            container = %spec.name,
+            backend = spec.backend.label(),
+            "best-effort container removal timed out or could not start"
+        );
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RemovalConfirmation {
+    Removed,
+    RemoveFailed,
+    StillPresent,
+    Unconfirmed,
+}
+
+/// Apply and verify bounded cleanup after a newly-created container fails its
+/// mount identity check. `inspect` returns `Some(true)` when the container is
+/// still present, `Some(false)` when it is absent, and `None` when its state is
+/// unknown.
+pub(crate) fn remove_and_confirm_with(
+    remove: impl FnOnce() -> Option<bool>,
+    inspect: impl FnOnce() -> Option<bool>,
+) -> RemovalConfirmation {
+    match remove() {
+        Some(true) => match inspect() {
+            Some(true) => RemovalConfirmation::StillPresent,
+            Some(false) => RemovalConfirmation::Removed,
+            None => RemovalConfirmation::Unconfirmed,
+        },
+        Some(false) => RemovalConfirmation::RemoveFailed,
+        None => RemovalConfirmation::Unconfirmed,
+    }
+}
+
+fn remove_and_confirm_container(spec: &SandboxSpec) -> RemovalConfirmation {
+    let result = remove_and_confirm_with(
+        || remove_container(spec),
+        || container_inspect_presence(spec),
+    );
+    if result != RemovalConfirmation::Removed {
+        tracing::warn!(
+            target: "thegn::sandbox",
+            container = %spec.name,
+            backend = spec.backend.label(),
+            ?result,
+            "mount-drift cleanup could not confirm container removal"
+        );
+    }
+    result
+}
+
+fn container_inspect_presence(spec: &SandboxSpec) -> Option<bool> {
+    let mut inspect = oci_prefix(spec);
+    if spec.backend == Backend::Apple {
+        inspect.extend(["inspect".into(), spec.name.clone()]);
+    } else {
+        inspect.extend(["container".into(), "inspect".into(), spec.name.clone()]);
+    }
+    let full = spec.placement.control_argv(&inspect);
+    match output_and_stderr_with_timeout(&full, PROBE_TIMEOUT) {
+        Some((true, _, _)) => Some(true),
+        Some((false, _, stderr)) if inspect_reports_missing_container(spec.backend, &stderr) => {
+            Some(false)
+        }
+        Some((false, _, _)) | None => None,
+    }
+}
+
+fn inspect_reports_missing_container(backend: Backend, stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    if [
+        "connection refused",
+        "connection timed out",
+        "could not resolve hostname",
+        "unable to connect",
+        "unable to upgrade connection",
+        "error dialing backend",
+        "ssh: connect to host",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+    {
+        return false;
+    }
+    match backend {
+        Backend::Docker => lower.contains("no such object:"),
+        Backend::Podman | Backend::PodmanRootful => {
+            lower.contains("no such container") || lower.contains("no container with name or id")
+        }
+        Backend::Apple => lower.contains("no container with name or id"),
+        _ => false,
+    }
+}
+
+pub(crate) fn mount_drift_cleanup_error(
+    container: &str,
+    why: &str,
+    cleanup: RemovalConfirmation,
+) -> String {
+    let detail = match cleanup {
+        RemovalConfirmation::Removed => format!("container '{container}' was removed"),
+        RemovalConfirmation::RemoveFailed => {
+            format!("removal of container '{container}' failed; manual cleanup may be required")
+        }
+        RemovalConfirmation::StillPresent => format!(
+            "container '{container}' is still present after a successful remove command; manual cleanup may be required"
+        ),
+        RemovalConfirmation::Unconfirmed => format!(
+            "removal of container '{container}' could not be confirmed; manual cleanup may be required"
+        ),
+    };
+    format!("sandbox mount drift after create: {why}; {detail}; the launch was refused")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3781,9 +4343,13 @@ pub(crate) fn foreign_owner_refusal(
 /// Return `(running, reusable)` after checking the policy label, mounts, and
 /// the runtime image id against the current local image id. Docker reports
 /// both ids as `sha256:<64 hex>`; Podman reports both as bare 64-hex ids.
-/// Apple retains its mount-only check because its CLI has no verified Go
-/// templates or image-id probe (THE-513 residual).
+/// Apple containers are always recreated because its CLI has no verified
+/// policy label, complete live-policy probe, or image-id probe.
 fn container_status(spec: &SandboxSpec) -> (bool, bool) {
+    container_status_for_create(spec, false)
+}
+
+fn container_status_for_create(spec: &SandboxSpec, after_create: bool) -> (bool, bool) {
     let sealed = spec.seal_home.is_some();
     let nix_expected = emits_nix_bind(spec);
     let expected_fp = expected_policy(spec);
@@ -3815,8 +4381,19 @@ fn container_status(spec: &SandboxSpec) -> (bool, bool) {
                 return (false, false); // container doesn't exist
             }
             let req: Vec<&str> = required.iter().copied().collect();
-            // Apple has no verified policy label; mount-only reuse is a THE-513 residual.
-            return parse_apple_inspect_sealed(&stdout, &req, sealed, nix_expected);
+            // Apple has no verified policy identity. Existing containers are
+            // never retained across launches; the post-create probe may still
+            // verify mounts for the container just created from this spec.
+            let (running, mounts_match) =
+                parse_apple_inspect_sealed(&stdout, &req, sealed, nix_expected);
+            return (
+                running,
+                if after_create {
+                    mounts_match
+                } else {
+                    apple_policy_reusable(&expected_fp, "", mounts_match)
+                },
+            );
         }
         argv.extend([
             "container".into(),
@@ -3966,12 +4543,30 @@ pub fn ensure_attested(
     spec: &SandboxSpec,
     guard: &crate::sandbox_compose::ComposeGuard,
 ) -> anyhow::Result<crate::sandbox_compose::EnsureReport> {
-    let launchable = &*launchable(spec).map_err(anyhow::Error::new)?;
-    if let Some(compose) = launchable.compose_spec() {
-        return crate::sandbox_compose::up_and_verify(launchable, &compose, guard);
+    ensure_build_transport_before_provisioning(spec, || {
+        let launchable = &*launchable(spec).map_err(anyhow::Error::new)?;
+        if let Some(compose) = launchable.compose_spec() {
+            return crate::sandbox_compose::up_and_verify(launchable, &compose, guard);
+        }
+        ensure_noncompose(launchable)?;
+        Ok(crate::sandbox_compose::EnsureReport::default())
+    })
+}
+
+fn ensure_build_transport_before_provisioning<T>(
+    spec: &SandboxSpec,
+    provision: impl FnOnce() -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    if spec.build.is_some()
+        && spec.backend.is_oci()
+        && let Some(reason) = spec.placement.transport_refusal()
+    {
+        anyhow::bail!(
+            "{} build refused before provisioning: {reason}",
+            spec.backend.binary()
+        );
     }
-    ensure_noncompose(launchable)?;
-    Ok(crate::sandbox_compose::EnsureReport::default())
+    provision()
 }
 
 fn ensure_noncompose(spec: &SandboxSpec) -> anyhow::Result<()> {
@@ -3985,7 +4580,7 @@ fn ensure_noncompose(spec: &SandboxSpec) -> anyhow::Result<()> {
     ) -> Result<bool, anyhow::Error> {
         use crate::progress::{SandboxPhase, emit};
 
-        let (running, reusable) = container_status(spec);
+        let (running, reusable) = container_status_for_create(spec, true);
         match crate::sandbox_mountcheck::post_create_verdict(
             running,
             reusable,
@@ -3999,10 +4594,8 @@ fn ensure_noncompose(spec: &SandboxSpec) -> anyhow::Result<()> {
             }
             crate::sandbox_mountcheck::PostCreate::NotRunning => Ok(false),
             crate::sandbox_mountcheck::PostCreate::Drift { why, path } => {
-                remove_container(spec);
-                let err = format!(
-                    "sandbox mount drift after create: {why}; the container was removed and the launch refused"
-                );
+                let cleanup = remove_and_confirm_container(spec);
+                let err = mount_drift_cleanup_error(&spec.name, &why, cleanup);
                 emit(SandboxPhase::PhaseFailed { err: err.clone() });
                 Err(anyhow::Error::new(refusal(
                     spec,
@@ -4029,12 +4622,22 @@ fn ensure_noncompose(spec: &SandboxSpec) -> anyhow::Result<()> {
         // this name. Require the exact path label before either reusing or
         // replacing a live container; legacy and unreadable containers are
         // retained for explicit migration. Apple's runtime cannot emit or
-        // inspect these labels, so its existing mount-only path remains a
-        // known THE-513 gap.
+        // inspect these labels, so its retained containers are recreated.
         if spec.backend != Backend::Apple
             && let Some(error) = foreign_owner_refusal(spec, &container_owner(spec))
         {
             return Err(anyhow::Error::new(error));
+        }
+        if spec.backend == Backend::Apple {
+            return Err(anyhow::Error::new(refusal(
+                spec,
+                RefusalClass::ContainerOwner,
+                None,
+                format!(
+                    "sandbox container '{}' is running, but Apple container cannot verify its owner or live policy; it was left untouched and this launch was refused",
+                    spec.name
+                ),
+            )));
         }
         if mounts_ok {
             return Ok(()); // already running with the correct mounts
@@ -4044,7 +4647,7 @@ fn ensure_noncompose(spec: &SandboxSpec) -> anyhow::Result<()> {
             "sandbox: container '{}' policy, image or mounts changed (config changed); recreating",
             spec.name
         ));
-        remove_container(spec);
+        remove_container_best_effort(spec);
     }
     // Build the image now (synchronous, correct ordering) when a Dockerfile
     // build was requested — the tag is `spec.image`, so the run below finds it.
@@ -4120,7 +4723,7 @@ fn ensure_noncompose(spec: &SandboxSpec) -> anyhow::Result<()> {
     // containers work. Retry without keep-id so an explicit rootless Podman
     // selection still produces a real container instead of forcing host use.
     if spec.backend == Backend::Podman {
-        remove_container(spec);
+        remove_container_best_effort(spec);
         let (retry, stdin) = oci_create_argv_and_stdin(
             spec,
             oci_create_opts_with_keep_id(spec, false)?,
@@ -4160,24 +4763,82 @@ fn ensure_noncompose(spec: &SandboxSpec) -> anyhow::Result<()> {
 /// Tries all OCI backends; logs best-effort failures at debug level. Intended for background
 /// cleanup when a worktree is closed and only its path is known (no cfg/loc).
 pub fn teardown_by_path(worktree: &str) {
-    let name = container_name(worktree);
     let state_home = util::xdg_state_home();
-    let projects =
-        crate::sandbox_compose::teardown_projects_in(&state_home, std::path::Path::new(worktree));
     let placement = Placement::Local;
-    for b in Backend::oci_runtimes() {
-        if available(&placement, b) == RuntimeProbe::Present {
-            run_teardown_argvs(&placement, b, teardown_argvs(b, None, &name, &projects));
-        }
-    }
+    teardown_by_path_with(
+        &state_home,
+        std::path::Path::new(worktree),
+        &placement,
+        |backend| available(&placement, backend),
+        run_control_t_owned,
+    );
     let record = state_home.join("thegn/compose-projects").join(format!(
         "{}.adopted",
-        crate::sandbox_compose::hashed_project_name(&name, std::path::Path::new(worktree))
+        crate::sandbox_compose::hashed_project_name(
+            &container_name(worktree),
+            std::path::Path::new(worktree)
+        )
     ));
     if let Err(error) = std::fs::remove_file(record)
         && error.kind() != std::io::ErrorKind::NotFound
     {
         tracing::debug!(target: "thegn::sandbox", %error, "unable to remove Compose adoption record");
+    }
+}
+
+fn teardown_by_path_with(
+    state_home: &std::path::Path,
+    worktree: &std::path::Path,
+    placement: &Placement,
+    mut probe: impl FnMut(Backend) -> RuntimeProbe,
+    mut run: impl FnMut(&Placement, &[String], Duration) -> Option<bool>,
+) {
+    let name = container_name(&worktree.to_string_lossy());
+    let registered = crate::sandbox_compose::registered_project_records(state_home, worktree);
+    let mut projects =
+        crate::sandbox_compose::teardown_projects_for(state_home, &name, &[worktree]);
+    projects.retain(|project| {
+        !registered
+            .iter()
+            .any(|record| record.project.as_str() == project.as_str())
+    });
+    for backend in Backend::oci_runtimes() {
+        if probe(backend) == RuntimeProbe::Present {
+            run_teardown_argvs(
+                placement,
+                backend,
+                teardown_argvs(backend, None, &name, &projects),
+                &mut run,
+            );
+        }
+    }
+
+    for record in registered {
+        let Some(argv) = crate::sandbox_compose::down_argv_for(
+            record.backend,
+            record.oci_host.as_deref(),
+            &record.project,
+        ) else {
+            continue;
+        };
+        match run(
+            placement,
+            &placement.control_argv(&argv),
+            crate::sandbox_compose::COMPOSE_DOWN_TIMEOUT,
+        ) {
+            Some(true) => crate::sandbox_compose::forget_registered_project_in(state_home, &record),
+            Some(false) => tracing::debug!(
+                backend = record.backend.label(),
+                project = %record.project,
+                "sandbox Compose project teardown failed; retaining its registration"
+            ),
+            None => tracing::debug!(
+                backend = record.backend.label(),
+                project = %record.project,
+                "sandbox Compose project teardown unavailable or timed out; retaining its \
+                 registration"
+            ),
+        }
     }
 }
 
@@ -4309,14 +4970,19 @@ pub(crate) fn teardown_projects_for_loc(
     crate::sandbox_compose::teardown_projects_for(state_home, name, &worktrees)
 }
 
-fn run_teardown_argvs(placement: &Placement, backend: Backend, argvs: Vec<Vec<String>>) {
+fn run_teardown_argvs(
+    placement: &Placement,
+    backend: Backend,
+    argvs: Vec<Vec<String>>,
+    run: &mut impl FnMut(&Placement, &[String], Duration) -> Option<bool>,
+) {
     for argv in argvs {
         let timeout = if argv.iter().any(|arg| arg == "down") {
             crate::sandbox_compose::COMPOSE_DOWN_TIMEOUT
         } else {
             PROBE_TIMEOUT
         };
-        match run_control_t_owned(placement, &argv, timeout) {
+        match run(placement, &placement.control_argv(&argv), timeout) {
             Some(true) => {}
             Some(false) => {
                 tracing::debug!(backend = backend.label(), "sandbox teardown command failed")
@@ -4430,7 +5096,17 @@ pub fn enter_argv(spec: &SandboxSpec, inner: &str) -> Result<Vec<String>, EnterE
 /// secret env-file until the caller hands the argv to a spawned unit. Callers
 /// that may fail or decline to spawn after building should use this function.
 pub fn enter_argv_guarded(spec: &SandboxSpec, inner: &str) -> Result<EnterArgv, EnterError> {
-    enter_argv_guarded_role(spec, inner, false)
+    enter_argv_guarded_with_compose_container(spec, None, inner)
+}
+
+/// Enter a Compose service by the exact full container ID inspected during
+/// preflight. If that container disappeared, engine-level exec fails closed.
+pub fn enter_argv_guarded_with_compose_container(
+    spec: &SandboxSpec,
+    container_id: Option<&str>,
+    inner: &str,
+) -> Result<EnterArgv, EnterError> {
+    enter_argv_guarded_role(spec, container_id, inner, false)
 }
 
 /// [`enter_argv_guarded`] for a sandboxed background job (sealed gate, stage
@@ -4440,14 +5116,16 @@ pub fn enter_argv_guarded_background(
     spec: &SandboxSpec,
     inner: &str,
 ) -> Result<EnterArgv, EnterError> {
-    enter_argv_guarded_role(spec, inner, true)
+    enter_argv_guarded_role(spec, None, inner, true)
 }
 
 fn enter_argv_guarded_role(
     spec: &SandboxSpec,
+    container_id: Option<&str>,
     inner: &str,
     background: bool,
 ) -> Result<EnterArgv, EnterError> {
+    validate_env_exports(spec)?;
     let spec = &*launchable(spec)?;
     let script = wrap_script(spec, inner);
     // A compose-backed spec with a named service attaches through
@@ -4460,14 +5138,23 @@ fn enter_argv_guarded_role(
             .map_err(|error| refusal(spec, RefusalClass::ComposeTarget, None, error.to_string()))?;
         let workdir = (spec.file_access != FileAccess::None)
             .then(|| spec.worktree.to_string_lossy().into_owned());
-        let argv = crate::sandbox_compose::exec_argv(
-            &target,
-            &crate::sandbox_compose::project_for(spec),
-            &compose,
-            workdir.as_deref(),
-            &script,
-            true,
-        )
+        let argv = match container_id {
+            Some(id) => crate::sandbox_compose::exec_container_argv(
+                &target,
+                id,
+                workdir.as_deref(),
+                &script,
+                true,
+            ),
+            None => crate::sandbox_compose::exec_argv(
+                &target,
+                &crate::sandbox_compose::project_for(spec),
+                &compose,
+                workdir.as_deref(),
+                &script,
+                true,
+            ),
+        }
         .ok_or_else(|| {
             refusal(
                 spec,
@@ -4512,14 +5199,7 @@ fn wrap_script(spec: &SandboxSpec, inner: &str) -> String {
         writeln!(s, "unset {key}").expect("writing to String cannot fail");
     }
     // Inject per-agent env overrides (e.g. scoped virtual API key from the proxy).
-    // Sort for determinism in tests.
-    let mut overrides: Vec<(&String, &String)> = spec.env_overrides.iter().collect();
-    overrides.sort_by_key(|(k, _)| k.as_str());
-    for (key, val) in overrides {
-        // Single-quote the value to be safe with special characters.
-        let safe = val.replace('\'', "'\\''");
-        writeln!(s, "export {key}='{safe}'").expect("writing to String cannot fail");
-    }
+    s.push_str(&render_override_exports(&spec.env_overrides));
     if let Some(init) = &spec.init_script {
         s.push_str(init);
         s.push('\n');
@@ -4529,18 +5209,35 @@ fn wrap_script(spec: &SandboxSpec, inner: &str) -> String {
         .strip_prefix("exec ")
         .map(str::trim_start)
         .unwrap_or(inner);
-    if spec.devenv {
+    let compound = inner.contains("&&")
+        || inner.contains("||")
+        || inner.contains('|')
+        || inner.contains(';')
+        || inner.contains('\n');
+    let login_snippet = inner.starts_with("# thegn-oci-login-snippet\n");
+    if spec.devenv && !login_snippet {
         // Prefer the absolute path resolved at spec-build time so OCI containers
         // (which don't inherit the host PATH) can exec devenv without it being on
         // their default PATH.
         let devenv = spec.devenv_path.as_deref().unwrap_or("devenv");
-        write!(s, "exec {devenv} shell -- {bare}").expect("writing to String cannot fail");
-    } else if inner.contains("&&")
-        || inner.contains("||")
-        || inner.contains('|')
-        || inner.contains(';')
-        || inner.contains('\n')
-    {
+        if compound {
+            // `devenv shell -- <argv>` takes ONE command. Splicing a compound
+            // expression after it lets the outer shell parse the operators:
+            // `exec devenv shell -- command -v zsh && exec zsh -l; …` execs
+            // devenv for `command -v zsh` alone and the rest never runs. Hand
+            // the whole expression to a shell inside the devenv environment.
+            let quoted = inner.replace('\'', "'\\''");
+            write!(
+                s,
+                "exec {} shell -- /bin/sh -c '{quoted}'",
+                util::sh_quote(devenv)
+            )
+            .expect("writing to String cannot fail");
+        } else {
+            write!(s, "exec {} shell -- {bare}", util::sh_quote(devenv))
+                .expect("writing to String cannot fail");
+        }
+    } else if compound {
         // Compound expressions (e.g. a shell probe chain like
         // `command -v zsh && exec zsh -l; exec bash -l`, or an `||` fallback
         // like `claude --resume || claude`) must NOT be prefixed with `exec` —
@@ -4554,6 +5251,46 @@ fn wrap_script(spec: &SandboxSpec, inner: &str) -> String {
         write!(s, "exec {bare}").expect("writing to String cannot fail");
     }
     s
+}
+
+/// Validate names before using them as shell syntax, and reject NUL values
+/// before they can be lost or changed at a process boundary.
+fn validate_env_exports(spec: &SandboxSpec) -> Result<(), EnterError> {
+    let valid_name = |name: &str| {
+        let mut bytes = name.bytes();
+        matches!(bytes.next(), Some(b'A'..=b'Z' | b'a'..=b'z' | b'_'))
+            && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    };
+    if spec.env_block.iter().any(|name| !valid_name(name))
+        || spec
+            .env_overrides
+            .iter()
+            .any(|(name, value)| !valid_name(name) || value.contains('\0'))
+    {
+        return Err(refusal(
+            spec,
+            RefusalClass::InvalidEnvironment,
+            None,
+            "sandbox environment refused: invalid name or NUL value".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Render sorted, shell-quoted override exports for use by sandbox entry
+/// scripts and protected environment carriers.
+fn render_override_exports(overrides: &std::collections::HashMap<String, String>) -> String {
+    let mut sorted: Vec<(&str, &str)> = overrides
+        .iter()
+        .map(|(key, value)| (key.as_str(), value.as_str()))
+        .collect();
+    sorted.sort_by_key(|(key, _)| *key);
+    let mut exports = String::new();
+    for (key, value) in sorted {
+        let safe = value.replace('\'', "'\\''");
+        writeln!(exports, "export {key}='{safe}'").expect("writing to String cannot fail");
+    }
+    exports
 }
 
 /// The extra read-only bind a bwrap sandbox needs so `/etc/resolv.conf`
@@ -4625,12 +5362,29 @@ fn systemd_unsafe_mount_path(spec: &SandboxSpec) -> Option<String> {
     })
 }
 
+/// Destinations backed by bind properties in the validated systemd mount
+/// plan. Ordinary read-only remaps have no property and cannot keep a hidden
+/// path accessible.
+fn systemd_bind_destinations(properties: &[String]) -> Vec<std::path::PathBuf> {
+    properties
+        .iter()
+        .filter_map(|property| {
+            let (kind, pair) = property.split_once('=')?;
+            if !matches!(kind, "BindPaths" | "BindReadOnlyPaths") {
+                return None;
+            }
+            let (_, dest) = pair.split_once(':')?;
+            Some(std::path::PathBuf::from(dest))
+        })
+        .collect()
+}
+
 fn sealed_home_offending_path(spec: &SandboxSpec) -> Option<String> {
     let home = std::path::Path::new(spec.seal_home.as_deref()?);
     spec.mounts
         .iter()
         .find(|mount| {
-            crate::sandbox_mounts::sealed_mount_covers_deny(mount, home)
+            crate::sandbox_mounts::sealed_mount_covers_deny_for(mount, home, Some(&spec.worktree))
                 || (spec.backend.profile().family == BackendFamily::Systemd
                     && std::path::Path::new(&mount.dest).starts_with(home)
                     && (crate::sandbox_mounts::systemd_path_refusal(&mount.host).is_some()
@@ -4700,7 +5454,10 @@ fn systemd_mount_props_with_carveouts(
                 crate::sandbox_mounts::systemd_path_property("ReadOnlyPaths", &m.dest)?,
             );
         }
-        if is_common {
+        // A writable re-open below a read-only path (the policy's carve-outs
+        // under a read-only common dir; the current admin dir under the
+        // legacy `worktrees/` fence, THE-3653) must win over it.
+        if is_common || nested_in_rw {
             let prefix = format!("{}/", m.dest);
             for rw in spec
                 .mounts
@@ -5311,6 +6068,14 @@ fn backend_enter_argv_guarded_with_env(
             // read-write paths — worktree, git dir, build caches, and the narrow
             // $HOME carve-outs — are carved back from the non-ro `spec.mounts`;
             // PrivateTmp=yes already gives a writable /tmp.
+            let mount_props = systemd_mount_props(spec).map_err(|message| {
+                refusal(
+                    spec,
+                    RefusalClass::SystemdMountPath,
+                    systemd_unsafe_mount_path(spec),
+                    message,
+                )
+            })?;
             if spec.read_only_root {
                 v.extend(["-p".into(), "ProtectSystem=yes".into()]);
                 let sealed_home = spec.seal_home.is_some();
@@ -5415,11 +6180,12 @@ fn backend_enter_argv_guarded_with_env(
                     ]);
                 }
                 // THE-2695: `standard` hides credentials and sibling
-                // repositories; a path holding the worktree or a mount stays.
-                let mount_dests: Vec<&std::path::Path> = spec
-                    .mounts
+                // repositories; only a path backed by a bind in this unit
+                // plan can keep a hidden path accessible.
+                let mount_dests = systemd_bind_destinations(&mount_props);
+                let mount_dests: Vec<&std::path::Path> = mount_dests
                     .iter()
-                    .map(|mount| std::path::Path::new(&mount.dest))
+                    .map(std::path::PathBuf::as_path)
                     .collect();
                 for property in crate::sandbox_hidden::systemd_hidden_props(
                     &spec.hidden_paths,
@@ -5429,14 +6195,7 @@ fn backend_enter_argv_guarded_with_env(
                     v.extend(["-p".into(), property]);
                 }
             }
-            for property in systemd_mount_props(spec).map_err(|message| {
-                refusal(
-                    spec,
-                    RefusalClass::SystemdMountPath,
-                    systemd_unsafe_mount_path(spec),
-                    message,
-                )
-            })? {
+            for property in mount_props {
                 v.extend(["-p".into(), property]);
             }
             if spec.no_new_privileges {
@@ -5461,13 +6220,21 @@ fn backend_enter_argv_guarded_with_env(
             // inlined into the remote command string.
             let (inline_env, secret_env) = partition_secret_env(spec);
             if spec.placement.is_local() {
+                let (secret_env, unsafe_keys) =
+                    split_env_file_unsafe_secrets(&spec.name, secret_env);
+                if !unsafe_keys.is_empty() {
+                    omitted_secrets.extend(unsafe_keys);
+                    omitted_secrets.sort();
+                    omitted_secrets.dedup();
+                }
                 let state_home = util::xdg_state_home();
-                if let Some(envfile) = write_secret_env_file_in(
+                if let Some(envfile) = write_secret_env_file_as(
                     &state_home,
                     std::path::Path::new("thegn/sandbox-env"),
                     &spec.name,
                     &secret_env,
                     true,
+                    EnvFileSyntax::Systemd,
                 ) {
                     let dir = state_home.join("thegn/sandbox-env");
                     let guard = SecretEnvFile::adopt(dir, envfile);
@@ -5685,6 +6452,72 @@ fn write_secret_env_file_in(
     secret: &[(&String, &String)],
     generation: bool,
 ) -> Option<PathBuf> {
+    write_secret_env_file_as(anchor, rel, name, secret, generation, EnvFileSyntax::Oci)
+}
+
+/// The record syntax of a secret env-file, which differs per consumer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EnvFileSyntax {
+    /// `docker`/`podman --env-file`: `K=V` with the value taken verbatim.
+    Oci,
+    /// systemd `EnvironmentFile=`: an unquoted value is whitespace-trimmed, has
+    /// its surrounding quotes stripped and its backslash escapes processed, so
+    /// the value is written double-quoted with `\`, `"`, `$` and backtick
+    /// escaped (the set systemd's double-quote state unescapes).
+    Systemd,
+}
+
+/// One env-file record, or `None` when the value cannot be carried: neither
+/// syntax can express a `\n` or `\r` (the remainder would become a new record).
+fn env_file_record(syntax: EnvFileSyntax, key: &str, value: &str) -> Option<String> {
+    if value.contains(['\n', '\r']) {
+        return None;
+    }
+    Some(match syntax {
+        EnvFileSyntax::Oci => format!("{key}={value}\n"),
+        EnvFileSyntax::Systemd => {
+            let mut quoted = String::with_capacity(value.len() + 2);
+            for ch in value.chars() {
+                if matches!(ch, '\\' | '"' | '$' | '`') {
+                    quoted.push('\\');
+                }
+                quoted.push(ch);
+            }
+            format!("{key}=\"{quoted}\"\n")
+        }
+    })
+}
+
+/// Split off host-sourced secrets whose values no env-file can carry (a `\n`
+/// or `\r` would split into a second record), warning with keys only. The
+/// returned keys are omitted from the pane rather than delivered mangled.
+fn split_env_file_unsafe_secrets<'a>(
+    name: &str,
+    secret: EnvPairs<'a>,
+) -> (EnvPairs<'a>, Vec<String>) {
+    let (unsafe_pairs, safe): (EnvPairs<'a>, EnvPairs<'a>) = secret
+        .into_iter()
+        .partition(|(_, value)| value.contains(['\n', '\r']));
+    let keys: Vec<String> = unsafe_pairs.iter().map(|(k, _)| k.to_string()).collect();
+    if !keys.is_empty() {
+        tracing::warn!(
+            target: "thegn::sandbox",
+            name = %name,
+            keys = %secret_keys(&unsafe_pairs),
+            "host-sourced secret values containing a line break cannot be carried in an env-file; omitting them"
+        );
+    }
+    (safe, keys)
+}
+
+fn write_secret_env_file_as(
+    anchor: &std::path::Path,
+    rel: &std::path::Path,
+    name: &str,
+    secret: &[(&String, &String)],
+    generation: bool,
+    syntax: EnvFileSyntax,
+) -> Option<PathBuf> {
     if secret.is_empty() {
         return None;
     }
@@ -5698,7 +6531,12 @@ fn write_secret_env_file_in(
     } else {
         format!("{name}.env")
     };
-    let body: String = secret.iter().map(|(k, v)| format!("{k}={v}\n")).collect();
+    // Callers drop line-broken values first (with a keys-only warning); skipping
+    // them here too keeps one from ever splitting into a forged extra record.
+    let body: String = secret
+        .iter()
+        .filter_map(|(k, v)| env_file_record(syntax, k, v))
+        .collect();
     match dir.write_owner_only_atomic(&file_name, body.as_bytes()) {
         Ok(path) => Some(path),
         Err(error) => {
@@ -5978,38 +6816,34 @@ fn cleanup_oci_env_file(dir: &std::path::Path, path: Option<&std::path::Path>) {
     }
 }
 
-/// Owns a systemd secret env-file until its unit is spawned.
-#[derive(Debug)]
+/// Owns a systemd secret env-file until its pane launch owner is released.
+#[derive(Clone, Debug)]
 pub struct SecretEnvFile {
+    owner: std::sync::Arc<SecretEnvFileOwner>,
+}
+
+#[derive(Debug)]
+struct SecretEnvFileOwner {
     dir: PathBuf,
     path: PathBuf,
-    armed: bool,
+    armed: std::sync::atomic::AtomicBool,
 }
 
-impl SecretEnvFile {
-    pub fn path(&self) -> &std::path::Path {
-        &self.path
-    }
-
-    /// Transfer cleanup ownership to the spawned systemd unit's ExecStopPost.
-    pub fn keep(mut self) -> PathBuf {
-        self.armed = false;
-        self.path.clone()
-    }
-
-    pub(crate) fn adopt(dir: PathBuf, path: PathBuf) -> Self {
-        Self {
-            dir,
-            path,
-            armed: true,
-        }
+impl PartialEq for SecretEnvFile {
+    fn eq(&self, other: &Self) -> bool {
+        self.path() == other.path()
     }
 }
 
-impl Drop for SecretEnvFile {
+impl Eq for SecretEnvFile {}
+
+impl Drop for SecretEnvFileOwner {
     fn drop(&mut self) {
-        if self.armed
+        // Remove the secret before the drop returns: one unlink is cheap, and a
+        // deferred removal could be lost when the process exits first.
+        if self.armed.load(std::sync::atomic::Ordering::Relaxed)
             && let Err(error) = remove_oci_env_file_in(&self.dir, &self.path)
+            && error.kind() != std::io::ErrorKind::NotFound
         {
             tracing::debug!(
                 target: "thegn::sandbox",
@@ -6017,6 +6851,71 @@ impl Drop for SecretEnvFile {
                 path = %self.path.display(),
                 "unable to remove unspawned systemd secret env-file"
             );
+        }
+    }
+}
+
+impl SecretEnvFile {
+    pub fn path(&self) -> &std::path::Path {
+        &self.owner.path
+    }
+
+    /// Transfer cleanup ownership to the spawned systemd unit's ExecStopPost.
+    pub fn keep(self) -> PathBuf {
+        self.owner
+            .armed
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        self.path().to_path_buf()
+    }
+
+    /// Relinquish local cleanup after another backend has acknowledged ownership.
+    pub fn disarm(self) {
+        self.owner
+            .armed
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Adopt a generated private sandbox env-file in the current state scope.
+    /// This is used by the local pane daemon after it accepts a systemd argv;
+    /// it refuses paths outside the private sandbox-env directory and files
+    /// that are not regular, owner-only files owned by this user.
+    pub fn adopt_private_path(path: PathBuf) -> Option<Self> {
+        let dir = crate::util::xdg_state_home().join("thegn/sandbox-env");
+        if path.parent() != Some(dir.as_path())
+            || path.extension().and_then(std::ffi::OsStr::to_str) != Some("env")
+        {
+            return None;
+        }
+        let dir_metadata = std::fs::symlink_metadata(&dir).ok()?;
+        if !dir_metadata.file_type().is_dir() {
+            return None;
+        }
+        let metadata = std::fs::symlink_metadata(&path).ok()?;
+        if !metadata.file_type().is_file() {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let owner = nix::unistd::geteuid().as_raw();
+            if dir_metadata.uid() != owner
+                || dir_metadata.mode() & 0o022 != 0
+                || metadata.uid() != owner
+                || metadata.mode() & 0o077 != 0
+            {
+                return None;
+            }
+        }
+        Some(Self::adopt(dir, path))
+    }
+
+    pub(crate) fn adopt(dir: PathBuf, path: PathBuf) -> Self {
+        Self {
+            owner: std::sync::Arc::new(SecretEnvFileOwner {
+                dir,
+                path,
+                armed: std::sync::atomic::AtomicBool::new(true),
+            }),
         }
     }
 }
@@ -6246,6 +7145,7 @@ fn oci_create_opts_in(
     if oci_create_uses_stdin(spec) && !stdin_secret_env.is_empty() {
         v.extend(["--env-file".into(), "/dev/stdin".into()]);
     } else if spec.placement.is_local() {
+        let (secret_env, _omitted) = split_env_file_unsafe_secrets(&spec.name, secret_env);
         if let Some(envfile) = write_secret_env_file(&spec.name, &secret_env, true) {
             v.extend(["--env-file".into(), envfile.to_string_lossy().into_owned()]);
         } else if !secret_env.is_empty() {
@@ -6752,6 +7652,8 @@ pub const BWRAP_SUBSTRATE: &[&str] = &[
 // SSH credential plumbing (flattened-config materialization, identity-key
 // mounts) lives in `crate::ssh_creds`; re-exported here for existing callers.
 pub use crate::ssh_creds::prepare_ssh_config;
+pub use crate::ssh_creds::prepare_ssh_dir;
+pub use crate::ssh_creds::prepare_ssh_dir_for_mounts;
 
 #[derive(Debug, Default, Clone)]
 pub struct SandboxStats {
@@ -6800,12 +7702,9 @@ fn parse_sandbox_stats(output: &str) -> Option<SandboxStats> {
 }
 
 pub fn identify_orphans(active_worktrees: &[String], containers: &[String]) -> Vec<String> {
-    // A live worktree owns its plain `thegn-{slug}` container, the profile
-    // variant `thegn-{profile}-{slug}`, the `-tgagent` / `-tgvpn` companions,
-    // and Compose service replicas ending in `-{service}-{n}` or `_{service}_{n}`.
-    // Reconcile by reverse-mapping each candidate back to a worktree slug rather
-    // than allow-listing exact names: profile, sidecar, and service containers
-    // must not be misread as orphans and force-removed while their worktree lives.
+    // Reconcile v2 worktree and profile locators, legacy slug forms, companions,
+    // and Compose service replicas. Names remain locators; verified ownership
+    // labels refine destructive GC candidates below.
     // Try the unstripped name first because a real worktree slug may end in a
     // companion suffix. This check can only add keeps; names without a companion
     // suffix keep the existing behavior. If that aliases one worktree's main
@@ -6818,7 +7717,11 @@ pub fn identify_orphans(active_worktrees: &[String], containers: &[String]) -> V
         .map(|worktree| {
             let slug = util::slugify(worktree);
             let hashed = format!("{slug}-{}", util::short_hash(worktree, 6));
-            vec![slug, hashed]
+            let digest = worktree_name_digest(worktree.as_bytes());
+            let compact =
+                compact_name_digest(b"thegn.sandbox-worktree-name.v2\0", worktree.as_bytes());
+            let short = digest[..13].to_string();
+            vec![slug, hashed, digest, compact, short]
         })
         .collect();
 
@@ -6826,6 +7729,15 @@ pub fn identify_orphans(active_worktrees: &[String], containers: &[String]) -> V
         active_bases.iter().any(|bases| {
             bases.iter().any(|base| {
                 if rest == base || rest.ends_with(&format!("-{base}")) {
+                    return true;
+                }
+                // V2 profile names carry the exact worktree digest before the
+                // profile/worktree-pair digest. Keep them without interpreting
+                // any user-controlled suffix as a companion role.
+                if base.len() == 13 && rest.contains(&format!("-{base}-")) {
+                    return true;
+                }
+                if base.len() == 32 && rest.contains(&format!("-{base}")) {
                     return true;
                 }
                 let suffix = rest.strip_prefix(base).or_else(|| {
@@ -6948,12 +7860,41 @@ pub fn run_gc(db_worktrees: &[String]) -> Vec<String> {
 }
 
 /// [`run_gc`] results grouped by backend for the on-demand `thegn sandbox gc`
-/// report. Only this profile's labelled orphans are removed; unverified
-/// orphan-looking names are returned for the user to review. The startup sweep
-/// uses the flattened removals and logs the unverified count.
+/// report. Only this profile's labelled orphans are removed; failed removals
+/// and unverified orphan-looking names are returned for the user to review.
+/// The startup sweep uses the flattened successes and logs failures.
 pub struct GcReport {
     pub removed: Vec<(&'static str, Vec<String>)>,
+    pub failed: Vec<(&'static str, Vec<String>)>,
     pub unverified: Vec<(&'static str, Vec<String>)>,
+}
+
+struct GcBackendPlan {
+    backend: Backend,
+    listed: Vec<String>,
+    remove: Vec<String>,
+    unverified: Vec<String>,
+}
+
+/// Force-remove each planned orphan and return only the names the runtime
+/// confirmed removing. A failed or timed-out `rm -f` may leave the container
+/// (and its VPN sidecar staging) in place, so it must not be reported as removed
+/// nor feed the staging sweep, which deletes staging for names gone everywhere.
+fn remove_gc_orphans(orphans: Vec<String>, mut rm: impl FnMut(&str) -> bool) -> Vec<String> {
+    orphans
+        .into_iter()
+        .filter(|orphan| {
+            let ok = rm(orphan);
+            if !ok {
+                tracing::warn!(
+                    target: "thegn::sandbox",
+                    container = %orphan,
+                    "orphan GC could not remove container; kept"
+                );
+            }
+            ok
+        })
+        .collect()
 }
 
 pub fn run_gc_detailed(db_worktrees: &[String]) -> GcReport {
@@ -6982,10 +7923,8 @@ pub fn run_gc_detailed(db_worktrees: &[String]) -> GcReport {
             "swept stale Compose adoption records"
         );
     }
-    let mut removed_report = Vec::new();
-    let mut unverified_report = Vec::new();
     let mut listed_names = std::collections::HashSet::new();
-    let mut removed_names = Vec::new();
+    let mut plans = Vec::new();
     let mut listed_any = false;
     for backend in Backend::all_oci() {
         let Some(list) = gc_list_argv(backend) else {
@@ -7056,26 +7995,23 @@ pub fn run_gc_detailed(db_worktrees: &[String]) -> GcReport {
             plan
         };
 
-        for orphan in &plan.remove {
-            removed_names.push(orphan.clone());
-            let mut rm = backend_prefix(backend);
-            rm.extend(["rm".into(), "-f".into(), orphan.clone()]);
-            let _ = status_with_timeout(&rm, PROBE_TIMEOUT); // best-effort: teardown: orphan container rm -f is best-effort
-        }
-        if !plan.remove.is_empty() {
-            removed_report.push((backend.label(), plan.remove));
-        }
-        if !plan.unverified.is_empty() {
-            unverified_report.push((backend.label(), plan.unverified));
-        }
+        plans.push(GcBackendPlan {
+            backend,
+            listed: containers,
+            remove: plan.remove,
+            unverified: plan.unverified,
+        });
     }
-    let swept_vpn_staging = sweep_orphan_vpn_staging_in(
+    let (removed_report, failed_report, unverified_report, swept_vpn_staging) = gc_remove_and_sweep(
+        plans,
+        listed_any.then_some(listed_names),
         &state_home,
-        std::path::Path::new("thegn/vpn"),
-        listed_any.then_some(&listed_names),
-        &removed_names,
         SystemTime::now(),
-        SECRET_ENV_FILE_MAX_AGE,
+        |backend, orphan| {
+            let mut rm = backend_prefix(backend);
+            rm.extend(["rm".into(), "-f".into(), orphan.to_string()]);
+            status_with_timeout(&rm, PROBE_TIMEOUT) == Some(true)
+        },
     );
     if swept_vpn_staging > 0 {
         tracing::debug!(
@@ -7086,8 +8022,63 @@ pub fn run_gc_detailed(db_worktrees: &[String]) -> GcReport {
     }
     GcReport {
         removed: removed_report,
+        failed: failed_report,
         unverified: unverified_report,
     }
+}
+
+/// Container names grouped by backend label, as `gc_remove_and_sweep` reports them.
+type GcByBackend = Vec<(&'static str, Vec<String>)>;
+
+fn gc_remove_and_sweep(
+    plans: Vec<GcBackendPlan>,
+    listed_names: Option<std::collections::HashSet<String>>,
+    state_home: &std::path::Path,
+    now: SystemTime,
+    mut rm: impl FnMut(Backend, &str) -> bool,
+) -> (GcByBackend, GcByBackend, GcByBackend, usize) {
+    let mut removed_report = Vec::new();
+    let mut failed_report = Vec::new();
+    let mut unverified_report = Vec::new();
+    let mut remaining_names = std::collections::HashSet::new();
+    let mut removed_names = Vec::new();
+    for plan in plans {
+        let backend = plan.backend;
+        let attempted = plan.remove;
+        let removed = remove_gc_orphans(attempted.clone(), |name| rm(backend, name));
+        let failed: Vec<String> = attempted
+            .into_iter()
+            .filter(|name| !removed.contains(name))
+            .collect();
+        remaining_names.extend(
+            plan.listed
+                .into_iter()
+                .filter(|name| !removed.contains(name)),
+        );
+        removed_names.extend(removed.iter().cloned());
+        if !removed.is_empty() {
+            removed_report.push((backend.label(), removed));
+        }
+        if !failed.is_empty() {
+            failed_report.push((backend.label(), failed));
+        }
+        if !plan.unverified.is_empty() {
+            unverified_report.push((backend.label(), plan.unverified));
+        }
+    }
+    let gone_names: Vec<String> = removed_names
+        .into_iter()
+        .filter(|name| !remaining_names.contains(name))
+        .collect();
+    let swept = sweep_orphan_vpn_staging_in(
+        state_home,
+        std::path::Path::new("thegn/vpn"),
+        listed_names.as_ref(),
+        &gone_names,
+        now,
+        SECRET_ENV_FILE_MAX_AGE,
+    );
+    (removed_report, failed_report, unverified_report, swept)
 }
 
 /// Which owned resource kinds a prune touches. Default = all three.
@@ -7122,6 +8113,10 @@ pub struct PruneReport {
     pub kept_volumes: Vec<String>,
     /// Reclaimable bytes across images + volumes, where the engine reported size.
     pub bytes: u64,
+    /// Resources an executing prune tried and FAILED to remove, as
+    /// `"<kind> <name>"` (e.g. `"image localhost/thegn/base:abc"`). Never in the
+    /// removed lists above: a report only claims removals whose `rm` exited zero.
+    pub failed: Vec<String>,
 }
 
 impl PruneReport {
@@ -7136,74 +8131,108 @@ impl PruneReport {
 /// foreign resource is never targeted; persistent-role volumes are skipped and
 /// named. When `execute` is false this only lists candidates (the dry-run /
 /// pre-confirm plan); when true it removes each and returns what it removed.
+///
+/// A resource whose removal fails (an image still used by a container, a volume
+/// still mounted, a timed-out engine) is left out of the executed report and
+/// its bytes are not counted as reclaimed.
 pub fn prune_local(kinds: PruneKinds, execute: bool) -> PruneReport {
+    let backends: Vec<Backend> = [Backend::Podman, Backend::PodmanRootful, Backend::Docker]
+        .into_iter()
+        .filter(|b| available(&Placement::Local, *b) == RuntimeProbe::Present)
+        .collect();
+    prune_with(
+        kinds,
+        execute,
+        &backends,
+        |backend, argv| {
+            let a: Vec<&str> = argv.iter().map(String::as_str).collect();
+            run_local_output(&backend_prefix(backend), &a)
+        },
+        |backend, sub| {
+            let mut a = backend_prefix(backend);
+            a.extend(sub);
+            status_with_timeout(&a, PROBE_TIMEOUT) == Some(true)
+        },
+    )
+}
+
+/// The runtime-agnostic body of [`prune_local`]: `list` runs a listing argv on
+/// a backend (stdout, or `None`), `rm` runs a removal sub-argv and reports
+/// whether it exited zero. A resource lands in the removed lists (and its size
+/// in `bytes`) only when `execute` is false (the plan) or its `rm` succeeded;
+/// a failed `rm` is recorded in `failed` instead.
+fn prune_with(
+    kinds: PruneKinds,
+    execute: bool,
+    backends: &[Backend],
+    list: impl Fn(Backend, &[String]) -> Option<String>,
+    rm: impl Fn(Backend, Vec<String>) -> bool,
+) -> PruneReport {
     use crate::sandbox_manage as m;
     let mut rep = PruneReport::default();
-    let run = |prefix: &[String], argv: &[String]| -> Option<String> {
-        let a: Vec<&str> = argv.iter().map(String::as_str).collect();
-        run_local_output(prefix, &a)
-    };
-    let rm = |prefix: &[String], sub: Vec<String>| {
-        let mut a = prefix.to_vec();
-        a.extend(sub);
-        let _ = status_with_timeout(&a, PROBE_TIMEOUT); // best-effort: teardown: orphan container rm -f is best-effort
-    };
-    for backend in [Backend::Podman, Backend::PodmanRootful, Backend::Docker] {
-        if available(&Placement::Local, backend) != RuntimeProbe::Present {
-            continue;
-        }
-        let prefix = backend_prefix(backend);
+    // `true` when the resource counts as removed (or, in a plan, removable);
+    // a failed or unbuildable removal is recorded in `failed`.
+    let attempt =
+        |rep: &mut PruneReport, backend: Backend, sub: Option<Vec<String>>, label: String| {
+            if !execute {
+                return true;
+            }
+            let ok = sub.is_some_and(|sub| rm(backend, sub));
+            if !ok {
+                rep.failed.push(label);
+            }
+            ok
+        };
+    for &backend in backends {
         // Containers first, so their images/volumes are free to remove next.
         if kinds.containers
             && let Some(argv) = m::mgmt_list_argv(backend)
-            && let Some(out) = run(&prefix, &argv)
+            && let Some(out) = list(backend, &argv)
         {
             let rows = if backend == Backend::Docker {
                 parse_docker_ps(&out)
             } else {
                 parse_podman_ps(&out)
             };
-            for c in rows
-                .iter()
-                .filter(|c| c.ours && !m::container_running(&c.status))
-            {
+            for c in rows.iter().filter(|c| {
+                c.ours
+                    && !m::container_running(&c.status)
+                    && m::container_health(&c.status) != m::Health::Paused
+            }) {
                 if let Some(owned) = m::OwnedContainer::claim(&c.name) {
-                    if execute
-                        && let Some(sub) =
-                            m::mgmt_control_argv(backend, m::ControlOp::Remove, &owned)
-                    {
-                        rm(&prefix, sub);
+                    let sub = m::mgmt_control_argv(backend, m::ControlOp::Remove, &owned);
+                    if attempt(&mut rep, backend, sub, format!("container {}", c.name)) {
+                        rep.containers.push(c.name.clone());
                     }
-                    rep.containers.push(c.name.clone());
                 }
             }
         }
         if kinds.images
             && let Some(argv) = m::mgmt_image_list_argv(backend)
-            && let Some(out) = run(&prefix, &argv)
+            && let Some(out) = list(backend, &argv)
         {
             for img in m::parse_owned_images(&out) {
-                if execute && let Some(sub) = m::mgmt_image_rm_argv(backend, &img) {
-                    rm(&prefix, sub);
+                let sub = m::mgmt_image_rm_argv(backend, &img);
+                if attempt(&mut rep, backend, sub, format!("image {}", img.reference)) {
+                    rep.bytes += img.size_bytes.unwrap_or(0);
+                    rep.images.push(img.reference);
                 }
-                rep.bytes += img.size_bytes.unwrap_or(0);
-                rep.images.push(img.reference);
             }
         }
         if kinds.volumes
             && let Some(argv) = m::mgmt_volume_list_argv(backend)
-            && let Some(out) = run(&prefix, &argv)
+            && let Some(out) = list(backend, &argv)
         {
             for vol in m::parse_owned_volumes(&out) {
                 if vol.is_persistent() {
                     rep.kept_volumes.push(vol.name().to_string());
                     continue;
                 }
-                if execute && let Some(sub) = m::mgmt_volume_rm_argv(backend, &vol) {
-                    rm(&prefix, sub);
+                let sub = m::mgmt_volume_rm_argv(backend, &vol);
+                if attempt(&mut rep, backend, sub, format!("volume {}", vol.name())) {
+                    rep.bytes += vol.size_bytes.unwrap_or(0);
+                    rep.volumes.push(vol.name().to_string());
                 }
-                rep.bytes += vol.size_bytes.unwrap_or(0);
-                rep.volumes.push(vol.name().to_string());
             }
         }
     }

@@ -7,5 +7,7 @@ protected main branch, requires approval through a dedicated GitHub environment,
 requires exact tag-specific typed confirmation, and refuses draft releases.
 Retraction removes the GitHub Release and its assets while retaining the tag.
 
-This change does not add automatic recovery for Homebrew/AUR divergence. The
-existing publication saga remains evidence for manual reconciliation.
+This change adds a durable intent and outcome ledger for Homebrew/AUR
+publication. It does not automatically roll forward a target after a partial
+publication; the ledger preserves the approved tips and observed outcomes for
+an independently dispatched recovery workflow.

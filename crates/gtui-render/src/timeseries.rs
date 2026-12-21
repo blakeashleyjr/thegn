@@ -1,6 +1,6 @@
 use gtui_core::frame::{FieldType, Frame};
 use ratatui::style::Style;
-use ratatui::widgets::{Block, Borders, canvas::Canvas, canvas::Line};
+use ratatui::widgets::{Block, Borders, canvas::Canvas, canvas::Line, canvas::Points};
 
 pub struct TimeseriesRenderer;
 
@@ -388,6 +388,19 @@ fn draw_reduced(
     reduced: &ReducedSeries,
     colors: crate::RenderColors,
 ) {
+    let finite_points: Vec<(f64, f64)> = reduced
+        .points
+        .iter()
+        .copied()
+        .filter(|(x, y)| x.is_finite() && y.is_finite())
+        .collect();
+    if finite_points.len() == 1 {
+        ctx.draw(&Points {
+            coords: &finite_points,
+            color: colors.series,
+        });
+    }
+
     if let Some(gap) = reduced.gap {
         for [(x1, y1), (x2, y2)] in segments_with_gap(&reduced.points, gap) {
             ctx.draw(&Line {
@@ -450,6 +463,32 @@ mod tests {
         let mut buffer = Buffer::empty(area);
         TimeseriesRenderer::render(&frame, "T", [0.0, 1.0, 0.0, 1.0], 20, &colors)
             .render(area, &mut buffer);
+        assert!(buffer.content.iter().any(|cell| cell.fg == colors.series));
+    }
+
+    #[test]
+    fn single_finite_timestamp_sample_draws_a_marker() {
+        let frame = Frame::new(vec![
+            Field::new("time", FieldType::Time, vec![42.0]),
+            Field::new("value", FieldType::Float64, vec![1.0]),
+        ]);
+        let colors = crate::RenderColors {
+            series: ratatui::style::Color::Rgb(1, 2, 3),
+            ..crate::RenderColors::default()
+        };
+        let area = Rect::new(0, 0, 20, 10);
+        let mut buffer = Buffer::empty(area);
+
+        TimeseriesRenderer::render_in_window(
+            &frame,
+            "Instant",
+            [0.0, 100.0, 0.0, 2.0],
+            None,
+            20,
+            &colors,
+        )
+        .render(area, &mut buffer);
+
         assert!(buffer.content.iter().any(|cell| cell.fg == colors.series));
     }
 

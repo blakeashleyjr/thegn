@@ -1,0 +1,57 @@
+# Architecture Gates
+
+## ADDED Requirements
+
+### Requirement: Shared client crates are portable and gated
+
+The crates shared between the TUI and the graphical client (`thegn-proto`,
+`thegn-ui-core`, `thegn-term`, `thegn-client`) SHALL compile for
+`wasm32-unknown-unknown` and MUST NOT depend on a database, a native parser
+grammar, process spawning, or — outside the client's native transport — an
+async runtime. A boundary test SHALL enforce the forbidden dependency list and
+a cross-compile check SHALL run in the cross-target gate. Code moved into
+`thegn-proto` or `thegn-ui-core` MUST stay under the 95% line-coverage gate.
+
+#### Scenario: A shared crate gains a non-portable dependency
+
+- **WHEN** a change adds `rusqlite`, a tree-sitter grammar, `tokio` or a
+  process-supervision crate to `thegn-proto` or `thegn-ui-core`
+- **THEN** the crate-boundary test fails
+
+#### Scenario: Moved code keeps its coverage gate
+
+- **WHEN** a module moves from `thegn-core` into a shared crate
+- **THEN** the coverage gate covers the destination crate in the same change
+
+### Requirement: Graphical substrates are confined to the client workspace
+
+GPU, windowing and text-shaping crates SHALL be dependencies only of the crates
+in the separate graphical-client workspace. `thegn-core`, `thegn-svc`,
+`thegn-host` and the shared client crates MUST NOT depend on them, and the
+graphical client MUST NOT be a dependency of `thegn-host`. Dependency versions
+shared by both workspaces SHALL be asserted equal by a test.
+
+#### Scenario: The shell gains a GPU dependency
+
+- **WHEN** a change adds a GPU or windowing crate to `thegn-host` or a shared
+  crate
+- **THEN** the crate-boundary test fails
+
+#### Scenario: The lock files drift
+
+- **WHEN** the two workspaces resolve a shared dependency to different versions
+- **THEN** the version-agreement test fails
+
+### Requirement: Un-routed actions are pinned and shrink-only
+
+Every action in the action registry SHALL declare a route — handled locally by
+the frontend, applied as a session operation, invoked as a catalog capability,
+or host-only. Actions still dispatched inline in the compositor loop and
+actions marked host-only SHALL each be listed in a shrink-only allowlist, so a
+new action cannot be added without a route another frontend can use.
+
+#### Scenario: A new action is added without a route
+
+- **WHEN** a change adds an action dispatched only by an inline arm in the
+  compositor loop
+- **THEN** the ratchet fails and points at the routing table

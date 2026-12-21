@@ -45,7 +45,18 @@ capability row (Read scope) projected across the catalog surfaces, including
 read-on-demand filesystem scan that runs off the event loop, MUST NOT spawn the
 harness or spend tokens, and MUST NOT include credential material or transcript
 bodies in results. Sessions in worktrees thegn does not track SHALL still be
-listed, marked as unlinked.
+listed, marked as unlinked. Each record's session id MUST be the native id the
+harness uses when callers resume or fork it; for Codex this is the thread UUID,
+including when a revised rollout filename also carries a distinct rollout UUID.
+Discovery SHALL traverse directories but count only
+regular, non-symlink files matching the harness layout as transcripts. It SHALL
+consider at most the 500 newest matching files (a worktree-filtered pass may
+read up to 5000) and read at most 256 KiB from
+each transcript. If that per-transcript budget ends inside a record, parsers
+SHALL use complete records in the prefix; Claude discovery SHALL retain a
+complete `cwd` prefix before an oversized message so the session remains
+attributable, while summary or attribution data outside the bounded prefix may
+be absent.
 
 #### Scenario: Listing a worktree's sessions
 
@@ -53,6 +64,21 @@ listed, marked as unlinked.
   local transcripts
 - **THEN** the response lists that worktree's sessions newest-first with ids,
   timestamps, and one-line summaries — and no credential contents
+
+#### Scenario: A worktree's older sessions survive newer sessions elsewhere
+
+- **WHEN** a caller invokes `agent.sessions` for a worktree whose sessions are
+  older than the newest record cap's worth of sessions in other projects, but
+  still within the separate filtered read budget
+- **THEN** the worktree-filtered scan keeps reading newest-first past the cap,
+  within a separate bounded read budget, and still lists that worktree's
+  sessions
+
+#### Scenario: One invalid byte costs only its line
+
+- **WHEN** a transcript head contains a line that is not valid UTF-8
+- **THEN** that line is skipped and the session's recorded worktree and summary
+  are still read from the remaining lines
 
 #### Scenario: A harness without a session store degrades honestly
 

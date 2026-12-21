@@ -16,10 +16,13 @@ pub mod attach;
 pub mod automations;
 pub mod autopilot;
 pub mod batteries_doctor;
+pub mod browser;
+pub mod builder;
 pub mod bundle;
 pub mod ci;
 pub mod config;
 pub mod config_health;
+pub mod creds;
 pub mod daemon;
 pub mod db;
 pub mod debug;
@@ -30,10 +33,13 @@ pub mod dispatch_commit;
 pub mod doctor;
 pub(crate) mod doctor_exposure;
 pub(crate) mod doctor_lead;
+pub(crate) mod doctor_placement;
+pub(crate) mod doctor_posture;
 pub mod doctor_remote;
 pub(crate) mod doctor_share;
 pub mod env;
 pub mod env_adopt;
+pub mod env_disown;
 pub mod env_image;
 pub mod env_pool;
 pub mod env_reap;
@@ -54,6 +60,7 @@ pub(crate) mod integrate_order;
 pub mod issue;
 pub mod issue_tracker;
 pub mod job;
+pub mod job_failures;
 pub mod job_shim;
 pub mod kaneo;
 pub mod keys;
@@ -80,22 +87,27 @@ pub mod repos;
 pub mod sandbox;
 pub mod sandbox_containers;
 pub mod sandbox_profile;
+pub mod scrub;
 pub mod search;
 pub mod secret;
 pub mod session;
 pub mod session_brief;
 pub mod session_fork;
 pub mod session_move;
+mod session_move_prefs;
 pub mod session_tmp_warn;
 pub mod session_track;
 pub mod share;
 pub mod skills;
 pub mod skills_doctor;
+pub mod stop;
 pub mod supervise;
 pub mod target;
 pub mod theme;
 pub mod usage;
+pub mod views;
 pub mod voice;
+pub mod worker;
 pub mod wt;
 pub mod wt_batch;
 pub mod wt_prune;
@@ -165,7 +177,7 @@ fn serialize_terminal_json<T: serde::Serialize>(value: &T) -> anyhow::Result<Str
 }
 
 /// Resolve the worktree a command targets: explicit arg; else the cwd's git
-/// toplevel when it is a different repo than `$THEGN_WORKTREE`; else
+/// toplevel when it is a different Git root than `$THEGN_WORKTREE`; else
 /// `$THEGN_WORKTREE`; else the cwd toplevel; else the cwd.
 ///
 /// `$THEGN_WORKTREE` is the **host-canonical** path the parent thegn injects. In
@@ -187,26 +199,38 @@ pub fn resolve_worktree(arg: Option<String>) -> PathBuf {
 /// sprite's host path) is skipped in favor of the cwd's git toplevel.
 fn resolve_worktree_from(arg: Option<String>, env_wt: Option<String>, cwd: &Path) -> PathBuf {
     if let Some(arg) = arg {
-        return PathBuf::from(arg);
+        return absolute_worktree_arg(&arg, cwd);
     }
     let env_wt = env_wt.map(PathBuf::from).filter(|p| p.exists());
     let top = thegn_core::repo::toplevel(cwd);
     match (top, env_wt) {
-        // An inherited `$THEGN_WORKTREE` from a *different* repo must not beat
-        // the repo the user `cd`'d into (it names the pane's own checkout).
+        // An inherited `$THEGN_WORKTREE` for a distinct Git root must not beat
+        // the checkout the user `cd`'d into (including a nested checkout).
         (Some(top), Some(env)) => {
             let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
             let (top_c, env_c) = (canon(&top), canon(&env));
-            if top_c.starts_with(&env_c) || env_c.starts_with(&top_c) {
-                env
-            } else {
-                top
-            }
+            if top_c == env_c { env } else { top }
         }
         (Some(top), None) => top,
         (None, Some(env)) => env,
         (None, None) => cwd.to_path_buf(),
     }
+}
+
+/// An explicit `--worktree` value in the form recorders key rows by: an
+/// absolute path is kept verbatim (it may name a remote host path that does not
+/// exist here); an existing relative local Git path resolves to its worktree
+/// root, other relative paths are canonicalized or left lexically joined.
+pub(crate) fn absolute_worktree_arg(arg: &str, cwd: &Path) -> PathBuf {
+    // Re-collecting the components drops a trailing slash and `.` segments, so
+    // `/repo/` keys the same row as `/repo` (THE-3296).
+    let path: PathBuf = Path::new(arg).components().collect();
+    if path.is_absolute() {
+        return thegn_core::repo::worktree_root_for_cwd(&path).unwrap_or(path);
+    }
+    let joined = cwd.join(&path);
+    let resolved = joined.canonicalize().unwrap_or(joined);
+    thegn_core::repo::worktree_root_for_cwd(&resolved).unwrap_or(resolved)
 }
 
 /// Yes/no confirmation (gum if present, else a y/N stdin prompt).
@@ -233,7 +257,7 @@ pub fn confirm(message: &str) -> bool {
 
 #[cfg(test)]
 mod resolve_worktree_tests {
-    use super::{resolve_worktree_from, serialize_terminal_json};
+    use super::{absolute_worktree_arg, resolve_worktree_from, serialize_terminal_json};
     use std::path::{Path, PathBuf};
 
     #[test]
@@ -262,6 +286,26 @@ mod resolve_worktree_tests {
             Path::new("/cwd"),
         );
         assert_eq!(got, PathBuf::from("/some/arg"));
+    }
+
+    #[test]
+    fn explicit_relative_arg_is_made_absolute_against_the_cwd() {
+        let t = tempfile::tempdir().unwrap();
+        let repo = t.path().join("r");
+        git_repo(&repo);
+        let canon = repo.canonicalize().unwrap();
+        let got = resolve_worktree_from(Some(".".into()), None, &repo);
+        assert_eq!(got, canon);
+        let got = resolve_worktree_from(Some("r".into()), Some("/env".into()), t.path());
+        assert_eq!(got, canon);
+        let sub = repo.join("src");
+        std::fs::create_dir_all(&sub).unwrap();
+        assert_eq!(absolute_worktree_arg(".", &sub), canon);
+        // A relative path that does not exist is still anchored to the cwd.
+        assert_eq!(
+            absolute_worktree_arg("missing/wt", Path::new("/cwd")),
+            PathBuf::from("/cwd/missing/wt")
+        );
     }
 
     fn git_repo(dir: &Path) {

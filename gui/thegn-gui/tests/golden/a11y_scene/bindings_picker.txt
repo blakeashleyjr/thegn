@@ -1,0 +1,11 @@
+window "thegn"
+  dialog "Switch account" [modal]
+    button "Close" (actionable)
+    textfield "Filter binding choices" [focused] (actionable) = ""
+    listbox "Binding choices"
+      listboxoption "claude Provider default, The provider default cannot be changed here, ready" [unchecked, disabled] -- "unavailable: The provider default cannot be changed here"
+      listboxoption "claude work, active, ready" [selected, checked] (actionable)
+      listboxoption "claude personal, Available, ready" [unchecked] (actionable)
+      listboxoption "codex Provider default, active, ready" [checked, disabled] -- "unavailable: The provider default cannot be changed here"
+      listboxoption "codex openai, Available, ready" [unchecked] (actionable)
+      listboxoption "codex old-login, Not signed in, ready" [unchecked, disabled] -- "unavailable: Not signed in"

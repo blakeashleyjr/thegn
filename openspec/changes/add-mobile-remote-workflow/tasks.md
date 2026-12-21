@@ -1,0 +1,4 @@
+- [x] Add the mobile step dispatcher and bootstrap check/environment sequence.
+- [x] Reuse the shared remote runner for mobile commands and artifact fetches.
+- [x] Document the mobile remote workflow and fetch path.
+- [ ] Run the five-version Mac verification and record its result.

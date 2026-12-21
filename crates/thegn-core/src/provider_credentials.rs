@@ -7,6 +7,44 @@
 
 use crate::envplan::{EnvPlan, StepKind};
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NativePaneGrant {
+    pub passthrough: bool,
+    pub nix_config: bool,
+    pub uploaded_account: bool,
+}
+
+/// Resolve the native-pane credential categories granted to one provider
+/// account. The caller supplies the provider factory's effective token
+/// reference, including provider defaults and trimming. An empty
+/// provider/account or absent grant always denies.
+pub fn native_pane_grant(
+    provider: &str,
+    account: &str,
+    grants: &[crate::config::NativePaneCredentialGrant],
+) -> NativePaneGrant {
+    use crate::config::NativePaneCredentialCategory as Category;
+
+    if provider.trim().is_empty() || account.trim().is_empty() {
+        return NativePaneGrant::default();
+    }
+    let mut result = NativePaneGrant::default();
+    for grant in grants
+        .iter()
+        .filter(|grant| grant.provider == provider && grant.account == account)
+    {
+        for category in &grant.categories {
+            match category {
+                Category::None => {}
+                Category::Passthrough => result.passthrough = true,
+                Category::NixConfig => result.nix_config = true,
+                Category::UploadedAccount => result.uploaded_account = true,
+            }
+        }
+    }
+    result
+}
+
 /// Host env names that carry a model credential. Fixed list; user-added
 /// passthrough names are not in it.
 pub const MODEL_CREDENTIAL_ENV: &[&str] = &[
@@ -102,6 +140,7 @@ pub fn sprites_disclosure(mode: crate::config::ModelCredentials) -> &'static str
 fn credential_step_label(kind: &StepKind) -> Option<&'static str> {
     match kind {
         StepKind::AgentConfigs(_) => Some("agent-configs"),
+        StepKind::AgentIntegrations(_) => None,
         StepKind::Dotfiles(_) => Some("dotfiles"),
         StepKind::AtuinSync => Some("atuin-sync"),
         StepKind::HomeClosurePush(_) => Some("home-closure-push"),
@@ -181,6 +220,42 @@ mod tests {
     }
 
     #[test]
+    fn native_pane_grants_are_account_scoped_and_revocable() {
+        use crate::config::{NativePaneCredentialCategory as Category, NativePaneCredentialGrant};
+
+        let configured = [NativePaneCredentialGrant {
+            provider: "sprites".into(),
+            account: "WORK_PROVIDER_TOKEN".into(),
+            categories: vec![Category::Passthrough, Category::NixConfig],
+        }];
+        assert_eq!(
+            native_pane_grant("sprites", "", &configured),
+            NativePaneGrant::default()
+        );
+        assert_eq!(
+            native_pane_grant("sprites", "OTHER_PROVIDER_TOKEN", &configured),
+            NativePaneGrant::default()
+        );
+        assert_eq!(
+            native_pane_grant("fly", "WORK_PROVIDER_TOKEN", &configured),
+            NativePaneGrant::default()
+        );
+        assert_eq!(
+            native_pane_grant("sprites", "WORK_PROVIDER_TOKEN", &configured),
+            NativePaneGrant {
+                passthrough: true,
+                nix_config: true,
+                uploaded_account: false,
+            }
+        );
+        assert_eq!(
+            native_pane_grant("sprites", "WORK_PROVIDER_TOKEN", &[]),
+            NativePaneGrant::default(),
+            "removing the trusted grant revokes all native-pane categories"
+        );
+    }
+
+    #[test]
     fn strip_model_env_keeps_non_model_names_and_returns_names_only() {
         let (kept, dropped) = strip_model_env(vec![
             ("OPENAI_API_KEY".into(), "sentinel".into()),
@@ -221,6 +296,7 @@ mod tests {
                 step("exec", StepKind::Exec("true".into())),
                 step("dotfiles", StepKind::Dotfiles(vec![".gitconfig".into()])),
                 step("agents", StepKind::AgentConfigs(vec!["claude".into()])),
+                step("integrations", StepKind::AgentIntegrations(vec!["pi".into()])),
                 step("checkpoint", StepKind::Checkpoint),
                 step(
                     "closure",
@@ -271,10 +347,58 @@ mod tests {
         let kept: Vec<&str> = plan.steps.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(
             kept,
-            vec!["exec", "checkpoint", "parity", "restore", "seed"]
+            vec![
+                "exec",
+                "integrations",
+                "checkpoint",
+                "parity",
+                "restore",
+                "seed"
+            ]
         );
         assert!(plan.steps.iter().all(|s| !refuses_step(&s.kind)));
         assert!(strip_credential_steps(&mut plan).is_empty(), "idempotent");
+    }
+
+    #[test]
+    fn credential_free_plan_keeps_agent_integrations_after_stripping_logins() {
+        let mut plan = EnvPlan {
+            steps: vec![
+                step("agents", StepKind::AgentConfigs(vec!["pi".into()])),
+                step("integrations", StepKind::AgentIntegrations(vec!["pi".into()])),
+            ],
+            tier: Tier::Bare,
+        };
+
+        assert_eq!(strip_credential_steps(&mut plan), vec!["agent-configs"]);
+        assert_eq!(
+            plan.steps,
+            vec![step(
+                "integrations",
+                StepKind::AgentIntegrations(vec!["pi".into()])
+            )]
+        );
+        let StepKind::AgentIntegrations(agents) = &plan.steps[0].kind else {
+            unreachable!("credential-free agent integration remains in the plan")
+        };
+        assert_eq!(agents, &vec!["pi".to_string()]);
+        let (settings, _) = crate::mcp::wire::apply_all_pi(
+            "{}",
+            &["mcpServers"],
+            crate::mcp::wire::SANDBOX_COMMAND,
+            crate::mcp::wire::SANDBOX_PREFIX,
+            false,
+        )
+        .unwrap();
+        let settings: serde_json::Value = serde_json::from_str(&settings).unwrap();
+        assert_eq!(
+            settings["mcpServers"]["thegn"]["command"],
+            crate::mcp::wire::SANDBOX_COMMAND
+        );
+        assert_eq!(
+            settings["mcpServers"]["thegn-serve"]["command"],
+            crate::mcp::wire::SANDBOX_COMMAND
+        );
     }
 
     #[test]

@@ -37,7 +37,8 @@ pub(super) struct FooterInput<'a> {
     pub container_ours: bool,
     /// Disk-tab worktree row count: no rows, nothing for `x` to clean.
     pub disk_rows: usize,
-    /// Number of visible board panels, including the focused one.
+    /// Number of visible board panels, including the focused one. A zoomed
+    /// board places exactly one.
     pub board_panels: usize,
     /// Whether `z` currently restores the board from zoom.
     pub board_zoomed: bool,
@@ -154,16 +155,18 @@ pub(super) fn line(input: FooterInput<'_>) -> Line {
         hints.push(hint("s", format!(" {}", p.scale.label())));
     }
     hints.push(hint("spc", if input.paused { " resume" } else { " pause" }));
+    // A resolved zoom places exactly one panel, so `board_panels` alone would
+    // hide the `z unzoom` hint at the one moment it is the way back. If the
+    // stored target goes stale and multiple panels return, focus is usable
+    // again even though `z` still clears the zoom state.
+    if input.board_zoomed {
+        hints.push(hint("z", " unzoom"));
+    }
     if input.board_panels > 1 {
         hints.push(hint("f", " panel"));
-        hints.push(hint(
-            "z",
-            if input.board_zoomed {
-                " unzoom"
-            } else {
-                " zoom"
-            },
-        ));
+        if !input.board_zoomed {
+            hints.push(hint("z", " zoom"));
+        }
     }
     super::tabs::hints(&input, &mut hints);
     hints.push(hint("?", " help"));

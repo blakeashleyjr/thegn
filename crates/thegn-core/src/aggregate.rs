@@ -76,22 +76,34 @@ pub struct AggSummary {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Aggregation {
     excerpts: Vec<Excerpt>,
+    /// Flattened navigation rows, derived from `excerpts` once at build time.
+    rows: Vec<AggRow>,
+    /// Per-kind counts + distinct worktrees, derived once at build time.
+    summary: AggSummary,
 }
 
 impl Aggregation {
     /// Build from raw excerpts, sorting deterministically by
-    /// `(worktree_label, kind severity, file, line, text)` so groups appear in
-    /// label order with failures first inside each group, stable across runs.
+    /// `(worktree_label, worktree, kind severity, file, line, text, detail)`
+    /// so each owning worktree stays contiguous within its display label.
     pub fn from_excerpts(mut excerpts: Vec<Excerpt>) -> Aggregation {
         excerpts.sort_by(|a, b| {
             a.worktree_label
                 .cmp(&b.worktree_label)
+                .then(a.worktree.cmp(&b.worktree))
                 .then(a.kind.cmp(&b.kind))
                 .then(a.file.cmp(&b.file))
                 .then(a.line.cmp(&b.line))
                 .then(a.text.cmp(&b.text))
+                .then(a.detail.cmp(&b.detail))
         });
-        Aggregation { excerpts }
+        let rows = rows_for(&excerpts);
+        let summary = summarize(&excerpts);
+        Aggregation {
+            excerpts,
+            rows,
+            summary,
+        }
     }
 
     pub fn excerpts(&self) -> &[Excerpt] {
@@ -108,25 +120,8 @@ impl Aggregation {
 
     /// The flattened rows view: each worktree group is introduced by a
     /// `Group` divider (label + count), followed by `Excerpt(index)` rows.
-    pub fn rows(&self) -> Vec<AggRow> {
-        let mut rows = Vec::new();
-        let mut i = 0;
-        while i < self.excerpts.len() {
-            let label = &self.excerpts[i].worktree_label;
-            let count = self.excerpts[i..]
-                .iter()
-                .take_while(|e| &e.worktree_label == label)
-                .count();
-            rows.push(AggRow::Group {
-                label: label.clone(),
-                count,
-            });
-            for j in i..i + count {
-                rows.push(AggRow::Excerpt(j));
-            }
-            i += count;
-        }
-        rows
+    pub fn rows(&self) -> &[AggRow] {
+        &self.rows
     }
 
     /// Resolve an excerpt (by its flat index, as carried in [`AggRow::Excerpt`])
@@ -137,21 +132,45 @@ impl Aggregation {
 
     /// Per-kind counts + distinct worktrees.
     pub fn summary(&self) -> AggSummary {
-        let mut s = AggSummary::default();
-        let mut seen: Vec<&str> = Vec::new();
-        for e in &self.excerpts {
-            match e.kind {
-                ExcerptKind::CiFailure => s.failures += 1,
-                ExcerptKind::DirtyFile => s.dirty += 1,
-                ExcerptKind::ContentMatch => s.matches += 1,
-            }
-            if !seen.contains(&e.worktree.as_str()) {
-                seen.push(&e.worktree);
-            }
-        }
-        s.worktrees = seen.len();
-        s
+        self.summary
     }
+}
+
+fn rows_for(excerpts: &[Excerpt]) -> Vec<AggRow> {
+    let mut rows = Vec::new();
+    let mut i = 0;
+    while i < excerpts.len() {
+        let label = &excerpts[i].worktree_label;
+        let worktree = &excerpts[i].worktree;
+        let count = excerpts[i..]
+            .iter()
+            .take_while(|e| &e.worktree_label == label && &e.worktree == worktree)
+            .count();
+        rows.push(AggRow::Group {
+            label: label.clone(),
+            count,
+        });
+        for j in i..i + count {
+            rows.push(AggRow::Excerpt(j));
+        }
+        i += count;
+    }
+    rows
+}
+
+fn summarize(excerpts: &[Excerpt]) -> AggSummary {
+    let mut s = AggSummary::default();
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for e in excerpts {
+        match e.kind {
+            ExcerptKind::CiFailure => s.failures += 1,
+            ExcerptKind::DirtyFile => s.dirty += 1,
+            ExcerptKind::ContentMatch => s.matches += 1,
+        }
+        seen.insert(e.worktree.as_str());
+    }
+    s.worktrees = seen.len();
+    s
 }
 
 // --- pure builders ---------------------------------------------------------
@@ -354,13 +373,55 @@ mod tests {
     }
 
     #[test]
+    fn same_label_worktrees_have_separate_stable_dividers_and_jump_targets() {
+        let mut a = ex("same", ExcerptKind::CiFailure, "", "build");
+        a.worktree = "/wt/one".into();
+        let mut a_detail = a.clone();
+        a_detail.detail = "secondary detail".into();
+        let mut b = ex("same", ExcerptKind::CiFailure, "", "build");
+        b.worktree = "/wt/two".into();
+        let mut b_other_kind = ex("same", ExcerptKind::DirtyFile, "src/a.rs", "change");
+        b_other_kind.worktree = "/wt/two".into();
+
+        let fwd = Aggregation::from_excerpts(vec![
+            b_other_kind.clone(),
+            a_detail.clone(),
+            b.clone(),
+            a.clone(),
+        ]);
+        let rev = Aggregation::from_excerpts(vec![a, b, a_detail, b_other_kind]);
+        assert_eq!(fwd, rev);
+        assert_eq!(
+            fwd.rows().to_vec(),
+            vec![
+                AggRow::Group {
+                    label: "same".into(),
+                    count: 2,
+                },
+                AggRow::Excerpt(0),
+                AggRow::Excerpt(1),
+                AggRow::Group {
+                    label: "same".into(),
+                    count: 2,
+                },
+                AggRow::Excerpt(2),
+                AggRow::Excerpt(3),
+            ]
+        );
+        assert_eq!(fwd.jump_target(0).unwrap().worktree, "/wt/one");
+        assert_eq!(fwd.jump_target(1).unwrap().worktree, "/wt/one");
+        assert_eq!(fwd.jump_target(2).unwrap().worktree, "/wt/two");
+        assert_eq!(fwd.jump_target(3).unwrap().worktree, "/wt/two");
+    }
+
+    #[test]
     fn rows_interleave_dividers_and_excerpts() {
         let agg = Aggregation::from_excerpts(vec![
             ex("alpha", ExcerptKind::CiFailure, "", "build"),
             ex("alpha", ExcerptKind::DirtyFile, "a.rs", "d"),
             ex("zeta", ExcerptKind::CiFailure, "", "test"),
         ]);
-        let rows = agg.rows();
+        let rows = agg.rows().to_vec();
         assert_eq!(
             rows,
             vec![

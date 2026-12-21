@@ -34,6 +34,8 @@ pub fn payload(notification: &RenderedNotification) -> serde_json::Value {
 pub struct WebhookPublisher {
     url: String,
     client: reqwest::Client,
+    /// Re-attempts this provider actually made (reported to the delivery view).
+    retries: std::sync::atomic::AtomicU64,
 }
 
 impl WebhookPublisher {
@@ -41,6 +43,7 @@ impl WebhookPublisher {
         Ok(Self {
             url: resolve_endpoint(&cfg.url)?,
             client: crate::provider::provider_http_client(),
+            retries: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -53,6 +56,7 @@ impl WebhookPublisher {
         Ok(Self {
             url: url.to_string(),
             client: crate::provider::provider_http_client(),
+            retries: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -79,6 +83,10 @@ impl WebhookPublisher {
     async fn publish_inner(&self, notification: &RenderedNotification) -> Result<(), PushError> {
         let mut last = PushError::Other("no attempt made".into());
         for attempt in 0..MAX_ATTEMPTS {
+            if attempt > 0 {
+                self.retries
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             match self.post_once(notification).await {
                 Ok(()) => return Ok(()),
                 Err(error @ PushError::Transient(_)) => {
@@ -103,6 +111,10 @@ impl WebhookPublisher {
 impl PushProvider for WebhookPublisher {
     fn kind(&self) -> PushKind {
         PushKind::Webhook
+    }
+
+    fn retries_made(&self) -> u64 {
+        self.retries.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     fn publish<'a>(&'a self, msg: &'a PushMessage) -> BoxFuture<'a, Result<(), PushError>> {
@@ -176,11 +188,55 @@ mod tests {
     }
 
     #[test]
+    fn legacy_publish_keeps_empty_body_in_versioned_message() {
+        let msg = PushMessage {
+            title: "title only".into(),
+            body: String::new(),
+            priority: thegn_core::notification::Priority::Notice,
+            tags: Vec::new(),
+        };
+        assert_eq!(
+            payload(&legacy_rendered(&msg, MarkdownFlavor::CommonMark))["message"],
+            ""
+        );
+    }
+
+    #[test]
     fn direct_constructor_rejects_non_http_urls() {
         let error = match WebhookPublisher::from_url("javascript:alert(1)") {
             Ok(_) => panic!("non-http URL accepted"),
             Err(error) => error,
         };
         assert!(!error.to_string().contains("javascript"));
+    }
+
+    #[tokio::test]
+    async fn retries_made_counts_only_real_reattempts() {
+        use std::io::{Read, Write};
+
+        // Keep the port bound for the whole test and serve each scripted 500.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("loopback listener");
+        let address = listener.local_addr().expect("listener address");
+        let server = std::thread::spawn(move || {
+            for _ in 0..MAX_ATTEMPTS {
+                let (mut stream, _) = listener.accept().expect("retry request");
+                let mut request = [0_u8; 4096];
+                let _read = stream.read(&mut request).expect("request bytes");
+                stream
+                    .write_all(
+                        b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .expect("scripted response");
+            }
+        });
+        let publisher = WebhookPublisher::from_url(&format!("http://{address}/hook")).expect("url");
+        assert_eq!(publisher.retries_made(), 0);
+        let error = publisher
+            .publish_rendered(&rendered())
+            .await
+            .expect_err("closed port cannot accept");
+        assert!(matches!(error, PushError::Transient(_)), "{error}");
+        assert_eq!(publisher.retries_made(), u64::from(MAX_ATTEMPTS - 1));
+        assert!(server.join().is_ok(), "server observed each retry attempt");
     }
 }

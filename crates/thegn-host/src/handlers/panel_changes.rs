@@ -23,29 +23,20 @@ pub(crate) struct EntityOpenCtx<'a> {
 }
 
 /// Drill into the entity at hit index `i` of the expanded semantic breakdown:
-/// resolve its `(path, line)` via [`thegn_core::semantic::EntitySummary::entity_targets`]
+/// resolve its `(path, line)` via `EntitySummary::entity_targets`
 /// (which mirrors the renderer's row order one-for-one) and open the file in the
 /// editor at that line, exactly like a failing-test jump. `visible_files` is
-/// [`crate::panel::visible_change_files`] for the current view — file rows own
+/// `visible_change_files` for the current view — file rows own
 /// `0..visible_files`, the footer owns `visible_files`, entity rows start one
-/// past it. Indices at or below the footer are ignored. Returns whether it
-/// opened an editor.
+/// past it. Indices at or below the footer are ignored. Returns whether the
+/// hit resolved to an entity target and an editor launch was requested; it does
+/// not report pane placement or detached-process success.
 pub(crate) fn open_entity_at(i: usize, visible_files: usize, ctx: EntityOpenCtx<'_>) -> bool {
-    let base = visible_files + 1;
-    if i < base {
-        return false;
-    }
-    let Some((path, line)) = ctx
-        .model
-        .panel
-        .entities
-        .as_ref()
-        .and_then(|e| e.entity_targets().into_iter().nth(i - base))
-    else {
+    let Some((path, line)) = entity_target_at(&ctx.model.panel, i, visible_files) else {
         return false;
     };
     let cwd = crate::run::active_cwd(ctx.session);
-    if crate::panel_util::open_editor(
+    let pane_placement = crate::panel_util::open_editor(
         ctx.session,
         ctx.panes,
         ctx.cfg,
@@ -54,12 +45,30 @@ pub(crate) fn open_entity_at(i: usize, visible_files: usize, ctx: EntityOpenCtx<
         cwd.as_deref(),
         ctx.center,
         None,
-    ) {
+    );
+    if pane_placement {
         ctx.focus.zone = Zone::Center;
     }
     crate::run::refresh_tab_model(ctx.model, ctx.session, ctx.sb);
     *ctx.need_relayout = true;
     true
+}
+
+fn entity_target_at(
+    panel: &crate::panel::PanelData,
+    hit: usize,
+    visible_files: usize,
+) -> Option<(String, u32)> {
+    let base = visible_files + 1;
+    if hit < base {
+        return None;
+    }
+    panel
+        .entities
+        .as_ref()?
+        .entity_targets()
+        .into_iter()
+        .nth(hit - base)
 }
 
 /// Everything the Changes-section Enter/activation path touches, bundled so the
@@ -95,7 +104,7 @@ fn files_filter_live(panel_ui: &crate::panel::PanelUi) -> bool {
 
 /// Map a panel cursor to a SOURCE index into `model.panel.changes`. Under a
 /// live filter the cursor is a display position; otherwise it is the index.
-fn source_index(
+pub(crate) fn source_index(
     panel_ui: &crate::panel::PanelUi,
     model: &FrameModel,
     cursor: usize,
@@ -110,6 +119,42 @@ fn source_index(
         .copied()
     } else {
         Some(cursor)
+    }
+}
+
+/// Resolve a Changes hit into `(source, display)` indices according to the
+/// renderer that emitted it. The accordion uses source indices; the Git frame
+/// uses filtered display positions.
+pub(crate) fn resolve_change_hit(
+    panel_ui: &crate::panel::PanelUi,
+    model: &FrameModel,
+    hit: usize,
+    git_frame: bool,
+) -> Option<(usize, usize)> {
+    if git_frame {
+        Some((source_index(panel_ui, model, hit)?, hit))
+    } else {
+        Some((hit, display_index(panel_ui, model, hit)?))
+    }
+}
+
+/// Map a clicked SOURCE index into the cursor's display space. Filtered Changes
+/// rows preserve source hit indices while the keyboard cursor counts matches.
+pub(crate) fn display_index(
+    panel_ui: &crate::panel::PanelUi,
+    model: &FrameModel,
+    source: usize,
+) -> Option<usize> {
+    if files_filter_live(panel_ui) {
+        crate::panel::gitui::display_map(
+            &panel_ui.git,
+            crate::panel::gitui::GitView::Files,
+            &model.panel,
+        )
+        .iter()
+        .position(|&index| index == source)
+    } else {
+        Some(source)
     }
 }
 
@@ -432,7 +477,7 @@ pub(crate) fn start_selected_preview(
     }
 }
 
-/// Monotonic counters for one [`PreviewOwners`] table (THE-390 item 8).
+/// Monotonic counters for one `PreviewOwners` table (THE-390 item 8).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PreviewStats {
     pub started: u64,
@@ -451,6 +496,8 @@ pub(crate) struct PreviewOwners {
     next: u64,
     owners: std::collections::HashMap<String, u64>,
     active_tokens: std::collections::HashSet<(String, u64)>,
+    cancel_handles:
+        std::collections::HashMap<(String, u64), std::sync::Arc<std::sync::atomic::AtomicBool>>,
     running: usize,
     stats: PreviewStats,
     permits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -506,6 +553,10 @@ impl PreviewOwners {
         self.next = self.next.saturating_add(1);
         self.owners.insert(key.to_owned(), self.next);
         self.active_tokens.insert((key.to_owned(), self.next));
+        self.cancel_handles.insert(
+            (key.to_owned(), self.next),
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
         self.running = self.running.saturating_add(1);
         self.stats.started = self.stats.started.saturating_add(1);
         self.stats.high_water = self.stats.high_water.max(self.running);
@@ -513,11 +564,13 @@ impl PreviewOwners {
     }
 
     pub(crate) fn finish(&mut self, key: &str, token: u64) -> bool {
-        if self.active_tokens.remove(&(key.to_owned(), token)) {
+        let token_key = (key.to_owned(), token);
+        if self.active_tokens.remove(&token_key) {
             self.running = self.running.saturating_sub(1);
             self.permits
                 .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
         }
+        self.cancel_handles.remove(&token_key);
         if self.owners.get(key) != Some(&token) {
             self.stats.stale_drops = self.stats.stale_drops.saturating_add(1);
             tracing::debug!(
@@ -535,11 +588,22 @@ impl PreviewOwners {
     }
 
     pub(crate) fn clear(&mut self) {
+        for cancel in self.cancel_handles.values() {
+            cancel.store(true, std::sync::atomic::Ordering::Release);
+        }
         self.stats.cleared_owners = self
             .stats
             .cleared_owners
             .saturating_add(u64::try_from(self.owners.len()).unwrap_or(u64::MAX));
         self.owners.clear();
+    }
+
+    pub(crate) fn cancel_flag(
+        &self,
+        key: &str,
+        token: u64,
+    ) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        self.cancel_handles.get(&(key.to_owned(), token)).cloned()
     }
 
     #[cfg(test)]
@@ -584,7 +648,7 @@ pub(crate) type SubmodulePreviewMsg = (
     u64,
     std::path::PathBuf,
     String,
-    thegn_core::submodule::SubmoduleSummary,
+    thegn_svc::git::PanelGitRead<thegn_core::submodule::SubmoduleSummary>,
 );
 
 /// Fetch a bounded, local-object-only gitlink summary off the event loop.
@@ -607,8 +671,11 @@ fn spawn_submodule_preview(
         return;
     };
     let wt = crate::hydrate::active_tab_path(session);
-    let Some(token) = inflight.begin(&preview_job_key(&wt, generation, "submodule", &row.path))
-    else {
+    let key = preview_job_key(&wt, generation, "submodule", &row.path);
+    let Some(token) = inflight.begin(&key) else {
+        return;
+    };
+    let Some(cancel) = inflight.cancel_flag(&key, token) else {
         return;
     };
     let path = row.path.clone();
@@ -617,18 +684,14 @@ fn spawn_submodule_preview(
     let tx = tx.clone();
     let waker = waker.clone();
     tokio::task::spawn_blocking(move || {
-        use thegn_svc::git::GitBackend;
-        let loc = submodule_loc(thegn_core::remote::GitLoc::for_worktree(&wt), &path);
-        let summary = thegn_svc::git::CliGit
-            .submodule_summary(&loc, &path, &old, &new, LIMIT)
-            .unwrap_or_else(|_| {
-                thegn_core::submodule::SubmoduleSummary::bounded(
-                    thegn_core::submodule::SubmoduleDirection::Unknown,
-                    Vec::new(),
-                    LIMIT,
-                    true,
-                )
-            });
+        let policy = thegn_core::git_run::GitPolicy::read(std::time::Duration::from_secs(10));
+        let summary = match thegn_core::remote::GitLoc::for_worktree_checked(&wt) {
+            Ok(loc) => {
+                let loc = submodule_loc(loc, &path);
+                thegn_svc::git::panel_submodule_preview(&loc, &old, &new, LIMIT, &policy, &cancel)
+            }
+            Err(error) => thegn_svc::git::PanelGitRead::Io(error),
+        };
         // best-effort: a closed receiver means the terminal event loop is exiting.
         if tx
             .blocking_send((generation, token, wt, path, summary))
@@ -668,9 +731,9 @@ fn submodule_loc(
 mod tests {
     use super::{
         FrameModel, MAX_ACTIVE_PREVIEW_JOBS, PreviewOwners, PreviewStats, PreviewTarget,
-        conflict_path_at, files_filter_live, follow_change_cursor_target,
-        preview_completion_is_current, preview_job_key, preview_key, selected_preview_target,
-        source_index,
+        conflict_path_at, display_index, entity_target_at, files_filter_live,
+        follow_change_cursor_target, preview_completion_is_current, preview_job_key, preview_key,
+        resolve_change_hit, selected_preview_target, source_index,
     };
 
     #[test]
@@ -724,6 +787,18 @@ mod tests {
     }
 
     #[test]
+    fn clearing_preview_owners_signals_the_worker_shared_cancel_handle() {
+        let mut owners = PreviewOwners::default();
+        let token = owners.begin("provider-hunk").unwrap();
+        let cancel = owners.cancel_flag("provider-hunk", token).unwrap();
+
+        owners.clear();
+
+        assert!(cancel.load(std::sync::atomic::Ordering::Acquire));
+        assert!(!owners.finish("provider-hunk", token));
+    }
+
+    #[test]
     fn selected_preview_target_picks_the_selected_unbanked_row() {
         let mut model = FrameModel::default();
         let mut ui = crate::panel::PanelUi::default();
@@ -741,6 +816,14 @@ mod tests {
             Some(PreviewTarget::Hunk("a.rs".into()))
         );
         ui.bank_hunks("a.rs".into(), Ok(Vec::new()));
+        assert_eq!(selected_preview_target(&ui, &model), None);
+        ui.clear_hunks();
+        assert_eq!(
+            selected_preview_target(&ui, &model),
+            Some(PreviewTarget::Hunk("a.rs".into()))
+        );
+        ui.bank_hunks("a.rs".into(), Err(()));
+        assert!(ui.hunks_banked("a.rs"));
         assert_eq!(selected_preview_target(&ui, &model), None);
 
         model.panel.changes[0].stage = crate::panel::Stage::Untracked;
@@ -1027,9 +1110,53 @@ mod tests {
         ui.cursor = pos;
         assert_eq!(follow_change_cursor_target(&ui, &model), Some(Some(2)));
         assert_eq!(source_index(&ui, &model, pos), Some(2));
+        assert_eq!(display_index(&ui, &model, 2), Some(pos));
         // Already selected on the source index: no re-toggle.
         ui.chg_sel = Some(2);
         assert_eq!(follow_change_cursor_target(&ui, &model), None);
+    }
+
+    #[test]
+    fn filtered_change_hit_resolves_from_each_renderers_index_space() {
+        let (ui, mut model) =
+            filter_fixture("main", &["src/lib.rs", "src/main.rs", "docs/main.md"]);
+        model.panel.changes[2].submodule = Some(crate::panel::SubmoduleChange {
+            diff: thegn_core::submodule::SubmoduleDiff {
+                path: "docs/main.md".into(),
+                old_sha: "old".into(),
+                new_sha: "new".into(),
+                kind: thegn_core::submodule::SubmoduleDiffKind::Changed,
+            },
+            state: None,
+            summary: None,
+        });
+        assert_eq!(resolve_change_hit(&ui, &model, 1, true), Some((2, 1)));
+        assert_eq!(resolve_change_hit(&ui, &model, 2, false), Some((2, 1)));
+        assert_eq!(resolve_change_hit(&ui, &model, 0, false), None);
+        let (source, _) = resolve_change_hit(&ui, &model, 1, true).unwrap();
+        assert!(model.panel.changes[source].submodule.is_some());
+    }
+
+    #[test]
+    fn entity_open_contract_reports_target_resolution() {
+        use thegn_core::semantic::{EntityChange, EntityKind, EntitySummary, Touch};
+
+        let panel = crate::panel::PanelData {
+            entities: Some(EntitySummary::new(vec![(
+                "src/a.rs".into(),
+                vec![EntityChange {
+                    kind: EntityKind::Function,
+                    name: "run".into(),
+                    added: 1,
+                    deleted: 0,
+                    touch: Touch::Added,
+                    start_line: 7,
+                }],
+            )])),
+            ..Default::default()
+        };
+        assert_eq!(entity_target_at(&panel, 2, 1), Some(("src/a.rs".into(), 7)));
+        assert_eq!(entity_target_at(&panel, 1, 1), None);
     }
 
     #[test]

@@ -28,10 +28,12 @@ pub struct DocResource {
     pub body: String,
 }
 
-/// Resolve `explain_config`: given a dotted key and an optional repo path,
-/// render the layer-resolution trace. Injected by the host so the config-file
-/// read (in `config_resolve::explain`) stays out of core.
-pub type ExplainFn<'a> = dyn Fn(&str, Option<&str>) -> String + 'a;
+/// Resolve `explain_config`: given a dotted key, render the layer-resolution
+/// trace (builtin → user file → profile → env/runtime). Injected by the host
+/// so the config-file read (in `config_resolve::explain`) stays out of core.
+/// There is no repo/workspace argument: that preference cascade has no
+/// workspace layer, so a repo path would be accepted and silently ignored.
+pub type ExplainFn<'a> = dyn Fn(&str) -> String + 'a;
 
 /// Read-only docs/help/config MCP router. Borrows the registry + ranker for the
 /// life of one `thegn mcp serve` process; owns the config/schema/doc payloads.
@@ -59,7 +61,7 @@ impl<'a> DocsRouter<'a> {
         schema: Value,
         docs: Vec<DocResource>,
         ranker: &'a Ranker,
-        explain: impl Fn(&str, Option<&str>) -> String + 'a,
+        explain: impl Fn(&str) -> String + 'a,
     ) -> Self {
         Self {
             reg,
@@ -81,13 +83,45 @@ impl<'a> DocsRouter<'a> {
 
     /// Handle one JSON-RPC request and return the response value.
     pub fn handle(&self, req_raw: &Value) -> Value {
+        let valid_envelope = req_raw.as_object().is_some_and(|object| {
+            object.get("jsonrpc").and_then(Value::as_str) == Some("2.0")
+                && object.get("method").is_some_and(Value::is_string)
+                && object
+                    .get("id")
+                    .is_none_or(|id| id.is_null() || id.is_string() || id.is_number())
+                && object
+                    .get("params")
+                    .is_none_or(|params| params.is_object() || params.is_array())
+        });
+        if !valid_envelope {
+            let id = req_raw
+                .get("id")
+                .filter(|id| id.is_null() || id.is_string() || id.is_number())
+                .cloned()
+                .unwrap_or(Value::Null);
+            return serde_json::to_value(JsonRpcResponse::error(
+                id,
+                -32600,
+                "Invalid Request: invalid JSON-RPC request envelope",
+            ))
+            .unwrap();
+        }
         let req: JsonRpcRequest = match serde_json::from_value(req_raw.clone()) {
             Ok(r) => r,
             Err(e) => {
+                // The text already parsed as JSON (the host reports real parse
+                // failures); a value that is not a request object is an
+                // Invalid Request (-32600). Echo a well-formed id so the
+                // client can correlate the error.
+                let id = req_raw
+                    .get("id")
+                    .filter(|id| id.is_string() || id.is_number())
+                    .cloned()
+                    .unwrap_or(Value::Null);
                 return serde_json::to_value(JsonRpcResponse::error(
-                    Value::Null,
-                    -32700,
-                    &format!("Parse error: {e}"),
+                    id,
+                    -32600,
+                    &format!("Invalid Request: {e}"),
                 ))
                 .unwrap();
             }
@@ -95,6 +129,9 @@ impl<'a> DocsRouter<'a> {
         let id = req.id.clone().unwrap_or(Value::Null);
         let result = match req.method.as_str() {
             "initialize" => Ok(self.initialize()),
+            // MCP base protocol: a receiver MUST answer `ping` with an empty
+            // result, or clients treat the server as dead.
+            "ping" => Ok(json!({})),
             "tools/list" => Ok(self.tools_list()),
             "tools/call" => self.tools_call(&req.params),
             "resources/list" => Ok(self.resources_list()),
@@ -158,7 +195,7 @@ impl<'a> DocsRouter<'a> {
             },
             {
                 "name": "explain_config",
-                "description": "Explain how a config key resolves: its effective value and which layer (builtin/user/profile/workspace/runtime) set it, with the value at each layer.",
+                "description": "Explain how a config key resolves: its effective value and which layer (builtin/user/profile/runtime) set it, with the value at each layer.",
                 "annotations": { "readOnlyHint": true, "destructiveHint": false },
                 "inputSchema": { "type": "object",
                     "properties": {
@@ -197,7 +234,7 @@ impl<'a> DocsRouter<'a> {
                 let Some(key) = str_arg("key") else {
                     return Err((-32602, "missing `key`".to_string()));
                 };
-                Ok(text_result((self.explain)(key, str_arg("repo"))))
+                Ok(text_result((self.explain)(key)))
             }
             _ => {
                 // Not a docs tool — a state tool (when composed), else unknown.
@@ -368,7 +405,7 @@ mod tests {
                 body: "# CLI\ngrammar".to_string(),
             }],
             &ranker,
-            |key, repo| format!("{key} = <value> (from user){}", repo.unwrap_or("")),
+            |key| format!("{key} = <value> (from user)"),
         )
     }
 
@@ -397,15 +434,16 @@ mod tests {
     #[test]
     fn mcp_unknown_tool_error() {
         let reg = registry();
-        let r = router(&reg, json!({})).with_state(StateRouter::new(vec![], |_, _| {
-            Ok(json!(null))
-        }));
+        let r =
+            router(&reg, json!({})).with_state(StateRouter::new(vec![], |_, _| Ok(json!(null))));
         let response = call(&r, "not_a_tool", json!({}));
         assert_eq!(response["error"]["code"], -32601);
-        assert!(response["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("not_a_tool"));
+        assert!(
+            response["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("not_a_tool")
+        );
     }
 
     #[test]
@@ -489,6 +527,66 @@ mod tests {
             out.contains("sandbox.backend = <value> (from user)"),
             "{out}"
         );
+    }
+
+    /// Regression (THE-3392): `explain_config` once forwarded an unadvertised
+    /// `repo` argument that the host discarded. The schema must advertise
+    /// exactly what the tool honours, and must not claim a workspace layer.
+    #[test]
+    fn explain_config_schema_advertises_only_honoured_arguments() {
+        let reg = registry();
+        let r = router(&reg, json!({}));
+        let resp = r.handle(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }));
+        let tool = resp["result"]["tools"]
+            .as_array()
+            .expect("tools array")
+            .iter()
+            .find(|t| t["name"] == "explain_config")
+            .expect("explain_config listed");
+        let props = tool["inputSchema"]["properties"]
+            .as_object()
+            .expect("properties object");
+        let keys: Vec<&str> = props.keys().map(String::as_str).collect();
+        assert_eq!(keys, vec!["key"]);
+        let desc = tool["description"].as_str().unwrap_or("");
+        assert!(!desc.contains("workspace"), "{desc}");
+    }
+
+    #[test]
+    fn ping_answers_an_empty_result() {
+        let reg = registry();
+        let r = router(&reg, json!({}));
+        let resp = r.handle(&json!({ "jsonrpc": "2.0", "id": 7, "method": "ping" }));
+        assert_eq!(resp["id"], 7);
+        assert!(resp.get("error").is_none(), "{resp}");
+        assert_eq!(resp["result"], json!({}));
+    }
+
+    #[test]
+    fn a_non_request_object_is_an_invalid_request_not_a_parse_error() {
+        let reg = registry();
+        let r = router(&reg, json!({}));
+        // Valid JSON, but no `method`: Invalid Request, with the id echoed.
+        let resp = r.handle(&json!({ "jsonrpc": "2.0", "id": 9 }));
+        assert_eq!(resp["error"]["code"], -32600, "{resp}");
+        assert_eq!(resp["id"], 9);
+        // A structured id is not echoed.
+        let resp = r.handle(&json!({ "jsonrpc": "2.0", "id": {"x": 1}, "method": 3 }));
+        assert_eq!(resp["error"]["code"], -32600, "{resp}");
+        assert_eq!(resp["id"], Value::Null);
+    }
+
+    #[test]
+    fn invalid_jsonrpc_version_and_structured_id_are_invalid_requests() {
+        let reg = registry();
+        let r = router(&reg, json!({}));
+        let wrong_version = r.handle(&json!({ "jsonrpc": "1.0", "id": 7, "method": "ping" }));
+        assert_eq!(wrong_version["error"]["code"], -32600, "{wrong_version}");
+        assert_eq!(wrong_version["id"], 7);
+
+        let structured_id = r.handle(&json!({ "jsonrpc": "2.0", "id": {}, "method": "ping" }));
+        assert_eq!(structured_id["error"]["code"], -32600, "{structured_id}");
+        assert_eq!(structured_id["id"], Value::Null);
     }
 
     #[test]

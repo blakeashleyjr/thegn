@@ -95,6 +95,7 @@ pub(crate) struct DeleteCtx<'a> {
     pub cfg: &'a thegn_core::config::Config,
     pub center: Rect,
     pub confirm_delete: bool,
+    pub group_indexed_state: crate::handlers::tab_keys::GroupIndexedState<'a>,
 }
 
 fn remote_delete_description(
@@ -106,7 +107,9 @@ fn remote_delete_description(
     let mut unpulled = false;
     let mut provider = false;
     for &index in targets {
-        let group = session.worktrees.get(index)?;
+        let Some(group) = session.worktrees.get(index) else {
+            continue;
+        };
         let Some(placement) = status.delete_placements.get(&group.path) else {
             continue;
         };
@@ -118,6 +121,44 @@ fn remote_delete_description(
         provider |= placement.provider;
     }
     (!placements.is_empty()).then(|| (placements.join(", "), unpulled, provider))
+}
+
+fn lead_terminal_close_refusal(
+    session: &crate::session::Session,
+    targets: &[usize],
+) -> Option<&'static str> {
+    let [gi] = targets else {
+        return None;
+    };
+    let group = session.worktrees.get(*gi)?;
+    (group.kind == crate::session::GroupKind::Terminal
+        && crate::lead::group::is_lead_group(&group.name))
+    .then_some("The Lead can't be closed from the sidebar")
+}
+
+fn delete_details_verified(session: &crate::session::Session, targets: &[usize]) -> bool {
+    let active_path = session.active_group().map(|group| group.path.as_str());
+    let live_agents = crate::agent_output::snapshot_live_agents();
+    let paths: Option<Vec<&str>> = targets
+        .iter()
+        .map(|&index| {
+            session
+                .worktrees
+                .get(index)
+                .map(|group| group.path.as_str())
+        })
+        .collect();
+    paths.is_some_and(|paths| delete_paths_verified(&paths, active_path, &live_agents))
+}
+
+fn delete_paths_verified(
+    paths: &[&str],
+    active_path: Option<&str>,
+    live_agents: &std::collections::BTreeSet<String>,
+) -> bool {
+    paths
+        .iter()
+        .all(|path| active_path == Some(*path) || live_agents.contains(*path))
 }
 
 /// Resolve the sidebar's `d` into the close-or-delete chooser: a
@@ -137,6 +178,14 @@ pub(crate) fn request_close_or_delete(mut cx: DeleteCtx<'_>, raw_targets: Vec<us
         return;
     }
     let (names, dirty_names) = target_names(&mut cx, &targets);
+    if !delete_details_verified(cx.session, &targets) {
+        *cx.active_menu = Some(menu::close_or_delete_unverified_menu(
+            names.len(),
+            &names.join(", "),
+        ));
+        *cx.pending = Some(group_names_for(cx.session, &targets));
+        return;
+    }
     let remote = remote_delete_description(cx.session, &cx.model.sidebar_status, &targets);
     *cx.active_menu = Some(if dirty_names.is_empty() {
         if let Some((placement, unpulled, provider)) = remote {
@@ -238,7 +287,7 @@ pub(crate) fn perform_close(cx: &mut DeleteCtx<'_>, targets: Vec<usize>) {
     targets.sort_unstable_by(|a, b| b.cmp(a));
     let mut active_removed = false;
     for gi in targets {
-        active_removed |= remove_group(cx.session, cx.panes, gi);
+        active_removed |= remove_group(cx.session, cx.panes, gi, Some(&mut cx.group_indexed_state));
     }
     if active_removed {
         landing.land(cx.session);
@@ -469,6 +518,10 @@ pub(crate) fn request_group_delete(mut cx: DeleteCtx<'_>, raw_targets: Vec<usize
     if let [gi] = raw_targets[..]
         && cx.session.worktrees.get(gi).map(|g| g.kind) == Some(crate::session::GroupKind::Terminal)
     {
+        if let Some(reason) = lead_terminal_close_refusal(cx.session, &raw_targets) {
+            cx.model.status = reason.into();
+            return;
+        }
         let name = cx.session.worktrees[gi].name.clone();
         *cx.active_menu = Some(menu::confirm_menu(
             format!("Close terminal '{name}'?"),
@@ -491,6 +544,14 @@ pub(crate) fn request_group_delete(mut cx: DeleteCtx<'_>, raw_targets: Vec<usize
 
     let (names, dirty_names) = target_names(&mut cx, &targets);
     let any_dirty = !dirty_names.is_empty();
+    if !delete_details_verified(cx.session, &targets) {
+        *cx.active_menu = Some(menu::delete_unverified_worktree_menu(
+            names.len(),
+            &names.join(", "),
+        ));
+        *cx.pending = Some(group_names_for(cx.session, &targets));
+        return;
+    }
     let remote = remote_delete_description(cx.session, &cx.model.sidebar_status, &targets);
 
     // Dirty ALWAYS confirms (safety net); clean confirms only when configured.
@@ -785,6 +846,7 @@ pub(crate) fn remove_group(
     session: &mut crate::session::Session,
     panes: &mut crate::panes::Panes,
     gi: usize,
+    group_indexed_state: Option<&mut crate::handlers::tab_keys::GroupIndexedState<'_>>,
 ) -> bool {
     let Some(group) = session.worktrees.get(gi) else {
         return false;
@@ -803,6 +865,9 @@ pub(crate) fn remove_group(
     let prior = session.active_group().map(|g| g.name.clone());
     session.switch_to(gi);
     session.close_active_group();
+    if let Some(state) = group_indexed_state {
+        state.on_group_removed(gi);
+    }
     if !was_active
         && let Some(name) = prior
         && let Some(idx) = session.worktrees.iter().position(|g| g.name == name)
@@ -867,16 +932,37 @@ fn landing_for_slug(session: &crate::session::Session, slug: Option<&str>) -> Op
 #[cfg(test)]
 mod tests {
     use super::{
-        TargetState, close_failure_notice, close_groups_durably, group_names_for,
-        hide_pending_deletes, kept_sandbox_for_with, kept_sandbox_notice, landing_for_slug,
-        next_or_prev, pending_delete_refusal, pending_target_refusal, resolve_group_indices,
-        target_state,
+        DeleteCtx, TargetState, close_failure_notice, close_groups_durably, delete_paths_verified,
+        group_names_for, hide_pending_deletes, kept_sandbox_for_with, kept_sandbox_notice,
+        landing_for_slug, lead_terminal_close_refusal, next_or_prev, pending_delete_refusal,
+        pending_target_refusal, remote_delete_description, request_group_delete,
+        resolve_group_indices, target_state,
     };
     use crate::session::{GroupKind, Session, WorktreeGroup};
     use std::collections::HashSet;
 
     fn deleted(items: &[usize]) -> HashSet<usize> {
         items.iter().copied().collect()
+    }
+
+    #[test]
+    fn dormant_delete_details_are_unverified_until_active_or_agent_live() {
+        let live_agents = std::collections::BTreeSet::from(["/repo/agent".to_string()]);
+        assert!(!delete_paths_verified(
+            &["/repo/provider-dormant"],
+            Some("/repo/active"),
+            &live_agents,
+        ));
+        assert!(delete_paths_verified(
+            &["/repo/active"],
+            Some("/repo/active"),
+            &live_agents,
+        ));
+        assert!(delete_paths_verified(
+            &["/repo/agent"],
+            Some("/repo/active"),
+            &live_agents,
+        ));
     }
 
     #[test]
@@ -1135,6 +1221,112 @@ mod tests {
                 &pending,
             ),
             None
+        );
+    }
+
+    #[test]
+    fn alt_x_lead_terminal_is_refused_with_the_sidebar_status() {
+        let session = session_with(vec![WorktreeGroup::terminal(
+            crate::lead::group::LEAD_GROUP_NAME,
+        )]);
+        assert_eq!(
+            lead_terminal_close_refusal(&session, &[0]),
+            Some("The Lead can't be closed from the sidebar")
+        );
+        assert_eq!(lead_terminal_close_refusal(&session, &[4]), None);
+        assert_eq!(lead_terminal_close_refusal(&session, &[0, 1]), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn request_group_delete_refuses_lead_without_opening_confirmation_menu() {
+        use std::os::fd::FromRawFd;
+        use termwiz::terminal::Terminal;
+
+        let mut master_fd = -1;
+        let mut slave_fd = -1;
+        // SAFETY: openpty initializes both descriptors on success; each is
+        // immediately owned by a File below and remains live through waker creation.
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master_fd,
+                    &mut slave_fd,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            0
+        );
+        // Keep the PTY master alive while the terminal owns its duplicated slave.
+        let _master = unsafe { std::fs::File::from_raw_fd(master_fd) };
+        let slave = unsafe { std::fs::File::from_raw_fd(slave_fd) };
+        let caps = termwiz::caps::Capabilities::new_from_env().unwrap();
+        let terminal =
+            termwiz::terminal::unix::UnixTerminal::new_with(caps, &slave, &slave).unwrap();
+        let waker = terminal.waker();
+
+        let mut session = session_with(vec![WorktreeGroup::terminal(
+            crate::lead::group::LEAD_GROUP_NAME,
+        )]);
+        let (pane_tx, _pane_rx) = tokio::sync::mpsc::channel(1);
+        let mut panes = crate::panes::Panes::new(pane_tx);
+        let mut model = crate::chrome::FrameModel::default();
+        let mut sb = crate::run::SidebarState::default();
+        let mut drawer_runtime = crate::drawer_state::DrawerRuntime::default();
+        let mut active_menu = None;
+        let mut pending = None;
+        let mut need_relayout = false;
+        let cfg = thegn_core::config::Config::default();
+
+        request_group_delete(
+            DeleteCtx {
+                session: &mut session,
+                panes: &mut panes,
+                model: &mut model,
+                sb: &mut sb,
+                drawer_runtime: &mut drawer_runtime,
+                active_menu: &mut active_menu,
+                pending: &mut pending,
+                need_relayout: &mut need_relayout,
+                waker: &waker,
+                cfg: &cfg,
+                center: crate::compositor::Rect::full(80, 24),
+                confirm_delete: true,
+                group_indexed_state: crate::handlers::tab_keys::GroupIndexedState {
+                    respawn_crash_count: &mut Default::default(),
+                    shell_watchdog_fired: &mut Default::default(),
+                    shell_watchdog_extended: &mut Default::default(),
+                },
+            },
+            vec![0],
+        );
+
+        assert_eq!(model.status, "The Lead can't be closed from the sidebar");
+        assert!(active_menu.is_none());
+    }
+
+    #[test]
+    fn missing_remote_delete_target_does_not_hide_valid_target_warning() {
+        let session = session_with(vec![WorktreeGroup::new(
+            "app/remote",
+            GroupKind::Branch,
+            "/wt/remote",
+        )]);
+        let mut status = crate::sidebar::SidebarStatus::default();
+        status.delete_placements.insert(
+            "/wt/remote".into(),
+            crate::sidebar::RemoteDeletePlacement {
+                display: "build-host-1".into(),
+                unpulled: true,
+                provider: true,
+            },
+        );
+
+        assert_eq!(
+            remote_delete_description(&session, &status, &[0, 99]),
+            Some(("build-host-1".into(), true, true))
         );
     }
 

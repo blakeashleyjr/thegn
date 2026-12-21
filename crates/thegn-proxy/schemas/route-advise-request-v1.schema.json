@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Gateway route.advise request v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "api_major",
+    "request_id",
+    "model_alias",
+    "protocol",
+    "features",
+    "eligible_lane_ids"
+  ],
+  "properties": {
+    "api_major": {
+      "const": 1
+    },
+    "request_id": {
+      "type": "string"
+    },
+    "model_alias": {
+      "type": "string"
+    },
+    "protocol": {
+      "type": "string"
+    },
+    "features": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "eligible_lane_ids": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  }
+}

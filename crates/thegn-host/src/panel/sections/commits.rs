@@ -100,11 +100,32 @@ pub(super) fn content(ctx: &SectionCtx) -> Vec<PanelRow> {
             PanelRow::plain(Line::split(l, r)).with_hit(PanelHit::Row(Section::Commits, display)),
         );
     }
+    if let Some(status) = page_status(ui, data) {
+        rows.push(status);
+    }
     if ctx.full() {
         rows.push(super::rule());
         rows.push(super::context_hint_row(GitView::Commits));
     }
     rows
+}
+
+pub(crate) fn page_status(
+    ui: &crate::panel::PanelUi,
+    data: &crate::panel::PanelData,
+) -> Option<PanelRow> {
+    let text = if ui.git.commit_page_loading {
+        Some("loading older commits…")
+    } else if ui.git.commit_pages_exhausted
+        && ui.git.commit_page_tip.as_deref()
+            == data.commits.first().map(|commit| commit.sha.as_str())
+        && ui.git.commit_page_selection.as_deref() == Some(data.branch.as_str())
+    {
+        Some("end of history")
+    } else {
+        None
+    }?;
+    Some(PanelRow::plain(Line::segs(vec![seg(g(), text)])))
 }
 
 #[cfg(test)]

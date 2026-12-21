@@ -16,6 +16,7 @@ const FIXTURE_NAME: &str = "THEGN_CAPACITY_RACE_NAME";
 const FIXTURE_CAP: &str = "THEGN_CAPACITY_RACE_CAP";
 const FIXTURE_SCOPE: &str = "THEGN_CAPACITY_RACE_SCOPE";
 const FIXTURE_ACCOUNT: &str = "THEGN_CAPACITY_RACE_ACCOUNT";
+const FIXTURE_RESOURCE: &str = "THEGN_CAPACITY_RACE_RESOURCE";
 const FIXTURE_GO: &str = "THEGN_CAPACITY_RACE_GO";
 const FIXTURE_REPORT: &str = "THEGN_CAPACITY_RACE_REPORT";
 
@@ -38,12 +39,11 @@ fn capacity_race_child_fixture() {
         .expect("fixture cap is set")
         .parse::<usize>()
         .expect("fixture cap is a usize");
-    let scope = match std::env::var(FIXTURE_SCOPE)
-        .expect("fixture scope is set")
-        .as_str()
-    {
+    let scope_name = std::env::var(FIXTURE_SCOPE).expect("fixture scope is set");
+    let scope = match scope_name.as_str() {
         "all" => ReserveScope::All,
         "hetzner" => ReserveScope::Provider("hetzner"),
+        "scoped" => ReserveScope::All,
         other => panic!("unsupported fixture scope: {other}"),
     };
     let account = std::env::var(FIXTURE_ACCOUNT).expect("fixture account is set");
@@ -69,11 +69,29 @@ fn capacity_race_child_fixture() {
             instance_id: String::new(),
             ip: String::new(),
             created_at: 1,
+            intent_id: None,
             owner: String::new(),
             account,
             worktree: String::new(),
         };
-        match registry::reserve_at(Path::new(&directory), &record, cap, scope) {
+        let result = if scope_name == "scoped" {
+            let resource = std::env::var(FIXTURE_RESOURCE).expect("scoped resource name is set");
+            let key = registry::ScopedKey::new(
+                "hetzner",
+                "https://api.example",
+                &record.account,
+                &format!("ctl-{name}"),
+                &resource,
+            )
+            .expect("valid scoped fixture key");
+            let mut scoped_record = record;
+            scoped_record.name = resource;
+            let row = registry::ScopedRecord::new(key, scoped_record).expect("valid scoped row");
+            registry::reserve_scoped_at(Path::new(&directory), &row, cap)
+        } else {
+            registry::reserve_at(Path::new(&directory), &record, cap, scope)
+        };
+        match result {
             Ok(()) => "ok".to_owned(),
             Err(ReserveError::AtCap { .. }) => "atcap".to_owned(),
             Err(error) => format!("err:{error:?}"),
@@ -348,13 +366,19 @@ fn record(name: &str, provider: &str, account: &str) -> VpsRecord {
         instance_id: String::new(),
         ip: String::new(),
         created_at: 1,
+        intent_id: None,
         owner: String::new(),
         account: account.to_owned(),
         worktree: String::new(),
     }
 }
 
-fn assert_outcomes(results: &[(String, String)], ok_count: usize, atcap_count: usize) {
+fn assert_outcomes(
+    provider: &str,
+    results: &[(String, String)],
+    ok_count: usize,
+    atcap_count: usize,
+) {
     let mut ok_names = HashSet::new();
     let mut atcap: usize = 0;
     for (name, result) in results {
@@ -369,8 +393,15 @@ fn assert_outcomes(results: &[(String, String)], ok_count: usize, atcap_count: u
             other => panic!("child {name} returned unexpected reservation result {other}"),
         }
     }
-    assert_eq!(ok_names.len(), ok_count);
-    assert_eq!(atcap, atcap_count);
+    assert_eq!(
+        ok_names.len(),
+        ok_count,
+        "{provider} capacity reservation: expected accepted reservation count"
+    );
+    assert_eq!(
+        atcap, atcap_count,
+        "{provider} capacity reservation: expected at-cap rejection count"
+    );
 }
 
 fn sprites_record(name: &str, owner: &str, account: &str) -> VpsRecord {
@@ -381,6 +412,7 @@ fn sprites_record(name: &str, owner: &str, account: &str) -> VpsRecord {
         instance_id: name.to_owned(),
         ip: String::new(),
         created_at: 1,
+        intent_id: None,
         owner: owner.to_owned(),
         account: account.to_owned(),
         worktree: String::new(),
@@ -408,7 +440,7 @@ fn capacity_race_six_processes_fill_a_ceiling_of_two() {
         &child_env,
     );
 
-    assert_outcomes(&results, 2, 4);
+    assert_outcomes("Hetzner", &results, 2, 4);
     let records = registry::list_at(&directory);
     assert_eq!(records.len(), 2);
     let successful_names: HashSet<&str> = results
@@ -420,6 +452,34 @@ fn capacity_race_six_processes_fill_a_ceiling_of_two() {
         records
             .iter()
             .all(|record| successful_names.contains(record.name.as_str()))
+    );
+}
+
+#[test]
+fn scoped_capacity_race_sibling_controllers_share_account_cap() {
+    let (_temporary, directory, start_file, report_dir) = temporary_paths();
+    let extra_env = [(FIXTURE_SCOPE, "scoped"), (FIXTURE_RESOURCE, "same-name")];
+    let child_env = shared_child_env(&extra_env, 6);
+    let results = run_children(
+        RaceFixture {
+            directory: &directory,
+            start_file: &start_file,
+            report_dir: &report_dir,
+            child_count: 6,
+            cap: 2,
+            account: "acct-a",
+        },
+        "capacity_race_child_fixture",
+        CAPACITY_RACE_ENV,
+        &child_env,
+    );
+
+    assert_outcomes("Hetzner", &results, 2, 4);
+    assert_eq!(
+        fs::read_dir(directory.join(registry::SCOPED_RECORDS_DIR))
+            .expect("scoped records directory")
+            .count(),
+        2
     );
 }
 
@@ -446,7 +506,7 @@ fn capacity_race_provider_scope_ignores_other_providers() {
         &child_env,
     );
 
-    assert_outcomes(&results, 1, 3);
+    assert_outcomes("Hetzner", &results, 1, 3);
     assert_eq!(registry::list_at(&directory).len(), 3);
 }
 
@@ -475,7 +535,7 @@ fn capacity_race_other_account_records_do_not_count() {
         &child_env,
     );
 
-    assert_outcomes(&results, 1, 3);
+    assert_outcomes("Hetzner", &results, 1, 3);
     assert_eq!(registry::list_at(&directory).len(), 3);
 }
 
@@ -501,7 +561,7 @@ fn sprites_ledger_race_six_processes_fill_a_cap_of_two() {
         &child_env,
     );
 
-    assert_outcomes(&results, 2, 4);
+    assert_outcomes("Sprites", &results, 2, 4);
     let records = registry::list_at(&directory);
     assert_eq!(records.len(), 2);
     assert!(records.iter().all(|record| {
@@ -540,7 +600,7 @@ fn sprites_ledger_race_other_account_records_do_not_count() {
         &child_env,
     );
 
-    assert_outcomes(&results, 1, 3);
+    assert_outcomes("Sprites", &results, 1, 3);
     let records = registry::list_at(&directory);
     assert_eq!(records.len(), 3);
     assert_eq!(
@@ -592,6 +652,6 @@ fn sprites_ledger_race_adopt_and_reserve_share_one_cap() {
         &child_env,
     );
 
-    assert_outcomes(&results, 1, 5);
+    assert_outcomes("Sprites", &results, 1, 5);
     assert_eq!(registry::list_at(&directory).len(), 1);
 }

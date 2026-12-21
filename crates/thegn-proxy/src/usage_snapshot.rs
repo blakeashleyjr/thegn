@@ -2,10 +2,10 @@
 //!
 //! The design is emphatic that the proxy **never fetches quota itself** — it
 //! consumes snapshots the shell already gathers (`[usage]` tracker). So rather
-//! than reach into the usage tables, the daemon exposes a loopback `POST /usage`
-//! endpoint the host pushes to on its usage-refresh cadence: a `provider → peak
-//! used percent` map. When `usage_aware` is off the map stays empty and lane
-//! ordering is unaffected.
+//! than reach into the usage tables, the daemon exposes a `POST /usage` endpoint
+//! (signed attribution key required) the host pushes to on its usage-refresh
+//! cadence: a `provider → peak used percent` map. When `usage_aware` is off the
+//! map stays empty and lane ordering is unaffected.
 
 use std::collections::HashMap;
 

@@ -74,6 +74,14 @@ impl Clipboard {
                 }
                 State::Osc { escape } => {
                     let ended = byte == 7 || escape && byte == b'\\';
+                    // CAN/SUB and ESC-not-ST abort the OSC, exactly as they
+                    // abort a control string below; staying in Discard would
+                    // hide the next sequence until its terminator.
+                    if !ended && (byte == 0x18 || byte == 0x1a || escape) {
+                        self.partial = Vec::new();
+                        self.state = self.after_abort(byte, escape);
+                        continue;
+                    }
                     if self.partial.len() == MAX_WIRE {
                         self.partial = Vec::new();
                         self.state = if ended {
@@ -101,7 +109,7 @@ impl Clipboard {
                             self.partial.clear();
                         }
                         self.state = State::Text;
-                    } else if escape || byte.is_ascii_control() && byte != 0x1b {
+                    } else if byte.is_ascii_control() && byte != 0x1b {
                         self.partial = Vec::new();
                         self.state = State::Discard {
                             escape: byte == 0x1b,
@@ -119,17 +127,7 @@ impl Clipboard {
                     if byte == 0x18 || byte == 0x1a || escape && byte == b'\\' {
                         self.state = State::Text;
                     } else if escape {
-                        // Process the byte after ESC through the same escape
-                        // transitions as a top-level sequence.
-                        self.state = match byte {
-                            b']' => {
-                                self.partial.extend_from_slice(b"\x1b]");
-                                State::Osc { escape: false }
-                            }
-                            b'P' | b'_' | b'^' | b'X' => State::SkipString { escape: false },
-                            0x1b => State::Escape,
-                            _ => State::Text,
-                        };
+                        self.state = self.after_abort(byte, true);
                     } else {
                         self.state = State::SkipString {
                             escape: byte == 0x1b,
@@ -139,6 +137,8 @@ impl Clipboard {
                 State::Discard { escape } => {
                     self.state = if byte == 7 || escape && byte == b'\\' {
                         State::Text
+                    } else if byte == 0x18 || byte == 0x1a || escape {
+                        self.after_abort(byte, escape)
                     } else {
                         State::Discard {
                             escape: byte == 0x1b,
@@ -146,6 +146,28 @@ impl Clipboard {
                     };
                 }
             }
+        }
+    }
+
+    /// State after a string sequence is aborted by `byte`: CAN/SUB return to
+    /// text; the byte after an aborting ESC starts a fresh escape sequence
+    /// through the same transitions as a top-level one. A bare ESC defers.
+    fn after_abort(&mut self, byte: u8, escape: bool) -> State {
+        if !escape {
+            return if byte == 0x1b {
+                State::Escape
+            } else {
+                State::Text
+            };
+        }
+        match byte {
+            b']' => {
+                self.partial.extend_from_slice(b"\x1b]");
+                State::Osc { escape: false }
+            }
+            b'P' | b'_' | b'^' | b'X' => State::SkipString { escape: false },
+            0x1b => State::Escape,
+            _ => State::Text,
         }
     }
 
@@ -391,6 +413,36 @@ mod tests {
                 pending(&mut c).as_deref(),
                 Some(b"\x1b]52;c;eA==\x07".as_slice())
             );
+        }
+    }
+
+    #[test]
+    fn aborted_osc_does_not_hide_following_osc52() {
+        // Each prefix aborts an OSC (CAN, SUB, or ESC that is not ST), in a
+        // retained OSC and in an oversized one being discarded.
+        let oversized = {
+            let mut v = b"\x1b]52;c;".to_vec();
+            v.extend(vec![b'A'; MAX_WIRE + 1]);
+            v
+        };
+        for prefix in [b"\x1b]52;c;eA".to_vec(), oversized] {
+            for abort in [b"\x18".as_slice(), b"\x1a", b"\x1bZ", b"\x1b"] {
+                let mut c = Clipboard::default();
+                c.feed(&prefix, true);
+                c.feed(abort, true);
+                if abort == b"\x1b" {
+                    // ESC itself begins the following OSC.
+                    c.feed(b"]52;c;eQ==\x07", true);
+                } else {
+                    c.feed(b"\x1b]52;c;eQ==\x07", true);
+                }
+                assert_eq!(
+                    pending(&mut c).as_deref(),
+                    Some(b"\x1b]52;c;eQ==\x07".as_slice()),
+                    "abort {abort:?} after {} prefix bytes",
+                    prefix.len()
+                );
+            }
         }
     }
 

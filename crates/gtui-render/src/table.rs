@@ -16,7 +16,7 @@ impl TableRenderer {
         width: usize,
         colors: &crate::RenderColors,
     ) -> Table<'a> {
-        let headers: Vec<&str> = frame.fields.iter().map(|f| f.name.as_str()).collect();
+        let headers = clipped_headers(frame, width);
 
         let mut out_rows = Vec::new();
         if !frame.fields.is_empty() {
@@ -53,6 +53,15 @@ impl TableRenderer {
                     .title(title.to_string()),
             )
     }
+}
+
+fn clipped_headers(frame: &Frame, width: usize) -> Vec<&str> {
+    let budget = crate::clip_budget(width);
+    frame
+        .fields
+        .iter()
+        .map(|field| crate::clip_chars(&field.name, budget))
+        .collect()
 }
 
 #[cfg(test)]
@@ -138,5 +147,20 @@ mod tests {
         let mut buffer = Buffer::empty(area);
         TableRenderer::render(&frame, "T", 2, 12, &colors).render(area, &mut buffer);
         assert_eq!(buffer.cell((1, 1)).unwrap().fg, colors.header);
+    }
+
+    #[test]
+    fn long_utf8_header_is_clipped_to_the_panel_budget() {
+        let name = "名".repeat(1_000_000);
+        let field = Field::new_str(&name, vec!["value".to_string()]);
+        let frame = Frame::new(vec![field]);
+
+        let headers = clipped_headers(&frame, 12);
+
+        assert_eq!(headers[0].chars().count(), crate::clip_budget(12));
+        let expected = "名".repeat(crate::clip_budget(12));
+        assert_eq!(headers[0], expected.as_str());
+        assert_eq!(headers[0].len(), crate::clip_budget(12) * "名".len());
+        assert!(headers[0].len() < frame.fields[0].name.len());
     }
 }

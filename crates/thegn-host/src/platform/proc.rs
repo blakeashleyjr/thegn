@@ -150,14 +150,30 @@ fn stat_ppid(pid: u32) -> Option<u32> {
     rest.split_whitespace().nth(1)?.parse().ok()
 }
 
-/// Parse `/proc/<pid>/cmdline` (NUL-separated argv) into a `Vec`, dropping empty
-/// trailing entries. `None` when unreadable or empty (e.g. a kernel thread).
+/// Parse `/proc/<pid>/cmdline` (NUL-separated argv), preserving empty arguments.
+/// `None` when unreadable or empty (e.g. a kernel thread).
 #[cfg(target_os = "linux")]
 pub(crate) fn cmdline(pid: u32) -> Option<Vec<String>> {
     let raw = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
-    let argv: Vec<String> = raw
+    parse_proc_cmdline(&raw)
+}
+
+/// Decode Linux's NUL-terminated argv, consuming only its final terminator.
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_cmdline(raw: &[u8]) -> Option<Vec<String>> {
+    if raw.is_empty() {
+        return None;
+    }
+    let args = if raw.last() == Some(&0) {
+        &raw[..raw.len() - 1]
+    } else {
+        raw
+    };
+    if args.is_empty() {
+        return None;
+    }
+    let argv: Vec<String> = args
         .split(|&b| b == 0)
-        .filter(|s| !s.is_empty())
         .map(|s| String::from_utf8_lossy(s).into_owned())
         .collect();
     (!argv.is_empty()).then_some(argv)
@@ -245,16 +261,28 @@ pub(crate) fn descendants_under(pid: u32) -> Option<Vec<ProcSample>> {
         let Some(ticks) = stat_starttime(pid) else {
             continue;
         };
-        let age_secs = uptime - ticks as f64 / ticks_per_sec;
-        if age_secs < 0.0 {
-            continue;
-        }
-        let Some(started) = now.checked_sub(std::time::Duration::from_secs_f64(age_secs)) else {
+        let Some(started) = started_at(now, uptime, ticks, ticks_per_sec) else {
             continue;
         };
         out.push(ProcSample { argv, started });
     }
     Some(out)
+}
+
+/// When a process with `starttime` `ticks` started, given the current
+/// `/proc/uptime` reading. `None` for an age that is negative or not finite
+/// (a broken or faked `/proc/uptime` can read NaN or infinity, and
+/// `Duration::from_secs_f64` panics on those) or that predates `now`'s epoch.
+#[cfg(any(target_os = "linux", test))]
+fn started_at(
+    now: std::time::Instant,
+    uptime: f64,
+    ticks: u64,
+    ticks_per_sec: f64,
+) -> Option<std::time::Instant> {
+    let age_secs = uptime - ticks as f64 / ticks_per_sec;
+    let age = std::time::Duration::try_from_secs_f64(age_secs).ok()?;
+    now.checked_sub(age)
 }
 
 /// `starttime` (field 22 of `/proc/<pid>/stat`, ticks since boot), parsed
@@ -463,11 +491,11 @@ pub(crate) fn cmdline(pid: u32) -> Option<Vec<String>> {
 /// Decode a `KERN_PROCARGS2` blob into argv.
 ///
 /// Layout: a `u32` argc, then the NUL-terminated executable path, then padding
-/// NULs, then exactly `argc` NUL-terminated argument strings (the environment
-/// follows, and is ignored). The exec path is deliberately skipped — it is the
-/// resolved binary, whereas `argv[0]` is what the caller actually invoked, which
-/// is what the Linux `/proc/<pid>/cmdline` arm yields and what the pane
-/// relaunch hint wants.
+/// NULs, then argument strings (the environment follows, and is ignored). The
+/// exec path is deliberately skipped — it is the resolved binary, whereas
+/// `argv[0]` is what the caller actually invoked. Only complete strings up to
+/// argc are captured. Leading zero padding makes an empty `argv[0]` ambiguous;
+/// this parser currently skips it, so that case can misidentify the boundary.
 ///
 /// Kept out of the `cfg(target_os = "macos")` gate for `test` so the parsing —
 /// the only part with real edge cases — is exercised on the Linux dev/CI box.
@@ -484,14 +512,21 @@ fn parse_procargs2(buf: &[u8]) -> Option<Vec<String>> {
     let start = rest.iter().position(|&b| b != 0)?;
     let rest = &rest[start..];
 
-    let argv: Vec<String> = rest
-        .split(|&b| b == 0)
+    let mut parts: Vec<&[u8]> = rest.split(|&b| b == 0).collect();
+    // The piece after the final NUL is the unterminated remainder. Empty means
+    // there is no further argument; a non-empty one was cut mid-string, so it
+    // is not a whole argument either. Past argc it is environment and `take`
+    // already drops it.
+    if parts.len() <= argc || rest.last() != Some(&0) {
+        parts.pop();
+    }
+    let argv: Vec<String> = parts
+        .into_iter()
         .take(argc)
         .map(|s| String::from_utf8_lossy(s).into_owned())
         .collect();
     // A truncated blob can yield fewer entries than argc promised; take what is
     // there rather than dropping the whole answer.
-    let argv: Vec<String> = argv.into_iter().filter(|s| !s.is_empty()).collect();
     (!argv.is_empty()).then_some(argv)
 }
 
@@ -658,6 +693,33 @@ mod tests {
         assert!(!argv.iter().any(|a| a.contains("SECRET")));
     }
 
+    /// Regression (THE-3494): proc capture must retain empty argv fields all
+    /// the way through the shell-ready relaunch command.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn linux_cmdline_preserves_empty_arguments_for_relaunch() {
+        let argv = parse_proc_cmdline(b"rg\0\0two words\0\0").expect("argv");
+        let command = crate::session::PaneCmd { argv, cwd: None };
+        assert_eq!(command.display(), "rg '' 'two words' ''");
+    }
+
+    /// macOS limits argv parsing by argc, so empty argv entries survive while
+    /// environment strings after that count remain excluded.
+    #[test]
+    fn procargs2_preserves_empty_arguments_for_relaunch() {
+        let b = blob(
+            4,
+            "/usr/bin/rg",
+            0,
+            &["rg", "", "two words", ""],
+            &["SECRET=value"],
+        );
+        let argv = parse_procargs2(&b).expect("argv");
+        let command = crate::session::PaneCmd { argv, cwd: None };
+        assert_eq!(command.display(), "rg '' 'two words' ''");
+        assert!(!command.argv.iter().any(|arg| arg.contains("SECRET")));
+    }
+
     #[test]
     fn procargs2_survives_no_padding_between_path_and_argv() {
         // Alignment padding is not guaranteed; zero NULs after the path is legal.
@@ -682,6 +744,42 @@ mod tests {
             parse_procargs2(&b),
             Some(vec!["sh".to_string(), "-c".to_string()])
         );
+    }
+
+    #[test]
+    fn procargs2_keeps_interior_empty_arguments() {
+        // `grep "" file`: dropping the empty pattern would relaunch `grep file`,
+        // which reads stdin instead of matching every line of `file`.
+        let b = blob(3, "/usr/bin/grep", 3, &["grep", "", "file"], &["HOME=/h"]);
+        assert_eq!(
+            parse_procargs2(&b),
+            Some(vec!["grep".to_string(), String::new(), "file".to_string()])
+        );
+        // A genuine trailing empty argument is inside argc, so it stays too.
+        let b = blob(3, "/usr/bin/printf", 0, &["printf", "x", ""], &["HOME=/h"]);
+        assert_eq!(
+            parse_procargs2(&b),
+            Some(vec!["printf".to_string(), "x".to_string(), String::new()])
+        );
+    }
+
+    #[test]
+    fn procargs2_omits_unterminated_last_argument() {
+        let mut b = blob(2, "/usr/bin/tool", 2, &["tool", "worker"], &[]);
+        // Cut the buffer in the middle of the last argument, before its NUL.
+        b.truncate(b.len() - 3);
+        assert_eq!(parse_procargs2(&b), Some(vec!["tool".to_string()]));
+    }
+
+    /// Interior empty arguments are real argv entries (`grep "" file`);
+    /// trailing ones are kept too (THE-3494), only the final NUL is consumed.
+    #[test]
+    fn cmdline_keeps_interior_empty_arguments() {
+        assert_eq!(
+            parse_proc_cmdline(b"grep\0\0file\0"),
+            Some(vec!["grep".to_string(), String::new(), "file".to_string()])
+        );
+        assert_eq!(parse_proc_cmdline(b""), None);
     }
 
     #[test]
@@ -1052,5 +1150,22 @@ mod tests {
         assert_eq!(tokens.len(), 20);
         let stat = format!("1234 (foo (bar)) {}", tokens.join(" "));
         assert_eq!(parse_stat_starttime(&stat), Some(42));
+    }
+
+    /// Regression (THE-3494): a NaN or infinite `/proc/uptime` reading made
+    /// `descendants_under` panic in `Duration::from_secs_f64`, because
+    /// `age_secs < 0.0` lets NaN through. Bad readings must skip the process.
+    #[test]
+    fn started_at_rejects_non_finite_and_negative_ages_without_panicking() {
+        let now = std::time::Instant::now();
+        assert_eq!(started_at(now, f64::NAN, 100, 100.0), None);
+        assert_eq!(started_at(now, f64::INFINITY, 100, 100.0), None);
+        assert_eq!(started_at(now, f64::NEG_INFINITY, 100, 100.0), None);
+        assert_eq!(started_at(now, 10.0, 100, f64::NAN), None);
+        assert_eq!(started_at(now, 0.5, 100, 100.0), None, "negative age");
+        assert_eq!(
+            started_at(now, 3.0, 100, 100.0),
+            now.checked_sub(std::time::Duration::from_secs(2))
+        );
     }
 }

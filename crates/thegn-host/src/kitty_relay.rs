@@ -1,6 +1,6 @@
 //! Kitty graphics-protocol relay for the corner overlay pane.
 //!
-//! The pane emulator ([`crate::emulator`], `alacritty_terminal`) parses and
+//! The pane emulator (`crate::emulator`, `alacritty_terminal`) parses and
 //! discards image escapes, so a child that draws with the kitty graphics protocol
 //! (e.g. `mpv --vo=kitty`) shows nothing. This relay gives the corner pane — and
 //! only the corner pane — crisp images by intercepting its kitty escapes and
@@ -41,7 +41,9 @@
 //! with a single CUP. Child IDs are translated through a bounded reserved ID
 //! block, and delete APCs are rebuilt with an explicit scope and quiet mode. An orphan `Gm=`
 //! is rejected until a fresh `a=T` or `a=d`. A query (`a=q`) is answered locally
-//! and never forwarded (forwarding it would make the OUTER terminal reply to us).
+//! when `q` is absent or zero, and never forwarded (forwarding it would make
+//! the OUTER terminal reply to us). Quiet queries and deletes of unmapped child
+//! IDs have no effect on pending transfers.
 //!
 //! The child acknowledgement contract is deliberately limited to local `a=q`
 //! capability replies. Transmit and placement commands never receive synthetic
@@ -63,6 +65,8 @@ pub enum Piece {
     GfxDisplay(Vec<u8>),
     /// Any other accepted APC-`G` (for example delete): no CUP.
     GfxOther(Vec<u8>),
+    /// An accepted graphics command with no outward effect and no transfer effect.
+    GfxNoop,
     /// An APC-`G` query (`a=q`): write this reply back to the pane; never forward.
     GfxAnswer(Vec<u8>),
     /// A malformed or unsupported graphics command; the caller drops it.
@@ -279,36 +283,57 @@ impl KittyRelay {
                         }
                     }
                 }
+                ScanState::Apc { escape } if self.partial.len() == MAX_APC_BYTES => {
+                    // The next byte would exceed the complete-APC cap. Size
+                    // enforcement takes precedence over VT escape recovery:
+                    // discard the entire oversized string through its ST.
+                    let ended = escape && byte == b'\\';
+                    self.partial = Vec::new();
+                    self.drop_transfer(None, &mut None);
+                    self.state = if ended {
+                        ScanState::Text
+                    } else {
+                        ScanState::Discard {
+                            escape: byte == ESC,
+                        }
+                    };
+                }
+                ScanState::Apc { escape } if escape && byte != b'\\' => {
+                    // ESC not followed by `\` aborts the string and begins a
+                    // new escape, exactly as the pane emulator's VT parser
+                    // does; otherwise an unterminated APC would swallow the
+                    // pane's later text. An aborted graphics chunk invalidates
+                    // the logical transfer it belonged to.
+                    let graphics_apc = self.partial.get(2) == Some(&b'G');
+                    self.partial = Vec::new();
+                    if graphics_apc {
+                        self.drop_transfer(None, &mut None);
+                    }
+                    if byte == b'_' {
+                        self.partial.extend_from_slice(b"\x1b_");
+                        self.state = ScanState::Apc { escape: false };
+                    } else if byte == ESC {
+                        self.state = ScanState::Escape;
+                    } else {
+                        // `text` is empty here: it was flushed when the APC began.
+                        text.push(ESC);
+                        text.push(byte);
+                        self.state = ScanState::Text;
+                    }
+                }
                 ScanState::Apc { escape } => {
                     let ended = escape && byte == b'\\';
-                    if self.partial.len() == MAX_APC_BYTES {
-                        // Release capacity too: a discarded oversized command
-                        // does not retain its 4 MiB allocation indefinitely.
-                        self.partial = Vec::new();
-                        // An oversized/malformed APC inside a logical transfer
-                        // invalidates the whole unit; later Gm chunks are orphans.
-                        self.drop_transfer(None, &mut None);
-                        self.state = if ended {
-                            ScanState::Text
-                        } else {
-                            ScanState::Discard {
-                                escape: byte == ESC,
-                            }
-                        };
+                    self.partial.push(byte);
+                    if ended {
+                        let seq = std::mem::take(&mut self.partial);
+                        let mut reservation = None;
+                        let piece = classify(seq, content_size, &mut self.ids, &mut reservation);
+                        self.accept_piece(piece, content_size, reservation, &mut emit);
+                        self.state = ScanState::Text;
                     } else {
-                        self.partial.push(byte);
-                        if ended {
-                            let seq = std::mem::take(&mut self.partial);
-                            let mut reservation = None;
-                            let piece =
-                                classify(seq, content_size, &mut self.ids, &mut reservation);
-                            self.accept_piece(piece, content_size, reservation, &mut emit);
-                            self.state = ScanState::Text;
-                        } else {
-                            self.state = ScanState::Apc {
-                                escape: byte == ESC,
-                            };
-                        }
+                        self.state = ScanState::Apc {
+                            escape: byte == ESC,
+                        };
                     }
                 }
                 ScanState::Discard { escape } => {
@@ -429,6 +454,7 @@ impl KittyRelay {
                 self.drop_transfer(None, &mut None);
                 emit(Piece::Rejected);
             }
+            Piece::GfxNoop => emit(Piece::GfxNoop),
             other => emit(other),
         }
     }
@@ -464,7 +490,8 @@ fn classify(
         &[]
     };
     match canonical_graphics(ctrl, payload, content_size, ids, reservation) {
-        Some(Canonical::Query) => Piece::GfxAnswer(answer_for(ctrl)),
+        Some(Canonical::Query { quiet: false }) => Piece::GfxAnswer(answer_for(ctrl)),
+        Some(Canonical::Query { quiet: true }) | Some(Canonical::Noop) => Piece::GfxNoop,
         Some(Canonical::Display(bytes)) => Piece::GfxDisplay(bytes),
         Some(Canonical::Other(bytes)) => Piece::GfxOther(bytes),
         None => Piece::Rejected,
@@ -577,7 +604,8 @@ fn valid_transfer(bytes: &[u8]) -> bool {
 }
 
 enum Canonical {
-    Query,
+    Query { quiet: bool },
+    Noop,
     Display(Vec<u8>),
     Other(Vec<u8>),
 }
@@ -590,15 +618,22 @@ struct Control<'a> {
 
 impl<'a> Control<'a> {
     fn parse(bytes: &'a [u8]) -> Option<Self> {
+        const MAX_CONTROL_FIELDS: usize = 32;
         if bytes.is_empty() {
             return None;
         }
         let mut fields = Vec::new();
         for field in bytes.split(|&b| b == b',') {
+            if fields.len() == MAX_CONTROL_FIELDS {
+                return None;
+            }
             let equals = field.iter().position(|&b| b == b'=')?;
             let (key, rest) = field.split_at(equals);
             let value = &rest[1..];
-            if key.is_empty() || value.is_empty() || fields.iter().any(|(old, _)| *old == key) {
+            // Kitty control keys are one-byte spellings. Reject longer keys
+            // before duplicate detection, and cap fields so this bounded scan
+            // cannot grow quadratically with attacker-controlled input.
+            if key.len() != 1 || value.is_empty() || fields.iter().any(|(old, _)| *old == key) {
                 return None;
             }
             fields.push((key, value));
@@ -637,7 +672,7 @@ fn canonical_graphics(
         if control
             .fields
             .iter()
-            .any(|(k, _)| !matches!(*k, b"a" | b"i" | b"s" | b"v" | b"t" | b"f"))
+            .any(|(k, _)| !matches!(*k, b"a" | b"i" | b"s" | b"v" | b"t" | b"f" | b"q"))
         {
             return None;
         }
@@ -648,7 +683,9 @@ fn canonical_graphics(
         {
             return None;
         }
-        return Some(Canonical::Query);
+        return Some(Canonical::Query {
+            quiet: get(b"q").is_some_and(|q| q != b"0"),
+        });
     }
     if get(b"q").is_some_and(|q| !matches!(q, b"0" | b"1" | b"2"))
         || get(b"C").is_some_and(|c| !matches!(c, b"0" | b"1"))
@@ -724,7 +761,9 @@ fn canonical_graphics(
         }
         let bytes = if let Some(child_id) = get(b"i") {
             let child_id = parse_u32_positive(child_id)?;
-            let slot = ids.slot_for(child_id)?;
+            let Some(slot) = ids.slot_for(child_id) else {
+                return Some(Canonical::Noop);
+            };
             ids.child[slot] = None;
             delete_id(CornerIds::host_id(slot))
         } else {
@@ -970,8 +1009,7 @@ fn decode_base64(bytes: &[u8]) -> Option<Vec<u8>> {
         let b = val(chunk[1])?;
         let c = if chunk[2] == b'=' { 0 } else { val(chunk[2])? };
         let d = if chunk[3] == b'=' { 0 } else { val(chunk[3])? };
-        if chunk[2] == b'=' && chunk[3] != b'='
-            || (chunk[2] == b'=' && b & 0x0f != 0)
+        if (chunk[2] == b'=' && (chunk[3] != b'=' || b & 0x0f != 0))
             || (chunk[3] == b'=' && chunk[2] != b'=' && c & 0x03 != 0)
             || (chunk[2..].contains(&b'=') && index + 1 != bytes.len() / 4)
         {
@@ -1239,6 +1277,72 @@ mod tests {
             );
             assert!(relay.feed(&apc("Ga=d")).is_empty());
         }
+    }
+
+    #[test]
+    fn oversized_apc_cap_takes_priority_over_escape_recovery() {
+        let mut relay = KittyRelay::new();
+        let mut prefix = b"\x1b_G".to_vec();
+        prefix.resize(MAX_APC_BYTES - 1, b'x');
+        prefix.push(ESC);
+        relay.feed_with(&prefix, |_| panic!());
+        assert_eq!(relay.partial.len(), MAX_APC_BYTES);
+
+        relay.feed_with(b"Xoversized suffix\x1b", |_| panic!());
+        assert_eq!(
+            relay.feed(b"\\safe tail"),
+            [Piece::Emulator(b"safe tail".to_vec())]
+        );
+    }
+
+    #[test]
+    fn esc_without_backslash_aborts_an_apc_like_a_vt_parser() {
+        // An unterminated APC is ended by the next escape sequence, as in the
+        // pane emulator's own parser: later text must not be swallowed.
+        let input = b"\x1b_Ga=T,f=24,s=1,v=1;AQ\x1b[31mhello";
+        for split in 0..=input.len() {
+            let mut relay = KittyRelay::new();
+            let mut got = relay.feed(&input[..split]);
+            got.extend(relay.feed(&input[split..]));
+            let mut text = Vec::new();
+            for piece in got {
+                match piece {
+                    Piece::Emulator(bytes) => text.extend(bytes),
+                    other => panic!("split {split}: unexpected {other:?}"),
+                }
+            }
+            assert_eq!(text, b"\x1b[31mhello", "split {split}");
+            assert!(relay.partial.is_empty());
+        }
+
+        // An aborted chunk invalidates its logical transfer.
+        let mut relay = KittyRelay::new();
+        assert!(relay.feed(&apc("Ga=T,m=1,f=24,s=1,v=1;AQ")).is_empty());
+        assert_eq!(
+            relay.feed(b"\x1b_Gm=1;AA\x1b[0m"),
+            [Piece::Emulator(b"\x1b[0m".to_vec())]
+        );
+        assert_eq!(relay.feed(&apc("Gm=0;ID")), [Piece::Rejected]);
+
+        // An unrelated APC that aborts at ESC does not belong to the pending
+        // graphics transfer and therefore cannot cancel it.
+        let mut relay = KittyRelay::new();
+        assert!(relay.feed(&apc("Ga=T,m=1,f=24,s=1,v=1;AQ")).is_empty());
+        assert_eq!(
+            relay.feed(b"\x1b_X\x1b[0m\x1b\\"),
+            [Piece::Emulator(b"\x1b[0m\x1b\\".to_vec())]
+        );
+        let mut expected =
+            apc("Ga=T,m=1,f=24,s=1,v=1,i=2147418112,q=2,C=1,z=-1,c=65535,r=65535;AQ");
+        expected.extend(apc("Gm=0,q=2;ID"));
+        assert_eq!(relay.feed(&apc("Gm=0;ID")), [Piece::GfxDisplay(expected)]);
+
+        // ESC ESC inside an APC aborts it and starts a fresh escape.
+        let mut relay = KittyRelay::new();
+        assert_eq!(
+            relay.feed(b"\x1b_Gjunk\x1b\x1b_Ga=d\x1b\\ok"),
+            [Piece::Emulator(b"ok".to_vec())]
+        );
     }
 
     #[test]
@@ -1526,6 +1630,15 @@ mod tests {
     }
 
     #[test]
+    fn delete_of_unknown_child_id_does_not_cancel_incomplete_transfer() {
+        let mut relay = KittyRelay::new();
+        assert!(relay.feed(&apc("Ga=T,i=2,m=1,f=24,s=1,v=1;AQ")).is_empty());
+        assert_eq!(relay.feed(&apc("Ga=d,i=999;")), [Piece::GfxNoop]);
+        let pieces = relay.feed(&apc("Gm=0;ID"));
+        assert!(matches!(pieces.as_slice(), [Piece::GfxDisplay(_)]));
+    }
+
+    #[test]
     fn empty_delete_all_emits_no_graphics_piece_and_cancels_transfer() {
         let mut relay = KittyRelay::new();
         assert!(relay.feed(&apc("Ga=d;")).is_empty());
@@ -1549,11 +1662,41 @@ mod tests {
     }
 
     #[test]
+    fn query_q_key_is_accepted_and_quiet_modes_suppress_the_reply() {
+        let mut relay = KittyRelay::new();
+        assert_eq!(
+            relay.feed(&apc("Gi=31,a=q,q=0;")),
+            [Piece::GfxAnswer(b"\x1b_Gi=31;OK\x1b\\".to_vec())]
+        );
+        for quiet in [1, 2] {
+            assert_eq!(
+                relay.feed(&apc(&format!("Gi=31,a=q,q={quiet};"))),
+                [Piece::GfxNoop]
+            );
+        }
+    }
+
+    #[test]
     fn non_graphics_apc_passes_to_emulator() {
         let mut r = KittyRelay::new();
         // APC that is not `ESC _ G …` stays in the emulator stream verbatim.
         let pieces = r.feed(&apc("0;something"));
         assert_eq!(pieces, vec![Piece::Emulator(apc("0;something"))]);
+    }
+
+    #[test]
+    fn control_parser_bounds_field_count_and_key_spelling() {
+        assert!(Control::parse(b"aa=1").is_none());
+        let mut too_many = Vec::new();
+        for key in b'A'..=b'a' {
+            if !too_many.is_empty() {
+                too_many.push(b',');
+            }
+            too_many.push(key);
+            too_many.extend_from_slice(b"=1");
+        }
+        assert_eq!(too_many.iter().filter(|&&byte| byte == b',').count(), 32);
+        assert!(Control::parse(&too_many).is_none());
     }
 
     #[test]
@@ -1759,7 +1902,7 @@ mod tests {
         );
         let mut unknown = Vec::new();
         relay.feed_with_rect(&apc("Ga=d,i=5;"), (8, 5), |piece| unknown.push(piece));
-        assert_eq!(unknown, [Piece::Rejected]);
+        assert_eq!(unknown, [Piece::GfxNoop]);
 
         let mut relay = KittyRelay::new();
         let mut emitted = Vec::new();
@@ -1904,6 +2047,6 @@ mod tests {
     #[test]
     fn image_ids_must_fit_the_kitty_u32_protocol() {
         assert_eq!(relayed("Ga=d,i=4294967296;", (8, 5)), [Piece::Rejected]);
-        assert_eq!(relayed("Ga=d,i=4294967295;", (8, 5)), [Piece::Rejected]);
+        assert_eq!(relayed("Ga=d,i=4294967295;", (8, 5)), [Piece::GfxNoop]);
     }
 }

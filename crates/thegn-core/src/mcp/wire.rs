@@ -11,8 +11,8 @@
 //! 2. **Marker-tagged & idempotent.** thegn's JSON entries carry
 //!    [`MARKER_KEY`], its TOML tables a [`TOML_MARKER`] comment; wiring twice
 //!    yields exactly one entry per key.
-//! 3. **Never clobber the user.** thegn refuses to overwrite or remove an entry
-//!    it did not mark — a user's own `thegn`-named entry is left untouched.
+//! 3. **Never clobber the user.** thegn refuses to overwrite an entry it did
+//!    not mark and skips foreign entries during removal.
 
 use serde_json::{Map, Value, json};
 
@@ -108,8 +108,8 @@ pub fn is_thegn_managed(entry: &Value) -> bool {
 /// it is created if absent. `entry` is [`proxy_entry`]. On `remove`, `entry` is
 /// ignored.
 ///
-/// Returns the outcome, or an error when the operation would touch a
-/// user-authored entry thegn does not own.
+/// Returns the outcome, or an error when wiring would touch a user-authored
+/// entry thegn does not own. Removal skips a foreign entry.
 pub fn apply(
     settings: &mut Value,
     container_path: &[&str],
@@ -142,10 +142,7 @@ pub fn apply_named(
 
     if remove {
         if existing_is_foreign {
-            return Err(format!(
-                "an entry named `{key}` exists but was not created by thegn \
-                 (no `{MARKER_KEY}` marker) — refusing to remove it"
-            ));
+            return Ok(WireOutcome::NothingToRemove);
         }
         return if existing_is_ours {
             container.remove(key);
@@ -643,7 +640,10 @@ fn yaml_entry_lines(pad: usize, key: &str, command: &str, args: &[&str]) -> Vec<
 fn yaml_body_end(lines: &[String], hdr: usize) -> usize {
     let mut end = hdr + 1;
     let mut last = hdr + 1;
-    while end < lines.len() && (yaml_indent(&lines[end]) > 0 || yaml_blank_or_comment(&lines[end]))
+    while end < lines.len()
+        && (lines[end].starts_with(' ')
+            || lines[end].starts_with('\t')
+            || yaml_blank_or_comment(&lines[end]))
     {
         if !yaml_blank_or_comment(&lines[end]) {
             last = end + 1;
@@ -711,6 +711,14 @@ pub fn apply_yaml(
             "`{container}` is not a block mapping — refusing to rewrite it; edit it by hand"
         ));
     }
+    // A compact sequence (`key:\n- a`) sits at indent zero, so
+    // `yaml_body_end` reads it as an empty mapping and the entry would be
+    // spliced in above it, corrupting the file.
+    if let Some(first) = lines[hdr + 1..].iter().find(|l| !yaml_blank_or_comment(l))
+        && (first == "-" || first.starts_with("- ") || first.starts_with("-\t"))
+    {
+        return Err(format!("`{container}` is a sequence — refusing to edit"));
+    }
     let end = yaml_body_end(&lines, hdr);
     let content: Vec<usize> = (hdr + 1..end)
         .filter(|i| !yaml_blank_or_comment(&lines[*i]))
@@ -718,14 +726,14 @@ pub fn apply_yaml(
     if content.iter().any(|i| lines[*i].starts_with('\t')) {
         return Err("tab indentation — refusing to edit".into());
     }
-    if content
-        .iter()
-        .any(|i| lines[*i].trim_start().starts_with("- "))
-    {
+    let child = content.first().map_or(2, |i| yaml_indent(&lines[*i]));
+    if content.iter().any(|i| {
+        let item = lines[*i].trim_start_matches(' ');
+        yaml_indent(&lines[*i]) == child
+            && (item == "-" || item.starts_with("- ") || item.starts_with("-\t"))
+    }) {
         return Err(format!("`{container}` is a sequence — refusing to edit"));
     }
-    let child = content.first().map_or(2, |i| yaml_indent(&lines[*i]));
-
     let mut found: Option<usize> = None;
     for &i in &content {
         if yaml_indent(&lines[i]) == child && yaml_key_of(&lines[i]).is_some_and(|(k, _)| k == key)
@@ -804,8 +812,8 @@ type WiredBody = (String, Vec<(&'static str, WireOutcome)>);
 /// Apply every [`WIRED_ENTRIES`] row to one settings text. `prefix` is put
 /// before each entry's own args (empty on the host; the in-sandbox resolver for
 /// a remote environment, see [`SANDBOX_COMMAND`]). Returns the new text and the
-/// per-key outcomes; a foreign entry or unparseable text fails the whole text
-/// before anything is returned.
+/// per-key outcomes; a foreign entry during wiring or unparseable text fails
+/// the whole text before anything is returned.
 pub fn apply_all(
     format: WireFormat,
     body: &str,
@@ -868,6 +876,44 @@ pub fn apply_all(
         }
     };
     Ok((rendered, outcomes))
+}
+
+/// Pi treats server names that differ only by `-` and `_` as duplicates.
+/// Refuse to add either managed name when a differently-spelled user entry
+/// already occupies the same normalized name. Removal still skips foreign
+/// entries while removing marked siblings.
+pub fn apply_all_pi(
+    body: &str,
+    container: &[&str],
+    command: &str,
+    prefix: &[&str],
+    remove: bool,
+) -> Result<WiredBody, String> {
+    if !remove {
+        let settings: Value = if body.trim().is_empty() {
+            Value::Object(Map::new())
+        } else {
+            serde_json::from_str(body).map_err(|e| format!("not valid JSON: {e}"))?
+        };
+        let servers = container
+            .iter()
+            .try_fold(&settings, |value, segment| value.get(*segment))
+            .and_then(Value::as_object);
+        if let Some(servers) = servers {
+            for name in servers.keys() {
+                let normalized = name.replace('-', "_");
+                if WIRED_ENTRIES.iter().any(|(key, _)| {
+                    let key = *key;
+                    name.as_str() != key && normalized == key.replace('-', "_")
+                }) {
+                    return Err(format!(
+                        "pi server `{name}` collides with a thegn server name after normalization"
+                    ));
+                }
+            }
+        }
+    }
+    apply_all(WireFormat::Json, body, container, command, prefix, remove)
 }
 
 /// The command a wired entry runs inside a sandbox / remote environment. The
@@ -1122,11 +1168,27 @@ mod tests {
     }
 
     #[test]
-    fn remove_refuses_foreign_thegn_entry() {
-        let mut s = json!({ "mcpServers": { "thegn": { "command": "not-ours" } } });
-        let err = apply(&mut s, &["mcpServers"], Value::Null, true).unwrap_err();
-        assert!(err.contains("refusing to remove"), "{err}");
-        assert_eq!(s["mcpServers"]["thegn"]["command"], "not-ours");
+    fn remove_skips_foreign_entry_and_removes_marked_sibling() {
+        let mut settings = json!({
+            "mcpServers": {
+                "thegn": { "command": "user-owned" },
+                "thegn-serve": serve_entry("thegn"),
+            }
+        });
+        let (rendered, outcomes) = apply_all(
+            WireFormat::Json,
+            &settings.to_string(),
+            &["mcpServers"],
+            "thegn",
+            &[],
+            true,
+        )
+        .unwrap();
+        settings = serde_json::from_str(&rendered).unwrap();
+        assert_eq!(outcomes[0].1, WireOutcome::NothingToRemove);
+        assert_eq!(outcomes[1].1, WireOutcome::Removed);
+        assert_eq!(settings["mcpServers"]["thegn"]["command"], "user-owned");
+        assert!(settings["mcpServers"].get("thegn-serve").is_none());
     }
 
     #[test]
@@ -1214,6 +1276,14 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("`thegn-serve`"), "{err}");
         assert_eq!(s["mcpServers"]["thegn-serve"]["command"], "mine");
+    }
+
+    #[test]
+    fn pi_wire_refuses_normalized_name_collision_without_changing_file() {
+        let body = r#"{"mcpServers":{"thegn_serve":{"command":"mine"}}}"#;
+        let error = apply_all_pi(body, &["mcpServers"], "thegn", &[], false).unwrap_err();
+        assert!(error.contains("thegn_serve"), "{error}");
+        assert_eq!(body, r#"{"mcpServers":{"thegn_serve":{"command":"mine"}}}"#);
     }
 
     #[test]
@@ -1623,6 +1693,45 @@ mod tests {
                 "{bad}"
             );
         }
+        // Regression: a compact sequence and a tab-indented body used to be
+        // missed by the container scan, so wiring could corrupt the file.
+        for bad in [
+            "mcp_servers:\n- a\nother: 1\n",
+            "mcp_servers:\n# note\n-\n",
+            "mcp_servers:\n  -\n    command: x\n",
+            "mcp_servers:\n\tthegn:\n\t\tcommand: x\n",
+        ] {
+            for remove in [false, true] {
+                assert!(
+                    apply_yaml(bad, "mcp_servers", "thegn", "t", &[], remove).is_err(),
+                    "{bad:?} remove={remove}"
+                );
+            }
+        }
+        let tab_after_valid_entry =
+            "mcp_servers:\n  git:\n    command: git-mcp\n\tthegn:\n\t\tcommand: mine\n";
+        for remove in [false, true] {
+            assert!(
+                apply_yaml(
+                    tab_after_valid_entry,
+                    "mcp_servers",
+                    "git",
+                    "t",
+                    &[],
+                    remove,
+                )
+                .is_err(),
+                "tab-indented content must be rejected before remove={remove}"
+            );
+        }
+        let marked_then_tab = format!(
+            "mcp_servers:\n{}\tother:\n\t\tcommand: mine\n",
+            yaml_entry_lines(2, "thegn", "t", &[]).join("\n") + "\n"
+        );
+        assert!(
+            apply_yaml(&marked_then_tab, "mcp_servers", "thegn", "t", &[], true).is_err(),
+            "removal must reject tab-indented content after a marked entry"
+        );
         let (text, out) = apply_yaml("a: 1\n", "mcp_servers", "thegn", "t", &[], true).unwrap();
         assert_eq!(
             (text.as_str(), out),

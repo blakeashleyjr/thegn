@@ -49,7 +49,8 @@ pub struct InboxPage {
     /// The next cursor to persist, when the backend has one.
     pub cursor: Option<String>,
     pub mode: PageMode,
-    /// The backend had more than `max_items`.
+    /// The snapshot is incomplete: it exceeded `max_items` or the backend's
+    /// pagination cap left another page unfetched.
     pub truncated: bool,
 }
 
@@ -67,13 +68,20 @@ pub const FIRST_POLL_SURFACE: usize = 20;
 const MAX_DUE_CHARS: usize = 32;
 
 /// Characters stripped outright: C0/C1 controls (whitespace controls become a
-/// space first, see [`sanitize_text`]), zero-width and directional marks,
-/// bidi embeddings/overrides/isolates, and the BOM.
+/// space first, see [`sanitize_text`]), zero-width and directional marks
+/// (including the Arabic letter mark), the word joiner and invisible
+/// operators, bidi embeddings/overrides/isolates, and the BOM.
 fn stripped(c: char) -> bool {
     c.is_control()
+        || crate::terminal_text::is_format(c)
         || matches!(
             c,
-            '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
+            '\u{061C}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
         )
 }
 
@@ -275,14 +283,16 @@ pub fn diff(
         PageMode::Snapshot => page_ids.collect(),
         PageMode::Delta => {
             let base = if baseline { &[][..] } else { prev_seen };
+            // Ids on this page move to the tail (newest last), so an item the
+            // page shows as updated is not the first one the cap evicts.
+            let on_page: HashSet<&str> = ordered.iter().map(|i| i.id.as_str()).collect();
             let mut seen: Vec<String> = base
                 .iter()
-                .filter(|id| !removed.contains(id.as_str()))
+                .filter(|id| !removed.contains(id.as_str()) && !on_page.contains(id.as_str()))
                 .cloned()
                 .collect();
-            let mut have: HashSet<String> = seen.iter().cloned().collect();
             for id in page_ids {
-                if !removed.contains(id.as_str()) && have.insert(id.clone()) {
+                if !removed.contains(id.as_str()) {
                     seen.push(id);
                 }
             }
@@ -332,6 +342,17 @@ mod tests {
         assert_eq!(sanitize_text("\u{2028}a\u{00A0}\u{3000}b", 100), "a b");
         assert_eq!(sanitize_text("", 10), "");
         assert_eq!(sanitize_text(" \u{200B} ", 10), "");
+    }
+
+    #[test]
+    fn sanitize_text_strips_arabic_letter_mark_and_invisible_joiners() {
+        assert_eq!(
+            sanitize_text(
+                "a\u{061C}b\u{2060}c\u{2061}d\u{2062}e\u{2063}f\u{2064}g",
+                100
+            ),
+            "abcdefg"
+        );
     }
 
     #[test]
@@ -404,6 +425,19 @@ mod tests {
         })
         .unwrap();
         assert_eq!(blank_due.due, None);
+    }
+
+    #[test]
+    fn sanitize_item_strips_format_controls_from_title_and_url() {
+        let clean = sanitize_item(InboxItem {
+            title: "a\u{180E}b\u{206A}c".into(),
+            url: "https://example.com/\u{206F}path".into(),
+            ..item("1")
+        })
+        .unwrap();
+
+        assert_eq!(clean.title, "abc");
+        assert!(clean.url.is_empty());
     }
 
     #[test]
@@ -558,7 +592,8 @@ mod tests {
         let d = diff(&prev, true, false, &page);
         assert!(!d.baseline);
         assert_eq!(ids(&d.new), ["c"], "b seen, x removed");
-        assert_eq!(d.seen, strs(&["b", "c"]));
+        // b is on the page (newest first), so it moves to the newest end.
+        assert_eq!(d.seen, strs(&["c", "b"]));
     }
 
     #[test]
@@ -589,6 +624,36 @@ mod tests {
         assert_eq!(d.seen.len(), MAX_SEEN);
         assert_eq!(d.seen.first().map(String::as_str), Some("p2"));
         assert!(d.seen.iter().any(|s| s == "n1") && d.seen.iter().any(|s| s == "n2"));
+    }
+
+    #[test]
+    fn diff_delta_moves_updated_ids_to_the_newest_end() {
+        // p0 is the oldest seen id; a delta shows it as updated alongside a
+        // new id. It must move to the tail so the cap does not evict it.
+        let prev: Vec<String> = (0..MAX_SEEN).map(|i| format!("p{i}")).collect();
+        let page = InboxPage {
+            items: vec![item("p0"), item("n1")],
+            mode: PageMode::Delta,
+            ..Default::default()
+        };
+        let d = diff(&prev, true, false, &page);
+        assert_eq!(ids(&d.new), ["n1"], "p0 was already seen");
+        assert_eq!(d.seen.len(), MAX_SEEN);
+        assert!(
+            d.seen.iter().any(|s| s == "p0"),
+            "updated id survives the cap"
+        );
+        assert_eq!(d.seen.first().map(String::as_str), Some("p2"));
+        assert_eq!(d.seen.iter().filter(|s| *s == "p0").count(), 1);
+
+        // The next delta showing p0 again is not a duplicate notification.
+        let again = InboxPage {
+            items: vec![item("p0")],
+            mode: PageMode::Delta,
+            ..Default::default()
+        };
+        let d2 = diff(&d.seen, true, false, &again);
+        assert!(d2.new.is_empty(), "p0 must not re-notify");
     }
 
     #[test]

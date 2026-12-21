@@ -43,11 +43,13 @@ After `activate`, send an `update` notification:
 ```
 
 Each update replaces the complete field value set; `rows: []` clears it.
-`worktree` may be an absolute worktree path or its branch name. The host strips
-controls and bidi markers, keeps one display line, and caps values at 48
-display columns (badge values are capped to 12 at render time). It maps
-`Good`, `Warn`, and `Bad` through the active theme; unknown roles are dim and
-absent values render nothing.
+`worktree` may be an absolute worktree path or its branch name. A branch-name
+key matches the worktree's currently scanned branch; a detached worktree has
+no branch key and matches path-keyed values only. The host strips controls and
+bidi markers, keeps one display line, and caps values at 48 display columns
+(badge values are capped to 12 at render time). It maps `Good`, `Warn`, and
+`Bad` through the active theme; unknown roles are dim and absent values render
+nothing.
 
 Add `plugin:<plugin>/<field>` to `[ui].sidebar_detail_fields` to enable the
 field and preserve its configured position. Badge entries also need that list

@@ -4,7 +4,7 @@
 
 ### Requirement: Typed recipes require explicit runner and source identity
 
-The Job contract SHALL accept only allowlisted typed build/test recipes for
+The Job contract SHALL accept only allowlisted typed build/test/lint recipes for
 selected-runner submissions. A selected recipe MUST name its runner explicitly,
 pin the captured source digest, and omit arbitrary command steps. The route MUST
 forward the spec deadline to the runner. A recipe spec MUST leave every field
@@ -34,14 +34,17 @@ back to local execution.
 
 ### Requirement: Explicit CLI submission from a configured runner
 
-`thegn job run` SHALL submit one allowlisted recipe (`cargo-build` or
-`cargo-test`) to exactly one runner, named by `--runner` or else by
-`[jobs] runner`, which MUST be an `[env.<name>]` whose provider is `sprites` or
-`vercel`. The command MUST pin the digest of the current worktree's snapshot
-(the digest the executor verifies), MUST NOT accept a free-form command, and
-MUST NOT choose another runner when the named one cannot be built. The runner
-MUST be built from the env's own provider configuration; the provider token
-MUST stay on the submitting host and MUST NOT enter the recipe's environment.
+`thegn job run` SHALL submit one allowlisted recipe (`cargo-build`,
+`cargo-test`, `cargo-clippy` or `cargo-nextest`) to exactly one runner, named
+by `--runner` or else by `[jobs] runner`, which MUST be an `[env.<name>]` whose
+provider is `sprites` or `vercel`, or whose placement is `ssh`. The command
+MUST pin the digest of the source the executor verifies, MUST NOT accept a
+free-form command, and MUST NOT choose another runner when the named one cannot
+be built. Sprites and Vercel runners MUST be built from the env's own provider
+configuration; the provider token MUST stay on the submitting host and MUST
+NOT enter the recipe's environment. An SSH job MUST use the submitting
+worktree's immutable `HEAD` commit as its source and the effective SSH host
+configuration owned by the host running the command.
 A missing token, project binding or supported provider MUST fail before any
 snapshot is sent and name what is missing. The command MUST refuse to run when
 `THEGN_SELECTED_JOB` is set, which the executors set in the recipe environment.
@@ -52,7 +55,7 @@ deadline, `128 + n` for signal `n`, and `1` when no outcome was proven.
 #### Scenario: Runner cannot be built
 
 - **WHEN** the selected env has no resolvable token, no bound Sprite or Vercel
-  team and project, or an unsupported provider
+  team and project, no usable SSH target, or an unsupported provider
 - **THEN** the command fails with an error naming the env and the missing
   setting, and nothing is submitted
 
@@ -66,24 +69,39 @@ deadline, `128 + n` for signal `n`, and `1` when no outcome was proven.
 The route MUST validate returned runner, recipe and source identity. A successful
 exit, nonzero exit, cancellation, deadline timeout and signal termination SHALL
 read back through the existing `JobResult` shape as succeeded, failed,
-cancelled, timed out and failed respectively. A refusal raised before the runner
-call SHALL read back as rejected. A runner call that yields no trustworthy
-terminal receipt — a transport failure, an unproven completion, or a mismatched
+cancelled, timed out and failed respectively. A receipt whose `attempt_id` is
+present MUST be nonblank with no control characters, and an indeterminate
+receipt MUST carry an attempt identity; a receipt with a missing or malformed
+identity SHALL be treated as unproven. A refusal raised before the runner call
+SHALL read back as rejected. A runner call that yields no trustworthy terminal
+receipt — a transport failure, an unproven completion, or a mismatched
 receipt — SHALL read back as indeterminate, never as rejected, because the
-recipe may already have run. The retained log tail SHALL be bounded and SHALL
-report truncation when earlier output is discarded. Provider qualification and
-stock interactive command interception are outside this contract.
+recipe may already have run. An indeterminate receipt whose attempt ID is
+absent or blank SHALL become `SelectedFailure::Unproven` with the indeterminate
+refusal, while an indeterminate receipt carrying a usable attempt identity
+SHALL be preserved so recovery can inspect the original execution. The
+retained log tail SHALL be bounded and SHALL report truncation when earlier
+output is discarded. Provider qualification and stock interactive command
+interception are outside this contract.
+
+#### Scenario: Indeterminate receipt has no usable attempt identity
+
+- **WHEN** a runner returns an indeterminate completion with no attempt ID or
+  with an empty or whitespace-only attempt ID
+- **THEN** the route becomes `SelectedFailure::Unproven`, while a receipt with a
+  usable identity is preserved
 
 #### Scenario: Runner cannot prove completion
 
-- **WHEN** the runner call fails after submission or a runner returns no
-  terminal exit code
+- **WHEN** the runner call fails after submission, a runner returns no terminal
+  exit code, or a receipt carries a missing, blank, whitespace-only or
+  control-bearing attempt identity
 - **THEN** the result is reported as indeterminate rather than rejected or
   succeeded
 
-#### Scenario: Selected ordinary build is read back through JobResult
+#### Scenario: Selected recipe is read back through JobResult
 
-- **WHEN** a project-selected `cargo-build` recipe returns exit code zero, a
+- **WHEN** a project-selected allowlisted recipe returns exit code zero, a
   nonzero code, cancellation, a deadline timeout or a signal
 - **THEN** the user-facing result is respectively `Succeeded`, `Failed`,
   `Cancelled`, `TimedOut` or `Failed`, preserving the bounded log tail
@@ -124,13 +142,22 @@ default, or local) without resolving a token or dispatching anything.
 - **THEN** `job route` reports destination `local` and `job run` still
   requires `--runner`
 
+#### Scenario: SSH submission uses the committed run source
+
+- **WHEN** an agent submits `thegn job run --runner builder cargo-nextest` from
+  a worktree with a committed `HEAD` and additional dirty files
+- **THEN** the host-side SSH runner stages only the claimed commit, validates
+  the selected runner, source and recipe identities, and returns the
+  bounded result without SSH credentials in the agent environment
+
 ### Requirement: Automatic route for a stock terminal agent
 
 A project that sets the trusted `[project.<slug>.jobs] route = "auto"` and has
-an effective runner SHALL route its terminal agent's qualified recipes through
-the same request as `thegn job run`. A recipe is qualified only when it is
-exactly `cargo build` or `cargo test` with no further arguments, run at the
-worktree root with no build-altering environment. Compound (`a && b`) and piped
+an effective runner SHALL route its terminal agent's qualified build and test
+recipes through the same request as `thegn job run`. A recipe is qualified
+only when it is exactly `cargo build` or `cargo test` with no further
+arguments, run at the worktree root with no build-altering environment.
+Compound (`a && b`) and piped
 (`a | b`, producer side only) lines SHALL be judged command by command; any
 shell syntax the matcher does not model SHALL be reported as outside coverage.
 Everything else SHALL run the real tool unchanged. `route` SHALL have no global

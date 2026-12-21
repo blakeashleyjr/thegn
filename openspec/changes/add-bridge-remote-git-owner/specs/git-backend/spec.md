@@ -9,8 +9,15 @@ cross-process mutation lock after an identity check and a second identity check
 after locking.
 
 Verification SHALL reject missing or released capabilities, sibling paths,
-stale/replaced generations, and an unavailable lock before Git mutation is
-dispatched. Release and bridge disconnect SHALL drop the lock.
+stale/replaced generations, and a missing, replaced, symlink-substituted, or
+otherwise unverifiable held lock before Git mutation is dispatched. Verification
+SHALL compare the identity captured from the acquired lock handle against the
+current lock path without following symlinks. Release and bridge disconnect SHALL
+drop the lock.
+
+The serialized capability SHALL be a 64-character hexadecimal token.
+Deserialization SHALL apply the same validation as token construction and
+normalize accepted tokens to lowercase before they are used as owner keys.
 
 #### Scenario: Registered bridge owner
 
@@ -24,11 +31,25 @@ dispatched. Release and bridge disconnect SHALL drop the lock.
   sibling worktree
 - **THEN** admission refuses before invoking a Git mutation
 
+#### Scenario: Lock file removed or replaced while owned
+
+- **WHEN** the common-directory `thegn-git.lock` disappears, is recreated at the
+  same path, or is substituted with a symlink after the owner acquired it,
+  including a symlink resolving to the held inode
+- **THEN** verification refuses admission even though the worktree registration
+  and generation are unchanged
+
 #### Scenario: Crash release
 
 - **WHEN** the bridge connection ends while holding an owner
 - **THEN** its owner record and advisory lock are released for a later bridge
   connection
+
+#### Scenario: Capability tokens are validated when received
+
+- **WHEN** a bridge request deserializes a capability token
+- **THEN** only 64-character hexadecimal tokens are accepted, and accepted
+  tokens are normalized to lowercase before lookup
 
 ### Requirement: No generic remote mutation widening
 

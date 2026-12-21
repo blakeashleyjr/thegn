@@ -3,11 +3,25 @@
 //! list / view / create / comment over `thegn_core::forge`.
 
 use anyhow::Result;
+use sha2::Digest as _;
 use thegn_core::forge::{CreateIssueOpts, ForgeIssue as Issue};
 use thegn_core::remote::GitLoc;
 use thegn_core::{msg, outln};
 
 use crate::cmd::resolve_worktree;
+
+pub(crate) const HANDOFF_STATE_HOME_ENV: &str = "THEGN_HANDOFF_STATE_HOME";
+
+#[derive(Debug)]
+pub(crate) struct HandoffUnavailable;
+
+impl std::fmt::Display for HandoffUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("issue handoff directory is unavailable")
+    }
+}
+
+impl std::error::Error for HandoffUnavailable {}
 
 /// Issue subcommands (mirrors the legacy `IssueAction`).
 #[derive(clap::Subcommand, Clone)]
@@ -65,6 +79,8 @@ pub enum Action {
         #[command(subcommand)]
         action: super::issue_tracker::TrackerAction,
     },
+    /// Print the writable per-worktree handoff directory for a Linear issue.
+    Handoff { issue: String },
 }
 
 pub fn run(
@@ -112,7 +128,111 @@ pub fn run(
             body,
         } => comment_issue(target.worktree, number, body),
         Action::Tracker { action } => super::issue_tracker::run(cfg, action, config_path),
+        Action::Handoff { issue } => print_handoff(&issue),
     }
+}
+
+/// Resolve the same per-worktree state path printed by `just agent-context`.
+pub(crate) fn issue_handoff_dir(root: &std::path::Path, issue: &str) -> Result<std::path::PathBuf> {
+    issue_handoff_dir_at(root, issue, &handoff_state_home())
+}
+
+pub(crate) fn issue_handoff_dir_at(
+    root: &std::path::Path,
+    issue: &str,
+    state_home: &std::path::Path,
+) -> Result<std::path::PathBuf> {
+    let issue = normalize_handoff_issue(issue)?;
+    let root = crate::platform::without_verbatim_prefix(std::fs::canonicalize(root)?);
+    let worktree_id = thegn_core::util::hex_lower(sha2::Sha256::digest(
+        crate::platform::os_str_hash_bytes(root.as_os_str()),
+    ));
+
+    Ok(state_home
+        .join("thegn/worktrees")
+        .join(worktree_id)
+        .join("pipeline")
+        .join(issue))
+}
+
+pub(crate) fn handoff_state_home() -> std::path::PathBuf {
+    if let Some(path) = std::env::var_os(HANDOFF_STATE_HOME_ENV)
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.is_absolute())
+    {
+        return path;
+    }
+    host_handoff_state_home()
+}
+
+pub(crate) fn host_handoff_state_home() -> std::path::PathBuf {
+    let xdg = std::env::var_os("XDG_STATE_HOME").filter(|value| !value.is_empty());
+    let configured = if cfg!(windows) {
+        xdg.or_else(|| std::env::var_os("LOCALAPPDATA"))
+    } else {
+        xdg
+    };
+    if let Some(path) = configured
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.is_absolute())
+    {
+        return path;
+    }
+    let home = thegn_core::util::home();
+    if cfg!(windows) {
+        home.join("AppData/Local")
+    } else {
+        home.join(".local/state")
+    }
+}
+
+fn normalize_handoff_issue(issue: &str) -> Result<String> {
+    let issue = issue.to_ascii_uppercase();
+    let suffix = issue.strip_prefix("THE-").unwrap_or_default();
+    anyhow::ensure!(
+        suffix
+            .as_bytes()
+            .first()
+            .is_some_and(|first| (b'1'..=b'9').contains(first))
+            && suffix.bytes().all(|byte| byte.is_ascii_digit()),
+        "expected a Linear issue identifier such as THE-21"
+    );
+    Ok(issue)
+}
+
+pub(crate) fn handoff_issue_from_dispatch_id(issue_id: &str) -> Option<String> {
+    if let Some((provider, issue)) = issue_id.split_once(':') {
+        if provider.eq_ignore_ascii_case("linear") {
+            normalize_handoff_issue(issue).ok()
+        } else {
+            None
+        }
+    } else {
+        normalize_handoff_issue(issue_id).ok()
+    }
+}
+
+pub(crate) fn print_handoff(issue: &str) -> Result<()> {
+    let issue = normalize_handoff_issue(issue)?;
+    let cwd = std::env::current_dir()?;
+    let root = thegn_core::util::git_out_path(&cwd, &["rev-parse", "--show-toplevel"])?;
+    let root = std::fs::canonicalize(root)?;
+    let directory = issue_handoff_dir(&root, &issue)?;
+    std::fs::create_dir_all(&directory)
+        .map_err(|error| anyhow::Error::new(error).context(HandoffUnavailable))?;
+    // The pipeline provisions this exact directory before starting the agent.
+    // An existing directory can still be beneath a missing/read-only mount, so
+    // verify that the returned handoff location is actually writable.
+    let probe = directory.join(format!(".thegn-write-probe-{}", std::process::id()));
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+        .map_err(|error| anyhow::Error::new(error).context(HandoffUnavailable))?;
+    std::fs::remove_file(probe)
+        .map_err(|error| anyhow::Error::new(error).context(HandoffUnavailable))?;
+    outln!("{}", directory.display());
+    Ok(())
 }
 
 /// The worktree's forge (the process `ForgeSet`, routed by origin host).
@@ -173,6 +293,7 @@ fn list_tracker_issues(
     let statuses = status
         .as_deref()
         .map(parse_tracker_statuses)
+        .transpose()?
         .unwrap_or_default();
     let filter = thegn_core::issue::IssueFilter {
         statuses,
@@ -322,19 +443,44 @@ pub(crate) fn no_tracker_message(skipped: &[String]) -> String {
     }
 }
 
-/// Parse a comma-separated tracker status list (unknown names dropped).
-fn parse_tracker_statuses(s: &str) -> Vec<thegn_core::issue::IssueStatus> {
+/// Parse a comma-separated tracker status list. An unknown name is refused:
+/// dropping it could leave an empty filter, which lists every status.
+fn parse_tracker_statuses(s: &str) -> Result<Vec<thegn_core::issue::IssueStatus>> {
     use thegn_core::issue::IssueStatus::{Backlog, Cancelled, Done, InProgress, Todo};
-    s.split(',')
-        .filter_map(|p| match p.trim() {
-            "backlog" => Some(Backlog),
-            "todo" => Some(Todo),
-            "in_progress" => Some(InProgress),
-            "done" => Some(Done),
-            "cancelled" => Some(Cancelled),
-            _ => None,
+    let statuses = s
+        .split(',')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(|p| match p {
+            "backlog" => Ok(Backlog),
+            "todo" => Ok(Todo),
+            "in_progress" => Ok(InProgress),
+            "done" => Ok(Done),
+            "cancelled" => Ok(Cancelled),
+            other => Err(crate::public_refusal(format!(
+                "unknown --status {other:?}; expected backlog, todo, in_progress, done or cancelled"
+            ))),
         })
-        .collect()
+        .collect::<Result<Vec<_>>>()?;
+    if statuses.is_empty() {
+        return Err(crate::public_refusal(
+            "--status must name at least one status: backlog, todo, in_progress, done or cancelled",
+        ));
+    }
+    Ok(statuses)
+}
+
+/// Split `--labels` on commas, dropping blank entries (`"a,,b"`, `"a,"`).
+fn parse_labels(labels: Option<String>) -> Vec<String> {
+    labels
+        .map(|l| {
+            l.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn print_issues(issues: &[Issue]) {
@@ -393,6 +539,12 @@ fn terminal_field(value: &str) -> String {
     thegn_core::terminal_text::display_text(value).into_owned()
 }
 
+/// The `issue create` success line. The URL comes from the forge (or a proxy
+/// in front of it), so it goes through `terminal_field` like the view path.
+fn created_line(url: &str) -> String {
+    format!("Issue created: {}", terminal_field(url))
+}
+
 fn create_issue(
     worktree: Option<String>,
     title: String,
@@ -404,12 +556,10 @@ fn create_issue(
     let opts = CreateIssueOpts {
         title,
         body,
-        labels: labels
-            .map(|l| l.split(',').map(|s| s.trim().to_string()).collect())
-            .unwrap_or_default(),
+        labels: parse_labels(labels),
     };
     match forges().for_loc(&loc).issue_create(&loc, &opts) {
-        Ok(issue) => outln!("Issue created: {}", issue.url),
+        Ok(issue) => outln!("{}", created_line(&issue.url)),
         Err(e) => msg::die(&format!("create issue failed: {e}")),
     }
     Ok(())
@@ -429,6 +579,17 @@ fn comment_issue(worktree: Option<String>, number: u64, body: String) -> Result<
 mod issue_gitloc_tests {
     use super::*;
     use thegn_core::store::WorkspaceStore;
+
+    #[test]
+    fn created_line_strips_terminal_control_from_the_forge_url() {
+        let line = created_line("https://forge.example/i/1\x1b]52;c;cHduZWQ=\x07\x1b[2J");
+        assert!(line.starts_with("Issue created: https://forge.example/i/1"));
+        assert!(
+            !line.contains('\x1b'),
+            "escape reached the terminal: {line:?}"
+        );
+        assert!(!line.contains('\x07'), "BEL reached the terminal: {line:?}");
+    }
 
     #[test]
     fn create_issue_refuses_an_unrecognised_worktree_location() {
@@ -550,6 +711,37 @@ mod repo_scope_tests {
     }
 
     #[test]
+    fn tracker_status_filter_refuses_unknown_names() {
+        use thegn_core::issue::IssueStatus::{InProgress, Todo};
+        assert_eq!(
+            parse_tracker_statuses("todo, in_progress").unwrap(),
+            [Todo, InProgress]
+        );
+        // A typo must not silently become "no filter" (every status listed).
+        let error = parse_tracker_statuses("in-progress")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("in-progress"), "{error}");
+        assert!(parse_tracker_statuses("todo,bogus").is_err());
+        assert_eq!(
+            crate::user_error_message(&parse_tracker_statuses("in-progress").unwrap_err()),
+            "unknown --status \"in-progress\"; expected backlog, todo, in_progress, done or cancelled"
+        );
+        let blank = parse_tracker_statuses(" , \t,").unwrap_err();
+        assert_eq!(
+            crate::user_error_message(&blank),
+            "--status must name at least one status: backlog, todo, in_progress, done or cancelled"
+        );
+    }
+
+    #[test]
+    fn issue_create_labels_drop_blank_entries() {
+        assert_eq!(parse_labels(Some("bug, ,ui,".into())), ["bug", "ui"]);
+        assert!(parse_labels(Some(String::new())).is_empty());
+        assert!(parse_labels(None).is_empty());
+    }
+
+    #[test]
     fn partial_tracker_listing_keeps_rows_without_counting_as_failed_account() {
         let row = thegn_core::issue::Issue {
             id: "linear:THE-1".into(),
@@ -656,5 +848,52 @@ mod repo_scope_tests {
     #[test]
     fn plugin_fetch_hint_is_empty_without_plugin_providers() {
         assert_eq!(plugin_fetch_hint(&[]), "");
+    }
+
+    #[test]
+    fn issue_handoff_dir_matches_the_canonical_worktree_layout() {
+        let _state = crate::testenv::IsolatedState::new();
+        let root = tempfile::tempdir().expect("temporary worktree");
+        let canonical = std::fs::canonicalize(root.path()).expect("canonical worktree");
+        let directory = issue_handoff_dir(root.path(), "the-3117").expect("handoff path");
+
+        assert_eq!(
+            directory.file_name().and_then(std::ffi::OsStr::to_str),
+            Some("THE-3117")
+        );
+        assert_eq!(
+            directory
+                .parent()
+                .and_then(std::path::Path::file_name)
+                .and_then(std::ffi::OsStr::to_str),
+            Some("pipeline")
+        );
+        assert!(directory.starts_with(thegn_core::util::xdg_state_home().join("thegn/worktrees")));
+        assert!(!directory.starts_with(&canonical));
+    }
+
+    #[test]
+    fn issue_handoff_rejects_non_linear_or_zero_identifiers() {
+        for issue in ["THE-0", "THE-01", "ABC-12", "THE-12x", "THE-"] {
+            assert!(normalize_handoff_issue(issue).is_err(), "{issue}");
+        }
+        assert_eq!(
+            normalize_handoff_issue("the-12").expect("valid issue"),
+            "THE-12"
+        );
+    }
+
+    #[test]
+    fn pipeline_dispatch_identity_selects_only_linear_the_issues() {
+        assert_eq!(
+            handoff_issue_from_dispatch_id("linear:THE-9").as_deref(),
+            Some("THE-9")
+        );
+        assert_eq!(
+            handoff_issue_from_dispatch_id("THE-9").as_deref(),
+            Some("THE-9")
+        );
+        assert_eq!(handoff_issue_from_dispatch_id("linear:OTHER-9"), None);
+        assert_eq!(handoff_issue_from_dispatch_id("jira:THE-9"), None);
     }
 }

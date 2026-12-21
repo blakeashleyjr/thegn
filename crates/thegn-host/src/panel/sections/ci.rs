@@ -36,6 +36,24 @@ pub(crate) fn display_runs(panel: &crate::panel::PanelData) -> Vec<&thegn_core::
     thegn_core::ci::latest_per_workflow(&panel.ci_runs)
 }
 
+/// The CI list after applying the selected pipeline lane's branch identity.
+/// Both rendering and CI action cursors use this same projection.
+pub(crate) fn display_runs_for_lane<'a>(
+    panel: &'a crate::panel::PanelData,
+    lane: Option<&str>,
+) -> Vec<&'a thegn_core::ci::CiRun> {
+    display_runs(panel)
+        .into_iter()
+        .filter(|run| {
+            lane.is_none_or(|key| {
+                run.branch
+                    .to_ascii_lowercase()
+                    .contains(&key.to_ascii_lowercase())
+            })
+        })
+        .collect()
+}
+
 /// The rollup summary line shared by the list and full views: per-state counts
 /// from [`current_summary`] (one entry per workflow, judged by its most recent
 /// run — never a wall of historical failures), plus the cache's fetch age so
@@ -56,7 +74,39 @@ fn summary_line(label: &str, data: &crate::panel::PanelData, now: i64) -> Line {
         segs.push(seg(g(), format!(" {}○", sum.pending)));
     }
     if sum.other > 0 {
-        segs.push(seg(g(), format!(" {}", sum.other)));
+        segs.push(seg(g(), format!(" {}⊘", sum.other)));
+    }
+    let age = data
+        .ci_fetched_at
+        .map(|at| format!("{} ago", fmt_secs(now.saturating_sub(at).max(0))))
+        .unwrap_or_default();
+    Line::split(segs, vec![seg(f(), age)])
+}
+
+fn lane_summary_line(
+    label: &str,
+    data: &crate::panel::PanelData,
+    runs: &[&thegn_core::ci::CiRun],
+    now: i64,
+) -> Line {
+    let mut segs = vec![seg(d(), label.to_string())];
+    for (state, tone, glyph) in [
+        (CiState::Pass, Hue::Green, "✓"),
+        (CiState::Fail, Hue::Red, "✗"),
+        (CiState::Running, Hue::Amber, "●"),
+        (CiState::Pending, Hue::Blue, "○"),
+    ] {
+        let count = runs.iter().filter(|run| run.state == state).count();
+        if count > 0 {
+            segs.push(seg(hue(tone), format!(" {count}{glyph}")));
+        }
+    }
+    let other = runs
+        .iter()
+        .filter(|run| matches!(run.state, CiState::Cancelled | CiState::Skipped))
+        .count();
+    if other > 0 {
+        segs.push(seg(g(), format!(" {other}⊘")));
     }
     let age = data
         .ci_fetched_at
@@ -76,17 +126,27 @@ pub(super) fn content(ctx: &SectionCtx) -> Vec<PanelRow> {
 fn list(ctx: &SectionCtx) -> Vec<PanelRow> {
     let data = &ctx.model.panel;
     let now = thegn_core::util::now();
-    if data.ci_runs.is_empty() {
+    let lane_key = ctx.pipeline_lane.as_deref();
+    let visible_runs = display_runs_for_lane(data, lane_key);
+    if visible_runs.is_empty() {
         return vec![PanelRow::plain(Line::segs(vec![seg(
             d(),
-            display_cell(data.ci_note.as_deref().unwrap_or("no CI runs")),
+            display_cell(if lane_key.is_some() {
+                "no CI runs for this lane"
+            } else {
+                data.ci_note.as_deref().unwrap_or("no CI runs")
+            }),
         )]))];
     }
     let mut rows: Vec<PanelRow> = Vec::new();
 
     // Summary row: current state (latest run per workflow), not history,
     // stamped with the cache's fetch age so stale data is visibly stale.
-    rows.push(PanelRow::plain(summary_line("CI ", data, now)));
+    rows.push(PanelRow::plain(if lane_key.is_some() {
+        lane_summary_line("CI", data, &visible_runs, now)
+    } else {
+        summary_line("CI", data, now)
+    }));
     if let Some(note) = &data.ci_note {
         rows.push(PanelRow::plain(Line::segs(vec![seg(
             hue(Hue::Amber),
@@ -98,8 +158,7 @@ fn list(ctx: &SectionCtx) -> Vec<PanelRow> {
     // a `Row` hit (the summary/job rows don't), so the enumerate index lines
     // up with `ui.cursor` and with `display_runs` — which the dispatch also
     // resolves through.
-    let display = display_runs(data);
-    for (i, r) in display.iter().enumerate() {
+    for (i, r) in visible_runs.iter().enumerate() {
         let dur = r
             .duration_secs(now)
             .map(fmt_secs)
@@ -118,7 +177,7 @@ fn list(ctx: &SectionCtx) -> Vec<PanelRow> {
     }
     // Deep (Half): expand the cursor run's jobs.
     if ctx.deep()
-        && let Some(latest) = display.get(ctx.ui.cursor)
+        && let Some(latest) = visible_runs.get(ctx.ui.cursor)
     {
         for j in &latest.jobs {
             rows.push(PanelRow::plain(Line::segs(vec![
@@ -151,23 +210,31 @@ fn ci_hint_row() -> PanelRow {
 fn full(ctx: &SectionCtx) -> Vec<PanelRow> {
     let data = &ctx.model.panel;
     let now = thegn_core::util::now();
-    if data.ci_runs.is_empty() {
+    let display = display_runs_for_lane(data, ctx.pipeline_lane.as_deref());
+    if display.is_empty() {
         return vec![
             PanelRow::plain(Line::segs(vec![seg(d(), "CI RUNS")])),
             PanelRow::plain(Line::segs(vec![seg(
                 g(),
-                display_cell(data.ci_note.as_deref().unwrap_or("no CI runs")),
+                display_cell(if ctx.pipeline_lane.is_some() {
+                    "no CI runs for this lane"
+                } else {
+                    data.ci_note.as_deref().unwrap_or("no CI runs")
+                }),
             )])),
         ];
     }
-    let mut rows = vec![PanelRow::plain(summary_line("CI RUNS ", data, now))];
+    let mut rows = vec![PanelRow::plain(if ctx.pipeline_lane.is_some() {
+        lane_summary_line("CI RUNS", data, &display, now)
+    } else {
+        summary_line("CI RUNS", data, now)
+    })];
     if let Some(note) = &data.ci_note {
         rows.push(PanelRow::plain(Line::segs(vec![seg(
             hue(Hue::Amber),
             format!("⚠ {}", display_cell(note)),
         )])));
     }
-    let display = display_runs(data);
     let list_w = 45_usize.min(ctx.cols / 2);
     let list: Vec<(Vec<Seg>, Option<usize>)> = display
         .iter()
@@ -303,6 +370,7 @@ mod tests {
                 ..Default::default()
             };
             let rows = content(&SectionCtx {
+                pipeline_lane: None,
                 model: &model,
                 ui: &ui,
                 cols,
@@ -327,5 +395,33 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn summary_marks_cancelled_and_skipped_runs() {
+        let data = crate::panel::PanelData {
+            ci_runs: vec![
+                CiRun {
+                    name: "cancelled workflow".into(),
+                    state: CiState::Cancelled,
+                    ..Default::default()
+                },
+                CiRun {
+                    name: "skipped workflow".into(),
+                    state: CiState::Skipped,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let line = summary_line("CI", &data, 0);
+        let rendered = match line {
+            Line::Split { l, .. } => l
+                .iter()
+                .map(|segment| segment.text.as_str())
+                .collect::<String>(),
+            _ => String::new(),
+        };
+        assert_eq!(rendered, "CI 2⊘");
     }
 }

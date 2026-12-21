@@ -1,5 +1,5 @@
 //! Keyboard pane-geometry ops — resize and swap — kept out of the run-loop
-//! god-file. Both are thin routers over the pure [`crate::center`] tree
+//! god-file. Both are thin routers over the pure `crate::center` tree
 //! mutations: they resolve the focused pane's target from the session owner
 //! (today the in-loop [`Session`]; via a `SessionHandle` once
 //! `add-runtime-session-split` lands, they become `apply_layout` mutations with

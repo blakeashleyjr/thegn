@@ -47,7 +47,8 @@ impl HostId {
             || s.strip_prefix("host:").is_some_and(|r| !r.is_empty())
             || s.strip_prefix("anon-ssh:").is_some_and(|r| !r.is_empty())
             || s.strip_prefix("cloud:")
-                .is_some_and(|r| r.contains('/') && !r.starts_with('/'));
+                .and_then(|r| r.split_once('/'))
+                .is_some_and(|(provider, template)| !provider.is_empty() && !template.is_empty());
         ok.then(|| HostId(s.to_string()))
     }
     /// The `[host.<name>]` config name, when this is a named host.
@@ -597,7 +598,15 @@ mod tests {
 
     #[test]
     fn host_id_rejects_junk() {
-        for junk in ["", "host:", "anon-ssh:", "cloud:", "cloud:/x", "wat:x"] {
+        for junk in [
+            "",
+            "host:",
+            "anon-ssh:",
+            "cloud:",
+            "cloud:/x",
+            "cloud:p/",
+            "wat:x",
+        ] {
             assert_eq!(HostId::parse(junk), None, "{junk:?}");
         }
     }

@@ -4,7 +4,7 @@
 //! opened in the inline preview, and drains two channels — text lines for the
 //! `FilePreview` pane (the plain-text route plus CSV tables, Jupyter cells,
 //! PDF-extracted text, and Mermaid source) and, on a graphics-capable terminal,
-//! a decoded raster ([`crate::rasterize::Raster`]) that [`crate::preview_gfx`]
+//! a decoded raster ([`crate::rasterize::Raster`]) that `crate::preview_gfx`
 //! draws over the panel via the kitty path. Every fetch runs on the bounded preview supervisor
 //! worker and pulses the waker; nothing here touches the loop or the AI layer.
 
@@ -39,14 +39,13 @@ pub(crate) const PREVIEW_MAX_TOTAL_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum prefix retained for a binary hex preview.
 const HEX_PREVIEW_BYTES: usize = 4096;
 const UNCONTAINED_MARKER: &str = "(renderer ran uncontained)";
-const CONTAINMENT_UNAVAILABLE_NOTE: &str = "(containment unavailable)";
 
 /// Read a file off the loop for the inline Files preview and route it by
 /// content type, sending text lines (always) and — when `kitty` and the route
 /// is graphical — a decoded raster. `rel` tags both results so a fast
 /// esc/reopen drops strays. Pulses the waker on delivery.
 ///
-/// Jobs go through the process-wide [`crate::preview_jobs`] supervisor: one
+/// Jobs go through the process-wide `crate::preview_jobs` supervisor: one
 /// active job plus the latest pending one; a newer fetch cancels the active
 /// job's renderers and replaces the pending one, and a superseded job can never
 /// deliver.
@@ -139,10 +138,11 @@ fn route_and_render(
         PreviewRoute::Text => (read_text(abs), None),
         PreviewRoute::Csv => (
             read_capped(abs).map(|s| {
-                crate::preview_render::csv_lines(&CsvTable::parse(abs, &s))
-                    .into_iter()
-                    .map(|line| bounded_line(&line))
-                    .collect()
+                cap_total_bytes(
+                    crate::preview_render::csv_lines(&CsvTable::parse(abs, &s))
+                        .into_iter()
+                        .map(|line| bounded_line(&line)),
+                )
             }),
             None,
         ),
@@ -165,44 +165,52 @@ fn route_and_render(
                 crate::rasterize::mermaid_with_status(abs, cancel)
                     .map(|rendered| (rendered.raster, rendered.uncontained))
             },
-            |reason| {
-                mermaid_source_fallback(
-                    abs,
-                    reason.is_some_and(|reason| {
-                        reason == crate::rasterize::RendererRefusal::ContainmentUnavailable.note()
-                    }) || (!kitty
-                        && matches!(
-                            crate::rasterize::containment_policy(
-                                std::env::consts::OS == "linux",
-                                false
-                            ),
-                            crate::rasterize::Policy::Refuse
-                        )),
-                )
-            },
+            |reason| mermaid_source_fallback(abs, reason),
         ),
-        PreviewRoute::Pdf => graphical(
-            abs,
-            kitty,
-            || {
-                crate::rasterize::pdf_page1_with_status(abs, cancel)
+        PreviewRoute::Pdf => {
+            let preview_probe =
+                std::cell::RefCell::new(crate::rasterize::PreviewProbeState::default());
+            graphical(
+                abs,
+                kitty,
+                || {
+                    crate::rasterize::pdf_page1_with_status_for_preview(
+                        abs,
+                        cancel,
+                        &mut preview_probe.borrow_mut(),
+                    )
                     .map(|rendered| (rendered.raster, rendered.uncontained))
-            },
-            |_| {
-                // Fallback: extracted text, or a truthful note on why there is none.
-                Ok(match crate::rasterize::pdf_text_with_status(abs, cancel) {
-                    Ok(rendered) => {
-                        let mut lines = bounded_lines(&rendered.text);
-                        if rendered.uncontained {
-                            lines.truncate(PREVIEW_MAX_LINES.saturating_sub(1));
-                            lines.push(UNCONTAINED_MARKER.to_string());
+                },
+                |reason| {
+                    // Fallback: extracted text, or a truthful note on why there is none.
+                    Ok(match crate::rasterize::pdf_text_with_status_for_preview(
+                        abs,
+                        cancel,
+                        &mut preview_probe.borrow_mut(),
+                    ) {
+                        Ok(rendered) => {
+                            let mut lines = bounded_lines(&rendered.text);
+                            if let Some(reason) = reason {
+                                lines.truncate(PREVIEW_MAX_LINES.saturating_sub(1));
+                                lines.push(bounded_line(&format!(
+                                    "(PDF graphics renderer unavailable: {})",
+                                    thegn_core::msg::terminal_safe(reason)
+                                )));
+                            }
+                            if rendered.uncontained {
+                                lines.truncate(PREVIEW_MAX_LINES.saturating_sub(1));
+                                lines.push(UNCONTAINED_MARKER.to_string());
+                            }
+                            lines
                         }
-                        lines
-                    }
-                    Err(why) => vec![bounded_line(&format!("(PDF — {why})"))],
-                })
-            },
-        ),
+                        Err(why) => vec![bounded_line(&format!(
+                            "(PDF — {why}; graphics renderer: {})",
+                            thegn_core::msg::terminal_safe(reason.unwrap_or("not attempted"))
+                        ))],
+                    })
+                },
+            )
+        }
         PreviewRoute::Archive => (read_archive_listing(abs, cancel), None),
         PreviewRoute::Docx => (read_docx_text(abs, cancel), None),
         PreviewRoute::Unknown => (read_hex_preview(abs), None),
@@ -240,12 +248,15 @@ fn graphical(
 
 fn mermaid_source_fallback(
     abs: &std::path::Path,
-    renderer_refused: bool,
+    renderer_failure: Option<&str>,
 ) -> Result<Vec<String>, String> {
     let mut lines = read_text(abs)?;
-    if renderer_refused {
+    if let Some(reason) = renderer_failure {
         lines.truncate(PREVIEW_MAX_LINES.saturating_sub(1));
-        lines.push(CONTAINMENT_UNAVAILABLE_NOTE.to_string());
+        lines.push(bounded_line(&format!(
+            "(Mermaid renderer unavailable: {})",
+            thegn_core::msg::terminal_safe(reason)
+        )));
     }
     Ok(lines)
 }
@@ -551,7 +562,10 @@ pub fn prepare_preview(bytes: &[u8]) -> Result<Vec<String>, String> {
     let mut lines = bounded_lines(&text);
     // A trailing newline splits into a spurious empty final element — drop it,
     // but keep a single empty line for a genuinely empty file.
-    if text.ends_with('\n') && lines.last().is_some_and(|l| l.is_empty()) {
+    if text.ends_with('\n')
+        && lines.len() < PREVIEW_MAX_LINES
+        && lines.last().is_some_and(|l| l.is_empty())
+    {
         lines.pop();
     }
     if lines.is_empty() {
@@ -560,13 +574,68 @@ pub fn prepare_preview(bytes: &[u8]) -> Result<Vec<String>, String> {
     Ok(lines)
 }
 
+/// Retain already line-bounded rendered lines under the shared line-count and
+/// total rendered-byte limits. Rendering can amplify input (a wide CSV pads
+/// every row to every column's width), so the input-size cap alone does not
+/// bound the result. When a limit cuts lines off, the last retained line is the
+/// truncation marker.
+fn cap_total_bytes(lines: impl IntoIterator<Item = String>) -> Vec<String> {
+    let marker = crate::caps::active_glyphs().ellipsis;
+    let mut out: Vec<String> = Vec::new();
+    let mut retained = 0usize;
+    for line in lines {
+        let fits_bytes = retained.saturating_add(line.len()) <= PREVIEW_MAX_TOTAL_BYTES;
+        if out.len() == PREVIEW_MAX_LINES || !fits_bytes {
+            // Make room for the marker within both caps.
+            while out.len() >= PREVIEW_MAX_LINES
+                || retained.saturating_add(marker.len()) > PREVIEW_MAX_TOTAL_BYTES
+            {
+                match out.pop() {
+                    Some(dropped) => retained -= dropped.len(),
+                    None => break,
+                }
+            }
+            out.push(marker.to_string());
+            break;
+        }
+        retained += line.len();
+        out.push(line);
+    }
+    out
+}
+
 /// Split text lazily under the shared line-count, rendered-line, and total
 /// rendered-byte limits.
 pub(crate) fn bounded_lines(text: &str) -> Vec<String> {
-    let mut lines = Vec::new();
-    let mut retained_bytes = 0;
-    for line in text.split('\n') {
+    let mut lines: Vec<String> = Vec::new();
+    let mut retained_bytes = 0_usize;
+    let mut split = text.split('\n').peekable();
+    while let Some(line) = split.next() {
         if lines.len() == PREVIEW_MAX_LINES {
+            // Only the empty tail after a final newline may be dropped
+            // silently; any other remaining line is cut-off content.
+            let only_trailing_newline = line.is_empty() && split.peek().is_none();
+            if !only_trailing_newline {
+                let marker = crate::caps::active_glyphs().ellipsis;
+                if let Some(last) = lines.pop() {
+                    retained_bytes -= last.len();
+                }
+                while retained_bytes.saturating_add(marker.len()) > PREVIEW_MAX_TOTAL_BYTES {
+                    let excess = retained_bytes + marker.len() - PREVIEW_MAX_TOTAL_BYTES;
+                    let Some(index) = lines.iter().rposition(|line| !line.is_empty()) else {
+                        break;
+                    };
+                    let last = &mut lines[index];
+                    let target = last.len().saturating_sub(excess);
+                    let boundary = (0..=target)
+                        .rev()
+                        .find(|index| last.is_char_boundary(*index))
+                        .unwrap_or(0);
+                    retained_bytes -= last.len() - boundary;
+                    last.truncate(boundary);
+                }
+                lines.push(marker.to_string());
+            }
             break;
         }
 
@@ -706,6 +775,38 @@ mod tests {
     }
 
     #[test]
+    fn files_preview_routes_docx_archive_and_unknown_binary_fixtures() {
+        let dir = tempfile::tempdir().unwrap();
+        let docx = dir.path().join("guide.docx");
+        std::fs::write(&docx, docx_fixture(DOC_XML.as_bytes(), 0, 0)).unwrap();
+        let (text, raster) = route_and_render(&docx, false, &no_cancel());
+        assert!(raster.is_none());
+        assert_eq!(
+            text.unwrap()
+                .get(2..4)
+                .unwrap_or(&[])
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["First para", "Second & last"]
+        );
+
+        let archive = dir.path().join("bundle.zip");
+        std::fs::write(&archive, zip_fixture("inside/readme.txt")).unwrap();
+        let (text, raster) = route_and_render(&archive, false, &no_cancel());
+        assert!(raster.is_none());
+        let lines = text.unwrap();
+        assert_eq!(lines[0], "zip archive, 1 entries");
+        assert!(lines[2].contains("inside/readme.txt"), "{lines:?}");
+
+        let unknown = dir.path().join("opaque.bin");
+        std::fs::write(&unknown, b"\0unknown binary").unwrap();
+        let (text, raster) = route_and_render(&unknown, false, &no_cancel());
+        assert!(raster.is_none());
+        assert!(text.unwrap()[0].starts_with("binary file: first 15 bytes shown as hex"));
+    }
+
+    #[test]
     fn text_route_with_late_nul_falls_back_to_hex() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("notes.txt");
@@ -756,6 +857,84 @@ mod tests {
     }
 
     #[test]
+    fn bounded_lines_marks_line_cap_truncation() {
+        let lines = bounded_lines(&"x\n".repeat(PREVIEW_MAX_LINES + 10));
+        assert_eq!(lines.len(), PREVIEW_MAX_LINES);
+        assert_eq!(
+            lines.last().map(String::as_str),
+            Some(crate::caps::active_glyphs().ellipsis),
+            "content past the line cap must not be dropped silently"
+        );
+    }
+
+    #[test]
+    fn bounded_lines_exactly_at_line_cap_with_trailing_newline_is_not_truncated() {
+        let lines = prepare_preview("x\n".repeat(PREVIEW_MAX_LINES).as_bytes()).unwrap();
+        assert_eq!(lines.len(), PREVIEW_MAX_LINES);
+        assert!(lines.iter().all(|line| line == "x"));
+    }
+
+    #[test]
+    fn prepare_preview_keeps_real_blank_line_at_exact_line_cap() {
+        let mut text = "x\n".repeat(PREVIEW_MAX_LINES - 1);
+        text.push('\n');
+
+        let lines = prepare_preview(text.as_bytes()).unwrap();
+
+        assert_eq!(lines.len(), PREVIEW_MAX_LINES);
+        assert_eq!(lines.last(), Some(&String::new()));
+    }
+
+    #[test]
+    fn bounded_lines_reserves_marker_when_line_and_byte_caps_are_reached() {
+        let full_line = "\t".repeat(1024);
+        let full_lines = std::iter::repeat_n(full_line.as_str(), 1024)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut input = format!("{full_lines}\n");
+        input.push_str(&"\n".repeat(48_976));
+        input.push_str("after caps\n");
+
+        let lines = bounded_lines(&input);
+        let total_bytes: usize = lines.iter().map(String::len).sum();
+
+        assert_eq!(lines.len(), PREVIEW_MAX_LINES);
+        assert!(total_bytes <= PREVIEW_MAX_TOTAL_BYTES);
+        assert_eq!(
+            lines.last().map(String::as_str),
+            Some(crate::caps::active_glyphs().ellipsis)
+        );
+    }
+
+    #[test]
+    fn wide_csv_rendering_obeys_total_byte_cap() {
+        // A 2 MiB-capped input still amplifies when rendered: every short row
+        // is padded to every (40-char) column, so ~10k rows of bare commas
+        // would render ~40 MB without a total cap.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wide.csv");
+        let cols = 200;
+        let mut csv = vec!["x".repeat(40); cols].join(",");
+        csv.push('\n');
+        let blank_row = format!("{}\n", ",".repeat(cols - 1));
+        csv.push_str(&blank_row.repeat(9_999));
+        assert!(csv.len() < 2 * 1024 * 1024);
+        std::fs::write(&path, csv).unwrap();
+
+        let (text, raster) =
+            route_and_render(&path, false, &std::sync::atomic::AtomicBool::new(false));
+        assert!(raster.is_none());
+        let lines = text.unwrap();
+        let total: usize = lines.iter().map(String::len).sum();
+        assert!(total <= PREVIEW_MAX_TOTAL_BYTES, "retained {total} bytes");
+        assert!(lines.len() <= PREVIEW_MAX_LINES);
+        assert_eq!(
+            lines.last().map(String::as_str),
+            Some(crate::caps::active_glyphs().ellipsis)
+        );
+    }
+
+    #[test]
     fn mermaid_source_fallback_obeys_shared_line_cap() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("many-lines.mmd");
@@ -779,11 +958,11 @@ mod tests {
         let path = dir.path().join("many-lines.mmd");
         std::fs::write(&path, "x\n".repeat(60_000)).unwrap();
 
-        let lines = mermaid_source_fallback(&path, true).unwrap();
+        let lines = mermaid_source_fallback(&path, Some("containment unavailable")).unwrap();
         assert!(lines.len() <= PREVIEW_MAX_LINES);
         assert_eq!(
             lines.last(),
-            Some(&CONTAINMENT_UNAVAILABLE_NOTE.to_string())
+            Some(&"(Mermaid renderer unavailable: containment unavailable)".to_string())
         );
     }
 
@@ -810,27 +989,17 @@ mod tests {
     }
 
     #[test]
-    fn mermaid_linux_source_fallback_explains_containment_refusal() {
+    fn mermaid_source_fallback_reports_only_an_actual_renderer_failure() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("diagram.mmd");
         std::fs::write(&path, "graph TD\n  A-->B\n").unwrap();
 
-        let lines = mermaid_source_fallback(
-            &path,
-            matches!(
-                crate::rasterize::containment_policy(std::env::consts::OS == "linux", false),
-                crate::rasterize::Policy::Refuse
-            ),
-        )
-        .unwrap();
-        let policy = crate::rasterize::containment_policy(std::env::consts::OS == "linux", false);
+        let lines = mermaid_source_fallback(&path, None).unwrap();
+        assert_eq!(lines.last().map(String::as_str), Some("  A-->B"));
+        let refused = mermaid_source_fallback(&path, Some("containment unavailable")).unwrap();
         assert_eq!(
-            lines.last().map(String::as_str),
-            if matches!(policy, crate::rasterize::Policy::Refuse) {
-                Some(CONTAINMENT_UNAVAILABLE_NOTE)
-            } else {
-                Some("  A-->B")
-            }
+            refused.last().map(String::as_str),
+            Some("(Mermaid renderer unavailable: containment unavailable)")
         );
     }
 

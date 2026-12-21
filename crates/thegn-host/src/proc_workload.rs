@@ -205,7 +205,7 @@ fn render_workloads() -> Vec<serde_json::Value> {
                         start_time: 1_000 + i as u64,
                         start_ticks: None,
                         name: format!("fixture-{i:03}-世-e\u{301}-worker"),
-                        cpu_pct: (i % 101) as f32,
+                        cpu_pct: Some((i % 101) as f32),
                         rss_bytes: (i as u64 + 1) * 1_048_576,
                         run_secs: i as u64,
                         owner: thegn_metrics::ProcOwner::Other,
@@ -239,7 +239,7 @@ fn render_workloads() -> Vec<serde_json::Value> {
             let mut changed = Vec::with_capacity(50);
             let mut changed_counts = Vec::with_capacity(50);
             for tick in 0..50 {
-                model.procs.procs[0].cpu_pct = tick as f32;
+                model.procs.procs[0].cpu_pct = Some(tick as f32);
                 model.procs.procs[0].rss_bytes += 1_048_576;
                 adapter::published(&mut model);
                 let (nanos, counts) = crate::proc_workload_alloc::measure(|| {

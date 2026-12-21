@@ -2,8 +2,9 @@
 //! overlay. Sampled on the host's refresh-ticker thread (never the event loop)
 //! and handed over as a [`StatsSnapshot`].
 //!
-//! Linux reads base CPU/memory/network values directly, with `sysinfo` retained
-//! for targeted process accounting and the remaining system data. Other
+//! Linux reads base CPU/memory/network values directly and uses the shared
+//! policy collector for CPU frequency, with `sysinfo` retained for targeted
+//! process accounting and the remaining system data. Other
 //! platforms use `sysinfo` for CPU/mem/swap/net/disk and components, plus two
 //! things sysinfo does not cover:
 //! - **GPU** — Linux sysfs (`/sys/class/drm`) + `nvidia-smi`; `None` elsewhere.
@@ -24,7 +25,6 @@ mod base_temp;
 mod battery;
 pub mod collect;
 mod coverage;
-mod cpu_freq;
 mod disk_aggregate;
 mod gpu;
 mod gpu_exec;
@@ -81,7 +81,9 @@ pub struct StatsSnapshot {
     /// Per-core utilization 0–100, in core order. Empty until the first delta
     /// is available.
     pub cpu_cores: Vec<u8>,
-    /// Mean CPU frequency in MHz across cores.
+    /// Mean CPU frequency in MHz across cores. The lightweight `StatsSampler`
+    /// leaves this absent; monitor frequency is available through shared
+    /// collectors where supported.
     pub cpu_freq_mhz: Option<u64>,
     /// CPU/package temperature in °C (the hottest CPU-ish sensor).
     pub cpu_temp_c: Option<f32>,
@@ -186,7 +188,8 @@ impl StatsSnapshot {
     }
 
     /// Total CPU of all registered children (per-core sum, so it can exceed 100).
-    pub fn children_cpu_pct(&self) -> f32 {
+    /// `None` while any group's CPU delta is still priming.
+    pub fn children_cpu_pct(&self) -> Option<f32> {
         self.children.iter().map(|g| g.cpu_pct).sum()
     }
 
@@ -215,8 +218,9 @@ pub struct ChildGroup {
     pub count: usize,
     pub rss_bytes: u64,
     /// Per-core sum across the group, unclamped (same convention as
-    /// [`StatsSnapshot::self_cpu_pct`]).
-    pub cpu_pct: f32,
+    /// [`StatsSnapshot::self_cpu_pct`]). `None` until the CPU delta is primed
+    /// (the first sample after the tracked set changes or metrics re-enable).
+    pub cpu_pct: Option<f32>,
 }
 
 /// A mounted disk's snapshot. `read_bps`/`write_bps` are bytes/sec over the
@@ -246,16 +250,23 @@ pub enum DiskKind {
 /// not-yet-created worktrees dir still reports its parent fs. `None` on a
 /// non-unix target or `statvfs` error.
 #[cfg(unix)]
-// The statvfs widenings below are identity conversions on 64-bit Linux
-// (fsblkcnt_t/c_ulong are u64 there) but real u32→u64 widenings on macOS —
-// clippy only sees the native target, so it calls them useless.
-#[allow(clippy::useless_conversion)]
 pub fn disk_space(path: &std::path::Path) -> Option<(u64, u64, u8)> {
     let mut p = path;
     while !p.exists() {
         p = p.parent()?;
     }
-    let st = nix::sys::statvfs::statvfs(p).ok()?;
+    statvfs_space(p)
+}
+
+/// [`disk_space`] for exactly `path`, without the ancestor walk: a path that
+/// cannot be stat'ed is `None` rather than its parent filesystem's capacity.
+#[cfg(unix)]
+// The statvfs widenings below are identity conversions on 64-bit Linux
+// (fsblkcnt_t/c_ulong are u64 there) but real u32→u64 widenings on macOS —
+// clippy only sees the native target, so it calls them useless.
+#[allow(clippy::useless_conversion)]
+pub(crate) fn statvfs_space(path: &std::path::Path) -> Option<(u64, u64, u8)> {
+    let st = nix::sys::statvfs::statvfs(path).ok()?;
     // Widen everything to u64 up front: `fsblkcnt_t` is u32 on macOS (u64 on
     // Linux) while `f_frsize` is c_ulong, so the field types only agree on
     // 64-bit Linux. `Into` is an identity there and lossless on macOS —

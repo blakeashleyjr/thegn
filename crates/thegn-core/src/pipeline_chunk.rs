@@ -66,7 +66,11 @@ impl std::error::Error for ParseError {}
 /// `[a, b]` list on the key line (a bare scalar — `after: chunk-1` — is read
 /// as that one item). Unknown keys are ignored, along with any `- item` lines
 /// they carry (forward compatibility: the architect may annotate chunks with
-/// keys thegn does not know yet). A file with no opening `---` parses as an
+/// keys thegn does not know yet). A line whose first non-whitespace character
+/// is `#` is a comment and does not end a block list. A trailing comment is
+/// supported after a closed inline list, such as `files: [src/a.rs] # core`;
+/// `#` remains literal in block items and scalar values. A file with no opening
+/// `---` parses as an
 /// all-empty [`ChunkScope`] — never an error, because the gate is opt-in.
 ///
 /// Errors (each naming the line):
@@ -109,7 +113,10 @@ pub fn parse_frontmatter(md: &str) -> Result<ChunkScope, ParseError> {
         if trimmed == "---" {
             return Ok(scope);
         }
-        if trimmed.is_empty() {
+        // Blank lines and `#` comment lines are skipped without ending the
+        // current block list: a comment between `files:` and its items must
+        // not silently drop the items (and with them the whole gate).
+        if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
         // A list item: `- item` (any indentation). It belongs to the key
@@ -144,7 +151,7 @@ pub fn parse_frontmatter(md: &str) -> Result<ChunkScope, ParseError> {
             continue;
         };
         let key = key.trim();
-        let value = value.trim();
+        let value = strip_inline_list_comment(value);
         current = match key {
             "files" => Some(Key::Files),
             "overlaps" => Some(Key::Overlaps),
@@ -229,6 +236,21 @@ pub fn parse_frontmatter(md: &str) -> Result<ChunkScope, ParseError> {
         line: 1,
         message: "frontmatter block opens with `---` but is never closed".to_string(),
     })
+}
+
+/// Drop a trailing comment only after the closing bracket of an inline list.
+/// Elsewhere `#` remains literal because valid path and scalar values can
+/// contain it, including after whitespace.
+fn strip_inline_list_comment(value: &str) -> &str {
+    let Some(close) = value.rfind(']') else {
+        return value.trim();
+    };
+    let suffix = value[close + 1..].trim_start();
+    if suffix.starts_with('#') {
+        value[..=close].trim()
+    } else {
+        value.trim()
+    }
 }
 
 const MAX_PATTERNS: usize = 64;
@@ -555,28 +577,51 @@ pub struct AfterIndex {
     pub ambiguous: BTreeMap<String, Vec<(i64, String)>>,
 }
 
-/// Resolve `after:` names against candidates already restricted to one stage.
-/// Newest means highest roster row id. Empty and non-UTF-8 stems are ignored.
+/// Resolve `after:` references against candidates already restricted to one
+/// stage. Canonical chunk paths are identities; a basename is accepted only
+/// when it names one distinct path. Newest means highest roster row id for a
+/// path. Empty and non-UTF-8 stems and non-canonical paths are ignored.
 pub fn after_index(candidates: &[AfterCandidate]) -> AfterIndex {
-    let mut by_name: HashMap<String, Vec<&AfterCandidate>> = HashMap::new();
+    let mut by_path: BTreeMap<String, Vec<&AfterCandidate>> = BTreeMap::new();
     for candidate in candidates {
-        let Some(name) = std::path::Path::new(&candidate.path)
+        let Some(path) = canonical_repo_relative_path(&candidate.path) else {
+            continue;
+        };
+        by_path.entry(path).or_default().push(candidate);
+    }
+
+    let mut by_name: HashMap<String, Vec<&AfterCandidate>> = HashMap::new();
+    let mut index = AfterIndex::default();
+    for (path, attempts) in by_path {
+        let Some(governing) = attempts.iter().max_by_key(|attempt| attempt.row) else {
+            continue;
+        };
+        index
+            .governing
+            .insert(path.clone(), (governing.row, governing.status));
+        if matches!(
+            governing.status,
+            crate::issue::AgentDispatchStatus::Done
+                | crate::issue::AgentDispatchStatus::Merged
+                | crate::issue::AgentDispatchStatus::Landed
+        ) {
+            index.done.insert(path);
+        }
+        let Some(name) = std::path::Path::new(&governing.path)
             .file_stem()
             .and_then(|stem| stem.to_str())
             .filter(|name| !name.is_empty())
         else {
             continue;
         };
-        by_name.entry(name.to_string()).or_default().push(candidate);
+        by_name
+            .entry(name.to_string())
+            .or_default()
+            .push(*governing);
     }
 
-    let mut index = AfterIndex::default();
     for (name, attempts) in by_name {
-        let mut paths = HashSet::new();
-        for attempt in &attempts {
-            paths.insert(attempt.path.as_str());
-        }
-        if paths.len() > 1 {
+        if attempts.len() > 1 {
             let mut rows: Vec<_> = attempts
                 .iter()
                 .map(|attempt| (attempt.row, attempt.path.clone()))
@@ -585,10 +630,11 @@ pub fn after_index(candidates: &[AfterCandidate]) -> AfterIndex {
             index.ambiguous.insert(name, rows);
             continue;
         }
-        if let Some(governing) = attempts.iter().max_by_key(|attempt| attempt.row) {
-            index
-                .governing
-                .insert(name.clone(), (governing.row, governing.status));
+        if let Some(governing) = attempts.first() {
+            index.governing.insert(
+                name.clone(),
+                (governing.row, governing.status),
+            );
             if matches!(
                 governing.status,
                 crate::issue::AgentDispatchStatus::Done
@@ -806,6 +852,45 @@ mod tests {
     fn unsupported_colon_in_a_file_path_is_rejected() {
         let md = "---\nfiles:\n  - crates/_a:b.rs\n---\n";
         assert!(parse_frontmatter(md).is_err());
+    }
+
+    #[test]
+    fn comments_neither_end_a_block_list_nor_leak_into_paths() {
+        // A comment line inside the block used to end it, so the items after
+        // it were dropped and the chunk silently opted out of the gate.
+        let md = "---\nfiles:\n  # core\n  - src/a.rs\n  # note: tests\n  - tests/a.rs\nafter: [chunk-1] # first\noverlaps: [chunk-2] # legacy\n---\n";
+        let scope = parse_frontmatter(md).unwrap();
+        assert_eq!(scope.files, s(&["src/a.rs", "tests/a.rs"]));
+        assert_eq!(scope.after, s(&["chunk-1"]));
+        assert_eq!(scope.overlaps, s(&["chunk-2"]));
+        // And the parsed scope really collides with a sibling owning src/a.rs.
+        assert!(matches!(
+            verdict(&scope, &[active(1, "chunk-9", &["src/a.rs"])], &done(&[])),
+            ScopeVerdict::Conflict { .. }
+        ));
+        // A `#` inside a word is not a comment.
+        assert_eq!(
+            parse_frontmatter("---\nafter: [issue#12]\n---\n")
+                .unwrap()
+                .after,
+            s(&["issue#12"])
+        );
+    }
+
+    #[test]
+    fn literal_hash_paths_survive_both_frontmatter_list_forms_and_collide() {
+        let block = parse_frontmatter("---\nfiles:\n  - docs/Release #1.md\n---\n").unwrap();
+        let inline = parse_frontmatter("---\nfiles: [docs/Release #1.md]\n---\n").unwrap();
+        assert_eq!(block.files, s(&["docs/Release #1.md"]));
+        assert_eq!(inline.files, s(&["docs/Release #1.md"]));
+        assert!(matches!(
+            verdict(
+                &block,
+                &[active(1, "chunk-9", &["docs/Release #1.md"])],
+                &done(&[])
+            ),
+            ScopeVerdict::Conflict { .. }
+        ));
     }
 
     #[test]
@@ -1192,6 +1277,41 @@ mod tests {
                 (12, "code/a/chunk-1.md".into()),
                 (15, "code/b/chunk-1.md".into()),
             ])
+        );
+    }
+
+    #[test]
+    fn after_index_keeps_exact_path_and_extension_identities_distinct() {
+        let candidates = [
+            AfterCandidate {
+                row: 21,
+                path: "code/a/chunk-1.md".into(),
+                status: crate::issue::AgentDispatchStatus::Done,
+            },
+            AfterCandidate {
+                row: 22,
+                path: "review/a/chunk-1.rs".into(),
+                status: crate::issue::AgentDispatchStatus::Failed,
+            },
+        ];
+
+        let index = after_index(&candidates);
+
+        assert!(index.done.contains("code/a/chunk-1.md"));
+        assert!(!index.done.contains("review/a/chunk-1.rs"));
+        assert_eq!(
+            index.governing.get("code/a/chunk-1.md"),
+            Some(&(21, crate::issue::AgentDispatchStatus::Done))
+        );
+        assert_eq!(
+            index.governing.get("review/a/chunk-1.rs"),
+            Some(&(22, crate::issue::AgentDispatchStatus::Failed))
+        );
+        assert!(index.ambiguous.contains_key("chunk-1"));
+        assert!(after_unmet(&s(&["code/a/chunk-1.md"]), &index.done).is_empty());
+        assert_eq!(
+            after_unmet(&s(&["review/a/chunk-1.rs"]), &index.done),
+            s(&["review/a/chunk-1.rs"])
         );
     }
 

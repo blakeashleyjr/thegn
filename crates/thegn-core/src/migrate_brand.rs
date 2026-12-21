@@ -121,7 +121,7 @@ impl MigrationReport {
 pub(crate) fn plan_root(old: &Path, new: &Path) -> RootAction {
     if new.exists() {
         RootAction::NewExists
-    } else if old.exists() {
+    } else if path_entry_exists(old) {
         RootAction::Migrate
     } else {
         RootAction::OldAbsent
@@ -136,11 +136,64 @@ pub(crate) fn migrate_root(old: &Path, new: &Path) -> std::io::Result<()> {
     match std::fs::rename(old, new) {
         Ok(()) => Ok(()),
         Err(e) => {
-            // Lost a benign race (another thegn process migrated first)?
-            if new.exists() {
+            // Lost a benign race (another thegn process migrated first)? Only
+            // when `old` is really gone: if `new` appeared but `old` is still
+            // here (e.g. ENOTEMPTY), nothing moved and the error stands.
+            if new.exists() && !path_entry_exists(old) {
                 return Ok(());
             }
             Err(e)
+        }
+    }
+}
+
+/// Check whether a directory entry exists without following a symlink.
+/// Errors other than `NotFound` count as present so callers fail closed.
+fn path_entry_exists(path: &Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => true,
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
+/// The "both exist" notice for a pair whose new path wins.
+fn both_exist_notice(old: &Path, new: &Path) -> String {
+    format!(
+        "both {} and {} exist — preferring the new path, old left untouched",
+        old.display(),
+        new.display()
+    )
+}
+
+/// Fold one `migrate_root` outcome into `report`. A failure caused by `new`
+/// appearing under us (old still present) is the "both exist" notice, not a
+/// move and not a hard warning.
+fn record_migrate_result(
+    report: &mut MigrationReport,
+    old: &Path,
+    new: &Path,
+    result: std::io::Result<()>,
+) {
+    match result {
+        Ok(()) => report.moved.push((old.to_path_buf(), new.to_path_buf())),
+        Err(_) if new.exists() && path_entry_exists(old) => {
+            report.notices.push(both_exist_notice(old, new));
+        }
+        Err(e) => {
+            // EXDEV (cross-filesystem): never recursive-copy — worktrees
+            // can be tens of GB. Tell the user the one-liner instead.
+            let hint = if e.raw_os_error() == Some(18) {
+                format!(
+                    " (cross-filesystem; migrate manually: mv {} {})",
+                    old.display(),
+                    new.display()
+                )
+            } else {
+                String::new()
+            };
+            report
+                .warnings
+                .push(format!("move {} failed: {e}{hint}", old.display()));
         }
     }
 }
@@ -203,6 +256,9 @@ fn rewrite_db_path_prefixes(db: &Path, old_root: &str, new_root: &str) -> Vec<St
     let _ = conn.busy_timeout(std::time::Duration::from_millis(250)); // best-effort: restore the busy timeout after the probe; failure doesn't affect the probe
     let old_prefix = format!("{old_root}/");
     let new_prefix = format!("{new_root}/");
+    // SQLite `substr` on TEXT counts characters, not bytes, so a home path with
+    // multi-byte characters needs the character count here.
+    let old_prefix_chars = old_prefix.chars().count() as i64;
     for (table, col) in PATH_COLUMNS {
         let exists: bool = conn
             .query_row(
@@ -221,8 +277,8 @@ fn rewrite_db_path_prefixes(db: &Path, old_root: &str, new_root: &str) -> Vec<St
             &sql,
             rusqlite::params![
                 new_prefix,
-                old_prefix.len() as i64,
-                old_prefix.len() as i64 + 1,
+                old_prefix_chars,
+                old_prefix_chars + 1,
                 old_prefix
             ],
         );
@@ -238,8 +294,10 @@ fn rewrite_db_path_prefixes(db: &Path, old_root: &str, new_root: &str) -> Vec<St
 fn worktree_main_repo(wt: &Path) -> Option<PathBuf> {
     let gitfile = std::fs::read_to_string(wt.join(".git")).ok()?;
     let gitdir = gitfile.strip_prefix("gitdir:")?.trim();
-    // …/<repo>/.git/worktrees/<id> → <repo>
-    let p = Path::new(gitdir);
+    // …/<repo>/.git/worktrees/<id> → <repo>. A relative gitdir
+    // (`worktree.useRelativePaths`) is relative to the worktree, not our cwd;
+    // joining an absolute gitdir leaves it unchanged.
+    let p = wt.join(gitdir);
     let id_dir = p.parent()?; // …/.git/worktrees
     if id_dir.file_name()? != "worktrees" {
         return None;
@@ -322,33 +380,13 @@ pub(crate) fn migrate_at(
         match plan_root(old, new) {
             RootAction::OldAbsent => {}
             RootAction::NewExists => {
-                if old.exists() {
-                    report.notices.push(format!(
-                        "both {} and {} exist — preferring the new path, old left untouched",
-                        old.display(),
-                        new.display()
-                    ));
+                if path_entry_exists(old) {
+                    report.notices.push(both_exist_notice(old, new));
                 }
             }
-            RootAction::Migrate => match migrate_root(old, new) {
-                Ok(()) => report.moved.push((old.clone(), new.clone())),
-                Err(e) => {
-                    // EXDEV (cross-filesystem): never recursive-copy — worktrees
-                    // can be tens of GB. Tell the user the one-liner instead.
-                    let hint = if e.raw_os_error() == Some(18) {
-                        format!(
-                            " (cross-filesystem; migrate manually: mv {} {})",
-                            old.display(),
-                            new.display()
-                        )
-                    } else {
-                        String::new()
-                    };
-                    report
-                        .warnings
-                        .push(format!("move {} failed: {e}{hint}", old.display()));
-                }
-            },
+            RootAction::Migrate => {
+                record_migrate_result(&mut report, old, new, migrate_root(old, new));
+            }
         }
     }
 
@@ -450,6 +488,67 @@ mod tests {
         assert!(!old.exists());
         // Old gone + new present (the race case) is Ok, not an error.
         migrate_root(&old, &new).unwrap();
+    }
+
+    #[test]
+    fn migrate_root_race_with_old_still_present_is_an_error() {
+        let t = tempfile::tempdir().unwrap();
+        let old = t.path().join("old");
+        let new = t.path().join("new");
+        touch(&old.join("f"));
+        // Another process created a non-empty `new` first: rename fails
+        // (ENOTEMPTY/EEXIST) and `old` was never moved.
+        touch(&new.join("g"));
+        assert!(migrate_root(&old, &new).is_err());
+        assert!(old.join("f").exists());
+    }
+
+    #[test]
+    fn lost_race_is_reported_as_both_exist_not_moved() {
+        let t = tempfile::tempdir().unwrap();
+        let home = t.path().join("home");
+        touch(&home.join(".superzej").join("worktrees").join("f"));
+        // Simulate the race: `plan_root` saw no `~/.thegn`, but it appears
+        // (non-empty) before the rename runs. Drive the race directly through
+        // `record_migrate_result`, the same path `migrate_at` takes.
+        let old = home.join(".superzej");
+        let new = home.join(".thegn");
+        assert_eq!(plan_root(&old, &new), RootAction::Migrate);
+        touch(&new.join("other"));
+        let mut report = MigrationReport::default();
+        record_migrate_result(&mut report, &old, &new, migrate_root(&old, &new));
+        assert!(report.moved.is_empty(), "nothing moved: {report:?}");
+        assert!(!report.migrated_anything());
+        assert_eq!(report.notices.len(), 1, "{report:?}");
+        assert!(report.notices[0].contains("both"), "{report:?}");
+        assert!(old.join("worktrees").join("f").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_old_symlink_after_planning_is_reported_not_moved() {
+        use std::os::unix::fs::symlink;
+
+        let t = tempfile::tempdir().unwrap();
+        let home = t.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let target = t.path().join("mounted");
+        std::fs::create_dir(&target).unwrap();
+        let old = home.join(".superzej");
+        let new = home.join(".thegn");
+        symlink(&target, &old).unwrap();
+
+        assert_eq!(plan_root(&old, &new), RootAction::Migrate);
+        std::fs::remove_dir(&target).unwrap();
+        touch(&new.join("other"));
+
+        let mut report = MigrationReport::default();
+        record_migrate_result(&mut report, &old, &new, migrate_root(&old, &new));
+        assert!(report.moved.is_empty(), "nothing moved: {report:?}");
+        assert!(!report.migrated_anything());
+        assert_eq!(report.notices.len(), 1, "{report:?}");
+        assert!(report.notices[0].contains("both"), "{report:?}");
+        assert!(std::fs::symlink_metadata(&old).is_ok());
     }
 
     #[test]
@@ -646,6 +745,72 @@ mod tests {
         assert!(
             repo.contains("code/repo") && !repo.contains(".thegn"),
             "non-app-home repo path untouched: {repo}"
+        );
+    }
+
+    #[test]
+    fn db_path_prefixes_rewritten_under_non_ascii_home() {
+        // SQLite `substr` counts characters, not bytes: a home path with
+        // multi-byte characters must still match its own prefix.
+        let t = tempfile::tempdir().unwrap();
+        let home = t.path().join("hømé-José");
+        let state = t.path().join("st");
+        let old_db = state.join("superzej/superzej.db");
+        std::fs::create_dir_all(old_db.parent().unwrap()).unwrap();
+        {
+            let conn = rusqlite::Connection::open(&old_db).unwrap();
+            conn.execute_batch("CREATE TABLE worktrees (worktree TEXT PRIMARY KEY);")
+                .unwrap();
+            let wt = home.join(".superzej/worktrees/repo/wt-a");
+            conn.execute(
+                "INSERT INTO worktrees (worktree) VALUES (?1)",
+                [wt.to_string_lossy()],
+            )
+            .unwrap();
+        }
+        touch(&home.join(".superzej/worktrees/repo/wt-a/marker"));
+
+        let report = migrate_at(&state, &t.path().join("cf"), &home, true);
+        assert!(report.migrated_anything(), "{:?}", report.warnings);
+
+        let conn = rusqlite::Connection::open(state.join("thegn/thegn.db")).unwrap();
+        let wt: String = conn
+            .query_row("SELECT worktree FROM worktrees", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            wt,
+            home.join(".thegn/worktrees/repo/wt-a")
+                .to_string_lossy()
+                .to_string()
+        );
+    }
+
+    #[test]
+    fn worktree_main_repo_resolves_relative_gitdir() {
+        // `worktree.useRelativePaths` writes a gitdir relative to the worktree;
+        // the main repo must resolve against the worktree, not the process cwd.
+        let t = tempfile::tempdir().unwrap();
+        let wt = t.path().join("hm/.thegn/worktrees/repo/wt-a");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(
+            wt.join(".git"),
+            "gitdir: ../../../../code/repo/.git/worktrees/wt-a\n",
+        )
+        .unwrap();
+        let main = worktree_main_repo(&wt).expect("main repo resolves");
+        assert!(main.is_absolute(), "{}", main.display());
+        assert_eq!(main, wt.join("../../../../code/repo"));
+
+        let main_repo = t.path().join("main-repo");
+        let absolute_gitdir = main_repo.join(".git/worktrees/wt-a");
+        std::fs::write(
+            wt.join(".git"),
+            format!("gitdir: {}\n", absolute_gitdir.display()),
+        )
+        .unwrap();
+        assert_eq!(
+            worktree_main_repo(&wt).as_deref(),
+            Some(main_repo.as_path())
         );
     }
 

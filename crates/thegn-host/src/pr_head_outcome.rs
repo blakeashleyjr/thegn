@@ -150,7 +150,7 @@ pub(crate) fn run_warning(
     match observe_outcome_with_reason(loc, admitted, remote_head, lease_current) {
         Ok(outcome) => outcome.and_then(|outcome| outcome_warning(number, outcome, cfg)),
         Err(error) => Some(format!(
-            "PR #{number}: thegn could not prove who moved the PR head ({error}); the row is held for a human"
+            "PR #{number}: thegn could not prove who moved the PR head ({error}); the completed attempt is recorded and the next refresh re-evaluates the row"
         )),
     }
 }
@@ -522,6 +522,31 @@ mod tests {
             run_warning(&loc, 7, &admitted, Some(&admitted), false, &cfg),
             None
         );
+    }
+
+    #[test]
+    fn run_warning_head_read_failure_matches_the_pending_refresh_status() {
+        let admitted = "a".repeat(40);
+        let broken = tempfile::tempdir().unwrap();
+        std::fs::write(broken.path().join(".git"), "gitdir: missing\n").unwrap();
+        let loc = GitLoc::Local(broken.path().to_path_buf());
+        for pause_on_foreign_push in [false, true] {
+            let cfg = PrQueueConfig {
+                pause_on_foreign_push,
+                ..Default::default()
+            };
+            let warning = run_warning(&loc, 7, &admitted, Some(&admitted), true, &cfg).unwrap();
+            let pending_refresh_detail =
+                "the completed attempt is recorded and the next refresh re-evaluates the row";
+            assert!(
+                warning.starts_with("PR #7: thegn could not prove who moved the PR head ("),
+                "{warning}"
+            );
+            assert!(
+                warning.ends_with(&format!("; {pending_refresh_detail}")),
+                "{warning}"
+            );
+        }
     }
 
     #[test]

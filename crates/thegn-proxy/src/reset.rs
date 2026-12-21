@@ -32,19 +32,23 @@ pub fn parse_reset_from_body(body: &[u8], now_ms: i64) -> Option<i64> {
     if let Some(c) = QUOTA_RESET_TIMESTAMP.captures(body)
         && let Ok(s) = std::str::from_utf8(&c[1])
         && let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s)
+        && let Some(deadline) = bounded_deadline(dt.timestamp_millis(), now_ms)
     {
-        return Some(dt.timestamp_millis());
+        return Some(deadline);
     }
     if let Some(c) = RESETS_AT.captures(body)
         && let Ok(ts) = std::str::from_utf8(&c[1]).unwrap_or("").parse::<i64>()
         && ts > 0
     {
         // 13-digit values are already epoch millis; else seconds.
-        return Some(if ts > 1_000_000_000_000 {
+        let timestamp_ms = if ts >= 1_000_000_000_000 {
             ts
         } else {
-            ts * 1000
-        });
+            ts.saturating_mul(1000)
+        };
+        if let Some(deadline) = bounded_deadline(timestamp_ms, now_ms) {
+            return Some(deadline);
+        }
     }
     if let Some(c) = RESETS_IN_SECONDS.captures(body)
         && let Ok(secs) = std::str::from_utf8(&c[1]).unwrap_or("").parse::<f64>()
@@ -62,6 +66,16 @@ pub fn parse_reset_from_body(body: &[u8], now_ms: i64) -> Option<i64> {
         }
     }
     None
+}
+
+fn bounded_deadline(timestamp_ms: i64, now_ms: i64) -> Option<i64> {
+    if timestamp_ms <= now_ms {
+        return None;
+    }
+    let max_deadline = now_ms.saturating_add(
+        i64::try_from(thegn_core::time_policy::MAX_DURATION_MILLIS).unwrap_or(i64::MAX),
+    );
+    Some(timestamp_ms.min(max_deadline))
 }
 
 /// Parses a Go-style duration string (`"4h7m38.8s"`, `"2510.146s"`) into millis.
@@ -135,7 +149,10 @@ mod tests {
     #[test]
     fn rfc3339_timestamp() {
         let body = br#"{"error":{"quotaResetTimeStamp":"2030-01-01T00:00:00Z"}}"#;
-        let got = parse_reset_from_body(body, 0).unwrap();
+        let now_ms = chrono::DateTime::parse_from_rfc3339("2029-12-31T00:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        let got = parse_reset_from_body(body, now_ms).unwrap();
         assert_eq!(
             got,
             chrono::DateTime::parse_from_rfc3339("2030-01-01T00:00:00Z")
@@ -145,14 +162,44 @@ mod tests {
     }
 
     #[test]
-    fn epoch_seconds_and_millis() {
+    fn past_absolute_reset_is_ignored() {
         assert_eq!(
-            parse_reset_from_body(br#"{"resets_at":1700000000}"#, 0),
+            parse_reset_from_body(
+                br#"{"error":{"quotaResetTimeStamp":"2020-01-01T00:00:00Z"}}"#,
+                1_800_000_000_000,
+            ),
+            None
+        );
+        assert_eq!(
+            parse_reset_from_body(br#"{"resets_at":1700000000}"#, 1_800_000_000_000),
+            None
+        );
+    }
+
+    #[test]
+    fn far_future_absolute_reset_is_clamped_from_now() {
+        let now_ms = 1_000;
+        let body = br#"{"resets_at":999999999999999999}"#;
+        assert_eq!(
+            parse_reset_from_body(body, now_ms),
+            Some(now_ms + i64::try_from(thegn_core::time_policy::MAX_DURATION_MILLIS).unwrap())
+        );
+    }
+
+    #[test]
+    fn epoch_seconds_and_millis() {
+        let now_ms = 1_699_999_999_000;
+        assert_eq!(
+            parse_reset_from_body(br#"{"resets_at":1700000000}"#, now_ms),
             Some(1_700_000_000_000)
         );
         assert_eq!(
-            parse_reset_from_body(br#"{"resets_at":1700000000000}"#, 0),
+            parse_reset_from_body(br#"{"resets_at":1700000000000}"#, now_ms),
             Some(1_700_000_000_000)
+        );
+        assert_eq!(
+            parse_reset_from_body(br#"{"resets_at":1000000000000}"#, 1_000_000_000_001),
+            None
         );
     }
 

@@ -180,6 +180,22 @@ impl ScriptInput {
         })
     }
 }
+/// Convert a live event into the script form a recording stores, but only when
+/// `--replay` would accept it again: an input that fails `ScriptInput::event`
+/// (an oversized paste, an out-of-range function key, a control-character key)
+/// is dropped from the trace, with a warning only during active recording.
+fn replayable_input(event: &InputEvent, recording: bool) -> Option<ScriptInput> {
+    let input = ScriptInput::from_event(event)?;
+    match input.event() {
+        Ok(_) => Some(input),
+        Err(error) => {
+            if recording {
+                tracing::warn!(target: "thegn::plugin::preview", %error, "input not recorded: replay would refuse it");
+            }
+            None
+        }
+    }
+}
 #[derive(Deserialize)]
 struct Fixture {
     view: AppView,
@@ -250,7 +266,8 @@ impl AppTile for FixtureTile {
         if matches!(&event, InputEvent::Key { key: Key::Char('q'), modifiers } if modifiers.ctrl) {
             return InputResult::Exit;
         }
-        if let Some(input) = ScriptInput::from_event(&event) {
+        let recording = self.trace.lock().unwrap_or_else(|e| e.into_inner()).enabled();
+        if let Some(input) = replayable_input(&event, recording) {
             record(
                 &self.trace,
                 "outgoing",
@@ -274,7 +291,8 @@ impl AppTile for FixtureTile {
         self.ui.status_line()
     }
     fn on_resize(&mut self, w: u16, h: u16) {
-        if let Some(input) = ScriptInput::from_event(&InputEvent::Resize(w, h)) {
+        let recording = self.trace.lock().unwrap_or_else(|e| e.into_inner()).enabled();
+        if let Some(input) = replayable_input(&InputEvent::Resize(w, h), recording) {
             record(
                 &self.trace,
                 "outgoing",
@@ -554,6 +572,41 @@ mod tests {
         replay.render(area, &mut right);
         assert_eq!(left, right);
         assert_eq!(original.cursor(), replay.cursor());
+    }
+
+    #[test]
+    fn interactive_record_skips_inputs_replay_would_refuse() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("fixture.jsonl");
+        let options = Options {
+            fixture: Some("gallery".into()),
+            replay: None,
+            record: None,
+            include_content: true,
+            headless: true,
+            size: (120, 36),
+            plugin_dir: None,
+            wait_ms: super::super::live::DEFAULT_WAIT_MS,
+        };
+        let trace = Arc::new(Mutex::new(Trace::new(true)));
+        let mut original = synthetic(&options, trace.clone()).unwrap();
+        let before = trace.lock().unwrap().record_count();
+        original.handle_input(InputEvent::Paste("x".repeat(40 * 1024)));
+        original.handle_input(InputEvent::key(Key::Function(40)));
+        original.handle_input(InputEvent::key(Key::Char('\u{7}')));
+        original.on_resize(600, 36);
+        assert_eq!(trace.lock().unwrap().record_count(), before);
+        original.handle_input(InputEvent::key(Key::Tab));
+        assert_eq!(trace.lock().unwrap().record_count(), before + 1);
+        trace.lock().unwrap().save(&path).unwrap();
+        let replay_options = Options {
+            fixture: None,
+            replay: Some(path),
+            ..options
+        };
+        if let Err(error) = synthetic(&replay_options, Arc::new(Mutex::new(Trace::default()))) {
+            panic!("recorded trace must replay: {error:#}");
+        }
     }
 
     #[test]

@@ -86,12 +86,19 @@ impl DraftTracker {
         if !self.draft_open {
             return None;
         }
-        let quiet_at = self.last_key_at? + cfg.quiet;
-        let cap_at = held_since + cfg.cap;
-        if now >= quiet_at || now >= cap_at {
+        // Admission bounds user config. Keep this defensive for HoldConfig
+        // values supplied directly: clamp the cap and avoid overflowing
+        // `Instant` when adding either delay.
+        let cap = cfg.cap.min(Duration::from_secs(MAX_CAP_SECS));
+        let cap_at = held_since.checked_add(cap)?;
+        let quiet_at = self
+            .last_key_at?
+            .checked_add(cfg.quiet)
+            .map_or(cap_at, |quiet_at| quiet_at.min(cap_at));
+        if now >= quiet_at {
             return None;
         }
-        Some(quiet_at.min(cap_at) - now)
+        Some(quiet_at - now)
     }
 }
 
@@ -186,6 +193,27 @@ mod tests {
         let mut tracker = DraftTracker::default();
         tracker.note_keys(b"", at(base, 0));
         assert!(!tracker.draft_open());
+    }
+
+    #[test]
+    fn oversized_direct_hold_config_delays_do_not_panic_and_cap_is_clamped() {
+        let base = Instant::now();
+        let cfg = HoldConfig {
+            quiet: Duration::from_secs(u64::MAX),
+            cap: Duration::from_secs(u64::MAX),
+        };
+        let mut tracker = DraftTracker::default();
+        tracker.note_keys(b"a", base);
+        // A directly supplied value is bounded by the cap even though normal
+        // daemon config admission rejects values beyond its documented range.
+        assert_eq!(
+            tracker.hold_remaining(base, base, &cfg),
+            Some(Duration::from_secs(MAX_CAP_SECS))
+        );
+        assert_eq!(
+            tracker.hold_remaining(base, at(base, MAX_CAP_SECS * 1_000), &cfg),
+            None
+        );
     }
 
     #[test]

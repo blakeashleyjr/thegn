@@ -89,7 +89,7 @@ pub(crate) fn fetch(
     validate_request(config, &request)?;
     let timeout = Duration::from_millis(config.fetch_timeout_ms);
     let started = Instant::now();
-    let client = reqwest::blocking::Client::builder()
+    let client = thegn_svc::blocking_reqwest_client_builder()
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .connect_timeout(timeout)
@@ -203,38 +203,67 @@ fn diagnostics(include: bool, diagnostic: Option<String>) -> (Vec<String>, Strin
 fn redact_line(line: &str) -> String {
     let mut redacted = Vec::new();
     let mut redact_next = false;
-    for token in line.split_whitespace() {
+    let mut tokens = line.split_whitespace().peekable();
+    while let Some(token) = tokens.next() {
         if redact_next {
             redacted.push(thegn_core::log_redact::REDACTED.to_string());
             redact_next = false;
             continue;
         }
 
+        // Try both separators, earliest first: `token:dGVzdA==` must split at
+        // the `:` (the value's base64 padding is not a key separator), while
+        // `http://host/?token=abc` only names its key before the `=`.
+        let mut separators = [token.find(':'), token.find('=')];
+        separators.sort_unstable_by_key(|index| index.unwrap_or(usize::MAX));
+        let sensitive_split = separators.into_iter().flatten().find(|&index| {
+            let key = token[..index]
+                .trim_matches(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_' && ch != '-');
+            thegn_core::log_redact::is_sensitive_key(key)
+        });
+        if let Some(index) = sensitive_split {
+            let (lhs, rhs_with_separator) = token.split_at(index);
+            let separator = &rhs_with_separator[..1];
+            redacted.push(format!(
+                "{lhs}{separator}{}",
+                thegn_core::log_redact::REDACTED
+            ));
+            // A key-only `Authorization:` / `password:` shape carries its
+            // value in the remaining tokens. Dropping the remainder is the
+            // only safe treatment for arbitrary diagnostic prose.
+            if rhs_with_separator.len() == 1 {
+                break;
+            }
+            // A sensitive assignment can itself be the key in a padded
+            // token, as in `Cookie:session= secret`. The secret starts in
+            // the next token even though the outer `Cookie:` has a suffix.
+            if rhs_with_separator.ends_with('=') {
+                redact_next = true;
+            }
+            continue;
+        }
+
+        // A detached `password : hunter2` / `token =abc` shape splits the key
+        // from its separator, so no single token carries both. Treat it like
+        // the key-only shape above: redact and drop the remainder.
+        let bare_key =
+            token.trim_matches(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_' && ch != '-');
+        if !bare_key.is_empty()
+            && thegn_core::log_redact::is_sensitive_key(bare_key)
+            && let Some(separator) = tokens
+                .peek()
+                .and_then(|next| next.chars().next())
+                .filter(|ch| matches!(ch, ':' | '='))
+        {
+            redacted.push(token.to_string());
+            redacted.push(format!("{separator}{}", thegn_core::log_redact::REDACTED));
+            break;
+        }
+
         if token.eq_ignore_ascii_case("bearer") {
             redacted.push(token.to_string());
             redact_next = true;
             continue;
-        }
-
-        let separator = token.find('=').or_else(|| token.find(':'));
-        if let Some(index) = separator {
-            let (lhs, rhs_with_separator) = token.split_at(index);
-            let key =
-                lhs.trim_matches(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_' && ch != '-');
-            if thegn_core::log_redact::is_sensitive_key(key) {
-                let separator = &rhs_with_separator[..1];
-                redacted.push(format!(
-                    "{lhs}{separator}{}",
-                    thegn_core::log_redact::REDACTED
-                ));
-                // A key-only `Authorization:` / `password:` shape carries its
-                // value in the remaining tokens. Dropping the remainder is the
-                // only safe treatment for arbitrary diagnostic prose.
-                if rhs_with_separator.len() == 1 {
-                    break;
-                }
-                continue;
-            }
         }
 
         let flag_key = token.trim_start_matches('-');
@@ -424,6 +453,27 @@ mod tests {
     }
 
     #[test]
+    fn colon_secret_whose_value_contains_equals_is_redacted() {
+        // Base64 padding (`=`) used to win the separator search, so the key
+        // became `token:dGVzdA` and the secret passed through verbatim.
+        for (line, secret) in [
+            ("ERROR auth failed token:dGVzdA==", "dGVzdA"),
+            ("failed password:a=b", "a=b"),
+            ("error at http://localhost/?api_token=hunter2", "hunter2"),
+            ("ERROR Cookie:session= example-secret", "example-secret"),
+        ] {
+            let redacted = redact_line(line);
+            assert!(!redacted.contains(secret), "leaked {secret}: {redacted}");
+            assert!(redacted.contains(thegn_core::log_redact::REDACTED));
+        }
+        // A non-sensitive URL keeps its text.
+        assert_eq!(
+            redact_line("error at http://localhost:3000/?page=2"),
+            "error at http://localhost:3000/?page=2"
+        );
+    }
+
+    #[test]
     fn diagnostics_are_source_labelled_bounded_and_redacted() {
         let url = serve(1, |_, _| {
             "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".into()
@@ -454,5 +504,42 @@ mod tests {
         for secret in ["sekrit", "topsecret", "hunter2", "oauth-secret"] {
             assert!(!rendered.contains(secret), "leaked {secret}: {rendered}");
         }
+    }
+
+    #[test]
+    fn diagnostics_redact_detached_key_value_separator() {
+        let (errors, _) = diagnostics(
+            true,
+            Some(
+                "ERROR password : hunter2 extra\n\
+                 ERROR token = abc123\n\
+                 failed api_key :leaked1\n\
+                 ERROR secret =leaked2\n\
+                 ERROR Bearer : sample-credential\n"
+                    .into(),
+            ),
+        );
+        assert_eq!(errors.len(), 5);
+        let rendered = errors.join("\n");
+        for secret in [
+            "hunter2",
+            "extra",
+            "abc123",
+            "leaked1",
+            "leaked2",
+            "sample-credential",
+        ] {
+            assert!(!rendered.contains(secret), "leaked {secret}: {rendered}");
+        }
+        assert!(
+            errors
+                .iter()
+                .all(|line| line.contains(thegn_core::log_redact::REDACTED)),
+            "{rendered}"
+        );
+        assert_eq!(
+            errors[0],
+            format!("ERROR password :{}", thegn_core::log_redact::REDACTED)
+        );
     }
 }

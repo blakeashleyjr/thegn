@@ -134,7 +134,7 @@ fn wt_remove_dirty_requires_force() {
         "Git must refuse dirty removal without force"
     );
     assert!(path.exists());
-    worktree::remove_detailed(&repo, &path, "dirty", false)
+    worktree::remove_detailed(&repo, &path, "dirty", false, true)
         .expect("the lifecycle remover retries with --force");
     assert!(!path.exists());
 }
@@ -233,11 +233,16 @@ fn wt_prune_merged_only() {
         live_cwd_pids: vec![],
         held_by_session: false,
         provider_sandbox: false,
+        locked: false,
+        merged_into_any: false,
+        only_thegn_dirty: false,
+        queued_or_running_lane: false,
+        merge_queue_row: false,
     };
     assert_eq!(
         thegn_core::wt_prune::decide(&facts),
         PruneDecision::Remove {
-            delete_branch: true
+            delete_branch: false
         }
     );
     assert!(!facts.tip_equals_target);

@@ -6,7 +6,7 @@
 //! renderer. A panic in app code is caught and shown in-panel — the host stays
 //! healthy.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::fmt;
 use std::io::{ErrorKind, Read};
 use std::panic;
@@ -61,11 +61,13 @@ impl ObserveTile {
         theme: Theme,
         host: HostSourceInit,
     ) -> Result<Self, ObserveTileError> {
+        let prometheus_url = cfg.prometheus.base_url.trim();
+        let loki_url = cfg.loki.base_url.trim();
         let mut source_ids = HashSet::from(["host".to_string()]);
-        if !cfg.prometheus.base_url.trim().is_empty() {
+        if !prometheus_url.is_empty() {
             source_ids.insert("prometheus".to_string());
         }
-        if !cfg.loki.base_url.trim().is_empty() {
+        if !loki_url.is_empty() {
             source_ids.insert("loki".to_string());
         }
         let dashboard = load_dashboard(cfg, &source_ids)?;
@@ -78,22 +80,19 @@ impl ObserveTile {
             HostSourceInit::Fed(feed) => HostSource::fed(&feed),
         };
         sources.insert("host".to_string(), Arc::new(host_source));
-        if !cfg.prometheus.base_url.trim().is_empty() {
+        if !prometheus_url.is_empty() {
             let token =
                 thegn_core::config::expand_env_ref(&cfg.prometheus.token).unwrap_or_default();
             sources.insert(
                 "prometheus".to_string(),
-                Arc::new(PrometheusSource::new(
-                    cfg.prometheus.base_url.clone(),
-                    token,
-                )),
+                Arc::new(PrometheusSource::new(prometheus_url.to_string(), token)),
             );
         }
-        if !cfg.loki.base_url.trim().is_empty() {
+        if !loki_url.is_empty() {
             let token = thegn_core::config::expand_env_ref(&cfg.loki.token).unwrap_or_default();
             sources.insert(
                 "loki".to_string(),
-                Arc::new(LokiSource::new(cfg.loki.base_url.clone(), token)),
+                Arc::new(LokiSource::new(loki_url.to_string(), token)),
             );
         }
 
@@ -534,7 +533,7 @@ fn expand_tilde(path: &str) -> String {
 struct SeriesId {
     panel_id: u32,
     target_ref_id: String,
-    visible_targets: Vec<String>,
+    visible_targets: Arc<[String]>,
     target_index: usize,
     frame_index: usize,
 }
@@ -546,10 +545,16 @@ struct ReductionKey {
     width: usize,
 }
 
+struct CachedSeries {
+    key: ReductionKey,
+    reduced: ReducedSeries,
+    last_pass: u64,
+}
+
 #[derive(Default)]
 struct SeriesCache {
-    entries: HashMap<SeriesId, (ReductionKey, ReducedSeries)>,
-    touched: HashSet<SeriesId>,
+    entries: HashMap<SeriesId, CachedSeries>,
+    pass: u64,
     reductions: u64,
 }
 
@@ -566,44 +571,63 @@ impl SeriesCache {
 
     fn clear(&mut self) {
         self.entries.clear();
-        self.touched.clear();
     }
 
     fn begin_pass(&mut self) {
-        self.touched.clear();
+        self.pass = self.pass.wrapping_add(1);
     }
 
     fn finish_pass(&mut self) {
-        self.entries.retain(|id, _| self.touched.contains(id));
+        let pass = self.pass;
+        self.entries.retain(|_, entry| entry.last_pass == pass);
     }
 
     fn reduced(&mut self, id: SeriesId, key: ReductionKey, frame: &Frame) -> &ReducedSeries {
-        self.touched.insert(id.clone());
-        if self
-            .entries
-            .get(&id)
-            .is_none_or(|(old_key, _)| *old_key != key)
-        {
-            let bounds = bounds_for(frame);
-            let reduced = gtui_render::timeseries::reduce(
-                frame,
-                bounds,
-                key.window
-                    .map(|bits| [f64::from_bits(bits[0]), f64::from_bits(bits[1])]),
-                key.width,
-            );
-            self.entries.insert(id.clone(), (key, reduced));
-            self.reductions = self.reductions.wrapping_add(1);
+        let pass = self.pass;
+        let entries = &mut self.entries;
+        let reductions = &mut self.reductions;
+        match entries.entry(id) {
+            Entry::Occupied(slot) => {
+                let entry = slot.into_mut();
+                entry.last_pass = pass;
+                if entry.key != key {
+                    entry.key = key;
+                    entry.reduced = reduce_series(frame, key);
+                    *reductions = (*reductions).wrapping_add(1);
+                }
+                &entry.reduced
+            }
+            Entry::Vacant(slot) => {
+                let reduced = reduce_series(frame, key);
+                *reductions = (*reductions).wrapping_add(1);
+                &slot
+                    .insert(CachedSeries {
+                        key,
+                        reduced,
+                        last_pass: pass,
+                    })
+                    .reduced
+            }
         }
-        &self.entries.get(&id).expect("inserted reduction").1
     }
+}
+
+fn reduce_series(frame: &Frame, key: ReductionKey) -> ReducedSeries {
+    let bounds = bounds_for(frame);
+    gtui_render::timeseries::reduce(
+        frame,
+        bounds,
+        key.window
+            .map(|bits| [f64::from_bits(bits[0]), f64::from_bits(bits[1])]),
+        key.width,
+    )
 }
 
 struct PanelRenderContext<'a> {
     panel_id: u32,
     generation: u64,
     window: Option<[f64; 2]>,
-    series_index: Option<(String, Vec<String>, usize, usize)>,
+    series_index: Option<(String, Arc<[String]>, usize, usize)>,
     cache: &'a mut SeriesCache,
 }
 
@@ -721,10 +745,7 @@ fn render_targets(
     context: PanelRenderContext<'_>,
 ) {
     let mut entries = Vec::new();
-    let visible_targets = targets
-        .iter()
-        .map(|target| target.ref_id.clone())
-        .collect::<Vec<_>>();
+    let mut visible_targets: Option<Arc<[String]>> = None;
     for (target_index, target) in targets.iter().enumerate() {
         match &target.result {
             Err(message) => entries.push((
@@ -765,17 +786,25 @@ fn render_targets(
                     ) {
                         entries.push((label, None, Some("no samples retained yet"), None));
                     } else {
-                        entries.push((
-                            label,
-                            Some(frame),
-                            None,
+                        let series_index = if kind == "timeseries" {
+                            let visible = visible_targets.get_or_insert_with(|| {
+                                Arc::<[String]>::from(
+                                    targets
+                                        .iter()
+                                        .map(|target| target.ref_id.clone())
+                                        .collect::<Vec<_>>(),
+                                )
+                            });
                             Some((
                                 target.ref_id.clone(),
-                                visible_targets.clone(),
+                                Arc::clone(visible),
                                 target_index,
                                 index,
-                            )),
-                        ));
+                            ))
+                        } else {
+                            None
+                        };
+                        entries.push((label, Some(frame), None, series_index));
                     }
                 }
                 if frames.len() > 32 {
@@ -793,28 +822,29 @@ fn render_targets(
         block_msg(rect, buf, title, "no data", Tok::Faint, theme);
         return;
     }
-    for (index, (label, frame, message, series_index)) in entries.iter().enumerate() {
-        let y0 = rect.y + (u32::from(rect.height) * index as u32 / entries.len() as u32) as u16;
+    let entry_count = entries.len();
+    for (index, (label, frame, message, series_index)) in entries.into_iter().enumerate() {
+        let y0 = rect.y + (u32::from(rect.height) * index as u32 / entry_count as u32) as u16;
         let y1 =
-            rect.y + (u32::from(rect.height) * (index + 1) as u32 / entries.len() as u32) as u16;
+            rect.y + (u32::from(rect.height) * (index + 1) as u32 / entry_count as u32) as u16;
         let height = y1.saturating_sub(y0);
         if height == 0 {
             continue;
         }
         let item_rect = Rect::new(rect.x, y0, rect.width, height);
         if let Some(message) = message {
-            block_msg(item_rect, buf, label, message, Tok::Faint, theme);
+            block_msg(item_rect, buf, &label, message, Tok::Faint, theme);
         } else if let Some(frame) = frame {
             let mut panel_context = PanelRenderContext {
                 panel_id: context.panel_id,
                 generation: context.generation,
                 window: context.window,
-                series_index: series_index.clone(),
+                series_index,
                 cache: &mut *context.cache,
             };
             dispatch_renderer(
                 kind,
-                label,
+                &label,
                 frame,
                 item_rect,
                 buf,
@@ -842,7 +872,7 @@ fn dispatch_renderer(
             let (target_ref_id, visible_targets, target_index, frame_index) = context
                 .series_index
                 .take()
-                .unwrap_or_else(|| (String::new(), Vec::new(), 0, 0));
+                .unwrap_or_else(|| (String::new(), Arc::<[String]>::from(Vec::new()), 0, 0));
             let id = SeriesId {
                 panel_id: context.panel_id,
                 target_ref_id,
@@ -1111,6 +1141,50 @@ mod tests {
         render_cached_series(&mut cache, 1, 5, timestamped_frame(), 31, Some([0.0, 5.0]));
         cache.finish_pass();
         assert_eq!(cache.len(), 1, "removed panel entries are swept");
+    }
+
+    #[test]
+    fn cached_series_keys_share_one_visible_target_list() {
+        let frame = timestamped_frame();
+        let mut cache = SeriesCache::default();
+        let targets = [gtui_app::engine::TargetUpdate {
+            ref_id: "A".into(),
+            label: "A".into(),
+            result: Ok(vec![frame.clone(), frame]),
+        }];
+        let area = Rect::new(0, 0, 30, 8);
+        let mut buffer = Buffer::empty(area);
+        cache.begin_pass();
+        render_targets(
+            "timeseries",
+            "Panel",
+            &targets,
+            area,
+            &mut buffer,
+            &Theme::prism(),
+            PanelRenderContext {
+                panel_id: 1,
+                generation: 1,
+                window: Some([0.0, 10.0]),
+                series_index: None,
+                cache: &mut cache,
+            },
+        );
+        cache.finish_pass();
+        let mut keys = cache.entries.keys();
+        let first = keys.next().expect("first series cached");
+        let second = keys.next().expect("second series cached");
+        assert!(keys.next().is_none(), "one entry per returned series");
+        assert_eq!(
+            first.visible_targets.as_ptr(),
+            second.visible_targets.as_ptr(),
+            "series keys must share one visible-target allocation"
+        );
+        assert_eq!(
+            Arc::strong_count(&first.visible_targets),
+            2,
+            "only the two cached keys must retain the shared visible-target list"
+        );
     }
 
     #[test]
@@ -1495,6 +1569,80 @@ mod tests {
                     HostSourceInit::Fed(HostFeed::new()),
                 )
                 .is_ok()
+            );
+        });
+    }
+
+    #[test]
+    fn padded_prometheus_and_loki_urls_use_trimmed_endpoint_paths() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let mut paths = Vec::new();
+                for _ in 0..2 {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let mut request = Vec::new();
+                    let mut chunk = [0; 512];
+                    while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                        let count = socket.read(&mut chunk).await.unwrap();
+                        assert!(count > 0, "client closed before sending its request");
+                        request.extend_from_slice(&chunk[..count]);
+                    }
+                    let request = String::from_utf8_lossy(&request);
+                    paths.push(request.lines().next().unwrap_or_default().to_string());
+                    socket
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                        )
+                        .await
+                        .unwrap();
+                    socket.shutdown().await.unwrap();
+                }
+                paths
+            });
+
+            let dashboard = format!(
+                "{}\n[[panels]]\nid = 2\ntitle = \"logs\"\ntype = \"logs\"\ndatasource = \"loki\"\n[panels.grid_pos]\nx = 0\ny = 8\nw = 24\nh = 8\n[[panels.targets]]\nexpr = \"{{app=\\\"test\\\"}}\"\nref_id = \"B\"\n",
+                valid_toml(1, "prometheus")
+            );
+            let dashboard_path = dashboard_file(dashboard.as_bytes());
+            let mut cfg = ObserveConfig::default();
+            cfg.dashboard_path = dashboard_path.clone();
+            cfg.prometheus.base_url = format!("http://{address}/prometheus ");
+            cfg.loki.base_url = format!("http://{address}/loki ");
+            let tile = ObserveTile::new(
+                Arc::new(|| {}),
+                &cfg,
+                tokio::runtime::Handle::current(),
+                Theme::prism(),
+                HostSourceInit::Fed(HostFeed::new()),
+            )
+            .unwrap();
+
+            let paths = tokio::time::timeout(Duration::from_secs(3), server)
+                .await
+                .expect("both configured datasource requests should arrive")
+                .unwrap();
+            drop(tile);
+            remove_dashboard_file(&dashboard_path);
+            assert!(
+                paths
+                    .iter()
+                    .any(|path| path.starts_with("GET /prometheus/api/v1/query_range ")),
+                "Prometheus request path was not normalized: {paths:?}"
+            );
+            assert!(
+                paths
+                    .iter()
+                    .any(|path| path.starts_with("GET /loki/loki/api/v1/query_range ")),
+                "Loki request path was not normalized: {paths:?}"
             );
         });
     }

@@ -9,7 +9,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
 
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use futures::StreamExt;
 use serde_json::Value;
 use thegn_core::config_model_proxy::RoutingStrategy;
@@ -18,7 +18,7 @@ use thegn_core::proxy::cost::{PriceTable, Usage, cost_usd};
 use thegn_core::proxy::creds::provider_base;
 use thegn_core::proxy::transform;
 use thegn_core::proxy::usage_order::usage_order;
-use thegn_core::store::{ModelProxyRequestRow, ModelProxyStore};
+use thegn_core::store::{ModelProxyRequestRow, ModelProxyStore, NotificationStore};
 use thegn_core::usage::{DEFAULT_CRIT_PERCENT, DEFAULT_WARN_PERCENT};
 
 use crate::anthropic_stream::AnthropicSink;
@@ -30,6 +30,29 @@ use crate::reset::parse_reset_from_body;
 use crate::shared::{now_ms, now_unix};
 use crate::state::{AppState, SharedState};
 use crate::upstream::{DispatchDeadlines, DispatchTimeout};
+
+#[cfg(test)]
+mod test_probe {
+    use std::cell::Cell;
+
+    thread_local! {
+        static REQUEST_PARSES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn record_request_parse() {
+        REQUEST_PARSES.with(|parses| parses.set(parses.get() + 1));
+    }
+
+    pub(super) fn take_request_parses() -> usize {
+        REQUEST_PARSES.with(|parses| parses.replace(0))
+    }
+}
+
+fn parse_request_body(body: &[u8]) -> Value {
+    #[cfg(test)]
+    test_probe::record_request_parse();
+    serde_json::from_slice(body).unwrap_or(Value::Null)
+}
 
 /// The client-facing wire surface a streaming request arrived on.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -276,24 +299,23 @@ pub async fn route_nonstreaming(
     downgrade: bool,
 ) -> RouteResult {
     let started = Instant::now();
-    let parsed: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
     let est_tokens = transform::estimated_request_tokens(body.len());
     let mut tried: HashSet<String> = HashSet::new();
 
     let lanes = attempt_lanes(state, route, identity, downgrade);
     if let Some(r) = try_chain(
-        state, identity, protocol, route, &lanes, &parsed, body, est_tokens, started, &mut tried,
+        state, identity, protocol, route, &lanes, body, est_tokens, started, &mut tried,
     )
     .await
     {
         return r;
     }
-    if state.config.last_resort {
+    if state.config.last_resort || route.last_resort {
         let fallback = last_resort_lanes(&state.config, &route.name, &tried);
         if !fallback.is_empty() {
             tracing::info!(route = %route.name, lanes = fallback.len(), "last-resort tier engaged");
             if let Some(r) = try_chain(
-                state, identity, protocol, route, &fallback, &parsed, body, est_tokens, started,
+                state, identity, protocol, route, &fallback, body, est_tokens, started,
                 &mut tried,
             )
             .await
@@ -320,7 +342,6 @@ async fn try_chain(
     protocol: &str,
     route: &Route,
     lanes: &[Backend],
-    parsed: &Value,
     body: &[u8],
     est_tokens: usize,
     started: Instant,
@@ -378,7 +399,11 @@ async fn try_chain(
                 tracing::debug!(backend = %ident, "rate reservation lost to a concurrent acquire; proceeding as last lane");
             }
         }
-        let backend_body = apply_transforms(backend, parsed, body);
+        let backend_body = Bytes::from(apply_transforms(
+            backend,
+            parse_request_body(body),
+            body,
+        ));
         let attempt = tokio::time::timeout(
             state
                 .deadlines
@@ -387,7 +412,7 @@ async fn try_chain(
             state.upstreams.for_backend(backend).dispatch(
                 &state.client,
                 backend,
-                &backend_body,
+                backend_body,
                 DispatchDeadlines {
                     first_byte: state.config.relay.first_byte,
                     idle: state.config.relay.idle,
@@ -396,7 +421,7 @@ async fn try_chain(
         )
         .await;
 
-        let resp = match attempt {
+        let mut resp = match attempt {
             Ok(Ok(r)) => r,
             Ok(Err(e)) => {
                 tracing::warn!(backend = %ident, error = %e, "backend request error");
@@ -413,6 +438,10 @@ async fn try_chain(
             }
         };
 
+        let read_reason = resp.body_read_error.take().map(|(read_reason, error)| {
+            tracing::debug!(backend = %ident, %error, "upstream error body read failed");
+            read_reason
+        });
         let (kind, reason) = classify_response(resp.status, &resp.body);
         match kind {
             FailKind::Serve => {
@@ -445,12 +474,14 @@ async fn try_chain(
                 state
                     .health
                     .mark_exhausted(&ident, &backend.model, &reason, until, now);
-                state.metrics.inc_backend_attempt(&ident, "exhausted");
-                state.metrics.inc_fallthrough(&ident, "exhausted");
+                let fallthrough = read_reason.unwrap_or("exhausted");
+                state.metrics.inc_backend_attempt(&ident, fallthrough);
+                state.metrics.inc_fallthrough(&ident, fallthrough);
             }
             FailKind::Soft => {
-                state.metrics.inc_backend_attempt(&ident, "soft_fail");
-                state.metrics.inc_fallthrough(&ident, "soft_fail");
+                let fallthrough = read_reason.unwrap_or("soft_fail");
+                state.metrics.inc_backend_attempt(&ident, fallthrough);
+                state.metrics.inc_fallthrough(&ident, fallthrough);
             }
         }
     }
@@ -491,7 +522,7 @@ pub async fn route_streaming(
     {
         return StreamOutcome::Body(b);
     }
-    if state.config.last_resort {
+    if state.config.last_resort || route.last_resort {
         let fallback = last_resort_lanes(&state.config, &route.name, &tried);
         if !fallback.is_empty() {
             tracing::info!(route = %route.name, lanes = fallback.len(), "last-resort tier engaged (stream)");
@@ -513,6 +544,7 @@ pub async fn route_streaming(
         }
     }
     state.metrics.inc_request(&route.name, "none", "all_failed");
+    audit_failure(&state, &identity, surface.protocol(), route, started);
     StreamOutcome::Failed
 }
 
@@ -529,7 +561,6 @@ async fn try_stream_chain(
     started: Instant,
     tried: &mut HashSet<String>,
 ) -> Option<Body> {
-    let parsed: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
     let est_tokens = transform::estimated_request_tokens(body.len());
     let cfg = state.config.relay;
     let n = lanes.len();
@@ -579,7 +610,11 @@ async fn try_stream_chain(
             }
         }
 
-        let backend_body = apply_transforms(backend, &parsed, body);
+        let backend_body = Bytes::from(apply_transforms(
+            backend,
+            parse_request_body(body),
+            body,
+        ));
 
         if backend.is_anthropic() {
             // Anthropic-surface backend in streaming mode: buffer then synthesize.
@@ -591,7 +626,7 @@ async fn try_stream_chain(
                 state.upstreams.for_backend(backend).dispatch(
                     &state.client,
                     backend,
-                    &backend_body,
+                    backend_body,
                     DispatchDeadlines {
                         first_byte: cfg.first_byte,
                         idle: cfg.idle,
@@ -600,10 +635,32 @@ async fn try_stream_chain(
             )
             .await;
             match attempt {
-                Ok(Ok(resp)) => {
+                Ok(Ok(mut resp)) => {
+                    let read_reason = resp.body_read_error.take().map(|(read_reason, error)| {
+                        tracing::debug!(backend = %ident, %error, "anthropic error body read failed");
+                        read_reason
+                    });
                     let (kind, reason) = classify_response(resp.status, &resp.body);
                     match kind {
                         FailKind::Serve => {
+                            let sse = match surface {
+                                Surface::OpenAi => {
+                                    thegn_core::proxy::translate::openai_completion_to_stream(
+                                        &resp.body,
+                                        now_unix(),
+                                        "chatcmpl-proxy",
+                                    )
+                                }
+                                Surface::Anthropic => Some(synthesize_anthropic_sse(
+                                    &resp.body,
+                                    client_model,
+                                    est_tokens as u64,
+                                )),
+                            };
+                            let Some(sse) = sse.filter(|sse| !sse.is_empty()) else {
+                                state.metrics.inc_fallthrough(&ident, "soft_fail");
+                                continue;
+                            };
                             state.health.record_success(&ident, &backend.model);
                             let duration_ms = thegn_core::time_policy::saturating_i64(
                                 started.elapsed().as_millis(),
@@ -621,22 +678,8 @@ async fn try_stream_chain(
                                 None,
                             );
                             state.metrics.inc_request(&route.name, &ident, "ok");
-                            let sse = match surface {
-                                Surface::OpenAi => {
-                                    thegn_core::proxy::translate::openai_completion_to_stream(
-                                        &resp.body,
-                                        now_unix(),
-                                        "chatcmpl-proxy",
-                                    )
-                                }
-                                Surface::Anthropic => Some(synthesize_anthropic_sse(
-                                    &resp.body,
-                                    client_model,
-                                    est_tokens as u64,
-                                )),
-                            };
                             drop(permit);
-                            return sse.map(Body::from);
+                            return Some(Body::from(sse));
                         }
                         FailKind::Exhausted => {
                             let until = parse_reset_from_body(&resp.body, now)
@@ -648,9 +691,15 @@ async fn try_stream_chain(
                                 until,
                                 now,
                             );
-                            state.metrics.inc_fallthrough(&ident, "exhausted");
+                            state.metrics.inc_fallthrough(
+                                &ident,
+                                read_reason.unwrap_or("exhausted"),
+                            );
                         }
-                        FailKind::Soft => state.metrics.inc_fallthrough(&ident, "soft_fail"),
+                        FailKind::Soft => state.metrics.inc_fallthrough(
+                            &ident,
+                            read_reason.unwrap_or("soft_fail"),
+                        ),
                     }
                 }
                 Ok(Err(e)) => {
@@ -675,7 +724,7 @@ async fn try_stream_chain(
             state
                 .upstreams
                 .for_backend(backend)
-                .open_stream(&state.client, backend, &backend_body),
+                .open_stream(&state.client, backend, backend_body),
         )
         .await;
         let resp = match opened {
@@ -692,11 +741,9 @@ async fn try_stream_chain(
                             Some(("idle_timeout", anyhow::anyhow!("error body idle timeout"))),
                         ),
                     };
-                if let Some((read_reason, error)) = read_error {
-                    tracing::debug!(backend = %ident, %error, "upstream error body read failed");
-                    state.metrics.inc_backend_attempt(&ident, read_reason);
-                    state.metrics.inc_fallthrough(&ident, read_reason);
-                }
+                // The status alone still decides health (a 429 cools the lane
+                // even when its body could not be read), but each attempt
+                // records exactly one fall-through reason.
                 let (kind, reason) = classify_response(status, &bytes);
                 if kind == FailKind::Exhausted {
                     let until = parse_reset_from_body(&bytes, now)
@@ -704,10 +751,17 @@ async fn try_stream_chain(
                     state
                         .health
                         .mark_exhausted(&ident, &backend.model, &reason, until, now);
-                    state.metrics.inc_fallthrough(&ident, "exhausted");
-                } else {
-                    state.metrics.inc_fallthrough(&ident, "soft_fail");
                 }
+                let fallthrough = match read_error {
+                    Some((read_reason, error)) => {
+                        tracing::debug!(backend = %ident, %error, "upstream error body read failed");
+                        state.metrics.inc_backend_attempt(&ident, read_reason);
+                        read_reason
+                    }
+                    None if kind == FailKind::Exhausted => "exhausted",
+                    None => "soft_fail",
+                };
+                state.metrics.inc_fallthrough(&ident, fallthrough);
                 continue;
             }
             Ok(Err(e)) => {
@@ -735,6 +789,7 @@ async fn try_stream_chain(
             Surface::OpenAi => match relay::peek(resp, OpenAiSink::default(), peek_cfg).await {
                 Peek::Commit {
                     prefix_out,
+                    partial_line,
                     rest,
                     sink,
                 } => {
@@ -750,6 +805,7 @@ async fn try_stream_chain(
                     );
                     Some(relay::spawn_relay(
                         prefix_out,
+                        partial_line,
                         rest,
                         sink,
                         cfg,
@@ -771,6 +827,7 @@ async fn try_stream_chain(
                 match relay::peek(resp, sink, peek_cfg).await {
                     Peek::Commit {
                         prefix_out,
+                        partial_line,
                         rest,
                         sink,
                     } => {
@@ -786,6 +843,7 @@ async fn try_stream_chain(
                         );
                         Some(relay::spawn_relay(
                             prefix_out,
+                            partial_line,
                             rest,
                             sink,
                             cfg,
@@ -881,7 +939,7 @@ fn finalize_closure(
     let ident = ident.to_string();
     let ttfb_ms = thegn_core::time_policy::saturating_i64(started.elapsed().as_millis());
     move |stats: RelayStats| {
-        let usage = stats.usage;
+        let usage = bound_usage_for_accounting(stats.usage);
         let duration_ms = thegn_core::time_policy::saturating_i64(started.elapsed().as_millis());
         let (cost, source) = cost_usd(
             &state.config.price_table,
@@ -902,7 +960,7 @@ fn finalize_closure(
             &state.db,
             &state.config.budget,
             &identity,
-            usage.total() as i64,
+            accounting_counter(usage.total()),
             cost,
             now_ms(),
         );
@@ -928,6 +986,13 @@ fn finalize_closure(
                 .iter()
                 .map(|signal| signal.as_str())
                 .collect();
+            deliver_tool_signal(
+                &state.db,
+                identity.worktree().as_deref().unwrap_or(""),
+                &route_name,
+                &signals,
+                suppressed,
+            );
             tracing::warn!(
                 target: "thegn::proxy::tool_signal",
                 worktree = identity.worktree(),
@@ -937,6 +1002,34 @@ fn finalize_closure(
                 "completed tool proposal flagged for review"
             );
         }
+    }
+}
+
+/// Writes the bounded review signal into the host notification inbox. The
+/// persisted fields intentionally contain only worktree, route, categories,
+/// and the limiter's suppression count.
+fn deliver_tool_signal(
+    db: &crate::shared::SharedDb,
+    worktree: &str,
+    route: &str,
+    signals: &[&str],
+    suppressed: u64,
+) {
+    let message = format!(
+        "Model proposal review flag: route={route}; categories={}; suppressed_previous_window={suppressed}",
+        signals.join(",")
+    );
+    match db.lock() {
+        Ok(db) => {
+            if let Err(error) =
+                db.put_notification("log_error", "model-proxy-tool-signal", &message, worktree)
+            {
+                tracing::warn!(%error, "could not deliver model-proxy review signal to notification inbox");
+            }
+        }
+        Err(_) => tracing::warn!(
+            "could not deliver model-proxy review signal: notification database lock poisoned"
+        ),
     }
 }
 
@@ -1004,18 +1097,34 @@ fn synthesize_anthropic_sse(completion: &[u8], client_model: &str, input_est: u6
 /// injected defaults) and re-serializes. Falls back to the original bytes on any
 /// parse failure. (Token-reduction/compression is out of scope for the
 /// resurrection.)
-fn apply_transforms(backend: &Backend, parsed: &Value, original: &[u8]) -> Vec<u8> {
-    let mut body = parsed.clone();
+fn apply_transforms(backend: &Backend, mut body: Value, original: &[u8]) -> Vec<u8> {
     if body.is_object() {
         if !backend.model.is_empty() {
             body["model"] = Value::String(backend.model.clone());
         }
         transform::ensure_max_tokens(&mut body);
         transform::apply_backend_defaults(&mut body, &backend.defaults);
+        if body.get("stream").and_then(Value::as_bool) == Some(true) {
+            transform::ensure_stream_usage(&mut body);
+        }
         serde_json::to_vec(&body).unwrap_or_else(|_| original.to_vec())
     } else {
         original.to_vec()
     }
+}
+
+/// Upstream counters are bounded to the largest signed value supported by the
+/// budget and audit schemas before they enter accounting.
+fn accounting_counter(value: u64) -> i64 {
+    value.min(i64::MAX as u64) as i64
+}
+
+fn bound_usage_for_accounting(mut usage: Usage) -> Usage {
+    usage.prompt_tokens = accounting_counter(usage.prompt_tokens) as u64;
+    usage.completion_tokens = accounting_counter(usage.completion_tokens) as u64;
+    usage.cache_read_tokens = accounting_counter(usage.cache_read_tokens) as u64;
+    usage.cache_creation_tokens = accounting_counter(usage.cache_creation_tokens) as u64;
+    usage
 }
 
 /// Builds a metadata-only audit row (no message content).
@@ -1044,10 +1153,10 @@ fn build_row(
         client_model: format!("model-proxy/{route_name}"),
         backend: backend_name.to_string(),
         backend_model: backend_model.to_string(),
-        input_tokens: usage.prompt_tokens as i64,
-        output_tokens: usage.completion_tokens as i64,
-        cache_read_tokens: usage.cache_read_tokens as i64,
-        cache_creation_tokens: usage.cache_creation_tokens as i64,
+        input_tokens: accounting_counter(usage.prompt_tokens),
+        output_tokens: accounting_counter(usage.completion_tokens),
+        cache_read_tokens: accounting_counter(usage.cache_read_tokens),
+        cache_creation_tokens: accounting_counter(usage.cache_creation_tokens),
         cost_usd: cost,
         cost_source: cost_source.to_string(),
         outcome: outcome.to_string(),
@@ -1071,7 +1180,7 @@ fn finalize_success(
     duration_ms: i64,
     ttfb_ms: Option<i64>,
 ) {
-    let usage = parse_usage(body);
+    let usage = bound_usage_for_accounting(parse_usage(body));
     let (cost, source) = cost_usd(
         &state.config.price_table,
         &backend.name,
@@ -1093,7 +1202,7 @@ fn finalize_success(
         &state.db,
         &state.config.budget,
         identity,
-        usage.total() as i64,
+        accounting_counter(usage.total()),
         cost,
         now_ms(),
     );
@@ -1188,6 +1297,7 @@ mod tests {
     use thegn_core::db::Db;
     use thegn_core::proxy::creds::{CredPool, KeyStrategy};
     use thegn_core::proxy::ratelimit::RatePolicy;
+    use thegn_core::store::ModelProxyStore;
     use tokio::io::AsyncWriteExt;
 
     #[test]
@@ -1206,8 +1316,96 @@ mod tests {
         assert_eq!(window.permit(start + SignalLogWindow::PERIOD), Some(2));
     }
 
+    #[test]
+    fn delivered_tool_signal_contains_only_bounded_metadata_and_suppression() {
+        let db = Arc::new(Mutex::new(Db::open_memory().unwrap()));
+        let start = Instant::now();
+        let mut window = SignalLogWindow {
+            started: start,
+            emitted: 0,
+            suppressed: 0,
+        };
+        let categories = ["unknown_arguments"];
+        for _ in 0..SignalLogWindow::MAX_EVENTS {
+            if let Some(suppressed) = window.permit(start) {
+                deliver_tool_signal(&db, "/work/build-host-1", "review", &categories, suppressed);
+            }
+        }
+        assert_eq!(window.permit(start), None);
+        assert_eq!(window.permit(start), None);
+        if let Some(suppressed) = window.permit(start + SignalLogWindow::PERIOD) {
+            deliver_tool_signal(&db, "/work/build-host-1", "review", &categories, suppressed);
+        }
+
+        let rows = db.lock().unwrap().get_unread_notifications().unwrap();
+        assert_eq!(rows.len(), usize::from(SignalLogWindow::MAX_EVENTS) + 1);
+        let latest = &rows[0];
+        assert_eq!(latest.worktree_path, "/work/build-host-1");
+        assert_eq!(latest.source_ref, "model-proxy-tool-signal");
+        assert!(latest.message.contains("route=review"));
+        assert!(latest.message.contains("categories=unknown_arguments"));
+        assert!(latest.message.contains("suppressed_previous_window=2"));
+        assert!(!latest.message.contains("rm -rf /"));
+        assert!(!latest.message.contains("sensitive-payload"));
+    }
+
     fn proxy_state(relay: crate::relay::RelayConfig) -> SharedState {
         proxy_state_with_deadlines(relay, crate::state::UpstreamDeadlines::default())
+    }
+
+    #[test]
+    fn hostile_usage_saturates_persisted_budget_and_audit_counters() {
+        let state = proxy_state(crate::relay::RelayConfig::default());
+        let identity = Identity::global();
+        crate::budget::record_spend(&state.db, &state.config.budget, &identity, 7, 0.0, 1);
+        let usage = bound_usage_for_accounting(Usage {
+            prompt_tokens: u64::MAX,
+            completion_tokens: 5,
+            ..Default::default()
+        });
+
+        crate::budget::record_spend(
+            &state.db,
+            &state.config.budget,
+            &identity,
+            accounting_counter(usage.total()),
+            0.0,
+            2,
+        );
+        let budget = state
+            .db
+            .lock()
+            .unwrap()
+            .model_proxy_budget_state("global")
+            .unwrap()
+            .unwrap();
+        assert_eq!(budget.spent_tokens, i64::MAX);
+
+        let row = build_row(
+            &identity,
+            "openai",
+            "standard",
+            "openrouter",
+            "model",
+            usage,
+            0.0,
+            "unknown",
+            "ok",
+            1,
+            None,
+        );
+        put_audit_row(&state, &row);
+        let mut audit_rows = state
+            .db
+            .lock()
+            .unwrap()
+            .model_proxy_requests_since(0, 10)
+            .unwrap();
+        let audit = audit_rows.remove(0);
+        assert_eq!(audit.input_tokens, i64::MAX);
+        assert_eq!(audit.output_tokens, 5);
+        assert_eq!(row.input_tokens, i64::MAX);
+        assert_eq!(row.output_tokens, 5);
     }
 
     fn proxy_state_with_deadlines(
@@ -1305,6 +1503,85 @@ mod tests {
             socket.write_all(response.as_bytes()).await.unwrap();
             socket.write_all(body).await.unwrap();
             tokio::time::sleep(Duration::from_secs(1)).await;
+        });
+        format!("http://{addr}")
+    }
+
+    async fn counted_server(streaming: bool) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let server_calls = calls.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                server_calls.fetch_add(1, Ordering::SeqCst);
+                let mut request = vec![0; 8192];
+                if tokio::io::AsyncReadExt::read(&mut socket, &mut request)
+                    .await
+                    .is_err()
+                {
+                    continue;
+                }
+                let body = if streaming {
+                    b"data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n\
+                      data: [DONE]\n\n"
+                        .as_slice()
+                } else {
+                    br#"{"choices":[{"message":{"content":"ok"}}]}"#.as_slice()
+                };
+                let content_type = if streaming {
+                    "text/event-stream"
+                } else {
+                    "application/json"
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                if tokio::io::AsyncWriteExt::write_all(&mut socket, response.as_bytes())
+                    .await
+                    .is_ok()
+                    && let Err(error) = tokio::io::AsyncWriteExt::write_all(&mut socket, body).await
+                {
+                    tracing::debug!(%error, "fixture response write failed");
+                }
+            }
+        });
+        (format!("http://{addr}"), calls)
+    }
+
+    async fn status_server(status: u16, body: &'static [u8]) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let response = format!(
+                "HTTP/1.1 {status} Test\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            socket.write_all(body).await.unwrap();
+        });
+        format!("http://{addr}")
+    }
+
+    async fn oversized_anthropic_receipt_server() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let body = format!(
+                r#"{{"id":"msg_1","type":"message","role":"assistant","content":[{{"type":"text","text":"ok"}}],"model":"m","stop_reason":"end_turn","usage":{{"input_tokens":{},"cache_read_input_tokens":2,"output_tokens":1}}}}"#,
+                u64::MAX
+            );
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            socket.write_all(body.as_bytes()).await.unwrap();
         });
         format!("http://{addr}")
     }
@@ -1481,6 +1758,154 @@ mod tests {
         assert_eq!(names, vec!["b", "c"]);
     }
 
+    #[tokio::test]
+    async fn route_last_resort_only_borrows_other_routes_when_this_route_enables_it() {
+        for (route_last_resort, expected_status) in [(true, 200), (false, 503)] {
+            let primary_url = status_server(500, b"fail").await;
+            let mut primary = lane("primary", "", None);
+            primary.base_url = primary_url;
+            let mut standard = route_with(vec![primary], RoutingStrategy::Sequential);
+            standard.last_resort = route_last_resort;
+
+            let fallback_url = completion_server().await;
+            let mut fallback = lane("fallback", "", None);
+            fallback.base_url = fallback_url;
+            let fallback_ident = fallback.identity();
+            let free = Route {
+                name: "free".into(),
+                priority: vec![fallback],
+                strategy: RoutingStrategy::Sequential,
+                order_pool: None,
+                last_resort: false,
+            };
+            let config = ProxyConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                routes: vec![standard.clone(), free],
+                relay: crate::relay::RelayConfig::default(),
+                aliases: Default::default(),
+                last_resort: false,
+                usage_aware: false,
+                auto_tiers: Vec::new(),
+                price_table: prices(),
+                budget: crate::model::BudgetSettings::default(),
+            };
+            let db = Arc::new(Mutex::new(Db::open_memory().unwrap()));
+            let state = crate::state::AppState::with_deadlines(
+                config,
+                db,
+                0,
+                crate::state::UpstreamDeadlines::default(),
+            );
+
+            let result = route_nonstreaming(
+                &state,
+                &Identity::global(),
+                "openai",
+                &standard,
+                br#"{"model":"m","messages":[]}"#,
+                false,
+            )
+            .await;
+            assert_eq!(result.status, expected_status);
+            if expected_status == 200 {
+                assert_eq!(result.served_by, fallback_ident);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn per_route_last_resort_does_not_enable_fallback_for_other_routes() {
+        use thegn_core::config_model_proxy::{
+            ModelProviderKind, ModelProxyConfig, ProviderEntry, RouteBackend, RouteEntry,
+        };
+
+        let healthy_url = completion_server().await;
+        let broken = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let broken_addr = broken.local_addr().unwrap();
+        drop(broken);
+        let raw = ModelProxyConfig {
+            enabled: true,
+            providers: vec![
+                ProviderEntry {
+                    name: "healthy".into(),
+                    kind: ModelProviderKind::Openai,
+                    base_url: healthy_url,
+                    subscription: true,
+                    ..Default::default()
+                },
+                ProviderEntry {
+                    name: "broken".into(),
+                    kind: ModelProviderKind::Openai,
+                    base_url: format!("http://{broken_addr}"),
+                    subscription: true,
+                    ..Default::default()
+                },
+            ],
+            routes: vec![
+                RouteEntry {
+                    name: "primary".into(),
+                    last_resort: true,
+                    backends: vec![RouteBackend {
+                        provider: "healthy".into(),
+                        model: "m".into(),
+                    }],
+                    ..Default::default()
+                },
+                RouteEntry {
+                    name: "other".into(),
+                    backends: vec![RouteBackend {
+                        provider: "broken".into(),
+                        model: "m".into(),
+                    }],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let config = crate::config::build(&raw).unwrap();
+        assert!(!config.last_resort);
+        let other = config
+            .routes
+            .iter()
+            .find(|route| route.name == "other")
+            .unwrap()
+            .clone();
+        let state = crate::state::AppState::new(
+            config,
+            Arc::new(Mutex::new(Db::open_memory().unwrap())),
+            0,
+        );
+
+        let result = route_nonstreaming(
+            &state,
+            &Identity::global(),
+            "openai",
+            &other,
+            br#"{"model":"m","messages":[]}"#,
+            false,
+        )
+        .await;
+
+        assert_eq!(result.served_by, "none");
+        assert_eq!(result.status, 503);
+    }
+
+    #[test]
+    fn apply_transforms_requests_usage_on_streaming_bodies() {
+        let backend = lane("openai", "", None);
+        let streaming = br#"{"model":"client","stream":true,"messages":[]}"#;
+        let parsed: Value = serde_json::from_slice(streaming).unwrap();
+        let transformed = apply_transforms(&backend, parsed, streaming);
+        let sent: Value = serde_json::from_slice(&transformed).unwrap();
+        assert_eq!(sent["stream_options"]["include_usage"], Value::Bool(true));
+
+        let buffered = br#"{"model":"client","stream":false,"messages":[]}"#;
+        let parsed: Value = serde_json::from_slice(buffered).unwrap();
+        let transformed = apply_transforms(&backend, parsed, buffered);
+        let sent: Value = serde_json::from_slice(&transformed).unwrap();
+        assert!(sent.get("stream_options").is_none());
+    }
+
     #[test]
     fn parse_usage_reads_cache_tokens() {
         let u = parse_usage(
@@ -1491,8 +1916,169 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn skipped_only_route_does_not_parse_request_body() {
+        let mut backend = lane("only", "", None);
+        backend.inflight_cap = 1;
+        let ident = backend.identity();
+        let route = route_with(vec![backend], RoutingStrategy::Sequential);
+        let state = proxy_state(crate::relay::RelayConfig::default());
+        let _held = state.inflight.try_acquire(&ident, 1).unwrap();
+        super::test_probe::take_request_parses();
+
+        let result = route_nonstreaming(
+            &state,
+            &Identity::global(),
+            "openai",
+            &route,
+            br#"{"model":"m","messages":[]}"#,
+            false,
+        )
+        .await;
+
+        assert_eq!(result.served_by, "none");
+        assert_eq!(super::test_probe::take_request_parses(), 0);
+    }
+
+    #[tokio::test]
+    async fn route_streaming_failure_writes_an_all_failed_audit_row() {
+        let mut backend = lane("only", "", None);
+        backend.inflight_cap = 1;
+        let ident = backend.identity();
+        let route = streaming_route(backend);
+        let state = proxy_state(crate::relay::RelayConfig::default());
+        let _held = state.inflight.try_acquire(&ident, 1).unwrap();
+        let outcome = route_streaming(
+            state.clone(),
+            Identity::global(),
+            Surface::Anthropic,
+            &route,
+            "m",
+            br#"{"model":"m","stream":true}"#,
+            false,
+        )
+        .await;
+        assert!(matches!(outcome, StreamOutcome::Failed));
+        let rows = state
+            .db
+            .lock()
+            .unwrap()
+            .model_proxy_requests_since(0, 10)
+            .unwrap();
+        assert_eq!(rows.len(), 1, "one audit row per failed streaming request");
+        assert_eq!(rows[0].outcome, "all_failed");
+        assert_eq!(rows[0].protocol, "anthropic");
+    }
+
+    #[tokio::test]
+    async fn buffered_anthropic_304_falls_through_before_auditing_success() {
+        let bad_url = status_server(304, b"").await;
+        let mut bad_backend = lane("anthropic-empty", "", None);
+        bad_backend.wire = crate::model::Wire::Anthropic;
+        bad_backend.base_url = bad_url;
+        let mut good_backend = lane("openai-good", "", None);
+        good_backend.base_url = mock_stream_server(Duration::ZERO, true).await;
+        let route = route_with(vec![bad_backend, good_backend], RoutingStrategy::Sequential);
+        let state = proxy_state(crate::relay::RelayConfig::default());
+
+        let outcome = route_streaming(
+            state.clone(),
+            Identity::global(),
+            Surface::OpenAi,
+            &route,
+            "m",
+            br#"{"model":"m","stream":true}"#,
+            false,
+        )
+        .await;
+
+        let StreamOutcome::Body(body) = outcome else {
+            panic!("the second lane should produce a usable stream");
+        };
+        let chunks = body.into_data_stream().collect::<Vec<_>>().await;
+        assert!(!chunks.is_empty());
+        let rows = state
+            .db
+            .lock()
+            .unwrap()
+            .model_proxy_requests_since(0, 10)
+            .unwrap();
+        assert_eq!(
+            rows.len(),
+            1,
+            "one audit row per successful streaming request"
+        );
+        assert_eq!(rows[0].outcome, "ok_stream");
+        assert_eq!(rows[0].backend, "openai-good");
+    }
+
+    #[tokio::test]
+    async fn buffered_anthropic_304_writes_one_terminal_failure_audit_row() {
+        let mut backend = lane("anthropic-empty", "", None);
+        backend.wire = crate::model::Wire::Anthropic;
+        backend.base_url = status_server(304, b"").await;
+        let route = streaming_route(backend);
+        let state = proxy_state(crate::relay::RelayConfig::default());
+
+        let outcome = route_streaming(
+            state.clone(),
+            Identity::global(),
+            Surface::OpenAi,
+            &route,
+            "m",
+            br#"{"model":"m","stream":true}"#,
+            false,
+        )
+        .await;
+
+        assert!(matches!(outcome, StreamOutcome::Failed));
+        let rows = state
+            .db
+            .lock()
+            .unwrap()
+            .model_proxy_requests_since(0, 10)
+            .unwrap();
+        assert_eq!(rows.len(), 1, "one audit row per failed streaming request");
+        assert_eq!(rows[0].outcome, "all_failed");
+    }
+
+    #[tokio::test]
+    async fn oversized_anthropic_receipt_is_saturated_through_proxy_accounting() {
+        let mut backend = lane("anthropic", "", None);
+        backend.wire = crate::model::Wire::Anthropic;
+        backend.base_url = oversized_anthropic_receipt_server().await;
+        let route = route_with(vec![backend], RoutingStrategy::Sequential);
+        let state = proxy_state(crate::relay::RelayConfig::default());
+
+        let result = route_nonstreaming(
+            &state,
+            &Identity::global(),
+            "openai",
+            &route,
+            br#"{"model":"m","messages":[]}"#,
+            false,
+        )
+        .await;
+
+        assert_eq!(result.status, 200);
+        let client: Value = serde_json::from_slice(&result.body).unwrap();
+        assert_eq!(client["usage"]["prompt_tokens"], Value::from(u64::MAX));
+        assert_eq!(client["usage"]["completion_tokens"], 1);
+        assert_eq!(client["usage"]["total_tokens"], Value::from(u64::MAX));
+
+        let db = state.db.lock().unwrap();
+        let rows = db.model_proxy_requests_since(0, 10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].input_tokens, i64::MAX);
+        assert_eq!(rows[0].output_tokens, 1);
+        assert_eq!(rows[0].cache_read_tokens, 2);
+        let spend = db.model_proxy_budget_state("global").unwrap().unwrap();
+        assert_eq!(spend.spent_tokens, i64::MAX);
+    }
+
+    #[tokio::test]
     async fn route_streaming_rejects_a_saturated_sole_backend() {
-        let backend = lane("only", "", None);
+        let mut backend = lane("only", "", None);
+        backend.inflight_cap = 1;
         let ident = backend.identity();
         let rate = backend.rate;
         let route = streaming_route(backend);
@@ -1900,6 +2486,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn context_limits_skip_small_lane_for_buffered_and_streaming_requests() {
+        use std::sync::atomic::Ordering;
+
+        let (small_url, small_calls) = counted_server(false).await;
+        let (large_url, large_calls) = counted_server(false).await;
+        let mut small = lane("small", "", None);
+        small.base_url = small_url;
+        small.context_limit = 5;
+        let mut large = lane("large", "", None);
+        large.base_url = large_url;
+        large.context_limit = 20;
+        let route = route_with(
+            vec![small.clone(), large.clone()],
+            RoutingStrategy::Sequential,
+        );
+        let state = proxy_state(crate::relay::RelayConfig::default());
+        let body = br#"{"model":"m","messages":[{"content":"long enough request"}]}"#;
+
+        let result =
+            route_nonstreaming(&state, &Identity::global(), "openai", &route, body, false).await;
+
+        assert_eq!(result.served_by, large.identity());
+        assert_eq!(small_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(large_calls.load(Ordering::SeqCst), 1);
+
+        let (small_stream_url, small_stream_calls) = counted_server(true).await;
+        let (large_stream_url, large_stream_calls) = counted_server(true).await;
+        small.base_url = small_stream_url;
+        large.base_url = large_stream_url;
+        let stream_route = route_with(
+            vec![small.clone(), large.clone()],
+            RoutingStrategy::Sequential,
+        );
+        let outcome = route_streaming(
+            state.clone(),
+            Identity::global(),
+            Surface::OpenAi,
+            &stream_route,
+            "m",
+            br#"{"model":"m","messages":[{"content":"long enough request"}],"stream":true}"#,
+            false,
+        )
+        .await;
+
+        assert!(matches!(outcome, StreamOutcome::Body(_)));
+        assert_eq!(small_stream_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(large_stream_calls.load(Ordering::SeqCst), 1);
+
+        let (fits_url, fits_calls) = counted_server(false).await;
+        let mut fits = lane("fits", "", None);
+        fits.base_url = fits_url;
+        fits.context_limit = 100;
+        let mut later = lane("later", "", None);
+        let (later_url, later_calls) = counted_server(false).await;
+        later.base_url = later_url;
+        later.context_limit = 200;
+        let fits_route = route_with(vec![fits.clone(), later], RoutingStrategy::Sequential);
+        let fits_result = route_nonstreaming(
+            &state,
+            &Identity::global(),
+            "openai",
+            &fits_route,
+            br#"{"model":"m","messages":[]}"#,
+            false,
+        )
+        .await;
+        assert_eq!(fits_result.served_by, fits.identity());
+        assert_eq!(fits_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(later_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
     async fn buffered_total_deadline_stops_a_trickling_body() {
         let mut trickle = lane("trickle", "", None);
         trickle.base_url = buffered_trickle_server(Duration::from_millis(20)).await;
@@ -1961,8 +2619,17 @@ mod tests {
         .expect("the total error-body read deadline should fall through");
         assert!(matches!(outcome, StreamOutcome::Failed));
         assert!(start.elapsed() < Duration::from_millis(300));
-        assert!(state.metrics.render().contains("reason=\"idle_timeout\""));
+        let rendered = state.metrics.render();
+        assert!(rendered.contains("reason=\"idle_timeout\""));
         assert!(state.health.is_exhausted(&ident, &model, now_ms()));
+        // One attempt, one fall-through: the read failure is not counted
+        // again as `exhausted`/`soft_fail`.
+        let fallthroughs: Vec<&str> = rendered
+            .lines()
+            .filter(|line| line.starts_with("model_proxy_fallthroughs_total{"))
+            .collect();
+        assert_eq!(fallthroughs.len(), 1, "{fallthroughs:?}");
+        assert!(fallthroughs[0].ends_with(" 1"), "{fallthroughs:?}");
     }
 
     #[tokio::test]

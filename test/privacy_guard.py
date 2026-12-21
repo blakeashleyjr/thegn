@@ -13,6 +13,7 @@ about, and that quoting is not a live pointer. The rule matches `audits/` not pr
 so a compound like `sandbox-audits/` is not swept (and is also not the private tree's path).
 """
 import hashlib
+import os
 import re
 import subprocess
 import sys
@@ -71,11 +72,23 @@ def main() -> int:
     root = Path(__file__).resolve().parent.parent
     files = subprocess.run(["git", "-C", str(root), "ls-files", "-z"], capture_output=True, check=True).stdout
     failures = 0
-    for rel in files.decode().split("\0"):
+    for rel in os.fsdecode(files).split("\0"):
         if not rel or rel in SKIP:
             continue
+        path = root / rel
         try:
-            text = (root / rel).read_text(encoding="utf-8")
+            # Guard the same boundary as `thegn scrub`: never open a tracked
+            # symlink or traverse a symlinked ancestor before the CLI runs.
+            current = root
+            unsafe = False
+            for part in Path(rel).parts:
+                current = current / part
+                if current.is_symlink():
+                    unsafe = True
+                    break
+            if unsafe or ".git" in Path(rel).parts:
+                continue
+            text = path.read_text(encoding="utf-8")
         except (UnicodeDecodeError, IsADirectoryError, FileNotFoundError):
             continue
         audits_allowed = (

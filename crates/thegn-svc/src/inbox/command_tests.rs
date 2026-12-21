@@ -128,6 +128,33 @@ echo '{"method":"items","params":{"items":[{"id":"c"}]}}'
 }
 
 #[test]
+fn an_oversized_command_output_line_is_rejected() {
+    let valid = r#"{"method":"items","params":{"items":[{"id":"partial"}]}}"#;
+    let command = format!(
+        "printf '%s\\n' '{valid}'; head -c {} /dev/zero | tr '\\000' x",
+        proc::MAX_LINE_BYTES + 1
+    );
+    let why = parse_err(block_on(script(&command, &[]).fetch("", 10)));
+    assert!(why.contains("output exceeded"), "{why}");
+}
+
+#[test]
+fn cumulative_output_over_limit_discards_an_initially_valid_page() {
+    let command = r#"
+payload="$(head -c 1048400 /dev/zero | tr '\000' x)"
+printf '{"method":"items","params":{"items":[{"id":"partial"}]}}\n'
+i=0
+while [ "$i" -lt 9 ]; do
+  printf '{"method":"items","params":{"items":[{"id":"padding","title":"%s"}]}}\n' "$payload"
+  i=$((i + 1))
+done
+"#;
+    let why = parse_err(block_on(script(command, &[]).fetch("", 10)));
+    assert!(why.contains("output exceeded"), "{why}");
+    assert!(why.contains("bytes"), "{why}");
+}
+
+#[test]
 fn unknown_verbs_conflicting_cursors_and_modes_fail_the_run() {
     let mut s = sink(true, 10);
     assert!(!s.line(r#"{"method":"events","params":{}}"#));
@@ -150,6 +177,40 @@ fn unknown_verbs_conflicting_cursors_and_modes_fail_the_run() {
 
     let mut s = sink(true, 10);
     assert!(!s.line(r#"{"method":"items","params":{"mode":"bogus"}}"#));
+}
+
+#[test]
+fn malformed_id_types_fail_the_message_but_missing_ids_are_dropped() {
+    let mut s = sink(false, 10);
+    assert!(s.line(r#"{"method":"items","params":{"items":[{}]}}"#));
+    assert!(finish(stream(s), false).unwrap().items.is_empty());
+
+    let mut s = sink(false, 10);
+    assert!(!s.line(r#"{"method":"items","params":{"items":[{"id":123}]}}"#));
+    assert!(matches!(s.error, Some(InboxError::Parse(_))));
+}
+
+#[test]
+fn himalaya_v3_json_shape_maps_into_the_command_items_protocol() {
+    let body = r#"printf '%s\n' '{"envelopes":[{"id":"1","subject":null,"from":[{"name":"Ann","email":"ann@example.org"}],"flags":[{"raw":"\\Seen","iana":"seen"}]},{"id":"2","subject":"Hello","from":[{"name":null,"email":"bob@example.org"}],"flags":[]}],"nextPage":null,"total":null,"errors":[]}' | jq -c '{method:"items", params:{mode:"snapshot", items:[.envelopes[] | {id:("msg-" + .id), title:(.subject // ""), from:([.from[]? | (.name // .email // "")] | join(", ")), labels:[.flags[]? | (.iana // .raw)]}]}}'"#;
+    let page = block_on(script(body, &[]).fetch("", 10)).unwrap();
+    assert_eq!(page.items.len(), 2);
+    assert_eq!(page.items[0].id, "msg-1");
+    assert_eq!(page.items[0].title, "");
+    assert_eq!(page.items[0].from, "Ann");
+    assert_eq!(page.items[0].labels, ["seen"]);
+    assert_eq!(page.items[1].id, "msg-2");
+    assert_eq!(page.items[1].title, "Hello");
+    assert_eq!(page.items[1].from, "bob@example.org");
+}
+
+#[test]
+fn himalaya_partial_json_with_a_failed_exit_does_not_emit_a_snapshot() {
+    let body = r#"output="$(printf '%s' '{"envelopes":[{"id":"msg-1","subject":"Partial","from":[],"flags":[]}],"nextPage":null,"total":null,"errors":[{"id":"msg-2"}]}'; exit 3)" || exit $?; printf '%s\n' "$output" | jq -c '{method:"items", params:{items:[.envelopes[] | {id:.id}]}}'"#;
+    assert!(matches!(
+        block_on(script(body, &[]).fetch("", 10)),
+        Err(InboxError::Subprocess(_))
+    ));
 }
 
 #[test]
@@ -256,6 +317,7 @@ fn a_long_secret_cut_into_an_unknown_verb_quote_is_still_redacted() {
 }
 
 static RUNS: AtomicUsize = AtomicUsize::new(0);
+static CAPTURED_ARGV: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 fn counting_runner(
     _argv: &[String],
@@ -266,6 +328,20 @@ fn counting_runner(
     _cancel: &dyn Fn() -> bool,
 ) -> Result<StreamRun<ItemSink>, PluginError> {
     RUNS.fetch_add(1, Ordering::SeqCst);
+    let mut sink = sink;
+    sink.line(r#"{"method":"items","params":{}}"#);
+    Ok(stream(sink))
+}
+
+fn capturing_runner(
+    argv: &[String],
+    _env: &BTreeMap<String, String>,
+    _cwd: Option<&Path>,
+    _timeout: Duration,
+    sink: ItemSink,
+    _cancel: &dyn Fn() -> bool,
+) -> Result<StreamRun<ItemSink>, PluginError> {
+    *CAPTURED_ARGV.lock().unwrap() = argv.to_vec();
     let mut sink = sink;
     sink.line(r#"{"method":"items","params":{}}"#);
     Ok(stream(sink))
@@ -335,6 +411,93 @@ fn a_timeout_kills_the_process_group() {
         );
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+// Unix-only: dropping a fetch is the daemon's cancellation path and must kill
+// the command's process group, just like its deadline path.
+#[cfg(unix)]
+#[test]
+fn cancelling_a_fetch_kills_the_process_group() {
+    fn process_is_live(pid: i32) -> bool {
+        if cfg!(target_os = "linux")
+            && let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            && stat
+                .rsplit_once(')')
+                .is_some_and(|(_, rest)| rest.trim_start().starts_with('Z'))
+        {
+            return false;
+        }
+        // SAFETY: signal 0 only checks whether this pid still exists.
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    fn process_is_reaped(pid: i32) -> bool {
+        // SAFETY: signal 0 only checks whether this pid still exists.
+        let gone = unsafe { libc::kill(pid, 0) == -1 };
+        gone && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let pid_file = dir.path().join("child.pid");
+    let leader_file = dir.path().join("leader.pid");
+    let backend = CommandBackend::new(&account(
+        vec![
+            "sh".into(),
+            "-c".into(),
+            "sleep 120 & echo $! > \"$1\"; echo $$ > \"$2\"; wait".into(),
+            "sh".into(),
+            pid_file.to_string_lossy().into_owned(),
+            leader_file.to_string_lossy().into_owned(),
+        ],
+        &[],
+    ));
+
+    block_on(async {
+        let fetch = tokio::spawn(async move { backend.fetch("", 5).await });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let child_pid = loop {
+            if let Ok(contents) = std::fs::read_to_string(&pid_file)
+                && let Ok(pid) = contents.trim().parse::<i32>()
+                && pid > 0
+            {
+                break pid;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "command did not publish child pid"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        let leader_pid: i32 = loop {
+            if let Ok(contents) = std::fs::read_to_string(&leader_file)
+                && let Ok(pid) = contents.trim().parse::<i32>()
+                && pid > 0
+            {
+                break pid;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "command did not publish leader pid"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        fetch.abort();
+        assert!(fetch.await.unwrap_err().is_cancelled());
+
+        // Keep this runtime alive while cancellation is observed. Dropping it
+        // here would wait for spawn_blocking's ordinary 20-second timeout.
+        let cancellation_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if !process_is_live(child_pid) && process_is_reaped(leader_pid) {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < cancellation_deadline,
+                "cancellation did not terminate and reap leader {leader_pid} and child {child_pid}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
 }
 
 #[test]
@@ -444,16 +607,40 @@ fn scrub_redacts_env_values_and_arguments_longest_first() {
 }
 
 #[test]
-fn capped_stderr_redacts_a_secret_prefix_at_the_limit() {
+fn capped_stderr_redacts_a_secret_suffix_at_the_cut() {
+    // `proc` keeps the stderr tail, so the cut can fall inside a secret at
+    // the start of the captured text.
     let secret = "sentinel-secret-value";
-    let prefix = &secret[..secret.len() / 2];
+    let suffix = &secret[secret.len() / 2..];
     let scrub = SecretScrub::for_account(
         &[],
         &BTreeMap::from([("K".to_string(), secret.to_string())]),
     );
-    let stderr = format!("{}{}", "x".repeat(proc::MAX_STDERR - prefix.len()), prefix);
+    let stderr = format!("{}{}", suffix, "x".repeat(proc::MAX_STDERR - suffix.len()));
     let scrubbed = scrub.scrub_capped_stderr(&stderr);
-    assert!(scrubbed.ends_with("<redacted>"), "{scrubbed:?}");
+    assert!(scrubbed.starts_with("<redacted>x"), "{scrubbed:?}");
+    assert!(!scrubbed.contains(suffix), "{scrubbed:?}");
+}
+
+#[test]
+fn capped_stderr_redacts_overlapping_secret_suffixes_from_original_text() {
+    let scrub = SecretScrub::for_account(
+        &[],
+        &BTreeMap::from([
+            ("LONG".to_string(), "prefix-visibleXYZ".to_string()),
+            ("SHORT".to_string(), "XYZ".to_string()),
+        ]),
+    );
+    let stderr = format!(
+        "visibleXYZ{}",
+        "x".repeat(proc::MAX_STDERR - "visibleXYZ".len())
+    );
+    assert_eq!(stderr.len(), proc::MAX_STDERR);
+
+    let scrubbed = scrub.scrub_capped_stderr(&stderr);
+    assert!(scrubbed.starts_with("<redacted>"), "{scrubbed:?}");
+    assert!(!scrubbed.contains("visibleXYZ"), "{scrubbed:?}");
+    assert!(!scrubbed.contains("visible"), "{scrubbed:?}");
 }
 
 #[test]
@@ -503,6 +690,48 @@ fn caps_kind_and_timeout_clamp() {
 }
 
 #[test]
+fn the_probe_and_runner_share_program_path_normalization() {
+    let expanded_account = account(vec!["~/".into()], &[]);
+    let home = thegn_core::util::home();
+    let expected = home
+        .to_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| "~/".to_string());
+    assert_eq!(
+        availability(&expanded_account).is_ready(),
+        Path::new(&expected).exists()
+    );
+    CAPTURED_ARGV.lock().unwrap().clear();
+    let backend = CommandBackend::new(&expanded_account).with_runner(capturing_runner);
+    block_on(backend.fetch("", 10)).unwrap();
+    let argv = CAPTURED_ARGV.lock().unwrap();
+    assert_eq!(argv.len(), 1);
+    assert_eq!(argv[0], expected);
+    drop(argv);
+
+    let bare_account = account(vec!["~".into()], &[]);
+    assert_eq!(
+        availability(&bare_account).is_ready(),
+        crate::seam::registry::binary_availability("~").is_ready()
+    );
+    CAPTURED_ARGV.lock().unwrap().clear();
+    let backend = CommandBackend::new(&bare_account).with_runner(capturing_runner);
+    block_on(backend.fetch("", 10)).unwrap();
+    let argv = CAPTURED_ARGV.lock().unwrap();
+    assert_eq!(argv.len(), 1);
+    assert_eq!(argv[0], "~");
+}
+
+#[cfg(unix)]
+#[test]
+fn non_utf8_home_keeps_the_tilde_path_without_lossy_substitution() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let home = Path::new(std::ffi::OsStr::from_bytes(b"/tmp/home-\xff"));
+    assert_eq!(normalize_program_path_in("~/bin/tool", home), "~/bin/tool");
+}
+
+#[test]
 fn probe_reports_availability_and_the_authority_note() {
     let report = probe(&account(vec!["sh".into()], &[]));
     assert_eq!(report.id, "command:feed");
@@ -528,4 +757,32 @@ fn probe_reports_availability_and_the_authority_note() {
             .availability
             .is_unavailable()
     );
+}
+
+#[test]
+fn a_missing_cwd_fails_the_fetch_and_the_probe() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("typo-dir");
+    let mut acct = account(
+        vec![
+            "sh".into(),
+            "-c".into(),
+            r#"echo '{"method":"snapshot","params":{}}'; echo '{"method":"done","params":{}}'"#
+                .into(),
+        ],
+        &[],
+    );
+    acct.cwd = missing.to_string_lossy().into_owned();
+    let result = block_on(CommandBackend::new(&acct).fetch("", 5));
+    match result {
+        Err(InboxError::Io(why)) => assert!(why.contains("cwd not found"), "{why}"),
+        other => panic!("expected Io(cwd not found), got {other:?}"),
+    }
+    let report = probe(&acct);
+    match &report.availability {
+        Availability::Unavailable(why) => assert!(why.contains("cwd not found"), "{why}"),
+        other => panic!("expected Unavailable, got {other:?}"),
+    }
+    acct.cwd = dir.path().to_string_lossy().into_owned();
+    assert!(probe(&acct).availability.is_ready());
 }

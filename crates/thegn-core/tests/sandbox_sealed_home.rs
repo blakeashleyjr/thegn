@@ -467,7 +467,8 @@ fn mount_deny_follows_symlinks_on_host_and_dest() {
         sealed_denies_mount(&m(h, &h.to_string_lossy()), h),
         "$HOME is an ancestor"
     );
-    assert!(!sealed_denies_mount(
+    // THE-3549: sealed panes deny ambient host Git config.
+    assert!(sealed_denies_mount(
         &m(
             &h.join(".gitconfig"),
             &h.join(".gitconfig").to_string_lossy()

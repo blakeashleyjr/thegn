@@ -40,6 +40,7 @@ use thegn_core::stage_land::{RuleStanding, UnattendedFacts};
 
 use super::lead_caps::merge_drain::{self, DrainEnv};
 use super::service::DaemonService;
+use super::stage_executor::{Clock, DbOpener};
 
 /// The notification kind an escalation rings with.
 const ATTENTION_KIND: &str = "agent_attention";
@@ -132,22 +133,26 @@ pub(crate) fn enqueue_hold(
 pub(crate) async fn on_terminal(
     svc: &Arc<DaemonService>,
     cfg: &Arc<Config>,
+    open_db: &DbOpener,
+    clock: &Clock,
     ctx: &LaneCtx,
     action: &SuperviseAction,
 ) -> anyhow::Result<TerminalOutcome> {
-    let chain = read_chain(svc, &ctx.chain).await?;
+    let chain = read_chain(open_db, &ctx.chain).await?;
     let autonomies: Vec<Option<String>> = chain.iter().map(|(a, _)| a.clone()).collect();
     let autonomy = thegn_core::stage_land::lane_autonomy(&autonomies);
     match action {
         SuperviseAction::Enqueue { commit_sha, .. } => {
-            enqueue(svc, cfg, ctx, autonomy, commit_sha).await
+            enqueue(svc, cfg, open_db, clock, ctx, autonomy, commit_sha).await
         }
         SuperviseAction::Escalate {
             why: EscalationReason::AwaitingApproval { stage, commit_sha },
             ..
         } => {
             let decision = if autonomy == Autonomy::Merge {
-                let facts = gather_unattended(svc, cfg, ctx, &chain, commit_sha).await?;
+                let now_ms = clock();
+                let facts =
+                    gather_unattended(open_db, cfg, ctx, &chain, commit_sha, now_ms).await?;
                 let standing = thegn_core::stage_land::unattended_land(&facts);
                 let replanned = standing.is_ok().then(|| {
                     let sup = thegn_core::stage_land::without_approval(&cfg.pipeline.supervisor);
@@ -155,7 +160,7 @@ pub(crate) async fn on_terminal(
                         std::slice::from_ref(&ctx.facts),
                         &cfg.pipeline,
                         &sup,
-                        thegn_core::util::now_ms(),
+                        now_ms,
                     )
                     .into_iter()
                     .next()
@@ -166,7 +171,7 @@ pub(crate) async fn on_terminal(
             };
             match decision {
                 Decision::Enqueue { commit_sha } => {
-                    enqueue(svc, cfg, ctx, autonomy, &commit_sha).await
+                    enqueue(svc, cfg, open_db, clock, ctx, autonomy, &commit_sha).await
                 }
                 Decision::Ask(reason) => ask(svc, ctx, stage, commit_sha, &reason).await,
             }
@@ -181,6 +186,8 @@ pub(crate) async fn on_terminal(
 async fn enqueue(
     svc: &Arc<DaemonService>,
     cfg: &Arc<Config>,
+    open_db: &DbOpener,
+    clock: &Clock,
     ctx: &LaneCtx,
     autonomy: Autonomy,
     commit_sha: &str,
@@ -204,16 +211,21 @@ async fn enqueue(
         return held(enqueue_hold(autonomy, false, false, &Ok(())));
     }
     let budget_cfg = Arc::clone(cfg);
-    let (paused, budget) = svc
-        .with_db(move |db| {
-            Ok((
-                thegn_core::automation_control::paused_fail_closed(db),
-                crate::automation_budget::admit(db, &budget_cfg, SpawnKind::NextStage)
-                    .map_err(|refusal| refusal.to_string()),
-            ))
-        })
-        .await
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let budget_open_db = Arc::clone(open_db);
+    let budget_clock = Arc::clone(clock);
+    let (paused, budget) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+        let db = budget_open_db()?;
+        let budgets = thegn_core::automation_budget::Budgets::from_config(
+            &budget_cfg.effective_automations(),
+        );
+        Ok((
+            thegn_core::automation_control::paused_fail_closed(&db),
+            crate::automation_budget::admit_at(&db, &budgets, budget_clock(), SpawnKind::NextStage)
+                .map_err(|refusal| refusal.to_string()),
+        ))
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("budget task: {e}"))??;
     if let Some(reason) = enqueue_hold(autonomy, true, paused, &budget) {
         return held(Some(reason));
     }
@@ -243,9 +255,10 @@ async fn enqueue(
         .is_some_and(|h| same_commit(h, commit_sha))
     {
         let dq_cfg = Arc::clone(cfg);
+        let dq_open_db = Arc::clone(open_db);
         let dq_worktree = PathBuf::from(&ctx.worktree);
         let dequeued = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-            let db = Db::open()?;
+            let db = dq_open_db()?;
             crate::merge_ops::dequeue_worktree(&dq_cfg, &db, &dq_worktree)
         })
         .await
@@ -342,16 +355,18 @@ fn bound_reason(reason: &str) -> String {
 
 /// `(autonomy, automation_rule)` of every row in the chain, root first.
 async fn read_chain(
-    svc: &DaemonService,
+    open_db: &DbOpener,
     chain: &[i64],
 ) -> anyhow::Result<Vec<(Option<String>, Option<String>)>> {
     let ids = chain.to_vec();
-    svc.with_db(move |db| {
+    let open_db = Arc::clone(open_db);
+    tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+        let db = open_db()?;
         use thegn_core::store::NotificationStore;
         ids.iter().map(|id| db.dispatch_automation(*id)).collect()
     })
     .await
-    .map_err(|e| anyhow::anyhow!("{e}"))
+    .map_err(|e| anyhow::anyhow!("chain task: {e}"))?
 }
 
 /// The lane's current head, re-read from git (off the loop). `None` when it
@@ -380,11 +395,12 @@ fn same_commit(a: &str, b: &str) -> bool {
 
 /// Everything [`thegn_core::stage_land::unattended_land`] decides on.
 async fn gather_unattended(
-    svc: &Arc<DaemonService>,
+    open_db: &DbOpener,
     cfg: &Arc<Config>,
     ctx: &LaneCtx,
     chain: &[(Option<String>, Option<String>)],
     commit_sha: &str,
+    now_ms: i64,
 ) -> anyhow::Result<UnattendedFacts> {
     let head = read_head(&ctx.worktree).await;
     let head_matches = head.as_deref().is_some_and(|h| same_commit(h, commit_sha));
@@ -392,16 +408,22 @@ async fn gather_unattended(
     let ids = ctx.chain.clone();
     let head_sha = head.unwrap_or_default();
     let db_cfg = Arc::clone(cfg);
+    let db_open_db = Arc::clone(open_db);
     let leaf = ctx.row;
-    let (rule, validations_green, paused, budget_ok, passed) = svc
-        .with_db(move |db| {
+    let (rule, validations_green, paused, budget_ok, passed) =
+        tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+            let db = db_open_db()?;
             let rule = rule_id
                 .as_deref()
-                .and_then(|id| rule_standing(&db_cfg, db, id));
-            let green = chain_validations_green(&db_cfg, db, &ids, &head_sha);
-            let paused = thegn_core::automation_control::paused_fail_closed(db);
+                .and_then(|id| rule_standing(&db_cfg, &db, id, now_ms));
+            let green = chain_validations_green(&db_cfg, &db, &ids, &head_sha);
+            let paused = thegn_core::automation_control::paused_fail_closed(&db);
+            let budgets = thegn_core::automation_budget::Budgets::from_config(
+                &db_cfg.effective_automations(),
+            );
             let budget_ok =
-                crate::automation_budget::admit(db, &db_cfg, SpawnKind::NextStage).is_ok();
+                crate::automation_budget::admit_at(&db, &budgets, now_ms, SpawnKind::NextStage)
+                    .is_ok();
             let passed = {
                 use thegn_core::store::NotificationStore;
                 db.get_dispatch(leaf)
@@ -412,7 +434,7 @@ async fn gather_unattended(
             Ok((rule, green, paused, budget_ok, passed))
         })
         .await
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
+        .map_err(|e| anyhow::anyhow!("unattended check task: {e}"))??;
     let entry = cfg
         .pipeline
         .entry()
@@ -496,7 +518,7 @@ fn first_stage_terminal(entry: Option<&str>, stage: &str, chain_len: usize) -> b
 /// The standing of `rule_id` among the currently compiled rules (config via
 /// `effective_automations`, Lead via `with_lead_rules`; read only). `None`
 /// when it is not loaded (or the config does not compile: fail closed).
-fn rule_standing(cfg: &Config, db: &Db, rule_id: &str) -> Option<RuleStanding> {
+fn rule_standing(cfg: &Config, db: &Db, rule_id: &str, now_ms: i64) -> Option<RuleStanding> {
     use thegn_core::store::AutomationStore;
     let effective = cfg.effective_automations();
     if !effective.enabled {
@@ -528,7 +550,7 @@ fn rule_standing(cfg: &Config, db: &Db, rule_id: &str) -> Option<RuleStanding> {
                     &row.body_json,
                     Autonomy::Merge,
                 );
-                crate::automation_arming::armed_set(db, thegn_core::util::now_ms())
+                crate::automation_arming::armed_set(db, now_ms)
                     .contains(&(rule_id.to_string(), sha))
             });
         if owner_armed {
@@ -603,6 +625,7 @@ pub(crate) fn escalation_key(row: i64, head_sha: &str, token: &str) -> String {
 pub(crate) async fn on_escalate(
     svc: &Arc<DaemonService>,
     cfg: &Arc<Config>,
+    open_db: &DbOpener,
     ctx: &LaneCtx,
     why: &EscalationReason,
 ) -> anyhow::Result<()> {
@@ -619,13 +642,14 @@ pub(crate) async fn on_escalate(
         ctx.issue_id, ctx.stage
     ));
     let worktree = ctx.worktree.clone();
-    let fresh = svc
-        .with_db(move |db| {
-            use thegn_core::store::NotificationStore;
-            db.put_notification_once_id(ATTENTION_KIND, &key, &message, &worktree)
-        })
-        .await
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let notification_open_db = Arc::clone(open_db);
+    let fresh = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+        let db = notification_open_db()?;
+        use thegn_core::store::NotificationStore;
+        db.put_notification_once_id(ATTENTION_KIND, &key, &message, &worktree)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("notification task: {e}"))??;
     let Some(id) = fresh else {
         // Already rung for this row, head and reason.
         return Ok(());
@@ -807,6 +831,38 @@ mod tests {
         assert!(thegn_core::approval_request::parse_source_ref(&key).is_none());
     }
 
+    #[tokio::test]
+    async fn terminal_chain_reads_the_configured_store() {
+        use thegn_core::store::NotificationStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let first_path = dir.path().join("first/state.db");
+        let second_path = dir.path().join("second/state.db");
+        let first = Db::open_at(&first_path).unwrap();
+        let second = Db::open_at(&second_path).unwrap();
+        let new = || thegn_core::issue::NewDispatch::new("linear:THE-2843", "/wt", "codex");
+        let first_row = first.put_agent_dispatch(new()).unwrap();
+        let second_row = second.put_agent_dispatch(new()).unwrap();
+        assert_eq!(first_row, second_row);
+        first
+            .set_dispatch_automation(first_row, "merge", "first-rule")
+            .unwrap();
+        second
+            .set_dispatch_automation(second_row, "review", "second-rule")
+            .unwrap();
+
+        let first_opener: DbOpener = Arc::new(move || Db::open_at(&first_path));
+        let second_opener: DbOpener = Arc::new(move || Db::open_at(&second_path));
+        assert_eq!(
+            read_chain(&first_opener, &[first_row]).await.unwrap(),
+            vec![(Some("merge".into()), Some("first-rule".into()))]
+        );
+        assert_eq!(
+            read_chain(&second_opener, &[second_row]).await.unwrap(),
+            vec![(Some("review".into()), Some("second-rule".into()))]
+        );
+    }
+
     #[test]
     fn a_single_row_or_entry_stage_terminal_is_unreviewed() {
         assert!(first_stage_terminal(Some("plan"), "plan", 3));
@@ -949,6 +1005,6 @@ mod tests {
     fn rule_standing_is_none_when_automations_are_off_or_the_rule_is_gone() {
         let db = Db::open_memory().unwrap();
         let cfg = Config::default();
-        assert_eq!(rule_standing(&cfg, &db, "anything"), None);
+        assert_eq!(rule_standing(&cfg, &db, "anything", 0), None);
     }
 }

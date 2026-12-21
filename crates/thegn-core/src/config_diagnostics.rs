@@ -97,16 +97,20 @@ pub(crate) fn warn(message: &str) {
 }
 
 fn safe_warning(message: &str) -> String {
-    let redacted = crate::log_redact::redact_text_line(message);
-    // Environment and CLI parsers historically included the supplied value in
-    // "ignoring" warnings.  Those values are not needed for remediation and
-    // may be credentials, so retain only the key and the typed failure class.
-    if (redacted.contains("ignoring") || redacted.contains("override ignored"))
-        && let Some((key, _)) = redacted.split_once(':')
-    {
-        return format!("{key}: invalid supplied value (ignored)");
-    }
-    redacted
+    // Supplied-value failures never reach here with the value: parsers report
+    // them through `warn_supplied`, which builds a value-free message from the
+    // typed key and kind.  Everything else only needs log redaction.
+    crate::log_redact::redact_text_line(message)
+}
+
+/// Report an environment/CLI value that failed to parse: record the typed
+/// supplied-value failure and warn with a message built only from the key and
+/// the expected kind, so the supplied value (possibly a credential) is never
+/// formatted into a diagnostic.
+#[track_caller]
+pub(crate) fn warn_supplied(key: &str, kind: &str) {
+    supplied_error(key, kind);
+    warn(&format!("{key}: invalid {kind} value (ignored)"));
 }
 
 /// Record a parser-classified supplied-value failure without encoding the
@@ -295,14 +299,72 @@ mod tests {
     }
 
     #[test]
-    fn invalid_supplied_values_are_redacted_before_capture_or_emission() {
-        let warning = safe_warning(
-            "THEGN_ISSUES_LINEAR_API_KEY: not a valid value (\"supersecret\"); ignoring",
+    fn invalid_env_values_are_reported_without_the_supplied_value() {
+        let env = crate::config::MapEnv(
+            [
+                ("THEGN_SKILLS_ENABLED", "zq7Xk2LmNp9QrS4tUvWx"),
+                ("THEGN_PREVIEW_PORTS", "8080,zq7Xk2LmNp9QrS4tUvWx"),
+                ("THEGN_PREVIEW_FETCH_TIMEOUT_MS", "zq7Xk2LmNp9QrS4tUvWx"),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
         );
-        assert_eq!(
-            warning,
-            "THEGN_ISSUES_LINEAR_API_KEY: invalid supplied value (ignored)"
-        );
-        assert!(!warning.contains("supersecret"));
+        let (_, warnings, supplied) = capture_quiet(|| crate::config::env_overlay(&env));
+        assert_eq!(warnings.len(), 3, "{warnings:?}");
+        assert_eq!(supplied.len(), 3, "{supplied:?}");
+        for warning in &warnings {
+            assert!(!warning.contains("zq7Xk2"), "{warning}");
+        }
+        assert!(warnings.contains(&"THEGN_SKILLS_ENABLED: invalid boolean value (ignored)".into()));
+        assert!(warnings.contains(&"THEGN_PREVIEW_PORTS: invalid ports value (ignored)".into()));
+    }
+
+    #[test]
+    fn invalid_cli_override_is_reported_without_the_supplied_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "").unwrap();
+        let token = "zq7Xk2LmNp9QrS4tUvWx";
+        let override_value = format!("sandbox.enabled={token}");
+
+        let (_, warnings, supplied) = capture_quiet(|| {
+            crate::config::Config::try_load_layered(
+                &crate::config::MapEnv::default(),
+                &[override_value],
+                Some(path),
+            )
+        });
+
+        assert_eq!(supplied, vec!["sandbox.enabled:override"]);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(warnings[0], "sandbox.enabled: invalid override value (ignored)");
+        assert!(!warnings[0].contains(token), "{}", warnings[0]);
+    }
+
+    #[test]
+    fn unrelated_warnings_mentioning_ignoring_are_not_collapsed() {
+        // The collapse used to key on the word "ignoring"; a typed signal now
+        // decides, so remediation text in unrelated warnings survives.
+        let message =
+            "ignoring metrics target 'repo-command': command collectors are global config only";
+        assert_eq!(safe_warning(message), message);
+        let ((), warnings, supplied) = capture_quiet(|| warn(message));
+        assert_eq!(warnings, vec![message.to_string()]);
+        assert!(supplied.is_empty());
+    }
+
+    #[test]
+    fn prose_and_path_warnings_that_mention_ignoring_keep_their_text() {
+        for message in [
+            "using repo overlay /r/.thegn.toml; ignoring shadowed candidate(s): /r/.thegn.yaml",
+            "ignoring automations in /r/.thegn.toml: automation rules are global/profile config only",
+            "ignoring metrics target 'm': command collectors are global config only",
+            "/r/.thegn.toml: parse error: expected `=`; ignoring",
+            r"C:\r\.thegn.toml: parse error: expected `=`; ignoring",
+            "[[agents]] \"a\": drawer metadata is only valid on [[tools]]; ignoring it",
+        ] {
+            assert_eq!(safe_warning(message), message);
+        }
     }
 }

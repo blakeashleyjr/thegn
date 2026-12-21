@@ -100,9 +100,10 @@ pub enum Action {
         /// Dispatch even though the chunk-scope gate refused (a scope
         /// collision or an unmet `after:`). Chunk overrides also require
         /// `--force-reason`; the incoming scope still must be prepared and is
-        /// recorded. Non-chunk put keeps its historical behavior.
+        /// recorded. Without `--chunk`, `--force` is refused.
         #[arg(long)]
         force: bool,
+        /// Why a chunk put overrides its gate. Requires `--chunk --force`.
         #[arg(long, value_name = "REASON")]
         force_reason: Option<String>,
         /// The Lead lease this roster mutation is made under. Requires `--owner`
@@ -227,8 +228,8 @@ pub enum Action {
         /// Lease lifetime in seconds (5–86400); renew before it lapses. Out-of-range values are refused before any write.
         #[arg(long, default_value_t = 300, value_parser = clap::value_parser!(i64).range(thegn_core::db::MIN_LEASE_TTL_SECS..=thegn_core::db::MAX_LEASE_TTL_SECS))]
         ttl: i64,
-        /// The lease name — one pipeline per name; non-whitespace printable ASCII, at most 128 bytes.
-        #[arg(long, default_value = "lead")]
+        /// The issue id whose pipeline lease is addressed; aliases map to the same repository-scoped lease.
+        #[arg(long)]
         name: String,
         #[arg(long)]
         json: bool,
@@ -453,12 +454,18 @@ impl std::fmt::Display for WorkerCapabilityRefusal {
 impl std::error::Error for WorkerCapabilityRefusal {}
 
 pub fn run(cfg: &Config, action: Action) -> Result<()> {
+    run_with_db(cfg, action, None)
+}
+
+fn run_with_db(cfg: &Config, action: Action, db_override: Option<&Db>) -> Result<()> {
     fn worker_write_via_daemon(cfg: &Config, action: Action, token: String) -> Result<()> {
         let rt = tokio::runtime::Runtime::new()?;
         rt.block_on(async {
             let client = crate::cmd::session::connect(cfg).await?;
             match action {
                 Action::Report { id, text, json } => {
+                    let worktree = crate::cmd::resolve_worktree(None);
+                    let text = crate::cmd::scrub::scrub_outgoing(cfg, &worktree, "report", &text)?;
                     let validated = pipeline_report::report_text(&text)
                         .map_err(|error| anyhow::anyhow!("{error}"))?;
                     let reply = client
@@ -590,10 +597,18 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
             json,
         } => {
             refuse_stage_artifact_override(stage.as_deref(), artifact.as_deref())?;
+            check_put_force_flags(chunk.is_some(), force, force_reason.as_deref())?;
             let (issue_id, worktree_path) = dispatch_identity(&issue_id, &worktree_path)?;
-            let db = Db::open()?;
+            let opened_db;
+            let db = match db_override {
+                Some(db) => db,
+                None => {
+                    opened_db = Db::open()?;
+                    &opened_db
+                }
+            };
             check_parent_stage_before_admission(
-                &db,
+                db,
                 &cfg.pipeline.stage_names(),
                 parent,
                 stage.as_deref(),
@@ -606,12 +621,6 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
                 lease_gen,
             );
             if let Some(chunk_path) = chunk.as_deref() {
-                if force && force_reason.as_deref().is_none_or(|s| s.trim().is_empty()) {
-                    anyhow::bail!("dispatch put --chunk --force requires --force-reason <reason>");
-                }
-                if !force && force_reason.is_some() {
-                    anyhow::bail!("--force-reason requires --force");
-                }
                 let name = stage.as_deref().ok_or_else(|| {
                     anyhow::anyhow!("a chunk-bearing dispatch put requires --stage so admission can enforce that stage's capacity")
                 })?;
@@ -619,7 +628,7 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
                     anyhow::anyhow!("unknown pipeline stage {name:?}; configure it before putting a chunk dispatch")
                 })?;
                 let row = match claim_chunk_put(
-                    &db,
+                    db,
                     NewDispatch {
                         issue_id: &issue_id,
                         worktree_path: &worktree_path,
@@ -670,12 +679,8 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
                 }
                 return Ok(());
             }
-            anyhow::ensure!(
-                !force,
-                "dispatch put --force only applies with --chunk (a put without a chunk has no gate to override); drop --force"
-            );
             let row = match put_led(
-                &db,
+                db,
                 NewDispatch {
                     issue_id: &issue_id,
                     worktree_path: &worktree_path,
@@ -738,7 +743,7 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
             msg_file,
             trailer,
             json,
-        } => crate::cmd::dispatch_commit::run(id, &msg_file, &trailer, json),
+        } => crate::cmd::dispatch_commit::run(cfg, id, &msg_file, &trailer, json),
         Action::Gate { id, json } => gate::run(cfg, id, json),
         Action::Wait {
             row,
@@ -746,7 +751,7 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
             timeout,
             json,
         } => wait(cfg, row, any, timeout, json),
-        Action::Report { id, text, json } => report(id, &text, json),
+        Action::Report { id, text, json } => report(cfg, id, &text, json),
         Action::Note { id, text, json } => note(id, &text, json),
         Action::Status {
             row,
@@ -1145,6 +1150,30 @@ fn safe_repo_relative_name(value: &str) -> Option<String> {
     Some(thegn_core::pipeline_report::display_cell(value))
 }
 
+/// The `--force` / `--force-reason` combinations `dispatch put` accepts. Only a
+/// chunk put has an admission gate to override, so both flags are refused
+/// without `--chunk` rather than silently ignored (THE-3400).
+fn check_put_force_flags(has_chunk: bool, force: bool, force_reason: Option<&str>) -> Result<()> {
+    if !has_chunk {
+        anyhow::ensure!(
+            !force,
+            "dispatch put --force only applies with --chunk (a put without a chunk has no gate to override); drop --force"
+        );
+        anyhow::ensure!(
+            force_reason.is_none(),
+            "dispatch put --force-reason only applies with --chunk --force (a put without a chunk has no gate to override); drop --force-reason"
+        );
+        return Ok(());
+    }
+    if force && force_reason.is_none_or(|s| s.trim().is_empty()) {
+        anyhow::bail!("dispatch put --chunk --force requires --force-reason <reason>");
+    }
+    if !force && force_reason.is_some() {
+        anyhow::bail!("--force-reason requires --force");
+    }
+    Ok(())
+}
+
 pub(crate) fn dispatch_identity(issue_id: &str, worktree: &str) -> Result<(String, String)> {
     let issue =
         thegn_core::pipeline_identity::canonical_issue_id(issue_id).map_err(anyhow::Error::new)?;
@@ -1416,10 +1445,18 @@ fn claim(
 
 /// `dispatch lease` — monitor ownership.
 fn lease(action: &str, owner: Option<&str>, ttl: i64, name: &str, json: bool) -> Result<()> {
+    let cwd = std::env::current_dir()?;
+    let repository = thegn_core::repo::repository_id(&cwd)?;
     let db = Db::open()?;
+    let existing = db.pipeline_issue_spellings()?;
+    let issue = thegn_core::pipeline_identity::pipeline_lease_issue_id(name, &existing)?;
+    let name = thegn_core::pipeline_identity::canonical_pipeline_lease_name(
+        repository,
+        thegn_core::pipeline_identity::PipelineLeaseScope::Issue(&issue),
+    )?;
     match action {
         "show" => {
-            let row = db.pipeline_lease_row(name)?;
+            let row = db.pipeline_lease_row(&name)?;
             let now = thegn_core::util::now_ms();
             let outcome = lease_show_outcome(row.as_ref(), now);
             let holder = row.as_ref().map(|(owner, _)| owner);
@@ -1441,7 +1478,7 @@ fn lease(action: &str, owner: Option<&str>, ttl: i64, name: &str, json: bool) ->
                 ("live", Some(owner), Some(ms)) => {
                     outln!(
                         "lease {}: held by {} ({}s left)",
-                        pipeline_report::display_cell(name),
+                        pipeline_report::display_cell(&name),
                         pipeline_report::display_cell(owner),
                         ms / 1000
                     )
@@ -1449,11 +1486,11 @@ fn lease(action: &str, owner: Option<&str>, ttl: i64, name: &str, json: bool) ->
                 ("expired", Some(owner), _) => {
                     outln!(
                         "lease {}: expired (last held by {})",
-                        pipeline_report::display_cell(name),
+                        pipeline_report::display_cell(&name),
                         pipeline_report::display_cell(owner)
                     )
                 }
-                _ => outln!("lease {}: free", pipeline_report::display_cell(name)),
+                _ => outln!("lease {}: free", pipeline_report::display_cell(&name)),
             }
             Ok(())
         }
@@ -1462,7 +1499,7 @@ fn lease(action: &str, owner: Option<&str>, ttl: i64, name: &str, json: bool) ->
                 anyhow::anyhow!("--owner is required for `{action}` (a stable id for this monitor)")
             })?;
             if action == "release" {
-                let row = db.release_pipeline_lease_row(name, owner)?;
+                let row = db.release_pipeline_lease_row(&name, owner)?;
                 let now = thegn_core::util::now_ms();
                 let outcome = lease_release_outcome(owner, row.as_ref(), now);
                 let released = outcome == "released";
@@ -1475,7 +1512,7 @@ fn lease(action: &str, owner: Option<&str>, ttl: i64, name: &str, json: bool) ->
                 }
                 outln!(
                     "lease {}: {}",
-                    pipeline_report::display_cell(name),
+                    pipeline_report::display_cell(&name),
                     match outcome {
                         "released" => "released",
                         "missing" => "missing",
@@ -1486,7 +1523,7 @@ fn lease(action: &str, owner: Option<&str>, ttl: i64, name: &str, json: bool) ->
                 return Ok(());
             }
             if action == "renew" {
-                let renewed = db.renew_pipeline_lease(name, owner, ttl)?;
+                let renewed = db.renew_pipeline_lease(&name, owner, ttl)?;
                 let (outcome, holder) =
                     lease_renewal_outcome(owner, renewed, thegn_core::util::now_ms());
                 if json {
@@ -1496,23 +1533,23 @@ fn lease(action: &str, owner: Option<&str>, ttl: i64, name: &str, json: bool) ->
                         "holder": holder,
                     }))?;
                 } else {
-                    outln!("lease {}: {outcome}", pipeline_report::display_cell(name));
+                    outln!("lease {}: {outcome}", pipeline_report::display_cell(&name));
                 }
                 if outcome != "renewed" {
                     anyhow::bail!("lease {name} renewal failed: {outcome}");
                 }
                 return Ok(());
             }
-            match db.acquire_pipeline_lease_fenced(name, owner, ttl)? {
+            match db.acquire_pipeline_lease_fenced(&name, owner, ttl)? {
                 Ok(generation) => {
                     if json {
                         return super::emit_json(
-                            &serde_json::json!({ "acquired": true, "owner": owner, "ttl": ttl, "generation": generation }),
+                            &serde_json::json!({ "acquired": true, "name": name, "owner": owner, "ttl": ttl, "generation": generation }),
                         );
                     }
                     outln!(
                         "lease {}: held by {} for {ttl}s (generation {generation})",
-                        pipeline_report::display_cell(name),
+                        pipeline_report::display_cell(&name),
                         pipeline_report::display_cell(owner)
                     );
                     Ok(())
@@ -1527,7 +1564,7 @@ fn lease(action: &str, owner: Option<&str>, ttl: i64, name: &str, json: bool) ->
                         "lease {} is held by {} — another monitor is already driving \
                          this pipeline. Stop it, or wait for its lease to lapse, before starting \
                          a second one.\n(exit 2 — retryable)",
-                        pipeline_report::display_cell(name),
+                        pipeline_report::display_cell(&name),
                         pipeline_report::display_cell(&holder)
                     ))))
                 }
@@ -1591,12 +1628,16 @@ fn bounded_rows(
             .then_with(|| b.id.cmp(&a.id))
     });
     if truncated {
-        thegn_core::msg::warn(&format!(
-            "{what} only the oldest {} active rows",
-            Db::ROSTER_ACTIVE_LIMIT
-        ));
+        thegn_core::msg::warn(&bounded_rows_truncation_warning(what));
     }
     Ok((rows, truncated))
+}
+
+fn bounded_rows_truncation_warning(what: &str) -> String {
+    format!(
+        "{what} only the oldest {} active rows",
+        Db::ROSTER_ACTIVE_LIMIT
+    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1631,6 +1672,28 @@ fn list_rows(db: &Db, active: bool, page: HistoryPage) -> Result<(Vec<AgentDispa
         return db.dispatch_history_page(page.before, page.limit);
     }
     bounded_rows(db, &ACTIVE_STATUSES, "dispatch list --active shows")
+}
+
+/// The stderr hint a truncated history page prints: how many rows it showed
+/// and the `--before` cursor (the oldest row id on the page) that continues it.
+/// `None` for an empty page, which has no cursor to offer.
+fn history_cursor_hint(command: &str, rows: &[AgentDispatch]) -> Option<String> {
+    let last = rows.last()?;
+    Some(format!(
+        "{command} shows the newest {} rows of this page; older rows: `thegn {command} --before {}`",
+        rows.len(),
+        last.id
+    ))
+}
+
+fn list_history_cursor_hint(
+    active: bool,
+    truncated: bool,
+    rows: &[AgentDispatch],
+) -> Option<String> {
+    (!active && truncated)
+        .then(|| history_cursor_hint("dispatch list", rows))
+        .flatten()
 }
 
 fn list(active: bool, page: HistoryPage, json: bool) -> Result<()> {
@@ -1688,12 +1751,8 @@ fn list(active: bool, page: HistoryPage, json: bool) -> Result<()> {
             vals.push(v);
         }
         super::emit_json(&vals)?;
-        if truncated && let Some(last) = rows.last() {
-            thegn_core::msg::warn(&format!(
-                "dispatch list shows the newest {} rows of this page; older rows: `thegn dispatch list --before {}`",
-                last.id,
-                rows.len()
-            ));
+        if let Some(hint) = list_history_cursor_hint(active, truncated, &rows) {
+            thegn_core::msg::warn(&hint);
         }
         return Ok(());
     }
@@ -1776,12 +1835,8 @@ fn list(active: bool, page: HistoryPage, json: bool) -> Result<()> {
              `thegn dispatch status <id>` before re-running anything."
         );
     }
-    if truncated && let Some(last) = rows.last() {
-        thegn_core::msg::warn(&format!(
-            "dispatch list shows the newest {} rows of this page; older rows: `thegn dispatch list --before {}`",
-            last.id,
-            rows.len()
-        ));
+    if let Some(hint) = list_history_cursor_hint(active, truncated, &rows) {
+        thegn_core::msg::warn(&hint);
     }
     Ok(())
 }
@@ -2305,6 +2360,8 @@ fn verify_facts_observed(
             artifact_content: pipeline_run::ArtifactContent::NotRead,
             exists: false,
             tracked: false,
+            artifact_probe_unknown: false,
+            artifact_snapshot_moved: false,
             dirty: false,
             worktree_state: None,
             // A plain (non-pipeline) row is never gated; the report fact is
@@ -2357,7 +2414,7 @@ fn verify_facts_observed(
     let tracked_in_index = git_exit_0_or_1(
         wt,
         &["ls-files", "--error-unmatch", "--", artifact.as_str()],
-    ) == Some(true);
+    );
     let git_root = match thegn_core::util::git_out_path(wt, &["rev-parse", "--show-toplevel"]) {
         Ok(root) => root.canonicalize().ok(),
         Err(error) => {
@@ -2371,9 +2428,17 @@ fn verify_facts_observed(
     // The artifact must be present in HEAD and byte-for-byte clean relative to
     // it. `ls-files` alone blesses a newly staged file, which is not a durable
     // handoff and disappears if the worktree is cleaned.
+    let artifact_diff_clean = if worktree_binding_valid && tracked_in_index == Some(true) {
+        git_exit_0_or_1(wt, &["diff", "--quiet", "HEAD", "--", artifact.as_str()])
+    } else {
+        None
+    };
+    let artifact_probe_unknown = !worktree_binding_valid
+        || tracked_in_index.is_none()
+        || (tracked_in_index == Some(true) && artifact_diff_clean.is_none());
     let tracked = worktree_binding_valid
-        && tracked_in_index
-        && git_exit_0_or_1(wt, &["diff", "--quiet", "HEAD", "--", artifact.as_str()]) == Some(true);
+        && tracked_in_index == Some(true)
+        && artifact_diff_clean == Some(true);
     let status = match git_text_local(wt, &["status", "--porcelain"]) {
         Ok(status) => Some(status),
         Err(error) => {
@@ -2394,6 +2459,8 @@ fn verify_facts_observed(
         artifact_content,
         exists,
         tracked,
+        artifact_probe_unknown,
+        artifact_snapshot_moved: false,
         dirty,
         worktree_state: Some(worktree_state),
         report_present,
@@ -2470,6 +2537,7 @@ fn verify_facts_observed(
         );
         facts.worktree_state = Some(pipeline_run::WorktreeState::Unknown);
         facts.dirty = false;
+        facts.artifact_snapshot_moved = true;
     }
     facts
 }
@@ -2568,9 +2636,44 @@ pub(crate) fn git_text_local(
     worktree: &std::path::Path,
     args: &[&str],
 ) -> std::result::Result<String, thegn_core::git_run::GitTextError> {
+    let mut guarded = vec![
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "submodule.recurse=false",
+    ];
+    guarded.extend_from_slice(args);
+    if let Some(command_index) = args
+        .iter()
+        .position(|arg| matches!(*arg, "status" | "diff"))
+    {
+        let command = args[command_index];
+        let cached_diff = command == "diff"
+            && args
+                .iter()
+                .skip(command_index + 1)
+                .take_while(|arg| **arg != "--")
+                .any(|arg| *arg == "--cached");
+        let policy = if command == "status" {
+            Some("--ignore-submodules=dirty")
+        } else if cached_diff {
+            None
+        } else {
+            Some("--ignore-submodules=all")
+        };
+        if let Some(policy) = policy {
+            let end = guarded
+                .iter()
+                .position(|arg| *arg == "--")
+                .unwrap_or(guarded.len());
+            guarded.insert(end, policy);
+        }
+    }
     thegn_core::git_run::git_run(
         worktree,
-        args,
+        &guarded,
         &thegn_core::git_run::GitPolicy::read(thegn_core::remote::GITLOC_READ_DEADLINE),
         &NO_CANCEL,
     )
@@ -2600,6 +2703,32 @@ fn worktree_state_from_status(status: Option<&str>) -> pipeline_run::WorktreeSta
     }
 }
 
+/// A reap plan: the reaps, each row's run reference, and its evidence.
+pub(crate) type ReapPlan = (
+    Vec<pipeline_reap::Reap>,
+    HashMap<i64, thegn_core::issue::DispatchRunRef>,
+    HashMap<i64, ReapRowEvidence>,
+);
+
+/// A waiting-human row created by the daemon reaper can be reconciled once
+/// the recorded worker session is confirmed absent. Other parked rows may be
+/// waiting on a human decision and must remain untouched.
+fn is_daemon_parked_row(row: &AgentDispatch) -> bool {
+    row.status == AgentDispatchStatus::WaitingHuman
+        && row
+            .note
+            .as_deref()
+            .is_some_and(|note| note.starts_with("reaped (daemon): "))
+}
+
+/// A [`ReapPlan`] plus whether the row limit truncated it.
+type LimitedReapPlan = (
+    Vec<pipeline_reap::Reap>,
+    HashMap<i64, thegn_core::issue::DispatchRunRef>,
+    HashMap<i64, ReapRowEvidence>,
+    bool,
+);
+
 /// `dispatch reap` — reconcile active rows against the daemon and git.
 ///
 /// Plan a reap of every active row against the daemon's live session snapshot
@@ -2614,64 +2743,143 @@ fn worktree_state_from_status(status: Option<&str>) -> pipeline_run::WorktreeSta
 ///
 /// Blocking: reads each row's worktree and shells out to `git`, so a caller on
 /// an async runtime must run this inside `spawn_blocking`.
-pub(crate) fn reap_plan(
-    db: &Db,
-    live_ids: Option<&[String]>,
-) -> Result<(
-    Vec<pipeline_reap::Reap>,
-    HashMap<i64, thegn_core::issue::DispatchRunRef>,
-)> {
-    let (plan, run_refs, truncated) = reap_plan_limited(db, live_ids, CLI_REAP_ROW_LIMIT)?;
+pub(crate) fn reap_plan(db: &Db, live_ids: Option<&[String]>) -> Result<ReapPlan> {
+    let (plan, run_refs, evidence, truncated) =
+        reap_plan_limited(db, live_ids, CLI_REAP_ROW_LIMIT)?;
     if truncated {
         thegn_core::msg::warn(&format!(
             "dispatch reap plan covers only the oldest {CLI_REAP_ROW_LIMIT} active rows; re-run after --apply to continue"
         ));
     }
-    Ok((plan, run_refs))
+    Ok((plan, run_refs, evidence))
 }
 
 fn reap_plan_limited(
     db: &Db,
     live_ids: Option<&[String]>,
     limit: usize,
-) -> Result<(
-    Vec<pipeline_reap::Reap>,
-    HashMap<i64, thegn_core::issue::DispatchRunRef>,
-    bool,
-)> {
-    let (rows, truncated) = db.reap_dispatches_with_status(
-        &[AgentDispatchStatus::Spawning, AgentDispatchStatus::Running],
+) -> Result<LimitedReapPlan> {
+    let (snapshots, truncated) = db.reap_dispatch_snapshots_with_status(
+        &[
+            AgentDispatchStatus::Spawning,
+            AgentDispatchStatus::Running,
+            AgentDispatchStatus::WaitingHuman,
+        ],
         limit,
     )?;
-    let run_refs = db
-        .running_dispatch_run_refs()?
+    let snapshots: Vec<_> = snapshots
         .into_iter()
-        .filter(|run| {
-            rows.iter().any(|row| {
-                row.id == run.id
-                    && row.status == AgentDispatchStatus::Running
-                    && row.session_id.as_deref().unwrap_or("") == run.session_id
-            })
+        .filter(|(row, _, _)| {
+            matches!(
+                row.status,
+                AgentDispatchStatus::Spawning | AgentDispatchStatus::Running
+            ) || is_daemon_parked_row(row)
         })
-        .map(|run| (run.id, run))
         .collect();
-    let mut attestations = HashMap::new();
-    for row in &rows {
-        match db.latest_gate_attestation(row.id) {
-            Ok(Some(attestation)) => {
-                attestations.insert(row.id, attestation);
-            }
-            Ok(None) => {}
-            Err(error) => {
-                tracing::debug!(target: "thegn::pipeline", row = row.id, %error, "reap could not read latest gate attestation")
-            }
+    let rows: Vec<_> = snapshots.iter().map(|(row, _, _)| row.clone()).collect();
+    // A spawning row's run identity is not settled yet: an exit stamp it
+    // carries belongs to an earlier run, so it gets no fence and is never
+    // auto-reaped (THE-242).
+    let run_refs: HashMap<i64, thegn_core::issue::DispatchRunRef> = snapshots
+        .iter()
+        .filter(|(row, _, _)| row.status != AgentDispatchStatus::Spawning)
+        .map(|(_, run, _)| (run.id, run.clone()))
+        .collect();
+    let mut evidence = reap_row_evidence(db, &rows);
+    for (row, _, note_id) in &snapshots {
+        if let Some(note_id) = note_id {
+            evidence.entry(row.id).or_default().park_note_id = Some(*note_id);
         }
     }
     Ok((
-        reap_plan_rows(&rows, live_ids, &attestations),
+        reap_plan_rows(&rows, live_ids, &evidence),
         run_refs,
+        evidence,
         truncated,
     ))
+}
+
+/// The per-row database evidence the reap plan needs beyond the row snapshot:
+/// the latest gate attestation, plus the same row snapshot that `set-status
+/// done` checks (THE-3400). Read under the caller's database handle; the
+/// filesystem and git work happens later, in `reap_plan_rows`.
+#[derive(Debug, Default)]
+pub(crate) struct ReapRowEvidence {
+    pub(crate) attestation: Option<thegn_core::StoredGateAttestation>,
+    pub(crate) done_fence: Option<thegn_core::db::DoneFence>,
+    /// Latest dispatch note id for a daemon-owned parked row, captured with
+    /// its status and run identity by the candidate query.
+    pub(crate) park_note_id: Option<i64>,
+    /// The done-gate evidence could not be read. A row whose evidence is
+    /// unreadable is never auto-closed.
+    pub(crate) unreadable: bool,
+}
+
+/// Read `ReapRowEvidence` for every row. Database reads only.
+pub(crate) fn reap_row_evidence(db: &Db, rows: &[AgentDispatch]) -> HashMap<i64, ReapRowEvidence> {
+    rows.iter()
+        .map(|row| {
+            let mut evidence = ReapRowEvidence::default();
+            match db.latest_gate_attestation(row.id) {
+                Ok(attestation) => evidence.attestation = attestation,
+                Err(error) => {
+                    tracing::debug!(target: "thegn::pipeline", row = row.id, %error, "reap could not read latest gate attestation")
+                }
+            }
+            match db.done_fence(row.id) {
+                Ok(fence) => evidence.done_fence = fence,
+                Err(error) => {
+                    tracing::debug!(
+                        target: "thegn::pipeline", row = row.id, %error,
+                        "reap could not read done-gate evidence"
+                    );
+                    evidence.unreadable = true;
+                }
+            }
+            (row.id, evidence)
+        })
+        .collect()
+}
+
+/// Why a row the reap policy would close as `done` must not be auto-closed:
+/// the checks `done_gate_bound` applies on top of the facts `pipeline_reap`
+/// sees (typed kind, report HEAD binding). `None` keeps the verdict.
+fn reap_close_done_override(
+    row: &AgentDispatch,
+    evidence: Option<&ReapRowEvidence>,
+    binding: pipeline_run::ReportCommitBinding,
+) -> Option<pipeline_reap::ReapVerdict> {
+    if evidence.is_some_and(|e| e.unreadable) {
+        return Some(pipeline_reap::ReapVerdict::Unknown {
+            why: "worker is gone but the row's dispatch kind or report binding could not be read; retry the reap, or reconcile this row by hand",
+        });
+    }
+    let (kind, stage, artifact) = match evidence.and_then(|e| e.done_fence.as_ref()) {
+        Some(fence) => (
+            fence.dispatch_kind.as_deref(),
+            fence.stage.as_deref(),
+            fence.artifact_path.as_deref(),
+        ),
+        None => (None, row.stage.as_deref(), row.artifact_path.as_deref()),
+    };
+    if pipeline_run::typed_kind_refusal(kind, stage, artifact).is_some() {
+        return Some(pipeline_reap::ReapVerdict::NeedsDecision {
+            why: "worker is gone but the row's typed dispatch kind refuses a gated close — run `thegn dispatch verify <row>` and decide by hand",
+        });
+    }
+    match binding {
+        pipeline_run::ReportCommitBinding::Stale => {
+            Some(pipeline_reap::ReapVerdict::NeedsDecision {
+                why: "worker is gone and its report is bound to an older or changed artifact commit — file a fresh report at the current HEAD, or decide by hand",
+            })
+        }
+        pipeline_run::ReportCommitBinding::Unknown => Some(pipeline_reap::ReapVerdict::Unknown {
+            why: "worker is gone but the report's commit binding could not be verified; retry the reap, or reconcile this row by hand",
+        }),
+        pipeline_run::ReportCommitBinding::Unbound | pipeline_run::ReportCommitBinding::Bound => {
+            None
+        }
+    }
 }
 
 fn reap_facts(
@@ -2683,6 +2891,8 @@ fn reap_facts(
         worker,
         artifact_exists: f.exists,
         artifact_tracked: f.tracked,
+        artifact_probe_unknown: f.artifact_probe_unknown,
+        artifact_snapshot_moved: f.artifact_snapshot_moved,
         report_present: f.report_present,
         report_verdict: f.report_verdict,
         report_gate_valid: f.report_gate_valid,
@@ -2703,17 +2913,54 @@ fn reap_facts(
 pub(crate) fn reap_plan_rows(
     rows: &[AgentDispatch],
     live_ids: Option<&[String]>,
-    attestations: &HashMap<i64, thegn_core::StoredGateAttestation>,
+    evidence: &HashMap<i64, ReapRowEvidence>,
 ) -> Vec<pipeline_reap::Reap> {
-    pipeline_reap::plan(rows, |r| {
-        let facts = verify_facts(r);
+    let mut bindings = HashMap::new();
+    let mut plan = pipeline_reap::plan(rows, |r| {
+        if is_daemon_parked_row(r) {
+            return pipeline_reap::ReapFacts {
+                worker: pipeline_reap::WorkerLiveness::Unknown,
+                artifact_exists: false,
+                artifact_tracked: false,
+                artifact_probe_unknown: false,
+                artifact_snapshot_moved: false,
+                artifact_ok: false,
+                report_present: false,
+                report_verdict: pipeline_report::Verdict::None,
+                report_gate_valid: false,
+                worktree_unknown: false,
+                trusted_gate_ok: false,
+            };
+        }
+        let mut verify_row = r.clone();
+        if let Some(fence) = evidence.get(&r.id).and_then(|e| e.done_fence.as_ref()) {
+            verify_row.stage.clone_from(&fence.stage);
+            verify_row.artifact_path.clone_from(&fence.artifact_path);
+            verify_row.report.clone_from(&fence.report);
+        }
+        let facts = verify_facts_with_report_head(
+            &verify_row,
+            evidence
+                .get(&r.id)
+                .and_then(|e| e.done_fence.as_ref())
+                .and_then(|fence| fence.report_head_oid.as_deref()),
+        );
+        bindings.insert(r.id, facts.report_commit_binding);
         let worker = if r
             .session_id
             .as_deref()
             .is_some_and(|s| live_ids.is_some_and(|ids| ids.iter().any(|id| id == s)))
         {
             pipeline_reap::WorkerLiveness::Live
-        } else if r.exit_code.is_some() || r.exited_at_ms.is_some() {
+        } else if r.exit_code.is_some()
+            || r.exited_at_ms.is_some()
+            || (r.status == AgentDispatchStatus::WaitingHuman
+                && r.stage.is_none()
+                && r.session_id
+                    .as_deref()
+                    .is_some_and(|session| !session.is_empty())
+                && live_ids.is_some())
+        {
             pipeline_reap::WorkerLiveness::Exited
         } else {
             pipeline_reap::WorkerLiveness::Unknown
@@ -2723,22 +2970,74 @@ pub(crate) fn reap_plan_rows(
             && facts.report_gate_valid
             && facts.report_verdict == pipeline_report::Verdict::Pass
         {
-            attestations.get(&r.id).is_some_and(|attestation| {
-                gate::trusted_gate_for(r, Some(attestation)).is_satisfied()
-            })
+            evidence
+                .get(&r.id)
+                .and_then(|e| e.attestation.as_ref())
+                .is_some_and(|attestation| {
+                    gate::trusted_gate_for(r, Some(attestation)).is_satisfied()
+                })
         } else {
             false
         };
         reap_facts(&facts, worker, trusted_gate_ok)
-    })
+    });
+    for (reap, row) in plan.iter_mut().zip(rows) {
+        if !is_daemon_parked_row(row) {
+            continue;
+        }
+        reap.verdict = match live_ids {
+            None => pipeline_reap::ReapVerdict::Unknown {
+                why: "daemon liveness is unavailable; retry `thegn dispatch reap` when the daemon is reachable",
+            },
+            Some(ids)
+                if row.session_id.as_deref().is_some_and(|session| {
+                    !session.is_empty() && ids.iter().any(|id| id == session)
+                }) =>
+            {
+                pipeline_reap::ReapVerdict::Live
+            }
+            Some(_)
+                if row
+                    .session_id
+                    .as_deref()
+                    .is_some_and(|session| !session.is_empty()) =>
+            {
+                pipeline_reap::ReapVerdict::MarkFailed {
+                    why: "daemon-parked worker session no longer exists; close the interrupted run",
+                }
+            }
+            Some(_) => pipeline_reap::ReapVerdict::Unknown {
+                why: "daemon-parked row has no recorded session id; reconcile it by hand",
+            },
+        };
+    }
+    // THE-3400: `CloseDone` is applied without the `set-status done` door, so
+    // the kind and report-binding refusals that door enforces apply here too.
+    for (reap, row) in plan.iter_mut().zip(rows) {
+        if reap.verdict != pipeline_reap::ReapVerdict::CloseDone {
+            continue;
+        }
+        let binding = bindings
+            .get(&row.id)
+            .copied()
+            .unwrap_or(pipeline_run::ReportCommitBinding::Unknown);
+        if let Some(verdict) = reap_close_done_override(row, evidence.get(&row.id), binding) {
+            reap.verdict = verdict;
+        }
+    }
+    plan
 }
+
+/// Printed by a human-mode `dispatch reap` when the daemon cannot be reached.
+const REAP_NO_DAEMON_NOTE: &str = "note: daemon liveness is unavailable — rows without a durable exit stamp stay \
+     unknown. Retry when the daemon is reachable, or reconcile those rows by hand.";
 
 fn reap(cfg: &Config, apply: bool, json: bool) -> Result<()> {
     let rt = tokio::runtime::Runtime::new()?;
     let live_ids = rt.block_on(live_session_ids(cfg));
     let daemon_up = live_ids.is_some();
     let db = Db::open()?;
-    let (plan, run_refs) = reap_plan(&db, live_ids.as_deref())?;
+    let (plan, run_refs, evidence) = reap_plan(&db, live_ids.as_deref())?;
     let summary = pipeline_reap::summarize(&plan);
 
     if json {
@@ -2771,10 +3070,7 @@ fn reap(cfg: &Config, apply: bool, json: bool) -> Result<()> {
         }))?;
     } else {
         if !daemon_up {
-            outln!(
-                "note: daemon liveness is unavailable — rows without a durable exit stamp stay \\
-                 unknown. Retry when the daemon is reachable, or reconcile those rows by hand."
-            );
+            outln!("{REAP_NO_DAEMON_NOTE}");
         }
         for r in &plan {
             match &r.verdict {
@@ -2808,13 +3104,14 @@ fn reap(cfg: &Config, apply: bool, json: bool) -> Result<()> {
     if !apply {
         return Ok(());
     }
-    apply_reap_plan(&db, &plan, &run_refs)
+    apply_reap_plan(&db, &plan, &run_refs, &evidence)
 }
 
-fn apply_reap_plan(
+pub(crate) fn apply_reap_plan(
     db: &Db,
     plan: &[pipeline_reap::Reap],
     run_refs: &HashMap<i64, thegn_core::issue::DispatchRunRef>,
+    evidence: &HashMap<i64, ReapRowEvidence>,
 ) -> Result<()> {
     for r in plan {
         match &r.verdict {
@@ -2828,10 +3125,18 @@ fn apply_reap_plan(
                     );
                     continue;
                 };
-                if db.compare_and_set_dispatch_status_run(
+                let Some(fence) = evidence.get(&r.id).and_then(|row| row.done_fence.as_ref())
+                else {
+                    outln!(
+                        "dispatch {} skipped (done-gate evidence changed or unavailable)",
+                        r.id
+                    );
+                    continue;
+                };
+                if db.compare_and_set_dispatch_status_run_fenced(
                     run,
                     r.observed_status,
-                    AgentDispatchStatus::Done,
+                    fence,
                     None,
                 )? {
                     outln!("dispatch {} → done", r.id);
@@ -2850,12 +3155,23 @@ fn apply_reap_plan(
                     );
                     continue;
                 };
-                if db.compare_and_set_dispatch_status_run(
-                    run,
-                    r.observed_status,
-                    AgentDispatchStatus::Failed,
-                    Some(&format!("reaped: {why}")),
-                )? {
+                let note = format!("reaped: {why}");
+                let applied = match evidence.get(&r.id).and_then(|row| row.park_note_id) {
+                    Some(park_note_id) => db.compare_and_set_dispatch_status_run_note_fenced(
+                        run,
+                        r.observed_status,
+                        AgentDispatchStatus::Failed,
+                        park_note_id,
+                        Some(&note),
+                    )?,
+                    None => db.compare_and_set_dispatch_status_run(
+                        run,
+                        r.observed_status,
+                        AgentDispatchStatus::Failed,
+                        Some(&note),
+                    )?,
+                };
+                if applied {
                     outln!("dispatch {} → failed", r.id);
                 } else {
                     outln!(
@@ -2876,7 +3192,14 @@ async fn live_session_ids(cfg: &Config) -> Option<Vec<String>> {
     const QUERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
     query_live_sessions(
         QUERY_TIMEOUT,
-        || crate::cmd::session::connect(cfg),
+        || async {
+            let client = crate::cmd::session::connect(cfg).await?;
+            crate::daemon::client::verify_local_daemon_for_roster(
+                client,
+                &crate::daemon::scope_aliases(),
+            )
+            .await
+        },
         |client| async move {
             let sessions = client.sessions().await?;
             Ok(sessions
@@ -3034,9 +3357,11 @@ fn wait_human_text(stage: &str, report: Option<&str>) -> (String, Option<String>
 /// structured handoff report on a roster row (THE-88). Validates through
 /// `pipeline_report::report_text` (empty/oversize errors surface verbatim),
 /// row must exist, writes via `db.set_dispatch_report`.
-fn report(id: i64, text: &str, json: bool) -> Result<()> {
+fn report(cfg: &Config, id: i64, text: &str, json: bool) -> Result<()> {
     let db = Db::open()?;
-    write_report(&db, id, text, json)
+    let worktree = crate::cmd::resolve_worktree(None);
+    let text = crate::cmd::scrub::scrub_outgoing(cfg, &worktree, "report", text)?;
+    write_report(&db, id, &text, json)
 }
 
 /// THE-88 — the DB-bound half of `dispatch report`. Validated text → row.
@@ -3332,12 +3657,8 @@ fn read_status(
             }
         }
     }
-    if truncated && let Some(last) = rows.last() {
-        thegn_core::msg::warn(&format!(
-            "dispatch status --all shows the newest {} rows; older rows: `thegn dispatch status --all --before {}`",
-            last.id,
-            rows.len()
-        ));
+    if truncated && let Some(hint) = history_cursor_hint("dispatch status --all", &rows) {
+        thegn_core::msg::warn(&hint);
     }
     Ok(())
 }
@@ -3580,6 +3901,21 @@ fn wake_handoff(
     (outcome, report, artifact)
 }
 
+/// Bound one daemon wait by the caller's `--timeout`. The daemon starts its
+/// own timer after this one, so this local timer normally fires first; that is
+/// the same answer the daemon would give (`matched: false`, a timeout), not a
+/// control failure, so the remaining targets keep waiting and an all-timeout
+/// wait still prints the documented timeout output and exits 2.
+async fn bounded_wait<F>(ms: i64, wait: F) -> anyhow::Result<serde_json::Value>
+where
+    F: std::future::Future<Output = anyhow::Result<serde_json::Value>>,
+{
+    match tokio::time::timeout(std::time::Duration::from_millis(ms.max(0) as u64), wait).await {
+        Ok(out) => out,
+        Err(_) => Ok(serde_json::json!({ "matched": false })),
+    }
+}
+
 async fn wait_wake(
     cfg: &Config,
     targets: Vec<FencedWaitTarget>,
@@ -3602,21 +3938,17 @@ async fn wait_wake(
         let client = client.clone();
         set.spawn(async move {
             let out = match timeout {
-                Some(ms) => match tokio::time::timeout(
-                    std::time::Duration::from_millis(ms as u64),
-                    client.wait(
-                        &t.target.session_id,
-                        serde_json::json!({ "kind": "exited" }),
-                        Some(ms),
-                    ),
-                )
-                .await
-                {
-                    Ok(out) => out,
-                    Err(_) => Err(anyhow::anyhow!(
-                        "dispatch wait timed out after {ms} milliseconds"
-                    )),
-                },
+                Some(ms) => {
+                    bounded_wait(
+                        ms,
+                        client.wait(
+                            &t.target.session_id,
+                            serde_json::json!({ "kind": "exited" }),
+                            Some(ms),
+                        ),
+                    )
+                    .await
+                }
                 None => {
                     client
                         .wait(
@@ -3700,7 +4032,8 @@ async fn wait_wake(
         }
         return Ok(());
     }
-    // Every target answered `matched: false` — the daemon-side timeout fired.
+    // Every target answered `matched: false` — either the local deadline or
+    // the daemon-side timeout fired.
     if json {
         super::emit_json(&serde_json::json!({ "matched": false }))?;
     } else {
@@ -5372,6 +5705,7 @@ mod tests {
         let f = verify_facts(&row_in(&root, Some(ARTIFACT)));
         assert_eq!(f.artifact.as_deref(), Some(ARTIFACT));
         assert!(!f.exists && !f.tracked);
+        assert!(!f.artifact_probe_unknown);
         assert!(!f.dirty, "a fresh repo with one commit is clean");
 
         // Written but never committed: exists, but is not a handoff — the
@@ -5381,6 +5715,7 @@ mod tests {
         std::fs::write(&path, "wip").unwrap();
         let f = verify_facts(&row_in(&root, Some(ARTIFACT)));
         assert!(f.exists && !f.tracked);
+        assert!(!f.artifact_probe_unknown);
         // …and writing it left the worktree dirty (whole-tree read).
         assert!(f.dirty);
 
@@ -5389,11 +5724,13 @@ mod tests {
         assert!(git_ok(&root, &["add", "--", ARTIFACT]));
         let f = verify_facts(&row_in(&root, Some(ARTIFACT)));
         assert!(f.exists && !f.tracked && f.dirty);
+        assert!(!f.artifact_probe_unknown);
 
         // Committed: tracked, and the tree is clean again.
         commit_artifact(&root);
         let f = verify_facts(&row_in(&root, Some(ARTIFACT)));
         assert!(f.exists && f.tracked && !f.dirty);
+        assert!(!f.artifact_probe_unknown);
     }
 
     #[test]
@@ -5444,6 +5781,7 @@ mod tests {
         let facts = verify_facts(&row_in(dir.path(), Some(ARTIFACT)));
         assert!(facts.exists);
         assert!(!facts.tracked);
+        assert!(facts.artifact_probe_unknown);
         assert!(!facts.dirty);
         assert_eq!(
             facts.worktree_state,
@@ -5839,6 +6177,38 @@ mod tests {
     }
 
     #[test]
+    fn reap_keeps_a_newly_committed_handoff_unknown_when_it_appears_mid_observation() {
+        let (_d, root) = git_repo("reap-snap-head");
+        let row = row_in(&root, Some(ARTIFACT));
+        let facts = verify_facts_observed(&row, None, &mut || commit_artifact(&root));
+        assert!(
+            !facts.exists,
+            "the initial metadata observation saw no file"
+        );
+        assert!(facts.artifact_snapshot_moved);
+
+        let reap = reap_facts(&facts, pipeline_reap::WorkerLiveness::Exited, false);
+        assert!(matches!(
+            pipeline_reap::classify(&row, &reap),
+            pipeline_reap::ReapVerdict::Unknown { why } if why.contains("retry the reap")
+        ));
+
+        let stable_missing_row = row_in(&root, Some(".thegn/pipeline/THE-76/code/8.md"));
+        let stable_missing = verify_facts(&stable_missing_row);
+        assert!(!stable_missing.exists);
+        assert!(!stable_missing.artifact_snapshot_moved);
+        let stable_reap = reap_facts(
+            &stable_missing,
+            pipeline_reap::WorkerLiveness::Exited,
+            false,
+        );
+        assert!(matches!(
+            pipeline_reap::classify(&stable_missing_row, &stable_reap),
+            pipeline_reap::ReapVerdict::MarkFailed { why } if why.contains("never written")
+        ));
+    }
+
+    #[test]
     fn verify_snapshot_artifact_rewritten_mid_verification_is_unknown() {
         let (_d, root) = git_repo("snap-artifact");
         commit_artifact(&root);
@@ -6002,6 +6372,131 @@ mod tests {
     }
 
     #[test]
+    fn daemon_parked_row_is_failed_only_when_its_session_is_confirmed_gone() {
+        let mut parked = row_in(std::path::Path::new("/unused"), None);
+        parked.status = AgentDispatchStatus::WaitingHuman;
+        parked.note = Some("reaped (daemon): worker vanished; parked for a supervisor".into());
+        parked.session_id = Some("parked-session".into());
+
+        let gone = reap_plan_rows(std::slice::from_ref(&parked), Some(&[]), &HashMap::new());
+        assert!(matches!(
+            &gone[0].verdict,
+            pipeline_reap::ReapVerdict::MarkFailed { why }
+                if why.contains("session no longer exists")
+        ));
+
+        let live_ids = vec![String::from("parked-session")];
+        let live = reap_plan_rows(
+            std::slice::from_ref(&parked),
+            Some(&live_ids),
+            &HashMap::new(),
+        );
+        assert_eq!(live[0].verdict, pipeline_reap::ReapVerdict::Live);
+
+        let unavailable = reap_plan_rows(std::slice::from_ref(&parked), None, &HashMap::new());
+        assert!(matches!(
+            &unavailable[0].verdict,
+            pipeline_reap::ReapVerdict::Unknown { .. }
+        ));
+    }
+
+    #[test]
+    fn reap_apply_closes_a_gone_daemon_parked_row_with_a_reason() {
+        let (_dir, db) = db("reap-daemon-parked");
+        let id = put(
+            &db,
+            NewDispatch {
+                session_id: Some("gone-session"),
+                ..NewDispatch::new("linear:THE-3688", "/unused", "worker")
+            },
+        )
+        .unwrap()
+        .id;
+        db.update_dispatch_status_with_note(
+            id,
+            AgentDispatchStatus::WaitingHuman,
+            "reaped (daemon): worker exited without a handoff; parked for a supervisor",
+        )
+        .unwrap();
+
+        let (plan, run_refs, evidence) = reap_plan(&db, Some(&[])).unwrap();
+        assert!(matches!(
+            &plan[0].verdict,
+            pipeline_reap::ReapVerdict::MarkFailed { .. }
+        ));
+        apply_reap_plan(&db, &plan, &run_refs, &evidence).unwrap();
+        let row = db.get_dispatch(id).unwrap().unwrap();
+        assert_eq!(row.status, AgentDispatchStatus::Failed);
+        let notes = db.dispatch_notes(id, None, 0).unwrap();
+        assert!(
+            notes
+                .last()
+                .is_some_and(|note| { note.text.contains("session no longer exists") })
+        );
+    }
+
+    #[test]
+    fn reap_does_not_apply_an_old_verdict_to_a_reparked_replacement_run() {
+        let (_dir, db) = db("reap-replacement-park-fence");
+        let row = put(
+            &db,
+            NewDispatch {
+                session_id: Some("old-session"),
+                ..NewDispatch::new("linear:THE-3688", "/unused", "worker")
+            },
+        )
+        .unwrap();
+        db.update_dispatch_status_with_note(
+            row.id,
+            AgentDispatchStatus::WaitingHuman,
+            "reaped (daemon): old worker exited; parked for a supervisor",
+        )
+        .unwrap();
+        let old_run = db.dispatch_run_ref(row.id).unwrap().unwrap();
+        let (plan, run_refs, evidence) = reap_plan(&db, Some(&[])).unwrap();
+        assert!(matches!(
+            &plan[0].verdict,
+            pipeline_reap::ReapVerdict::MarkFailed { .. }
+        ));
+
+        assert!(
+            db.compare_and_set_dispatch_status(
+                row.id,
+                AgentDispatchStatus::WaitingHuman,
+                AgentDispatchStatus::Spawning,
+                None,
+            )
+            .unwrap()
+        );
+        assert!(
+            db.compare_and_set_dispatch_retry_run(
+                row.id,
+                AgentDispatchStatus::Spawning,
+                "replacement-session",
+                "handoff.md",
+            )
+            .unwrap()
+        );
+        db.update_dispatch_status_with_note(
+            row.id,
+            AgentDispatchStatus::WaitingHuman,
+            "operator explicitly parked the replacement run",
+        )
+        .unwrap();
+        let replacement = db.dispatch_run_ref(row.id).unwrap().unwrap();
+        assert_ne!(old_run.run_gen, replacement.run_gen);
+
+        apply_reap_plan(&db, &plan, &run_refs, &evidence).unwrap();
+        let after = db.get_dispatch(row.id).unwrap().unwrap();
+        assert_eq!(after.status, AgentDispatchStatus::WaitingHuman);
+        let notes = db.dispatch_notes(row.id, None, 0).unwrap();
+        assert_eq!(
+            notes.last().unwrap().text,
+            "operator explicitly parked the replacement run"
+        );
+    }
+
+    #[test]
     fn reap_plan_is_limited_to_oldest_active_rows_and_reports_truncation() {
         let (_dir, db) = db("reap-plan-limit");
         let oldest = put(
@@ -6025,7 +6520,7 @@ mod tests {
         db.update_dispatch_status(newer.id, AgentDispatchStatus::Running)
             .unwrap();
 
-        let (plan, _run_refs, truncated) = reap_plan_limited(&db, None, 1).unwrap();
+        let (plan, _run_refs, _evidence, truncated) = reap_plan_limited(&db, None, 1).unwrap();
         assert_eq!(plan.len(), 1);
         assert_eq!(plan[0].id, oldest.id);
         assert!(truncated, "the second active row must set truncation");
@@ -6055,10 +6550,10 @@ mod tests {
         db.update_dispatch_status(id, AgentDispatchStatus::Running)
             .unwrap();
 
-        let (plan, run_refs) = reap_plan(&db, None).unwrap();
+        let (plan, run_refs, evidence) = reap_plan(&db, None).unwrap();
         assert_eq!(plan[0].verdict.token(), "unknown");
         assert_eq!(pipeline_reap::summarize(&plan).actionable(), 0);
-        apply_reap_plan(&db, &plan, &run_refs).unwrap();
+        apply_reap_plan(&db, &plan, &run_refs, &evidence).unwrap();
         assert_eq!(
             db.get_dispatch(id).unwrap().unwrap().status,
             AgentDispatchStatus::Running,
@@ -6081,7 +6576,7 @@ mod tests {
             .unwrap();
         let old_run = db.dispatch_run_ref(row.id).unwrap().unwrap();
         db.stamp_dispatch_exit(&old_run, Some(1)).unwrap();
-        let (plan, run_refs) = reap_plan(&db, Some(&[])).unwrap();
+        let (plan, run_refs, evidence) = reap_plan(&db, Some(&[])).unwrap();
         assert!(matches!(
             &plan[0].verdict,
             pipeline_reap::ReapVerdict::MarkFailed { .. }
@@ -6105,7 +6600,7 @@ mod tests {
             .unwrap()
         );
 
-        apply_reap_plan(&db, &plan, &run_refs).unwrap();
+        apply_reap_plan(&db, &plan, &run_refs, &evidence).unwrap();
         let after = db.get_dispatch(row.id).unwrap().unwrap();
         let new_run = db.dispatch_run_ref(row.id).unwrap().unwrap();
         assert_eq!(after.status, AgentDispatchStatus::Running);
@@ -6130,13 +6625,13 @@ mod tests {
         assert_eq!(run.session_id, "");
         db.stamp_dispatch_exit(&run, Some(1)).unwrap();
 
-        let (plan, run_refs) = reap_plan(&db, Some(&[])).unwrap();
+        let (plan, run_refs, evidence) = reap_plan(&db, Some(&[])).unwrap();
         assert!(matches!(
             &plan[0].verdict,
             pipeline_reap::ReapVerdict::MarkFailed { .. }
         ));
         assert!(run_refs.contains_key(&row.id));
-        apply_reap_plan(&db, &plan, &run_refs).unwrap();
+        apply_reap_plan(&db, &plan, &run_refs, &evidence).unwrap();
         assert_eq!(
             db.get_dispatch(row.id).unwrap().unwrap().status,
             AgentDispatchStatus::Failed
@@ -6168,13 +6663,13 @@ mod tests {
             .unwrap()
         );
 
-        let (plan, run_refs) = reap_plan(&db, Some(&[])).unwrap();
+        let (plan, run_refs, evidence) = reap_plan(&db, Some(&[])).unwrap();
         assert!(matches!(
             &plan[0].verdict,
             pipeline_reap::ReapVerdict::MarkFailed { .. }
         ));
         assert!(!run_refs.contains_key(&row.id));
-        apply_reap_plan(&db, &plan, &run_refs).unwrap();
+        apply_reap_plan(&db, &plan, &run_refs, &evidence).unwrap();
         assert_eq!(
             db.get_dispatch(row.id).unwrap().unwrap().status,
             AgentDispatchStatus::Spawning
@@ -6182,7 +6677,7 @@ mod tests {
     }
 
     #[test]
-    fn reap_facts_carries_an_unknown_worktree_status() {
+    fn reap_facts_preserves_artifact_probe_and_snapshot_uncertainty() {
         let facts = pipeline_run::VerifyFacts {
             stage: Some("code".into()),
             artifact: Some("artifact.md".into()),
@@ -6190,16 +6685,20 @@ mod tests {
             artifact_empty: false,
             artifact_content: pipeline_run::ArtifactContent::Valid,
             exists: true,
-            tracked: true,
+            tracked: false,
+            artifact_probe_unknown: true,
+            artifact_snapshot_moved: true,
             dirty: false,
-            worktree_state: Some(pipeline_run::WorktreeState::Unknown),
+            worktree_state: Some(pipeline_run::WorktreeState::Clean),
             report_present: true,
             report_verdict: pipeline_report::Verdict::Pass,
             report_gate_valid: true,
             report_commit_binding: pipeline_run::ReportCommitBinding::Bound,
         };
         let reap = reap_facts(&facts, pipeline_reap::WorkerLiveness::Exited, false);
-        assert!(reap.worktree_unknown);
+        assert!(!reap.worktree_unknown);
+        assert!(reap.artifact_probe_unknown);
+        assert!(reap.artifact_snapshot_moved);
         assert_eq!(reap.worker, pipeline_reap::WorkerLiveness::Exited);
     }
 
@@ -6213,6 +6712,8 @@ mod tests {
             artifact_content: pipeline_run::ArtifactContent::Valid,
             exists: true,
             tracked: true,
+            artifact_probe_unknown: false,
+            artifact_snapshot_moved: false,
             dirty: false,
             worktree_state: Some(pipeline_run::WorktreeState::Unknown),
             report_present: true,
@@ -7043,6 +7544,132 @@ mod tests {
         ));
     }
 
+    /// A trusted fixture whose worker exited: every fact the reap policy reads
+    /// says `CloseDone`.
+    fn exited_trusted_close_done_fixture(
+        name: &str,
+    ) -> (
+        tempfile::TempDir,
+        tempfile::TempDir,
+        Db,
+        AgentDispatch,
+        std::path::PathBuf,
+    ) {
+        let (repo_dir, db_dir, db, row, root) = trusted_done_fixture(name);
+        let log_path = db_dir.path().join("gate.log");
+        record_current_gate_attestation(&db, &row, &root, &log_path);
+        let run = db.dispatch_run_ref(row.id).unwrap().unwrap();
+        db.stamp_dispatch_exit(&run, Some(0)).unwrap();
+        let row = db.get_dispatch(row.id).unwrap().unwrap();
+        (repo_dir, db_dir, db, row, root)
+    }
+
+    #[test]
+    fn reap_closes_a_trusted_exited_row_done() {
+        let (_repo_dir, _db_dir, db, row, _root) =
+            exited_trusted_close_done_fixture("reap-close-done-baseline");
+        let (plan, run_refs, evidence) = reap_plan(&db, Some(&[])).unwrap();
+        assert_eq!(plan[0].verdict, pipeline_reap::ReapVerdict::CloseDone);
+        apply_reap_plan(&db, &plan, &run_refs, &evidence).unwrap();
+        assert_eq!(
+            db.get_dispatch(row.id).unwrap().unwrap().status,
+            AgentDispatchStatus::Done
+        );
+    }
+
+    #[test]
+    fn reap_report_replaced_after_planning_leaves_the_row_running() {
+        let (_repo_dir, _db_dir, db, row, _root) =
+            exited_trusted_close_done_fixture("reap-report-replaced-after-plan");
+        let (plan, run_refs, evidence) = reap_plan(&db, Some(&[])).unwrap();
+        assert_eq!(plan[0].verdict, pipeline_reap::ReapVerdict::CloseDone);
+
+        db.set_dispatch_report(row.id, "FAIL\nreason: changed after planning")
+            .unwrap();
+        apply_reap_plan(&db, &plan, &run_refs, &evidence).unwrap();
+
+        assert_eq!(
+            db.get_dispatch(row.id).unwrap().unwrap().status,
+            AgentDispatchStatus::Running,
+            "a report replacement after planning must fence the close"
+        );
+    }
+
+    /// THE-3400: `set-status done` refuses a report bound to an older artifact
+    /// commit; reap must not auto-close that row `done` either.
+    #[test]
+    fn reap_does_not_close_a_row_whose_report_binding_is_stale() {
+        let (_repo_dir, db_dir, db, row, root) = trusted_done_fixture("reap-stale-binding");
+        // The report was filed at the first artifact commit ...
+        let first = git_out_allow_empty(&root, &["rev-parse", "HEAD"]).unwrap();
+        db.set_dispatch_report_bound(
+            row.id,
+            "PASS\ngate: just test -- exit 0",
+            Some(first.trim()),
+        )
+        .unwrap();
+        // ... and the artifact changed in a later commit, which is attested.
+        let artifact = row.artifact_path.clone().unwrap();
+        std::fs::write(root.join(&artifact), "# rewritten handoff\n").unwrap();
+        assert!(git_ok(&root, &["commit", "-q", "-am", "rewrite artifact"]));
+        let log_path = db_dir.path().join("gate.log");
+        record_current_gate_attestation(&db, &row, &root, &log_path);
+        let run = db.dispatch_run_ref(row.id).unwrap().unwrap();
+        db.stamp_dispatch_exit(&run, Some(0)).unwrap();
+        let row = db.get_dispatch(row.id).unwrap().unwrap();
+
+        let done_error = done_gate_bound(&db, &row).unwrap_err().to_string();
+        assert!(done_error.contains("older or changed"), "{done_error}");
+
+        let (plan, run_refs, evidence) = reap_plan(&db, Some(&[])).unwrap();
+        assert!(
+            matches!(
+                &plan[0].verdict,
+                pipeline_reap::ReapVerdict::NeedsDecision { why } if why.contains("older or changed")
+            ),
+            "{:?}",
+            plan[0].verdict
+        );
+        apply_reap_plan(&db, &plan, &run_refs, &evidence).unwrap();
+        assert_eq!(
+            db.get_dispatch(row.id).unwrap().unwrap().status,
+            AgentDispatchStatus::Running
+        );
+    }
+
+    /// THE-3400: `set-status done` refuses a row whose typed dispatch kind does
+    /// not allow a gated close; reap must not auto-close it `done` either.
+    #[test]
+    fn reap_does_not_close_a_row_whose_dispatch_kind_refuses_done() {
+        let (_repo_dir, _db_dir, db, row, _root) =
+            exited_trusted_close_done_fixture("reap-kind-refusal");
+        let conn = rusqlite::Connection::open(db.file_path().unwrap()).unwrap();
+        conn.execute(
+            "UPDATE agent_dispatches SET dispatch_kind='bogus' WHERE id=?1",
+            rusqlite::params![row.id],
+        )
+        .unwrap();
+        drop(conn);
+
+        let done_error = done_gate_bound(&db, &row).unwrap_err().to_string();
+        assert!(done_error.contains("unknown dispatch kind"), "{done_error}");
+
+        let (plan, run_refs, evidence) = reap_plan(&db, Some(&[])).unwrap();
+        assert!(
+            matches!(
+                &plan[0].verdict,
+                pipeline_reap::ReapVerdict::NeedsDecision { why } if why.contains("dispatch kind")
+            ),
+            "{:?}",
+            plan[0].verdict
+        );
+        apply_reap_plan(&db, &plan, &run_refs, &evidence).unwrap();
+        assert_eq!(
+            db.get_dispatch(row.id).unwrap().unwrap().status,
+            AgentDispatchStatus::Running
+        );
+    }
+
     fn poison_terminal_report(path: &std::path::Path, id: i64) {
         let conn = rusqlite::Connection::open(path).unwrap();
         conn.execute(
@@ -7570,6 +8197,51 @@ mod tests {
     }
 
     #[test]
+    fn put_entry_refuses_force_reason_without_chunk_without_writing_a_row() {
+        let _capability = thegn_core::testenv::EnvGuard::unset(&[DISPATCH_CAPABILITY_ENV]);
+        let (_repo_dir, root) = git_repo("put-force-reason-without-chunk");
+        let (_db_dir, db) = db("put-force-reason-without-chunk");
+        let error = run_with_db(
+            &Config::default(),
+            Action::Put {
+                issue_id: "linear:THE-3400".into(),
+                worktree_path: root.to_str().unwrap().to_owned(),
+                agent_name: "worker".into(),
+                stage: None,
+                parent: None,
+                session: None,
+                artifact: None,
+                chunk: None,
+                force: false,
+                force_reason: Some("reviewed".into()),
+                lease: None,
+                owner: None,
+                lease_gen: None,
+                admin: false,
+                why: None,
+                json: false,
+            },
+            Some(&db),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("--force-reason"), "{error}");
+        assert!(error.contains("--chunk"), "{error}");
+        assert!(db.list_dispatches().unwrap().is_empty());
+
+        let error = check_put_force_flags(false, true, Some("reviewed"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("--force"), "{error}");
+        check_put_force_flags(false, false, None).unwrap();
+        check_put_force_flags(true, true, Some("reviewed")).unwrap();
+        check_put_force_flags(true, false, None).unwrap();
+        assert!(check_put_force_flags(true, true, None).is_err());
+        assert!(check_put_force_flags(true, true, Some("  ")).is_err());
+        assert!(check_put_force_flags(true, false, Some("reviewed")).is_err());
+    }
+
+    #[test]
     fn history_page_list_reads_only_the_newest_page() {
         let (_dir, db) = db("history-page-list");
         for index in 0..3 {
@@ -7671,6 +8343,8 @@ mod tests {
                 artifact_content: pipeline_run::ArtifactContent::Valid,
                 exists: true,
                 tracked: true,
+                artifact_probe_unknown: false,
+                artifact_snapshot_moved: false,
                 dirty: false,
                 worktree_state: Some(pipeline_run::WorktreeState::Clean),
                 report_present: true,
@@ -7706,5 +8380,98 @@ mod tests {
         plain.artifact = None;
         apply_trusted_gate_verdict(42, &mut plain, &TrustedGate::Missing);
         assert!(plain.ok);
+    }
+
+    #[test]
+    fn history_cursor_hint_names_the_row_count_and_the_oldest_row_id() {
+        // Regression: the hint printed the oldest row id as the row count and
+        // the row count as the `--before` cursor, so a supervisor following
+        // the documented cursor paged from the wrong row.
+        let root = std::path::Path::new("/tmp");
+        let rows: Vec<AgentDispatch> = [912, 905, 870]
+            .into_iter()
+            .map(|id| AgentDispatch {
+                id,
+                ..row_in(root, None)
+            })
+            .collect();
+        let hint = history_cursor_hint("dispatch list", &rows).unwrap();
+        assert_eq!(
+            hint,
+            "dispatch list shows the newest 3 rows of this page; older rows: `thegn dispatch list --before 870`"
+        );
+        let hint = history_cursor_hint("dispatch status --all", &rows).unwrap();
+        assert!(
+            hint.ends_with("`thegn dispatch status --all --before 870`"),
+            "{hint}"
+        );
+        assert_eq!(history_cursor_hint("dispatch list", &[]), None);
+    }
+
+    #[test]
+    fn truncated_active_list_warns_without_history_hint_in_human_and_json() {
+        let root = std::path::Path::new("/tmp");
+        let rows = vec![row_in(root, None)];
+
+        for mode in ["human", "JSON"] {
+            assert_eq!(
+                bounded_rows_truncation_warning("dispatch list --active shows"),
+                format!(
+                    "dispatch list --active shows only the oldest {} active rows",
+                    Db::ROSTER_ACTIVE_LIMIT
+                ),
+                "the active-row truncation warning must remain on stderr in {mode} mode"
+            );
+            assert_eq!(
+                list_history_cursor_hint(true, true, &rows),
+                None,
+                "active-list truncation must not suggest --before in {mode} mode"
+            );
+        }
+    }
+
+    #[test]
+    fn reap_no_daemon_note_is_one_clean_sentence() {
+        // Regression: an escaped `\\` before the line break printed a literal
+        // backslash and the next line's indentation into the human output.
+        assert!(!REAP_NO_DAEMON_NOTE.contains('\\'), "{REAP_NO_DAEMON_NOTE}");
+        assert!(!REAP_NO_DAEMON_NOTE.contains('\n'), "{REAP_NO_DAEMON_NOTE}");
+        assert!(!REAP_NO_DAEMON_NOTE.contains("  "), "{REAP_NO_DAEMON_NOTE}");
+        assert!(REAP_NO_DAEMON_NOTE.contains("stay unknown."));
+    }
+
+    #[test]
+    fn local_wait_deadline_is_a_timeout_answer_not_a_control_failure() {
+        // Regression: the local `--timeout` timer fires before the daemon's
+        // own timer answers `matched: false`, and it was turned into an error
+        // that aborted every other target's wait and skipped the documented
+        // timeout output.
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let out = rt
+            .block_on(bounded_wait(
+                1,
+                std::future::pending::<anyhow::Result<serde_json::Value>>(),
+            ))
+            .expect("a local deadline is a timeout answer");
+        assert_eq!(
+            classify_wait_outcome(Ok(out)).unwrap(),
+            (false, None, false),
+            "a timed-out target must read as not matched, so other targets keep waiting"
+        );
+        // A daemon answer inside the deadline passes through unchanged.
+        let out = rt
+            .block_on(bounded_wait(1_000, async {
+                Ok(serde_json::json!({ "matched": true, "exit_code": 0 }))
+            }))
+            .unwrap();
+        assert_eq!(
+            classify_wait_outcome(Ok(out)).unwrap(),
+            (true, Some(0), false)
+        );
+        // A control failure still surfaces as an error.
+        assert!(
+            rt.block_on(bounded_wait(1_000, async { Err(anyhow::anyhow!("boom")) }))
+                .is_err()
+        );
     }
 }

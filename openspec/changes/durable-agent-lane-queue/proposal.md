@@ -1,6 +1,6 @@
 # Durable agent lane queue
 
-Linear: THE-2963
+Linear: THE-2963, THE-2967-S1
 
 ## Problem
 
@@ -18,6 +18,11 @@ restarts and cannot enforce a durable slot policy.
 
 The runner, start/drain/stop/resize controls, process placement, config, restart,
 control API, and MCP tools are later slices of THE-2963.
+
+THE-2967-S1 adds typed-review eligibility and durable exact-head verifier
+claims, lease fencing, results, and bounded diagnostic persistence. Running
+verification commands and routing failures back to lane workers remain later
+slices of THE-2967.
 
 ## Requirements
 

@@ -175,12 +175,15 @@ impl PickerExclusions {
 /// results are filtered the same way. Plain "recent" repos that were merely
 /// opened but never registered are kept.
 pub(crate) fn picker_seed(db: &thegn_core::db::Db) -> (Vec<String>, PickerExclusions) {
-    let paths: HashSet<String> = db
-        .workspaces()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|w| w.repo_path)
-        .collect();
+    let workspaces = db.workspaces().unwrap_or_else(|error| {
+        tracing::warn!(
+            target: "thegn::workspace_picker",
+            %error,
+            "could not load registered workspaces for picker seed"
+        );
+        Vec::new()
+    });
+    let paths: HashSet<String> = workspaces.into_iter().map(|w| w.repo_path).collect();
     let mut exclusions = PickerExclusions {
         ids: paths
             .iter()
@@ -259,10 +262,10 @@ impl TextField {
         self.cursor += c.len_utf8();
     }
 
-    /// Insert pasted text at the cursor. Newlines are stripped — a pasted URL
-    /// must not submit or split the single line.
+    /// Insert pasted text at the cursor. Control characters are stripped — a
+    /// pasted URL must not submit or split the single line.
     fn insert_str(&mut self, s: &str) {
-        for c in s.chars().filter(|c| !matches!(c, '\n' | '\r')) {
+        for c in s.chars().filter(|c| !c.is_control()) {
             self.insert_char(c);
         }
     }
@@ -321,6 +324,8 @@ impl TextField {
 pub(crate) enum Phase {
     /// Browsing the fuzzy list or typing in the manual field.
     Browse,
+    /// A manual input is being classified on a blocking worker.
+    Checking { input: String },
     /// A URL clone is running off-loop; `line` is the latest git progress line.
     Cloning { url: String, line: Option<String> },
     /// A validation or clone error — shown inline, input stays editable.
@@ -355,6 +360,8 @@ pub(crate) struct WorkspacePicker {
     #[cfg(test)]
     ranked_haystacks: usize,
     selected: usize,
+    /// Keep an offer selection stable while a config reload recomputes its destination.
+    offer_selected_refresh: bool,
     scroll_offset: usize,
     /// True while the off-loop `discover_repos` scan is in flight.
     scanning: bool,
@@ -477,6 +484,7 @@ impl WorkspacePicker {
             #[cfg(test)]
             ranked_haystacks: 0,
             selected: 0,
+            offer_selected_refresh: false,
             scroll_offset: 0,
             scanning: false,
             db_pending: false,
@@ -599,6 +607,23 @@ impl WorkspacePicker {
         };
     }
 
+    /// Keep the picker open while a typed path is classified off-loop.
+    pub(crate) fn begin_check(&mut self, input: impl Into<String>) {
+        let input = input.into();
+        self.mode = PickerMode::Manual;
+        self.manual = TextField::new(input.clone());
+        self.phase = Phase::Checking {
+            input,
+        };
+    }
+
+    pub(crate) fn checking_input(&self) -> Option<&str> {
+        match &self.phase {
+            Phase::Checking { input } => Some(input),
+            _ => None,
+        }
+    }
+
     /// Feed the latest `git clone --progress` line into the cloning panel.
     pub(crate) fn set_clone_progress(&mut self, line: impl Into<String>) {
         if let Phase::Cloning { line: slot, .. } = &mut self.phase {
@@ -709,6 +734,16 @@ impl WorkspacePicker {
         cfg: thegn_core::config::Config,
         waker: TerminalWaker,
     ) {
+        // The create offer resolves bare names under `projects_dir`; a live
+        // reload of `workspaces_dir` must retarget it, or the offer keeps
+        // creating repos in the old directory until the picker is reopened.
+        if cfg.workspaces_dir != self.projects_dir {
+            self.offer_selected_refresh = self.selected == self.matches.len()
+                && self.create_offer().is_some();
+            self.projects_dir.clone_from(&cfg.workspaces_dir);
+            self.request_offer_lookup();
+            self.clamp_selection_and_scroll();
+        }
         if self.discovery_config_changed(&cfg) {
             self.spawn_discovery(cfg, waker);
         }
@@ -854,6 +889,10 @@ impl WorkspacePicker {
                 && event.query == self.query.as_str().trim()
             {
                 self.offer_lookup = Some((event.query, event.destination));
+                if self.offer_selected_refresh && self.create_offer().is_some() {
+                    self.selected = self.matches.len();
+                }
+                self.offer_selected_refresh = false;
                 self.clamp_selection_and_scroll();
                 changed = true;
             }
@@ -977,6 +1016,11 @@ impl WorkspacePicker {
     }
 
     fn clamp_selection_and_scroll(&mut self) {
+        if self.offer_selected_refresh {
+            self.selected = self.matches.len();
+            self.clamp_scroll();
+            return;
+        }
         let count = self.selectable_count();
         if self.selected >= count {
             self.selected = count.saturating_sub(1);
@@ -1015,6 +1059,7 @@ impl WorkspacePicker {
 
     /// Re-filter after a query edit (fuzzy mode) — resets the cursor row.
     fn on_query_edit(&mut self) {
+        self.offer_selected_refresh = false;
         self.selected = 0;
         self.scroll_offset = 0;
         self.request_offer_lookup();
@@ -1024,7 +1069,7 @@ impl WorkspacePicker {
     /// Insert bracketed-paste text into the active field. Cloning ignores
     /// paste; any other phase clears a stale error and edits.
     pub(crate) fn handle_paste(&mut self, text: &str) {
-        if matches!(self.phase, Phase::Cloning { .. }) {
+        if matches!(self.phase, Phase::Cloning { .. } | Phase::Checking { .. }) {
             return;
         }
         self.phase = Phase::Browse;
@@ -1039,7 +1084,7 @@ impl WorkspacePicker {
 
     pub(crate) fn handle_key(&mut self, key: &KeyCode, mods: Modifiers) -> PickerOutcome {
         // While a clone is in flight the only meaningful key is cancel.
-        if matches!(self.phase, Phase::Cloning { .. }) {
+        if matches!(self.phase, Phase::Cloning { .. } | Phase::Checking { .. }) {
             let cancel = crate::input::is_escape_key(key)
                 || (mods.contains(Modifiers::CTRL)
                     && matches!(key, KeyCode::Char('c' | 'C' | 'g' | 'G')));
@@ -1110,6 +1155,9 @@ impl WorkspacePicker {
         match self.mode {
             PickerMode::Fuzzy => match key {
                 KeyCode::Enter => {
+                    if self.offer_selected_refresh {
+                        return PickerOutcome::Pending;
+                    }
                     if self.selected < self.matches.len() {
                         self.selected_path()
                             .map(|p| PickerOutcome::OpenRepo(p.to_string()))
@@ -1213,6 +1261,10 @@ impl WorkspacePicker {
     pub(crate) fn render(&self, surface: &mut Surface, screen: Rect) {
         if let Phase::Cloning { url, line } = &self.phase {
             self.render_cloning(surface, screen, url, line.as_deref());
+            return;
+        }
+        if matches!(self.phase, Phase::Checking { .. }) {
+            self.render_manual(surface, screen, None);
             return;
         }
         let err = match &self.phase {
@@ -1564,6 +1616,61 @@ fn bar_segs(pct: Option<u8>) -> Vec<Seg> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn picker_seed_warns_when_registered_workspaces_cannot_be_loaded() {
+        use std::io::{self, Write};
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone)]
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+
+        impl Write for Capture {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
+            type Writer = Self;
+
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        db.conn_for_test()
+            .execute_batch("DROP TABLE workspaces")
+            .unwrap();
+
+        let capture = Capture(Arc::new(Mutex::new(Vec::new())));
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .without_time()
+            .with_ansi(false)
+            .with_writer(capture.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let _ = picker_seed(&db);
+        });
+
+        let log = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        assert!(log.contains("could not load registered workspaces for picker seed"));
+        assert!(log.contains(" WARN thegn::workspace_picker:"), "log: {log}");
+    }
+
+    #[test]
+    fn pasted_control_characters_are_removed_from_picker_fields() {
+        let mut field = TextField::default();
+        field.insert_str("repo\t\u{1b}[31m\nname\u{200d}");
+        assert_eq!(field.as_str(), "repo[31mname\u{200d}");
+    }
 
     fn picker(paths: &[&str]) -> WorkspacePicker {
         WorkspacePicker::new(
@@ -2600,6 +2707,18 @@ mod tests {
     }
 
     #[test]
+    fn checking_phase_keeps_input_stable_until_plan_returns() {
+        let mut p = picker(&[]);
+        key(&mut p, KeyCode::Tab);
+        type_str(&mut p, "code/project");
+        p.begin_check("code/project");
+        assert_eq!(p.checking_input(), Some("code/project"));
+        assert_eq!(key(&mut p, KeyCode::Char('x')), PickerOutcome::Pending);
+        assert_eq!(p.manual.as_str(), "code/project");
+        assert_eq!(key(&mut p, KeyCode::Escape), PickerOutcome::Cancel);
+    }
+
+    #[test]
     fn error_phase_clears_on_next_edit() {
         let mut p = picker(&[]);
         p.set_error("path does not exist: /nope");
@@ -2775,6 +2894,53 @@ mod tests {
             p.live_workers.load(Ordering::SeqCst),
             MAX_LIVE_DISCOVERY_WORKERS - 1
         );
+    }
+
+    #[test]
+    fn config_reload_retargets_the_create_offer_at_the_new_projects_dir() {
+        if !crate::platform::sound_process::test_support::UNIX {
+            return;
+        }
+        let (waker, _fixture) = crate::platform::sound_process::test_support::test_waker();
+        let old_dir = tempfile::tempdir().expect("old projects dir");
+        let new_dir = tempfile::tempdir().expect("new projects dir");
+        let mut p = picker(&["/code/foo-tool"]);
+        p.set_projects_dir(old_dir.path().to_string_lossy().into_owned());
+        type_str(&mut p, "foo");
+        cache_offer(&mut p);
+        let (_, stale) = p.create_offer().expect("offer under the old dir");
+        assert!(stale.starts_with(&*old_dir.path().to_string_lossy()));
+        assert_eq!(p.selectable_count(), 2);
+        key(&mut p, KeyCode::DownArrow);
+        assert_eq!(p.selected, p.matches.len());
+
+        let cfg = thegn_core::config::Config {
+            repo_roots: p.scan_roots.clone(),
+            repo_scan_depth: p.scan_depth,
+            workspaces_dir: new_dir.path().to_string_lossy().into_owned(),
+            ..thegn_core::config::Config::default()
+        };
+        p.config_reloaded(cfg, waker);
+
+        assert_eq!(p.projects_dir, new_dir.path().to_string_lossy());
+        assert_eq!(key(&mut p, KeyCode::Enter), PickerOutcome::Pending);
+        assert!(
+            p.create_offer().is_none(),
+            "the old-dir offer must not survive a projects_dir reload"
+        );
+        let query = p.query.as_str().trim().to_string();
+        p.offer_lookup_tx
+            .send(OfferLookupEvent {
+                generation: p.offer_lookup_generation,
+                query: query.clone(),
+                destination: resolve_offer_destination(&query, &p.projects_dir),
+            })
+            .unwrap();
+        assert!(p.drain_offer_lookup());
+        assert_eq!(p.selected, p.matches.len());
+        let (_, fresh) = p.create_offer().expect("offer under the new dir");
+        assert!(fresh.starts_with(&*new_dir.path().to_string_lossy()));
+        assert_eq!(key(&mut p, KeyCode::Enter), PickerOutcome::Manual(fresh));
     }
 
     #[test]

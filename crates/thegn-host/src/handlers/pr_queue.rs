@@ -1,7 +1,7 @@
 //! The PR queue's in-app surface: off-loop spawners, the channel drain that
 //! patches panel rows live, and the section's key table.
 //!
-//! Deliberately the same shape as [`crate::handlers::merge_queue`] — every
+//! Deliberately the same shape as `crate::handlers::merge_queue` — every
 //! mutation runs on `spawn_blocking` and reports back over a channel with a
 //! waker pulse, so the compositor loop never touches the network or the DB.
 
@@ -38,6 +38,12 @@ pub(crate) enum PrqMsg {
     Done(Box<PrOutcome>),
     /// A one-line outcome from a one-shot mutation (add / remove / clear).
     Note(String),
+    /// A sidebar remove/clear result that belongs in both the status line and toast.
+    ActionResult(String),
+    /// A refused or failed sidebar remove/clear result that belongs in both outputs.
+    ActionFailed(String),
+    /// A review task remains queued because its headless capability is unavailable.
+    ReviewTaskHeld { task_id: i64, detail: String },
     /// One create/revision event whose roster upsert and inbox audit are already
     /// durable. The loop publishes it without dispatching an agent.
     ReviewTask {
@@ -46,6 +52,18 @@ pub(crate) enum PrqMsg {
     },
     /// The pass (or a pre-pass step) failed outright.
     Failed(String),
+    /// A one-shot mutation (add / remove / clear / re-watch) failed or was
+    /// refused. Unlike [`PrqMsg::Failed`] it never ends a refresh pass: a
+    /// mutation can fail while a pass is still running.
+    Refused(String),
+}
+
+impl PrqMsg {
+    /// Whether this message ends the in-flight refresh pass (clears the
+    /// loop's one-pass-at-a-time latch). Only the pass itself may end it.
+    pub(crate) fn ends_refresh(&self) -> bool {
+        matches!(self, PrqMsg::Done(_) | PrqMsg::Failed(_))
+    }
 }
 
 /// The loop locals the channel drain mutates, borrowed for one pass.
@@ -303,7 +321,14 @@ pub(crate) fn drive_blocking(
                 return;
             }
         };
-        let items: Vec<PrItem> = pr_driver::rows_for_repo(&db, &root)
+        let rows = match pr_driver::rows_for_repo(&db, &root) {
+            Ok(rows) => rows,
+            Err(e) => {
+                send(PrqMsg::Failed(format!("db: {e}")));
+                return;
+            }
+        };
+        let items: Vec<PrItem> = rows
             .iter()
             .filter(|r| !matches!(r.status.as_str(), "merged" | "closed" | "needs_human"))
             .map(PrItem::from)
@@ -342,51 +367,230 @@ pub(crate) fn drive_blocking(
     }
 }
 
+/// What [`queue_pr`] queued.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct QueuedPr {
+    /// The repository root the queue row is filed under.
+    pub repo_root: String,
+    pub number: u64,
+    /// The pull request's head branch.
+    pub head: String,
+    /// The pull request's base branch.
+    pub base: String,
+}
+
+/// Why [`queue_pr`] queued nothing. The variants are the classes a caller
+/// maps to its own error vocabulary (a status line, a control error code).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum QueuePrError {
+    /// The worktree is not inside a git repository.
+    NotARepo,
+    /// The forge has no pull request for the request.
+    NoPr(String),
+    /// The forge could not answer (unreachable, failed); asking again later
+    /// can succeed.
+    Forge(String),
+    /// The forge is rate limiting; asking again shortly can succeed.
+    RateLimited(String),
+    /// The forge is not set up for this repository (not installed, not
+    /// configured, not authenticated, or unable to do this): asking again
+    /// changes nothing until the operator fixes it.
+    NotReady(String),
+    /// The forge answered, and what it answered cannot be queued as asked.
+    Refused(String),
+    /// The state database failed.
+    Db(String),
+}
+
+impl QueuePrError {
+    /// The one-line text the status line shows. These are the strings the
+    /// TUI's own add has always produced.
+    pub(crate) fn message(&self) -> String {
+        match self {
+            Self::NotARepo => "not inside a git repository".into(),
+            Self::NoPr(text)
+            | Self::Forge(text)
+            | Self::RateLimited(text)
+            | Self::NotReady(text)
+            | Self::Refused(text)
+            | Self::Db(text) => text.clone(),
+        }
+    }
+}
+
+/// Classify a forge failure for [`queue_pr`]. Pure.
+fn classify_forge_error(error: &thegn_core::forge::ForgeError) -> QueuePrError {
+    use thegn_core::forge::ForgeError as E;
+    let text = error.describe();
+    match error {
+        E::NoPr => QueuePrError::NoPr(text),
+        E::RateLimited => QueuePrError::RateLimited(text),
+        E::NotInstalled | E::NotConfigured(_) | E::NotAuthenticated | E::Unsupported(_) => {
+            QueuePrError::NotReady(text)
+        }
+        E::Offline | E::Other(_) => QueuePrError::Forge(text),
+    }
+}
+
+/// Which checkout a queue row is bound to. Pure.
+///
+/// Without an explicit pull request number the forge resolved the pull request
+/// from the worktree's own branch, so the worktree is bound, as the TUI has
+/// always done. With a number the worktree is bound only when it is on that
+/// pull request's head branch; a worktree on any other branch is refused rather
+/// than left silently unbound or bound to the wrong code.
+fn bind_worktree(
+    explicit_pr: bool,
+    worktree: &str,
+    worktree_branch: Option<&str>,
+    pr_head: &str,
+) -> Result<String, QueuePrError> {
+    if !explicit_pr || worktree_branch == Some(pr_head) {
+        return Ok(worktree.to_string());
+    }
+    Err(QueuePrError::Refused(format!(
+        "worktree {worktree} is on branch {}, but the pull request's head is {pr_head}",
+        worktree_branch.unwrap_or("unknown")
+    )))
+}
+
+/// With an explicit pull request number the worktree must hold the pull
+/// request's code, not merely share its branch name: the worktree's `HEAD`
+/// commit has to be the pull request's head commit. An unknown commit on either
+/// side is a refusal. Pure.
+fn head_matches(pr_head_oid: &str, worktree_head: Option<&str>) -> Result<(), QueuePrError> {
+    let pr = pr_head_oid.trim();
+    match worktree_head.map(str::trim) {
+        Some(head) if !pr.is_empty() && head.eq_ignore_ascii_case(pr) => Ok(()),
+        Some(head) if !pr.is_empty() && !head.is_empty() => Err(QueuePrError::Refused(
+            "the worktree is not at the pull request's head commit".into(),
+        )),
+        _ => Err(QueuePrError::Refused(
+            "could not verify that the worktree holds the pull request's head commit".into(),
+        )),
+    }
+}
+
+/// Queue a pull request for `worktree`'s repository. **Blocking** (forge, git
+/// and DB): run it off the loop. The one implementation behind the TUI's
+/// "PR queue: watch this PR" and the daemon's `pr_queue.add`.
+///
+/// `pr` is `None` for the pull request open for the worktree's branch. An
+/// explicit number is the remote-caller shape and is held to more: the worktree
+/// must be on the pull request's head branch AND at its head commit. Either
+/// way, when `own_prs_only` is set the forge account must have authored the
+/// pull request and the repository must be the worktree's own (the same proof
+/// every own-PR automation takes, [`crate::pr_authorship::acquire`]).
+pub(crate) fn queue_pr(
+    worktree: &std::path::Path,
+    pr: Option<u64>,
+    own_prs_only: bool,
+) -> Result<QueuedPr, QueuePrError> {
+    let root = crate::integrate::main_checkout(worktree).ok_or(QueuePrError::NotARepo)?;
+    let wt = worktree.to_string_lossy().into_owned();
+    let loc = thegn_core::remote::GitLoc::from_db(&wt, None);
+    let forges = crate::forge_handle::get();
+    let forge = forges.for_loc(&loc);
+    let status = forge
+        .pr_status(&loc, thegn_core::forge::PrRef::from(pr))
+        .map_err(|e| classify_forge_error(&e))?;
+    if thegn_core::forge::model::repo_identity_from_pr_url(&status.url).is_none() {
+        return Err(QueuePrError::Refused(format!(
+            "could not bind PR #{}: forge returned an invalid PR URL",
+            status.number
+        )));
+    }
+    let db = Db::open().map_err(|e| QueuePrError::Db(format!("db: {e}")))?;
+    if pr.is_some() {
+        let branch = loc
+            .git_text(&["rev-parse", "--abbrev-ref", "HEAD"])
+            .ok()
+            .filter(|branch| !branch.is_empty());
+        bind_worktree(true, &wt, branch.as_deref(), &status.head_ref_name)?;
+        let head = loc.git_text(&["rev-parse", "HEAD"]).ok();
+        head_matches(&status.head_ref_oid, head.as_deref())?;
+    }
+    // Under `own_prs_only` the forge account must have authored the pull
+    // request and the repository must be the worktree's own: the one proof
+    // every own-PR automation takes. It is a no-op when the policy is off.
+    crate::pr_authorship::acquire(
+        own_prs_only,
+        &db,
+        forge,
+        &loc,
+        forge.id(),
+        status.number,
+        &status,
+    )
+    .map_err(|reason| QueuePrError::Refused(reason.to_string()))?;
+    let repo_root = root.to_string_lossy().into_owned();
+    db.enqueue_bound_pr(
+        &repo_root,
+        status.number,
+        Some(&wt),
+        &status.head_ref_name,
+        &status.base_ref_name,
+        forge.id(),
+        &status.url,
+    )
+    .map_err(|e| QueuePrError::Db(format!("could not queue: {e}")))?;
+    Ok(QueuedPr {
+        repo_root,
+        number: status.number,
+        head: status.head_ref_name,
+        base: status.base_ref_name,
+    })
+}
+
 /// Queue the current worktree's pull request, off the loop (it asks the forge).
 pub(crate) fn spawn_add(tx: &PrqTx, waker: &TerminalWaker, worktree: PathBuf) {
     let tx = tx.clone();
     let waker = waker.clone();
     tokio::task::spawn_blocking(move || {
-        let send = |m: PrqMsg| {
+        add_blocking(&worktree, |m: PrqMsg| {
             if tx.send(m).is_ok() {
                 let _ = waker.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
             }
-        };
-        let Some(root) = crate::integrate::main_checkout(&worktree) else {
-            send(PrqMsg::Failed("not inside a git repository".into()));
-            return;
-        };
-        let wt = worktree.to_string_lossy().into_owned();
-        let loc = thegn_core::remote::GitLoc::from_db(&wt, None);
-        let forges = crate::forge_handle::get();
-        let forge = forges.for_loc(&loc);
-        let pr = match forge.pr_status(&loc, thegn_core::forge::PrRef::Current) {
-            Ok(pr) => pr,
-            Err(e) => {
-                send(PrqMsg::Failed(e.describe()));
-                return;
-            }
-        };
-        let db = match Db::open() {
-            Ok(d) => d,
-            Err(e) => {
-                send(PrqMsg::Failed(format!("db: {e}")));
-                return;
-            }
-        };
-        match db.enqueue_bound_pr(
-            &root.to_string_lossy(),
-            pr.number,
-            Some(&wt),
-            &pr.head_ref_name,
-            &pr.base_ref_name,
-            forge.id(),
-            &pr.url,
-        ) {
-            Ok(()) => send(PrqMsg::Note(format!("Queued PR #{}", pr.number))),
-            Err(e) => send(PrqMsg::Failed(format!("could not queue: {e}"))),
-        }
+        });
     });
+}
+
+/// The blocking body of [`spawn_add`], separated so its reports are testable.
+fn add_blocking(worktree: &std::path::Path, send: impl Fn(PrqMsg)) {
+    let Some(root) = crate::integrate::main_checkout(worktree) else {
+        send(PrqMsg::Refused("not inside a git repository".into()));
+        return;
+    };
+    let wt = worktree.to_string_lossy().into_owned();
+    let loc = thegn_core::remote::GitLoc::from_db(&wt, None);
+    let forges = crate::forge_handle::get();
+    let forge = forges.for_loc(&loc);
+    let pr = match forge.pr_status(&loc, thegn_core::forge::PrRef::Current) {
+        Ok(pr) => pr,
+        Err(e) => {
+            send(PrqMsg::Refused(e.describe()));
+            return;
+        }
+    };
+    let db = match Db::open() {
+        Ok(d) => d,
+        Err(e) => {
+            send(PrqMsg::Refused(format!("db: {e}")));
+            return;
+        }
+    };
+    match db.enqueue_bound_pr(
+        &root.to_string_lossy(),
+        pr.number,
+        Some(&wt),
+        &pr.head_ref_name,
+        &pr.base_ref_name,
+        forge.id(),
+        &pr.url,
+    ) {
+        Ok(()) => send(PrqMsg::Note(format!("Queued PR #{}", pr.number))),
+        Err(e) => send(PrqMsg::Refused(format!("could not queue: {e}"))),
+    }
 }
 
 fn pr_removal_message(number: u64, outcome: thegn_core::store::PrRemoval) -> String {
@@ -421,83 +625,110 @@ pub(crate) fn spawn_mutate(tx: &PrqTx, waker: &TerminalWaker, any_path: PathBuf,
     let tx = tx.clone();
     let waker = waker.clone();
     tokio::task::spawn_blocking(move || {
-        let send = |m: PrqMsg| {
+        mutate_blocking(&any_path, what, |m: PrqMsg| {
             if tx.send(m).is_ok() {
                 let _ = waker.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
             }
-        };
-        let Some(root) = crate::integrate::main_checkout(&any_path) else {
-            send(PrqMsg::Failed("not inside a git repository".into()));
+        });
+    });
+}
+
+/// The blocking body of [`spawn_mutate`], separated so its reports are
+/// testable. Every failure or refusal goes out as [`PrqMsg::ActionFailed`]
+/// (remove/clear) or [`PrqMsg::Refused`] (re-watch), never as a success and
+/// never as a pass-ending `Failed`.
+fn mutate_blocking(any_path: &std::path::Path, what: Mutation, send: impl Fn(PrqMsg)) {
+    // A sidebar remove/clear result belongs in the status line as well as a
+    // toast; a re-watch reports through a toast only. Neither ends a pass.
+    let status_line = matches!(&what, Mutation::Remove { .. } | Mutation::Clear);
+    let refuse = |message: String| {
+        send(if status_line {
+            PrqMsg::ActionFailed(message)
+        } else {
+            PrqMsg::Refused(message)
+        })
+    };
+    let Some(root) = crate::integrate::main_checkout(any_path) else {
+        refuse("not inside a git repository".into());
+        return;
+    };
+    let db = match Db::open() {
+        Ok(d) => d,
+        Err(e) => {
+            refuse(format!("db: {e}"));
             return;
-        };
-        let db = match Db::open() {
-            Ok(d) => d,
-            Err(e) => {
-                send(PrqMsg::Failed(format!("db: {e}")));
+        }
+    };
+    let root_s = root.to_string_lossy().into_owned();
+    let msg = match what {
+        Mutation::Remove { key, number } => match db.remove_pr_entry(&key) {
+            Ok(
+                outcome @ (thegn_core::store::PrRemoval::AgentRunning
+                | thegn_core::store::PrRemoval::Missing),
+            ) => {
+                refuse(pr_removal_message(number, outcome));
                 return;
             }
-        };
-        let root_s = root.to_string_lossy().into_owned();
-        let msg = match what {
-            Mutation::Remove { key, number } => match db.remove_pr_entry(&key) {
-                Ok(
-                    outcome @ (thegn_core::store::PrRemoval::AgentRunning
-                    | thegn_core::store::PrRemoval::Missing),
-                ) => {
-                    send(PrqMsg::Failed(pr_removal_message(number, outcome)));
-                    return;
-                }
-                Ok(outcome) => pr_removal_message(number, outcome),
-                Err(error) => {
-                    send(PrqMsg::Failed(format!("remove failed: {error}")));
-                    return;
-                }
-            },
-            Mutation::Clear => match db.clear_pr_queue(&root_s) {
-                Ok(outcome) if outcome.kept_running.is_empty() => pr_clear_message(&outcome),
-                Ok(outcome) => {
-                    send(PrqMsg::Failed(pr_clear_message(&outcome)));
-                    return;
-                }
-                Err(error) => {
-                    send(PrqMsg::Failed(format!("clear failed: {error}")));
-                    return;
-                }
-            },
-            // Re-queue: the same "watch it again" reset the CLI's `add` performs,
-            // which is how a `needs_human` row is re-armed.
-            Mutation::Rewatch { key, number } => {
-                let rows = match db.list_pr_queue() {
-                    Ok(rows) => rows,
-                    Err(error) => {
-                        send(PrqMsg::Failed(format!("re-watch failed: {error}")));
-                        return;
-                    }
-                };
-                let Some(row) = rows.iter().find(|row| row.key == key) else {
-                    send(PrqMsg::Note(format!("PR #{number} is no longer queued")));
-                    return;
-                };
-                if row.repo_root != root_s || row.number != number {
-                    send(PrqMsg::Note(format!(
-                        "re-watch refused: PR #{number} is not queued for this repository"
-                    )));
-                    return;
-                }
-                if !matches!(row.status.as_str(), "needs_human" | "merged" | "closed") {
-                    send(PrqMsg::Note(format!(
-                        "re-watch refused: PR #{number} is no longer settled"
-                    )));
-                    return;
-                }
-                let loc = thegn_core::remote::GitLoc::from_db(&root_s, None);
-                let forges = crate::forge_handle::get();
-                let forge = forges.for_loc(&loc);
-                let fetched = forge.pr_status(&loc, thegn_core::forge::PrRef::Number(number));
-                rewatch_row(&db, row, forge.id(), fetched).unwrap_or_else(|message| message)
+            Ok(outcome) => pr_removal_message(number, outcome),
+            Err(error) => {
+                refuse(format!("remove failed: {error}"));
+                return;
             }
-        };
-        send(PrqMsg::Note(msg));
+        },
+        Mutation::Clear => match db.clear_pr_queue(&root_s) {
+            Ok(outcome) if outcome.kept_running.is_empty() => pr_clear_message(&outcome),
+            Ok(outcome) => {
+                refuse(pr_clear_message(&outcome));
+                return;
+            }
+            Err(error) => {
+                refuse(format!("clear failed: {error}"));
+                return;
+            }
+        },
+        // Re-queue: the same "watch it again" reset the CLI's `add` performs,
+        // which is how a `needs_human` row is re-armed.
+        Mutation::Rewatch { key, number } => {
+            let rows = match db.list_pr_queue() {
+                Ok(rows) => rows,
+                Err(error) => {
+                    refuse(format!("re-watch failed: {error}"));
+                    return;
+                }
+            };
+            let Some(row) = rows.iter().find(|row| row.key == key) else {
+                refuse(format!("PR #{number} is no longer queued"));
+                return;
+            };
+            if row.repo_root != root_s || row.number != number {
+                refuse(format!(
+                    "re-watch refused: PR #{number} is not queued for this repository"
+                ));
+                return;
+            }
+            if !matches!(row.status.as_str(), "needs_human" | "merged" | "closed") {
+                refuse(format!(
+                    "re-watch refused: PR #{number} is no longer settled"
+                ));
+                return;
+            }
+            let loc = thegn_core::remote::GitLoc::from_db(&root_s, None);
+            let forges = crate::forge_handle::get();
+            let forge = forges.for_loc(&loc);
+            let fetched = forge.pr_status(&loc, thegn_core::forge::PrRef::Number(number));
+            match rewatch_row(&db, row, forge.id(), fetched) {
+                Ok(message) => message,
+                Err(message) => {
+                    refuse(message);
+                    return;
+                }
+            }
+        }
+    };
+    send(if status_line {
+        PrqMsg::ActionResult(msg)
+    } else {
+        PrqMsg::Note(msg)
     });
 }
 
@@ -521,10 +752,22 @@ pub(crate) fn spawn_handle(
             line: task.line,
         };
         let message = crate::review_task_handoff::handle(&cfg, &context);
-        if tx.send(PrqMsg::Note(message)).is_ok() {
+        let msg = review_task_outcome(task.id, message);
+        if tx.send(msg).is_ok() {
             let _ = waker.wake(); // best-effort: completed blocking work must nudge the idle loop
         }
     });
+}
+
+pub(crate) fn review_task_outcome(task_id: i64, message: String) -> PrqMsg {
+    if thegn_core::agent_task::HeadlessCapabilityCode::from_hold_detail(&message).is_some() {
+        PrqMsg::ReviewTaskHeld {
+            task_id,
+            detail: message,
+        }
+    } else {
+        PrqMsg::Note(message)
+    }
 }
 
 /// A one-shot queue mutation.
@@ -631,6 +874,9 @@ pub(crate) fn drain_msgs(
     for msg in batch {
         ctx.loop_perf.tick(crate::perf::WakeSource::Fold);
         let now = std::time::Instant::now();
+        if msg.ends_refresh() {
+            *ctx.inflight = false;
+        }
         match msg {
             PrqMsg::Step {
                 key,
@@ -688,35 +934,11 @@ pub(crate) fn drain_msgs(
                 }
             }
             PrqMsg::Done(out) => {
-                *ctx.inflight = false;
                 for w in &out.warnings {
                     ctx.toasts
                         .info_ttl(w.clone(), now, std::time::Duration::from_secs(8));
                 }
-                let total = out.merged.len()
-                    + out.merge_requested.len()
-                    + out.auto_merge_armed.len()
-                    + out.queued.len()
-                    + out.merge_unknown.len()
-                    + out.ready.len()
-                    + out.blocked.len()
-                    + out.needs_human.len()
-                    + out.dropped.len();
-                let msg = if total == 0 {
-                    "PR queue: nothing to refresh".to_string()
-                } else {
-                    format!(
-                        "PR queue: {} merged (confirmed), {} merge requested, {} auto-merge armed, {} queued, {} unknown, {} ready, {} blocked, {} need a human",
-                        out.merged.len(),
-                        out.merge_requested.len(),
-                        out.auto_merge_armed.len(),
-                        out.queued.len(),
-                        out.merge_unknown.len(),
-                        out.ready.len(),
-                        out.blocked.len(),
-                        out.needs_human.len()
-                    )
-                };
+                let msg = done_summary(&out);
                 if out.needs_human.is_empty()
                     && out.merge_requested.is_empty()
                     && out.merge_unknown.is_empty()
@@ -731,6 +953,31 @@ pub(crate) fn drain_msgs(
             PrqMsg::Note(m) => {
                 ctx.toasts.success(m, now);
                 *ctx.want_model_refresh = true;
+            }
+            PrqMsg::ActionResult(m) => {
+                ctx.model.status = m.clone();
+                ctx.toasts.success(m, now);
+                *ctx.want_model_refresh = true;
+            }
+            PrqMsg::ActionFailed(m) => {
+                ctx.model.status = m.clone();
+                ctx.toasts
+                    .info_ttl(m, now, std::time::Duration::from_secs(8));
+                *ctx.want_model_refresh = true;
+            }
+            PrqMsg::ReviewTaskHeld { task_id, detail } => {
+                ctx.model.status = detail.clone();
+                if let Some(task) = ctx
+                    .model
+                    .panel
+                    .review_tasks
+                    .iter_mut()
+                    .find(|task| task.id == task_id)
+                {
+                    task.hold_detail = Some(detail.clone());
+                }
+                ctx.toasts
+                    .info_ttl(detail, now, std::time::Duration::from_secs(8));
             }
             PrqMsg::ReviewTask { event, revised } => {
                 // Publish the typed automation event only after the worker has
@@ -768,8 +1015,7 @@ pub(crate) fn drain_msgs(
                     .info_ttl(message, now, std::time::Duration::from_secs(6));
                 *ctx.want_model_refresh = true;
             }
-            PrqMsg::Failed(m) => {
-                *ctx.inflight = false;
+            PrqMsg::Failed(m) | PrqMsg::Refused(m) => {
                 ctx.toasts
                     .info_ttl(m, now, std::time::Duration::from_secs(8));
                 *ctx.want_model_refresh = true;
@@ -777,6 +1023,32 @@ pub(crate) fn drain_msgs(
         }
     }
     more_pending
+}
+
+/// The toast line for a finished pass. Every non-empty bucket is named, so a
+/// pass that only dropped rows (merged or closed on the forge) never reads as
+/// all zeros or hides its outcome past the toast's visible width.
+fn done_summary(out: &PrOutcome) -> String {
+    let mut outcomes = Vec::new();
+    for (count, label) in [
+        (out.dropped.len(), "left the queue"),
+        (out.merged.len(), "merged (confirmed)"),
+        (out.merge_requested.len(), "merge requested"),
+        (out.auto_merge_armed.len(), "auto-merge armed"),
+        (out.queued.len(), "queued"),
+        (out.merge_unknown.len(), "unknown"),
+        (out.ready.len(), "ready"),
+        (out.blocked.len(), "blocked"),
+        (out.needs_human.len(), "need a human"),
+    ] {
+        if count > 0 {
+            outcomes.push(format!("{count} {label}"));
+        }
+    }
+    if outcomes.is_empty() {
+        return "PR queue: nothing to refresh".to_string();
+    }
+    format!("PR queue: {}", outcomes.join(", "))
 }
 
 /// Patch one panel row in place. Pure over `PanelData` so it is unit-testable
@@ -1040,6 +1312,93 @@ mod tests {
     use super::*;
 
     #[test]
+    fn without_a_number_the_worktree_is_always_the_bound_checkout() {
+        // The forge resolved the pull request from the worktree's own branch.
+        assert_eq!(
+            bind_worktree(false, "/r/wt", None, "feature").as_deref(),
+            Ok("/r/wt")
+        );
+        assert_eq!(
+            bind_worktree(false, "/r/wt", Some("other"), "feature").as_deref(),
+            Ok("/r/wt")
+        );
+    }
+
+    #[test]
+    fn with_a_number_only_the_pull_requests_own_branch_binds() {
+        assert_eq!(
+            bind_worktree(true, "/r/wt", Some("feature"), "feature").as_deref(),
+            Ok("/r/wt")
+        );
+        let refused = bind_worktree(true, "/r/wt", Some("main"), "feature").unwrap_err();
+        assert!(matches!(&refused, QueuePrError::Refused(text)
+            if text.contains("on branch main") && text.contains("head is feature")));
+        let unknown = bind_worktree(true, "/r/wt", None, "feature").unwrap_err();
+        assert!(matches!(&unknown, QueuePrError::Refused(text) if text.contains("unknown")));
+    }
+
+    #[test]
+    fn forge_failures_classify_by_what_a_retry_could_change() {
+        use thegn_core::forge::ForgeError as E;
+        assert!(matches!(
+            classify_forge_error(&E::NoPr),
+            QueuePrError::NoPr(_)
+        ));
+        assert!(matches!(
+            classify_forge_error(&E::RateLimited),
+            QueuePrError::RateLimited(_)
+        ));
+        for error in [E::Offline, E::Other("boom".into())] {
+            assert_eq!(
+                classify_forge_error(&error),
+                QueuePrError::Forge(error.describe())
+            );
+        }
+        // A forge that is not set up stays not set up: never a retry class.
+        for error in [
+            E::NotInstalled,
+            E::NotAuthenticated,
+            E::NotConfigured("no token".into()),
+            E::Unsupported("pr_status"),
+        ] {
+            assert_eq!(
+                classify_forge_error(&error),
+                QueuePrError::NotReady(error.describe())
+            );
+        }
+    }
+
+    #[test]
+    fn an_explicit_pull_request_needs_the_worktree_at_its_head_commit() {
+        assert_eq!(head_matches("abc123", Some("abc123")), Ok(()));
+        assert_eq!(head_matches("ABC123", Some("abc123\n")), Ok(()));
+        let moved = head_matches("abc123", Some("def456")).unwrap_err();
+        assert!(
+            matches!(&moved, QueuePrError::Refused(t) if t.contains("not at the pull request's head"))
+        );
+        // Either side unknown is a refusal, never a pass.
+        assert!(head_matches("", Some("abc123")).is_err());
+        assert!(head_matches("abc123", None).is_err());
+        assert!(head_matches("abc123", Some("")).is_err());
+    }
+
+    #[test]
+    fn queue_errors_keep_the_status_line_texts_the_tui_always_showed() {
+        assert_eq!(
+            QueuePrError::NotARepo.message(),
+            "not inside a git repository"
+        );
+        assert_eq!(
+            QueuePrError::Db("db: locked".into()).message(),
+            "db: locked"
+        );
+        assert_eq!(
+            QueuePrError::NoPr("no PR for this branch".into()).message(),
+            "no PR for this branch"
+        );
+    }
+
+    #[test]
     fn record_settled_step_writes_the_inbox_row_and_skips_transient_states() {
         use thegn_core::store::NotificationStore;
         let _state = crate::testenv::IsolatedState::new();
@@ -1280,6 +1639,31 @@ mod tests {
         assert!(
             matches!(&sent[0], PrqMsg::Failed(m) if m.contains("refused") && m.contains("`ACME`")),
             "refusal must be reported, not a drive pass"
+        );
+    }
+
+    #[test]
+    fn drive_reports_a_local_queue_read_failure() {
+        let (_state, repo) = refused_acme();
+        let db = Db::open().unwrap();
+        rusqlite::Connection::open(thegn_core::db::state_db_path())
+            .unwrap()
+            .execute_batch("DROP TABLE pr_queue")
+            .unwrap();
+        drop(db);
+        let mut cfg = Config::default();
+        cfg.pr_queue.enabled = true;
+        let sent = std::cell::RefCell::new(Vec::new());
+
+        drive_blocking(&cfg, &repo, DriveMode::Ui, |message| {
+            sent.borrow_mut().push(message);
+        });
+
+        let sent = sent.into_inner();
+        assert_eq!(sent.len(), 1);
+        assert!(
+            matches!(&sent[0], PrqMsg::Failed(message) if message.contains("pr_queue")),
+            "an unreadable local queue must be a failed pass, not an empty one"
         );
     }
 
@@ -1650,6 +2034,69 @@ mod tests {
     }
 
     #[test]
+    fn prq_drain_reports_sidebar_remove_results_in_status_line() {
+        with_prq_ctx(|ctx| {
+            let (tx, mut rx) = tokio_mpsc::unbounded_channel();
+            let mut rotation = 0usize;
+            let fresh = || {
+                crate::ingress_budget::IterationBudget::new(
+                    Instant::now(),
+                    crate::ingress_budget::LOOP_DEADLINE,
+                    false,
+                )
+            };
+
+            assert!(
+                tx.send(PrqMsg::ActionResult("Removed PR #1 from the queue.".into()))
+                    .is_ok()
+            );
+            assert!(!drain_msgs(&mut rx, ctx, &mut fresh(), &mut rotation));
+            assert_eq!(ctx.model.status, "Removed PR #1 from the queue.");
+
+            assert!(
+                tx.send(PrqMsg::ActionFailed(
+                    "PR #1 was not removed: a PR agent is running for it".into(),
+                ))
+                .is_ok()
+            );
+            assert!(!drain_msgs(&mut rx, ctx, &mut fresh(), &mut rotation));
+            assert_eq!(
+                ctx.model.status,
+                "PR #1 was not removed: a PR agent is running for it"
+            );
+        });
+    }
+
+    #[test]
+    fn prq_refresh_failure_does_not_overwrite_sidebar_action_result() {
+        with_prq_ctx(|ctx| {
+            let (tx, mut rx) = tokio_mpsc::unbounded_channel();
+            let mut rotation = 0usize;
+            let fresh = || {
+                crate::ingress_budget::IterationBudget::new(
+                    Instant::now(),
+                    crate::ingress_budget::LOOP_DEADLINE,
+                    false,
+                )
+            };
+
+            assert!(
+                tx.send(PrqMsg::ActionResult("Removed PR #1 from the queue.".into()))
+                    .is_ok()
+            );
+            assert!(!drain_msgs(&mut rx, ctx, &mut fresh(), &mut rotation));
+            assert_eq!(ctx.model.status, "Removed PR #1 from the queue.");
+
+            assert!(
+                tx.send(PrqMsg::Failed("not inside a git repository".into()))
+                    .is_ok()
+            );
+            assert!(!drain_msgs(&mut rx, ctx, &mut fresh(), &mut rotation));
+            assert_eq!(ctx.model.status, "Removed PR #1 from the queue.");
+        });
+    }
+
+    #[test]
     fn apply_step_patches_the_matching_row_only() {
         let mut panel = crate::panel::PanelData {
             pr_queue: vec![row("/repo#1", 1, "watching"), row("/repo#2", 2, "watching")],
@@ -1682,6 +2129,7 @@ mod tests {
                 status: thegn_core::issue::AgentDispatchStatus::Queued,
                 source_revision: "revision".into(),
                 worktree_path: "/w".into(),
+                hold_detail: None,
             }],
             ..Default::default()
         };
@@ -1706,6 +2154,7 @@ mod tests {
                     status: thegn_core::issue::AgentDispatchStatus::Queued,
                     source_revision: "revision-1".into(),
                     worktree_path: "/w".into(),
+                    hold_detail: None,
                 },
                 crate::panel::ReviewTaskRow {
                     id: 10,
@@ -1718,6 +2167,7 @@ mod tests {
                     status: thegn_core::issue::AgentDispatchStatus::Queued,
                     source_revision: "revision-2".into(),
                     worktree_path: "/w".into(),
+                    hold_detail: None,
                 },
             ],
             ..Default::default()
@@ -1750,6 +2200,163 @@ mod tests {
                 kept_running: vec![3, 8],
             }),
             "PR queue cleared (2 removed). kept PR #3, #8: a PR agent is running for them"
+        );
+    }
+
+    fn collect(f: impl FnOnce(&dyn Fn(PrqMsg))) -> Vec<PrqMsg> {
+        let sent = std::cell::RefCell::new(Vec::new());
+        f(&|m| sent.borrow_mut().push(m));
+        sent.into_inner()
+    }
+
+    #[test]
+    fn a_failed_mutation_never_ends_the_running_refresh_pass() {
+        // A `D` pass is in flight (the loop's latch is set); an `x`/`c`/`a`
+        // that fails meanwhile must not clear it, or the next `D` or ticker
+        // starts a second pass racing the same rows and forge.
+        let dir = tempfile::tempdir().unwrap();
+        let not_a_repo = dir.path().to_path_buf();
+        let mut sent = collect(|send| mutate_blocking(&not_a_repo, Mutation::Clear, send));
+        sent.extend(collect(|send| {
+            mutate_blocking(
+                &not_a_repo,
+                Mutation::Remove {
+                    key: "k".into(),
+                    number: 1,
+                },
+                send,
+            )
+        }));
+        sent.extend(collect(|send| add_blocking(&not_a_repo, send)));
+        assert_eq!(sent.len(), 3);
+        for msg in &sent {
+            assert!(
+                matches!(
+                    msg,
+                    PrqMsg::Refused(m) | PrqMsg::ActionFailed(m)
+                        if m.contains("not inside a git repository")
+                ),
+                "a mutation failure is reported as a refusal"
+            );
+            assert!(!msg.ends_refresh(), "only the pass itself ends the pass");
+        }
+        assert!(PrqMsg::Failed("pass failed".into()).ends_refresh());
+        assert!(PrqMsg::Done(Box::default()).ends_refresh());
+
+        with_prq_ctx(|ctx| {
+            *ctx.inflight = true;
+            let (tx, mut rx) = tokio_mpsc::unbounded_channel();
+            assert!(tx.send(sent.remove(0)).is_ok());
+            let mut rotation = 0usize;
+            let mut budget = crate::ingress_budget::IterationBudget::new(
+                Instant::now(),
+                std::time::Duration::from_secs(3600),
+                false,
+            );
+            assert!(!drain_msgs(&mut rx, ctx, &mut budget, &mut rotation));
+            assert!(*ctx.inflight, "a mutation refusal must not end the refresh");
+
+            assert!(tx.send(PrqMsg::Done(Box::default())).is_ok());
+            let mut budget = crate::ingress_budget::IterationBudget::new(
+                Instant::now(),
+                std::time::Duration::from_secs(3600),
+                false,
+            );
+            assert!(!drain_msgs(&mut rx, ctx, &mut budget, &mut rotation));
+            assert!(!*ctx.inflight, "the refresh terminal message ends the pass");
+        });
+    }
+
+    #[test]
+    fn a_refused_rewatch_is_not_reported_as_success() {
+        let (_state, repo) = refused_acme();
+        let db = Db::open().unwrap();
+        db.enqueue_pr("/some/other/repo", 7, None, "feature", "main", "github")
+            .unwrap();
+        let other_key = db.list_pr_queue().unwrap().remove(0).key;
+        let missing = collect(|send| {
+            mutate_blocking(
+                &repo,
+                Mutation::Rewatch {
+                    key: "no-such-key".into(),
+                    number: 7,
+                },
+                send,
+            )
+        });
+        let foreign = collect(|send| {
+            mutate_blocking(
+                &repo,
+                Mutation::Rewatch {
+                    key: other_key,
+                    number: 7,
+                },
+                send,
+            )
+        });
+        assert_eq!(missing.len(), 1);
+        assert!(
+            matches!(&missing[0], PrqMsg::Refused(m) if m.contains("no longer queued")),
+            "a missing row must not toast as a success note"
+        );
+        assert_eq!(foreign.len(), 1);
+        assert!(
+            matches!(&foreign[0], PrqMsg::Refused(m) if m.contains("not queued for this repository")),
+            "a refused re-watch must not toast as a success note"
+        );
+        with_prq_ctx(|ctx| {
+            let (tx, mut rx) = tokio_mpsc::unbounded_channel();
+            assert!(tx.send(foreign.into_iter().next().unwrap()).is_ok());
+            let mut rotation = 0usize;
+            let mut budget = crate::ingress_budget::IterationBudget::new(
+                Instant::now(),
+                std::time::Duration::from_secs(3600),
+                false,
+            );
+            assert!(!drain_msgs(&mut rx, ctx, &mut budget, &mut rotation));
+            let lines = ctx.toasts.lines();
+            let crate::seg::Line::Segs(segs) = &lines[0] else {
+                panic!("a refused re-watch should produce a toast line");
+            };
+            assert_eq!(segs[0].fg, crate::toast::INFO);
+        });
+    }
+
+    #[test]
+    fn done_summary_names_rows_that_left_the_queue() {
+        let out = PrOutcome {
+            dropped: vec![4, 5],
+            ..Default::default()
+        };
+        with_prq_ctx(|ctx| {
+            let (tx, mut rx) = tokio_mpsc::unbounded_channel();
+            assert!(tx.send(PrqMsg::Done(Box::new(out))).is_ok());
+            let mut rotation = 0usize;
+            let mut budget = crate::ingress_budget::IterationBudget::new(
+                Instant::now(),
+                std::time::Duration::from_secs(3600),
+                false,
+            );
+            assert!(!drain_msgs(&mut rx, ctx, &mut budget, &mut rotation));
+            let mut surface = termwiz::surface::Surface::new(80, 24);
+            ctx.toasts.render(
+                &mut surface,
+                crate::compositor::Rect {
+                    x: 0,
+                    y: 0,
+                    cols: 80,
+                    rows: 24,
+                },
+            );
+            let rendered = surface.screen_chars_to_string();
+            assert!(
+                rendered.contains("2 left the queue"),
+                "the dropped-only pass outcome must fit in the rendered toast: {rendered}"
+            );
+        });
+        assert_eq!(
+            done_summary(&PrOutcome::default()),
+            "PR queue: nothing to refresh"
         );
     }
 }

@@ -23,7 +23,9 @@ impl AccountStore for Db {
         Ok(r)
     }
 
-    /// Every managed account for a provider, as `(name, dir, managed)`.
+    /// Every readable account for a provider, as `(name, dir, managed)`. A
+    /// row that fails to decode is logged and skipped; other rows remain
+    /// available for ownership checks.
     fn list_accounts(&self, provider: &str) -> Result<Vec<(String, String, bool)>> {
         let mut stmt = self.conn().prepare(
             "SELECT name, dir, managed FROM accounts WHERE provider=?1 \
@@ -37,8 +39,8 @@ impl AccountStore for Db {
                     r.get::<_, i64>(2)? != 0,
                 ))
             })?
-            .filter_map(|r| r.ok())
-            .collect();
+            .map(|row| row.map_err(anyhow::Error::from))
+            .collect::<Result<Vec<_>>>()?;
         Ok(rows)
     }
 

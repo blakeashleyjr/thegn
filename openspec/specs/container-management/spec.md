@@ -85,6 +85,11 @@ failures rather than swallowing them.
 - **WHEN** no container engine is detected on the machine
 - **THEN** the Containers tab does not appear
 
+#### Scenario: A paused container is shown as paused
+
+- **WHEN** a container runtime reports an `Up` status containing `(Paused)`
+- **THEN** the Containers tab labels it `paused` and does not report it as running
+
 ### Requirement: Expensive container sampling is gated on visibility
 
 The ambient refresh SHALL keep only the cheap container listing (names,
@@ -108,6 +113,21 @@ waker.
 - **THEN** stats sampling begins off-thread and readings appear as they
   arrive, without a synchronous wait
 
+### Requirement: Oversized container refreshes leave accepted state intact
+
+The container refresh producer SHALL validate a refresh against the latest
+snapshot slot's byte cap before recording it as delivered. A refresh over the
+cap SHALL leave the last accepted listing and aggregate footprint intact. A
+later accepted refresh without a footprint sample SHALL retain the last
+accepted footprint.
+
+#### Scenario: An oversized refresh does not replace the accepted footprint
+
+- **WHEN** a small refresh with footprint A is accepted, a refresh over the
+  slot cap with footprint B is rejected, and a later small refresh has no
+  footprint sample
+- **THEN** the later published refresh retains footprint A
+
 ### Requirement: Orphan GC and prune are on-demand cleanup verbs
 
 thegn SHALL keep the startup orphan sweep (removing thegn containers whose
@@ -120,6 +140,16 @@ executing (`--yes` for non-interactive use); volumes whose role labels mark
 persistent user state SHALL be skipped and named in the listing. With
 `--host <name>`, the same ownership-filtered prune SHALL execute on the
 provisioned host over its existing control channel with bounded timeouts.
+A paused container SHALL be shown as paused and excluded from prune plans;
+Docker image tags SHALL be pruned by managed reference so every owned tag can
+be removed without targeting foreign tags that share an image ID. A Docker
+image reported under multiple owned tags SHALL count once toward image count
+and reclaimable size.
+A prune MUST report a resource as removed only when its removal command
+exited zero; resources the runtime refused SHALL be named and the command
+SHALL exit non-zero. For `--host <name>`, a listing that fails (transport
+error or non-zero exit) for a requested kind MUST fail the prune with a safe
+diagnostic naming the failed kind rather than read as "nothing to remove".
 Cleanup MUST only ever run when explicitly invoked (or the specced startup
 sweep) — never on a background schedule.
 
@@ -135,11 +165,71 @@ sweep) — never on a background schedule.
 - **THEN** the would-be removals are listed with kinds and sizes where known
   and nothing is removed
 
+#### Scenario: Local executed prune reports only confirmed removals
+
+- **WHEN** a local executed `thegn sandbox prune` cannot remove an owned resource
+  (for example `image rm` fails because a container still uses the image)
+- **THEN** that resource is absent from the removed report and its size is
+  not counted as reclaimed
+
+#### Scenario: Same-named containers from real engines are both listed
+
+- **WHEN** a host runs podman and a real docker engine and both have a running
+  container with the same name
+- **THEN** the ambient container listing shows both rows
+
+#### Scenario: Podman Docker shim rows are deduplicated
+
+- **WHEN** `docker` resolves to the podman-docker shim and podman and docker
+  list the same running container
+- **THEN** the ambient container listing shows that container once
+
+#### Scenario: Prune skips paused containers
+
+- **WHEN** an owned container is paused and another owned container is stopped
+- **THEN** prune leaves the paused container in place and removes the stopped
+  container
+
+#### Scenario: Docker prune removes each owned tag once per image size
+
+- **WHEN** Docker reports one image under two managed tags and a foreign tag
+- **THEN** prune targets both managed references, preserves the foreign
+  reference, and counts the image size once
+
 #### Scenario: Host prune stays inside the label
 
 - **WHEN** the user runs `thegn sandbox prune --host build1 --yes`
 - **THEN** only `thegn.managed`-labelled resources on that host are removed,
   via the host control channel
+
+#### Scenario: A refused removal is not reported as removed
+
+- **WHEN** the user runs `thegn sandbox prune --yes` and the runtime refuses
+  to remove an image (for example, one still in use)
+- **THEN** that image is listed as failed, is not counted in the removed
+  totals or reclaimed size, and the command exits non-zero
+
+#### Scenario: A host listing failure is not "nothing to remove"
+
+- **WHEN** the user runs `thegn sandbox prune --host build1` and a requested
+  listing fails on that host
+- **THEN** the prune names the failed listing kind and exits non-zero
+
+### Requirement: Post-create mount drift cleanup is confirmed
+
+When a newly-created OCI container fails the post-create mount identity check,
+the launch SHALL be refused. Cleanup SHALL retain the bounded probe timeout,
+check the remove command's exit status, and inspect the same container name
+after a successful remove. A failed or unconfirmed removal, or a container
+that remains present, SHALL be reported with the container name and recorded
+for later reaper cleanup.
+
+#### Scenario: A mismatched container cannot be confirmed removed
+
+- **WHEN** the post-create mount identity check detects drift and removal
+  fails, times out, cannot be confirmed, or leaves the container present
+- **THEN** launch is refused with a message naming the container and its
+  cleanup outcome, and the cleanup is recorded for the reaper
 
 ### Requirement: Container management projects three scoped catalog rows
 

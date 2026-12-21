@@ -39,11 +39,13 @@ pub fn classify_exhaustion(reason: &str, status_code: u16) -> ExhaustionKind {
     let r = reason.to_lowercase();
     let has = |needles: &[&str]| needles.iter().any(|n| r.contains(n));
 
-    if has(&["401", "403", "unauthorized", "forbidden", "invalid api key"]) {
+    if has_status_code(&r, "401")
+        || has_status_code(&r, "403")
+        || has(&["unauthorized", "forbidden", "invalid api key"])
+    {
         return ExhaustionKind::Auth;
     }
     if has(&[
-        "402",
         "payment",
         "credit",
         "billing",
@@ -52,20 +54,27 @@ pub fn classify_exhaustion(reason: &str, status_code: u16) -> ExhaustionKind {
     ]) {
         return ExhaustionKind::Payment;
     }
-    if has(&["429", "rate limit", "rate_limit", "quota"]) {
+    if has_status_code(&r, "402") {
+        return ExhaustionKind::Payment;
+    }
+    if has_status_code(&r, "429") || has(&["rate limit", "rate_limit", "quota"]) {
         return ExhaustionKind::RateLimit;
     }
-    if has(&["500", "501", "502", "503", "outage", "upstream"]) {
+    if ["500", "501", "502", "503"]
+        .iter()
+        .any(|code| has_status_code(&r, code))
+        || has(&["outage", "upstream"])
+    {
         return ExhaustionKind::ServerError;
     }
     if has(&[
-        "400",
         "no key",
         "no api key",
         "not found",
         "not_supported",
         "unsupported",
-    ]) {
+    ]) || has_status_code(&r, "400")
+    {
         return ExhaustionKind::ClientError;
     }
 
@@ -77,6 +86,16 @@ pub fn classify_exhaustion(reason: &str, status_code: u16) -> ExhaustionKind {
         400 => ExhaustionKind::ClientError,
         _ => ExhaustionKind::Unknown,
     }
+}
+
+fn has_status_code(reason: &str, code: &str) -> bool {
+    reason.match_indices(code).any(|(start, _)| {
+        let end = start + code.len();
+        let before = start.checked_sub(1).and_then(|i| reason.as_bytes().get(i));
+        let after = reason.as_bytes().get(end);
+        !before.is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+            && !after.is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+    })
 }
 
 /// Backoff strategy for an exhaustion kind.

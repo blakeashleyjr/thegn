@@ -311,9 +311,13 @@ fn fit_mark(mark: &str, width: usize) -> String {
 
 /// A nonzero value must never read as zero. When a unit formatter could only
 /// produce a zero mantissa at this width (e.g. 0.4 at width 1), show the
-/// overflow marks instead. Time units carry their own zero forms and are exempt.
+/// overflow marks instead. Time units carry their own zero forms and are exempt,
+/// as is temperature: its zero is a point on the scale, not an absence.
 fn nonzero_or_overflow(rendered: String, unit: Unit, width: usize) -> String {
-    if matches!(unit, Unit::Duration | Unit::Age | Unit::TimePlus) {
+    if matches!(
+        unit,
+        Unit::Duration | Unit::Age | Unit::TimePlus | Unit::Temp
+    ) {
         return rendered;
     }
     let trimmed = rendered.trim();
@@ -493,9 +497,22 @@ fn temperature(v: f64, scale: viz::TempScale, width: usize) -> String {
         return "#".repeat(width);
     }
     // Other candidates keep Rust's ties-to-even formatting; integer temperatures
-    // use half-away-from-zero rounding for intuitive readings.
+    // use half-away-from-zero rounding for intuitive readings. A reading that
+    // rounds to zero is a real temperature (0°F, 0.03°C), so zero is accepted,
+    // without a misleading minus sign.
     for candidate in [format!("{shown:.1}°"), format!("{:.0}°", shown.round())] {
-        if cells(&candidate) <= width && candidate_preserves_nonzero(&candidate, shown, "°") {
+        let candidate = match candidate.strip_prefix('-') {
+            Some(rest)
+                if rest
+                    .strip_suffix('°')
+                    .and_then(|mantissa| mantissa.parse::<f64>().ok())
+                    == Some(0.0) =>
+            {
+                rest.to_owned()
+            }
+            _ => candidate,
+        };
+        if cells(&candidate) <= width {
             return candidate;
         }
     }
@@ -546,6 +563,20 @@ fn duration(v: f64, width: usize) -> String {
         let short_minutes = format!("{}m", n / 60);
         if cells(&short_minutes) <= width {
             return short_minutes;
+        }
+    }
+    // Hours and days degrade to their leading unit the same way minutes do,
+    // rather than overflowing while a truthful reading would fit.
+    if days == 0 && n >= 3_600 {
+        let short_hours = format!("{}h", n / 3_600);
+        if cells(&short_hours) <= width {
+            return short_hours;
+        }
+    }
+    if (1..7).contains(&days) {
+        let short_days = format!("{days}d");
+        if cells(&short_days) <= width {
+            return short_days;
         }
     }
     if days >= 7 {
@@ -652,7 +683,11 @@ mod tests {
                             !rendered.starts_with("-0") || rendered.starts_with("-0."),
                             "{unit:?} {value:?} w{width}: {out:?}"
                         );
-                        if !matches!(unit, Unit::Duration | Unit::Age | Unit::TimePlus) {
+                        // Temperature zero is a real reading (THE-3406).
+                        if !matches!(
+                            unit,
+                            Unit::Duration | Unit::Age | Unit::TimePlus | Unit::Temp
+                        ) {
                             let suffixes = [
                                 "kWh", "MWh", "kW", "MW", "kV", "kA", "rpm", "Hz", "Wh", "W", "V",
                                 "A", "°", "%", "B", "K", "M", "G", "T", "P", "E", "k", "b",
@@ -796,6 +831,13 @@ mod tests {
             ..NumFmt::default()
         };
         assert_eq!(fahrenheit.fmt(100.0, Unit::Temp, 5), " 212°");
+        // THE-3406: 0°F (and readings that round to zero) are real temperatures,
+        // not overflow, and never carry a minus sign.
+        assert_eq!(fahrenheit.fmt(-160.0 / 9.0, Unit::Temp, 5), " 0.0°");
+        assert_eq!(fahrenheit.fmt(-160.0 / 9.0, Unit::Temp, 3), " 0°");
+        assert_eq!(fmt(0.03, Unit::Temp, 4), "0.0°");
+        assert_eq!(fmt(-0.03, Unit::Temp, 4), "0.0°");
+        assert_eq!(fmt(-0.3, Unit::Temp, 3), " 0°");
         assert_eq!(fmt(4096.0, Unit::Bytes, 5), " 4.0K");
 
         assert_eq!(fmt(4096.0, Unit::Bytes, 4), "4.0K");
@@ -838,6 +880,20 @@ mod tests {
             ".."
         );
         assert_eq!(Marks::from_glyphs(&termcaps::ASCII, "LOCK").denied, "LOCK");
+    }
+
+    /// Narrow columns degrade hours and days to their leading unit, as minutes
+    /// already do, instead of overflowing to `###`.
+    #[test]
+    fn narrow_durations_degrade_hours_and_days_like_minutes() {
+        assert_eq!(fmt(43_500.0, Unit::Duration, 4), " 12h");
+        assert_eq!(fmt(43_500.0, Unit::Duration, 3), "12h");
+        assert_eq!(fmt(7_200.0, Unit::Duration, 2), "2h");
+        assert_eq!(fmt(86_400.0 * 3.0 + 14_400.0, Unit::Duration, 3), " 3d");
+        assert_eq!(fmt(86_400.0 * 3.0 + 14_400.0, Unit::Duration, 2), "3d");
+        // Existing forms are unchanged where they fit.
+        assert_eq!(fmt(43_500.0, Unit::Duration, 5), "12h05");
+        assert_eq!(fmt(86_400.0 * 98.0, Unit::Duration, 3), "14w");
     }
 
     #[test]

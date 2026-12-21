@@ -70,8 +70,11 @@ without hiding the built-in files occupant.
 tools in config order. `drawer-pick` opens a searchable picker by name; Enter
 selects the highlighted occupant and Esc cancels without changing state. The
 selected occupant is remembered independently for each scope, and a live pane
-is pooled according to `[drawer].pool_limit` while switching worktrees. Global
-panes are process-local and do not survive detach or restart.
+is pooled according to `[drawer].pool_limit` while switching worktrees. Closing
+the drawer remembers the occupant that was visible, including one restored on a
+worktree switch; reopening uses that occupant when it remains in the current
+drawer configuration. Global panes are process-local and do not survive detach
+or restart.
 
 ## The corner pin
 
@@ -84,7 +87,10 @@ dismiss.
 
 `Ctrl-Alt-1..9` launches or focuses `[[pins]]` daemon programs from your
 config — long-running tools that live in the top strip and survive tab
-switches. See the [[config-reference]] `[[pins]]` section.
+switches. Their tabbar chips show `●` while running, `○` when stopped, and `✖`
+when the latest instance failed; a failed respawn also shows `✖`. When a
+summoned strip pin or a supervised respawn fails, the status line names the pin
+and shows the spawn error. See the [[config-reference]] `[[pins]]` section.
 
 `Ctrl-Alt-<digit>` has no legacy terminal encoding, so it only arrives on a
 terminal that reports modified keys; `thegn doctor` says whether yours does,

@@ -6,6 +6,7 @@ contexts:
   [
     zone:panel,
     panel:mine,
+    panel:pipeline,
     panel:across,
     panel:ci,
     panel:issues,
@@ -29,7 +30,7 @@ rightmost pane) focuses it; `Ctrl-Alt-p` hides it. It is a tabbed
 accordion — four tabs, one open section at a time:
 
 - **git** — changes (diff), commits, branches, stash, files
-- **work** — mine (your unified work feed), attention (failing CI in your
+- **work** — pipeline (agent lanes), mine (your unified work feed), attention (failing CI in your
   other worktrees), the branch's PR + the repo's open PRs, CI runs, the merge
   queue, the PR queue, issues, problems, jobs, tests, symbols
 - **system** — notifications, logs, sandbox, hosts, environments, shares,
@@ -89,8 +90,25 @@ when the Help tab is active, so they do not take space from section content.
   one keypress away.
 - `F1` — open the full help overlay; git-family sections also show their
   own gitui cheatsheet on `?`
-- Long lists show `↑N above` and `+N more` at every width. At Full width,
-  the list sits beside a detail column pinned to the cursor row.
+- Long lists show `↑N above` and `+N more` at every width; when height is
+  limited, the selected row stays visible whenever a body row is available.
+  Accordion overflow indicators keep the `e` expand action. At Full width,
+  the list sits beside a detail column pinned to the cursor row. `j`/`k`
+  advance through the full list, and the rendered window follows the selected
+  item as it moves beyond the rows currently shown. Binary-only changes show
+  `bin` in their summary instead of zero line counts.
+
+**The native GUI client** draws the panel as one scrolling column — changes,
+pull request, CI — rather than an accordion. `Alt-.` focuses it. `F6` and
+`Shift-F6` move between the sidebar, the panes and the panel (with no pane open,
+between the sidebar and the panel); so does `Tab` from the sidebar and from the
+panel, which browsers always deliver, and so does **Focus next region** in the
+command palette. A panel with nothing to walk yet shows the keyboard as a ring
+around the whole panel. `↑` `↓` walk its items: the
+**Open full diff** button, Fetch / Pull / Push, each changed file, the pull
+request, each CI run; `PgUp` `PgDn` jump a section and `↵` does what a click on
+the item does. The column scrolls to keep the focused item on screen, and the
+mouse wheel scrolls it too.
 
 The status bar shows each section's keys. [[keybindings]] lists the complete
 keymap, including section tables under `Panel · <section>` headings.
@@ -119,6 +137,7 @@ when git lists none.
 
 | Section     | Shows                                                                                |
 | ----------- | ------------------------------------------------------------------------------------ |
+| `pipeline`  | pipeline lanes, row detail, lane-scoped work sections                                |
 | `mine`      | one feed of everything assigned to you: issues, review requests, PRs                 |
 | `attention` | failing CI in your worktrees, grouped by worktree (this project; `a` = all projects) |
 | `pr`        | PR state, CI check rollup, review decision for this branch                           |
@@ -228,6 +247,7 @@ width cycle. `B` marks the rebase base for `i` and `r`; see
 `y` copies the selected commit sha(s) (full, one per line for a `v` range) to
 the system clipboard via OSC 52; the terminal must allow clipboard writes. `C`
 stays the internal cherry-pick clipboard, pasted with `V`.
+`L` loads the next bounded page of older commits from the current branch tip.
 
 {{keys:commits}}
 
@@ -277,6 +297,20 @@ rather than presenting a short tree as the whole repository. See
 
 ## The work tab, section by section
 
+### pipeline — agent lanes
+
+The `pipeline` section shows lane and per-stage counts at Normal width (44
+columns), the active row for each lane at Half width, and row, worktree,
+artifact, and verdict details at Full width. At Half or Full width, press
+`Enter` on a lane to scope the composed My Work, merge queue, CI, and tasks
+bodies to it; press `Enter` on the selected lane again, or choose **clear
+scope**, to return to the repo view. Task runs have no lane identity in the
+roster, so the scoped task body says when no task run is linked to that lane.
+The Pipeline section is an accordion section, so selecting a lane leaves the
+one-open-section rule intact. Its roster refresh follows the existing slow
+sampler only while Pipeline is open; roster changes use the panel's existing
+full chrome recomposition path.
+
 ### mine — your unified work feed
 
 Everything waiting on _you_, aggregated across tools and grouped as
@@ -288,7 +322,7 @@ widens to every repo. A `◈` marks a row already linked to a worktree.
 Enter opens the linked worktree when present, otherwise the PR view in-app
 for a PR in this repo, otherwise the browser. `b` branches only from issue
 rows and refuses when there is no local checkout, including in all-repos
-scope.
+scope. `s` starts an issue row the same way the issues section does (below).
 
 Tracker issues use this repo's effective `[issues]` overlay when configured.
 Otherwise, the section infers exact issue references from linked issues, local
@@ -307,7 +341,10 @@ the section says so rather than silently searching every repo.
 
 A read-only list of what needs you across your worktrees. Right now that
 is each worktree's failing CI (the latest run per workflow), grouped by
-worktree. The hint line reads `(this project · a = all projects)`: the
+worktree. When multiple worktrees share a label, each group header also shows
+a short distinguishing directory or path component, kept visible in the Full
+view when the header is clipped. The hint line reads
+`(this project · a = all projects)`: the
 list covers the active project by default, and `a` switches it to every
 project. Press `a` again to go back. `↵` jumps to that worktree's tab,
 or opens the registered worktree if it has no open tab.
@@ -347,9 +384,10 @@ See [[review-a-pr]] for the full workflow.
 ### ci — pipeline state and cached logs
 
 Every run is listed. The header counts the latest run per workflow, so the
-`✓/✗` numbers match the current-state summary. Fan-out workflows (several
-sibling runs from one trigger) use a failing sibling for the summary when
-there is one. At Half and Full width, the detail follows the highlighted run.
+`✓/✗` numbers match the current-state summary; cancelled and skipped runs use
+the `⊘` marker. Fan-out workflows (several sibling runs from one trigger) use
+a failing sibling for the summary when there is one. At Half and Full width,
+the detail follows the highlighted run.
 
 {{keys:ci}}
 
@@ -367,6 +405,16 @@ and attempt budget off-loop, and fails closed if any check no longer holds.
 In the section and in its popup, **r** reruns failed jobs, **R** reruns all
 jobs, and **c** cancels after a second press. On GitLab, **r** retries failed
 and canceled jobs together, while **R** is refused because GitLab has no full rerun.
+The checks surface also offers trigger, rerun and cancel actions, and the
+searchable palette has matching trigger, rerun and cancel commands. The
+selected worktree is shown in the surface title and mutation notices name the
+run or workflow before dispatch. Trigger uses the selected row's workflow and
+currently sends no workflow inputs; the control API applies the shared
+workflow/input validation and provider capability check.
+The checks surface also offers a trigger action for the selected workflow and
+searchable palette actions for trigger, rerun and cancel. Trigger currently
+sends the workflow with no inputs; the control API applies the same workflow,
+input and provider capability validation as the CLI.
 
 The daemon serves a cached CI run list only while it is younger than
 `[ci] ttl_secs` and recorded for the worktree's current branch; otherwise it
@@ -403,7 +451,13 @@ recorded context never re-fire. When a person authorizes a suggested CI fix,
 the worktree's current provider context is checked again before any claim or
 agent start. A mismatch starts nothing and records one `needs_human`
 notification per candidate; autofix mode `off` stays silent. An unknown
-current context matches only a cached log whose context is also unknown.
+current context matches no cached log, not even one whose context is also
+unknown. If the cached log a suggested fix names was dropped or replaced (by
+retention, a re-run attempt or a context purge), authorizing it starts nothing
+and records a `needs_human` notification asking you to refresh CI.
+That stale suggestion is retired in place so it no longer offers its fix
+action. The status line also reports the hold, including when the state
+database cannot save its notification.
 CI autofix also keys its once-only claim by the provider's run attempt when one
 is reported (GitHub). A re-run attempt of the same job at the same commit is a
 new candidate, while an attempt is never claimed twice. An unknown attempt is
@@ -481,6 +535,7 @@ redacted; the same issue and error are reported once.
 The list is scoped to one team by default: the team of the issue linked to
 the active worktree, else the team with the most issues. The scope shows in
 the header (`[team THE]`) and `T` cycles each team, then all teams. A
+blocked issue is marked with a red `⊘` in the list at every width. A
 configured Linear `team_id` already limits what is fetched. `↵` opens a
 detail page for the issue: state, assignee, labels, priority, project,
 blockers and link, with the description and comments rendered as light
@@ -495,6 +550,23 @@ stored link account and time, including legacy unscoped links. Press `l` on a
 link from a different account to confirm replacement; `l` on the matching link
 removes it (`◈` marks linked rows). `o` opens the issue in the browser.
 
+`s` starts work on the selected issue (also from My Work issue rows). When the
+issue already has a linked worktree that is open or registered, `s` focuses it.
+Otherwise it creates a worktree in the background, opens and focuses its tab,
+and links the issue to it (the link survives a restart). The branch comes from
+`[issues.start] session_name_template` (default `{identifier}-{slug}`, tokens
+`{identifier}`, `{slug}` and `{provider}`): it is lowercased, reduced to
+letters, digits and dashes, capped at 48 characters, given the usual
+`branch_prefix`, and suffixed `-1`, `-2`, … when the name is taken. No agent is
+launched by default. With `[issues.start] auto_launch_agent = true` the first
+configured `[[agents]]` entry runs as the new tab's pane with the issue's
+title, body and URL in `THEGN_ISSUE_*` and its task in `THEGN_PROMPT`, each
+bounded in size; with no agent configured the tab opens with a shell and the
+status line says so. With `auto_create_worktree = false`, `s` only focuses a
+linked worktree and otherwise says to branch one with `b`. A failed creation is
+reported like any other worktree creation. `b` (branch, no agent) and agent
+dispatch keep working as before.
+
 {{keys:issues}}
 
 ### problems — diagnostics
@@ -507,9 +579,16 @@ The Problems list also shows a warning for each active-worktree language server
 backing off after a failed start: `LSP server <name> failed to start (N
 failure(s)); retrying in Ns` (`lsp:health`). Rows are bounded by the per-root
 server cap and refresh with the model swap; they clear when backoff ends and
-the server starts. While a server is starting or backing off, one Info row
-also reports `LSP servers: N running, M starting, K backing off` for the active
-worktree root. It is absent when none are starting or backing off; expired
+the server starts. While a server is starting, backing off or degraded (running
+again after earlier failed starts or quick crashes), one Info row also reports
+`LSP servers: N running, M starting, K backing off` for the active worktree
+root. A `states:` list is optional and bounded: when present, it names server
+states (`ready`, `starting`, `degraded(N)`, `backoff(Ns)`) within the available
+detail space. The list may be omitted if long registry keys fill the 512-byte
+detail limit. The row can also appear without `states:` under host-only
+pressure. While the host has at least 48 live or starting language servers,
+the row also shows the host-wide count and worktree-root count. It is absent
+when every server is ready and the host is below that threshold; expired
 backoffs and servers without an installed binary are not counted.
 
 {{keys:problems}}
@@ -534,7 +613,9 @@ keep the start only.
 `f` reruns every failing test; `R` reruns the whole suite; `O` opens the
 last run's output; `/` filters results (Enter commits the filter; Esc clears
 it while editing); `u` rediscovers tests. The view also offers file and
-package selection, debug launch, editor opening, and output peeking.
+package selection, debug launch, editor opening, and output peeking. Enter on a
+failure opens its captured source location when one is available; failure text
+is never treated as a path.
 
 {{keys:tests}}
 
@@ -574,10 +655,12 @@ The inbox. In row mode, `x` marks the row read and `d` **deletes** it. **/** sea
 every unread row; a committed filter stays visible. The header counts alert,
 unread, low-priority, and shown rows. The inbox retains every unread row and
 the newest 50 read rows. Read rows older than 30 days are deleted from the
-state database; unread rows are never pruned. At Half width the highlighted
-row shows its whole message; Full width puts it in the detail column.
+state database. Unread `process_failed`, `agent_failed`, and `test_failed`
+rows older than seven days are marked read, then deleted after 30 days; other
+unread rows are retained. At Half width the highlighted row shows its whole
+message; Full width puts it in the detail column.
 At the next background maintenance round, read rows for a removed worktree
-are deleted regardless of age; unread rows are never pruned.
+are deleted regardless of age; unread rows for other notification kinds are retained.
 
 {{keys:notifications}}
 
@@ -678,8 +761,10 @@ one row per device with used percent.
 {{keys:telemetry}}
 
 **keys** is a cheatsheet with the first chord per action plus panel keys;
-rows are grouped by section. `/` filters, and Enter reports where an action
-is bound. [[keybindings]] has the complete list.
+rows are grouped by section. Numbered section-jump keys reflect the active
+tab's available sections, with no jump row when the tab has none. `/` filters,
+and Enter reports where an action is bound. [[keybindings]] has the complete
+list.
 
 {{keys:keys}}
 

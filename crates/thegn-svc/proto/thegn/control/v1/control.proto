@@ -40,11 +40,10 @@ service Control {
   rpc MergeList(MergeListRequest) returns (MergeListReply);
   rpc MergeAdd(MergeAddRequest) returns (MergeAddReply);
   rpc MergeClear(MergeClearRequest) returns (MergeClearReply);
-  // Calendar: events/clocks/ingest. CalEvent is a rich recurrence-bearing
-  // serde type, so it rides as JSON (the same payload the HTTP surface returns).
+  // Calendar reads. CalEvent is a rich recurrence-bearing serde type, so it
+  // rides as JSON (the same payload the HTTP surface returns).
   rpc CalendarEvents(CalendarEventsRequest) returns (CalendarEventsReply);
   rpc CalendarClocks(CalendarClocksRequest) returns (CalendarClocksReply);
-  rpc CalendarIngest(CalendarIngestRequest) returns (CalendarIngestReply);
   // The broadcast feed: activity, lease, pairing, session-list events.
   rpc Events(EventsRequest) returns (stream Event);
   rpc LeaseStatus(LeaseStatusRequest) returns (LeaseStatusReply);
@@ -115,6 +114,7 @@ message SessionInfo {
   optional int64 lease_expires_at = 9;
   bool error_active = 10;
   optional string forked_from = 11; // stable source lineage, empty = none
+  optional string provider_sandbox = 12; // launch policy applied by daemon composition
 }
 
 message AttachRequest {
@@ -199,7 +199,8 @@ message WorktreeInfo {
 
 message WaitRequest {
   string session = 1;
-  // kind: exited | idle | blocked | done | output_matches
+  // kind: exited | idle | blocked | done | output_matches (empty = exited;
+  // anything else is INVALID_ARGUMENT)
   string condition_kind = 2;
   string regex = 3;           // only for output_matches
   optional int64 timeout_ms = 4;
@@ -238,12 +239,6 @@ message CalendarEventsReply {
 }
 message CalendarClocksRequest {}
 message CalendarClocksReply { string clocks_json = 1; }  // JSON value
-message CalendarIngestRequest {
-  string account = 1;
-  string events_json = 2;    // JSON array of CalEvent
-}
-message CalendarIngestReply { uint64 stored = 1; }
-
 message PreviewFetchRequest {
   string url = 1;
   string worktree = 2;        // empty = none
@@ -319,6 +314,7 @@ message IssuesListRequest {
   string project = 3;
   string query = 4;
   string repo = 5;             // daemon-host filesystem path, empty = none
+  optional string cursor = 6;  // opaque cursor returned by the previous page
 }
 message IssuesListReply { string listing_json = 1; }
 message IssuesGetRequest {
@@ -471,6 +467,9 @@ message Event {
     SessionExit exit = 9;
     Lagged lagged = 10;
     Notice notice = 11;
+    SemanticSessionModel session_model = 12;
+    SemanticLayoutDelta layout_delta = 13;
+    FocusChanged focus_changed = 14;
   }
 }
 
@@ -522,4 +521,22 @@ message Lagged {
 message Notice {
   string kind = 1;
   string json = 2;
+}
+
+message SemanticSessionModel {
+  string session_id = 1;
+  uint64 revision = 2;
+  string model_json = 3;
+}
+
+message SemanticLayoutDelta {
+  string session_id = 1;
+  uint64 base_revision = 2;
+  uint64 revision = 3;
+  string operations_json = 4;
+}
+
+message FocusChanged {
+  string session_id = 1;
+  optional uint32 pane = 2;
 }

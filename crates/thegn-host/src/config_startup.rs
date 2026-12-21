@@ -6,8 +6,9 @@
 //! `--set` overrides), admits every non-DB layer strictly, only then installs
 //! the admitted `[database]` migration policy and opens the state store (so a
 //! legitimate older schema is upgraded, but never before the trusted layers
-//! were proven valid), captures host definitions strictly from the migrated
-//! store, admits the final candidate, and publishes it as generation 1 in the
+//! were proven valid). Explicitly read-only commands instead capture hosts
+//! through the current read-only DB view without installing that policy. The
+//! final candidate is then published as generation 1 in the
 //! process [`AdmissionStore`]. Only after publication are the admitted
 //! runtime effects installed. A trusted-layer failure is a typed hard error
 //! naming the source and key: there is no fallback to defaults. The one
@@ -44,6 +45,9 @@ struct Notes {
     reload_failure: Option<String>,
     /// Why the current generation has no host layer, if it has none.
     hosts_unavailable: Option<String>,
+    /// Recovery advice for `hosts_unavailable`, derived from the typed failure
+    /// before it is flattened to text.
+    hosts_recovery: Option<&'static str>,
     /// Set once a reload changed `[database]`, which only takes effect on
     /// restart (the migration policy is process-lifetime).
     database_restart: bool,
@@ -124,6 +128,7 @@ impl ProcessAdmission {
             store: AdmissionStore::new(),
             startup_database: admitted.config().database.clone(),
             notes: Mutex::new(Notes {
+                hosts_recovery: hosts_unavailable.as_ref().and_then(host_store_recovery),
                 hosts_unavailable: hosts_unavailable.map(|reason| reason.to_string()),
                 ..Notes::default()
             }),
@@ -252,6 +257,8 @@ impl ProcessAdmission {
                     Ok(published) => {
                         let mut notes = self.notes();
                         notes.reload_failure = None;
+                        notes.hosts_recovery =
+                            hosts_unavailable.as_ref().and_then(host_store_recovery);
                         notes.hosts_unavailable = hosts_unavailable.map(|r| r.to_string());
                         if database_changed && !notes.database_restart {
                             notes.database_restart = true;
@@ -362,12 +369,12 @@ pub(crate) struct ProcessInputs<'a> {
     pub(crate) profile: Option<&'a str>,
     pub(crate) overrides: &'a [String],
     pub(crate) actor: thegn_core::db::MigrationActor,
+    pub(crate) read_only_state: bool,
 }
 
-/// Capture the host-definition layer from the state store, after every
-/// non-DB layer was admitted. At startup (`install_policy`) the admitted
-/// `[database]` policy is installed before the first open, so an authorized
-/// controller upgrades a legitimate older schema here.
+/// Capture the host-definition layer after every non-DB layer was admitted.
+/// Mutating startup installs the admitted `[database]` policy before opening
+/// the store; an explicitly read-only command uses the existing schema view.
 ///
 /// No failure here is a refusal: a policy that cannot be installed, a
 /// refused migration, a newer schema, an unopenable store or an invalid
@@ -379,6 +386,7 @@ fn capture_hosts_from_store(
     cfg: &thegn_core::config::Config,
     actor: thegn_core::db::MigrationActor,
     install_policy: bool,
+    read_only_state: bool,
 ) -> HostLayer {
     use thegn_core::store::HostStore;
     let db_admission_t0 = std::time::Instant::now();
@@ -393,7 +401,16 @@ fn capture_hosts_from_store(
             &error.to_string(),
         )));
     }
-    let db = match thegn_core::db::Db::open() {
+    let open = if read_only_state {
+        match thegn_core::db::Db::open_read_only_current() {
+            Ok(Some(db)) => Ok(db),
+            Ok(None) => thegn_core::db::Db::open_memory(),
+            Err(error) => Err(error),
+        }
+    } else {
+        thegn_core::db::Db::open()
+    };
+    let db = match open {
         Ok(db) => db,
         Err(error) => {
             crate::perf_timing::early_startup_phase(
@@ -409,6 +426,28 @@ fn capture_hosts_from_store(
                         observed: *observed,
                         supported: *supported,
                     },
+                    _ if read_only_state
+                        && error.chain().any(|cause| {
+                            matches!(
+                                cause.downcast_ref::<thegn_core::db::ReadOnlyOpenError>(),
+                                Some(thegn_core::db::ReadOnlyOpenError::WalWithoutIndex { .. })
+                            )
+                        }) =>
+                    {
+                        HostStoreFailure::ReadOnlyWalWithoutIndex
+                    }
+                    _ if read_only_state
+                        && error.chain().any(|cause| {
+                            cause
+                                .downcast_ref::<rusqlite::Error>()
+                                .is_some_and(|error| {
+                                    matches!(error, rusqlite::Error::SqliteFailure(code, _)
+                                    if code.code == rusqlite::ErrorCode::ReadOnly)
+                                })
+                        }) =>
+                    {
+                        HostStoreFailure::ReadOnlyStateUnavailable
+                    }
                     _ => HostStoreFailure::Open(bounded_detail(&format!("{error:#}"))),
                 },
             );
@@ -432,9 +471,25 @@ fn production_admit(
     actor: thegn_core::db::MigrationActor,
     install_policy: bool,
 ) -> Result<CapturedConfig, CaptureFailure> {
+    production_admit_with_state(seed, actor, install_policy, false)
+}
+
+fn production_admit_with_state(
+    seed: &ConfigCaptureSeed,
+    actor: thegn_core::db::MigrationActor,
+    install_policy: bool,
+    read_only_state: bool,
+) -> Result<CapturedConfig, CaptureFailure> {
     seed.admit_staged(
         &crate::platform::config_file_capture::startup_reader(),
-        |cfg| Ok(capture_hosts_from_store(cfg, actor, install_policy)),
+        |cfg| {
+            Ok(capture_hosts_from_store(
+                cfg,
+                actor,
+                install_policy,
+                read_only_state,
+            ))
+        },
     )
 }
 
@@ -459,9 +514,21 @@ pub(crate) fn admit_process(
         profile_paths: None,
         overrides: inputs.overrides,
     })?;
-    let (process, published) =
-        ProcessAdmission::admit_initial(seed, inputs.actor, &production_admit)?;
-    let hosts_note = process.notes().hosts_unavailable.clone();
+    let read_only_state = inputs.read_only_state;
+    let admit =
+        |seed: &ConfigCaptureSeed, actor: thegn_core::db::MigrationActor, install_policy: bool| {
+            production_admit_with_state(
+                seed,
+                actor,
+                install_policy && !read_only_state,
+                read_only_state,
+            )
+        };
+    let (process, published) = ProcessAdmission::admit_initial(seed, inputs.actor, &admit)?;
+    let (hosts_note, hosts_recovery) = {
+        let notes = process.notes();
+        (notes.hosts_unavailable.clone(), notes.hosts_recovery)
+    };
     if PROCESS.set(process).is_err() {
         // Unreachable in practice (startup is single-threaded and the early
         // return above covers a second call); refuse rather than publish a
@@ -478,11 +545,32 @@ pub(crate) fn admit_process(
         thegn_core::config::config_warn(&diagnostic.message);
     }
     if hosts_note.is_some() {
-        thegn_core::config::config_warn(
-            "stored hosts are unavailable; agent and tool launches are refused and env selections that relied on a stored host will degrade; check the host configuration and retry",
-        );
+        let recovery = hosts_recovery.unwrap_or("");
+        thegn_core::config::config_warn(&format!(
+            "stored hosts are unavailable; agent and tool launches are refused and env selections that relied on a stored host will degrade; check the host configuration and retry.{recovery}"
+        ));
     }
     Ok(published)
+}
+
+/// Operator recovery advice for the host-store failures that have one.
+fn host_store_recovery(failure: &HostStoreFailure) -> Option<&'static str> {
+    match failure {
+        HostStoreFailure::ReadOnlyWalWithoutIndex
+            if std::env::var_os("THEGN_SANDBOX").is_some() =>
+        {
+            Some(
+                " The sandbox cannot recover the uncheckpointed WAL; retry through the allowed host or daemon path.",
+            )
+        }
+        HostStoreFailure::ReadOnlyWalWithoutIndex => Some(
+            " The read-only state database cannot recover its uncheckpointed WAL; check host state access or retry through the configured host or daemon path.",
+        ),
+        HostStoreFailure::ReadOnlyStateUnavailable => Some(
+            " Read-only state access failed; check host state access or retry through the configured host or daemon path.",
+        ),
+        _ => None,
+    }
 }
 
 /// The process store, once startup admission has published.
@@ -573,7 +661,7 @@ pub(crate) fn loop_update(
 pub(crate) fn check_sources(
     config: Option<&std::path::Path>,
     overrides: &[String],
-) -> Result<Vec<String>, String> {
+) -> Result<(Vec<String>, thegn_core::config::Config), String> {
     let seed = ConfigCaptureSeed::capture_process(CapturedCliInputs {
         config,
         profile: None,
@@ -593,8 +681,9 @@ pub(crate) fn check_sources(
             },
         )
         .map_err(|error| error.to_string())?;
+    let effective_config = captured.config().clone();
     let (admitted, _) = captured.into_parts();
-    Ok(admitted
+    let warnings = admitted
         .trace()
         .diagnostics()
         .iter()
@@ -606,7 +695,8 @@ pub(crate) fn check_sources(
             )
         })
         .map(|diagnostic| diagnostic.message.clone())
-        .collect())
+        .collect();
+    Ok((warnings, effective_config))
 }
 
 /// The typed admission category a capture failure is recorded under.

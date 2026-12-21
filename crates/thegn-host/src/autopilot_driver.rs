@@ -31,6 +31,9 @@ pub(crate) fn run_from_rule(
     cfg: &Config,
     event: &thegn_core::automation::AutomationEvent,
 ) -> anyhow::Result<String> {
+    if let Some(reason) = autopilot_pickup_hold() {
+        anyhow::bail!("{reason}");
+    }
     let (facts, repo) = rule_target(event)?;
     let cwd = std::path::PathBuf::from(repo);
     let repo_root = thegn_core::repo::main_worktree(&cwd).unwrap_or_else(|| cwd.clone());
@@ -105,12 +108,13 @@ fn rule_issue(
             return Ok(issue);
         }
     }
+    let repo_tracker_cfg = cfg.repo_issues(Some(repo_root));
     let tracker_cfg = tracker_config_for_account(cfg, repo_root, &facts.account);
     let router = autopilot_issue_router(
         &tracker_cfg,
         cwd,
         &facts.account,
-        crate::plugin_providers::issue_backends(),
+        crate::plugin_providers::issue_backends_for_scope(&repo_tracker_cfg),
     );
     anyhow::ensure!(
         router.is_configured(),
@@ -134,6 +138,17 @@ fn repo_name(repo_root: &Path) -> String {
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| repo_root.to_string_lossy().into_owned())
+}
+
+/// The `autopilot_runs.repo_root` journal key for a main checkout. The claim
+/// writer and every reader (`autopilot status`, pickup admission) go through
+/// this one function so their encodings cannot drift. Repository paths are
+/// stored as UTF-8 text throughout the state database. Reject roots without
+/// an unambiguous UTF-8 spelling; U+FFFD is refused because old lossy rows
+/// could have been written for a different native path.
+pub(crate) fn autopilot_repo_key(repo_root: &Path) -> Option<String> {
+    let root = repo_root.to_str()?;
+    (!root.contains('\u{fffd}')).then(|| root.to_owned())
 }
 
 /// The read-only rule id autopilot's pickups are audited under
@@ -182,6 +197,8 @@ pub(crate) fn admit_pickup(
     repo_root: &Path,
     issue_key: &AutopilotIssueKey,
 ) -> Result<i64, String> {
+    autopilot_repo_key(repo_root)
+        .ok_or_else(|| "autopilot requires an unambiguous UTF-8 repository path".to_string())?;
     let db = Db::open().map_err(|error| format!("opening the durable database: {error}"))?;
     let budgets = thegn_core::automation_budget::Budgets::from_config(&cfg.effective_automations());
     admit_pickup_at(
@@ -208,13 +225,16 @@ fn admit_pickup_at(
     now_ms: i64,
 ) -> Result<i64, PickupRefusal> {
     use thegn_core::store::AutomationStore;
+    let repo_key = autopilot_repo_key(repo_root).ok_or_else(|| {
+        PickupRefusal::Unrecorded("autopilot requires an unambiguous UTF-8 repository path".into())
+    })?;
     if thegn_core::automation_control::paused_fail_closed(db) {
         return Err(PickupRefusal::Paused);
     }
     // Best effort: a row this listing misses still reaches the claim, which
     // loses and finishes the run row `skipped`.
     if db
-        .list_autopilot_runs(&repo_root.to_string_lossy(), 1_000)
+        .list_autopilot_runs(&repo_key, 1_000)
         .is_ok_and(|runs| runs.iter().any(|run| &run.key == issue_key))
     {
         return Err(PickupRefusal::AlreadyClaimed);
@@ -444,7 +464,13 @@ fn pickup_inner(
         let cwd = cwd.to_path_buf();
         let account = account.to_owned();
         let issue = issue.clone();
-        let repo_root_s = repo_root.to_string_lossy().into_owned();
+        let Some(repo_root_s) = autopilot_repo_key(&repo_root) else {
+            finish_pickup_row_open(
+                run_row,
+                "autopilot requires an unambiguous UTF-8 repository path",
+            );
+            continue;
+        };
         let admission = crate::sched::spawn_bg_reserved(permit, move || {
             let db = match Db::open() {
                 Ok(db) => db,
@@ -507,9 +533,11 @@ fn claim_lost_reason(outcome: &thegn_core::store::ClaimOutcome) -> &'static str 
     }
 }
 
-fn autopilot_pickup_hold() -> Option<String> {
-    crate::agent_run::headless_unsupported()
-        .map(|reason| format!("autopilot pickup held: {reason}"))
+pub(crate) fn autopilot_pickup_hold() -> Option<String> {
+    crate::agent_run::headless_unsupported().map(|reason| {
+        thegn_core::agent_task::HeadlessCapabilityCode::UnsupportedHeadlessPlatform
+            .hold_detail(&format!("autopilot pickup held: {reason}"))
+    })
 }
 
 #[expect(
@@ -529,7 +557,13 @@ fn drive_claim(
     let fail = |reason: &str| mark_needs_human(db, run_id, AutopilotState::Claimed, None, reason);
 
     let branch_seed =
-        thegn_core::issue::issue_branch_seed(issue.branch_hint.as_deref(), &issue.number);
+        match thegn_core::issue::issue_branch_seed(issue.branch_hint.as_deref(), &issue.number) {
+            Ok(seed) => seed,
+            Err(error) => {
+                fail(&format!("no usable branch name: {error}"));
+                return;
+            }
+        };
     let taken = match thegn_core::worktree::BranchSet::load_checked(repo_root) {
         Ok(taken) => taken,
         Err(error) => {
@@ -652,12 +686,13 @@ fn drive_claim(
 
     // This edge is best-effort and never releases the durable claim. A
     // provider outage is carried forward as a note on the worker-start edge.
+    let repo_tracker_cfg = cfg.repo_issues(Some(repo_root));
     let tracker_cfg = tracker_config_for_account(cfg, repo_root, account);
     let router = autopilot_issue_router(
         &tracker_cfg,
         cwd,
         account,
-        crate::plugin_providers::issue_backends(),
+        crate::plugin_providers::issue_backends_for_scope(&repo_tracker_cfg),
     );
     let tracker_note = tracker_in_progress_note(&router, &issue.id, account);
     let worker_reason = worker_start_reason(tracker_note.as_deref());
@@ -782,32 +817,12 @@ fn drive_claim(
             return;
         }
     };
-    let current = crate::git_handle::get()
-        .current_branch(&loc)
-        .unwrap_or_default();
-    let clean = crate::git_handle::get()
-        .status(&loc)
-        .map(|s| s.is_empty())
-        .unwrap_or(false);
-    let ahead = match commits_ahead(&worktree, &base) {
-        Ok(ahead) => ahead,
-        Err(error) => {
-            mark_worker_failed(
-                db,
-                run_id,
-                dispatch_id,
-                &format!("could not read commits ahead of base: {error}"),
-            );
-            return;
-        }
-    };
-    if current != branch || !clean || ahead == 0 {
-        mark_worker_failed(
-            db,
-            run_id,
-            dispatch_id,
-            &worker_failure(&current, &branch, clean, ahead),
-        );
+    let current = crate::git_handle::get().current_branch(&loc);
+    let clean = crate::git_handle::get().status(&loc).map(|s| s.is_empty());
+    if let Some(reason) =
+        worker_tree_rejection(current, clean, || commits_ahead(&worktree, &base), &branch)
+    {
+        mark_worker_failed(db, run_id, dispatch_id, &reason);
         return;
     }
 
@@ -1367,6 +1382,76 @@ fn worker_run_stop(verdict: &crate::agent_run::AgentRunVerdict) -> Option<String
     }
 }
 
+/// Why the worker's worktree is not pushable, or `None` when it is. A failed
+/// Git read is reported as that failure, never as a rejected worker result.
+fn worker_tree_rejection(
+    current: anyhow::Result<String>,
+    clean: anyhow::Result<bool>,
+    ahead: impl FnOnce() -> anyhow::Result<u64>,
+    expected: &str,
+) -> Option<String> {
+    let current = match current {
+        Ok(current) => current,
+        Err(error) => {
+            return Some(format!(
+                "could not read the worktree's current branch: {}",
+                sanitize_git_diagnostic(&format!("{error:#}"))
+            ));
+        }
+    };
+    let clean = match clean {
+        Ok(clean) => clean,
+        Err(error) => {
+            return Some(format!(
+                "could not read the worktree's status: {}",
+                sanitize_git_diagnostic(&format!("{error:#}"))
+            ));
+        }
+    };
+    let ahead = match ahead() {
+        Ok(ahead) => ahead,
+        Err(error) => {
+            return Some(format!(
+                "could not read commits ahead of base: {}",
+                sanitize_git_diagnostic(&error.to_string())
+            ));
+        }
+    };
+    (current != expected || !clean || ahead == 0)
+        .then(|| worker_failure(&current, expected, clean, ahead))
+}
+
+const MAX_GIT_DIAGNOSTIC_CHARS: usize = 256;
+
+/// Keep Git error causes readable without letting controls or long stderr
+/// content change the journal's plain-text layout or terminal display.
+fn sanitize_git_diagnostic(input: &str) -> String {
+    let mut output = String::with_capacity(MAX_GIT_DIAGNOSTIC_CHARS);
+    let mut output_chars = 0;
+    for ch in input.chars() {
+        let escaped = match ch {
+            '\n' => "\\n".to_owned(),
+            '\r' => "\\r".to_owned(),
+            '\t' => "\\t".to_owned(),
+            ch if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') => {
+                format!("\\u{{{:x}}}", ch as u32)
+            }
+            ch => ch.to_string(),
+        };
+        let escaped_chars = escaped.chars().count();
+        if output_chars + escaped_chars > MAX_GIT_DIAGNOSTIC_CHARS {
+            if output_chars == MAX_GIT_DIAGNOSTIC_CHARS {
+                output.pop();
+            }
+            output.push('…');
+            break;
+        }
+        output.push_str(&escaped);
+        output_chars += escaped_chars;
+    }
+    output
+}
+
 fn worker_failure(current: &str, expected: &str, clean: bool, ahead: u64) -> String {
     format!(
         "worker result rejected: branch={current:?} expected={expected:?}, clean={clean}, commits_ahead={ahead}"
@@ -1387,55 +1472,74 @@ fn mark_worker_failed(db: &Db, run_id: i64, dispatch_id: i64, reason: &str) {
 /// row transition.  The caller is already on a blocking worker.
 pub(crate) fn on_pr_merged(cfg: &Config, repo_root: &Path, number: u64) {
     let Ok(db) = Db::open() else { return };
-    let Ok(Some(run)) = db.find_autopilot_by_pr(&repo_root.to_string_lossy(), number) else {
-        return;
-    };
-    let policy = cfg.repo_autopilot(repo_root);
-    if policy.done_on_merge {
+    close_merged_run(cfg, &db, repo_root, number);
+}
+
+/// `on_pr_merged` against an open database. Only `PrOpened` and `Shepherding`
+/// runs are eligible for tracker sync and closure; all other states remain
+/// untouched.
+fn close_merged_run(cfg: &Config, db: &Db, repo_root: &Path, number: u64) {
+    close_merged_run_with(cfg, db, repo_root, number, |run| {
+        let repo_tracker_cfg = cfg.repo_issues(Some(repo_root));
         let tracker_cfg = tracker_config_for_account(cfg, repo_root, &run.key.account);
         let router = autopilot_issue_router(
             &tracker_cfg,
             repo_root,
             &run.key.account,
-            crate::plugin_providers::issue_backends(),
+            crate::plugin_providers::issue_backends_for_scope(&repo_tracker_cfg),
         );
         if !router.is_configured() {
-            mark_needs_human(
-                &db,
-                run.id,
-                run.state,
-                run.dispatch_id,
-                &format!("no tracker route for autopilot account {}", run.key.account),
-            );
-            return;
+            return Err(format!(
+                "no tracker route for autopilot account {}",
+                run.key.account
+            ));
         }
         let patch = IssuePatch {
             status: Some(thegn_core::issue::IssueStatus::Done),
             ..Default::default()
         };
         match thegn_svc::issue::block_on_tracker(router.update_issue(&run.key.issue_id, &patch)) {
-            Ok(Ok(_)) => {}
-            Ok(Err(error)) => {
-                mark_needs_human(
-                    &db,
-                    run.id,
-                    run.state,
-                    run.dispatch_id,
-                    &format!("done sync failed: {error}"),
-                );
-                return;
-            }
-            Err(error) => {
-                mark_needs_human(
-                    &db,
-                    run.id,
-                    run.state,
-                    run.dispatch_id,
-                    &format!("issue runtime build failed: {error}"),
-                );
-                return;
-            }
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(error)) => Err(format!("done sync failed: {error}")),
+            Err(error) => Err(format!("issue runtime build failed: {error}")),
         }
+    });
+}
+
+fn close_merged_run_with(
+    cfg: &Config,
+    db: &Db,
+    repo_root: &Path,
+    number: u64,
+    sync_tracker: impl FnOnce(
+        &thegn_core::autopilot::AutopilotSummary,
+    ) -> std::result::Result<(), String>,
+) {
+    let Some(repo_key) = autopilot_repo_key(repo_root) else {
+        return;
+    };
+    let Ok(Some(run)) = db.find_autopilot_by_pr(&repo_key, number) else {
+        return;
+    };
+    if !matches!(
+        run.state,
+        AutopilotState::PrOpened | AutopilotState::Shepherding
+    ) {
+        tracing::debug!(
+            target: "thegn::autopilot",
+            run_id = run.id,
+            number,
+            state = run.state.as_str(),
+            "merged PR belongs to an ineligible autopilot run; leaving its tracker issue alone"
+        );
+        return;
+    }
+    let policy = cfg.repo_autopilot(repo_root);
+    if policy.done_on_merge
+        && let Err(error) = sync_tracker(&run)
+    {
+        mark_needs_human(db, run.id, run.state, run.dispatch_id, &error);
+        return;
     }
     let next = match run.state {
         AutopilotState::PrOpened | AutopilotState::Shepherding => AutopilotState::Done,
@@ -1469,14 +1573,16 @@ pub(crate) fn on_pr_merged(cfg: &Config, repo_root: &Path, number: u64) {
 #[cfg(test)]
 mod tests {
     use super::{
-        AUTOPILOT_RULE_PREFIX, BUDGET_WARN_EVERY, PickupRefusal, admit_pickup_at,
-        autopilot_rule_id, budget_warn_due, finish_pickup_row, rule_target, run_from_rule,
+        AUTOPILOT_RULE_PREFIX, BUDGET_WARN_EVERY, MAX_GIT_DIAGNOSTIC_CHARS, PickupRefusal,
+        admit_pickup_at, autopilot_rule_id, budget_warn_due, close_merged_run_with,
+        finish_pickup_row, rule_target, run_from_rule,
     };
     use super::{
         autopilot_backend_is_isolated, autopilot_issue_router, autopilot_pickup_hold,
         base_has_commits, commits_ahead, issue_prompt, needs_human_overwrites, pr_opened_reason,
         record_pr_open, record_worker_result, sealed_autopilot_sandbox, tracker_config_for_account,
         tracker_in_progress_note, worker_failure, worker_run_stop, worker_start_reason,
+        worker_tree_rejection,
     };
     use std::path::{Path, PathBuf};
 
@@ -1545,6 +1651,10 @@ mod tests {
             let _unsupported = crate::agent_run::force_headless_unsupported();
             let reason = autopilot_pickup_hold().expect("forced unsupported handoff");
             assert!(reason.contains("THE-235"));
+            assert_eq!(
+                thegn_core::agent_task::HeadlessCapabilityCode::from_hold_detail(&reason),
+                Some(thegn_core::agent_task::HeadlessCapabilityCode::UnsupportedHeadlessPlatform)
+            );
         }
         assert_eq!(autopilot_pickup_hold(), baseline);
     }
@@ -1790,7 +1900,11 @@ mod tests {
         assert!(!production.contains("crate::agent_run::run(&"));
         assert!(stop < production.find("current_branch(").unwrap());
         assert!(stop < production.find("push_set_upstream(").unwrap());
-        assert!(stop < production.find("worker_failure(&current").unwrap());
+        assert!(
+            stop < production
+                .find("worker_tree_rejection(current, clean")
+                .unwrap()
+        );
     }
 
     fn dispatch(db: &Db) -> i64 {
@@ -1959,6 +2073,108 @@ mod tests {
     }
 
     #[test]
+    fn merged_pr_of_a_stopped_run_leaves_tracker_and_dispatch_alone() {
+        use thegn_core::autopilot::AutopilotState;
+        let _state = crate::testenv::IsolatedState::new();
+        let db = Db::open_memory().expect("in-memory database");
+        let dispatch_id = dispatch(&db);
+        set_status(&db, dispatch_id, Status::Done);
+        let key = AutopilotIssueKey::new("linear", "work", "THE-956");
+        let run_id = match db
+            .claim_autopilot(&key, "/repo/956", 1, 1, 1)
+            .expect("claim autopilot run")
+        {
+            thegn_core::store::ClaimOutcome::Claimed(run) => run.id,
+            outcome => panic!("expected autopilot run claim, got {outcome:?}"),
+        };
+        assert!(
+            db.attach_autopilot_dispatch(run_id, dispatch_id, 2)
+                .unwrap()
+        );
+        assert!(
+            db.set_autopilot_pr(run_id, 956, "abc", "https://forge.invalid/pr/956", 3)
+                .unwrap()
+        );
+        assert!(
+            db.transition_autopilot(
+                run_id,
+                AutopilotState::Claimed,
+                AutopilotState::Stopped,
+                Some("stopped by user"),
+                None,
+                4,
+            )
+            .unwrap()
+        );
+        // done_on_merge with no tracker route: before the fix this reached
+        // mark_needs_human from Stopped, flipping the finished dispatch.
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.autopilot.done_on_merge = true;
+
+        super::close_merged_run(&cfg, &db, Path::new("/repo/956"), 956);
+
+        let run = db.get_autopilot_run(run_id).unwrap().unwrap();
+        assert_eq!(run.state, AutopilotState::Stopped);
+        assert_eq!(
+            db.get_dispatch(dispatch_id).unwrap().unwrap().status,
+            Status::Done,
+            "a stopped run's dispatch must not be moved to WaitingHuman by a merge"
+        );
+    }
+
+    #[test]
+    fn merged_pr_for_working_run_does_not_sync_configured_tracker() {
+        use thegn_core::autopilot::AutopilotState;
+        let _state = crate::testenv::IsolatedState::new();
+        let db = Db::open_memory().expect("in-memory database");
+        let dispatch_id = dispatch(&db);
+        let key = AutopilotIssueKey::new("linear", "work", "THE-957");
+        let run_id = match db
+            .claim_autopilot(&key, "/repo/957", 1, 1, 1)
+            .expect("claim autopilot run")
+        {
+            thegn_core::store::ClaimOutcome::Claimed(run) => run.id,
+            outcome => panic!("expected autopilot run claim, got {outcome:?}"),
+        };
+        assert!(
+            db.attach_autopilot_dispatch(run_id, dispatch_id, 2)
+                .unwrap()
+        );
+        assert!(
+            db.transition_autopilot(
+                run_id,
+                AutopilotState::Claimed,
+                AutopilotState::Working,
+                Some("worker running"),
+                None,
+                3,
+            )
+            .unwrap()
+        );
+        assert!(
+            db.set_autopilot_pr(run_id, 957, "abc", "https://forge.invalid/pr/957", 4)
+                .unwrap()
+        );
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.autopilot.done_on_merge = true;
+        let mut tracker_updates = 0;
+
+        close_merged_run_with(&cfg, &db, Path::new("/repo/957"), 957, |_| {
+            tracker_updates += 1;
+            Ok(())
+        });
+
+        assert_eq!(
+            tracker_updates, 0,
+            "the configured tracker is not called for Working runs"
+        );
+        assert_eq!(
+            db.get_autopilot_run(run_id).unwrap().unwrap().state,
+            AutopilotState::Working
+        );
+    }
+
+    #[test]
     fn autopilot_driver_needs_human_overwrite_table_covers_every_status() {
         for (status, expected) in [
             (Status::Queued, true),
@@ -2006,7 +2222,10 @@ mod tests {
             let lines: Vec<&str> = source.lines().collect();
             let test_module_start = lines.windows(2).position(|pair| {
                 pair[0].trim() == "#[cfg(test)]"
-                    && pair[1].trim_start().starts_with("mod ")
+                    && pair[1]
+                        .trim_start()
+                        .trim_start_matches("pub(crate) ")
+                        .starts_with("mod ")
                     && pair[1].trim_end().ends_with('{')
             });
             for (index, line) in lines.iter().enumerate() {
@@ -2065,6 +2284,93 @@ mod tests {
         let text = worker_failure("HEAD", "feat", false, 0);
         assert!(text.contains("expected"));
         assert!(text.contains("commits_ahead=0"));
+    }
+
+    #[test]
+    fn worker_tree_read_failures_are_reported_as_read_failures() {
+        // A failed branch read used to become `branch=""`, and a failed status
+        // read `clean=false`: the run journalled "worker result rejected" and
+        // hid the real Git error.
+        let branch_err = worker_tree_rejection(
+            Err(anyhow::anyhow!("git exploded")),
+            Ok(true),
+            || Ok(1),
+            "feat",
+        )
+        .unwrap();
+        assert!(branch_err.contains("current branch"), "{branch_err}");
+        assert!(branch_err.contains("git exploded"), "{branch_err}");
+        assert!(!branch_err.contains("rejected"), "{branch_err}");
+
+        let status_err = worker_tree_rejection(
+            Ok("feat".into()),
+            Err(anyhow::anyhow!("index locked")),
+            || Ok(1),
+            "feat",
+        )
+        .unwrap();
+        assert!(status_err.contains("status"), "{status_err}");
+        assert!(status_err.contains("index locked"), "{status_err}");
+        assert!(!status_err.contains("rejected"), "{status_err}");
+
+        let ahead_err = worker_tree_rejection(
+            Ok("feat".into()),
+            Ok(true),
+            || Err(anyhow::anyhow!("rev-list failed")),
+            "feat",
+        )
+        .unwrap();
+        assert!(ahead_err.contains("commits ahead"), "{ahead_err}");
+    }
+
+    #[test]
+    fn worker_tree_read_failure_sanitizes_git_controls_and_bounds_the_cause() {
+        let reason = worker_tree_rejection(
+            Err(anyhow::anyhow!(
+                "permission denied\n\u{1b}[31mfake audit row\u{1b}[0m"
+            )),
+            Ok(true),
+            || Ok(1),
+            "feat",
+        )
+        .unwrap();
+
+        assert!(reason.contains("permission denied"), "{reason}");
+        assert!(reason.contains("\\n\\u{1b}[31mfake audit row"), "{reason}");
+        assert!(!reason.contains('\n'), "{reason}");
+        assert!(!reason.contains('\u{1b}'), "{reason}");
+
+        let long_reason = worker_tree_rejection(
+            Ok("feat".into()),
+            Ok(true),
+            || {
+                Err(anyhow::anyhow!(
+                    "{}",
+                    "x".repeat(MAX_GIT_DIAGNOSTIC_CHARS + 50)
+                ))
+            },
+            "feat",
+        )
+        .unwrap();
+        assert!(
+            long_reason.chars().count()
+                <= "could not read commits ahead of base: ".chars().count()
+                    + MAX_GIT_DIAGNOSTIC_CHARS
+        );
+        assert!(long_reason.ends_with('…'));
+    }
+
+    #[test]
+    fn worker_tree_rejection_accepts_only_a_clean_branch_ahead_of_base() {
+        assert_eq!(
+            worker_tree_rejection(Ok("feat".into()), Ok(true), || Ok(2), "feat"),
+            None
+        );
+        for (current, clean, ahead) in [("other", true, 1), ("feat", false, 1), ("feat", true, 0)] {
+            let reason =
+                worker_tree_rejection(Ok(current.into()), Ok(clean), || Ok(ahead), "feat").unwrap();
+            assert!(reason.contains("worker result rejected"), "{reason}");
+        }
     }
 
     #[test]

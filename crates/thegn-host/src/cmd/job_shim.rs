@@ -431,7 +431,19 @@ pub(crate) fn find_real_tool(tool: &str, entries: &[PathBuf]) -> Option<PathBuf>
     entries
         .iter()
         .map(|dir| dir.join(tool))
-        .find(|candidate| is_executable(candidate))
+        .find(|candidate| is_executable(candidate) && !is_thegn_wrapper(candidate))
+}
+
+/// A wrapper from an older install can still be on PATH after the current
+/// wrapper hands off. It is not a real tool and would recurse with a stale
+/// `THEGN_JOB_SHIM_DIR`.
+fn is_thegn_wrapper(candidate: &Path) -> bool {
+    use std::io::Read;
+    std::fs::File::open(candidate).is_ok_and(|file| {
+        let mut bytes = Vec::new();
+        file.take(128).read_to_end(&mut bytes).is_ok()
+            && bytes.starts_with(b"#!/bin/sh\n# Written by `thegn job shim-install`")
+    })
 }
 
 /// Run the real tool, looked up on PATH without the shim directory (which is
@@ -458,11 +470,19 @@ fn sh_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
 }
 
-/// The wrapper script for `tool`.
-pub(crate) fn wrapper_script(exe: &Path, tool: &str) -> String {
+/// The wrapper script for `tool`, installed in `dir`.
+///
+/// The wrapper names its own directory in [`SHIM_DIR_ENV`] before handing off,
+/// so the passthrough always drops the directory it was actually called from.
+/// Relying on the caller's environment instead looped forever (each `exec`
+/// finding the same wrapper again as "the real tool") whenever the variable was
+/// missing (an env-scrubbing build tool) or named a different directory (a
+/// second `shim-install --dir` while the first was still on `PATH`).
+pub(crate) fn wrapper_script(exe: &Path, dir: &Path, tool: &str) -> String {
     format!(
         "#!/bin/sh\n# Written by `thegn job shim-install`: routes a qualified `{tool}` recipe to the \
-         project's runner.\nexec {} job shim -- {tool} \"$@\"\n",
+         project's runner.\n{SHIM_DIR_ENV}={}\nexport {SHIM_DIR_ENV}\nexec {} job shim -- {tool} \"$@\"\n",
+        sh_quote(&dir.display().to_string()),
         sh_quote(&exe.display().to_string())
     )
 }
@@ -475,9 +495,13 @@ pub(crate) fn write_wrappers(dir: &Path) -> Result<PathBuf> {
     let dir = dir
         .canonicalize()
         .with_context(|| format!("cannot resolve {}", dir.display()))?;
+    anyhow::ensure!(
+        dir.to_str().is_some(),
+        "job shim does not support a non-UTF-8 install directory"
+    );
     for tool in SHIM_TOOLS {
         let path = dir.join(tool);
-        std::fs::write(&path, wrapper_script(&exe, tool))
+        std::fs::write(&path, wrapper_script(&exe, &dir, tool))
             .with_context(|| format!("cannot write {}", path.display()))?;
         crate::platform::make_shim_executable(&path)
             .with_context(|| format!("cannot make {} executable", path.display()))?;

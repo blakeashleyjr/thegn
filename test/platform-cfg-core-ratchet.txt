@@ -1,4 +1,4 @@
-# Files in crates/thegn-core/src (outside termcaps.rs / sandbox*) that carry a
+# Files in crates/thegn-core/src (outside sandbox*) that carry a
 # platform #[cfg]. thegn-core is substrate-agnostic; per-OS behaviour should be
 # data handed in by the host or a platform table. Debt to burn down.
 #
@@ -20,6 +20,9 @@ bundle.rs
 # per-OS `OsStr` constructors, so only the two identity fixtures are cfg-gated.
 config_daemon.rs
 config_write.rs
+# TEST-ONLY cfg (THE-3359): the nested-worktree ownership regression creates a
+# real symlinked alias of a crawl root; std has no portable symlink API.
+db_semantic.rs
 fsperm.rs
 merge_guard.rs
 profile.rs
@@ -29,7 +32,7 @@ startup.rs
 # portable unprivileged directory-symlink API, and non-Unix tests degrade to a plain tempdir.
 testenv.rs
 util.rs
-# config_repo.rs: two symlink-only tests (#[cfg(unix)] on std::os::unix::fs::symlink); no runtime cfg.
+# config_repo.rs: Unix-only symlink and FIFO fixtures for overlay discovery; no runtime cfg.
 config_repo.rs
 # git_config_heal.rs: TEST-ONLY cfg(unix) module (THE-371) creating symlink fixtures via
 # std::os::unix::fs::symlink; the production transaction is platform-neutral (fsperm seam).
@@ -54,6 +57,9 @@ db_tests.rs
 # TEST-ONLY cfg: Seatbelt's profile-rendering fixtures are Unix-specific, while
 # the profile parser and renderer stay platform-neutral.
 seatbelt_sbpl.rs
+# TEST-ONLY cfg: the bounded FIFO-open regression uses POSIX mkfifo and a
+# nonblocking writer for cleanup; production layout discovery stays portable.
+layout_import.rs
 # devcontainer_overlay.rs: TEST-ONLY cfg(unix) (THE-2144): one engine-socket symlink test via
 # std::os::unix::fs::symlink; the production socket-reach check is platform-neutral.
 devcontainer_overlay.rs
@@ -62,6 +68,9 @@ devcontainer_select.rs
 # remote.rs: TEST-ONLY cfg(unix) (THE-2731): two bounded-cleanup tests drive `sh -c sleep`; the
 # production cleanup deadline logic is platform-neutral.
 remote.rs
+# git_memo.rs: TEST-ONLY cfg(unix) (THE-3380): raw non-UTF-8 OsString construction and stable
+# ctime-linked-worktree cache fixtures use Unix semantics; the production memo stays platform-free.
+git_memo.rs
 # TEST-ONLY cfg (THE-516): symlink-alias and raw non-UTF-8 path fixtures for
 # exact Git worktree/repository identity need std::os::unix APIs; the
 # production identity code routes platform bytes through util.rs.
@@ -71,3 +80,44 @@ worktree.rs
 # devcontainer id regression builds a Unix symlink alias of one checkout to prove
 # both spellings hash identically. The id derivation itself is platform-free.
 devcontainer.rs
+
+# TEST-ONLY cfg, not per-OS production code (cint-4 integration): unix-only permission/symlink fixtures (THE-3405, THE-3406)
+migrate_brand.rs
+paste_drop.rs
+# completion/sources.rs: one TEST-ONLY `#[cfg(unix)]` test (THE-3338) proving a
+# symlinked profiles directory is refused; std::os::unix::fs::symlink has no
+# portable equivalent. No production cfg.
+completion/sources.rs
+# placement.rs: TEST-ONLY `#[cfg(unix)]` tests (THE-3511) drive real `sleep`/`sh`
+# lifecycle commands to prove the bounded runner times out and reaps. No
+# production cfg.
+placement.rs
+# editor.rs (fint-5 integration): shell_path keeps raw Unix path bytes for the
+# legacy shell editor ladder via OsStrExt (printf octal escapes); std has no
+# portable byte view of an OsStr, and non-Unix falls back to the lossy string.
+editor.rs
+# usage.rs: TEST-ONLY `#[cfg(unix)]` symlinked-parent fixture for hidden
+# account homes; std::os::unix::fs::symlink has no portable equivalent.
+usage.rs
+# git_run.rs (fint-7, THE-3677): TEST-ONLY `#[cfg(unix)]` stale-executable retry
+# test removes an absolute git path. No production cfg.
+git_run.rs
+# log_trace.rs (fint-7, THE-3666): TEST-ONLY `#[cfg(unix)]` FIFO/symlink sink
+# refusal tests use nix mkfifo and unix symlinks. No production cfg.
+log_trace.rs
+# TEST-ONLY cfg (HUNT-core-12, fint-12): the drive-relative `./C:artifact` output
+# key regression only means anything on Windows path semantics; production
+# normalization is platform-free.
+command_authority.rs
+# TEST-ONLY cfg(unix) (THE-1993): the custody rename regression relies on a
+# held Unix directory handle surviving a path swap (Windows anchors opens to
+# the path), and the directory-fsync fault fixture injects a Unix dir sync;
+# production custody I/O routes through fsperm and is platform-free.
+managed_ssh.rs
+managed_ssh_durability_tests.rs
+
+# TEST-ONLY cfg(unix) (usage wire): one fixture builds a raw non-UTF-8 home path
+# with std::os::unix::ffi::OsStringExt to prove it crosses the wire lossily
+# instead of being dropped. std has no portable way to construct invalid
+# UTF-8 OsStrings; the production codec (to_string_lossy) is platform-free.
+usage_wire_tests.rs

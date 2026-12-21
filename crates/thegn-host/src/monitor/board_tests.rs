@@ -110,6 +110,26 @@ fn zoom_uses_solver_area_and_escape_unzooms_before_close() {
 }
 
 #[test]
+fn focus_is_preserved_when_focus_keys_are_pressed_while_zoomed() {
+    let view = ThreePanels;
+    let mut board = Board::default();
+    let placed = board.placed(&view, area());
+    board.focus_next(&placed);
+    board.focus_next(&placed);
+    assert_eq!(board.focus, Some(IDS[1]));
+
+    board.toggle_zoom(&placed);
+    let zoomed = board.placed(&view, area());
+    assert_eq!(zoomed.len(), 1);
+    board.focus_next(&zoomed);
+    assert_eq!(board.focus, Some(IDS[1]));
+
+    board.toggle_zoom(&zoomed);
+    board.toggle_zoom(&placed);
+    assert_eq!(board.solve(&view, area()).placed[0].id, IDS[1]);
+}
+
+#[test]
 fn a_single_panel_never_focuses_or_zooms_and_escape_closes() {
     let mut board = Board::default();
     let placed = board.placed(&SectionStackTab, area());
@@ -191,7 +211,16 @@ fn footer_shows_board_hints_only_for_multiple_panels_and_names_unzoom() {
     let multi = text(footer(2, false));
     assert!(multi.contains("f panel"));
     assert!(multi.contains("z zoom"));
-    assert!(text(footer(2, true)).contains("unzoom"));
+    // A zoomed board places exactly one panel; unzoom must still be named.
+    let zoomed = text(footer(1, true));
+    assert!(zoomed.contains("z unzoom"));
+    assert!(!zoomed.contains("f panel"));
+    // A stale zoom target may leave several panels placed; focus remains a
+    // usable action even while `z` still offers to clear the stored target.
+    let stale_zoom = text(footer(2, true));
+    assert!(stale_zoom.contains("f panel"));
+    assert!(stale_zoom.contains("z unzoom"));
+    assert!(!stale_zoom.contains("z zoom"));
 }
 
 #[test]

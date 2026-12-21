@@ -22,21 +22,32 @@ The system SHALL resolve the user's editor through `thegn_core::editor::editor_f
 
 ### Requirement: Program-aware launch lines
 
-The system SHALL compose the launch line using the target program's own line-jump syntax from one program table (`program_profile`): `+N` for the vi/emacs family, `file:N[:M]` for helix/zed/sublime/kakoune, `-g file:N[:M]` for the VS Code family, `--line N` for kate/gedit/JetBrains launchers, and no jump for unknown programs. Paths SHALL be shell-quoted via `sh_quote`.
+The system SHALL compose the launch line using the target program's own line-jump syntax from one program table (`program_profile`): `+N` for the vi/emacs family, `file:N[:M]` for helix/zed/sublime/kakoune, `-g file:N[:M]` for the VS Code family, `--line N` for kate/gedit/JetBrains launchers, and no jump for unknown programs. Paths SHALL be shell-quoted via `sh_quote`. A legacy (non-worktree-validated) request path that starts with `-` SHALL be anchored as `./<path>` so the program cannot read it as an option; quoting alone stops shell injection, not option injection. When the logical Emacs provider is selected with `[editor] provider = "emacs"`, columns at the handoff seam are 1-based and SHALL reach Emacs's `+LINE:COLUMN` unchanged, since Emacs reads that column as 1-based too.
 
 #### Scenario: Line jump follows the program
 
 - WHEN the resolved program is `hx` and the request has line 3
 - THEN the command is `hx <path>:3` (quoted only when the target needs it), and for `vim` it is `vim +3 <path>`
 
+#### Scenario: A dash-leading legacy path is not an option
+
+- WHEN a legacy open request names the relative path `-c:!touch x` with line 3 and the program is `vim`
+- THEN the command is `vim +3 './-c:!touch x'`
+
 ### Requirement: Placement per program, overridable
 
-`Editor::open` SHALL return a placement — `Pane` for terminal editors, `External` for windowed editors per the program table when `[editor] open_in = "auto"` — and `open_in = "pane"` or `"external"` SHALL force the placement. The host SHALL honour it: `Pane` opens a center tab (or split), `External` spawns the command detached and reaped, leaving no dead pane.
+`Editor::open` SHALL return a placement — `Pane` for terminal editors,
+`External` for windowed editors per the program table when
+`[editor] open_in = "auto"` — and `open_in = "pane"` or `"external"` SHALL
+force the placement. The host SHALL honour it: `Pane` opens a center tab (or
+split), `External` spawns the command detached and reaped with stdin, stdout
+and stderr disconnected, leaving no dead pane.
 
 #### Scenario: Windowed editor detaches
 
 - WHEN `$EDITOR` resolves to `code` with `open_in = "auto"` and a panel "open in editor" action fires
-- THEN the launch is spawned via `spawn_detached_reaped` and no center tab is created
+- THEN the launch is spawned via `spawn_detached_reaped` with stdin, stdout and stderr disconnected
+- AND no center tab is created
 
 ### Requirement: Editor config and env knobs
 
@@ -55,6 +66,13 @@ Every host "open in editor" path (panel keys, drawer command, git after-actions,
 
 - WHEN `thegn config edit` runs with `[editor] command` set
 - THEN the template — not `$EDITOR` — opens the config file
+
+#### Scenario: Config edit refuses a non-UTF-8 path
+
+- WHEN `thegn --config <path> config edit` receives a path that is not valid
+  UTF-8
+- THEN it exits with an actionable refusal before seeding the file or launching
+  an editor
 
 ### Requirement: Editor targets include projects and source positions
 

@@ -4,6 +4,7 @@
   alacrittyProfile,
   alacritty,
   firaCodeNerdFont,
+  releaseMetadata ? null,
 }: let
   fontconfig = pkgs.makeFontsConf {
     fontDirectories = [firaCodeNerdFont];
@@ -24,6 +25,7 @@ in
       export THEGN_BATTERIES_ALACRITTY="${alacritty}/bin/alacritty"
       export THEGN_BATTERIES_FONT_PACKAGE="${firaCodeNerdFont}"
       export FONTCONFIG_FILE="${fontconfig}"
+      ${if releaseMetadata == null then "" else ''export THEGN_BATTERIES_RELEASE_METADATA="${releaseMetadata}"''}
 
       exec "${alacritty}/bin/alacritty" \
         --config-file "$config_file" \

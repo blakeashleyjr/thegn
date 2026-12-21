@@ -21,8 +21,11 @@ Theming SHALL provide named presets (e.g. storm / light / abyss / ember / aurora
 #### Scenario: Override on top of a preset
 
 - **WHEN** `[theme.colors]` sets a specific color
-- **THEN** that value overrides the preset's color while the rest of the preset
-  stands
+- **THEN** that value overrides the preset's color, and each unset dependent
+  slot is derived from its resolved base (for example, `panel_alt` from the
+  resolved `bg0` and `panel`)
+- **AND** a valid explicit override for a dependent slot takes precedence over
+  its derived value
 
 #### Scenario: A user theme is selectable like a preset
 
@@ -30,6 +33,8 @@ Theming SHALL provide named presets (e.g. storm / light / abyss / ember / aurora
   directory
 - **THEN** the resolved palette is built from that file, with any
   `[theme.colors]` / `[theme.hues]` overrides applied on top
+- **AND** unset dependent slots are derived from the resolved user-theme bases
+  after those overrides, while valid explicit dependent-slot overrides win
 
 #### Scenario: A user theme colliding with a built-in name is shadowed
 
@@ -66,19 +71,22 @@ MUST match the published plugin theme-slot labels.
 - **WHEN** a frontend resolves a published plugin theme-slot label
 - **THEN** the label maps to the same named palette slot in core
 
-### Requirement: User theme names have one collision-safe identity
+### Requirement: User themes use stable versioned IDs
 
-Theme storage, scanning, CLI selection, the builder catalog, and palette
-resolution SHALL use one shared identity derived by NFC-normalizing the name
-and applying thegn's lowercase ASCII slug rules. Saves MUST refuse a slug
-collision with a different theme and MUST reserve identities belonging to
-built-in presets. A save may replace only the exact named theme whose loaded
-file version it is updating. Scans MUST report duplicate exact names,
-normalized identities, built-in collisions, and filename-to-name mismatches
-with the source file paths; ambiguous themes MUST be excluded from selectable
-catalogs. Palette resolution MUST fail closed for ambiguous user identities
-instead of selecting the first file. The bounded catalog MUST retain the
-configured active user theme even when it falls beyond the ordinary file cap.
+Each current user-theme file SHALL persist a versioned opaque ID separately
+from its exact display name. Config selection, CLI, the builder, watcher
+pinning, and palette resolution SHALL use the same ID-backed catalog. An
+unambiguous legacy name selection SHALL resolve to its user-theme ID; an
+ambiguous legacy selection MUST be reported and MUST NOT select a file. A
+rename SHALL preserve the ID. Scans MUST detect duplicate IDs and continue to
+report duplicate exact names, normalized identities, built-in collisions,
+and filename-to-name mismatches with source paths. Ambiguous themes MUST be
+excluded from selectable catalogs. The bounded scan MUST retain the active
+theme selected by ID even when its file falls beyond the ordinary file cap.
+Legacy version 1 files remain readable and receive a deterministic migration
+ID when read; writes use the current versioned format. Existing NFC-normalized
+name collision checks, built-in reservations, and save generation checks remain
+in force.
 
 #### Scenario: A normalized identity collision is visible
 
@@ -87,11 +95,25 @@ configured active user theme even when it falls beyond the ordinary file cap.
 - **THEN** a deterministic warning names the affected files and the ambiguous
   theme is not selectable
 
-#### Scenario: The active theme falls beyond the catalog limit
+#### Scenario: The active theme ID falls beyond the catalog limit
 
-- **WHEN** the configured user theme sorts after the bounded catalog limit
+- **WHEN** the configured user-theme ID belongs to a file beyond the bounded
+  catalog limit
 - **THEN** scanning still loads the selected theme and reports that the
   catalog was bounded
+
+#### Scenario: A rename reports an old-file removal error accurately
+
+- **WHEN** a local theme is renamed and its unchanged old file cannot be
+  removed
+- **THEN** the rename reports the filesystem error instead of saying the file
+  changed
+
+#### Scenario: An ambiguous legacy selection cannot migrate
+
+- **WHEN** a legacy display name resolves to more than one catalog entry
+- **THEN** selection reports ambiguity and palette resolution does not choose
+  the first entry
 
 ### Requirement: Theme reloads live via the config watch
 
@@ -110,9 +132,14 @@ themes, live-applies the highlighted candidate to the runtime palette so the
 entire screen previews it, and renders an in-popup preview strip of sample
 chrome (text tiers per surface, the eight hues, a filled chip, a selection
 row, diff markers, activity dots) drawn exclusively from palette roles — never
-color literals. Dismissing the overlay MUST revert the runtime palette to the
-saved theme; confirming MUST persist the selection. While the overlay is open,
-a configuration reload from disk MUST NOT clobber the live preview.
+color literals. A selectable element view SHALL group editable tokens by their
+workspace elements, show each element's swatch and token name, and spotlight
+the selected group's workspace region while dimming the rest. The command
+palette and launch menu SHALL both expose the builder. Dismissing the overlay
+MUST revert the runtime palette to the saved theme; confirming MUST persist the
+selection. Catalog rows SHALL show a compact preview of their own palette.
+While the overlay is open, a configuration reload from disk MUST NOT clobber
+the live preview.
 
 #### Scenario: Preview without commitment
 
@@ -126,15 +153,27 @@ a configuration reload from disk MUST NOT clobber the live preview.
 - **THEN** `[theme] preset` is updated in the configuration file with comments
   preserved, and the running instance keeps the applied palette
 
+#### Scenario: Save-as and import fields block builder mouse actions
+
+- **WHEN** a save-as or import field is open and the user clicks a catalog row
+  or the Apply action
+- **THEN** the click does not change the selection or apply a theme while the
+  field remains open
+
 ### Requirement: Per-token palette editing with contrast feedback
 
 The theme builder SHALL let the user edit every `[theme.colors]` and
-`[theme.hues]` token by hex value, re-resolving and live-applying the palette
-per edit, and SHALL surface the contrast-contract audit's findings for the
-candidate palette inline (failing pair, measured ratio, required floor) as
-warnings that never block the edit. Invalid hex input MUST leave the previous
-value in effect. Confirmed token edits SHALL persist as `[theme.colors]` /
-`[theme.hues]` overrides via comment-preserving config writes.
+`[theme.hues]` token through both hex entry and a scrollable swatch picker
+(current-theme colors, ANSI 16, and a generated hue-by-lightness grid),
+re-resolving and live-applying the palette on each edit. Picker `Enter` SHALL
+keep the candidate transiently, and `Esc` SHALL restore the value from when
+the picker opened. Mouse clicks and wheel scrolling SHALL operate on the
+catalog, element list, and picker. The builder SHALL surface the
+contrast-contract audit's findings for the candidate palette inline (failing
+pair, measured ratio, required floor) as warnings that never block the edit.
+Invalid hex input MUST leave the previous value in effect. Confirmed token
+edits SHALL persist as `[theme.colors]` / `[theme.hues]` overrides via
+comment-preserving config writes.
 
 #### Scenario: An illegible choice is flagged but allowed
 
@@ -182,6 +221,8 @@ import MUST run the contrast-contract audit on the mapped result and report
 failing pairs as warnings, MUST cap the input file size and parse untrusted
 input without panicking, and MUST funnel every color through hex parsing to
 numeric channels so an imported file cannot inject terminal escape sequences.
+JSON imports SHALL reject duplicate keys instead of silently choosing one
+value.
 Saved user themes use the user-theme TOML form; there is no export command.
 Import is local-file only; no network access is performed.
 
@@ -196,6 +237,11 @@ Import is local-file only; no network access is performed.
 
 - **WHEN** an imported scheme declares `variant: light`
 - **THEN** the mapped palette's surfaces are lighter than its text ramp
+
+#### Scenario: Duplicate JSON keys are rejected
+
+- **WHEN** a Gogh JSON object repeats a field such as `background`
+- **THEN** import fails with a duplicate-field error
 
 #### Scenario: A hostile file cannot reach the terminal
 

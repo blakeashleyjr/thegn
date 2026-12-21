@@ -95,8 +95,9 @@ struct LaneRemoval {
 }
 
 /// One lane left untouched, with the evidence that kept it. `eligibility` is the
-/// report's class, or `retained` when the apply's own re-check kept a lane the
-/// report had called eligible.
+/// report's class or, when the apply's own re-check kept a lane the report had
+/// called eligible, the fresh class from that re-check (`held` or `unknown`).
+/// A removal that failed part way is `retained`.
 #[derive(Debug, Serialize)]
 struct LaneSkip {
     lane: String,
@@ -518,8 +519,9 @@ fn lane_holds_sources(lane: &std::path::Path) -> bool {
 
 /// Re-prove one reported lane immediately before removing its build output.
 ///
-/// Returns the directory to remove and the apparent bytes in it, or the reason
-/// the lane must be left alone. Everything is read again here rather than
+/// Returns the directory to remove and the apparent bytes in it, or the fresh
+/// eligibility class (`held` or `unknown`) and the reason the lane must be left
+/// alone. Everything is read again here rather than
 /// trusted from the report, so a lane that became active, changed hands, or
 /// changed shape between the dry run and the apply is retained.
 fn verified_reclaim_target(
@@ -527,34 +529,51 @@ fn verified_reclaim_target(
     root: &std::path::Path,
     now: u64,
     live_worktrees: &std::collections::HashSet<String>,
-) -> std::result::Result<(std::path::PathBuf, u64, Vec<std::fs::File>), String> {
+) -> std::result::Result<(std::path::PathBuf, u64, Vec<std::fs::File>), (&'static str, String)> {
+    // Changed or ambiguous evidence is `unknown`; a lane that may be building
+    // is `held`, matching the classes the dry run uses.
+    let unknown = |reason: String| ("unknown", reason);
     let lane = std::path::Path::new(&row.path);
     if lane.parent() != Some(root) {
-        return Err("lane is no longer a direct child of this target/lanes".into());
-    }
-    let identity = lane_identity(lane).map_err(|error| format!("lane is unreadable: {error}"))?;
-    let Some(reported) = row.identity.as_ref() else {
-        return Err("lane identity was unavailable at report time".into());
-    };
-    if reported != &identity {
-        return Err("lane directory identity changed after the report".into());
+        return Err(unknown(
+            "lane is no longer a direct child of this target/lanes".into(),
+        ));
     }
     let kind = lane_kind(lane);
+    let usage = disk::measure_tree(lane);
+    let (activity, evidence) = lane_activity(lane, kind, usage.newest_mtime, now);
+    if activity == "building" || activity == "active" {
+        return Err(("held", format!("{evidence}; a build may be running")));
+    }
+    if usage.newest_mtime > row.newest_mtime {
+        return Err(("held", "lane was written after the report".into()));
+    }
+    let identity =
+        lane_identity(lane).map_err(|error| unknown(format!("lane is unreadable: {error}")))?;
+    let Some(reported) = row.identity.as_ref() else {
+        return Err(unknown(
+            "lane identity was unavailable at report time".into(),
+        ));
+    };
+    if reported != &identity {
+        return Err(unknown(
+            "lane directory identity changed after the report".into(),
+        ));
+    }
     if kind.label() != row.kind {
-        return Err(format!(
+        return Err(unknown(format!(
             "lane kind changed after the report ({} -> {})",
             row.kind,
             kind.label()
-        ));
+        )));
     }
     let (owner, branch) = lane_checkout(lane);
     if owner != row.owner || branch != row.branch {
-        return Err("lane ownership changed after the report".into());
+        return Err(unknown("lane ownership changed after the report".into()));
     }
-    // Activity last of the evidence checks, and immediately before the removal:
-    // the Cargo lock probe is the only guard that can see a build starting.
-    let usage = disk::measure_tree(lane);
-    let (activity, evidence) = lane_activity(lane, kind, usage.newest_mtime, now);
+    // The activity probe runs before identity/content checks so positive
+    // activity wins over ambiguous changes. Locks acquired below close the race
+    // with a build starting after that probe.
     let bare = bare_owner_proof(lane, kind, now, live_worktrees);
     let (eligibility, reason) = lane_verdict(
         kind,
@@ -566,22 +585,26 @@ fn verified_reclaim_target(
         now,
     );
     if eligibility != "eligible" {
-        return Err(format!("lane is now {eligibility}: {reason}"));
+        return Err((eligibility, format!("lane is now {eligibility}: {reason}")));
     }
     let bare_proven = matches!(bare, Some(Ok(_)));
     let Some(target) = lane_reclaim_target(kind, lane, bare_proven) else {
-        return Err("not a build lane: no build output to reclaim".into());
+        return Err(unknown(
+            "not a build lane: no build output to reclaim".into(),
+        ));
     };
     let build_bytes = lane_build_bytes(kind, &usage);
     if usage.total_bytes != row.bytes || build_bytes != row.build_bytes {
-        return Err("lane contents changed after the report".into());
+        return Err(unknown("lane contents changed after the report".into()));
     }
-    if usage.newest_mtime != row.newest_mtime {
-        return Err("lane was written after the report".into());
+    if usage.newest_mtime < row.newest_mtime {
+        return Err(unknown(
+            "newest artifact changed after the report without evidence of a write".into(),
+        ));
     }
     // Hold every Cargo lock across the removal, so a build that starts now
     // blocks on the lock instead of building into a half-deleted tree.
-    let guards = lock_all_cargo_locks(&target)?;
+    let guards = lock_all_cargo_locks(&target).map_err(|reason| ("held", reason))?;
     Ok((target, build_bytes, guards))
 }
 
@@ -601,16 +624,19 @@ fn apply_lane_plan(
     let started = std::time::Instant::now();
     let mut reclaimed_bytes = 0u64;
     let mut removed: Vec<LaneRemoval> = Vec::new();
-    let mut skip_details: std::collections::BTreeMap<String, LaneSkip> =
+    // Accounting is keyed by the row's index in the report, never by its
+    // display name: two non-UTF-8 lane names can share one lossy spelling.
+    let mut removed_rows: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+    let mut skip_details: std::collections::BTreeMap<usize, LaneSkip> =
         std::collections::BTreeMap::new();
 
-    for row in &report.lanes {
+    for (index, row) in report.lanes.iter().enumerate() {
         if row.eligibility != "eligible" {
             continue; // reported held/unknown: never a candidate
         }
         if row.build_bytes == 0 {
             skip_details.insert(
-                row.lane.clone(),
+                index,
                 LaneSkip {
                     lane: row.lane.clone(),
                     eligibility: row.eligibility.to_string(),
@@ -622,14 +648,14 @@ fn apply_lane_plan(
         let (target, bytes, guards) = match verified_reclaim_target(row, root, now, live_worktrees)
         {
             Ok(verified) => verified,
-            Err(reason) => {
+            Err((eligibility, reason)) => {
                 skip_details.insert(
-                    row.lane.clone(),
+                    index,
                     LaneSkip {
                         lane: row.lane.clone(),
                         // The lane was eligible at report time but the apply's
-                        // own re-check kept it, so it is no longer a candidate.
-                        eligibility: "retained".to_string(),
+                        // own re-check kept it: report the fresh class.
+                        eligibility: eligibility.to_string(),
                         reason,
                     },
                 );
@@ -641,6 +667,7 @@ fn apply_lane_plan(
         match outcome {
             Ok(()) => {
                 reclaimed_bytes = reclaimed_bytes.saturating_add(bytes);
+                removed_rows.insert(index);
                 removed.push(LaneRemoval {
                     lane: row.lane.clone(),
                     path: target.to_string_lossy().into_owned(),
@@ -655,7 +682,7 @@ fn apply_lane_plan(
                 let reclaimed = bytes.saturating_sub(remaining);
                 reclaimed_bytes = reclaimed_bytes.saturating_add(reclaimed);
                 skip_details.insert(
-                    row.lane.clone(),
+                    index,
                     LaneSkip {
                         lane: row.lane.clone(),
                         eligibility: "retained".to_string(),
@@ -672,11 +699,11 @@ fn apply_lane_plan(
     // Every lane not removed is accounted for, including the ones the dry run
     // already reported as held or unknown.
     let mut skipped: Vec<LaneSkip> = Vec::new();
-    for row in &report.lanes {
-        if removed.iter().any(|done| done.lane == row.lane) {
+    for (index, row) in report.lanes.iter().enumerate() {
+        if removed_rows.contains(&index) {
             continue;
         }
-        if let Some(detail) = skip_details.remove(&row.lane) {
+        if let Some(detail) = skip_details.remove(&index) {
             skipped.push(detail);
         } else {
             skipped.push(LaneSkip {
@@ -998,36 +1025,42 @@ pub fn disk(cfg: &Config, worktree_arg: Option<String>, all: bool, json: bool) -
     let db = Db::open()?;
 
     // Target set: every known worktree (default / --all), or just the resolved one.
-    let targets: Vec<(String, String)> = if all || worktree_arg.is_none() {
-        db.worktrees()?
-            .into_iter()
-            .map(|w| (w.worktree, w.branch))
-            .collect()
-    } else {
-        let p = resolve_worktree(worktree_arg)
-            .to_string_lossy()
-            .into_owned();
-        let branch = db
-            .worktrees()
-            .ok()
-            .and_then(|ws| ws.into_iter().find(|w| w.worktree == p).map(|w| w.branch))
-            .unwrap_or_default();
-        vec![(p, branch)]
-    };
+    let targets: Vec<(std::path::PathBuf, Option<String>, String)> =
+        if all || worktree_arg.is_none() {
+            db.worktrees()?
+                .into_iter()
+                .map(|w| {
+                    let key = w.worktree;
+                    (std::path::PathBuf::from(&key), Some(key), w.branch)
+                })
+                .collect()
+        } else {
+            // best-effort: an unreadable store only loses the branch label.
+            let known = db.worktrees().unwrap_or_default();
+            let path = resolve_worktree(worktree_arg);
+            let key = known_worktree_key(&path, known.iter().map(|w| w.worktree.as_str()));
+            let branch = known
+                .into_iter()
+                .find(|w| Some(w.worktree.as_str()) == key.as_deref())
+                .map(|w| w.branch)
+                .unwrap_or_default();
+            vec![(path, key, branch)]
+        };
 
     let mut rows: Vec<(String, String, disk::DiskUsage)> = targets
         .into_iter()
-        .filter_map(|(path, branch)| {
-            let p = std::path::Path::new(&path);
-            if !p.is_dir() {
+        .filter_map(|(path, key, branch)| {
+            if !path.is_dir() {
                 return None;
             }
-            let usage = disk::measure_worktree(p);
+            let usage = disk::measure_worktree(&path);
             // Refresh the cache the UI reads.
             // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
-            let _ =
-                db.put_worktree_disk(&path, usage.total_bytes as i64, usage.target_bytes as i64);
-            Some((path, branch, usage))
+            if let Some(key) = key {
+                let _ =
+                    db.put_worktree_disk(&key, usage.total_bytes as i64, usage.target_bytes as i64);
+            }
+            Some((path.to_string_lossy().into_owned(), branch, usage))
         })
         .collect();
     rows.sort_by_key(|r| std::cmp::Reverse(r.2.total_bytes));
@@ -1087,7 +1120,7 @@ pub fn disk(cfg: &Config, worktree_arg: Option<String>, all: bool, json: bool) -
     );
 
     let threshold = cfg.disk.warn_threshold_gb;
-    if threshold > 0 && grand > threshold * 1024 * 1024 * 1024 {
+    if exceeds_warn_threshold(grand, threshold) {
         outln!(
             "⚠ Total {} exceeds the {}G warning threshold ([disk].warn_threshold_gb).",
             disk::human(grand),
@@ -1103,53 +1136,61 @@ pub fn disk(cfg: &Config, worktree_arg: Option<String>, all: bool, json: bool) -
 /// concurrent build serializes rather than corrupts. Prompts unless `--force`.
 pub fn clean(cfg: &Config, worktree_arg: Option<String>, all: bool, force: bool) -> Result<()> {
     let db = Db::open()?;
-    let active = std::env::var("THEGN_WORKTREE").unwrap_or_default();
+    let active = std::env::var_os("THEGN_WORKTREE").map(std::path::PathBuf::from);
 
-    let targets: Vec<String> = if all {
-        db.worktrees()?.into_iter().map(|w| w.worktree).collect()
+    let targets: Vec<(std::path::PathBuf, Option<String>)> = if all {
+        db.worktrees()?
+            .into_iter()
+            .map(|w| {
+                let key = w.worktree;
+                (std::path::PathBuf::from(&key), Some(key))
+            })
+            .collect()
     } else {
-        vec![
-            resolve_worktree(worktree_arg)
-                .to_string_lossy()
-                .into_owned(),
-        ]
+        // best-effort: an unknown store row still cleans the canonical path.
+        let known = db.worktrees().unwrap_or_default();
+        let path = resolve_worktree(worktree_arg);
+        let key = known_worktree_key(&path, known.iter().map(|w| w.worktree.as_str()));
+        vec![(path, key)]
     };
 
     let mut total_reclaimed = 0u64;
     let mut cleaned = 0u32;
     let mut failed = 0u32;
-    for path in targets {
-        let p = std::path::Path::new(&path);
-        if !p.is_dir() {
+    for (path, key) in targets {
+        if !path.is_dir() {
             continue;
         }
-        if !active.is_empty() && path == active {
-            outln!("skip (active worktree): {path}");
+        if is_active_worktree(&path, active.as_deref().map(std::path::Path::as_os_str)) {
+            outln!("skip (active worktree): {}", path.display());
             continue;
         }
-        let target = p.join("target");
+        let target = path.join("target");
         if !target.is_dir() {
             continue;
         }
-        let size = disk::measure_worktree(p).target_bytes;
+        let size = disk::measure_worktree(&path).target_bytes;
         if !force
             && !confirm(&format!(
-                "Remove {} of build artifacts in {path}?",
-                disk::human(size)
+                "Remove {} of build artifacts in {}?",
+                disk::human(size),
+                path.display()
             ))
         {
-            outln!("skip: {path}");
+            outln!("skip: {}", path.display());
             continue;
         }
-        match worktree::clean_target(p) {
+        match worktree::clean_target(&path) {
             Ok(reclaimed) => {
-                let _ = db.delete_worktree_disk(&path); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
+                if let Some(key) = key {
+                    let _ = db.delete_worktree_disk(&key); // best-effort cache invalidation
+                }
                 total_reclaimed += reclaimed;
                 cleaned += 1;
-                outln!("cleaned {} from {path}", disk::human(reclaimed));
+                outln!("cleaned {} from {}", disk::human(reclaimed), path.display());
             }
             Err(e) => {
-                outln!("failed to clean {path}: {e}");
+                outln!("failed to clean {}: {e}", path.display());
                 failed += 1;
             }
         }
@@ -1168,6 +1209,128 @@ pub fn clean(cfg: &Config, worktree_arg: Option<String>, all: bool, force: bool)
         anyhow::bail!("{failed} worktree(s) failed to clean");
     }
     Ok(())
+}
+
+/// Whether `[disk].warn_threshold_gb` (`0` = off) is exceeded by `total` bytes.
+/// Saturates so an absurdly large threshold never overflows.
+fn exceeds_warn_threshold(total: u64, threshold_gb: u64) -> bool {
+    threshold_gb > 0 && total > threshold_gb.saturating_mul(1024 * 1024 * 1024)
+}
+
+/// A path compared by identity: canonical when it resolves, as given otherwise.
+fn canonical_path(path: &std::path::Path) -> std::path::PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// The key an explicit `--worktree` path is stored under. `--worktree .`,
+/// a trailing slash or a symlinked spelling all name the store's own row, so the
+/// cache row written (or cleared) is the one the UI reads. An unknown worktree
+/// keys by its canonical path rather than by whatever the user typed.
+fn known_worktree_key<'a>(
+    path: &std::path::Path,
+    known: impl IntoIterator<Item = &'a str>,
+) -> Option<String> {
+    let known: Vec<&str> = known.into_iter().collect();
+    if let Some(exact) = path
+        .to_str()
+        .and_then(|path| known.iter().find(|row| **row == path))
+    {
+        return Some((*exact).to_string());
+    }
+    let canonical = canonical_path(path);
+    known
+        .iter()
+        .find(|row| canonical_path(std::path::Path::new(row)) == canonical)
+        .map(|row| (*row).to_string())
+        .or_else(|| canonical.to_str().map(str::to_string))
+}
+
+/// Whether `path` is the active worktree named by `$THEGN_WORKTREE`, by
+/// filesystem identity rather than string spelling.
+fn is_active_worktree(path: &std::path::Path, active: Option<&std::ffi::OsStr>) -> bool {
+    active
+        .is_some_and(|active| canonical_path(path) == canonical_path(std::path::Path::new(active)))
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::*;
+
+    #[test]
+    fn warn_threshold_does_not_overflow_on_a_huge_setting() {
+        // 20 billion GiB overflows `u64` when multiplied out unchecked.
+        assert!(!exceeds_warn_threshold(u64::MAX - 1, 20_000_000_000));
+        assert!(exceeds_warn_threshold(2 * 1024 * 1024 * 1024 + 1, 2));
+        assert!(
+            !exceeds_warn_threshold(u64::MAX, 0),
+            "0 disables the warning"
+        );
+    }
+
+    #[test]
+    fn active_worktree_matches_any_spelling_of_the_same_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let wt = temp.path().join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        let active = wt.to_string_lossy().into_owned();
+        assert!(is_active_worktree(&wt, Some(std::ffi::OsStr::new(&active))));
+        assert!(
+            is_active_worktree(&wt.join("."), Some(std::ffi::OsStr::new(&active))),
+            "dot suffix"
+        );
+        assert!(is_active_worktree(
+            &temp.path().join("wt/../wt"),
+            Some(std::ffi::OsStr::new(&active))
+        ));
+        #[cfg(unix)]
+        {
+            let link = temp.path().join("link");
+            std::os::unix::fs::symlink(&wt, &link).unwrap();
+            assert!(
+                is_active_worktree(&link, Some(std::ffi::OsStr::new(&active))),
+                "symlinked spelling"
+            );
+        }
+        assert!(!is_active_worktree(
+            temp.path(),
+            Some(std::ffi::OsStr::new(&active))
+        ));
+        assert!(!is_active_worktree(&wt, None), "no active worktree");
+    }
+
+    #[test]
+    fn explicit_worktree_keys_by_the_store_row_not_the_typed_spelling() {
+        let temp = tempfile::tempdir().unwrap();
+        let wt = temp.path().join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        let row = wt.to_string_lossy().into_owned();
+        let typed = temp.path().join("wt/../wt/.");
+        assert_eq!(known_worktree_key(&typed, [row.as_str()]), Some(row));
+        // Unknown to the store: the canonical path, never the raw spelling.
+        let canonical = wt.canonicalize().unwrap().to_string_lossy().into_owned();
+        assert_eq!(
+            known_worktree_key(&typed, std::iter::empty()),
+            Some(canonical)
+        );
+    }
+
+    #[test]
+    fn exact_store_key_wins_over_an_earlier_canonical_alias() {
+        let temp = tempfile::tempdir().unwrap();
+        let wt = temp.path().join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        let alias = temp.path().join("alias");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&wt, &alias).unwrap();
+        #[cfg(not(unix))]
+        let alias = wt.clone();
+        let alias_row = alias.to_string_lossy().into_owned();
+        let exact_row = wt.to_string_lossy().into_owned();
+        assert_eq!(
+            known_worktree_key(&wt, [alias_row.as_str(), exact_row.as_str()]),
+            Some(exact_row)
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1311,7 +1474,8 @@ mod lane_tests {
             .iter()
             .find(|skip| skip.lane == "first")
             .expect("first is reported as skipped");
-        assert!(skipped.reason.contains("held"), "{}", skipped.reason);
+        // The spec's class for a lane that activated since the dry run.
+        assert_eq!(skipped.eligibility, "held");
         assert!(
             skipped.reason.contains("build may be running"),
             "{}",
@@ -1347,17 +1511,20 @@ mod lane_tests {
             "{}",
             skipped.reason
         );
+        assert_eq!(skipped.eligibility, "held");
     }
 
     #[test]
     fn apply_skips_a_lane_whose_ownership_changed() {
-        let (_temp, root, _old) = two_idle_lanes();
+        let (_temp, root, old) = two_idle_lanes();
         let now = u64::try_from(thegn_core::util::now()).unwrap();
         let report = report_for(&root, now);
 
         // The checkout now belongs to a different branch: the reported owner no
         // longer describes what is on disk.
         fs::write(root.join("first/.git/HEAD"), b"ref: refs/heads/other\n").unwrap();
+        // Keep the lane idle so only the ownership change is under test.
+        backdate(&root, old);
         let applied = apply_lane_plan(&root, &report, now, &std::collections::HashSet::new());
 
         assert!(root.join("first/target/debug/artifact.bin").exists());
@@ -1372,6 +1539,89 @@ mod lane_tests {
             "{}",
             skipped.reason
         );
+        // Changed evidence is ambiguous, not a running build.
+        assert_eq!(skipped.eligibility, "unknown");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_lane_names_sharing_a_lossy_spelling_are_accounted_separately() {
+        use std::os::unix::ffi::OsStrExt;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("target").join("lanes");
+        fs::create_dir_all(&root).unwrap();
+        let names = [b"a\xff".as_slice(), b"a\xfe".as_slice()];
+        for name in names {
+            let lane = root.join(std::ffi::OsStr::from_bytes(name));
+            if fs::create_dir(&lane).is_err() {
+                return; // The filesystem refuses non-UTF-8 names: not testable.
+            }
+            checkout_lane(&lane, "branch");
+        }
+        backdate(
+            &root,
+            std::time::SystemTime::now() - std::time::Duration::from_secs(3 * 86_400),
+        );
+        let now = u64::try_from(thegn_core::util::now()).unwrap();
+        let report = report_for(&root, now);
+        assert_eq!(report.lanes.len(), 2);
+        assert!(report.lanes.iter().all(|lane| lane.lane == "a\u{FFFD}"));
+        assert!(
+            report
+                .lanes
+                .iter()
+                .all(|lane| lane.eligibility == "eligible"),
+            "{:?}",
+            report.lanes
+        );
+
+        let applied = apply_lane_plan(&root, &report, now, &std::collections::HashSet::new());
+        // Removal fails closed on the lossy path; each lane keeps its own
+        // re-check record instead of one overwriting the other and the second
+        // falling back to its stale dry-run `eligible` class.
+        assert!(applied.removed.is_empty(), "{:?}", applied.removed);
+        assert_eq!(applied.skipped.len(), 2);
+        for skipped in &applied.skipped {
+            assert_eq!(skipped.eligibility, "unknown", "{skipped:?}");
+            assert!(skipped.reason.contains("unreadable"), "{}", skipped.reason);
+        }
+        for name in names {
+            let lane = root.join(std::ffi::OsStr::from_bytes(name));
+            assert!(lane.join("target/debug/artifact.bin").is_file());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn removal_and_skip_with_same_lossy_spelling_are_accounted_separately() {
+        use std::os::unix::ffi::OsStrExt;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("target").join("lanes");
+        let eligible = root.join("a\u{FFFD}");
+        checkout_lane(&eligible, "branch");
+        let untouched = root.join(std::ffi::OsStr::from_bytes(b"a\xff"));
+        checkout_lane(&untouched, "branch");
+        backdate(&root, three_days_ago());
+        let now = u64::try_from(thegn_core::util::now()).unwrap();
+        let report = report_for(&root, now);
+        assert_eq!(report.lanes.len(), 2);
+        assert!(report.lanes.iter().all(|lane| lane.lane == "a\u{FFFD}"));
+        assert!(
+            report
+                .lanes
+                .iter()
+                .all(|lane| lane.eligibility == "eligible")
+        );
+
+        let applied = apply_lane_plan(&root, &report, now, &std::collections::HashSet::new());
+
+        assert_eq!(applied.removed.len(), 1, "{:?}", applied.removed);
+        assert_eq!(applied.skipped.len(), 1, "{:?}", applied.skipped);
+        assert_eq!(applied.skipped[0].lane, "a\u{FFFD}");
+        assert_eq!(applied.skipped[0].eligibility, "unknown");
+        assert!(eligible.join("Cargo.toml").is_file());
+        assert!(!eligible.join("target").exists());
+        assert!(untouched.join("target/debug/artifact.bin").is_file());
     }
 
     #[test]
@@ -1622,6 +1872,62 @@ mod lane_tests {
         );
         assert!(applied.reclaimed_bytes > 0);
         assert!(!lane.exists());
+    }
+
+    #[test]
+    fn a_new_top_level_file_in_a_bare_lane_is_held_during_apply() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("target").join("lanes");
+        let lane = bare_lane(&root, "bare");
+        let creator = temp.path().join("deleted-worktree");
+        write_marker(&lane, &creator, 1);
+        backdate(&root, three_days_ago());
+        let now = u64::try_from(thegn_core::util::now()).unwrap();
+        let worktrees = [creator.to_string_lossy().into_owned()]
+            .into_iter()
+            .collect();
+        let report = report_for_with_worktrees(&root, now, &worktrees);
+        assert_eq!(row(&report.lanes, "bare").eligibility, "eligible");
+
+        fs::write(lane.join("new-output.json"), b"fresh build output").unwrap();
+        let applied = apply_lane_plan(&root, &report, now + 1, &worktrees);
+
+        assert!(applied.removed.is_empty(), "{:?}", applied.removed);
+        let skipped = applied
+            .skipped
+            .iter()
+            .find(|skip| skip.lane == "bare")
+            .expect("bare lane is reported as skipped");
+        assert_eq!(skipped.eligibility, "held");
+        assert!(lane.join("new-output.json").is_file());
+    }
+
+    #[test]
+    fn deleting_the_newest_old_artifact_is_ambiguous_not_activity() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("target").join("lanes");
+        let lane = root.join("checkout");
+        checkout_lane(&lane, "branch");
+        let older = lane.join("target/debug/older.bin");
+        fs::write(&older, b"older").unwrap();
+        let newest = lane.join("target/debug/newest.bin");
+        fs::write(&newest, b"newest").unwrap();
+        backdate(&root, three_days_ago());
+        let now = u64::try_from(thegn_core::util::now()).unwrap();
+        let report = report_for(&root, now);
+        assert_eq!(row(&report.lanes, "checkout").eligibility, "eligible");
+
+        fs::remove_file(newest).unwrap();
+        let applied = apply_lane_plan(&root, &report, now, &std::collections::HashSet::new());
+
+        assert!(applied.removed.is_empty(), "{:?}", applied.removed);
+        let skipped = applied
+            .skipped
+            .iter()
+            .find(|skip| skip.lane == "checkout")
+            .expect("checkout lane is reported as skipped");
+        assert_eq!(skipped.eligibility, "unknown");
+        assert!(older.is_file());
     }
 
     #[test]

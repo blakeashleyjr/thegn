@@ -33,7 +33,7 @@ A provider sandbox destroy SHALL be treated as done only after a complete invent
 
 ### Requirement: Bound sandbox teardown preserves work
 
-Worktree-aware teardown paths (`wt rm`, TUI delete, `env down`, and `land --release-sandbox`) SHALL resolve the authoritative worktree binding and, when bound, try to pull its commits before destroying or recycling the sandbox. By default they SHALL refuse and retain the sandbox when the binding, pull result, or dirty-state check is unknown, or when commits remain diverged/local-dirty or the sandbox contains uncommitted or untracked paths. The refusal SHALL say that nothing was destroyed and how to recover. Loss may be accepted only by commands that expose the override: `wt rm --discard-sandbox` (or its deprecated `--force` alias), TUI force delete, or `env down --force`. `land --release-sandbox` has no such override.
+Worktree-aware teardown paths (`wt rm`, TUI delete, `env down`, and `land --release-sandbox`) SHALL resolve the authoritative worktree binding and, when bound, try to pull its commits before destroying or recycling the sandbox. By default they SHALL refuse and retain the sandbox when the binding, pull result, or dirty-state check is unknown, or when commits remain diverged/local-dirty or the sandbox contains uncommitted or untracked paths. The refusal SHALL say that nothing was destroyed and how to recover. Loss may be accepted only by commands that expose the override: `wt rm --discard-sandbox` (or its deprecated `--force` alias), TUI force delete, or `env down --force`. `wt rm` SHALL continue to refuse when sandbox identity, ownership, or provider presence is uncertain, even with `--discard-sandbox`. `land --release-sandbox` has no such override.
 
 #### Scenario: Refuse unproven destroy
 
@@ -76,9 +76,9 @@ The Sprites lifetime reaper and `env reap` SHALL skip sandboxes bound to registe
 
 ### Requirement: Quit confirmation
 
-With `[ui] confirm_quit = true` the UI SHALL ask before quitting on `Ctrl-q`; a second `Ctrl-q` confirms and any other key cancels. Daemon panes survive either way.
+With `[ui] confirm_quit = true` the UI SHALL ask before quitting on `Ctrl-q`; Confirm is selected by default. A second `Ctrl-q` or `y` confirms; Down or `j` selects Cancel, and Enter accepts the highlighted row. `n`, `q`, `Esc`, Ctrl-c, and Ctrl-g cancel. Daemon panes survive either way.
 
 #### Scenario: Quit confirmation
 
 - **WHEN** the user presses `Ctrl-q` once
-- **THEN** a prompt is shown and the UI stays open until `Ctrl-q` is pressed again
+- **THEN** a prompt is shown with Confirm selected, and the UI stays open until the user accepts a selection, cancels, or presses `Ctrl-q` again

@@ -89,6 +89,10 @@ stays running. Stop this worktree's sandbox (close the worktree, or remove both
 the worktree container and sidecar) so both are recreated with the new
 configuration. An unlabelled sidecar from before this check counts as changed.
 
+A WireGuard or OpenVPN `config_path` containing `:` is refused when the
+tunnel is planned: container bind mounts are colon-separated, so such a path
+cannot be mounted. Rename or move the file.
+
 Separately, `[network]` auto-detects when the machine is offline and
 pauses remote refreshes rather than hammering unreachable endpoints;
 local caches are served stale and it restores on the next success.

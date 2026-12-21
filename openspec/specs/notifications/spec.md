@@ -6,24 +6,88 @@ The aggregated notification and event bus: user-defined routing rules, DND / qui
 
 ## Requirements
 
+### Requirement: Pipeline sandboxes receive a worktree-bound notification grant
+
+The `pipeline` sandbox SHALL receive a notification-only daemon grant bound to
+the worktree that launched it. The grant SHALL accept only the CLI notification
+fields and the notification push operation. The daemon SHALL derive the
+authorized worktree from the grant and reject an explicit different worktree
+before persistence or event emission. `thegn notify push` inside the sandbox
+SHALL return the persisted notification id while the host database remains
+read-only and the general control socket remains unavailable in the sandbox.
+The ordinary host-side CLI SHALL retain its existing local database behavior.
+
+#### Scenario: Pipeline worker pushes a notification
+
+- **WHEN** a pipeline worker runs `thegn notify push` with its authorized
+  worktree
+- **THEN** the daemon persists one notification with the submitted kind,
+  source, message, and authorized worktree, emits its notification event, and
+  returns that row's id
+
+#### Scenario: Pipeline worker names a different worktree
+
+- **WHEN** a pipeline worker submits a notification with an explicit worktree
+  different from the worktree bound to its launch grant
+- **THEN** the daemon refuses the request without persisting a row or emitting
+  an event
+
+#### Scenario: Notification grant cannot call another operation
+
+- **WHEN** a pipeline worker uses its notification grant for another daemon
+  operation
+- **THEN** the daemon refuses the request without notification side effects
+
+### Requirement: Desktop delivery attempts to terminate overdue helpers
+
+Desktop notifications SHALL run on the dedicated dispatcher thread. When an
+active helper has remained live through the helper deadline, the dispatcher
+SHALL attempt to terminate and reap that owned helper before resuming delivery
+from its queue. The deadline starts the termination attempt;
+it does not guarantee bounded completion if the platform termination request
+fails while the child remains live.
+
+#### Scenario: Helper exits after the delivery deadline
+
+- **WHEN** a desktop helper remains live after the helper deadline and
+  termination succeeds
+- **THEN** the dispatcher reaps it and resumes delivery of the next queued
+  notification
+
 ### Requirement: Notification age classification
 
-The notification model SHALL expose `is_stale(now)` using Unix seconds. Info
-notifications older than 24 hours SHALL be stale. `agent_attention`
+The notification model SHALL expose `is_stale(now, priority)` using Unix
+seconds, where `priority` is the effective priority after
+`[notifications.priority]` overrides. Info notifications (by effective priority)
+older than 24 hours SHALL be stale; a kind promoted above Info SHALL not age out
+as Info, and a kind demoted to Info SHALL. `agent_attention`
 notifications older than 24 hours SHALL be stale only when a non-interactive
 pipeline lane raised them (source `escalation:{row}@…`); interactive agent
-attention SHALL not age out by time alone.
+attention SHALL not age out by time alone unless its effective priority is
+Info, in which case the Info age rule wins even for interactive attention.
 
 #### Scenario: Old informational notification
 
 - **WHEN** an Info notification is more than 24 hours old
-- **THEN** `is_stale(now)` returns true
+- **THEN** `is_stale(now, priority)` returns true
 
 #### Scenario: Old lane attention and interactive attention
 
 - **WHEN** pipeline lane attention is more than 24 hours old
-- **THEN** `is_stale(now)` returns true, while an equally old interactive
+- **THEN** `is_stale(now, priority)` returns true, while an equally old interactive
   agent attention returns false
+
+### Requirement: Self-log error counts follow the current log file
+
+The host SHALL reset its incremental self-log ERROR count whenever the log file
+is replaced, including when the replacement is already larger than the
+previously scanned file, so notifications reflect errors in the current file.
+
+#### Scenario: A larger rotated log replaces the scanned log
+
+- **WHEN** the log file is replaced by a larger file before the next hydration
+- **THEN** the old file's ERROR count is discarded and the replacement is
+  scanned from its beginning
 
 ### Requirement: Lane attention carries its group
 
@@ -92,12 +156,22 @@ A do-not-disturb state SHALL suppress desktop toasts, in-app toasts, and sound
 for notifications below `[notifications.dnd] allow_priority`, while still
 recording them in the inbox. DND MUST be active either during a configured quiet
 window (`[notifications.dnd] windows`, supporting wrap-past-midnight ranges and
-weekday tokens) or when the runtime toggle forces it on; the runtime toggle MUST
-override the schedule.
+weekday tokens) while `[notifications.dnd] enabled = true`, or when the runtime
+toggle forces it on; the runtime toggle MUST override the schedule. With
+`enabled = false` (the default) the windows MUST NOT activate DND. Quiet-window
+times use `HH:MM`; `24:00` is accepted only as an end time and denotes the end
+of that weekday, while starts must be within `00:00` through `23:59`.
+
+#### Scenario: Disabled schedule ignores quiet windows
+
+- **WHEN** `[notifications.dnd] enabled = false` and the current time is inside a
+  configured window
+- **THEN** notifications deliver normally (the runtime toggle can still force DND)
 
 #### Scenario: Quiet hours hold a normal notification
 
-- **WHEN** the current time is inside a configured quiet window and a
+- **WHEN** `[notifications.dnd] enabled = true`, the current time is inside a
+  configured quiet window, and a
   below-`allow_priority` notification arrives
 - **THEN** it is recorded in the inbox but no toast, desktop, or sound fires
 
@@ -111,6 +185,12 @@ override the schedule.
 
 - **WHEN** the runtime DND toggle is forced off during a quiet window
 - **THEN** notifications deliver normally regardless of the schedule
+
+#### Scenario: End of day belongs to the configured weekday
+
+- **WHEN** a Monday quiet window ends at `24:00`
+- **THEN** it is active through Monday `23:59`, inactive starting Tuesday
+  `00:00`, and `24:00` is rejected as a start time
 
 ### Requirement: Routing modes and per-profile overlays
 
@@ -200,6 +280,16 @@ Each notification's priority (Alert / Notice / Info) SHALL be derived from its `
 
 The red attention flag SHALL count only unread Alert notifications, the neutral unread count SHALL be unread Alert+Notice, Info MUST never increment any counter (but still appears in the inbox), and toast urgency MUST follow priority (Alert→Critical, Notice→Normal, Info→Low). Priority is the _effective_ priority (`[notifications.priority]` overrides applied) everywhere it is read — badge counts, the statusbar chip, and the unified surface's grouping MUST agree.
 
+Inbox and unread-count database query failures SHALL be reported through a
+diagnostic during hydration. A failed row decode SHALL fail that query, leaving
+its hydrated inbox or badge data empty while preserving the diagnostic.
+
+#### Scenario: A corrupt notification row is reported during hydration
+
+- **WHEN** an inbox or unread-count query encounters a row it cannot decode
+- **THEN** hydration records a diagnostic for the failed query instead of
+  silently presenting a partial inbox or badge count
+
 #### Scenario: Info-only inbox raises no flag
 
 - **WHEN** the only unread notifications are Info (e.g. worktree created)
@@ -213,7 +303,7 @@ The red attention flag SHALL count only unread Alert notifications, the neutral 
 
 ### Requirement: One statusbar attention chip
 
-The statusbar SHALL carry a single attention chip: `✋ N` where N is the number of needs-you worktrees plus unread Alert notifications not attributed to one of those worktrees (red when anything is blocked/failing or an alert is unread, amber otherwise); when N is zero and unread Notice rows exist, a quiet `✉ N` inbox count instead; nothing when only Info rows are unread. The chip's count MUST equal the number of live (non-stale) items in the unified surface's grouped list; an item first raised more than 24 hours ago is stale and MUST NOT be counted.
+The statusbar SHALL carry a single attention chip: `✋ N` where N is the number of needs-you worktrees plus unread Alert notifications not attributed to one of those worktrees (red when anything is blocked/failing or an alert is unread, amber otherwise); when N is zero and unread Notice rows exist, a quiet `✉ N` inbox count instead; nothing when only Info rows are unread. The chip's count MUST equal the number of live (non-stale) items in the unified surface's grouped list; unread notification rows are stale according to their effective priority and the notification age classification, and MUST NOT be counted when stale.
 
 #### Scenario: A failed pane lights one chip, not two
 
@@ -285,7 +375,10 @@ The push-provider seam SHALL implement `webhook`, `discord`, and `slack`
 beside `ntfy`. Generic webhook payloads SHALL use the stable versioned fields
 `v`, `kind`, `priority`, `message`, `source`, `worktree`, and `ts`. Discord and
 Slack payloads SHALL obey their text bounds and present effective priority;
-Discord payloads MUST suppress automatic mention parsing. `telegram`,
+Discord payloads MUST suppress automatic mention parsing. Push message text
+rendered for generic webhooks SHALL escape CommonMark raw HTML and entity
+syntax, and Discord text SHALL escape masked-link bracket syntax before the
+provider applies its payload bound. `telegram`,
 `gotify`, and `pushover` SHALL remain reserved until separately implemented.
 
 #### Scenario: A queue alert reaches Slack
@@ -298,6 +391,13 @@ Discord payloads MUST suppress automatic mention parsing. `telegram`,
 
 - **WHEN** routed notification text contains `@everyone`
 - **THEN** the Discord payload disables mention parsing
+
+#### Scenario: Push text cannot inject markup
+
+- **WHEN** generic webhook text contains HTML or an entity, or Discord text
+  contains `[label](url)`
+- **THEN** CommonMark HTML/entity syntax and Discord masked-link syntax remain
+  escaped in the rendered `message`, including at the Discord payload limit
 
 ### Requirement: Webhook endpoints remain secret
 
@@ -325,6 +425,32 @@ unbounded backlog.
 - **THEN** excess messages are counted as dropped and producer execution
   continues without waiting for network I/O
 
+#### Scenario: A slow sink does not delay other sinks
+
+- **WHEN** one sink is stalled behind a slow server or a `Retry-After` wait
+- **THEN** every other sink keeps delivering from its own queue and worker, and
+  only the stalled sink's queue overflows
+
+#### Scenario: An unbuildable sink is visible, not silent
+
+- **WHEN** a configured sink's provider cannot be built (for example its
+  `env:`/`file:` secret does not resolve)
+- **THEN** a warning names the sink (never the endpoint) and each message
+  routed to it is counted as a dead letter
+
+#### Scenario: Retries count real re-attempts
+
+- **WHEN** a sink's local token bucket paces a burst, or its provider
+  re-attempts a failed POST
+- **THEN** the retries counter grows only by the provider's re-attempts, and a
+  worker that cannot start counts each queued message as a dead letter
+
+#### Scenario: Worker runtime cannot start
+
+- **WHEN** a sink worker cannot build its runtime after accepting queued jobs
+- **THEN** it logs the runtime failure and counts every drained job as a dead
+  letter
+
 ### Requirement: Provider probes do not send messages
 
 Sink probes SHALL report provider capability, configuration/secret-resolution
@@ -350,6 +476,11 @@ priority mapped (Alert→high, Notice→default, Info→low) — with `telegram`
 and off the event loop (bounded worker, bounded retries, drop-on-overflow;
 a push failure never blocks or fails the notification), and the auth token
 MUST be a SecretRef (`env:`/`file:`) — never a raw token in config.
+
+Debounce cleanup SHALL keep enough headroom after a near-cap scan that steady
+key turnover does not trigger a full-map scan on each emission. At the hard cap,
+evicting young keys may allow an evicted repeat through again within the debounce
+window.
 
 #### Scenario: An alert reaches the phone
 
@@ -404,6 +535,13 @@ next hydration.
   different repo and the user clears all in the repo-scoped inbox
 - **THEN** the row is not displayed and is left unread
 
+#### Scenario: A pathless terminal clears the repo used to hydrate its inbox
+
+- **WHEN** a pathless terminal tab hydrates notifications from its session repo
+  and the user clears the inbox
+- **THEN** the displayed session-repo rows stay read after rehydration and a
+  registered sibling repo's rows remain unread
+
 #### Scenario: An untagged row is displayed and cleared
 
 - **WHEN** a host-global notification carrying no worktree tag is in the inbox
@@ -423,6 +561,35 @@ next hydration.
 - **THEN** the live per-session attention state for that worktree is deleted and
   the worktree does not return to the needs-you state on the next hydration
 
+### Requirement: Native inbox rows stay scoped to their account
+
+The Notifications section SHALL display native inbox rows with the account
+parsed from each row's source reference. Provider item ids SHALL be scoped by
+account, so equal ids from different accounts remain distinct. A failed account
+refresh SHALL preserve its last good rows and read state, expose that account's
+error beside other accounts' rows, and leave their rows and state unchanged.
+These rows and read states SHALL remain account-scoped after the database is
+reopened.
+
+#### Scenario: Repeated item ids survive a cross-account failed refresh and restart
+
+- **WHEN** `work` and `personal` contain an item with the same provider id,
+  `work`'s row is marked read, `personal` fails its next refresh, and `empty`
+  successfully returns no items
+- **THEN** reopening the database preserves both account-specific rows and
+  their separate read states; `work` and `empty` record the second tick as
+  their latest successful refresh while `personal` retains the first tick;
+  the Notifications section resolves each visible selection to its own account
+  and item, displays `personal`'s error beside `work`'s row, and adds no row
+  for `empty`
+
+#### Scenario: An empty account and a failed account do not hide good rows
+
+- **WHEN** one account returns no items, another account refreshes successfully,
+  and a third account fails
+- **THEN** the empty account adds no item row, the successful account's rows
+  remain visible, and the failed account's error is visible in the section
+
 ### Requirement: Per-event sound mapping
 
 `[notifications.sound.per_kind]` SHALL map the snake_case names from
@@ -433,8 +600,9 @@ per-kind map. `off`/`none` SHALL silence the kind; bell aliases and
 `builtin:bell` SHALL select the terminal bell; `pack:<name>` SHALL select a
 trusted pack entry; and an absolute or `~`-expanded path SHALL select a user
 file. Bare pack names, relative paths, and commands SHALL be rejected for
-per-kind values. Unknown kind names and malformed references SHALL be
-reported by core validation with a did-you-mean suggestion when applicable.
+per-kind values. `always_kinds` and `per_kind` selectors SHALL exactly match
+catalog names; padded, unknown, or otherwise invalid names SHALL fail
+validation, with a did-you-mean suggestion for unknown names when applicable.
 
 #### Scenario: Two kinds, two sounds
 
@@ -514,12 +682,38 @@ completion slot, capability-catalog row, or SQLite state.
 
 An approval request SHALL be stored as an `agent_attention` notification row
 without a schema change. The Lead MUST NOT be able to resolve it.
+Phone approval pushes SHALL use only topics with `env:` or `file:` token
+references across both legacy push fields and named sinks. A public topic MAY
+remain configured for ordinary notifications, while `thegn doctor` warns that
+it cannot carry phone approvals.
+
+For a lane approval request, the full requested commit SHALL match the exact
+`HEAD` of at least one readable dispatch checkout for that issue and stage; a
+missing or otherwise unreadable checkout SHALL not veto a match at another
+readable checkout.
+
+The Notifications section SHALL show an Approvals group header and `y`/`n`
+approval hints in Full view whenever an approval request is visible.
 
 #### Scenario: Lead requests approval
 
 - **WHEN** the Lead calls `approvals.request`
 - **THEN** a pending `agent_attention` notification exists and `approvals.list`
   shows it
+
+#### Scenario: Approval is visible in Full panel view
+
+- **WHEN** an approval request is visible in the Notifications section at Full
+  width
+- **THEN** the list labels the Approvals group and the footer explains the `y`
+  approve and `n` reject actions
+
+#### Scenario: Public notification topic cannot carry an approval nonce
+
+- **WHEN** push is configured with a public topic and an enabled command inbox
+  allows `approvals.redeem`
+- **THEN** ordinary notifications remain configured, the daemon skips phone
+  approval delivery, and Lead readiness reports the approval limitation
 
 ### Requirement: Notice frames are opt-in
 
@@ -541,3 +735,15 @@ authorization.
 
 - **WHEN** `THEGN_CALLER` contains a space
 - **THEN** the audit records `invalid`
+
+### Requirement: Notify CLI writes report what they touched
+
+`thegn notify read <id>` and `thegn notify dismiss <id>` SHALL fail with exit
+code 3 (target not found) when no notification has `<id>`, so scripts can tell
+"done" from "nothing there". `thegn notify dismiss-all` SHALL delete every row
+in a single statement, so it never leaves a partial dismissal.
+
+#### Scenario: Unknown id
+
+- **WHEN** `thegn notify dismiss 999999` runs and no such notification exists
+- **THEN** it prints `no notification with id 999999` and exits 3

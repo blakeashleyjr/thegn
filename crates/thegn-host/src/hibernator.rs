@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 use anyhow::Context;
 use sha2::{Digest, Sha256};
 use thegn_core::config::Config;
-use thegn_core::config_env_tables::SnapshotStoreConfig;
+use thegn_core::config_env_tables::{SnapshotBackend, SnapshotStoreConfig};
 use thegn_core::lifecycle::{HibernateCandidate, decide_hibernate};
 use thegn_core::remote::GitLoc;
 use thegn_core::snapshot_meta::{
@@ -66,8 +66,74 @@ fn failures() -> &'static Mutex<HashMap<String, Instant>> {
     R.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn record_failure(worktree: &str) {
+    if let Ok(mut failures) = failures().lock() {
+        failures.insert(worktree.to_string(), Instant::now());
+    }
+}
+
+fn is_in_failure_backoff(worktree: &str) -> bool {
+    failures()
+        .lock()
+        .ok()
+        .and_then(|failures| {
+            failures
+                .get(worktree)
+                .map(|at| at.elapsed() < FAILURE_BACKOFF)
+        })
+        .unwrap_or(false)
+}
+
+fn healable_destroying_row(rows: Vec<HibernationRow>, now: i64) -> Option<HibernationRow> {
+    // Keep the full diagnostic sweep even if an eligible row appears early.
+    // The DB returns newest-first, while recovery historically chose the
+    // oldest eligible row after examining every timestamp.
+    for row in &rows {
+        if thegn_core::time_policy::age_seconds(now, row.updated_at).is_none() {
+            tracing::warn!(
+                target: "thegn::hibernate",
+                worktree = %row.worktree_path,
+                "quarantined hibernation state with invalid/future update time; reconcile state; no destructive recovery attempted"
+            );
+        }
+    }
+    rows.into_iter()
+        .filter(|row| {
+            row.state == "destroying"
+                && thegn_core::time_policy::age_seconds(now, row.updated_at)
+                    .is_some_and(|age| age >= HEAL_AFTER_SECS)
+                && !is_in_failure_backoff(&row.worktree_path)
+        })
+        .min_by_key(|row| row.updated_at)
+}
+
 /// One hibernation cycle at a time, process-wide.
 static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+enum SchedulingDecision {
+    FinishDestroy(HibernationRow),
+    Hibernate(String),
+    None,
+}
+
+fn scheduling_decision(
+    rows: Vec<HibernationRow>,
+    now: i64,
+    has_hibernate_enabled_env: bool,
+    candidates: &[HibernateCandidate],
+) -> SchedulingDecision {
+    if let Some(row) = healable_destroying_row(rows, now) {
+        return SchedulingDecision::FinishDestroy(row);
+    }
+    if !has_hibernate_enabled_env {
+        return SchedulingDecision::None;
+    }
+    decide_hibernate(candidates)
+        .into_iter()
+        .next()
+        .map(SchedulingDecision::Hibernate)
+        .unwrap_or(SchedulingDecision::None)
+}
 
 /// Sidebar cache of worktrees currently in a hibernation cycle (any row
 /// state). Refreshed on the hydration cadence; read at render time (a mutex
@@ -81,14 +147,30 @@ fn hibernated_cache() -> &'static Mutex<std::collections::BTreeSet<String>> {
 /// Refresh the render cache from the DB; returns the set for `SidebarStatus`
 /// (whose equality diff drives the repaint when the set changes).
 pub(crate) fn refresh_hibernated(db: &thegn_core::db::Db) -> std::collections::BTreeSet<String> {
-    let set: std::collections::BTreeSet<String> = db
-        .hibernations()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|r| r.worktree_path)
-        .collect();
-    if let Ok(mut c) = hibernated_cache().lock() {
-        *c = set.clone();
+    refresh_hibernated_from(db.hibernations())
+}
+
+fn refresh_hibernated_from(
+    read: anyhow::Result<Vec<HibernationRow>>,
+) -> std::collections::BTreeSet<String> {
+    let rows = match read {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::debug!(
+                target: "thegn::hibernate",
+                error = %format!("{error:#}"),
+                "keeping cached hibernation state because the database read failed"
+            );
+            return hibernated_cache()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+        }
+    };
+    let set: std::collections::BTreeSet<String> =
+        rows.into_iter().map(|row| row.worktree_path).collect();
+    if let Ok(mut cache) = hibernated_cache().lock() {
+        *cache = set.clone();
     }
     set
 }
@@ -101,22 +183,53 @@ pub(crate) fn is_hibernated(worktree: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// The snapshot key for one worktree: repo slug / worktree dir name / env.
+/// The v2 snapshot authority binds the controller database and canonical paths.
 fn snapshot_key(
     db: &thegn_core::db::Db,
     repo_root: &Path,
     worktree: &str,
     env: &str,
 ) -> anyhow::Result<SnapshotKey> {
-    let wt_slug = Path::new(worktree)
-        .file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| worktree.to_string());
+    let controller = db
+        .file_path()
+        .ok_or_else(|| {
+            anyhow::anyhow!("snapshot authority requires a file-backed controller database")
+        })?
+        .canonicalize()
+        .context("canonicalize controller database path")?;
+    let repo_identity = repo_root
+        .canonicalize()
+        .context("canonicalize snapshot repository path")?;
+    let worktree_identity = Path::new(worktree)
+        .canonicalize()
+        .context("canonicalize snapshot worktree path")?;
     Ok(SnapshotKey {
-        repo_slug: thegn_core::repo::repo_slug_with_checked(db, repo_root)?,
-        worktree_slug: wt_slug,
-        env: env.to_string(),
+        repo_slug: path_authority(&repo_identity),
+        worktree_slug: path_authority(&worktree_identity),
+        env: format!("{env}\0{}", path_authority(&controller)),
     })
+}
+
+fn path_authority(path: &Path) -> String {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        encode_authority(path.as_os_str().as_bytes())
+    }
+    #[cfg(not(unix))]
+    {
+        encode_authority(path.to_string_lossy().as_bytes())
+    }
+}
+
+fn encode_authority(bytes: &[u8]) -> String {
+    let mut encoded = String::with_capacity(bytes.len() * 2 + 5);
+    encoded.push_str("path-");
+    for byte in bytes {
+        use std::fmt::Write;
+        let _ = write!(encoded, "{byte:02x}");
+    }
+    encoded
 }
 
 /// Open the configured snapshot store with the host secret chain.
@@ -127,10 +240,7 @@ pub(crate) fn open_store(cfg: &SnapshotStoreConfig) -> anyhow::Result<Box<dyn Sn
 /// Throttled entry, called from the hydration thread next to the reapers.
 /// Cheap when nothing is eligible; the actual cycle runs on its own thread.
 pub fn tick(session: &crate::session::Session, cfg: &Config) {
-    // A host with no hibernate-eligible env pays nothing here.
-    if !cfg.env.values().any(|e| e.provider.hibernate_enabled()) {
-        return;
-    }
+    let has_hibernate_enabled_env = cfg.env.values().any(|e| e.provider.hibernate_enabled());
     static LAST: Mutex<Option<Instant>> = Mutex::new(None);
     {
         let mut last = LAST
@@ -151,30 +261,31 @@ pub fn tick(session: &crate::session::Session, cfg: &Config) {
     // Healing sweep for rows a crash left mid-cycle (cheap DB reads; any
     // provider work happens in the spawned cycle below).
     let now = thegn_core::util::now();
-    let mut heal: Option<HibernationRow> = None;
-    for row in db.hibernations().unwrap_or_default() {
-        let Some(age) = thegn_core::time_policy::age_seconds(now, row.updated_at) else {
-            tracing::warn!(target: "thegn::hibernate", worktree = %row.worktree_path, "quarantined hibernation state with invalid/future update time; reconcile state; no destructive recovery attempted");
-            continue;
-        };
-        match row.state.as_str() {
-            // Crashed mid-capture: the VM is alive and the snapshot never
-            // verified — drop the row so a later pass recaptures fresh.
-            "capturing" if age >= HEAL_AFTER_SECS => {
-                tracing::warn!(
-                    target: "thegn::hibernate",
-                    worktree = %row.worktree_path,
-                    "discarding stale mid-capture hibernation intent (crash?)"
-                );
-                let _ = db.delete_hibernation(&row.worktree_path); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
-            }
-            // Snapshot verified but the destroy never confirmed: finish it.
-            "destroying" if age >= HEAL_AFTER_SECS => heal = Some(row),
-            _ => {}
+    let rows = db.hibernations().unwrap_or_default();
+    for row in &rows {
+        // Crashed mid-capture: the VM is alive and the snapshot never
+        // verified — drop the row so a later pass recaptures fresh.
+        if row.state == "capturing"
+            && thegn_core::time_policy::age_seconds(now, row.updated_at)
+                .is_some_and(|age| age >= HEAL_AFTER_SECS)
+        {
+            tracing::warn!(
+                target: "thegn::hibernate",
+                worktree = %row.worktree_path,
+                "discarding stale mid-capture hibernation intent (crash?)"
+            );
+            let _ = db.delete_hibernation(&row.worktree_path); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
         }
     }
-    if let Some(row) = heal {
-        spawn_cycle(cfg.clone(), Cycle::FinishDestroy(row));
+    // Recovery is independent of whether any current environment can start a
+    // new hibernation. Check only after stale persisted rows have been swept.
+    if !has_hibernate_enabled_env {
+        match scheduling_decision(rows, now, false, &[]) {
+            SchedulingDecision::FinishDestroy(row) => {
+                spawn_cycle(cfg.clone(), Cycle::FinishDestroy(row));
+            }
+            SchedulingDecision::Hibernate(_) | SchedulingDecision::None => {}
+        }
         return;
     }
 
@@ -206,11 +317,7 @@ pub fn tick(session: &crate::session::Session, cfg: &Config) {
             .provider
             .hibernate_idle(cfg.lifecycle.hibernate_after_secs);
         let busy = states.get(&g.name).map(|s| s == "active").unwrap_or(false);
-        let in_backoff = failures()
-            .lock()
-            .ok()
-            .and_then(|f| f.get(&g.path).map(|t| t.elapsed() < FAILURE_BACKOFF))
-            .unwrap_or(false);
+        let in_backoff = is_in_failure_backoff(&g.path);
         let Some(already_hibernated) = hibernated_state(&g.path, db.hibernation_for(&g.path))
         else {
             continue;
@@ -230,15 +337,15 @@ pub fn tick(session: &crate::session::Session, cfg: &Config) {
             already_hibernated,
         });
     }
-    if let Some(wt) = decide_hibernate(&cands).into_iter().next() {
-        let env_name = envs.remove(&wt).unwrap_or_default();
-        spawn_cycle(
-            cfg.clone(),
-            Cycle::Hibernate {
-                worktree: wt,
-                env_name,
-            },
-        );
+    match scheduling_decision(rows, now, true, &cands) {
+        SchedulingDecision::FinishDestroy(row) => {
+            spawn_cycle(cfg.clone(), Cycle::FinishDestroy(row));
+        }
+        SchedulingDecision::Hibernate(worktree) => {
+            let env_name = envs.remove(&worktree).unwrap_or_default();
+            spawn_cycle(cfg.clone(), Cycle::Hibernate { worktree, env_name });
+        }
+        SchedulingDecision::None => {}
     }
 }
 
@@ -270,32 +377,65 @@ enum Cycle {
     FinishDestroy(HibernationRow),
 }
 
-fn note_cycle_failure(worktree: &str, error: &anyhow::Error) -> String {
+fn note_cycle_failure(worktree: &str, backend: SnapshotBackend, error: &anyhow::Error) -> String {
     let collision = error.downcast_ref::<SnapshotAlreadyExists>().is_some();
-    let warning = if collision {
-        format!(
+    let warning = match (collision, backend) {
+        // `conditional_create` only exists for S3: a store that rejects
+        // `If-None-Match` can surface as a spurious conflict.
+        (true, SnapshotBackend::S3) => format!(
             "hibernate {worktree}: {error}; the sandbox is kept (snapshot object already exists; if this store rejects conditional writes set [lifecycle.snapshot] conditional_create = false)"
-        )
-    } else {
-        format!("hibernate {worktree}: {error}; the sandbox is kept (will retry later)")
+        ),
+        (true, SnapshotBackend::Local) => format!(
+            "hibernate {worktree}: {error}; the sandbox is kept (snapshot object already exists in the local snapshot directory; will retry later with a new generation)"
+        ),
+        (false, _) => {
+            format!("hibernate {worktree}: {error}; the sandbox is kept (will retry later)")
+        }
     };
-    if let Ok(mut f) = failures().lock() {
-        f.insert(worktree.to_string(), Instant::now());
-    }
+    record_failure(worktree);
     warning
 }
 
-fn spawn_cycle(cfg: Config, cycle: Cycle) {
-    if IN_FLIGHT.swap(true, Ordering::SeqCst) {
-        return;
+fn note_finish_destroy_failure(worktree: &str, warning: String) {
+    record_failure(worktree);
+    thegn_core::msg::warn(&warning);
+}
+
+/// Holds the process-wide `IN_FLIGHT` claim; dropping it releases the claim,
+/// so a cycle that panics (or a thread that fails to spawn) cannot leave
+/// hibernation disabled for the rest of the process.
+struct InFlight;
+
+impl InFlight {
+    fn claim() -> Option<Self> {
+        IN_FLIGHT
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()
+            .map(|_| Self)
     }
-    thegn_core::thread_name::spawn_named("thegn-hibernate", move || {
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        IN_FLIGHT.store(false, Ordering::SeqCst);
+    }
+}
+
+fn spawn_cycle(cfg: Config, cycle: Cycle) {
+    let Some(claim) = InFlight::claim() else {
+        return;
+    };
+    let spawned = thegn_core::thread_name::try_spawn_named("thegn-hibernate", move || {
         crate::platform::qos::set_self(crate::platform::qos::Qos::Background); // Background: idle hibernation housekeeping.
-        let done = || IN_FLIGHT.store(false, Ordering::SeqCst);
+        let _claim = claim;
         match cycle {
             Cycle::Hibernate { worktree, env_name } => {
                 if let Err(e) = hibernate_one(&cfg, &worktree, &env_name) {
-                    thegn_core::msg::warn(&note_cycle_failure(&worktree, &e));
+                    thegn_core::msg::warn(&note_cycle_failure(
+                        &worktree,
+                        cfg.lifecycle.snapshot.backend,
+                        &e,
+                    ));
                     // The intent row must not outlive a failed capture: the VM
                     // is alive and the snapshot is not trustworthy.
                     if let Ok(db) = thegn_core::db::Db::open()
@@ -308,23 +448,37 @@ fn spawn_cycle(cfg: Config, cycle: Cycle) {
                         let _ = db.delete_hibernation(&worktree); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
                     }
                 }
-                done();
             }
-            Cycle::FinishDestroy(row) => {
-                finish_destroy(&cfg, &row);
-                done();
-            }
+            Cycle::FinishDestroy(row) => finish_destroy(&cfg, &row),
         }
     });
+    // A refused spawn drops the closure, and with it the claim.
+    if let Err(error) = spawned {
+        tracing::warn!(target: "thegn::hibernate", %error, "hibernation pass skipped: could not start its thread");
+    }
 }
 
 /// Complete a `destroying` row: the snapshot already verified, only the
 /// instance teardown is outstanding. Destroy is idempotent (404 = gone).
 fn finish_destroy(cfg: &Config, row: &HibernationRow) {
     let Some(env) = cfg.env.get(&row.env_name) else {
+        note_finish_destroy_failure(
+            &row.worktree_path,
+            format!(
+                "hibernate: cannot finish destroying {} for {}: env {} is no longer configured; will retry after backoff",
+                row.sandbox_name, row.worktree_path, row.env_name
+            ),
+        );
         return;
     };
     let Some(provider) = crate::agent::provider_for_named(&env.provider, &row.sandbox_name) else {
+        note_finish_destroy_failure(
+            &row.worktree_path,
+            format!(
+                "hibernate: cannot finish destroying {} for {}: provider is not configured or credentials are unavailable; will retry after backoff",
+                row.sandbox_name, row.worktree_path
+            ),
+        );
         return;
     };
     if let Err(error) = crate::remote_enqueue_auth::revoke_for_sandbox(
@@ -332,14 +486,20 @@ fn finish_destroy(cfg: &Config, row: &HibernationRow) {
         &row.sandbox_name,
         Some(&row.worktree_path),
     ) {
-        thegn_core::msg::warn(&format!(
-            "hibernate: refusing to destroy {} because route-to-host credential revocation failed: {error:#}",
-            row.sandbox_name
-        ));
+        note_finish_destroy_failure(
+            &row.worktree_path,
+            format!(
+                "hibernate: refusing to destroy {} because route-to-host credential revocation failed: {error:#}; will retry after backoff",
+                row.sandbox_name
+            ),
+        );
         return;
     }
     match block_on_provider(|| async { provider.destroy(&row.sandbox_name).await }) {
         Ok(()) => {
+            if let Ok(mut failures) = failures().lock() {
+                failures.remove(&row.worktree_path);
+            }
             if let Ok(db) = thegn_core::db::Db::open() {
                 let _ = db.set_hibernation_state(&row.worktree_path, "hibernated", None); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
                 // best-effort: a claimed spare's pool row must not linger.
@@ -363,10 +523,13 @@ fn finish_destroy(cfg: &Config, row: &HibernationRow) {
                 row.worktree_path, row.snapshot_id
             ));
         }
-        Err(e) => thegn_core::msg::warn(&format!(
-            "hibernate: destroy {} failed: {e}; will retry",
-            row.sandbox_name
-        )),
+        Err(e) => note_finish_destroy_failure(
+            &row.worktree_path,
+            format!(
+                "hibernate: destroy {} failed: {e}; will retry after backoff",
+                row.sandbox_name
+            ),
+        ),
     }
 }
 
@@ -643,19 +806,10 @@ fn restore_into_sandbox(
         .ok_or_else(|| anyhow::anyhow!("no hibernation row for {worktree}"))?;
     let key = snapshot_key(db, Path::new(&row.repo_path), worktree, &row.env_name)?;
     let store = open_store(&cfg.lifecycle.snapshot)?;
-    let legacy_key = key.legacy();
-    let (restore_key, manifest) = match store.get_manifest(&key, snapshot_id) {
-        Ok(manifest) => (&key, manifest),
-        Err(primary) if legacy_key != key => match store.get_manifest(&legacy_key, snapshot_id) {
-            Ok(manifest) => (&legacy_key, manifest),
-            Err(legacy) => {
-                return Err(anyhow::anyhow!(
-                    "snapshot manifest lookup failed: {primary:#}; legacy key: {legacy:#}"
-                ));
-            }
-        },
-        Err(error) => return Err(error),
-    };
+    // Legacy prefixes were derived from lossy slugs and cannot be attributed
+    // safely to this controller. Keep them quarantined from v2 restores.
+    let restore_key = &key;
+    let manifest = store.get_manifest(&key, snapshot_id)?;
 
     let replay_manifest = syncstate::manifest_for_snapshot(&manifest.artifacts);
     let mut names = Vec::new();
@@ -924,6 +1078,7 @@ fn capture_to_store(
     )
     .context("could not create a private capture staging directory")?;
 
+    let mut attempted_generation = None;
     let capture = (|| -> anyhow::Result<SnapshotManifest> {
         let out = exec_capture(
             provider,
@@ -953,55 +1108,45 @@ fn capture_to_store(
         getrandom::fill(&mut generation)
             .map_err(|error| anyhow::anyhow!("generate snapshot generation: {error}"))?;
         let generation = generation_hex(generation);
-        let id_probe = SnapshotManifest::new(head, &report.branch, created_at, Vec::new())
-            .with_generation(&generation);
-
-        let mut metas: Vec<ArtifactMeta> = Vec::new();
-        for a in &report.artifacts {
-            let path = syncstate::staged_artifact_path(&dir, &a.name);
-            let data = block_on_provider(|| async {
-                tokio::time::timeout(READ_TIMEOUT, provider.read(id, &path))
-                    .await
-                    .unwrap_or_else(|_| Err(anyhow::anyhow!("download of {path} timed out")))
-            })?;
-            if data.len() as u64 != a.bytes {
-                anyhow::bail!(
-                    "artifact {}: downloaded {} bytes, sandbox reported {}",
-                    a.name,
-                    data.len(),
-                    a.bytes
-                );
-            }
-            let sha = hex_sha256(&data);
-            if !sha.eq_ignore_ascii_case(&a.sha256) {
-                anyhow::bail!("artifact {}: checksum mismatch across transport", a.name);
-            }
-            if a.name == "bundle" {
-                verify_bundle_shape(&data)?;
-            }
-            store.put(key, &id_probe.id, &a.name, &data)?;
-            metas.push(ArtifactMeta {
-                name: a.name.clone(),
-                bytes: a.bytes,
-                sha256: sha,
-            });
-        }
-
-        let manifest = SnapshotManifest::new(head, &report.branch, created_at, metas)
-            .with_generation(&generation);
-        store.put_manifest(key, &manifest)?;
-
-        if let Err(error) = verify_published(store, key, &manifest) {
-            if let Err(cleanup) = store.delete(key, &manifest.id) {
-                tracing::debug!(
-                    target: "thegn::hibernate",
-                    %cleanup,
-                    id = %manifest.id,
-                    "could not delete an unverified snapshot generation"
-                );
-            }
-            return Err(error);
-        }
+        // The id depends only on head, time and generation, never on artifacts.
+        attempted_generation = Some(
+            SnapshotManifest::new(head, &report.branch, created_at, Vec::new())
+                .with_generation(&generation)
+                .id,
+        );
+        let manifest = publish_generation(
+            store,
+            key,
+            &report.artifacts,
+            |artifacts| {
+                SnapshotManifest::new(head, &report.branch, created_at, artifacts)
+                    .with_generation(&generation)
+            },
+            |a| {
+                let path = syncstate::staged_artifact_path(&dir, &a.name);
+                let data = block_on_provider(|| async {
+                    tokio::time::timeout(READ_TIMEOUT, provider.read(id, &path))
+                        .await
+                        .unwrap_or_else(|_| Err(anyhow::anyhow!("download of {path} timed out")))
+                })?;
+                if data.len() as u64 != a.bytes {
+                    anyhow::bail!(
+                        "artifact {}: downloaded {} bytes, sandbox reported {}",
+                        a.name,
+                        data.len(),
+                        a.bytes
+                    );
+                }
+                let sha = hex_sha256(&data);
+                if !sha.eq_ignore_ascii_case(&a.sha256) {
+                    anyhow::bail!("artifact {}: checksum mismatch across transport", a.name);
+                }
+                if a.name == "bundle" {
+                    verify_bundle_shape(&data)?;
+                }
+                Ok((data, sha))
+            },
+        )?;
 
         // Retention: prune older snapshots only after this one reads back intact.
         match store.list(key) {
@@ -1024,6 +1169,39 @@ fn capture_to_store(
         Ok(manifest)
     })();
 
+    // A generation id that was already occupied is someone else's: never
+    // delete it on our failure.
+    if capture
+        .as_ref()
+        .err()
+        .is_some_and(|error| !is_occupied_generation_error(error))
+        && let Some(generation) = attempted_generation.as_deref()
+    {
+        match store.list(key) {
+            Ok(published) if published.iter().all(|manifest| manifest.id != generation) => {
+                if let Err(cleanup) = store.delete(key, generation) {
+                    tracing::warn!(
+                        target: "thegn::hibernate",
+                        %cleanup,
+                        id = %generation,
+                        "could not clean up an interrupted snapshot generation"
+                    );
+                }
+            }
+            Ok(_) => tracing::warn!(
+                target: "thegn::hibernate",
+                id = %generation,
+                "leaving a visible failed snapshot generation intact"
+            ),
+            Err(error) => tracing::warn!(
+                target: "thegn::hibernate",
+                %error,
+                id = %generation,
+                "could not determine whether a failed snapshot generation is committed"
+            ),
+        }
+    }
+
     let cleanup = exec_capture(
         provider,
         id,
@@ -1032,6 +1210,66 @@ fn capture_to_store(
     )
     .map(|_| ());
     finish_capture(capture, cleanup, &dir)
+}
+
+/// Write one snapshot generation: every artifact `fetch` returns (verified
+/// bytes plus their sha256), then the manifest `manifest_for` builds from the
+/// artifact metadata, then a read-back. Any failure deletes the whole
+/// generation — artifacts already written included — because `list` only sees
+/// manifests, so retention could never prune a manifest-less generation.
+fn publish_generation(
+    store: &dyn SnapshotStore,
+    key: &SnapshotKey,
+    artifacts: &[syncstate::CaptureArtifact],
+    manifest_for: impl Fn(Vec<ArtifactMeta>) -> SnapshotManifest,
+    mut fetch: impl FnMut(&syncstate::CaptureArtifact) -> anyhow::Result<(Vec<u8>, String)>,
+) -> anyhow::Result<SnapshotManifest> {
+    // The id depends only on head, time and generation, never on artifacts.
+    let id = manifest_for(Vec::new()).id;
+    let publish = (|| -> anyhow::Result<SnapshotManifest> {
+        let mut metas: Vec<ArtifactMeta> = Vec::new();
+        for a in artifacts {
+            let (data, sha) = fetch(a)?;
+            store.put(key, &id, &a.name, &data)?;
+            metas.push(ArtifactMeta {
+                name: a.name.clone(),
+                bytes: a.bytes,
+                sha256: sha,
+            });
+        }
+        let manifest = manifest_for(metas);
+        anyhow::ensure!(
+            manifest.id == id,
+            "snapshot id changed while publishing ({id} -> {})",
+            manifest.id
+        );
+        store.put_manifest(key, &manifest)?;
+        verify_published(store, key, &manifest)?;
+        Ok(manifest)
+    })();
+    let occupied = publish
+        .as_ref()
+        .err()
+        .is_some_and(is_occupied_generation_error);
+    if publish.is_err()
+        && !occupied
+        && let Err(cleanup) = store.delete(key, &id)
+    {
+        tracing::debug!(
+            target: "thegn::hibernate",
+            %cleanup,
+            id = %id,
+            "could not delete an unpublished snapshot generation"
+        );
+    }
+    publish
+}
+
+fn is_occupied_generation_error(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<SnapshotAlreadyExists>().is_some()
+        || error
+            .chain()
+            .any(|cause| cause.to_string().contains("already exists"))
 }
 
 fn hex_sha256(data: &[u8]) -> String {
@@ -1148,19 +1386,26 @@ mod tests {
     use thegn_core::store::WorkspaceStore;
 
     #[test]
-    fn snapshot_key_uses_repo_slug_worktree_dirname_env() {
-        let db = thegn_core::db::Db::open_memory().unwrap();
-        let k = snapshot_key(
-            &db,
-            Path::new("/home/u/code/myrepo"),
-            "/home/u/wt/tg-fox",
-            "hetzner",
-        )
-        .unwrap();
-        assert_eq!(k.repo_slug, "myrepo");
-        assert_eq!(k.worktree_slug, "tg-fox");
-        assert_eq!(k.env, "hetzner");
-        assert!(k.prefix().ends_with("/tg-fox/hetzner"));
+    fn snapshot_key_uses_controller_and_canonical_paths() {
+        let scratch = tempfile::tempdir().unwrap();
+        let repo = scratch.path().join("repo");
+        let worktree = scratch.path().join("wt/tg-fox");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&worktree).unwrap();
+        let db = thegn_core::db::Db::open_at(&scratch.path().join("controller.sqlite")).unwrap();
+        let k = snapshot_key(&db, &repo, worktree.to_str().unwrap(), "hetzner").unwrap();
+        assert_eq!(k.repo_slug, path_authority(&repo.canonicalize().unwrap()));
+        assert_eq!(
+            k.worktree_slug,
+            path_authority(&worktree.canonicalize().unwrap())
+        );
+        assert!(k.env.starts_with("hetzner\0"));
+        assert!(k.prefix().starts_with("v2/"));
+
+        let other_db =
+            thegn_core::db::Db::open_at(&scratch.path().join("other-controller.sqlite")).unwrap();
+        let other = snapshot_key(&other_db, &repo, worktree.to_str().unwrap(), "hetzner").unwrap();
+        assert_ne!(k.prefix(), other.prefix());
     }
 
     #[test]
@@ -1217,18 +1462,124 @@ mod tests {
         let collision = anyhow::Error::new(SnapshotAlreadyExists {
             object: "repo/gen/manifest.json".into(),
         });
-        let warning = note_cycle_failure(&collision_worktree, &collision);
+        let warning = note_cycle_failure(&collision_worktree, SnapshotBackend::S3, &collision);
         assert!(warning.contains("snapshot object already exists"));
         assert!(warning.contains("conditional_create = false"));
         assert!(failures().lock().unwrap().contains_key(&collision_worktree));
         failures().lock().unwrap().remove(&collision_worktree);
 
+        // The S3-only knob is never suggested for a local-store collision.
+        let warning = note_cycle_failure(&collision_worktree, SnapshotBackend::Local, &collision);
+        assert!(warning.contains("snapshot object already exists"));
+        assert!(!warning.contains("conditional_create"));
+        assert!(failures().lock().unwrap().contains_key(&collision_worktree));
+        failures().lock().unwrap().remove(&collision_worktree);
+
         let ordinary_worktree = format!("/wt/hibernator-ordinary-{}", std::process::id());
         let ordinary = anyhow::anyhow!("network failure");
-        let warning = note_cycle_failure(&ordinary_worktree, &ordinary);
+        let warning = note_cycle_failure(&ordinary_worktree, SnapshotBackend::Local, &ordinary);
         assert!(warning.contains("will retry later"));
         assert!(failures().lock().unwrap().contains_key(&ordinary_worktree));
         failures().lock().unwrap().remove(&ordinary_worktree);
+    }
+
+    #[test]
+    fn heal_selection_skips_backed_off_rows_and_keeps_scanning() {
+        let first = format!("/wt/hibernator-heal-backed-off-{}", std::process::id());
+        let second = format!("/wt/hibernator-heal-ready-{}", std::process::id());
+        record_failure(&first);
+        let mut backed_off = row("destroying", "snapshot-1");
+        backed_off.worktree_path = first.clone();
+        backed_off.updated_at = 1;
+        let mut ready = row("destroying", "snapshot-2");
+        ready.worktree_path = second.clone();
+        ready.updated_at = 1;
+
+        let selected = healable_destroying_row(vec![backed_off.clone(), ready], i64::MAX);
+        assert_eq!(selected.map(|r| r.worktree_path), Some(second.clone()));
+        assert!(healable_destroying_row(vec![backed_off], i64::MAX).is_none());
+
+        failures().lock().unwrap().remove(&first);
+    }
+
+    #[test]
+    fn missing_environment_recovery_backs_off_then_scheduling_selects_other_worktree() {
+        let failed_worktree = format!("/wt/hibernator-missing-env-{}", std::process::id());
+        let eligible_worktree = format!("/wt/hibernator-eligible-{}", std::process::id());
+        let mut failed = row("destroying", "snapshot-missing-env");
+        failed.worktree_path = failed_worktree.clone();
+        failed.updated_at = 1;
+
+        let recovery = scheduling_decision(vec![failed.clone()], i64::MAX, false, &[]);
+        assert!(matches!(recovery, SchedulingDecision::FinishDestroy(_)));
+
+        // This is the production recovery path: an absent configured env must
+        // warn and record failure instead of leaving the row silently stuck.
+        finish_destroy(&Config::default(), &failed);
+        assert!(is_in_failure_backoff(&failed_worktree));
+
+        // The next scheduler pass sees the persisted destroying row, skips it
+        // during backoff, and still runs ordinary candidate selection.
+        let decision = scheduling_decision(
+            vec![failed],
+            i64::MAX,
+            true,
+            &[HibernateCandidate {
+                worktree: eligible_worktree.clone(),
+                is_active: false,
+                has_pane: false,
+                busy: false,
+                idle_secs: 60,
+                hibernate_enabled: true,
+                after_secs: 30,
+                already_hibernated: false,
+            }],
+        );
+        assert!(matches!(
+            decision,
+            SchedulingDecision::Hibernate(worktree) if worktree == eligible_worktree
+        ));
+        failures().lock().unwrap().remove(&failed_worktree);
+    }
+
+    #[test]
+    fn heal_selection_keeps_oldest_eligible_row_order() {
+        let mut newer = row("destroying", "snapshot-newer");
+        newer.worktree_path = "/wt/newer".into();
+        newer.updated_at = 20;
+        let mut older = row("destroying", "snapshot-older");
+        older.worktree_path = "/wt/older".into();
+        older.updated_at = 10;
+
+        let selected = healable_destroying_row(vec![newer, older], i64::MAX);
+
+        assert_eq!(
+            selected.map(|row| row.worktree_path),
+            Some("/wt/older".into())
+        );
+    }
+
+    #[test]
+    fn hibernated_cache_survives_a_transient_database_read_error() {
+        let original = hibernated_cache().lock().unwrap().clone();
+        let cached = std::collections::BTreeSet::from(["/wt/hibernated".to_string()]);
+        *hibernated_cache().lock().unwrap() = cached.clone();
+
+        let refreshed = refresh_hibernated_from(Err(anyhow::anyhow!("database is locked")));
+
+        assert_eq!(refreshed, cached);
+        assert_eq!(*hibernated_cache().lock().unwrap(), cached);
+        *hibernated_cache().lock().unwrap() = original;
+    }
+
+    #[test]
+    fn failed_heal_records_a_retry_backoff() {
+        let worktree = format!("/wt/hibernator-destroy-failure-{}", std::process::id());
+
+        note_finish_destroy_failure(&worktree, "destroy failed".to_string());
+
+        assert!(is_in_failure_backoff(&worktree));
+        failures().lock().unwrap().remove(&worktree);
     }
 
     #[test]
@@ -1379,10 +1730,15 @@ mod tests {
 
     impl SnapshotStore for ReadbackStore {
         fn put(&self, _key: &SnapshotKey, id: &str, name: &str, data: &[u8]) -> anyhow::Result<()> {
-            self.objects
+            let mut objects = self
+                .objects
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(Self::object_key(id, name), data.to_vec());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let key = Self::object_key(id, name);
+            if objects.contains_key(&key) {
+                anyhow::bail!("snapshot object {key} already exists");
+            }
+            objects.insert(key, data.to_vec());
             Ok(())
         }
 
@@ -1538,6 +1894,151 @@ mod tests {
         let error = verify_published(&store, &key, &manifest).unwrap_err();
         assert!(error.to_string().contains("manifest differs"));
         assert!(error.to_string().contains("read-back"));
+    }
+
+    fn capture_artifacts() -> Vec<syncstate::CaptureArtifact> {
+        [
+            ("bundle", b"bundle-bytes".as_slice()),
+            ("patch", b"patch-bytes"),
+        ]
+        .into_iter()
+        .map(|(name, data)| syncstate::CaptureArtifact {
+            name: name.into(),
+            bytes: data.len() as u64,
+            sha256: hex_sha256(data),
+        })
+        .collect()
+    }
+
+    fn fixture_manifest(artifacts: Vec<ArtifactMeta>) -> SnapshotManifest {
+        SnapshotManifest::new(Some("abc"), "main", 1, artifacts).with_generation("00112233")
+    }
+
+    /// An artifact failing after an earlier one was written used to leave
+    /// that earlier object in the store under a generation with no manifest:
+    /// `list` never reports it, so retention could never prune it.
+    #[test]
+    fn failed_publish_removes_artifacts_already_written() {
+        let key = readback_fixture(Tamper::None).1;
+        let store = ReadbackStore::new(Tamper::None);
+        let error = publish_generation(&store, &key, &capture_artifacts(), fixture_manifest, |a| {
+            if a.name == "patch" {
+                anyhow::bail!("download of patch timed out");
+            }
+            Ok((b"bundle-bytes".to_vec(), a.sha256.clone()))
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("patch"), "{error:#}");
+        assert!(
+            store.objects.lock().unwrap().is_empty(),
+            "orphaned artifacts: {:?}",
+            store.objects.lock().unwrap().keys().collect::<Vec<_>>()
+        );
+        assert!(store.manifests.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn failed_readback_removes_the_whole_generation() {
+        let key = readback_fixture(Tamper::None).1;
+        let store = ReadbackStore::new(Tamper::FlipByte);
+        let data = |a: &syncstate::CaptureArtifact| -> Vec<u8> {
+            if a.name == "bundle" {
+                b"bundle-bytes".to_vec()
+            } else {
+                b"patch-bytes".to_vec()
+            }
+        };
+        assert!(
+            publish_generation(&store, &key, &capture_artifacts(), fixture_manifest, |a| {
+                Ok((data(a), a.sha256.clone()))
+            })
+            .is_err()
+        );
+        assert!(store.objects.lock().unwrap().is_empty());
+        assert!(store.manifests.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn occupied_generation_survives_publish_conflict() {
+        let key = readback_fixture(Tamper::None).1;
+        let store = ReadbackStore::new(Tamper::None);
+        let manifest = fixture_manifest(vec![ArtifactMeta {
+            name: "bundle".into(),
+            bytes: b"original-data".len() as u64,
+            sha256: hex_sha256(b"original-data"),
+        }]);
+        store
+            .put(&key, &manifest.id, "bundle", b"original-data")
+            .unwrap();
+        store.put_manifest(&key, &manifest).unwrap();
+
+        let error = publish_generation(&store, &key, &capture_artifacts(), fixture_manifest, |a| {
+            let data = if a.name == "bundle" {
+                b"bundle-bytes".to_vec()
+            } else {
+                b"patch-bytes".to_vec()
+            };
+            Ok((data, a.sha256.clone()))
+        })
+        .unwrap_err();
+
+        assert!(is_occupied_generation_error(&error));
+        let bundle_key = format!("{}/bundle", manifest.id);
+        assert_eq!(
+            store
+                .objects
+                .lock()
+                .unwrap()
+                .get(&bundle_key)
+                .map(Vec::as_slice),
+            Some(b"original-data".as_slice())
+        );
+        assert_eq!(
+            store.manifests.lock().unwrap().get(&manifest.id),
+            Some(&manifest)
+        );
+    }
+
+    #[test]
+    fn successful_publish_keeps_every_artifact_and_the_manifest() {
+        let key = readback_fixture(Tamper::None).1;
+        let store = ReadbackStore::new(Tamper::None);
+        let manifest =
+            publish_generation(&store, &key, &capture_artifacts(), fixture_manifest, |a| {
+                let data = if a.name == "bundle" {
+                    b"bundle-bytes".to_vec()
+                } else {
+                    b"patch-bytes".to_vec()
+                };
+                Ok((data, a.sha256.clone()))
+            })
+            .unwrap();
+        assert_eq!(manifest.id, fixture_manifest(Vec::new()).id);
+        assert_eq!(manifest.artifacts.len(), 2);
+        assert_eq!(store.objects.lock().unwrap().len(), 2);
+        assert!(store.manifests.lock().unwrap().contains_key(&manifest.id));
+    }
+
+    /// A cycle that panicked used to skip its `IN_FLIGHT` reset, so every
+    /// later `tick` returned early and hibernation (and the healing sweep)
+    /// stopped for the life of the process.
+    #[test]
+    fn a_panicking_cycle_releases_the_in_flight_claim() {
+        let claim = InFlight::claim().expect("no cycle in flight in tests");
+        assert!(InFlight::claim().is_none(), "the claim is exclusive");
+        assert!(
+            InFlight::claim().is_none(),
+            "a competing claim must not clear the claim"
+        );
+        let worker = std::thread::spawn(move || {
+            let _claim = claim;
+            panic!("provider blew up mid-cycle");
+        });
+        assert!(worker.join().is_err());
+        assert!(
+            InFlight::claim().is_some(),
+            "a later pass can start a cycle"
+        );
     }
 
     #[test]

@@ -46,34 +46,49 @@ pub struct DisplayText(String);
 impl DisplayText {
     pub fn new(raw: &str, field: Field) -> Self {
         let (scalar_limit, cell_limit) = field.budget();
-        let mut out = String::new();
+        let mut candidate = String::new();
         let mut scalars = 0;
-        let mut cells = 0;
         let mut space = false;
         for c in raw.chars().take(4096) {
             if separator(c) {
-                space = !out.is_empty();
+                space = !candidate.is_empty();
                 continue;
             }
-            let width = UnicodeWidthChar::width(c).unwrap_or(0);
             // A leading combining character must not attach to an adjacent
             // field's last terminal cell. Keep marks after our own base text.
-            if width == 0 && out.is_empty() {
+            if candidate.is_empty() && UnicodeWidthChar::width(c).unwrap_or(0) == 0 {
                 continue;
             }
             let padding = usize::from(space);
-            if scalars + padding + 1 > scalar_limit || cells + padding + width > cell_limit {
+            if scalars + padding + 1 > scalar_limit {
                 break;
             }
             if space {
-                out.push(' ');
+                candidate.push(' ');
             }
-            out.push(c);
+            candidate.push(c);
             scalars += padding + 1;
-            cells += padding + width;
             space = false;
         }
-        Self(out)
+        // Measure the completed scalar-bounded candidate first. Appending a
+        // variation selector can change the width of the preceding character,
+        // so truncating at the first over-budget prefix can discard a sequence
+        // that fits as a whole. The common fitting path takes one linear scan.
+        if UnicodeWidthStr::width(candidate.as_str()) <= cell_limit {
+            return Self(candidate);
+        }
+
+        // Only over-budget candidates need a prefix search. Keep the longest
+        // scalar prefix that fits, measuring whole strings so completed
+        // Unicode sequences use the same width model as the host.
+        let mut last_fitting_end = 0;
+        for (end, _) in candidate.char_indices().skip(1) {
+            if UnicodeWidthStr::width(&candidate[..end]) <= cell_limit {
+                last_fitting_end = end;
+            }
+        }
+        candidate.truncate(last_fitting_end);
+        Self(candidate)
     }
 
     pub fn as_str(&self) -> &str {
@@ -115,6 +130,14 @@ mod tests {
     }
 
     #[test]
+    fn completed_variation_selector_sequence_is_measured_before_truncation() {
+        let raw = format!("{}a❤\u{fe0f}⌚\u{fe0e}", "界".repeat(126));
+        let text = DisplayText::new(&raw, Field::Title);
+        assert_eq!(text.as_str(), raw);
+        assert_eq!(text.cells(), 256);
+    }
+
+    #[test]
     fn every_field_has_independent_scalar_cell_and_input_limits() {
         for field in [
             Field::Title,
@@ -146,6 +169,22 @@ mod tests {
                 .as_str()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn cell_budget_uses_the_same_string_width_as_cells() {
+        // `❤` is one cell alone but `❤` + VS16 renders two; summing per-char
+        // widths let this title measure 341 cells against a 256-cell budget.
+        for field in [Field::Title, Field::Calendar, Field::Reminder] {
+            let raw = "❤\u{fe0f}界".repeat(400);
+            let text = DisplayText::new(&raw, field);
+            assert!(
+                text.cells() <= field.budget().1,
+                "{field:?}: {}",
+                text.cells()
+            );
+            assert!(!text.as_str().is_empty());
+        }
     }
 
     #[test]

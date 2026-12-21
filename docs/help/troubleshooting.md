@@ -77,7 +77,10 @@ F1 for help about the focused zone; see [[help]].
 daemon do not survive. A saved pane that cannot reattach opens fresh, without
 its previous process or scrollback.
 
-**Do this:** Use **Quit and kill** when you intend to end the sessions. To run
+**Do this:** Relaunch the UI to reattach a live daemon-backed pane if the
+daemon and saved session survive. A fallback may say “could not reattach a
+saved pane session”; it opens a fresh pane without the previous process or
+scrollback. Use **Quit and kill** when you intend to end the sessions. To run
 panes in-process for one run, set `THEGN_NO_DAEMON=1`; `[daemon] enabled =
 false` disables it in config. Crash reports are stored under
 `$XDG_STATE_HOME/thegn/crash` and listed by `thegn doctor`. After a crash or
@@ -116,6 +119,37 @@ backend and hard CPU caps.
 **Do this:** Follow [[wsl2]]: check `bwrap` and the AppArmor sysctl, run
 `thegn daemon stop`, and restart thegn. Then run `thegn doctor`.
 
+## A remote session appears stuck after network loss
+
+**Why:** Sprites can retry the same exec after its stream drops; the notice includes “exec stream dropped; reattaching
+in”. An observer can also drop while the remote session is still running.
+
+**Do this:** Run `thegn session list`; use `thegn session attach <id>` to observe a session that is still live.
+
+## A remote agent session reports a lost exec stream
+
+**Why:** The remote stream ended before it could be reattached. The launch notice says “the remote exec stream was lost
+and could not be reattached (the sandbox may have suspended); thegn session list shows cause:remote-exec-lost”.
+
+**Do this:** Run `thegn session list` to confirm `cause:remote-exec-lost`; that remote process did not survive. For live
+provider listings, use `thegn env reap --provider sprites` or `--provider vercel` as a dry run. Sprites reports
+unrecorded instances but never deletes them; delete yours in the Sprites dashboard. Its `--apply` destroys only eligible
+recorded, unbound, over-lifetime instances and clears stale ledger records. Vercel's dry run lists controller-tagged
+instances absent from the ledger; its `--apply` reaps them. A post-land `kept` notice alone does not establish
+eligibility; review the dry run. Doctor's **Remote live readiness** is a local ledger and readiness report, not a live
+provider listing; it also reports SSH persistence (`dtach` and `mosh-server`).
+
+## Remote SSH cleanup or provider SSH reports a host-key error
+
+**Why:** Worktree removal attempts bounded SSH cleanup and may report “could not reap remote SSH sessions for <path>:
+<error>” when cleanup fails. It can leave processes and sockets under `$HOME/.cache/thegn/dtach/` or
+`$XDG_RUNTIME_DIR/thegn/dtach/`. OpenSSH may report “Host key verification failed.” for provider connections using the
+VPS SSH shim.
+
+**Do this:** After connectivity returns, check the specific worktree on its host for leftover processes and sockets. VPS
+SSH shim provider connections pin host keys per instance under `$XDG_STATE_HOME/thegn/vps/known_hosts.d/`; check the pin
+before changing SSH trust. See [[environments]].
+
 ## A worktree or repository operation is refused by the merge queue
 
 **Why:** A branch that moved after verification is refused.
@@ -143,5 +177,7 @@ diagnostics without requiring a live daemon query.
 
 **Do this:** Run `thegn doctor` or `thegn doctor --json`. To write a local
 archive, run `thegn doctor bundle --out FILE`; review the manifest and
-extracted files before sharing. Set `THEGN_LOG=info` to record the startup
+extracted files before sharing. Each log contributes at most its final 1 MiB;
+invalid UTF-8 is replaced, and a tail beginning inside a private-key block is
+redacted through that block's end. Set `THEGN_LOG=info` to record the startup
 waterfall in `$XDG_STATE_HOME/thegn/logs/thegn.log`. See [[debugging]].

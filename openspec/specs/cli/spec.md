@@ -25,14 +25,24 @@ output, and MUST roll back the git worktree if registration fails. `wt rm`
 MUST refuse to remove a main worktree, MUST prompt unless `--yes`, and MUST
 clean the worktree's DB rows including its tab-group rows so a removed
 worktree is never resurrected at next launch. `--yes` MUST skip only the
-confirmation prompt. A provider sandbox whose pull fails or has uncommitted
-changes MUST remain with its row unless `--discard-sandbox` is supplied;
+confirmation prompt. A provider sandbox whose Git pull or provider file-sync
+pull fails, or that has uncommitted changes, MUST remain with its row unless
+`--discard-sandbox` is supplied;
 without `--yes`, that flag MUST require an interactive confirmation naming the
 sandbox and possible loss. Deprecated `--force` MUST warn and behave as
 `--yes --discard-sandbox`. The combined flags MUST retain forced removal's
 hook-veto override and offline remote branch resolution for this compatibility
-period. A provider-confirmed not-found sandbox MAY be removed under `--yes` and
-MUST be reported as already gone.
+period. `--discard-sandbox` MUST NOT override uncertain sandbox identity,
+ownership, or provider presence. A provider-confirmed not-found sandbox MAY be removed under `--yes` and
+MUST be reported as already gone. A `wt rm` short-name target that matches a
+local worktree's `{branch_prefix}{target}` branch MUST resolve without live
+reads of remote rows; in ordinary mode that local match takes precedence over
+a remote row whose live branch is literally `target`, while among local rows
+an exact branch match still wins over a prefixed one. With `--force` or
+`--yes --discard-sandbox`, an offline remote row recorded with the exact branch
+name MUST retain legacy exact-match precedence over a local prefixed match.
+An explicitly supplied `--repos` filter for `wt new --program` MUST contain at
+least one non-empty member name; an empty filter is a public usage refusal.
 
 #### Scenario: Headless creation
 
@@ -48,12 +58,13 @@ MUST be reported as already gone.
 
 #### Scenario: Yes refuses a failed sandbox pull
 
-- **WHEN** `thegn wt rm <path> --yes` cannot pull commits from its provider sandbox
+- **WHEN** `thegn wt rm <path> --yes` cannot pull commits or synced files from its provider sandbox
 - **THEN** the sandbox and worktree row remain, and the error names `--discard-sandbox`
 
 #### Scenario: Explicitly discard a sandbox
 
-- **WHEN** `thegn wt rm <path> --yes --discard-sandbox` cannot pull commits or finds uncommitted changes
+- **WHEN** `thegn wt rm <path> --yes --discard-sandbox` cannot pull commits or synced files
+  from a proven-present sandbox, or finds uncommitted changes
 - **THEN** the sandbox is destroyed and the warning says that unpulled work is lost
 
 #### Scenario: Already missing sandbox
@@ -83,6 +94,32 @@ MUST be reported as already gone.
 
 - **WHEN** `wt rm` is given a target matching no known worktree or branch
 - **THEN** it lists candidates and exits with code 3
+
+#### Scenario: Local short-name match skips remote reads
+
+- **WHEN** `wt rm fix-one` matches a local worktree on `<branch_prefix>fix-one`
+- **THEN** it resolves that local worktree without reading any remote row's
+  live branch, so an unreachable host cannot stall the removal
+
+#### Scenario: Offline force retains exact remote precedence
+
+- **WHEN** `wt rm fix-one --force` or `wt rm fix-one --yes --discard-sandbox`
+  sees a local `tg/fix-one` row and an offline remote row recorded as `fix-one`
+- **THEN** it resolves the recorded remote exact match before the local short
+  match without reading the remote branch live
+
+#### Scenario: Empty program repo filter is refused
+
+- **WHEN** `thegn wt new feature --program example-program --repos ""` or
+  `--repos ,` runs
+- **THEN** it exits non-zero with `--repos needs at least one member name`
+  before looking up the program or probing member repositories
+
+#### Scenario: Unknown remote branch is not reported as torn down early
+
+- **WHEN** `wt rm <remote path> --delete-branch` cannot learn the row's branch
+- **THEN** it warns that the branch will be kept for the matched checkout path
+  before confirming, and leaves sandbox outcome reporting to the lifecycle
 
 ### Requirement: Worktree creation filing retries locks against the registered identity
 
@@ -128,6 +165,37 @@ cannot drift.
 - **THEN** its output is byte-identical to `thegn wt list` and no deprecation
   breaks the invocation
 
+### Requirement: Diff defaults resolve the repository's current default ref
+
+When `thegn wt diff` or the in-app diff viewer chooses a default base, it SHALL
+preserve the fully qualified ref selected from `origin/HEAD` or the local
+`main`/`master` fallback through merge-base resolution. It MUST NOT reduce the
+selected ref to an ambiguous short name that Git could resolve to a same-named
+tag. When a local branch is absent or strictly behind its origin-tracking ref,
+the remote-tracking ref SHALL be used as the default base.
+
+#### Scenario: A same-named tag cannot shadow the default branch
+
+- **WHEN** the selected local default branch is newer than a tag with the same
+  short name
+- **THEN** CLI and in-app diffs use the selected branch ref's merge-base
+
+### Requirement: Recent repo counts are non-negative and rows are complete
+
+`thegn repo recent [count]` and the hidden legacy spelling `thegn recent
+[count]` SHALL accept only non-negative counts. The command MUST return an
+error if any database row cannot be read instead of silently omitting it.
+
+#### Scenario: Negative recent count is rejected
+
+- **WHEN** the user runs `thegn repo recent -- -1` or `thegn recent -- -1`
+- **THEN** clap rejects the count and the command does not list every repo
+
+#### Scenario: Recent row errors are returned
+
+- **WHEN** reading a selected recent-repo row fails
+- **THEN** the command exits with an error rather than returning a partial list
+
 ### Requirement: List-shaped read commands emit machine-readable JSON
 
 thegn SHALL accept `--json` on every list-shaped read surface (`wt
@@ -136,6 +204,18 @@ list`, `disk`) and
 emit a single compact JSON document on stdout with no ANSI sequences. The CLI
 SHALL honor a documented exit-code contract: 0 success, 1 error, 2
 transient/retryable, 3 target not found.
+
+Human-readable output from `thegn automations runs` and `thegn autopilot status`
+SHALL neutralize terminal control characters in provider- or tracker-sourced
+fields before displaying them. Their `--json` output SHALL preserve the
+machine-readable field values without applying display escaping.
+
+#### Scenario: Untrusted human output cannot control the terminal
+
+- **WHEN** an automation run or autopilot issue field contains terminal control
+  characters
+- **THEN** human output displays escaped, inert text without executing controls
+- **AND** JSON output retains the original field value
 
 #### Scenario: JSON is parseable
 
@@ -248,6 +328,14 @@ MUST list candidates and exit 3.
 - **WHEN** the compositor hydrates against a DB lacking the `intents` table
 - **THEN** hydration proceeds normally with no intents consumed
 
+#### Scenario: Unreadable mailbox rows remain available for recovery
+
+- **WHEN** the compositor claims intents of one kind and the mailbox contains
+  both readable and unreadable rows
+- **THEN** readable intents are returned in FIFO order and deleted in the same
+  transaction, while unreadable rows remain in the mailbox for a later binary
+  that can decode them
+
 ### Requirement: Machine-readable output goes through one emitter
 
 `--json` output SHALL be printed through `cmd::emit_json` (one compact document per invocation); files that print JSON any other way are pinned in `test/json-emit-ratchet.txt` (shrink-only) until routed through it or through a deliberate pretty emitter.
@@ -271,6 +359,26 @@ without deleting the successfully-created worktree.
   yet approved
 - **THEN** the worktree remains created, init does not run, and the CLI reports
   the pending trust action
+
+### Requirement: Local API calls verify and identify the daemon instance
+
+`thegn api call` SHALL reject a local daemon whose reported release channel
+differs from the CLI's resolved channel. It SHALL preserve the capability's
+raw JSON result by default. With `--json`, when the daemon reports its local
+scope identity, the reply SHALL include the daemon's channel and opaque
+state-scope identity alongside the capability result.
+
+#### Scenario: The CLI reaches a daemon from another channel
+
+- **WHEN** a dev CLI resolves a local control socket served by a stable daemon
+- **THEN** the CLI reports the channel mismatch and does not call the capability
+
+#### Scenario: A local API call reports its instance
+
+- **WHEN** `thegn api call sessions.list --json` succeeds against a daemon
+  with a scope identity
+- **THEN** its JSON object includes `instance.channel`,
+  `instance.state_scope` and `result`
 
 ### Requirement: Agent orchestration is drivable from the CLI
 
@@ -298,6 +406,17 @@ omitting `--account` SHALL preserve the legacy id-only identity.
 Generic `issues.comment` and `issues.update` API calls SHALL accept `account`
 and `repo` in `--params`; both values SHALL be routed as query parameters on
 the write request and applied by the issue handler.
+
+When a Linear `issues.update` operation fails with a GraphQL error, the control
+API SHALL return a safe diagnostic category derived from up to three tracker
+messages, each inspected only up to 256 characters. The control API SHALL NOT
+include raw provider text in the diagnostic.
+
+#### Scenario: Linear update rejection explains the tracker refusal
+
+- **WHEN** Linear rejects an `issues.update` mutation with a GraphQL error
+- **THEN** the control API error includes a safe reason for the refusal
+- **AND** sensitive and arbitrary provider text is not returned
 
 #### Scenario: Account-qualified worktree creation
 
@@ -338,8 +457,17 @@ the write request and applied by the issue handler.
 #### Scenario: Invalid open state returns an error
 
 - **WHEN** session open cannot resolve its required worktree, agent stage, or
-  prompt state
-- **THEN** the command returns a named error instead of panicking
+  prompt state, or a brief file has an invalid binding or placeholder
+- **THEN** the command returns an actionable error naming `--vars` or the brief
+  path and reason, without echoing binding values or unvalidated placeholder
+  text, instead of panicking
+
+#### Scenario: Dispatch-only flags require an issue
+
+- **WHEN** `thegn session open` uses `--parent`, `--parent-artifact` or
+  `--chunk` without `--issue`
+- **THEN** the command refuses before connecting because a plain open cannot
+  record those dispatch fields or enforce chunk scope
 
 #### Scenario: The roster is scriptable
 
@@ -353,12 +481,36 @@ the write request and applied by the issue handler.
 - **THEN** at most three issues with the requested status are emitted,
   machine-readable
 
+#### Scenario: An invalid explicit issue status is refused
+
+- **WHEN** `thegn issue list --status in-progress` runs with a configured
+  tracker
+- **THEN** the command exits non-zero and reports that the status is unknown
+  together with the supported status names
+
+#### Scenario: A blank explicit issue status is refused
+
+- **WHEN** `thegn issue list --status ', ,'` runs with a configured tracker
+- **THEN** the command exits non-zero and asks for at least one supported status
+  instead of listing every issue
+
 #### Scenario: A duplicate tracked open is refused before any session exists
 
 - **WHEN** `thegn session open --track <issue>` or `thegn agent run --track
 <issue>` names an issue that already has an active dispatch row
-- **THEN** the command refuses before the session is opened, so no worker is
-  launched only to be killed by the post-open tracking admission
+- **THEN** the command refuses before the session is opened, names the active
+  dispatch row id, names `thegn dispatch reap --apply` for a vanished worker,
+  and launches no worker
+- **AND** when reap cannot safely close that row, it names the row-specific
+  `thegn dispatch set-status <id> abandoned --why 'worker session is gone'`
+  recovery command for an operator who has confirmed the session is gone
+
+#### Scenario: A late tracking refusal reports cleanup outcome
+
+- **WHEN** an active row is admitted after the pre-open check but before the
+  newly opened session is tracked
+- **THEN** the command reports the refusal and whether cleanup killed the new
+  session; if cleanup fails, it names the session that may remain untracked
 
 #### Scenario: A tracked wait closes its row at the observed exit
 
@@ -366,6 +518,16 @@ the write request and applied by the issue handler.
 - **THEN** the row the run opened is closed `done` on exit 0 and `failed`
   otherwise, fenced on the run that opened it so a republished session or a
   supervisor verdict is never overwritten, and a timeout leaves the row running
+
+#### Scenario: A pane that refused to start is a failed run
+
+- **WHEN** `thegn agent run --wait` observes its session exit and the last
+  output line, apart from ssh's `Connection to … closed.` notices, is the SSH
+  pane's `thegn: refusing to start this ssh pane` refusal
+- **THEN** the run is reported as failed even if the transport reported exit 0
+  or no code: the exit code is 125 (or the non-zero code that did arrive), the
+  process exits 1, a tracked row closes `failed`, and `--json` adds
+  `"error": "pane_refused"` with the refusal line in `message`
 
 ### Requirement: The roster is writable from the CLI, pipeline columns included
 
@@ -456,6 +618,29 @@ row it left `failed`.
 - **THEN** the verb exits non-zero naming the stage, opens no session, and
   leaves no running row
 
+### Requirement: Dispatch reports expose a leading verdict consistently
+
+Stored dispatch reports SHALL derive their verdict from the first non-empty
+line's leading token. The optional `verdict` label SHALL be followed, with
+optional whitespace and Markdown emphasis, by a colon or dash. Markdown
+emphasis around the verdict token SHALL also be ignored. The
+recognized verdict tokens SHALL be `pass`, `passed`, `approved`, `done`,
+`complete`, `revise`, `fail`, `failed` and `blocked`, case-insensitively. Plain
+prose beginning `Verdict passed ...` SHALL NOT be treated as a labeled verdict.
+`dispatch verify` and `dispatch list` SHALL use this parsed verdict for stored
+reports.
+
+#### Scenario: A Markdown or dashed PASS is parsed
+
+- **WHEN** a report begins with `PASSED`, `**PASS**`, `Verdict - PASS` or
+  `**Verdict:** PASS`
+- **THEN** its verdict is `pass`
+
+#### Scenario: Verdict prose is not a verdict label
+
+- **WHEN** a report begins with `Verdict passed to the Lead for review`
+- **THEN** its verdict is `none`
+
 ### Requirement: The roster's done outcome is gated at the CLI
 
 `thegn dispatch set-status <id> done` SHALL verify the row's artifact through
@@ -485,6 +670,29 @@ it; a missing trusted attestation SHALL name that requirement.
 - **THEN** `set-status done` is not gated and behaves exactly as it did before
   this change
 
+#### Scenario: Reap does not auto-close a row the done gate would refuse
+
+- **WHEN** `dispatch reap --apply` (or the daemon's periodic reaper) plans a
+  row whose artifact, report, and trusted attestation all look complete, but
+  the row's typed dispatch kind refuses a gated close or its report is bound to
+  an older or changed artifact commit
+- **THEN** neither path closes the row `done`; the CLI reports `needs_decision`
+  for a refusal and `unknown` when the kind or binding cannot be read, while
+  the daemon leaves those verdicts untouched
+
+### Requirement: Dispatch put and row identity reject ambiguous input
+
+`thegn dispatch put` SHALL refuse `--force-reason` when no `--chunk` is given,
+since only a chunk put has a gate to override. The dispatch identity path used
+by `put` and `claim` SHALL reject a canonical worktree root that cannot be
+represented as UTF-8 before storing it. Other roster writers are outside this
+requirement.
+
+#### Scenario: A put without a chunk refuses a force reason
+
+- **WHEN** `dispatch put` is given `--force-reason` without `--chunk`
+- **THEN** it exits non-zero naming the flag and writes no row
+
 ### Requirement: Dispatch verification is a read-only CLI verb
 
 `thegn dispatch verify <id>` SHALL report the run-completion verdict for one
@@ -508,6 +716,28 @@ require a current trusted pipeline gate attestation; worker-authored PASS and
   trusted attestation
 - **THEN** the verdict is not-ok with a trusted-gate refusal, and the row is
   unchanged
+
+### Requirement: Merge admission gives actionable pipeline guidance
+
+When merge admission refuses a worktree because of its newest pipeline row,
+the refusal SHALL suggest running `dispatch gate` only when the row is
+finished and a trusted gate attestation can resolve the refusal. For unfinished
+or unrecognized rows, it SHALL direct the operator to finish or reconcile the
+row with `dispatch verify` and an allowed `dispatch set-status` transition.
+
+#### Scenario: An unfinished row does not suggest running its gate
+
+- **WHEN** merge admission is refused because the newest pipeline row is
+  unfinished
+- **THEN** the refusal directs the operator to finish or reconcile the row and
+  does not suggest `dispatch gate`
+
+#### Scenario: An unrecognized row does not suggest running its gate
+
+- **WHEN** merge admission is refused because the newest pipeline row has an
+  unrecognized status
+- **THEN** the refusal directs the operator to finish or reconcile the row and
+  does not suggest `dispatch gate`
 
 ### Requirement: Dispatch wait blocks on live workers
 
@@ -587,6 +817,14 @@ completion directory, for installs no packager owns.
 - **THEN** a single arch-independent completions asset is attached, covering
   both command names, rather than a copy inside each per-target archive
 
+#### Scenario: Doctor's repair command preserves the destination path
+
+- **WHEN** `thegn doctor` reports a stale or absent Fish completion beneath an
+  `XDG_CONFIG_HOME` containing consecutive backslashes
+- **THEN** its repair command redirects to that exact destination under Fish
+  quoting rules, and a non-UTF-8 destination is reported for manual repair
+  without substituting replacement characters into a command
+
 ### Requirement: A completion request is bounded and never mutates state
 
 Serving a completion is a process launch on a keypress. The completion path
@@ -609,8 +847,11 @@ A completion request:
 - MUST evaluate value sources lazily and independently — a request that needs
   only command structure reads neither the database nor the configuration;
 - SHALL be bounded by a deadline (configurable, defaulting to a fraction of a
-  second) checked between sources; on expiry it emits what it has gathered and
-  stops.
+  second) checked between sources and during database query execution and row
+  scanning; on expiry it emits what it has gathered and stops. Database
+  sources SHALL apply the candidate cap after value-prefix filtering,
+  sanitization, alias expansion and de-duplication; descriptions are metadata,
+  not selectable values.
 
 #### Scenario: Completing on a machine that has never run thegn
 
@@ -637,6 +878,19 @@ A completion request:
   `--profile <name>`
 - **THEN** the candidates come from that profile's state, not the default
   profile's
+
+#### Scenario: A half-typed profile name is not a profile
+
+- **WHEN** a completion is requested with the cursor on the value of
+  `--profile` (for example `thegn --profile wo<TAB>`)
+- **THEN** the partial word is not treated as the selected profile, and no
+  profile directory is created for it
+
+#### Scenario: A positional after the command terminator is not a profile
+
+- **WHEN** a completion request has its cursor on `--` and a later positional
+  word looks like `--profile=work`
+- **THEN** the positional word is not treated as a profile selector
 
 ### Requirement: Completion value sources are implemented or reserved
 
@@ -678,6 +932,20 @@ rather than merely render badly.
 - **THEN** the completions section reports the number of value sources served
   and lists each reserved kind with the reason it is not served
 
+#### Scenario: `--profile` completes profiles that exist only on disk
+
+- **WHEN** a completion is requested for `--profile` and a profile root exists
+  under `<base>/profiles/<name>` with no `[profiles.<name>]` config table
+- **THEN** `<name>` is offered, merged with the configured profile tables, from
+  a bounded read-only directory listing that creates nothing
+
+#### Scenario: Unset config tables still complete as keys
+
+- **WHEN** a completion is requested for a config key and the config leaves an
+  empty-by-default top-level key such as `profile_order` unset
+- **THEN** that top-level key is still offered, and no map entry whose name
+  contains `.` is offered as an ambiguous dotted path
+
 ### Requirement: Completion freshness is diagnosable
 
 `thegn doctor` SHALL report, per shell and per installed command name, where
@@ -708,6 +976,17 @@ never treated as a doctor failure.
 - **WHEN** `thegn doctor` runs on a machine with no completion files anywhere
 - **THEN** every entry is reported `absent` with its fix command and the command
   exits 0
+
+#### Scenario: An absent zsh entry names a directory zsh will load
+
+- **WHEN** `thegn doctor` reports a zsh entry `absent`
+- **THEN** its fix creates the destination directory and writes to `~/.zfunc`,
+  the directory the CLI guide gives hand-installers
+- **AND** it prints the shell-quoted `fpath=(… $fpath)` setup separately from
+  the install command, to add before `compinit` because no user-writable
+  directory is on zsh's default `fpath`
+- **AND** an existing completion in an earlier search location keeps lookup
+  priority over a later `~/.zfunc` copy
 
 ### Requirement: Doctor explains active-network classification
 
@@ -787,3 +1066,20 @@ and preserve its exit status.
 - **WHEN** an unknown instance is selected or its binary is unavailable
 - **THEN** the CLI exits with status 3 and reports known instance names or an
   installation hint
+
+### Requirement: Worktree listing uses the configured Git read backend
+
+`wt list` SHALL read status and default-branch-relative ahead/behind metadata
+through the configured Git read backend. With the native `gix` backend, it
+MUST NOT start a separate Git process for each local worktree. The command
+SHALL resolve the default branch once per repository, enumerate Git worktrees
+once per repository, and reuse that listing for display and gone-folder
+reconciliation. It MUST preserve uncapped dirty and divergence counts,
+including for detached HEADs, and MUST NOT probe remote registry rows or
+enumerate repository roots sourced only from remote rows as local checkouts.
+
+#### Scenario: Listing many worktrees
+
+- **WHEN** `thegn wt list` reads a repository with many registered local worktrees
+- **THEN** it reuses the repository's worktree listing and obtains each row's
+  status metadata through the configured Git backend

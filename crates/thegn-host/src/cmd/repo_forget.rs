@@ -19,7 +19,16 @@ use thegn_core::models::WorkspaceRow;
 use thegn_core::store::WorkspaceStore;
 use thegn_core::{outln, repo};
 
-use crate::handlers::sidebar_persist::SIDEBAR_SCOPE;
+use thegn_ui_core::prefs::{ClientPrefs, PrefsStore, SidebarPrefs};
+
+use crate::client_prefs::FileStore;
+
+/// The workspace-state `ui_state` scope the sidebar's `pin:` / `collapse:` rows
+/// lived in before they moved into the client preferences. Nothing writes it
+/// any more, but a database that predates the move (or a copy of one) still
+/// carries those rows, so forgetting a workspace clears them too. The live
+/// sidebar state is in the client preferences ([`forget_sidebar_prefs`]).
+const LEGACY_SIDEBAR_SCOPE: &str = "sidebar";
 
 /// Parsed `repo forget` arguments.
 #[derive(Debug, Clone, Default)]
@@ -251,6 +260,16 @@ pub fn forget(db: &Db, args: &ForgetArgs, env: &ForgetEnv<'_>) -> Result<ForgetR
     if let Some(reason) = (env.running)() {
         bail!(refusal(&reason));
     }
+    // The sidebar's pins and collapse state live in this instance's client
+    // preferences, not in the database. An unreadable document is refused up
+    // front: clearing it would overwrite what a hand edit might still recover.
+    let prefs_store = FileStore::in_dir(env.state_dir.to_path_buf());
+    let mut prefs: Option<ClientPrefs> = prefs_store.load().map_err(|error| {
+        anyhow::anyhow!(
+            "client preferences at {} are unreadable ({error}); fix or move them aside and retry. Nothing was changed.",
+            prefs_store.path().display()
+        )
+    })?;
     let rows = db.workspaces()?;
     let worktrees = db.worktrees()?;
     let forget_paths = resolve_selection(&rows, args)?;
@@ -260,11 +279,16 @@ pub fn forget(db: &Db, args: &ForgetArgs, env: &ForgetEnv<'_>) -> Result<ForgetR
     for row in &rows {
         if forget_paths.contains(&row.repo_path) {
             let slug = db.forget_slug(&row.repo_path)?;
-            let counts = db.workspace_forget_counts(&ForgetWorkspace {
+            let mut counts = db.workspace_forget_counts(&ForgetWorkspace {
                 repo_path: &row.repo_path,
                 slug: slug.as_deref(),
-                sidebar_scope: SIDEBAR_SCOPE,
+                sidebar_scope: LEGACY_SIDEBAR_SCOPE,
             })?;
+            if let (Some(slug), Some(prefs)) = (slug.as_deref(), prefs.as_ref()) {
+                let (pins, collapse_keys) = sidebar_prefs_counts(&prefs.sidebar, slug);
+                counts.pins += pins;
+                counts.collapse_keys += collapse_keys;
+            }
             forgotten.push(ForgottenWorkspace {
                 repo_path: row.repo_path.clone(),
                 name: row.name.clone(),
@@ -323,7 +347,7 @@ pub fn forget(db: &Db, args: &ForgetArgs, env: &ForgetEnv<'_>) -> Result<ForgetR
             .forget_workspace_offline(&ForgetWorkspace {
                 repo_path: &entry.repo_path,
                 slug: entry.slug.as_deref(),
-                sidebar_scope: SIDEBAR_SCOPE,
+                sidebar_scope: LEGACY_SIDEBAR_SCOPE,
             })
             .with_context(|| {
                 format!(
@@ -331,6 +355,19 @@ pub fn forget(db: &Db, args: &ForgetArgs, env: &ForgetEnv<'_>) -> Result<ForgetR
                     entry.repo_path
                 )
             })?;
+        if let (Some(slug), Some(prefs)) = (entry.slug.as_deref(), prefs.as_mut()) {
+            let (pins, collapse_keys) = forget_sidebar_prefs(&mut prefs.sidebar, slug);
+            entry.counts.pins += pins;
+            entry.counts.collapse_keys += collapse_keys;
+        }
+    }
+    if let Some(prefs) = prefs.as_ref() {
+        prefs_store.save(prefs).with_context(|| {
+            format!(
+                "the workspaces were forgotten but their sidebar state in {} could not be cleared; restore from {backup_text} to undo",
+                prefs_store.path().display()
+            )
+        })?;
     }
     report.applied = true;
     Ok(report)
@@ -373,6 +410,24 @@ fn resolve_selection(rows: &[WorkspaceRow], args: &ForgetArgs) -> Result<Vec<Str
     }
 }
 
+/// How many sidebar `pin:` and `collapse:` entries a workspace's slug owns in
+/// the client preferences (the slug itself and everything under `slug/`).
+fn sidebar_prefs_counts(sidebar: &SidebarPrefs, slug: &str) -> (usize, usize) {
+    let mut cleared = sidebar.clone();
+    forget_sidebar_prefs(&mut cleared, slug)
+}
+
+/// Drop a forgotten workspace's pin and collapse entries from the sidebar
+/// preferences, segment-anchored (`app` takes `app/feat`, never `app-v2`), and
+/// report how many of each went.
+fn forget_sidebar_prefs(sidebar: &mut SidebarPrefs, slug: &str) -> (usize, usize) {
+    let (pins, collapsed) = (sidebar.pins.len(), sidebar.collapsed.len());
+    sidebar.clear_segment("pin", slug);
+    sidebar.clear_segment("collapse", slug);
+    sidebar.clear_segment("finished_cleared", slug);
+    (pins - sidebar.pins.len(), collapsed - sidebar.collapsed.len())
+}
+
 /// Resolve an argument to a REGISTERED workspace path: the exact registered
 /// path; else, for an existing directory, its repo root (as `thegn open`
 /// resolves it) or its canonical path; else the registered workspace that
@@ -389,13 +444,15 @@ fn resolve_registered(rows: &[WorkspaceRow], arg: &str) -> Result<String> {
         return Ok(found);
     }
     let mut candidates = vec![given.clone()];
-    if given.is_dir() {
-        if let Some(root) = repo::main_worktree(&given).or_else(|| repo::toplevel(&given)) {
-            candidates.push(root);
-        }
-        if let Ok(canonical) = std::fs::canonicalize(&given) {
-            candidates.push(canonical);
-        }
+    if given.is_dir()
+        && let Some(root) = repo::main_worktree(&given).or_else(|| repo::toplevel(&given))
+    {
+        candidates.push(root);
+    }
+    if given.is_dir()
+        && let Ok(canonical) = std::fs::canonicalize(&given)
+    {
+        candidates.push(canonical);
     }
     for candidate in &candidates {
         if let Some(found) = registered(candidate.as_path()) {
@@ -404,7 +461,7 @@ fn resolve_registered(rows: &[WorkspaceRow], arg: &str) -> Result<String> {
     }
     if given.is_absolute()
         && given.is_dir()
-        && let Ok(resolved_given) = std::fs::canonicalize(&given).map_err(|error| {
+        && let Ok(candidate) = std::fs::canonicalize(&given).map_err(|error| {
             tracing::debug!(
                 path = %given.display(),
                 %error,
@@ -416,8 +473,7 @@ fn resolve_registered(rows: &[WorkspaceRow], arg: &str) -> Result<String> {
         let containing = rows
             .iter()
             .filter(|row| {
-                std::fs::canonicalize(&row.repo_path)
-                    .is_ok_and(|root| resolved_given.starts_with(root))
+                std::fs::canonicalize(&row.repo_path).is_ok_and(|root| candidate.starts_with(root))
             })
             .max_by_key(|row| row.repo_path.len());
         if let Some(row) = containing {

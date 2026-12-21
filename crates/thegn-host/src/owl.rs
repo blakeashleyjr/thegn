@@ -1,6 +1,6 @@
 //! The loading-splash owl mascot: a perched great-horned sentinel, hand-
 //! authored as an indexed-palette pixel sprite and rendered with the same
-//! half-block mosaic trick as [`crate::mascot`] — each cell is a `▀` whose fg
+//! half-block mosaic trick as `crate::mascot` — each cell is a `▀` whose fg
 //! is the upper pixel and bg the lower pixel. Colors go on the wire as
 //! `Tok::Rgb` and quantize at the usual seg color layer; ASCII terminals
 //! never reach this (the splash falls back to its text variant first).

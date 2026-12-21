@@ -18,7 +18,7 @@ use anyhow::{Result, anyhow, bail};
 use base64::Engine as _;
 use thegn_core::managed_ssh::AuthorizedKeyRecord;
 
-use super::{RotationRemote, public_path, rotate_scope};
+use super::{RotationRemote, ScopeOutcome, public_path, rotate_scope};
 
 const INSTANCES: [&str; 2] = ["alpha", "beta"];
 const PRIVATE_PREFIX: &str = "fake-private ";
@@ -63,11 +63,22 @@ const ORPHAN_PAIR_PHASES: [&str; 3] = [
     "recovery-completed-forward",
 ];
 
+const SCOPE_RACE_ROLE: &str = "THEGN_TEST_MANAGED_SSH_SCOPE_RACE_ROLE";
+const SCOPE_RACE_LOCK_DIR: &str = "THEGN_TEST_MANAGED_SSH_SCOPE_RACE_LOCK_DIR";
+const SCOPE_RACE_KEY: &str = "THEGN_TEST_MANAGED_SSH_SCOPE_RACE_KEY";
+const SCOPE_RACE_HOMES: &str = "THEGN_TEST_MANAGED_SSH_SCOPE_RACE_HOMES";
+const SCOPE_RACE_GATE: &str = "THEGN_TEST_MANAGED_SSH_SCOPE_RACE_GATE";
+const SCOPE_RACE_OUT: &str = "THEGN_TEST_MANAGED_SSH_SCOPE_RACE_OUT";
+const SCOPE_RACE_CHILD: &str =
+    "managed_ssh_rotation::fault_tests::scope_recovery_race_subprocess_child";
+
 #[derive(Clone, Copy, Debug)]
 enum Fault {
     None,
     /// Stop the process at the nth phase boundary (1-based).
     CrashAtPhase(usize),
+    /// Fail to construct the auxiliary recovery transport.
+    FailAuxiliaryRecoveryConnect,
     /// Fail the nth remote command (1-based) before it runs.
     FailBeforeRun(usize),
     /// Run the nth remote command, then lose its success response.
@@ -120,8 +131,17 @@ impl RotationRemote for FakeRemote {
         record: &AuthorizedKeyRecord,
         key: &Path,
         _public: &str,
-        _label: &str,
+        label: &str,
     ) -> Result<FakeTransport> {
+        if matches!(self.fault, Fault::FailAuxiliaryRecoveryConnect)
+            && label == "recovery provider"
+            && key
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.contains(".next-"))
+        {
+            bail!("injected auxiliary recovery transport construction failure");
+        }
         Ok(FakeTransport {
             home: self.homes.join(&record.instance),
             identity: key.to_path_buf(),
@@ -333,7 +353,7 @@ fn recovery_pending() -> bool {
 }
 
 enum Run {
-    Completed(Result<()>),
+    Completed(Result<ScopeOutcome>),
     Crashed,
 }
 
@@ -348,6 +368,121 @@ fn run_rotation(remote: &FakeRemote, key_path: &Path) -> Run {
         Err(payload) if payload.is::<SimulatedCrash>() => Run::Crashed,
         Err(payload) => std::panic::resume_unwind(payload),
     }
+}
+
+/// Child entry for two independent rotate invocations contending while a
+/// recovery plan is pending in their shared custody ledger.
+#[test]
+fn scope_recovery_race_subprocess_child() {
+    let Ok(role) = std::env::var(SCOPE_RACE_ROLE) else {
+        return;
+    };
+    assert!(matches!(role.as_str(), "recovery" | "rotation"));
+    let lock_dir = PathBuf::from(std::env::var_os(SCOPE_RACE_LOCK_DIR).unwrap());
+    let key_path = PathBuf::from(std::env::var_os(SCOPE_RACE_KEY).unwrap());
+    let homes = PathBuf::from(std::env::var_os(SCOPE_RACE_HOMES).unwrap());
+    let gate = std::fs::File::open(std::env::var_os(SCOPE_RACE_GATE).unwrap()).unwrap();
+    gate.lock_shared().unwrap();
+    gate.unlock().unwrap();
+
+    let report = match super::acquire_scope_lease_in(&lock_dir, &key_path) {
+        Ok(lease) => {
+            let records = ledger();
+            let remote = FakeRemote::new(&homes, Fault::None, 200);
+            let outcome = rotate_scope(&remote, &key_path, &records).unwrap();
+            drop(lease);
+            format!("{role}:progressed:{outcome:?}")
+        }
+        Err(error) if error.downcast_ref::<super::RotationLeaseHeld>().is_some() => {
+            format!("{role}:lease-held")
+        }
+        Err(error) => panic!("could not acquire shared rotation lease: {error:#}"),
+    };
+    std::fs::write(std::env::var_os(SCOPE_RACE_OUT).unwrap(), report).unwrap();
+}
+
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test waits for its own child test processes to report the scope race"
+)]
+fn two_processes_contending_during_pending_recovery_have_one_scope_winner() {
+    let Some(fixture) = fixture() else {
+        return;
+    };
+    let crashing = FakeRemote::new(&fixture.homes, Fault::CrashAtPhase(1), 1);
+    assert!(matches!(
+        run_rotation(&crashing, &fixture.key_path),
+        Run::Crashed
+    ));
+    assert!(
+        recovery_pending(),
+        "the race starts with durable recovery state"
+    );
+
+    let lock_dir = thegn_core::managed_ssh::dir().with_file_name("rotation-leases");
+    let gate_path = fixture._state.root().join("scope-race-gate");
+    let gate = std::fs::File::create(&gate_path).unwrap();
+    gate.lock().unwrap();
+    let roles = ["recovery", "rotation"];
+    let children = roles.map(|role| {
+        let output = fixture._state.root().join(format!("scope-race-{role}"));
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", SCOPE_RACE_CHILD, "--nocapture"])
+            .env(SCOPE_RACE_ROLE, role)
+            .env(SCOPE_RACE_LOCK_DIR, &lock_dir)
+            .env(SCOPE_RACE_KEY, &fixture.key_path)
+            .env(SCOPE_RACE_HOMES, &fixture.homes)
+            .env(SCOPE_RACE_GATE, &gate_path)
+            .env(SCOPE_RACE_OUT, &output)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        (role, output, command.spawn().unwrap())
+    });
+    gate.unlock().unwrap();
+
+    let reports = children.map(|(role, output_path, child)| {
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "scope race child {role} failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        std::fs::read_to_string(output_path).unwrap()
+    });
+    assert_eq!(
+        reports
+            .iter()
+            .filter(|report| report.contains(":progressed:"))
+            .count(),
+        1,
+        "only one process can progress while the scope lease is held: {reports:?}"
+    );
+    assert_eq!(
+        reports
+            .iter()
+            .filter(|report| report.ends_with(":lease-held"))
+            .count(),
+        1,
+        "the competing process must be refused before recovery or rotation: {reports:?}"
+    );
+    assert!(
+        reports
+            .iter()
+            .any(|report| report.ends_with(":progressed:Recovered")),
+        "the winner must settle pending recovery without beginning a new rotation: {reports:?}"
+    );
+    assert!(
+        !recovery_pending(),
+        "the winning recovery must settle the ledger"
+    );
+    let (_, leftovers) = assert_consistent(&fixture, "two-process recovery/rotation race");
+    assert!(
+        leftovers.is_empty(),
+        "settled recovery leaves no auxiliary key pair: {leftovers:?}"
+    );
 }
 
 /// Re-run until no recovery state remains, as repeated `rotate` calls would.
@@ -503,7 +638,7 @@ fn uninterrupted_rotation_retires_the_old_key_everywhere() {
     };
     let remote = FakeRemote::new(&fixture.homes, Fault::None, 1);
     match run_rotation(&remote, &fixture.key_path) {
-        Run::Completed(result) => result.unwrap(),
+        Run::Completed(result) => assert_eq!(result.unwrap(), ScopeOutcome::Rotated),
         Run::Crashed => unreachable!("no fault is armed"),
     }
     let (rotated, leftovers) = assert_consistent(&fixture, "uninterrupted");
@@ -515,6 +650,40 @@ fn uninterrupted_rotation_retires_the_old_key_everywhere() {
         6,
         "authorize, verify, retire per instance"
     );
+}
+
+#[test]
+fn a_pass_that_only_recovers_reports_recovered_not_rotated() {
+    let Some(fixture) = fixture() else {
+        return;
+    };
+    // Crash right after the recovery plan is recorded: the next pass rolls the
+    // scope back to the old key and must not claim a rotation happened.
+    let crashing = FakeRemote::new(&fixture.homes, Fault::CrashAtPhase(1), 1);
+    assert!(matches!(
+        run_rotation(&crashing, &fixture.key_path),
+        Run::Crashed
+    ));
+    let resume = FakeRemote::new(&fixture.homes, Fault::None, 50);
+    let outcome = match run_rotation(&resume, &fixture.key_path) {
+        Run::Completed(result) => result.unwrap(),
+        Run::Crashed => unreachable!("no fault is armed"),
+    };
+    let (rotated, _) = assert_consistent(&fixture, "recovery-only pass");
+    assert!(
+        !rotated,
+        "the interrupted rotation rolled back to the old key"
+    );
+    assert_eq!(outcome, ScopeOutcome::Recovered);
+
+    let again = FakeRemote::new(&fixture.homes, Fault::None, 100);
+    let outcome = match run_rotation(&again, &fixture.key_path) {
+        Run::Completed(result) => result.unwrap(),
+        Run::Crashed => unreachable!("no fault is armed"),
+    };
+    assert_eq!(outcome, ScopeOutcome::Rotated);
+    let (rotated, _) = assert_consistent(&fixture, "rotation after recovery");
+    assert!(rotated);
 }
 
 #[test]
@@ -661,7 +830,7 @@ fn a_remote_failure_at_every_step_rolls_back_to_exactly_one_authorized_key() {
             };
             let context = format!("{fault:?} during {operation}");
             let error = match result {
-                Ok(()) => panic!("{context}: an injected failure must surface"),
+                Ok(_) => panic!("{context}: an injected failure must surface"),
                 Err(error) => format!("{error:#}"),
             };
             assert!(
@@ -707,7 +876,7 @@ fn recovery_fails_closed_when_neither_key_can_prove_the_primary_is_authorized() 
     let resume = FakeRemote::new(&fixture.homes, Fault::None, 100);
     let error = match run_rotation(&resume, &fixture.key_path) {
         Run::Completed(Err(error)) => format!("{error:#}"),
-        Run::Completed(Ok(())) => panic!("recovery must not report success"),
+        Run::Completed(Ok(_)) => panic!("recovery must not report success"),
         Run::Crashed => unreachable!("no crash is armed"),
     };
     assert!(
@@ -718,4 +887,62 @@ fn recovery_fails_closed_when_neither_key_can_prove_the_primary_is_authorized() 
         recovery_pending(),
         "custody keeps the recovery plan when recovery cannot finish"
     );
+}
+
+#[test]
+fn recovery_restores_primary_private_half_stranded_by_interrupted_promotion() {
+    let Some(fixture) = fixture() else {
+        return;
+    };
+    // Stop after both rows have recorded retirement, before pair promotion.
+    let retirement_recorded = 1 + 5 * INSTANCES.len();
+    let remote = FakeRemote::new(&fixture.homes, Fault::CrashAtPhase(retirement_recorded), 1);
+    assert!(matches!(
+        run_rotation(&remote, &fixture.key_path),
+        Run::Crashed
+    ));
+    assert_eq!(remote.fired().as_deref(), Some("retirement-recorded"));
+    let backup = ledger()
+        .into_iter()
+        .find_map(|record| record.rotation_recovery?.backup_key_path)
+        .expect("rotation recovery records its backup path");
+
+    // Match a crash between promote_pair's private and public renames.
+    std::fs::rename(&fixture.key_path, &backup).unwrap();
+    assert!(!fixture.key_path.exists());
+    assert!(public_path(&fixture.key_path).exists());
+    assert!(!public_path(&backup).exists());
+
+    let resume = FakeRemote::new(&fixture.homes, Fault::None, 100);
+    match run_rotation(&resume, &fixture.key_path) {
+        Run::Completed(result) => result.unwrap(),
+        Run::Crashed => unreachable!("no fault is armed"),
+    };
+    let (_, leftovers) = assert_consistent(&fixture, "interrupted private-half promotion");
+    assert!(leftovers.is_empty(), "stray local key files {leftovers:?}");
+}
+
+#[test]
+fn recovery_probes_primary_when_auxiliary_transport_cannot_be_built() {
+    let Some(fixture) = fixture() else {
+        return;
+    };
+    let remote = FakeRemote::new(&fixture.homes, Fault::CrashAtPhase(10), 1);
+    assert!(matches!(
+        run_rotation(&remote, &fixture.key_path),
+        Run::Crashed
+    ));
+    assert_eq!(remote.fired().as_deref(), Some("retirement-recorded"));
+
+    let resume = FakeRemote::new(&fixture.homes, Fault::FailAuxiliaryRecoveryConnect, 100);
+    match run_rotation(&resume, &fixture.key_path) {
+        Run::Completed(result) => result.unwrap(),
+        Run::Crashed => unreachable!("no crash is armed"),
+    };
+    assert!(
+        resume.runs.get() > 0,
+        "the primary probe and recovery commands should run after auxiliary connect fails"
+    );
+    let (_, leftovers) = assert_consistent(&fixture, "auxiliary recovery connect failure");
+    assert!(leftovers.is_empty(), "stray local key files {leftovers:?}");
 }

@@ -127,7 +127,10 @@ pub(crate) fn on_thread_start() {
 }
 
 pub(crate) fn on_thread_stop() {
-    let enabled = crate::perf::enabled();
+    on_thread_stop_with_enabled(crate::perf::enabled());
+}
+
+fn on_thread_stop_with_enabled(enabled: bool) {
     if enabled {
         IS_WORKER.with(|is_worker| {
             if is_worker.get() {
@@ -140,11 +143,14 @@ pub(crate) fn on_thread_stop() {
 }
 
 pub(crate) fn on_thread_park() {
-    let enabled = crate::perf::enabled();
-    if enabled {
-        IS_WORKER.with(|is_worker| is_worker.set(true));
-        record_worker_park(true);
-    }
+    on_thread_park_with_enabled(crate::perf::enabled());
+}
+
+fn on_thread_park_with_enabled(enabled: bool) {
+    // Mark worker identity even while perf is off: a live re-enable must still
+    // attribute this worker's eventual stop correctly if it never parks again.
+    IS_WORKER.with(|is_worker| is_worker.set(true));
+    record_worker_park(enabled);
 }
 
 pub(crate) fn on_thread_unpark() {
@@ -207,10 +213,17 @@ pub(crate) fn report(interval_seconds: f64) {
 }
 
 fn census_sender(enabled: bool) -> Option<&'static mpsc::SyncSender<f64>> {
+    census_sender_in(enabled, &CENSUS_TX)
+}
+
+fn census_sender_in(
+    enabled: bool,
+    cell: &OnceLock<mpsc::SyncSender<f64>>,
+) -> Option<&mpsc::SyncSender<f64>> {
     if !enabled {
         return None;
     }
-    Some(CENSUS_TX.get_or_init(|| {
+    Some(cell.get_or_init(|| {
         let (sender, receiver) = mpsc::sync_channel::<f64>(1);
         let _worker = thegn_core::thread_name::spawn_named("thegn-perf-thr", move || {
             crate::platform::qos::set_self(crate::platform::qos::Qos::Background);
@@ -270,7 +283,7 @@ fn rank_thread_deltas(
         let wakes = voluntary
             .saturating_sub(old_voluntary)
             .saturating_add(nonvoluntary.saturating_sub(old_nonvoluntary));
-        let cpu_ticks = match (sample.utime_ticks, old.utime_ticks) {
+        let cpu_ticks = match (sample.cpu_ticks, old.cpu_ticks) {
             (Some(current), Some(previous)) => current.saturating_sub(previous),
             _ => 0,
         };
@@ -350,12 +363,12 @@ mod tests {
         let _counts = take_counts();
     }
 
-    fn sample(tid: u32, comm: &str, voluntary: u64, nonvoluntary: u64, utime: u64) -> ThreadSample {
+    fn sample(tid: u32, comm: &str, voluntary: u64, nonvoluntary: u64, cpu: u64) -> ThreadSample {
         let mut sample = ThreadSample {
             tid,
             voluntary: Some(voluntary),
             nonvoluntary: Some(nonvoluntary),
-            utime_ticks: Some(utime),
+            cpu_ticks: Some(cpu),
             ..ThreadSample::default()
         };
         sample.comm_len = comm.len() as u8;
@@ -399,13 +412,9 @@ mod tests {
 
     #[test]
     fn disabled_perf_does_not_start_the_census_worker() {
-        let _guard = TEST_GUARD
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        assert!(CENSUS_TX.get().is_none());
-        crate::perf::set_enabled(false);
-        report(1.0);
-        assert!(CENSUS_TX.get().is_none());
+        let isolated_cell = OnceLock::new();
+        assert!(census_sender_in(false, &isolated_cell).is_none());
+        assert!(isolated_cell.get().is_none());
     }
 
     #[test]
@@ -433,18 +442,41 @@ mod tests {
     }
 
     #[test]
-    fn callbacks_do_not_change_counts_when_perf_is_off() {
+    fn disabled_perf_callback_accounting_does_not_change_counts() {
         let _guard = TEST_GUARD
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         clear_counts();
-        crate::perf::set_enabled(false);
-        on_thread_start();
-        on_thread_stop();
-        on_thread_park();
-        on_thread_unpark();
+        record_blocking_thread_start(false);
+        record_worker_thread_stop(false);
+        record_blocking_thread_stop(false);
+        record_worker_park(false);
+        record_worker_unpark(false);
 
         assert_eq!(take_counts(), Counts::default());
+    }
+
+    #[test]
+    fn worker_parked_while_perf_off_stops_as_a_worker_after_live_enable() {
+        let _guard = TEST_GUARD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        clear_counts();
+        let (parked_tx, parked_rx) = std::sync::mpsc::channel();
+        let (enabled_tx, enabled_rx) = std::sync::mpsc::channel::<()>();
+        let worker = std::thread::spawn(move || {
+            on_thread_park_with_enabled(false);
+            parked_tx.send(()).expect("test waits for the park");
+            enabled_rx.recv().expect("test enables perf");
+            on_thread_stop_with_enabled(true);
+        });
+        parked_rx.recv().expect("worker parked");
+        enabled_tx.send(()).expect("worker waits for enable");
+        worker.join().expect("worker thread");
+
+        let counts = take_counts();
+        assert_eq!(counts.worker_thread_stops, 1);
+        assert_eq!(counts.blocking_thread_stops, 0);
     }
 
     #[test]

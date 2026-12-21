@@ -41,6 +41,16 @@ ASCII-only, non-colour terminal.
 - **WHEN** the popup is opened on a terminal narrower than the tightest grid
 - **THEN** a date, time and zone readout is shown instead of a broken grid
 
+#### Scenario: The popup's content grows or shrinks while open
+
+- **WHEN** navigation, a delivered month, or a weather change alters the
+  popup's content height (a six-week month, a day with more agenda rows)
+- **THEN** the popup's box height follows the new content, capped to what the
+  terminal can draw
+- **AND** when the full content stack fits within the available interior height,
+  the weather and world-clock blocks are visible and no blank rows are left
+  behind
+
 ### Requirement: Month navigation is immediate and never blocks
 
 The calendar SHALL support moving by day, week, month and year, jumping to
@@ -67,12 +77,51 @@ day-of-month when paging on to a month long enough for it.
 - **THEN** the selection is the 28th in the short month and the 31st in the next
   long one
 
+#### Scenario: Day navigation from the agenda onto an empty day
+
+- **WHEN** the agenda has focus and the user moves to a day with no events
+- **THEN** focus returns to the grid, so the up/down keys move by week instead
+  of walking an empty event list
+
 #### Scenario: Mouse navigation
 
 - **WHEN** the user clicks a day cell, a month chevron, or the today chip, or
   scrolls the wheel over the popup
 - **THEN** the selection, month, or both change accordingly, and the popup stays
   open
+- **AND** when the today chip is omitted or replaced by a month status, only
+  controls that are visibly painted remain clickable; the replacement status
+  and any truncated keycap area do not navigate
+
+#### Scenario: Clicking an agenda row
+
+- **WHEN** the user clicks a visible agenda row within the popup content
+- **THEN** that event becomes selected
+- **WHEN** the user clicks the popup's padding columns at the same height
+- **THEN** the agenda selection and focus remain unchanged
+
+### Requirement: Month request fences are bounded
+
+Calendar month request tracking SHALL retain only a bounded set of recent
+request fences. A request payload MAY update the calendar only while its
+request remains the latest one for that month; evicting an older fence MUST
+make its payload stale rather than allow it to overwrite newer data.
+
+#### Scenario: The user visits many months
+
+- **WHEN** the user navigates through more months than the request-fence limit
+- **THEN** tracking remains bounded and the latest request remains current
+
+#### Scenario: Clipped agenda stays unfocused
+
+- **WHEN** the popup viewport is filled by the month grid on a short terminal
+- **THEN** Enter and Tab keep focus on the grid, and no clipped agenda row can
+  open a link
+
+#### Scenario: Month status is not a navigation control
+
+- **WHEN** stale, incomplete or unavailable status text replaces the Today chip
+- **THEN** clicking the status text does not navigate to Today or change month
 
 ### Requirement: World clocks are configurable and timezone-accurate
 
@@ -98,10 +147,13 @@ validation and normalized to inheritance during tolerant loading, because the
 world-clock popup refreshes at minute resolution. Formatted output MUST be
 bounded and terminal-safe before it becomes a cell.
 
+Each clock reading's `day_delta` MUST be the signed difference in local
+calendar dates from home at the displayed instant, in the range `-2..=2`.
 When `show_date = true`, a row MUST show its local date as `YYYY-MM-DD` and
-MUST omit the redundant `+1d` / `-1d` marker. When `show_date = false`, the
-row MUST retain the weekday and existing conditional relative marker. These
-rules apply independently to each row, including the synthesized home row.
+MUST omit the redundant day marker. When `show_date = false`, the row MUST
+retain the weekday and show `format!("{d:+}d")` for every nonzero `day_delta`.
+These rules apply independently to each row, including the synthesized home
+row.
 
 #### Scenario: A zone on a sub-hour offset
 
@@ -126,7 +178,7 @@ rules apply independently to each row, including the synthesized home row.
   override, and a third sets `show_date = true`
 - **THEN** each row uses its own resolved policy; the date row shows
   `YYYY-MM-DD` without a relative marker, while rows with `show_date = false`
-  retain the weekday and conditional marker
+  retain the weekday and signed day marker when their dates differ
 
 #### Scenario: A seconds-bearing row format
 
@@ -134,6 +186,20 @@ rules apply independently to each row, including the synthesized home row.
   seconds
 - **THEN** strict validation reports the unsupported minute cadence, and a
   tolerant runtime load falls back to the inherited calendar time format
+
+### Requirement: Calendar feed diagnostics preserve quarantined event counts
+
+Calendar feed diagnostics SHALL count each event the parser quarantines even
+when the bounded diagnostic report has no room for its optional rejection
+reason. A retained rejection reason MUST be a breakdown of a quarantined event,
+not a separate diagnostic count.
+
+#### Scenario: A rejection reaches the diagnostic cap
+
+- **WHEN** a malformed feed fills all but one diagnostic slot before a validator
+  rejects an event
+- **THEN** the paired quarantine count uses the remaining slot and the optional
+  rejection reason may be omitted without increasing overflow
 
 ### Requirement: Events are read from configurable sources
 
@@ -143,25 +209,43 @@ a subscribed iCalendar URL, a CalDAV collection, and an external program.
 
 Sources are read-only: thegn MUST NOT modify a provider's data.
 
+For iCalendar events, `updated_at_ms` MUST use a successfully parsed
+`LAST-MODIFIED` value, including the Unix epoch value of zero, and MUST fall
+back to a successfully parsed `DTSTAMP` only when `LAST-MODIFIED` is absent or
+invalid. If neither timestamp parses, it MUST be zero.
+
+Embedded iCalendar `VTIMEZONE` observance offsets MUST accept signed `HHMM` and
+`HHMMSS` forms, preserving their exact offset in seconds when matching rules to
+the bundled timezone database.
+
 Each account MUST be independent — one account failing MUST NOT discard,
 overwrite, or delay another account's events — and every event MUST carry the
 identity of the account it came from, so events with the same provider-side
 identifier from different accounts do not collide.
 
-A refresh interval MUST be floored at a minimum regardless of configuration, so
-a misconfigured value cannot poll a provider in a tight loop.
+Automatic polling intervals MUST be floored at a minimum regardless of
+configuration, so a misconfigured value cannot poll a provider in a tight loop.
+The calendar popup's `r` manual refresh MUST bypass cache freshness and refetch
+accounts within the configured sync horizon.
 
 #### Scenario: A directory of iCalendar files
 
 - **WHEN** an account points at a directory containing `.ics` files
 - **THEN** every file in it is read as one calendar, and files that are not
-  `.ics` are ignored
+  `.ics` are ignored. The `.ics` extension match is ASCII case-insensitive.
 
 #### Scenario: One account is broken
 
 - **WHEN** one configured account fails to fetch and another succeeds
 - **THEN** the working account's events are stored and shown, and the failing
   account keeps its previously cached events
+
+#### Scenario: A command account has no program name
+
+- **WHEN** a command account has a missing, empty, or whitespace-only first
+  `command` entry
+- **THEN** configuration validation reports the account's `command` field as
+  required for provider `command`
 
 #### Scenario: A refresh interval of zero
 
@@ -247,6 +331,29 @@ distinct occurrences distinct; one landing in a repeated local time MUST resolve
 to the earlier instant. An excluded occurrence MUST still count against a rule's
 occurrence limit.
 
+Week numbers MUST count weeks starting on the rule's week start, with week 1
+being the first week that has at least four days in the year. A set-position
+selection MUST apply to each interval of the rule's frequency. When BYSETPOS is
+present on a secondly, minutely or hourly rule that uses BYMINUTE/BYSECOND
+expansion, the expander MUST return a typed refusal until it can select from
+the resulting candidate set.
+
+YEARLY rules SHALL support BYDAY across the whole year when BYMONTH is absent,
+and BYMONTHDAY across every month when BYMONTH is absent. BYYEARDAY SHALL
+generate its ordinal dates and apply BYMONTH, BYMONTHDAY and BYDAY as limits;
+numeric BYDAY limits BYYEARDAY by ordinal within the year, or within the month
+when BYMONTH is present. BYWEEKNO SHALL generate dates from the selected week
+numbers, with BYDAY selecting weekdays and BYMONTH and BYMONTHDAY limiting the
+result; when BYMONTHDAY is present without BYDAY, all weekdays are considered
+before applying the month-day limit.
+
+Provider events with zoned endpoints whose references resolve to the same zone
+MUST be treated as sharing one wall-time frame, even when the zone spellings
+differ in case. Unknown explicit endpoint zones MUST still be rejected during
+admission, and otherwise valid recurring spans whose endpoints resolve to
+genuinely different zones MUST still be rejected as an incompatible recurrence
+shape.
+
 Expansion MUST be bounded by the requested window, so a rule with no end costs
 no more than one with an end.
 
@@ -257,11 +364,35 @@ no more than one with an end.
 - **THEN** every occurrence keeps the same local time, and their absolute
   instants differ by the transition
 
+#### Scenario: A command provider uses case-variant zone endpoints
+
+- **WHEN** a recurring provider event starts in `America/New_York` and ends in
+  `america/new_york`
+- **THEN** the event is admitted and every occurrence keeps its local wall-time
+  duration across daylight-saving transitions
+
 #### Scenario: A monthly rule on a day some months lack
 
 - **WHEN** a monthly recurrence falls on a day-of-month that a given month does
   not have
 - **THEN** no occurrence is produced for that month
+
+#### Scenario: A week-number rule with a Sunday week start
+
+- **WHEN** a yearly rule selects week 1 with weeks starting on Sunday
+- **THEN** week 1 is the Sunday-start week containing January 4th, not the
+  ISO week 1
+
+#### Scenario: A set position on an hourly rule
+
+- **WHEN** an hourly rule limited to some hours selects set position 2
+- **THEN** no occurrence is produced, because each hour holds one candidate
+
+#### Scenario: Additional dates without a rule
+
+- **WHEN** an event has additional dates but no recurrence rule
+- **THEN** its own start is an occurrence alongside every additional date,
+  except where an EXDATE removes an occurrence
 
 #### Scenario: A rule with no end date
 
@@ -350,6 +481,38 @@ next-event, or busy time. A cancellation-only iCalendar component without
 `DTSTART` SHALL remove its matching occurrence or series, subject to `SEQUENCE`
 ordering.
 
+The iCalendar parser SHALL retain each event's optional `SEQUENCE` and report
+effective cancellation records with the component UID, optional
+`RECURRENCE-ID`, and optional `SEQUENCE`; providers add source and resource
+identity. Missing `SEQUENCE` sorts as revision zero, while the retained
+metadata remains absent. For event components with the same UID and recurrence
+identity, lower revisions are discarded and all tied highest revisions remain
+in document order. A bodyless master cancellation at a revision equal to the
+newest event revision cancels the series; a lower revision is ignored. A full
+cancelled master retains the existing event precedence and does not trigger
+series-wide removal. Cancellation components need no `DTSTART` or `DTEND`.
+
+#### Scenario: A bodyless cancellation preserves its target and revision
+
+- **WHEN** a cancellation component contains a UID, optional `RECURRENCE-ID`,
+  and optional `SEQUENCE` without event times
+- **THEN** the parser reports the exact series or instance identity and the
+  supplied revision without requiring `DTSTART` or `DTEND`
+
+#### Scenario: Revisions tie within one document
+
+- **WHEN** event components share a UID and recurrence identity with equal
+  highest sequence values
+- **THEN** all tied components remain in document order, and cancellation
+  records identify cancelled tied revisions
+
+#### Scenario: Bodyless master cancellations tie
+
+- **WHEN** bodyless master cancellations share a UID and the highest revision,
+  including a missing sequence tied with explicit `SEQUENCE:0`
+- **THEN** each cancellation record remains in document order, and the series
+  is removed once
+
 #### Scenario: A tentative event is displayed
 
 - **WHEN** a tentative event appears in the selected day
@@ -384,6 +547,10 @@ delivery can leave only some channels notified. A committed claim is not
 retried, even when routing suppresses inbox recording. Claim, inbox insertion,
 automation submission, and transient channel delivery are not yet one
 recoverable transaction; adding a durable outbox is a follow-up requirement.
+
+The displayed whole-minute distance to an occurrence SHALL round up while the
+occurrence is pending and round down once it has started. This keeps a reminder
+whose trigger was reached between clock ticks from appearing one minute late.
 
 The due check MUST NOT require its own timer and MUST NOT run at all when no
 account is configured or reminders are disabled.

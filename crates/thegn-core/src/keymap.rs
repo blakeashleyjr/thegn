@@ -65,7 +65,8 @@ pub enum Invocation {
     },
     /// A raw vanilla-zellij action body, e.g. `MoveFocus "Left";`.
     Native { body: &'static str },
-    /// A user-defined shell command (`config.toml [[actions]]`).
+    /// A user-defined shell command (`config.toml [[actions]]`), rendered as a
+    /// floating command that closes after exit.
     Shell {
         run: String,
         floating: bool,
@@ -139,7 +140,8 @@ pub struct Chord(String);
 
 impl Chord {
     pub fn parse(s: &str) -> Result<Chord, String> {
-        let toks: Vec<&str> = s.split_whitespace().collect();
+        let normalized = normalize_dash_separators(s);
+        let toks: Vec<&str> = normalized.split_whitespace().collect();
         let Some((key, mods)) = toks.split_last() else {
             return Err("empty key chord".into());
         };
@@ -156,14 +158,21 @@ impl Chord {
         if key.is_empty() {
             return Err(format!("missing key in {s:?}"));
         }
+        if !is_supported_key(key) {
+            return Err(format!("unknown key name {key:?}"));
+        }
         // A single letter + Shift → the uppercase letter (zellij convention).
-        let key =
-            if shift && key.chars().count() == 1 && key.chars().all(|c| c.is_ascii_alphabetic()) {
-                shift = false;
-                key.to_ascii_uppercase()
-            } else {
-                key.to_string()
-            };
+        // `leader` is the host's alias for Space (any case), so both fold to
+        // one canonical `Space` and `keys validate` sees them as one chord.
+        let key = if key.eq_ignore_ascii_case("leader") || key.eq_ignore_ascii_case("space") {
+            "Space".to_string()
+        } else if shift && key.chars().count() == 1 && key.chars().all(|c| c.is_ascii_alphabetic())
+        {
+            shift = false;
+            key.to_ascii_uppercase()
+        } else {
+            key.to_string()
+        };
         // Canonical modifier order matches the existing zellij config:
         // Ctrl, Super, Alt, Shift (e.g. "Ctrl Alt s", "Super Alt Left").
         let mut out = String::new();
@@ -192,56 +201,8 @@ impl Chord {
         const MODS: &[&str] = &[
             "ctrl", "control", "alt", "opt", "option", "super", "cmd", "mod", "win", "shift",
         ];
-        // A token that legitimately ends a key-group: a single character, the
-        // leader/space alias, or a recognized named key. Anything else (e.g. a
-        // typo'd modifier like "Wat") is NOT a group boundary, so the value
-        // falls back to strict single-chord parsing, which reports the error.
-        fn is_key_token(tok: &str) -> bool {
-            if tok.chars().count() == 1 {
-                return true;
-            }
-            let lower = tok.to_ascii_lowercase();
-            // Function keys (F1..F12) close a key-group like any other named key,
-            // so a leader sequence ending in an F-key (e.g. "Space F1") parses
-            // instead of bailing to strict single-chord parsing (which would
-            // mis-report the leader as an "unknown modifier").
-            if let Some(n) = lower.strip_prefix('f')
-                && let Ok(n) = n.parse::<u8>()
-            {
-                return (1..=12).contains(&n);
-            }
-            matches!(
-                lower.as_str(),
-                "space"
-                    | "leader"
-                    | "enter"
-                    | "return"
-                    | "escape"
-                    | "esc"
-                    | "backspace"
-                    | "bs"
-                    | "tab"
-                    | "left"
-                    | "leftarrow"
-                    | "right"
-                    | "rightarrow"
-                    | "up"
-                    | "uparrow"
-                    | "down"
-                    | "downarrow"
-                    | "delete"
-                    | "del"
-                    | "insert"
-                    | "ins"
-                    | "pageup"
-                    | "pgup"
-                    | "pagedown"
-                    | "pgdn"
-                    | "home"
-                    | "end"
-            )
-        }
-        let toks: Vec<&str> = s.split_whitespace().collect();
+        let normalized = normalize_dash_separators(s);
+        let toks: Vec<&str> = normalized.split_whitespace().collect();
         if toks.is_empty() {
             return Err("empty key chord".into());
         }
@@ -253,7 +214,7 @@ impl Chord {
             let lower = tok.to_ascii_lowercase();
             if MODS.contains(&lower.as_str()) {
                 cur.push(tok);
-            } else if is_key_token(tok) {
+            } else if is_supported_key(tok) {
                 cur.push(tok);
                 groups.push(cur.join(" "));
                 cur.clear();
@@ -286,6 +247,65 @@ impl Chord {
     pub fn to_hint(&self) -> String {
         self.0.replace(' ', "-")
     }
+}
+
+/// Key names accepted by the native host's `parse_chord` implementation.
+fn is_supported_key(key: &str) -> bool {
+    if key.chars().count() == 1 {
+        return true;
+    }
+    let lower = key.to_ascii_lowercase();
+    if let Some(n) = lower.strip_prefix('f').and_then(|n| n.parse::<u8>().ok()) {
+        return (1..=12).contains(&n);
+    }
+    matches!(
+        lower.as_str(),
+        "space"
+            | "leader"
+            | "enter"
+            | "return"
+            | "escape"
+            | "esc"
+            | "backspace"
+            | "bs"
+            | "tab"
+            | "left"
+            | "leftarrow"
+            | "right"
+            | "rightarrow"
+            | "up"
+            | "uparrow"
+            | "down"
+            | "downarrow"
+            | "delete"
+            | "del"
+            | "insert"
+            | "ins"
+            | "pageup"
+            | "pgup"
+            | "pagedown"
+            | "pgdn"
+            | "home"
+            | "end"
+    )
+}
+
+/// `-` doubles as a modifier separator (`"Ctrl-Alt-x"`) between word
+/// characters, exactly as the native host's chord parser reads it, so a literal
+/// `-` key (`"Ctrl Alt -"`) stays a key.
+fn normalize_dash_separators(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    chars
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| {
+            let separator = c == '-'
+                && i > 0
+                && chars[i - 1].is_ascii_alphanumeric()
+                && chars.get(i + 1).is_some_and(|n| n.is_ascii_alphanumeric());
+            if separator { ' ' } else { c }
+        })
+        .collect()
 }
 
 // ─── The builtin action table ───────────────────────────────────────────────
@@ -799,9 +819,34 @@ pub fn canonical_id(id: &str) -> &str {
         .unwrap_or(id)
 }
 
-/// The effective registry: builtins, with `[keybinds]` rebinds and `[[actions]]`
-/// custom entries applied. Bad user chords warn and keep the default.
+/// The effective registry outside a workspace: builtins, the active profile's
+/// `[profiles.<name>].keybinds` and the global `[keybinds]` rebinds, plus
+/// `[[actions]]` custom entries. Same as [`effective_for`] with no workspace.
 pub fn effective(cfg: &Config) -> Vec<Resolved> {
+    effective_for(cfg, None, None)
+}
+
+/// The effective registry for a focused context: builtins, then every layer
+/// of [`Config::effective_keybinds`] (profile → global → workspace → repo-root)
+/// applied lowest-precedence-first — the same stack and order the host keymap
+/// uses — then `[[actions]]` custom entries. Bad user chords warn and keep the
+/// previous chord. A `repo_root` reads the repo's `.thegn.*` overlay from disk,
+/// so pass `None` from the event loop.
+pub fn effective_for(
+    cfg: &Config,
+    repo_root: Option<&std::path::Path>,
+    slug: Option<&str>,
+) -> Vec<Resolved> {
+    let layers = cfg.effective_keybinds(repo_root, slug);
+    effective_with_keybind_layers(cfg, &layers)
+}
+
+/// Resolve the core registry using preloaded keybind layers. Host callers use
+/// this to render a consistent snapshot without reading repo overlays per frame.
+pub fn effective_with_keybind_layers(
+    cfg: &Config,
+    layers: &[crate::config::KeybindConfig],
+) -> Vec<Resolved> {
     let mut out: Vec<Resolved> = BUILTINS
         .iter()
         .map(|a| Resolved {
@@ -822,12 +867,16 @@ pub fn effective(cfg: &Config) -> Vec<Resolved> {
     // registry doesn't carry are the host's (it owns ~3× as many actions and
     // validates them itself), so they are skipped here without a warning —
     // warning made every valid host id (`palette`, `open-ci`, …) look broken.
-    for (id, chord) in &cfg.keybinds {
-        let id = canonical_id(id);
-        if let Some(r) = out.iter_mut().find(|r| r.id == id) {
-            match Chord::parse_loose(chord) {
-                Ok(c) => r.chords = vec![c],
-                Err(e) => crate::msg::warn(&format!("[keybinds] {id}: {e}; keeping default")),
+    for layer in layers {
+        for (id, chord) in layer {
+            let id = canonical_id(id);
+            if let Some(r) = out.iter_mut().find(|r| r.id == id) {
+                match Chord::parse_loose(chord) {
+                    Ok(c) => r.chords = vec![c],
+                    Err(e) => {
+                        crate::msg::warn(&format!("[keybinds] {id}: {e}; keeping previous binding"))
+                    }
+                }
             }
         }
     }
@@ -838,8 +887,8 @@ pub fn effective(cfg: &Config) -> Vec<Resolved> {
         let invocation = match (&a.run, &a.action) {
             (Some(run), None) => Invocation::Shell {
                 run: run.clone(),
-                floating: a.floating,
-                close_on_exit: a.close_on_exit,
+                floating: true,
+                close_on_exit: true,
             },
             (None, Some(action)) => Invocation::Builtin {
                 action: action.clone(),
@@ -956,10 +1005,17 @@ fn render_block_bind(chord: &str, head: &str, children: &[String]) -> String {
     s
 }
 
+/// Escape a value for a KDL quoted string.
+fn kdl_escape(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
 /// Render a single `bind "<chord>" { … }` block. Actions carrying a nested child
 /// block (`Run … { floating … }`, `MessagePlugin … { name … }`) are emitted
 /// multi-line (see [`render_block_bind`]); bare actions stay on one line.
 fn render_bind(chord: &str, inv: &Invocation) -> String {
+    // A chord's key may itself be `"` or `\\` (a single-character key).
+    let chord = &kdl_escape(chord);
     match inv {
         Invocation::Native { body } => format!("        bind \"{chord}\" {{ {body} }}\n"),
         Invocation::Run {
@@ -985,7 +1041,7 @@ fn render_bind(chord: &str, inv: &Invocation) -> String {
             floating,
             close_on_exit,
         } => {
-            let esc = run.replace('\\', "\\\\").replace('"', "\\\"");
+            let esc = kdl_escape(run);
             let opts = run_opt_lines(*floating, *close_on_exit, None);
             if opts.is_empty() {
                 format!("        bind \"{chord}\" {{ Run \"sh\" \"-c\" \"{esc}\"; }}\n")
@@ -1070,7 +1126,11 @@ pub fn render_keybinds_kdl(actions: &[Resolved]) -> String {
 /// everything outside it. A legacy file (no markers) has its top-level
 /// `keybinds { … }` block replaced; if there's none, the region is prepended.
 pub fn splice_managed_region(existing: &str, generated: &str) -> String {
-    if let (Some(b), Some(e)) = (existing.find(BEGIN), existing.find(END)) {
+    // END must be searched for after BEGIN: a stray END earlier in the file
+    // would otherwise keep the old region and splice the new one beside it.
+    if let Some(b) = existing.find(BEGIN)
+        && let Some(e) = existing[b..].find(END).map(|e| b + e)
+    {
         let end = e + END.len();
         // Drop a single trailing newline after END so we don't accrete blanks.
         let after = existing[end..]
@@ -1078,44 +1138,238 @@ pub fn splice_managed_region(existing: &str, generated: &str) -> String {
             .unwrap_or(&existing[end..]);
         return format!("{}{}\n{}", &existing[..b], generated.trim_end(), after);
     }
+    // A lone marker makes the file ambiguous: do not let the legacy substring
+    // search mistake the marker comment for a `keybinds` node. Preserve the
+    // existing document and prepend a fresh managed region instead.
+    if existing.contains(BEGIN) || existing.contains(END) {
+        return format!("{}\n\n{}", generated.trim_end(), existing);
+    }
     // Legacy: replace the first top-level `keybinds { … }` block (brace-matched).
-    if let Some(start) = existing.find("keybinds")
-        && let Some(open) = existing[start..].find('{')
+    if let Some(start) = find_top_level_keybinds(existing)
+        && let Some(abs_open) = children_open(existing, start + "keybinds".len())
+        && let Some(close) = match_brace(&existing[abs_open..])
     {
-        let abs_open = start + open;
-        if let Some(close) = match_brace(&existing[abs_open..]) {
-            let abs_close = abs_open + close;
-            return format!(
-                "{}{}\n{}",
-                &existing[..start],
-                generated.trim_end(),
-                existing[abs_close + 1..].trim_start_matches('\n')
-            );
-        }
+        let abs_close = abs_open + close;
+        return format!(
+            "{}{}\n{}",
+            &existing[..start],
+            generated.trim_end(),
+            existing[abs_close + 1..].trim_start_matches('\n')
+        );
     }
     // No keybinds block at all: prepend the region.
     format!("{}\n\n{}", generated.trim_end(), existing)
 }
 
+/// If a KDL string or comment starts at `i`, the index just past it. Covers
+/// `// line` comments (ends AT the newline), nested `/* block */` comments,
+/// `"…"` strings with backslash escapes, `r"…"` / `r#"…"#` raw strings, and
+/// KDL v2 `#"…"#` raw strings (no escapes, so a trailing `\` is literal).
+fn skip_kdl_trivia(b: &[u8], i: usize) -> Option<usize> {
+    match b.get(i)? {
+        b'#' if i == 0 || b[i - 1] != b'#' => {
+            let mut j = i;
+            while b.get(j) == Some(&b'#') {
+                j += 1;
+            }
+            if b.get(j) != Some(&b'"') {
+                return None;
+            }
+            let hashes = j - i;
+            j += 1;
+            while j < b.len() {
+                if b[j] == b'"' && b[j + 1..].iter().take_while(|c| **c == b'#').count() >= hashes {
+                    return Some(j + 1 + hashes);
+                }
+                j += 1;
+            }
+            Some(b.len())
+        }
+        b'/' if b.get(i + 1) == Some(&b'/') => {
+            let mut j = i;
+            while j < b.len() && b[j] != b'\n' {
+                j += 1;
+            }
+            Some(j)
+        }
+        b'/' if b.get(i + 1) == Some(&b'*') => {
+            let (mut j, mut depth) = (i + 2, 1usize);
+            while j < b.len() {
+                if b[j] == b'/' && b.get(j + 1) == Some(&b'*') {
+                    depth += 1;
+                    j += 2;
+                } else if b[j] == b'*' && b.get(j + 1) == Some(&b'/') {
+                    depth -= 1;
+                    j += 2;
+                    if depth == 0 {
+                        return Some(j);
+                    }
+                } else {
+                    j += 1;
+                }
+            }
+            Some(b.len())
+        }
+        b'"' => {
+            let mut j = i + 1;
+            while j < b.len() {
+                match b[j] {
+                    b'\\' => j += 2,
+                    b'"' => return Some(j + 1),
+                    _ => j += 1,
+                }
+            }
+            Some(b.len())
+        }
+        b'r' if i == 0
+            || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'-' || b[i - 1] == b'_') =>
+        {
+            let mut j = i + 1;
+            while b.get(j) == Some(&b'#') {
+                j += 1;
+            }
+            if b.get(j) != Some(&b'"') {
+                return None;
+            }
+            let hashes = j - i - 1;
+            j += 1;
+            while j < b.len() {
+                if b[j] == b'"'
+                    && b[j + 1..]
+                        .iter()
+                        .take(hashes)
+                        .filter(|c| **c == b'#')
+                        .count()
+                        == hashes
+                {
+                    return Some(j + 1 + hashes);
+                }
+                j += 1;
+            }
+            Some(b.len())
+        }
+        _ => None,
+    }
+}
+
+/// Byte offset of the first top-level `keybinds` node: at depth 0, first token
+/// on its line, outside strings and comments, followed by whitespace or `{`.
+fn find_top_level_keybinds(s: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    let (mut i, mut depth, mut line_start) = (0usize, 0i32, true);
+    while i < b.len() {
+        if b[i] == b'/' && b.get(i + 1) == Some(&b'-') {
+            if let Some(end) = skip_slashdash_node(s, i) {
+                i = end;
+            } else {
+                i += 2;
+            }
+            line_start = false;
+            continue;
+        }
+        if let Some(end) = skip_kdl_trivia(b, i) {
+            i = end;
+            line_start = false;
+            continue;
+        }
+        if b[i] == b'\\' && b.get(i + 1) == Some(&b'\n') {
+            i += 2;
+            continue;
+        }
+        if b.get(i..i + 3) == Some(b"\\\r\n") {
+            i += 3;
+            continue;
+        }
+        match b[i] {
+            b'\n' => line_start = true,
+            b' ' | b'\t' | b'\r' => {}
+            b'{' => {
+                depth += 1;
+                line_start = false;
+            }
+            b'}' => {
+                depth -= 1;
+                line_start = false;
+            }
+            _ => {
+                if depth == 0
+                    && line_start
+                    && b[i..].starts_with(b"keybinds")
+                    && b.get(i + "keybinds".len())
+                        .is_none_or(|c| c.is_ascii_whitespace() || *c == b'{')
+                {
+                    return Some(i);
+                }
+                line_start = false;
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Skip a KDL v1 slash-dash node, including a node continued onto later lines.
+fn skip_slashdash_node(s: &str, from: usize) -> Option<usize> {
+    let b = s.as_bytes();
+    let mut i = from + 2;
+    loop {
+        while matches!(b.get(i), Some(b' ' | b'\t' | b'\r')) {
+            i += 1;
+        }
+        if b.get(i) == Some(&b'\\') && b.get(i + 1) == Some(&b'\n') {
+            i += 2;
+            continue;
+        }
+        if b.get(i..i + 3) == Some(b"\\\r\n") {
+            i += 3;
+            continue;
+        }
+        break;
+    }
+    while i < b.len() && !matches!(b[i], b' ' | b'\t' | b'\r' | b'\n' | b'{' | b';') {
+        i += 1;
+    }
+    let open = children_open(s, i)?;
+    let close = match_brace(&s[open..])?;
+    Some(open + close + 1)
+}
+
+/// Index of the `{` opening the children block of the node whose name ends at
+/// `from`, skipping arguments, strings and comments on the node's line. `None`
+/// if the node ends (newline or `;`) without a children block.
+fn children_open(s: &str, from: usize) -> Option<usize> {
+    let b = s.as_bytes();
+    let mut i = from;
+    while i < b.len() {
+        if let Some(end) = skip_kdl_trivia(b, i) {
+            i = end;
+            continue;
+        }
+        match b[i] {
+            b'{' => return Some(i),
+            b'\\' if b.get(i + 1) == Some(&b'\n') => i += 2,
+            b'\\' if b.get(i..i + 3) == Some(b"\\\r\n") => i += 3,
+            b'\n' | b';' | b'}' => return None,
+            _ => i += 1,
+        }
+    }
+    None
+}
+
 /// Index (relative to the opening `{` at position 0) of the matching `}`,
-/// ignoring braces inside `"…"` strings and `//` line comments.
+/// ignoring braces inside strings (plain and raw) and comments (line and block).
 fn match_brace(s: &str) -> Option<usize> {
     let bytes = s.as_bytes();
     let mut depth = 0i32;
-    let mut in_str = false;
     let mut i = 0;
     while i < bytes.len() {
+        if let Some(end) = skip_kdl_trivia(bytes, i) {
+            i = end;
+            continue;
+        }
         match bytes[i] {
-            b'"' if !in_str => in_str = true,
-            b'"' if in_str => in_str = false,
-            b'/' if !in_str && i + 1 < bytes.len() && bytes[i + 1] == b'/' => {
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
-                continue;
-            }
-            b'{' if !in_str => depth += 1,
-            b'}' if !in_str => {
+            b'{' => depth += 1,
+            b'}' => {
                 depth -= 1;
                 if depth == 0 {
                     return Some(i);
@@ -1310,8 +1564,6 @@ mod tests {
             params: Default::default(),
             menu: true,
             hint: None,
-            floating: true,
-            close_on_exit: true,
         });
         let acts = effective(&cfg);
         let nw = acts.iter().find(|a| a.id == "new-worktree").unwrap();
@@ -1346,8 +1598,6 @@ mod tests {
             params: Default::default(),
             menu: false,
             hint: Some("dep".into()),
-            floating: true,
-            close_on_exit: true,
         });
         let kdl = render_keybinds_kdl(&effective(&cfg));
         // Floating shell action -> multi-line `Run "sh" "-c" … { … }`.
@@ -1398,8 +1648,6 @@ mod tests {
             params: Default::default(),
             menu: true,
             hint: None,
-            floating: false,
-            close_on_exit: false,
         });
         let acts = effective(&cfg);
         assert!(acts.iter().all(|a| a.id != "broke"));
@@ -1419,8 +1667,6 @@ mod tests {
             params,
             menu: true,
             hint: None,
-            floating: true,
-            close_on_exit: true,
         });
         let acts = effective(&cfg);
         let a = acts
@@ -1452,8 +1698,6 @@ mod tests {
             params: Default::default(),
             menu: false,
             hint: None,
-            floating: true,
-            close_on_exit: true,
         });
         let acts = effective(&cfg);
         let a = acts.iter().find(|a| a.id == "deploy").unwrap();
@@ -1472,8 +1716,6 @@ mod tests {
             params: Default::default(),
             menu: false,
             hint: None,
-            floating: true,
-            close_on_exit: true,
         });
         // Neither set -> skipped.
         cfg.actions.push(crate::config::CustomAction {
@@ -1484,8 +1726,6 @@ mod tests {
             params: Default::default(),
             menu: false,
             hint: None,
-            floating: true,
-            close_on_exit: true,
         });
         let acts = effective(&cfg);
         assert!(acts.iter().all(|a| a.id != "both"));
@@ -1569,6 +1809,138 @@ mod tests {
         let nw = acts.iter().find(|a| a.id == "new-worktree").unwrap();
         // The bad rebind is rejected; the builtin default chord is kept.
         assert_eq!(nw.chords[0].to_kdl(), "Alt w");
+    }
+
+    #[test]
+    fn invalid_profile_chord_keeps_previous_binding_in_both_resolvers() {
+        let cfg: Config = toml::from_str(
+            "profile = \"work\"\n[keybinds]\nnew-worktree = \"Alt q\"\n\
+             [profiles.work.keybinds]\nnew-worktree = \"Ctrl bogus\"\n",
+        )
+        .unwrap();
+        for actions in [effective(&cfg), effective_for(&cfg, None, None)] {
+            let action = actions
+                .iter()
+                .find(|action| action.id == "new-worktree")
+                .unwrap();
+            assert_eq!(action.chords[0].to_kdl(), "Alt q");
+        }
+    }
+
+    /// THE-3388: the registry read only the global `[keybinds]`, so a rebind in
+    /// the active profile worked as a key but hints/`keys list`/`keys validate`
+    /// still showed the default and missed the conflicts it created.
+    #[test]
+    fn effective_applies_profile_and_workspace_layers_in_host_order() {
+        let cfg: Config = toml::from_str(
+            "profile = \"work\"\n\
+             [profiles.work.keybinds]\n\
+             new-worktree = \"Ctrl w\"\n\
+             toggle-sidebar = \"Ctrl Alt x\"\n\
+             [keybinds]\n\
+             toggle-sidebar = \"Ctrl Alt y\"\n\
+             [workspace.myrepo.keybinds]\n\
+             new-worktree = \"Ctrl Alt w\"\n",
+        )
+        .unwrap();
+        let chord = |acts: &[Resolved], id: &str| {
+            acts.iter().find(|a| a.id == id).unwrap().chords[0]
+                .to_kdl()
+                .to_string()
+        };
+        let acts = effective(&cfg);
+        // The profile layer applies…
+        assert_eq!(chord(&acts, "new-worktree"), "Ctrl w");
+        // …under the global layer, which wins on the same id.
+        assert_eq!(chord(&acts, "toggle-sidebar"), "Ctrl Alt y");
+        // The workspace layer sits above both.
+        let ws = effective_for(&cfg, None, Some("myrepo"));
+        assert_eq!(chord(&ws, "new-worktree"), "Ctrl Alt w");
+        assert_eq!(chord(&ws, "toggle-sidebar"), "Ctrl Alt y");
+
+        // A profile rebind that lands on another action's chord is a conflict.
+        let clash: Config = toml::from_str(
+            "profile = \"work\"\n[profiles.work.keybinds]\nnew-worktree = \"Ctrl Space\"\n",
+        )
+        .unwrap();
+        assert!(
+            detect_collisions(&effective(&clash)).contains(&Collision::Duplicate {
+                chord: "Ctrl Space".into(),
+                ids: vec!["new-worktree".into(), "palette".into()],
+            })
+        );
+    }
+
+    /// THE-3388: the host treats `leader` and `space` as one key, so the
+    /// registry must canonicalize both (any case) to `Space`.
+    #[test]
+    fn leader_and_space_fold_to_one_canonical_space() {
+        for s in ["Ctrl leader", "ctrl LEADER", "Ctrl space", "Ctrl SPACE"] {
+            assert_eq!(Chord::parse(s).unwrap().to_kdl(), "Ctrl Space", "{s}");
+        }
+        assert_eq!(Chord::parse_loose("leader w").unwrap().to_kdl(), "Space w");
+        let mut cfg = Config::default();
+        cfg.keybinds
+            .insert("toggle-sidebar".into(), "Ctrl leader".into());
+        assert!(
+            detect_collisions(&effective(&cfg)).contains(&Collision::Duplicate {
+                chord: "Ctrl Space".into(),
+                ids: vec!["palette".into(), "toggle-sidebar".into()],
+            })
+        );
+    }
+
+    /// THE-3388: without markers, the legacy splice took the first `keybinds`
+    /// substring anywhere (a comment, a string) and replaced the next `{`
+    /// block, deleting unrelated user config.
+    #[test]
+    fn legacy_splice_only_replaces_a_top_level_keybinds_node() {
+        let generated = format!("{BEGIN}\nkeybinds {{\n}}\n{END}\n");
+        // `keybinds` only in a comment and a string: nothing is replaced, the
+        // region is prepended and `options` survives intact.
+        let existing = "// keybinds below\noptions { x true }\nlayout \"keybinds\" { pane }\n";
+        let out = splice_managed_region(existing, &generated);
+        assert!(out.ends_with(existing), "{out}");
+        // A nested `keybinds` (not top level) and a `keybindsx` node are not it.
+        let nested = "foo {\n    keybinds { a }\n}\nkeybindsx { b }\n";
+        assert!(splice_managed_region(nested, &generated).ends_with(nested));
+        // The real top-level node is replaced, even after decoys, and with
+        // braces hidden in block comments and raw strings inside it.
+        let real = "/* keybinds { */\noptions { x true }\nkeybinds {\n    /* } */\n    bind r#\"}\"# { y }\n}\ntail { z }\n";
+        let out = splice_managed_region(real, &generated);
+        assert!(out.contains("options { x true }"), "{out}");
+        assert!(out.contains("tail { z }"), "{out}");
+        assert!(!out.contains("bind r#"), "{out}");
+        assert!(out.contains(BEGIN));
+    }
+
+    #[test]
+    fn legacy_splice_preserves_slashdash_and_node_continuations() {
+        let generated = format!("{BEGIN}\nkeybinds {{\n}}\n{END}\n");
+        let disabled = "/- \\\nkeybinds { bind x { Quit; } }\n";
+        let out = splice_managed_region(
+            &format!("{disabled}keybinds \\\n{{ bind y {{ Quit; }} }}\ntail {{ z }}\n"),
+            &generated,
+        );
+        assert!(
+            out.contains(disabled),
+            "disabled node must remain intact: {out}"
+        );
+        assert!(out.contains("tail { z }"), "following node survives: {out}");
+        assert!(
+            out.contains(BEGIN),
+            "generated region replaces the continued node"
+        );
+        assert!(
+            !out.contains("bind y"),
+            "continued keybinds node was replaced"
+        );
+    }
+
+    #[test]
+    fn match_brace_skips_block_comments_raw_strings_and_escapes() {
+        let s = "{ /* } /* nested } */ } */ a r#\"}\"# b \"\\\"}\" c r\"}\" }";
+        assert_eq!(match_brace(s), Some(s.len() - 1));
     }
 
     #[test]
@@ -1664,24 +2036,140 @@ mod tests {
     }
 
     #[test]
-    fn non_floating_shell_action_renders_single_line() {
-        let mut cfg = Config::default();
-        cfg.actions.push(crate::config::CustomAction {
-            name: "plain".into(),
-            key: "Alt P".into(),
-            run: Some("ls".into()),
-            action: None,
-            params: Default::default(),
-            menu: false,
-            hint: None,
-            floating: false,
-            close_on_exit: false,
-        });
-        let kdl = render_keybinds_kdl(&effective(&cfg));
+    fn custom_action_ignores_removed_pane_flags() {
+        let cfg: Config = toml::from_str(
+            "[[actions]]\n\
+             name = 'legacy'\n\
+             key = 'Alt L'\n\
+             run = 'lazygit'\n\
+             floating = false\n\
+             close_on_exit = false\n",
+        )
+        .expect("legacy custom action parses");
+
+        assert_eq!(cfg.actions.len(), 1);
+        assert_eq!(cfg.actions[0].run.as_deref(), Some("lazygit"));
+        let serialized = toml::to_string(&cfg).expect("config serializes");
         assert!(
-            kdl.contains("        bind \"Alt P\" { Run \"sh\" \"-c\" \"ls\"; }\n"),
-            "{kdl}"
+            serialized
+                .lines()
+                .all(|line| !line.trim_start().starts_with("floating =")),
+            "{serialized}"
         );
+        assert!(
+            serialized
+                .lines()
+                .all(|line| !line.trim_start().starts_with("close_on_exit =")),
+            "{serialized}"
+        );
+    }
+
+    /// Regression: the native host rejects an unnamed multi-character key and
+    /// keeps the default; the registry used to accept it as an opaque key, so
+    /// hints and `keys validate` showed a binding that never fires.
+    #[test]
+    fn chord_parse_rejects_unknown_key_names_and_keeps_the_default() {
+        assert!(Chord::parse("Alt foo").is_err());
+        assert!(Chord::parse("Ctrl Plus").is_err());
+        assert!(Chord::parse_loose("Alt foo").is_err());
+        let mut cfg = Config::default();
+        cfg.keybinds.insert("new-worktree".into(), "Alt foo".into());
+        let acts = effective(&cfg);
+        let nw = acts.iter().find(|a| a.id == "new-worktree").unwrap();
+        assert_eq!(nw.chords[0].to_kdl(), "Alt w");
+    }
+
+    /// Regression: the host reads `-` between word characters as a modifier
+    /// separator. The registry kept `"Alt-g"` as one opaque key, so a dashed
+    /// rebind onto a taken or reserved chord passed `keys validate`.
+    #[test]
+    fn dashed_chords_canonicalize_like_the_host_and_collide() {
+        assert_eq!(Chord::parse("Ctrl-Alt-x").unwrap().to_kdl(), "Ctrl Alt x");
+        assert_eq!(Chord::parse("shift-alt-x").unwrap().to_kdl(), "Alt X");
+        // A literal `-` key stays a key.
+        assert_eq!(Chord::parse("Ctrl Alt -").unwrap().to_kdl(), "Ctrl Alt -");
+        assert_eq!(Chord::parse("Alt -").unwrap().to_kdl(), "Alt -");
+        assert_eq!(
+            Chord::parse_loose("ctrl-x ctrl-c").unwrap().to_kdl(),
+            "Ctrl x Ctrl c"
+        );
+        let mut cfg = Config::default();
+        cfg.keybinds.insert("toggle-sidebar".into(), "Alt-g".into());
+        cfg.keybinds
+            .insert("switch-workspace".into(), "Ctrl-c".into());
+        let cols = detect_collisions(&effective(&cfg));
+        assert!(
+            cols.contains(&Collision::Duplicate {
+                chord: "Alt g".into(),
+                ids: vec!["toggle-sidebar".into(), "lazygit".into()],
+            }),
+            "{cols:?}"
+        );
+        assert!(
+            cols.contains(&Collision::Reserved {
+                chord: "Ctrl c".into(),
+                id: "switch-workspace".into(),
+            }),
+            "{cols:?}"
+        );
+    }
+
+    /// Regression: an escaped quote inside a KDL string ended the string, so
+    /// the brace inside it closed the legacy block early.
+    #[test]
+    fn match_brace_skips_escaped_quotes_in_strings() {
+        let s = r#"{ bind "a" { Run "sh" "-c" "echo \"}\""; } }"#;
+        assert_eq!(match_brace(s), Some(s.len() - 1));
+        let legacy = format!(
+            "{}\ntheme \"x\"\n",
+            r#"keybinds { bind "a" { Run "sh" "-c" "echo \"}\""; } }"#
+        );
+        let gen1 = render_keybinds_kdl(&effective(&Config::default()));
+        let out = splice_managed_region(&legacy, &gen1);
+        assert!(out.ends_with("theme \"x\"\n"), "{out}");
+        assert!(!out.contains("echo"), "{out}");
+    }
+
+    /// Regression: an END marker before BEGIN (a stray copy) made the splice
+    /// keep the old region and add the new one beside it, growing every run.
+    #[test]
+    fn splice_matches_the_end_marker_after_begin() {
+        let gen1 = render_keybinds_kdl(&effective(&Config::default()));
+        let existing = format!("// {END}\n{gen1}theme \"x\"\n");
+        let out = splice_managed_region(&existing, &gen1);
+        assert_eq!(out.matches(BEGIN).count(), 1, "{out}");
+        assert_eq!(out, existing);
+    }
+
+    #[test]
+    fn splice_preserves_user_options_after_orphaned_end_marker() {
+        let gen1 = render_keybinds_kdl(&effective(&Config::default()));
+        let existing = format!("{END}\noptions {{ x true; }}\n{BEGIN}\nkeybinds {{}}\n");
+        let out = splice_managed_region(&existing, &gen1);
+        assert!(out.contains("options { x true; }"), "{out}");
+        assert!(out.ends_with(&existing), "{out}");
+    }
+
+    #[test]
+    fn splice_handles_legacy_raw_string_ending_in_backslash() {
+        let existing = r##"keybinds { bind "a" { Run "thegn" #"C:\tmp\"#; } }
+options { x true }
+"##;
+        let gen1 = render_keybinds_kdl(&effective(&Config::default()));
+        let out = splice_managed_region(existing, &gen1);
+        assert_eq!(out.matches("keybinds {").count(), 1, "{out}");
+        assert!(out.ends_with("options { x true }\n"), "{out}");
+    }
+
+    /// Regression: a `"` or `\` key was rendered unescaped into the KDL.
+    #[test]
+    fn render_escapes_quote_and_backslash_keys() {
+        let mut cfg = Config::default();
+        cfg.keybinds.insert("new-worktree".into(), "Alt \"".into());
+        cfg.keybinds.insert("yazi".into(), "Alt \\".into());
+        let kdl = render_keybinds_kdl(&effective(&cfg));
+        assert!(kdl.contains("bind \"Alt \\\"\" {"), "{kdl}");
+        assert!(kdl.contains("bind \"Alt \\\\\" {"), "{kdl}");
     }
 
     #[test]

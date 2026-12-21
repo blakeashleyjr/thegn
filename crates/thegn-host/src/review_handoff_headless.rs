@@ -28,19 +28,20 @@ pub(super) struct Request {
     pub feedback: String,
 }
 
-fn selected_worktree_key(request: &Request, own_only: bool) -> Result<String, &'static str> {
+fn selected_worktree_key(request: &Request) -> Result<String, &'static str> {
     // AgentTaskRun still accepts a string cwd. Never authenticate the original
-    // OS path and then launch a different checkout through lossy conversion.
-    if own_only && request.worktree.to_str().is_none() {
+    // OS path, or launch at all, in a different checkout reached through lossy
+    // conversion: this holds for every review policy, not only own-only.
+    if request.worktree.to_str().is_none() {
         return Err(
-            "review handoff held: own-only execution requires a lossless UTF-8 worktree path",
+            "review handoff held: headless execution requires a lossless UTF-8 worktree path",
         );
     }
     Ok(GitLoc::worktree_cache_key(&request.worktree))
 }
 
 pub(super) fn run(cfg: &Config, queue: &PrQueueConfig, request: &Request) -> Result<(), String> {
-    let worktree = selected_worktree_key(request, queue.own_prs_only)?;
+    let worktree = selected_worktree_key(request)?;
     let prepare = || match crate::agent_run::agent_floor_gate(
         cfg,
         &worktree,
@@ -86,9 +87,12 @@ fn execute(
     launch: impl FnOnce(&AgentTaskRun<'_>) -> AgentRunVerdict,
 ) -> Result<(), String> {
     if let Some(reason) = crate::agent_run::headless_unsupported() {
-        return Err(format!("review handoff held: {reason}"));
+        return Err(
+            thegn_core::agent_task::HeadlessCapabilityCode::UnsupportedHeadlessPlatform
+                .hold_detail(&format!("review handoff held: {reason}")),
+        );
     }
-    let worktree = selected_worktree_key(request, queue.own_prs_only)?;
+    let worktree = selected_worktree_key(request)?;
     let loc = GitLoc::Local(request.worktree.clone());
     let admitted = if queue.own_prs_only {
         let (db, forge) = authority.ok_or(pr_authorship::HELD)?;

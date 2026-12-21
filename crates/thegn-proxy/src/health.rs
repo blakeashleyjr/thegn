@@ -23,11 +23,11 @@ struct Marker {
 /// Tracks which backends are cooled down and until when.
 #[derive(Default)]
 pub struct Health {
-    markers: Mutex<HashMap<String, Marker>>,
+    markers: Mutex<HashMap<(String, String), Marker>>,
 }
 
-fn key(backend: &str, model: &str) -> String {
-    format!("{backend}:{model}")
+fn key(backend: &str, model: &str) -> (String, String) {
+    (backend.to_string(), model.to_string())
 }
 
 impl Health {
@@ -37,7 +37,10 @@ impl Health {
 
     /// Whether `(backend, model)` is currently cooled down at `now_ms`.
     pub fn is_exhausted(&self, backend: &str, model: &str, now_ms: i64) -> bool {
-        let markers = self.markers.lock().unwrap();
+        let markers = self
+            .markers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         match markers.get(&key(backend, model)) {
             Some(m) => now_ms < m.next_probe_ms,
             None => false,
@@ -56,7 +59,10 @@ impl Health {
         now_ms: i64,
     ) {
         let kind = classify_exhaustion(reason, 0);
-        let mut markers = self.markers.lock().unwrap();
+        let mut markers = self
+            .markers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let k = key(backend, model);
         let consecutive = markers
             .get(&k)
@@ -92,7 +98,10 @@ impl Health {
         if base.is_zero() {
             return;
         }
-        let mut markers = self.markers.lock().unwrap();
+        let mut markers = self
+            .markers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let k = key(backend, model);
         let consecutive = markers
             .get(&k)
@@ -118,18 +127,24 @@ impl Health {
 
     /// Clears the marker and failure counter on a successful request.
     pub fn record_success(&self, backend: &str, model: &str) {
-        self.markers.lock().unwrap().remove(&key(backend, model));
+        self.markers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&key(backend, model));
     }
 
     /// A snapshot of exhausted backends for the status endpoints:
     /// `(identity, reason, next_probe_ms, healthy_now)`.
     pub fn status(&self, now_ms: i64) -> Vec<(String, String, i64, bool)> {
-        let markers = self.markers.lock().unwrap();
+        let markers = self
+            .markers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         markers
             .iter()
-            .map(|(k, m)| {
+            .map(|((backend, model), m)| {
                 (
-                    k.clone(),
+                    format!("{backend}:{model}"),
                     m.reason.clone(),
                     m.next_probe_ms,
                     now_ms >= m.next_probe_ms,
@@ -179,5 +194,44 @@ mod tests {
         assert_eq!(snap.len(), 1);
         assert_eq!(snap[0].0, "p:m");
         assert!(!snap[0].3); // still cooling
+    }
+
+    #[test]
+    fn backend_model_key_does_not_collide_across_colons() {
+        let h = Health::new();
+        h.mark_exhausted("a", "b:c", "HTTP 429 (rate limit)", Some(5_000), 0);
+        assert!(h.is_exhausted("a", "b:c", 0));
+        assert!(!h.is_exhausted("a:b", "c", 0));
+        h.record_success("a:b", "c");
+        assert!(h.is_exhausted("a", "b:c", 0));
+    }
+
+    #[test]
+    fn poisoned_marker_lock_is_recovered_for_later_requests() {
+        let h = Health::new();
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _markers = h.markers.lock().unwrap();
+                panic!("poison the test mutex");
+            }))
+            .is_err()
+        );
+
+        h.mark_exhausted("p", "m", "HTTP 429 (rate limit)", Some(5_000), 0);
+        assert!(h.is_exhausted("p", "m", 4_999));
+        assert_eq!(h.status(0).len(), 1);
+        h.record_success("p", "m");
+        assert!(!h.is_exhausted("p", "m", 0));
+    }
+
+    #[test]
+    fn outage_request_id_uses_server_error_backoff_in_health() {
+        let h = Health::new();
+        let (_, reason) =
+            thegn_core::proxy::classify::classify_response(503, b"request req_14012 failed");
+        h.mark_exhausted("p", "m", &reason, None, 0);
+        let snap = h.status(0);
+        let cooldown_ms = snap[0].2;
+        assert!((7_000..=13_000).contains(&cooldown_ms));
     }
 }

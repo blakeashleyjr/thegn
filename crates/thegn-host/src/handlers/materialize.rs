@@ -2,7 +2,7 @@
 //! sandbox ensure inside `launch_spec` can block on podman for seconds to
 //! minutes) and spawn panes when they land. Extracted from the `run.rs` event
 //! loop (god-file ratchet); the spec/provision channel handling lives in
-//! [`super::provision`].
+//! `super::provision`.
 //!
 //! New here relative to the historical run.rs block: the worker thread
 //! installs a scoped [`thegn_core::progress`] sink around spec resolution, so
@@ -25,6 +25,28 @@ use crate::spawn_progress::SpawnProgress;
 
 type Key = (String, usize);
 
+fn halt_after_pending_connect_failures(
+    cfg: &thegn_core::config::Config,
+    worktree: &str,
+    missing: &[u32],
+    failures: &[crate::pty_drain::PendingConnectFailure],
+) -> Option<crate::agent::SandboxHalt> {
+    for failure in failures {
+        if missing.contains(&failure.leaf_id)
+            && failure.worktree == worktree
+            && let Err(error) = failure.report_done.recv()
+        {
+            tracing::warn!(
+                target: "thegn::sandbox",
+                worktree,
+                %error,
+                "pane connect-failure report worker ended before completion"
+            );
+        }
+    }
+    crate::agent::env_halt_reason_off_loop(cfg, worktree)
+}
+
 /// The event-loop locals the materialize kick mutates, borrowed for one call.
 pub(crate) struct MaterializeCtx<'a> {
     pub materialize_inflight: &'a mut HashSet<Key>,
@@ -37,6 +59,10 @@ pub(crate) struct MaterializeCtx<'a> {
     /// still-missing leaf id)`: seeded here at the kick, re-keyed to the
     /// pane id at the fork.
     pub spawn_pending: &'a mut HashMap<crate::spawn_progress::PendingKey, SpawnProgress>,
+    /// Fast pane failures whose off-loop health report must finish before their
+    /// matching respawn worker checks whether to halt.
+    pub pending_connect_failures: &'a mut HashMap<u32, crate::pty_drain::PendingConnectFailure>,
+    pub leaf_request_ids: &'a HashMap<u32, crate::perf_timing::PaneRequestId>,
     pub dirty: &'a mut bool,
 }
 
@@ -71,7 +97,7 @@ pub(crate) fn maybe_materialize(
     is_terminal: bool,
     quiet: bool,
     sandbox_override: Option<&str>,
-) {
+) -> Option<crate::perf_timing::PaneRequestId> {
     let key = (name.to_string(), ti);
     if missing.is_empty()
         || ctx.materialize_inflight.contains(&key)
@@ -79,9 +105,30 @@ pub(crate) fn maybe_materialize(
         // A worktree mid-creation owns its splash; don't race it.
         || ctx.creating_tabs.contains(&key)
     {
-        return;
+        return None;
     }
+    let connect_failures: Vec<_> = missing
+        .iter()
+        .filter_map(|leaf_id| ctx.pending_connect_failures.remove(leaf_id))
+        .filter(|failure| failure.worktree == path)
+        .collect();
     ctx.materialize_inflight.insert(key.clone());
+    let request_ids: Vec<_> = missing
+        .iter()
+        .filter_map(|leaf| {
+            ctx.leaf_request_ids
+                .get(leaf)
+                .copied()
+                .map(|id| (*leaf, id))
+        })
+        .collect();
+    let request_id = request_ids
+        .first()
+        .map(|(_, request_id)| *request_id)
+        .unwrap_or_else(crate::perf_timing::PaneRequestId::next);
+    if request_ids.is_empty() {
+        crate::perf_timing::pane_request_phase(request_id, "gesture_materialize", None);
+    }
     // A `quiet` materialize is a split/add into a tab that already has a live
     // pane: the sandbox is already up, so raising the fullscreen provisioning
     // splash would only flash over the existing pane(s). Skip every
@@ -136,6 +183,13 @@ pub(crate) fn maybe_materialize(
     let wt = path.to_string();
     let gname = name.to_string();
     task::spawn_blocking(move || {
+        if request_ids.is_empty() {
+            crate::perf_timing::pane_request_phase(request_id, "spec_worker_start", None);
+        } else {
+            for (_, request_id) in &request_ids {
+                crate::perf_timing::pane_request_phase(*request_id, "spec_worker_start", None);
+            }
+        }
         let MaterializeTx {
             spec_tx,
             provision_tx: ptx,
@@ -145,6 +199,9 @@ pub(crate) fn maybe_materialize(
         } = tx;
         let hui = Some(host_ui);
         let mut handoff: Option<crate::agent::DeferredHandoff> = None;
+        // The worktree launch and the two state rows carried back to the
+        // compositor share one connection for this open.
+        let launch_db = thegn_core::db::Db::open().ok();
         // Wrap a spec-resolution stage with the scoped core-progress sink:
         // sandbox phases → observer → the tab's splash. Installed per-stage
         // (not thread-wide) so `provision_worktree`'s own step stream never
@@ -211,7 +268,9 @@ pub(crate) fn maybe_materialize(
                 Vec::new(),
                 crate::handlers::worktree_launch::RelaunchOutcome::NotAttempted,
             )
-        } else if let Some(halt) = crate::agent::env_halt_reason(&cfg, &wt) {
+        } else if let Some(halt) =
+            halt_after_pending_connect_failures(&cfg, &wt, &missing, &connect_failures)
+        {
             // Non-local env, failover off, known-down (token unset / exec
             // cooldown): halt rather than degrade to host.
             (
@@ -238,16 +297,18 @@ pub(crate) fn maybe_materialize(
                 let _ = ptx.send((gname.clone(), ti, Vec::new())); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
                 let _ = wk.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
                 observed(&|| {
-                    crate::direnv_warm::launch_spec_synced_with(
-                        &cfg,
-                        &wt,
-                        None,
-                        "shell",
-                        crate::agent::LaunchExtras {
-                            suppress_agent_record: true,
-                            ..Default::default()
-                        },
-                    )
+                    let extras = crate::agent::LaunchExtras {
+                        suppress_agent_record: true,
+                        ..Default::default()
+                    };
+                    match launch_db.as_ref() {
+                        Some(db) => crate::direnv_warm::launch_spec_synced_with_db(
+                            &cfg, &wt, None, "shell", extras, db,
+                        ),
+                        None => crate::direnv_warm::launch_spec_synced_with(
+                            &cfg, &wt, None, "shell", extras,
+                        ),
+                    }
                 })
                 .map(|spec| missing.iter().map(|id| (*id, spec.clone())).collect())
                 .map_err(spec_err)
@@ -260,7 +321,7 @@ pub(crate) fn maybe_materialize(
                 let gname_p = gname.clone();
                 let ptx_p = ptx.clone();
                 let wk_p = wk.clone();
-                let prov = crate::host_flow::provision_worktree(
+                let prov = crate::host_flow::provision_worktree_with_db(
                     &cfg,
                     &wt,
                     crate::host_flow::ConsentPolicy::Interactive,
@@ -273,6 +334,7 @@ pub(crate) fn maybe_materialize(
                         }
                     },
                     hui.as_ref(),
+                    launch_db.as_ref(),
                 );
                 match prov {
                     Ok(outcome) => {
@@ -324,16 +386,18 @@ pub(crate) fn maybe_materialize(
                             }
                         }
                         observed(&|| {
-                            crate::direnv_warm::launch_spec_synced_with(
-                                &cfg,
-                                &wt,
-                                None,
-                                "shell",
-                                crate::agent::LaunchExtras {
-                                    suppress_agent_record: true,
-                                    ..Default::default()
-                                },
-                            )
+                            let extras = crate::agent::LaunchExtras {
+                                suppress_agent_record: true,
+                                ..Default::default()
+                            };
+                            match launch_db.as_ref() {
+                                Some(db) => crate::direnv_warm::launch_spec_synced_with_db(
+                                    &cfg, &wt, None, "shell", extras, db,
+                                ),
+                                None => crate::direnv_warm::launch_spec_synced_with(
+                                    &cfg, &wt, None, "shell", extras,
+                                ),
+                            }
                         })
                         .map(|spec| missing.iter().map(|id| (*id, spec.clone())).collect())
                         .map_err(spec_err)
@@ -391,10 +455,28 @@ pub(crate) fn maybe_materialize(
         // compositor loop never opens SQLite to spawn a pane: its placement
         // (the `loading_remote` watchdog window) and the remembered agent the
         // provider native-exec/ssh restore relaunches.
-        let remote = crate::handlers::provision::worktree_is_remote(&wt);
-        let remembered_agent = crate::handlers::provision::remembered_agent_row(&cfg, &wt);
+        let remote = launch_db.as_ref().map_or_else(
+            || crate::handlers::provision::worktree_is_remote(&wt),
+            |db| crate::handlers::provision::worktree_is_remote_in(db, &wt),
+        );
+        let remembered_agent = launch_db.as_ref().map_or_else(
+            || crate::handlers::provision::remembered_agent_row(&cfg, &wt),
+            |db| crate::handlers::provision::remembered_agent_row_in(&cfg, &wt, db),
+        );
+        if request_ids.is_empty() {
+            crate::perf_timing::pane_request_phase(request_id, "spec_worker_complete", None);
+        } else {
+            for (_, request_id) in &request_ids {
+                crate::perf_timing::pane_request_phase(*request_id, "spec_worker_complete", None);
+            }
+        }
         if spec_tx
             .send(SpecBatch {
+                request_id,
+                request_ids: request_ids
+                    .iter()
+                    .map(|(_, request_id)| *request_id)
+                    .collect(),
                 group: gname,
                 worktree: wt.clone(),
                 tab: ti,
@@ -415,4 +497,86 @@ pub(crate) fn maybe_materialize(
             crate::provision_bg::finish_in_background(&cfg, &wt, handoff);
         }
     });
+    Some(request_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use thegn_core::store::WorkspaceStore;
+
+    #[test]
+    fn fast_failure_is_applied_before_the_respawn_halt_check() {
+        let state =
+            thegn_core::testenv::IsolatedState::with_env(&[("TG_TEST_THE_2001_TOKEN", "present")]);
+        let cfg: thegn_core::config::Config = toml::from_str(
+            "[sandbox]\nprofile = \"standard\"\nnetwork = \"nat\"\n\
+             [env.m0c]\nplacement = \"provider\"\n\
+             [env.m0c.provider]\nprovider = \"machine0\"\n\
+             api_key_env = \"TG_TEST_THE_2001_TOKEN\"\n",
+        )
+        .expect("parse test provider config");
+        let worktree = state.root().join("worktree").to_string_lossy().into_owned();
+        let db = thegn_core::db::Db::open().expect("open isolated database");
+        db.put_worktree(
+            "app/the-2001",
+            "/fixture/repo",
+            &worktree,
+            "tg/the-2001",
+            None,
+            None,
+        )
+        .expect("record test worktree");
+        db.set_worktree_env(&worktree, "m0c")
+            .expect("select provider env");
+
+        crate::agent::native_exec_report("machine0", true);
+        let (report_tx, report_rx) = std::sync::mpsc::channel();
+        let failure = crate::pty_drain::PendingConnectFailure {
+            leaf_id: 41,
+            worktree: worktree.clone(),
+            report_done: report_rx,
+        };
+        assert!(
+            halt_after_pending_connect_failures(
+                &cfg,
+                &worktree,
+                &[42],
+                std::slice::from_ref(&failure)
+            )
+            .is_none()
+        );
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            started_tx.send(()).expect("signal worker start");
+            let halt = halt_after_pending_connect_failures(
+                &cfg,
+                &worktree,
+                &[41],
+                std::slice::from_ref(&failure),
+            );
+            result_tx
+                .send(halt.is_some())
+                .expect("report halt decision");
+        });
+        started_rx
+            .recv()
+            .expect("wait for materialize worker start");
+        assert!(
+            result_rx
+                .recv_timeout(std::time::Duration::from_millis(50))
+                .is_err()
+        );
+        crate::agent::native_exec_report("machine0", false);
+        report_tx
+            .send(std::thread::current().id())
+            .expect("release materialize worker");
+        assert!(
+            result_rx
+                .recv()
+                .expect("materialize worker returns after its report")
+        );
+        worker.join().expect("materialize worker completes");
+    }
 }

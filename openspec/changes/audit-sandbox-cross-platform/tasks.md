@@ -72,17 +72,22 @@
       `config/config.toml.example` (floor `shared-kernel`, `fail` on Linux,
       `degrade` elsewhere).
 
-## 5. smolvm verification (gated; no code before 5.1 passes)
+## 5. smolvm verification (moved; activation remains gated)
 
-- [ ] 5.1 Verify smolvm's real CLI surface on live installs (Linux + macOS):
-      create/exec/stop/remove verbs, `--volume <wt>:<wt>` path-preserving
-      directory bind, exit codes and stderr shapes. Record findings in this
-      change folder.
-- [ ] 5.2 If verified: liveness argv + enter/teardown wiring (OCI-family arms,
-      or a dedicated family if the verbs diverge), flip the matrix row to
-      guest-kernel, drop the `verified()` caveat for `Backend::Smol`.
-- [ ] 5.3 If the bind is not path-preserving: keep the backend reserved and
-      record why (the bind-at-real-path invariant is non-negotiable).
+- [ ] 5.1 Verification evidence and task tracking are in
+      `openspec/changes/add-smolvm-backend/verification.md` and
+      `openspec/changes/add-smolvm-backend/tasks.md`. All required live results
+      from the named Linux host gate starting WS07-P2-03. A failed
+      installability attempt answers THE-141's fallback but leaves WS07-P2-03
+      blocked until a later Linux session supplies the results. Unavailable Mac
+      rows may be recorded as not run and do not block writing the definition;
+      the Mac remains out of
+      `live_tested_on` and macOS support cannot be claimed until its rows pass.
+- [ ] 5.2 Keep the activation restriction explicit: no liveness, enter, or
+      teardown wiring and no matrix-class flip before the CLI surface is
+      verified against a real live smolvm install. Apply the new change's
+      platform-specific decision rules before activation or removing the
+      `Backend::Smol` verification caveat.
 
 ## 6. Finish
 

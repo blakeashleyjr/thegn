@@ -31,6 +31,8 @@ pub struct NtfyPublisher {
     /// Resolved bearer token (SecretRef expanded), or `None` for a public topic.
     token: Option<String>,
     client: reqwest::Client,
+    /// Re-attempts this provider actually made (reported to the delivery view).
+    retries: std::sync::atomic::AtomicU64,
 }
 
 impl NtfyPublisher {
@@ -40,6 +42,7 @@ impl NtfyPublisher {
             topic: cfg.topic.trim().to_string(),
             token: cfg.resolved_token(),
             client: crate::provider::provider_http_client(),
+            retries: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -48,7 +51,7 @@ impl NtfyPublisher {
         format!("{}/{}", self.server, self.topic)
     }
 
-    async fn post_once(&self, msg: &PushMessage) -> Result<(), PushError> {
+    async fn post_once(&self, msg: &PushMessage) -> Result<(), (PushError, bool)> {
         let tags = msg.tags.join(",");
         let mut req = self
             .client
@@ -68,17 +71,26 @@ impl NtfyPublisher {
                 let status = resp.status();
                 if status.is_success() {
                     Ok(())
-                } else if status == reqwest::StatusCode::UNAUTHORIZED
-                    || status == reqwest::StatusCode::FORBIDDEN
-                {
-                    Err(PushError::Auth(format!("{status}")))
-                } else if status.is_server_error() || status.as_u16() == 429 {
-                    Err(PushError::Transient(format!("{status}")))
                 } else {
-                    Err(PushError::Other(format!("{status}")))
+                    let retry_after = resp
+                        .headers()
+                        .get(reqwest::header::RETRY_AFTER)
+                        .and_then(|value| value.to_str().ok());
+                    let (delay, exceeds_retry_budget) =
+                        super::rate_limit::parse_retry_after_within_budget(retry_after);
+                    let error = if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                        PushError::RateLimited(delay)
+                    } else if status == reqwest::StatusCode::REQUEST_TIMEOUT {
+                        // ntfy 408 was historically final; the shared classifier's
+                        // transient policy must not broaden this provider's retries.
+                        PushError::Other(format!("upstream returned {status}"))
+                    } else {
+                        super::classify_response(status, retry_after)
+                    };
+                    Err((error, exceeds_retry_budget))
                 }
             }
-            Err(e) => Err(super::transport_error(&e)),
+            Err(e) => Err((super::transport_error(&e), false)),
         }
     }
 }
@@ -88,20 +100,39 @@ impl PushProvider for NtfyPublisher {
         PushKind::Ntfy
     }
 
+    fn retries_made(&self) -> u64 {
+        self.retries.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     fn publish<'a>(&'a self, msg: &'a PushMessage) -> BoxFuture<'a, Result<(), PushError>> {
         Box::pin(async move {
             let mut last = PushError::Other("no attempt made".into());
             for attempt in 0..MAX_ATTEMPTS {
+                if attempt > 0 {
+                    self.retries
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
                 match self.post_once(msg).await {
                     Ok(()) => return Ok(()),
+                    // Preserve a server delay beyond the bounded retry window:
+                    // retrying at the clamped value would still be too early.
+                    Err((error @ PushError::RateLimited(_), true)) => return Err(error),
                     // Only transient failures are worth retrying; auth/4xx are final.
-                    Err(e @ PushError::Transient(_)) => {
+                    Err((e @ PushError::Transient(_), _)) => {
                         last = e;
                         if attempt + 1 < MAX_ATTEMPTS {
                             tokio::time::sleep(RETRY_BACKOFF * (attempt + 1)).await;
                         }
                     }
-                    Err(other) => return Err(other),
+                    // 429: honour the bounded Retry-After instead of
+                    // hammering the server on the transient backoff.
+                    Err((e @ PushError::RateLimited(delay), _)) => {
+                        last = e;
+                        if attempt + 1 < MAX_ATTEMPTS {
+                            tokio::time::sleep(delay).await;
+                        }
+                    }
+                    Err((other, _)) => return Err(other),
                 }
             }
             Err(last)
@@ -159,6 +190,7 @@ mod tests {
             topic: topic.to_string(),
             token: token.map(str::to_string),
             client: crate::provider::provider_http_client(),
+            retries: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -179,6 +211,189 @@ mod tests {
     fn header_value_strips_newlines_to_prevent_injection() {
         assert_eq!(header_value("hello\r\nX-Evil: 1"), "helloX-Evil: 1");
         assert_eq!(header_value("  spaced  "), "spaced");
+    }
+
+    #[tokio::test]
+    async fn too_many_requests_is_rate_limited_and_honours_retry_after() {
+        use axum::Router;
+        use axum::routing::post;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use thegn_core::seam::{ErrorClass, SeamError};
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&hits);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new().route(
+                    "/t",
+                    post(move || {
+                        seen.fetch_add(1, Ordering::SeqCst);
+                        async {
+                            (
+                                axum::http::StatusCode::TOO_MANY_REQUESTS,
+                                [("retry-after", "0")],
+                                "slow down",
+                            )
+                        }
+                    }),
+                ),
+            )
+            .await
+            .unwrap();
+        });
+        let p = publisher(&format!("http://{address}"), "t", None);
+        let msg = PushMessage {
+            title: "t".into(),
+            body: "b".into(),
+            priority: Priority::Notice,
+            tags: Vec::new(),
+        };
+        let error = p.publish(&msg).await.expect_err("429 must fail");
+        assert_eq!(error.class(), ErrorClass::RateLimited, "{error}");
+        assert_eq!(hits.load(Ordering::SeqCst), MAX_ATTEMPTS as usize);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn over_budget_retry_after_drops_without_a_second_post() {
+        use axum::Router;
+        use axum::routing::post;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use thegn_core::seam::{ErrorClass, SeamError};
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&hits);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new().route(
+                    "/t",
+                    post(move || {
+                        seen.fetch_add(1, Ordering::SeqCst);
+                        async {
+                            (
+                                axum::http::StatusCode::TOO_MANY_REQUESTS,
+                                [("retry-after", "120")],
+                                "slow down",
+                            )
+                        }
+                    }),
+                ),
+            )
+            .await
+            .unwrap();
+        });
+        let p = publisher(&format!("http://{address}"), "t", None);
+        let msg = PushMessage {
+            title: "t".into(),
+            body: "b".into(),
+            priority: Priority::Notice,
+            tags: Vec::new(),
+        };
+
+        let error = p.publish(&msg).await.expect_err("429 must fail");
+        assert_eq!(error.class(), ErrorClass::RateLimited, "{error}");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn in_budget_retry_after_delays_the_next_post() {
+        use axum::Router;
+        use axum::routing::post;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&hits);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new().route(
+                    "/t",
+                    post(move || {
+                        let attempt = seen.fetch_add(1, Ordering::SeqCst);
+                        async move {
+                            if attempt == 0 {
+                                (
+                                    axum::http::StatusCode::TOO_MANY_REQUESTS,
+                                    [("retry-after", "1")],
+                                    "slow down",
+                                )
+                            } else {
+                                (axum::http::StatusCode::OK, [("retry-after", "")], "ok")
+                            }
+                        }
+                    }),
+                ),
+            )
+            .await
+            .unwrap();
+        });
+        let p = publisher(&format!("http://{address}"), "t", None);
+        let msg = PushMessage {
+            title: "t".into(),
+            body: "b".into(),
+            priority: Priority::Notice,
+            tags: Vec::new(),
+        };
+        let start = tokio::time::Instant::now();
+
+        p.publish(&msg).await.expect("second POST succeeds");
+        assert!(start.elapsed() >= Duration::from_millis(900));
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn request_timeout_is_final_for_ntfy() {
+        use axum::Router;
+        use axum::routing::post;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use thegn_core::seam::{ErrorClass, SeamError};
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&hits);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new().route(
+                    "/t",
+                    post(move || {
+                        seen.fetch_add(1, Ordering::SeqCst);
+                        async { (axum::http::StatusCode::REQUEST_TIMEOUT, "timed out") }
+                    }),
+                ),
+            )
+            .await
+            .unwrap();
+        });
+        let p = publisher(&format!("http://{address}"), "t", None);
+        let msg = PushMessage {
+            title: "t".into(),
+            body: "b".into(),
+            priority: Priority::Notice,
+            tags: Vec::new(),
+        };
+
+        assert_eq!(
+            p.publish(&msg).await.expect_err("408 must fail").class(),
+            ErrorClass::Other
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        server.abort();
     }
 
     #[test]

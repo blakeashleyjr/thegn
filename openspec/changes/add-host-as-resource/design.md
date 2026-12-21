@@ -19,7 +19,9 @@ ctx, event) -> Transition{next, effects}` is pure and total (illegal pairs →
 `Failed`, never a wedge); effects are data (`Connect`, `Probe`, `Deliver{plan}`,
 `Checkpoint`, `Emit`), executed by an impure driver. `Ready` + fresh probe TTL
 (default 900s) is a no-op; stale → cheap re-probe; `Failed{retryable:false}`
-sticks until explicit user action.
+sticks until explicit user action (it absorbs stale events unchanged rather
+than falling through to the retryable totality failure). A `VolumeSeeded` for a
+volume not pending fails retryably instead of re-seeding the same head.
 
 ## Single-flight
 
@@ -43,7 +45,10 @@ rsync `--partial --inplace` when both ends have it) → sha256 verify →
 selection from probed caps + config prefs): SshStream+rsync > SshStream >
 RegistryPull > SkopeoRemoteCopy > RemoteBuild; cloud lowers to
 ProviderTemplate. Registry failure with transfer available is a fallback, not
-a failure.
+a failure. The public archive streaming seam reuses a complete destination
+only after its SHA-256 matches the local source, and verifies every assembled
+transfer. A corrupt resumed partial is discarded and resent once from byte
+zero.
 
 ## Multi-arch image model
 

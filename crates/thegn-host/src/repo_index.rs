@@ -17,20 +17,21 @@
 //! the loop.
 
 use std::collections::HashSet;
+use std::fmt;
 use std::path::{Path, PathBuf};
 
 use thegn_core::db::Db;
 use thegn_core::remote::GitLoc;
 use thegn_core::repo_map::{MapEntity, RepoMap};
 use thegn_core::semantic::{self, Lang};
-use thegn_core::semantic_graph::entity_id;
+use thegn_core::semantic_graph::entity_id_at;
 use thegn_core::store::{SemEntityRow, SemanticStore};
 
 use termwiz::terminal::TerminalWaker;
 
-/// A cheap, stable content hash for the source-changed skip check — must match
-/// the blast-radius builder's so the two share the `source_hash` skip on the
-/// same files.
+/// A cheap, stable content hash for the source-changed skip check. The crawler
+/// and graph builder wrap it in distinct state markers because only the latter
+/// has completed LSP reference resolution.
 fn source_hash(src: &str) -> String {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -39,7 +40,7 @@ fn source_hash(src: &str) -> String {
 }
 
 /// The result of one crawl pass.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CrawlOutcome {
     /// Entity rows were written or pruned this pass (⇒ pulse the waker).
     pub changed: bool,
@@ -52,38 +53,166 @@ pub struct CrawlOutcome {
     /// `git ls-files` ran (even if it listed nothing): the pass is complete, as
     /// opposed to a git that could not be run, which must be retried.
     pub listed: bool,
+    /// Git could not provide a complete representable listing.
+    pub unavailable: Option<GitListUnavailable>,
+}
+
+/// Why a git path listing cannot be used as a complete index input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GitListUnavailable {
+    GitUnavailable(String),
+    CommandFailed,
+    UnsupportedRoot,
+    UnsupportedPath(String),
+    InvalidListing(String),
+}
+
+impl fmt::Display for GitListUnavailable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::GitUnavailable(reason) => write!(f, "git ls-files unavailable: {reason}"),
+            Self::CommandFailed => f.write_str("git ls-files exited unsuccessfully"),
+            Self::UnsupportedRoot => f.write_str("worktree root is not valid UTF-8"),
+            Self::UnsupportedPath(reason) | Self::InvalidListing(reason) => f.write_str(reason),
+        }
+    }
 }
 
 /// The git-listed, tree-sitter-served files under `root`, as paths relative to
 /// it. Tracked files only (`git ls-files`), so `.gitignore`d / vendored trees
 /// are excluded by construction — the "walk the git listing, never readdir"
-/// contract. NUL-separated so paths with spaces need no unquoting. `None` only
-/// when git could not be run at all; a nonzero command result is returned with
-/// `succeeded: false` so callers can distinguish it from a valid empty listing.
+/// contract. NUL-separated so paths with spaces need no unquoting. `None` means
+/// Git could not be run; command and parser failures carry diagnostics and are
+/// distinct from a valid empty listing.
 struct GitTsFiles {
     files: Vec<PathBuf>,
     succeeded: bool,
+    error: Option<GitListUnavailable>,
+}
+
+const MAX_GIT_TS_FILE_RECORDS: usize = 100_000;
+const MAX_GIT_TS_FILE_PATH_BYTES: usize = 32 * 1024;
+const MAX_GIT_TS_FILE_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
+
+/// Parse the NUL-framed `git ls-files -z` response without lossy path decoding.
+/// The semantic index stores file identities as UTF-8 SQLite text, so a path
+/// outside that surface makes this listing unavailable instead of aliasing it
+/// to another path through U+FFFD replacement.
+fn parse_git_ts_files(stdout: &[u8]) -> anyhow::Result<Vec<PathBuf>> {
+    anyhow::ensure!(
+        stdout.len() <= MAX_GIT_TS_FILE_OUTPUT_BYTES,
+        "git ls-files output exceeds the path-list byte limit"
+    );
+    if stdout.is_empty() {
+        return Ok(Vec::new());
+    }
+    anyhow::ensure!(
+        stdout.last() == Some(&0),
+        "git ls-files returned a truncated NUL-framed path list"
+    );
+
+    let mut files = Vec::new();
+    let mut seen = HashSet::new();
+    for record in stdout[..stdout.len() - 1].split(|byte| *byte == 0) {
+        anyhow::ensure!(!record.is_empty(), "git ls-files returned an empty path");
+        anyhow::ensure!(
+            record.len() <= MAX_GIT_TS_FILE_PATH_BYTES,
+            "git ls-files path exceeds the path byte limit"
+        );
+        anyhow::ensure!(
+            files.len() < MAX_GIT_TS_FILE_RECORDS,
+            "git ls-files returned too many paths"
+        );
+        let path = std::str::from_utf8(record).map_err(|_| {
+            anyhow::anyhow!(
+                "git ls-files returned a non-UTF-8 path; semantic indexing cannot represent it losslessly"
+            )
+        })?;
+        anyhow::ensure!(
+            valid_git_relative_path(path),
+            "git ls-files returned a non-relative or malformed path"
+        );
+        anyhow::ensure!(
+            seen.insert(path.to_owned()),
+            "git ls-files returned a duplicate path"
+        );
+        files.push(PathBuf::from(path));
+    }
+    Ok(files)
+}
+
+fn valid_git_relative_path(path: &str) -> bool {
+    !path.is_empty()
+        && !path.starts_with('/')
+        && !path
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == "..")
+        && !(cfg!(windows) && (path.contains('\\') || path.as_bytes().get(1) == Some(&b':')))
 }
 
 fn git_ts_files(root: &Path) -> Option<GitTsFiles> {
-    let loc = GitLoc::for_worktree(root);
-    // off-loop: callers are the crawl's blocking task and CLI/MCP processes.
-    #[expect(clippy::disallowed_methods)]
-    let out = loc.git_command(&["ls-files", "-z"]).output().ok()?;
-    if !out.status.success() {
+    if root.to_str().is_none() {
         return Some(GitTsFiles {
             files: Vec::new(),
             succeeded: false,
+            error: Some(GitListUnavailable::UnsupportedRoot),
         });
     }
+    let loc = match GitLoc::for_worktree_checked(root) {
+        Ok(loc) => loc,
+        Err(error) => {
+            return Some(GitTsFiles {
+                files: Vec::new(),
+                succeeded: false,
+                error: Some(GitListUnavailable::GitUnavailable(error)),
+            });
+        }
+    };
+    // off-loop: callers are the crawl's blocking task and CLI/MCP processes.
+    let mut policy = thegn_core::git_run::GitPolicy::read(thegn_core::remote::GITLOC_READ_DEADLINE);
+    policy.stdout_cap = MAX_GIT_TS_FILE_OUTPUT_BYTES + 1;
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let stdout = match loc.git_run(&["ls-files", "-z", "--deduplicate"], &policy, &cancel) {
+        thegn_core::git_run::GitOutcome::Ok(bytes)
+            if bytes.len() <= MAX_GIT_TS_FILE_OUTPUT_BYTES =>
+        {
+            bytes
+        }
+        thegn_core::git_run::GitOutcome::EmptyOk => Vec::new(),
+        thegn_core::git_run::GitOutcome::Exit { .. } => {
+            return Some(GitTsFiles {
+                files: Vec::new(),
+                succeeded: false,
+                error: Some(GitListUnavailable::CommandFailed),
+            });
+        }
+        _ => return None,
+    };
+    let files = match parse_git_ts_files(&stdout) {
+        Ok(files) => files,
+        Err(error) => {
+            let reason = error.to_string();
+            let error = if reason.contains("non-UTF-8 path")
+                || reason.contains("non-relative or malformed path")
+            {
+                GitListUnavailable::UnsupportedPath(reason)
+            } else {
+                GitListUnavailable::InvalidListing(reason)
+            };
+            return Some(GitTsFiles {
+                files: Vec::new(),
+                succeeded: false,
+                error: Some(error),
+            });
+        }
+    };
     Some(GitTsFiles {
-        files: String::from_utf8_lossy(&out.stdout)
-            .split('\0')
-            .filter(|s| !s.is_empty())
-            .filter(|rel| Lang::from_path(rel).is_some())
-            .map(PathBuf::from)
+        files: files
+            .into_iter()
+            .filter(|rel| rel.to_str().and_then(Lang::from_path).is_some())
             .collect(),
         succeeded: true,
+        error: None,
     })
 }
 
@@ -93,16 +222,31 @@ fn git_ts_files(root: &Path) -> Option<GitTsFiles> {
 /// unreadable file is skipped, never fatal.
 pub fn crawl_worktree(root: &Path, cap: usize, db: &Db) -> CrawlOutcome {
     let cap = cap.max(1);
-    let root_s = root.to_string_lossy().into_owned();
+    let Some(root_s) = root.to_str() else {
+        return CrawlOutcome {
+            changed: false,
+            ts_files: 0,
+            indexed: 0,
+            partial: false,
+            listed: false,
+            unavailable: Some(GitListUnavailable::UnsupportedRoot),
+        };
+    };
     let listing = git_ts_files(root);
     let listed = listing.is_some();
     let succeeded = listing.as_ref().is_some_and(|listing| listing.succeeded);
+    let unavailable = match &listing {
+        Some(listing) => listing.error.clone(),
+        None => Some(GitListUnavailable::GitUnavailable(
+            "execution was unavailable".to_string(),
+        )),
+    };
     let files = listing.map_or_else(Vec::new, |listing| listing.files);
     let ts_files = files.len();
     let partial = ts_files > cap;
     let whole_listing: HashSet<String> = files
         .iter()
-        .map(|rel| root.join(rel).to_string_lossy().into_owned())
+        .filter_map(|rel| root.join(rel).to_str().map(str::to_owned))
         .collect();
 
     let mut outcome = CrawlOutcome {
@@ -111,29 +255,42 @@ pub fn crawl_worktree(root: &Path, cap: usize, db: &Db) -> CrawlOutcome {
         indexed: 0,
         partial,
         listed,
+        unavailable,
     };
 
     for rel in files.into_iter().take(cap) {
-        let Some(lang) = Lang::from_path(&rel.to_string_lossy()) else {
+        let Some(lang) = rel.to_str().and_then(Lang::from_path) else {
             continue;
         };
         let abs = root.join(&rel);
-        let abs_s = abs.to_string_lossy().into_owned();
+        let Some(abs_s) = abs.to_str().map(str::to_owned) else {
+            continue;
+        };
         let Ok(src) = std::fs::read_to_string(&abs) else {
             continue;
         };
         outcome.indexed += 1;
-        let hash = source_hash(&src);
-        // Incremental skip: unchanged source ⇒ its rows are already current
-        // (whether written here or by the blast-radius builder — same hash).
-        if db.file_source_hash(&abs_s).ok().flatten().as_deref() == Some(hash.as_str()) {
+        // The version prefix invalidates rows written with the previous entity
+        // ID algorithm, even when their source text has not changed.
+        let content_hash = source_hash(&src);
+        let hash = format!("semantic-index-v2:{content_hash}");
+        let graph_hash = format!("semantic-graph-v4:{content_hash}");
+        // The crawler's marker is deliberately distinct from the graph
+        // builder's completion marker: the crawler does not query LSP. It can
+        // still skip rows already completed by the builder for the same text.
+        if db
+            .file_source_hash(&abs_s)
+            .ok()
+            .flatten()
+            .is_some_and(|stored| stored == hash || stored == graph_hash)
+        {
             continue;
         }
         let entities = semantic::parse_entities(&src, lang);
         let rows: Vec<SemEntityRow> = entities
             .iter()
             .map(|e| SemEntityRow {
-                id: entity_id(&root_s, &abs_s, &e.name, e.kind),
+                id: entity_id_at(root_s, &abs_s, &e.name, e.kind, e.start_line),
                 file: abs_s.clone(),
                 name: e.name.clone(),
                 kind: e.kind,
@@ -143,12 +300,19 @@ pub fn crawl_worktree(root: &Path, cap: usize, db: &Db) -> CrawlOutcome {
             })
             .collect();
         // best-effort: the index is derived state (a fresh DB rebuilds it).
-        if db.replace_file_entities(&abs_s, &rows).is_ok() {
+        // A file with no entities still records its hash, or every crawl would
+        // re-parse it and report a change.
+        let written = if rows.is_empty() {
+            db.replace_file_without_entities(&abs_s, &hash)
+        } else {
+            db.replace_file_entities(&abs_s, &rows)
+        };
+        if written.is_ok() {
             outcome.changed = true;
         }
     }
     if succeeded {
-        match db.prune_unlisted_semantic_files(&root_s, &whole_listing) {
+        match db.prune_unlisted_semantic_files(root_s, &whole_listing) {
             Ok(pruned) if pruned > 0 => outcome.changed = true,
             Ok(_) => {}
             Err(error) => tracing::debug!(
@@ -173,35 +337,138 @@ pub struct MapLoad {
     pub map: RepoMap,
     /// The worktree has ≥1 tree-sitter-served file in its git listing.
     pub has_ts_files: bool,
+    /// Git could not provide a complete representable file listing.
+    pub unavailable: Option<GitListUnavailable>,
 }
 
 pub fn load_repo_map(root: &Path, cap: usize, db: &Db, file_filter: Option<&str>) -> MapLoad {
-    let root_s = root.to_string_lossy().into_owned();
+    let Some(root_s) = root.to_str() else {
+        return MapLoad {
+            map: RepoMap::new(Vec::new(), false),
+            has_ts_files: false,
+            unavailable: Some(GitListUnavailable::UnsupportedRoot),
+        };
+    };
 
     // Inline first-use crawl when the index is empty for this worktree.
-    let mut rows = db.entities_under(&root_s).unwrap_or_default();
-    let mut ts_files = git_ts_files(root).map_or(0, |listing| listing.files.len());
+    let mut rows = db.entities_under(root_s).unwrap_or_default();
+    let listing = git_ts_files(root);
+    let unavailable = match &listing {
+        Some(listing) => listing.error.clone(),
+        None => Some(GitListUnavailable::GitUnavailable(
+            "execution was unavailable".to_string(),
+        )),
+    };
+    let mut ts_files = listing
+        .as_ref()
+        .filter(|listing| listing.succeeded)
+        .map_or(0, |listing| listing.files.len());
     if rows.is_empty() && ts_files > 0 {
         let outcome = crawl_worktree(root, cap, db);
         ts_files = outcome.ts_files;
-        rows = db.entities_under(&root_s).unwrap_or_default();
+        rows = db.entities_under(root_s).unwrap_or_default();
     }
-    // Partial iff the listing outran the cap (independent of empty-entity files).
-    let partial = ts_files > cap.max(1);
+    load_map_from_rows(
+        root_s,
+        cap,
+        db,
+        file_filter,
+        rows,
+        Some(ts_files),
+        unavailable,
+    )
+}
 
-    // Degrees for the ranking signal, indexed by entity id.
+/// Read a repo map without writing to the persisted state database. A cold
+/// index is built in an isolated in-memory database and discarded after the
+/// map has been rendered.
+pub fn load_repo_map_read_only(
+    root: &Path,
+    cap: usize,
+    db: Option<&Db>,
+    file_filter: Option<&str>,
+) -> anyhow::Result<MapLoad> {
+    let root_s = root
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("worktree root is not valid UTF-8"))?;
+    if let Some(db) = db {
+        match db.entities_under(root_s) {
+            Ok(rows) if !rows.is_empty() => {
+                let listing = git_ts_files(root);
+                let unavailable = match &listing {
+                    Some(listing) => listing.error.clone(),
+                    None => Some(GitListUnavailable::GitUnavailable(
+                        "execution was unavailable".to_string(),
+                    )),
+                };
+                let count = listing
+                    .as_ref()
+                    .filter(|listing| listing.succeeded)
+                    .map(|listing| listing.files.len());
+                return Ok(load_map_from_rows(
+                    root_s,
+                    cap,
+                    db,
+                    file_filter,
+                    rows,
+                    count,
+                    unavailable,
+                ));
+            }
+            Ok(_) => {}
+            Err(error) if missing_sem_entity_table(&error) => {}
+            Err(error) => return Err(error),
+        }
+    }
+
+    let scratch = Db::open_memory()?;
+    let outcome = crawl_worktree(root, cap, &scratch);
+    let rows = scratch.entities_under(root_s)?;
+    Ok(load_map_from_rows(
+        root_s,
+        cap,
+        &scratch,
+        file_filter,
+        rows,
+        Some(outcome.ts_files),
+        outcome.unavailable,
+    ))
+}
+
+fn missing_sem_entity_table(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<rusqlite::Error>()
+            .is_some_and(|error| match error {
+                rusqlite::Error::SqliteFailure(_, Some(message)) => {
+                    message == "no such table: sem_entity"
+                }
+                _ => false,
+            })
+    })
+}
+
+fn load_map_from_rows(
+    root_s: &str,
+    cap: usize,
+    db: &Db,
+    file_filter: Option<&str>,
+    rows: Vec<SemEntityRow>,
+    listed_ts_files: Option<usize>,
+    unavailable: Option<GitListUnavailable>,
+) -> MapLoad {
+    let ts_files = listed_ts_files.unwrap_or(0);
+    let partial = ts_files > cap.max(1);
     let degrees: std::collections::HashMap<String, u32> = db
         .caller_degrees()
         .unwrap_or_default()
         .into_iter()
         .collect();
 
-    let root_prefix = format!("{root_s}/");
+    let root_prefix = format!("{}/", root_s.trim_end_matches('/'));
     let want_file = file_filter.map(|f| f.trim_start_matches("./").to_string());
-
     let mut entities: Vec<MapEntity> = Vec::new();
     for r in rows {
-        // Relativize the absolute store path for display.
         let rel = r
             .file
             .strip_prefix(&root_prefix)
@@ -220,10 +487,11 @@ pub fn load_repo_map(root: &Path, cap: usize, db: &Db, file_filter: Option<&str>
             degree: degrees.get(&r.id).copied().unwrap_or(0),
         });
     }
-
+    let has_ts_files = ts_files > 0 || (unavailable.is_some() && !entities.is_empty());
     MapLoad {
         map: RepoMap::new(entities, partial),
-        has_ts_files: ts_files > 0,
+        has_ts_files,
+        unavailable,
     }
 }
 
@@ -310,7 +578,7 @@ pub(crate) fn maybe_spawn_crawl(
     };
     let waker = waker.clone();
     tokio::task::spawn_blocking(move || {
-        crate::platform::qos::set_self(crate::platform::qos::Qos::Background);
+        let _qos = crate::platform::qos::scoped(crate::platform::qos::Qos::Background);
         let Ok(db) = Db::open() else {
             return;
         };
@@ -336,12 +604,14 @@ pub fn index_symbol_matches(
     max: usize,
     db: &Db,
 ) -> Vec<(String, u64, String, &'static str)> {
-    let root_s = root.to_string_lossy().into_owned();
-    let root_prefix = format!("{root_s}/");
+    let Some(root_s) = root.to_str() else {
+        return Vec::new();
+    };
+    let root_prefix = format!("{}/", root_s.trim_end_matches('/'));
     let needle = query.to_ascii_lowercase();
     let mut out = Vec::new();
     let mut seen: HashSet<(String, u32)> = HashSet::new();
-    for r in db.entities_under(&root_s).unwrap_or_default() {
+    for r in db.entities_under(root_s).unwrap_or_default() {
         if out.len() >= max {
             break;
         }
@@ -365,6 +635,169 @@ mod tests {
     use super::*;
     use std::fs;
     use std::process::ExitStatus;
+
+    #[test]
+    fn ls_files_parser_keeps_delimiters_and_rejects_unsupported_records() {
+        assert_eq!(
+            parse_git_ts_files(b"src/a\nb.rs\0src/c\td.rs\0").unwrap(),
+            vec![PathBuf::from("src/a\nb.rs"), PathBuf::from("src/c\td.rs")]
+        );
+
+        for (output, expected) in [
+            (&b"src/file.rs"[..], "truncated NUL-framed"),
+            (&b"src/file.rs\0\0"[..], "empty path"),
+            (&b"src/file.rs\0src/file.rs\0"[..], "duplicate path"),
+            (&b"src/bad-\xff.rs\0"[..], "non-UTF-8 path"),
+            (&b"../outside.rs\0"[..], "non-relative"),
+            (&b"src/../outside.rs\0"[..], "non-relative"),
+            (&b"/absolute.rs\0"[..], "non-relative"),
+        ] {
+            let error = parse_git_ts_files(output).unwrap_err().to_string();
+            assert!(error.contains(expected), "{output:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn ls_files_parser_enforces_path_and_record_budgets() {
+        let mut long_path = vec![b'x'; MAX_GIT_TS_FILE_PATH_BYTES + 1];
+        long_path.push(0);
+        assert!(
+            parse_git_ts_files(&long_path)
+                .unwrap_err()
+                .to_string()
+                .contains("path exceeds")
+        );
+
+        let mut within_limit = Vec::with_capacity(MAX_GIT_TS_FILE_RECORDS * 16);
+        for index in 0..MAX_GIT_TS_FILE_RECORDS {
+            within_limit.extend_from_slice(format!("path-{index:06}.rs\0").as_bytes());
+        }
+        assert_eq!(
+            parse_git_ts_files(&within_limit).unwrap().len(),
+            MAX_GIT_TS_FILE_RECORDS
+        );
+        within_limit.extend_from_slice(b"path-over-limit.rs\0");
+        assert!(
+            parse_git_ts_files(&within_limit)
+                .unwrap_err()
+                .to_string()
+                .contains("too many paths")
+        );
+
+        let oversized = vec![b'x'; MAX_GIT_TS_FILE_OUTPUT_BYTES + 1];
+        assert!(
+            parse_git_ts_files(&oversized)
+                .unwrap_err()
+                .to_string()
+                .contains("byte limit")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unsupported_native_path_reaches_map_consumer_and_preserves_cached_rows() {
+        use std::os::unix::ffi::OsStringExt;
+        use thegn_core::semantic::EntityKind;
+
+        let temp = tempfile::tempdir().unwrap();
+        assert!(git(temp.path(), &["init", "-q"]).success());
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let unsupported = root.join(std::ffi::OsString::from_vec(b"bad-\xff.rs".to_vec()));
+        fs::write(&unsupported, "pub fn unsupported() {}\n").unwrap();
+        fs::write(root.join("cached.rs"), "pub fn cached() {}\n").unwrap();
+        assert!(git(&root, &["add", "-A"]).success());
+
+        let db = Db::open_memory().unwrap();
+        let cached_file = root.join("cached.rs").to_string_lossy().into_owned();
+        db.upsert_entity(&SemEntityRow {
+            id: "cached-row".into(),
+            file: cached_file,
+            name: "cached_entity".into(),
+            kind: EntityKind::Function,
+            start_line: 1,
+            end_line: 1,
+            source_hash: "cached-hash".into(),
+        })
+        .unwrap();
+
+        let outcome = crawl_worktree(&root, 100, &db);
+        assert!(outcome.listed);
+        assert!(!outcome.changed);
+        let loaded = load_repo_map(&root, 100, &db, None);
+        assert!(
+            loaded
+                .unavailable
+                .as_ref()
+                .is_some_and(|reason| matches!(reason, GitListUnavailable::UnsupportedPath(_)))
+        );
+        assert_eq!(loaded.map.rows(10)[0].name, "cached_entity");
+        assert_eq!(db.entities_under(&root.to_string_lossy()).unwrap().len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn crawl_keeps_delimiter_bearing_paths_as_distinct_rows() {
+        let temp = tempfile::tempdir().unwrap();
+        assert!(git(temp.path(), &["init", "-q"]).success());
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let first = PathBuf::from("src/line\nbreak.rs");
+        let second = PathBuf::from("src/tab\tname.rs");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join(&first), "pub fn first_entity() {}\n").unwrap();
+        fs::write(root.join(&second), "pub fn second_entity() {}\n").unwrap();
+        assert!(git(&root, &["add", "-A"]).success());
+
+        let db = Db::open_memory().unwrap();
+        let outcome = crawl_worktree(&root, 100, &db);
+        assert_eq!(outcome.indexed, 2);
+        let rows = db.entities_under(&root.to_string_lossy()).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(
+            rows.iter()
+                .any(|row| row.file.ends_with("/src/line\nbreak.rs"))
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row.file.ends_with("/src/tab\tname.rs"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn invalid_native_root_cannot_alias_a_valid_replacement_character_root() {
+        use std::os::unix::ffi::OsStringExt;
+        use thegn_core::semantic::EntityKind;
+
+        let temp = tempfile::tempdir().unwrap();
+        let valid = temp.path().join("root-\u{fffd}");
+        let invalid = temp
+            .path()
+            .join(std::ffi::OsString::from_vec(b"root-\xff".to_vec()));
+        fs::create_dir(&valid).unwrap();
+        fs::create_dir(&invalid).unwrap();
+        assert_eq!(valid.to_string_lossy(), invalid.to_string_lossy());
+
+        let db = Db::open_memory().unwrap();
+        db.upsert_entity(&SemEntityRow {
+            id: "valid-root-row".into(),
+            file: valid.join("cached.rs").to_string_lossy().into_owned(),
+            name: "valid_root_entity".into(),
+            kind: EntityKind::Function,
+            start_line: 1,
+            end_line: 1,
+            source_hash: "seeded".into(),
+        })
+        .unwrap();
+
+        let valid_map = load_repo_map(&valid, 10, &db, None);
+        let invalid_map = load_repo_map(&invalid, 10, &db, None);
+        assert_eq!(valid_map.map.rows(10)[0].name, "valid_root_entity");
+        assert!(matches!(
+            invalid_map.unavailable,
+            Some(GitListUnavailable::UnsupportedRoot)
+        ));
+        assert!(invalid_map.map.is_empty());
+    }
 
     fn git(root: &Path, args: &[&str]) -> ExitStatus {
         #[expect(clippy::disallowed_methods)]
@@ -414,5 +847,115 @@ mod tests {
                 .iter()
                 .any(|entity| entity.file.ends_with("/a.rs"))
         );
+    }
+
+    #[test]
+    fn read_only_map_crawls_when_legacy_schema_has_no_semantic_tables() {
+        let temp = tempfile::tempdir().unwrap();
+        assert!(git(temp.path(), &["init", "-q"]).success());
+        let root = fs::canonicalize(temp.path()).unwrap();
+        assert!(git(&root, &["config", "user.name", "Semantic Test"]).success());
+        assert!(git(&root, &["config", "user.email", "semantic@example.invalid"]).success());
+        fs::write(root.join("lib.rs"), "pub fn legacy_entity() {}\n").unwrap();
+        assert!(git(&root, &["add", "lib.rs"]).success());
+        assert!(git(&root, &["commit", "-qm", "seed"]).success());
+
+        let legacy_path = temp.path().join("legacy.db");
+        drop(thegn_core::db::Db::open_at(&legacy_path).unwrap());
+        {
+            let legacy = rusqlite::Connection::open(&legacy_path).unwrap();
+            legacy
+                .pragma_update(None, "journal_mode", "DELETE")
+                .unwrap();
+            legacy
+                .execute_batch("DROP TABLE sem_edge; DROP TABLE sem_entity;")
+                .unwrap();
+            legacy.pragma_update(None, "user_version", 41).unwrap();
+        }
+        let legacy = thegn_core::db::Db::open_read_only_at(&legacy_path)
+            .unwrap()
+            .unwrap();
+        let loaded = load_repo_map_read_only(&root, 32, Some(&legacy), None).unwrap();
+
+        assert!(loaded.has_ts_files);
+        assert_eq!(loaded.map.total(), 1);
+        assert_eq!(loaded.map.rows(100)[0].name, "legacy_entity");
+    }
+
+    #[test]
+    fn read_only_map_preserves_unrelated_semantic_query_errors() {
+        let temp = tempfile::tempdir().unwrap();
+        let legacy_path = temp.path().join("malformed.db");
+        {
+            let malformed = rusqlite::Connection::open(&legacy_path).unwrap();
+            malformed
+                .execute_batch("CREATE TABLE sem_entity (id TEXT);")
+                .unwrap();
+            malformed.pragma_update(None, "user_version", 41).unwrap();
+        }
+        let malformed = thegn_core::db::Db::open_read_only_at(&legacy_path)
+            .unwrap()
+            .unwrap();
+
+        let error = match load_repo_map_read_only(temp.path(), 32, Some(&malformed), None) {
+            Err(error) => error,
+            Ok(_) => panic!("an unrelated semantic schema error must propagate"),
+        };
+        assert!(!missing_sem_entity_table(&error));
+    }
+
+    /// THE-3359: a tree-sitter file with no entities must record its hash so an
+    /// unchanged re-crawl neither re-parses it nor reports a change (wake).
+    #[test]
+    fn crawl_skips_unchanged_file_with_zero_entities() {
+        let temp = tempfile::tempdir().unwrap();
+        assert!(git(temp.path(), &["init", "-q"]).success());
+        let root = fs::canonicalize(temp.path()).unwrap();
+        fs::write(root.join("mod.rs"), "").unwrap();
+        assert!(git(&root, &["add", "mod.rs"]).success());
+
+        let db = Db::open_memory().unwrap();
+        let first = crawl_worktree(&root, 100, &db);
+        assert!(first.listed);
+        assert_eq!(first.indexed, 1);
+        assert!(first.changed, "the first crawl records the empty file");
+        assert!(
+            db.entities_under(&root.to_string_lossy())
+                .unwrap()
+                .is_empty(),
+            "the hash marker is not an entity"
+        );
+
+        let second = crawl_worktree(&root, 100, &db);
+        assert!(
+            !second.changed,
+            "an unchanged zero-entity file must not wake the UI on every crawl"
+        );
+    }
+
+    #[test]
+    fn readers_relativize_rows_for_a_trailing_slash_root() {
+        use thegn_core::semantic::EntityKind;
+
+        let temp = tempfile::tempdir().unwrap();
+        let canonical = fs::canonicalize(temp.path()).unwrap();
+        let root = PathBuf::from(format!("{}/", canonical.display()));
+        let file = canonical.join("src/lib.rs").to_string_lossy().into_owned();
+        let db = Db::open_memory().unwrap();
+        db.upsert_entity(&SemEntityRow {
+            id: "lib-fn".into(),
+            file,
+            name: "library_fn".into(),
+            kind: EntityKind::Function,
+            start_line: 7,
+            end_line: 7,
+            source_hash: "hash".into(),
+        })
+        .unwrap();
+
+        let filtered = load_repo_map(&root, 100, &db, Some("src/lib.rs"));
+        assert_eq!(filtered.map.rows(10)[0].file, "src/lib.rs");
+        let symbols = index_symbol_matches(&root, "library_fn", 10, &db);
+        assert_eq!(symbols[0].0, "src/lib.rs");
     }
 }

@@ -19,8 +19,9 @@
 //! (`candidate_homes`) and each is gathered separately; reading only the one
 //! home the env var currently points at would show one account out of eight.
 //!
-//! Source per provider: **Codex** asks its local `codex app-server` for the
-//! documented rate-limit snapshot; **Claude** reads the documented status-line
+//! Source per provider: **Codex** first reads the latest local rollout's
+//! `token_count` rate-limit snapshot, then can ask its local `codex app-server`
+//! when live consent is enabled; **Claude** reads the documented status-line
 //! JSON snapshot; **Antigravity** uses its opt-in local-token quota request.
 
 use std::collections::HashMap;
@@ -92,6 +93,14 @@ fn gather_if_enabled(
 }
 
 fn gather_enabled(cfg: &UsageConfig, registered: &[HomeCandidate]) -> Vec<AccountUsage> {
+    gather_enabled_at(cfg, registered, ANTIGRAVITY_QUOTA_URL)
+}
+
+fn gather_enabled_at(
+    cfg: &UsageConfig,
+    registered: &[HomeCandidate],
+    antigravity_endpoint: &str,
+) -> Vec<AccountUsage> {
     let now = thegn_core::util::now();
     let mut homes = usage::discover_homes(&candidate_homes(cfg, registered));
     homes.retain(|home| home.provider != "antigravity" || home.dir.is_dir());
@@ -116,32 +125,13 @@ fn gather_enabled(cfg: &UsageConfig, registered: &[HomeCandidate]) -> Vec<Accoun
     for home in &claude_homes {
         rows.push(claude_usage(cfg, client, home));
     }
-    for chunk in net_homes.chunks(FETCH_CONCURRENCY) {
-        std::thread::scope(|s| {
-            let handles: Vec<_> = chunk
-                .iter()
-                .map(|home| {
-                    s.spawn(move || match home.provider.as_str() {
-                        "claude" => claude_usage(cfg, client, home),
-                        "antigravity" => antigravity_usage(cfg, client, home, now),
-                        other => AccountUsage::unavailable(other, other, "unknown provider"),
-                    })
-                })
-                .collect();
-            for h in handles {
-                // A panicking fetch must not poison the whole gather; the
-                // account it was for simply reports unreadable.
-                match h.join() {
-                    Ok(row) => rows.push(row),
-                    Err(_) => rows.push(AccountUsage::unavailable(
-                        "claude",
-                        "Claude",
-                        "gather panicked",
-                    )),
-                }
-            }
-        });
-    }
+    rows.extend(fetch_concurrently(&net_homes, |home| {
+        match home.provider.as_str() {
+            "claude" => claude_usage(cfg, client, home),
+            "antigravity" => antigravity_usage_at(cfg, client, home, now, antigravity_endpoint),
+            other => AccountUsage::unavailable(other, other, "unknown provider"),
+        }
+    }));
     // Rows come back grouped by local-vs-network above, so restore the
     // provider order the user configured before handing them to the UI.
     rows.sort_by_key(|r| {
@@ -153,13 +143,49 @@ fn gather_enabled(cfg: &UsageConfig, registered: &[HomeCandidate]) -> Vec<Accoun
     let now = thegn_core::util::now();
     for row in &mut rows {
         if row.state == thegn_core::usage::UsageState::Ok {
-            row.fetched_at = Some(now);
-            row.stale = false;
+            if row.fetched_at.is_none() {
+                row.fetched_at = Some(now);
+            }
+            if row.provider != "codex" || row.observed_at.is_none() {
+                row.stale = false;
+            } else if row
+                .observed_at
+                .is_some_and(|at| now.saturating_sub(at) > cfg.poll_interval_secs as i64 * 2)
+            {
+                row.stale = true;
+            }
         }
     }
     let rows = usage::dedupe_by_identity(rows);
     for row in &rows {
         log_gathered_row(row);
+    }
+    rows
+}
+
+/// Run `fetch` for each home, at most `FETCH_CONCURRENCY` at a time, keeping
+/// the input order. A panicking fetch must not poison the whole gather: the
+/// account it was for reports unreadable under its own provider and home.
+fn fetch_concurrently(
+    homes: &[UsageHome],
+    fetch: impl Fn(&UsageHome) -> AccountUsage + Sync,
+) -> Vec<AccountUsage> {
+    let fetch = &fetch;
+    let mut rows = Vec::with_capacity(homes.len());
+    for chunk in homes.chunks(FETCH_CONCURRENCY) {
+        std::thread::scope(|s| {
+            let handles: Vec<_> = chunk
+                .iter()
+                .map(|home| (home, s.spawn(move || fetch(home))))
+                .collect();
+            for (home, h) in handles {
+                rows.push(h.join().unwrap_or_else(|_| {
+                    let label = home.fallback_label(&format!(".{}", home.provider));
+                    AccountUsage::unavailable(&home.provider, &label, "gather panicked")
+                        .with_home(&home.dir)
+                }));
+            }
+        });
     }
     rows
 }
@@ -196,8 +222,8 @@ const ROLLUP_DAYS: u64 = 30;
 /// The outcome of a rollup scan.
 pub struct RollupResult {
     pub rollup: thegn_core::usage_tokens::TokenRollup,
-    /// Files skipped because the `MAX_TRANSCRIPTS` cap was reached. Non-zero means the
-    /// totals are a floor, not a total — never present them as complete.
+    /// Files omitted by a scan cap or containing lines that could not be read.
+    /// Non-zero means the totals are a floor, not a complete total.
     pub skipped: usize,
 }
 
@@ -238,7 +264,7 @@ pub fn token_rollup(cfg: &UsageConfig) -> Option<RollupResult> {
     }
     // Newest first, so the cap keeps the most relevant files.
     files.sort_by_key(|f| std::cmp::Reverse(f.0));
-    let skipped = files.len().saturating_sub(MAX_TRANSCRIPTS);
+    let mut skipped = files.len().saturating_sub(MAX_TRANSCRIPTS);
     files.truncate(MAX_TRANSCRIPTS);
 
     let mut rollup = thegn_core::usage_tokens::TokenRollup::default();
@@ -251,15 +277,90 @@ pub fn token_rollup(cfg: &UsageConfig) -> Option<RollupResult> {
             .and_then(|p| p.file_name())
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_default();
-        if let Ok(bytes) = std::fs::read(path) {
-            // The transcript token fold is Claude's `TOKENS` seam op; it
-            // delegates to the same `usage_tokens::fold_transcript` as before.
-            if let Some(h) = thegn_core::harness::harness("claude") {
-                h.fold_transcript(&bytes, &default_project, &mut seen, &mut rollup);
-            }
+        let Ok(file) = std::fs::File::open(path) else {
+            continue;
+        };
+        // The transcript token fold is Claude's `TOKENS` seam op; it
+        // delegates to the same `usage_tokens::fold_transcript` as before.
+        let Some(h) = thegn_core::harness::harness("claude") else {
+            continue;
+        };
+        // Streamed in bounded line-aligned chunks: a multi-GB transcript must
+        // not be loaded whole onto the blocking pool.
+        let mut file_seen = seen.clone();
+        let mut file_rollup = thegn_core::usage_tokens::TokenRollup::default();
+        let incomplete_lines = stream_transcript_chunks(
+            &mut std::io::BufReader::new(file),
+            TRANSCRIPT_LINE_CAP,
+            TRANSCRIPT_CHUNK_BYTES,
+            |chunk| h.fold_transcript(chunk, &default_project, &mut file_seen, &mut file_rollup),
+        );
+        if incomplete_lines > 0 {
+            skipped += 1;
+            tracing::debug!(
+                target: "thegn::usage",
+                path = %path.display(),
+                incomplete_lines,
+                "token rollup omitted incomplete transcript lines"
+            );
         }
+        seen = file_seen;
+        rollup.merge(&file_rollup);
     }
     Some(RollupResult { rollup, skipped })
+}
+
+/// Longest transcript line the token rollup reads. Lines carrying inline
+/// attachments can run to megabytes; anything past this is skipped rather than
+/// buffered.
+const TRANSCRIPT_LINE_CAP: usize = 16 * 1024 * 1024;
+
+/// Whole lines are batched up to roughly this many bytes per fold call, so peak
+/// memory per transcript is about one chunk plus one line, whatever the file size.
+const TRANSCRIPT_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+
+/// Feed `reader` to `fold` as chunks of whole lines, each chunk roughly
+/// `chunk_bytes` long, never buffering a line past `line_cap`. Over-cap lines
+/// and invalid UTF-8 records are skipped; return their count. A read error ends
+/// the stream, keeping what was already folded.
+fn stream_transcript_chunks(
+    reader: &mut impl std::io::BufRead,
+    line_cap: usize,
+    chunk_bytes: usize,
+    mut fold: impl FnMut(&[u8]),
+) -> usize {
+    let mut chunk = Vec::new();
+    let mut line = Vec::new();
+    let mut incomplete = 0;
+    loop {
+        match read_bounded_line(reader, &mut line, line_cap) {
+            Ok(BoundedLine::Line) => {
+                if std::str::from_utf8(&line).is_err() {
+                    incomplete += 1;
+                    continue;
+                }
+                chunk.extend_from_slice(&line);
+                if line.last() != Some(&b'\n') {
+                    chunk.push(b'\n');
+                }
+                if chunk.len() >= chunk_bytes {
+                    fold(&chunk);
+                    chunk.clear();
+                }
+            }
+            Ok(BoundedLine::TooLong) => {
+                incomplete += 1;
+                if skip_rest_of_line(reader).is_err() {
+                    break;
+                }
+            }
+            Ok(BoundedLine::Eof) | Err(_) => break,
+        }
+    }
+    if !chunk.is_empty() {
+        fold(&chunk);
+    }
+    incomplete
 }
 
 /// Every `*.jsonl` under `root` modified at or after `cutoff`, with its mtime.
@@ -323,9 +424,8 @@ pub(crate) fn candidate_homes(
         if usage::has_configured_home(&cfg.accounts, provider_id) {
             continue;
         }
-        // Antigravity has no relocatable credential home — its token lives at
-        // one fixed path — so it gets a single synthetic home rather than being
-        // dropped for lack of an `account::Provider` entry.
+        // Antigravity has no `account::Provider` entry, so add its default home
+        // only when no enabled configured home above suppresses this fallback.
         let dir = match account::provider(provider_id) {
             Some(p) => account::effective_config_dir(p).map(PathBuf::from),
             None if provider_id == "antigravity" => antigravity_home(),
@@ -383,6 +483,7 @@ pub fn discovery_roots(cfg: &UsageConfig) -> Vec<PathBuf> {
         .iter()
         .map(|root| PathBuf::from(thegn_core::util::expand_tilde(root)))
         .collect();
+    let user_home = std::env::var_os("HOME").map(PathBuf::from);
     for provider_id in &cfg.providers {
         let Some(spec) = account::provider(provider_id) else {
             continue;
@@ -390,17 +491,46 @@ pub fn discovery_roots(cfg: &UsageConfig) -> Vec<PathBuf> {
         let Some(home) = account::effective_config_dir(spec).map(PathBuf::from) else {
             continue;
         };
-        if home
-            .file_name()
-            .is_some_and(|name| name == spec.default_dir)
-            && let Some(root) = home.parent().and_then(Path::parent)
-            && root.parent().is_some()
-            && !roots.contains(&root.to_path_buf())
+        if let Some(root) = derived_profile_root(&home, spec.default_dir, user_home.as_deref())
+            && !roots.contains(&root)
         {
-            roots.push(root.to_path_buf());
+            roots.push(root);
         }
     }
     roots
+}
+
+/// The profile root implied by an active credential home shaped like
+/// `<root>/<profile>/<default_dir>` (a fake `$HOME` under a profile root).
+///
+/// The ambient `$HOME/<default_dir>` has the same shape, but its "profile" is
+/// the user's real home and its "root" is the directory holding every user's
+/// home (`/home`). Scanning that would read other accounts' credential homes,
+/// which `profile_roots` never asked for, so it implies no root.
+fn derived_profile_root(
+    home: &Path,
+    default_dir: &str,
+    user_home: Option<&Path>,
+) -> Option<PathBuf> {
+    if home.file_name().is_none_or(|name| name != default_dir) {
+        return None;
+    }
+    let profile = home.parent()?;
+    if let Some(user_home) = user_home {
+        let same_identity = match (
+            thegn_core::util::file_identity(user_home),
+            thegn_core::util::file_identity(profile),
+        ) {
+            (Some(user_home_id), Some(profile_id)) => user_home_id == profile_id,
+            _ => false,
+        };
+        if same_identity || user_home == profile {
+            return None;
+        }
+    }
+    let root = profile.parent()?;
+    root.parent()?;
+    Some(root.to_path_buf())
 }
 
 /// Whether the current config admits a discovered account under `root`.
@@ -466,7 +596,7 @@ fn shared_client() -> Option<&'static reqwest::blocking::Client> {
         .get_or_init(|| {
             #[cfg(test)]
             CLIENT_BUILDS.fetch_add(1, Ordering::SeqCst);
-            reqwest::blocking::Client::builder()
+            crate::blocking_reqwest_client_builder()
                 .timeout(FETCH_TIMEOUT)
                 .user_agent("thegn-usage")
                 .redirect(reqwest::redirect::Policy::none())
@@ -486,10 +616,9 @@ fn safe_retry_after(headers: &reqwest::header::HeaderMap) -> Option<String> {
         .map(|seconds| seconds.to_string())
 }
 
-// --- Codex: documented local app-server -----------------------------------
+// --- Codex: local rollout plus consent-gated app-server --------------------
 
 /// The most-recently-modified `rollout-*.jsonl` under `root` (recursively).
-#[cfg(test)]
 fn newest_rollout(root: &Path) -> Option<PathBuf> {
     let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
     let mut stack = vec![root.to_path_buf()];
@@ -537,6 +666,34 @@ fn codex_usage_with(
             .with_home(&home.dir)
             .with_reason(reason, note)
     };
+    if home.dir.is_dir()
+        && let Some(path) = newest_rollout(&home.dir.join("sessions"))
+    {
+        match std::fs::read(path) {
+            Ok(bytes) => {
+                if let Some(mut account) = thegn_core::usage::parse_codex_rollup(&bytes, now) {
+                    account.account_label = label;
+                    account.fetched_at = account.observed_at;
+                    return account.with_home(&home.dir);
+                }
+                if !cfg.allow_network {
+                    return unavailable(
+                        thegn_core::usage::UsageReason::Other("no local rate-limit data".into()),
+                        "no local rate-limit data",
+                    );
+                }
+            }
+            Err(error) => {
+                tracing::debug!(target: "thegn::usage", home = %home.dir.display(), %error, "could not read Codex usage rollout");
+                if !cfg.allow_network {
+                    return unavailable(
+                        thegn_core::usage::UsageReason::Other("rollout unreadable".into()),
+                        "local usage unreadable",
+                    );
+                }
+            }
+        }
+    }
     if !cfg.allow_network {
         return unavailable(thegn_core::usage::UsageReason::ConsentOff, "live fetch off");
     }
@@ -580,8 +737,12 @@ fn codex_app_server_snapshot(home: &Path) -> Result<Option<serde_json::Value>, (
     let child = std::sync::Arc::new(Mutex::new(child));
     let watchdog_child = std::sync::Arc::clone(&child);
     let (finish_tx, finish_rx) = std::sync::mpsc::channel();
+    // The watchdog returns whether it fired. When it does, it exits and drops
+    // `finish_rx`, so the later `finish_tx.send` failing is the normal timeout
+    // path, not an error — see `finish_watchdog`.
     let watchdog = thegn_core::thread_name::spawn_named("thegn-codex-wd", move || {
-        if finish_rx.recv_timeout(FETCH_TIMEOUT).is_err() {
+        let timed_out = finish_rx.recv_timeout(FETCH_TIMEOUT).is_err();
+        if timed_out {
             let mut child = watchdog_child
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -593,6 +754,7 @@ fn codex_app_server_snapshot(home: &Path) -> Result<Option<serde_json::Value>, (
                 }
             }
         }
+        timed_out
     });
     let result = (|| {
         let (mut input, output) = {
@@ -643,10 +805,9 @@ fn codex_app_server_snapshot(home: &Path) -> Result<Option<serde_json::Value>, (
         drop(input);
         read_app_server_response(&mut output, 3).map(Some)
     })();
-    if finish_tx.send(()).is_err() {
+    if watchdog_should_warn(finish_watchdog(&finish_tx, watchdog)?) {
         tracing::warn!("Codex app-server usage watchdog stopped unexpectedly");
     }
-    watchdog.join().map_err(|_| ())?;
     let mut child = child
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -666,17 +827,62 @@ fn codex_app_server_snapshot(home: &Path) -> Result<Option<serde_json::Value>, (
     result
 }
 
+/// Longest single line accepted from `codex app-server`. Its JSON-RPC replies
+/// are a few KiB; a line past this is a misbehaving server, and reading it
+/// unbounded would grow memory without limit before the watchdog fires.
+const APP_SERVER_LINE_CAP: usize = 1024 * 1024;
+
+/// How the Codex app-server watchdog ended.
+#[derive(Debug, PartialEq, Eq)]
+enum WatchdogEnd {
+    /// The request finished first and the watchdog was told to stand down.
+    Finished,
+    /// The watchdog's timeout fired and it killed the child. A normal outcome
+    /// for a slow or hung server, not worth a warning.
+    TimedOut,
+    /// The watchdog had already exited without timing out — should not happen.
+    Unexpected,
+}
+
+fn watchdog_should_warn(end: WatchdogEnd) -> bool {
+    end == WatchdogEnd::Unexpected
+}
+
+/// Tell the watchdog the request is done and join it. A failed send only means
+/// the watchdog already exited, which is expected when it timed out, so the
+/// outcome comes from the watchdog's own report rather than from the send.
+fn finish_watchdog(
+    finish_tx: &std::sync::mpsc::Sender<()>,
+    watchdog: std::thread::JoinHandle<bool>,
+) -> Result<WatchdogEnd, ()> {
+    let sent = finish_tx.send(()).is_ok();
+    let timed_out = watchdog.join().map_err(|_| ())?;
+    Ok(match (timed_out, sent) {
+        (true, _) => WatchdogEnd::TimedOut,
+        (false, true) => WatchdogEnd::Finished,
+        (false, false) => WatchdogEnd::Unexpected,
+    })
+}
+
 fn read_app_server_response(
     output: &mut impl std::io::BufRead,
     id: u64,
 ) -> Result<serde_json::Value, ()> {
-    let mut line = String::new();
+    read_app_server_response_capped(output, id, APP_SERVER_LINE_CAP)
+}
+
+fn read_app_server_response_capped(
+    output: &mut impl std::io::BufRead,
+    id: u64,
+    cap: usize,
+) -> Result<serde_json::Value, ()> {
+    let mut line = Vec::new();
     loop {
-        line.clear();
-        if output.read_line(&mut line).map_err(|_| ())? == 0 {
-            return Err(());
+        match read_bounded_line(output, &mut line, cap).map_err(|_| ())? {
+            BoundedLine::Eof | BoundedLine::TooLong => return Err(()),
+            BoundedLine::Line => {}
         }
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(&line) else {
             continue;
         };
         if value.get("id").and_then(serde_json::Value::as_u64) == Some(id) {
@@ -685,6 +891,55 @@ fn read_app_server_response(
             }
             return value.get("result").cloned().ok_or(());
         }
+    }
+}
+
+/// What [`read_bounded_line`] found.
+#[derive(Debug, PartialEq, Eq)]
+enum BoundedLine {
+    /// The reader was already at end of input; `buf` is empty.
+    Eof,
+    /// One line (with its `\n`, or the unterminated tail) is in `buf`.
+    Line,
+    /// The line is longer than the cap. `buf` holds its first `cap + 1` bytes
+    /// and the rest of the line is still unread.
+    TooLong,
+}
+
+/// Read one `\n`-terminated line into `buf` (cleared first), never buffering
+/// more than `cap + 1` bytes, so a peer that writes one enormous line cannot
+/// grow memory without bound.
+fn read_bounded_line(
+    reader: &mut impl std::io::BufRead,
+    buf: &mut Vec<u8>,
+    cap: usize,
+) -> std::io::Result<BoundedLine> {
+    use std::io::{BufRead, Read};
+    buf.clear();
+    let limit = u64::try_from(cap).unwrap_or(u64::MAX).saturating_add(1);
+    if reader.by_ref().take(limit).read_until(b'\n', buf)? == 0 {
+        return Ok(BoundedLine::Eof);
+    }
+    if buf.len() > cap && buf.last() != Some(&b'\n') {
+        return Ok(BoundedLine::TooLong);
+    }
+    Ok(BoundedLine::Line)
+}
+
+/// Consume the rest of the current line (through its `\n`, or to end of input)
+/// without buffering it.
+fn skip_rest_of_line(reader: &mut impl std::io::BufRead) -> std::io::Result<()> {
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            return Ok(());
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            reader.consume(pos + 1);
+            return Ok(());
+        }
+        let len = available.len();
+        reader.consume(len);
     }
 }
 
@@ -720,7 +975,10 @@ fn parse_codex_app_server(snapshot: &serde_json::Value, now: i64) -> Option<Acco
             "weekly"
         };
         windows.push(thegn_core::usage::UsageWindow::with_len(
-            label, used as f32, resets_at, minutes,
+            label,
+            used as f32,
+            resets_at,
+            minutes,
         ));
     }
     (!windows.is_empty()).then(|| AccountUsage::ok("codex", "Codex", None, windows))
@@ -750,7 +1008,11 @@ fn parse_claude_statusline(bytes: &[u8], now: i64) -> Option<AccountUsage> {
         if reset.is_some_and(|at| at <= now) {
             continue;
         }
-        windows.push(thegn_core::usage::UsageWindow::new(label, used as f32, reset));
+        windows.push(thegn_core::usage::UsageWindow::new(
+            label,
+            used as f32,
+            reset,
+        ));
     }
     (!windows.is_empty()).then(|| AccountUsage::ok("claude", "Claude", None, windows))
 }
@@ -855,9 +1117,10 @@ fn claude_usage_at_with(
         if let Some(label) = home
             .label
             .as_deref()
-            .filter(|label| !label.trim().is_empty())
+            .map(thegn_core::usage::sanitize_usage_label)
+            .filter(|label| !label.is_empty())
         {
-            row.account_label = label.to_string();
+            row.account_label = label;
         }
         return row;
     }
@@ -881,8 +1144,13 @@ fn claude_usage_at_with(
         // A configured label is the user's own name for this account and beats
         // the identity-derived one; `with_identity` still supplies the key and
         // the email/org/tier fields.
-        if let Some(l) = home.label.as_deref().filter(|l| !l.trim().is_empty()) {
-            u.account_label = l.to_string();
+        if let Some(label) = home
+            .label
+            .as_deref()
+            .map(thegn_core::usage::sanitize_usage_label)
+            .filter(|label| !label.is_empty())
+        {
+            u.account_label = label;
         }
         u
     };
@@ -971,18 +1239,23 @@ fn claude_usage_at_with(
 
 // --- Antigravity: local token + live POST (schema unverified) -------------
 
-/// Antigravity's one fixed credential dir. Unlike Codex/Claude there is no env
-/// var to relocate it, so there is exactly one per machine.
+/// Antigravity's default credential dir. Configured homes can override it.
 fn antigravity_home() -> Option<PathBuf> {
     let home = std::env::var("HOME").ok()?;
     Some(Path::new(&home).join(".gemini").join("antigravity-cli"))
 }
 
 /// Read the Antigravity OAuth token from its plain-file fallback
-/// (`~/.gemini/antigravity-cli/antigravity-oauth-token`). The OS-keychain path is
+/// (`<home>/antigravity-oauth-token`, by default
+/// `~/.gemini/antigravity-cli/antigravity-oauth-token`). The OS-keychain path is
 /// out of scope for v1, so a keychain-only login reports `Unavailable`.
-fn antigravity_token() -> Option<String> {
-    let path = antigravity_home()?.join("antigravity-oauth-token");
+///
+/// The token is read from the **home being fetched**, never from the fixed
+/// default path: a `[[usage.accounts]]` entry naming its own `dir` must send
+/// that dir's token, or N configured entries would all re-send the default
+/// token and produce N duplicate rows.
+fn antigravity_token(home: &Path) -> Option<String> {
+    let path = home.join("antigravity-oauth-token");
     let raw = std::fs::read_to_string(path).ok()?;
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -1005,40 +1278,51 @@ fn antigravity_token() -> Option<String> {
     Some(trimmed.to_string())
 }
 
-fn antigravity_usage(
+fn antigravity_usage_at(
     cfg: &UsageConfig,
     client: Option<&reqwest::blocking::Client>,
-    _home: &UsageHome,
+    home: &UsageHome,
     now: i64,
+    endpoint: &str,
 ) -> AccountUsage {
-    antigravity_usage_at_with(
-        cfg,
-        client,
-        _home,
-        now,
-        ANTIGRAVITY_QUOTA_URL,
-        antigravity_token,
-    )
+    antigravity_usage_at_with(cfg, client, home, now, endpoint, antigravity_token)
+}
+
+fn antigravity_home_row(home: &UsageHome, mut row: AccountUsage) -> AccountUsage {
+    row = row.with_home(home.dir.clone());
+    if let Some(label) = &home.label {
+        row.account_label.clone_from(label);
+    }
+    row
 }
 
 fn antigravity_usage_at_with(
     cfg: &UsageConfig,
     client: Option<&reqwest::blocking::Client>,
-    _home: &UsageHome,
+    home: &UsageHome,
     now: i64,
     endpoint: &str,
-    read_token: impl FnOnce() -> Option<String>,
+    read_token: impl FnOnce(&Path) -> Option<String>,
 ) -> AccountUsage {
     if !cfg.allow_network {
-        return AccountUsage::unavailable("antigravity", "Antigravity", "live fetch off")
-            .with_reason(thegn_core::usage::UsageReason::ConsentOff, "live fetch off");
+        return antigravity_home_row(
+            home,
+            AccountUsage::unavailable("antigravity", "Antigravity", "live fetch off")
+                .with_reason(thegn_core::usage::UsageReason::ConsentOff, "live fetch off"),
+        );
     }
-    let Some(token) = read_token() else {
-        return AccountUsage::unavailable("antigravity", "Antigravity", "signed out")
-            .with_reason(thegn_core::usage::UsageReason::SignedOut, "signed out");
+    let Some(token) = read_token(&home.dir) else {
+        return antigravity_home_row(
+            home,
+            AccountUsage::unavailable("antigravity", "Antigravity", "signed out")
+                .with_reason(thegn_core::usage::UsageReason::SignedOut, "signed out"),
+        );
     };
     let Some(client) = client else {
-        return AccountUsage::unavailable("antigravity", "Antigravity", "no http client");
+        return antigravity_home_row(
+            home,
+            AccountUsage::unavailable("antigravity", "Antigravity", "no http client"),
+        );
     };
     let resp = client
         .post(endpoint)
@@ -1046,40 +1330,44 @@ fn antigravity_usage_at_with(
         .header("Content-Type", "application/json")
         .body("{}")
         .send();
-    match resp {
-        Ok(r) if r.status().is_success() => match r.bytes() {
-            Ok(body) => harness_parse_usage("antigravity", &body, now).unwrap_or_else(|| {
-                AccountUsage::unavailable("antigravity", "Antigravity", "unrecognized quota")
-            }),
-            Err(_) => AccountUsage::unavailable("antigravity", "Antigravity", "read failed"),
-        },
-        Ok(r) if r.status().as_u16() == 429 => {
-            let retry_after = safe_retry_after(r.headers());
-            AccountUsage::unavailable("antigravity", "Antigravity", "rate limited").with_reason(
-                thegn_core::usage::UsageReason::RateLimited { retry_after },
-                "rate limited",
-            )
-        }
-        Ok(r) if r.status().as_u16() == 401 => {
-            AccountUsage::unavailable("antigravity", "Antigravity", "session expired").with_reason(
-                thegn_core::usage::UsageReason::SessionExpired,
-                "session expired",
-            )
-        }
-        Ok(r) => {
-            let status = r.status().as_u16();
-            AccountUsage::unavailable("antigravity", "Antigravity", format!("HTTP {status}"))
-                .with_reason(
-                    thegn_core::usage::UsageReason::Http(status),
-                    format!("HTTP {status}"),
+    antigravity_home_row(
+        home,
+        match resp {
+            Ok(r) if r.status().is_success() => match r.bytes() {
+                Ok(body) => harness_parse_usage("antigravity", &body, now).unwrap_or_else(|| {
+                    AccountUsage::unavailable("antigravity", "Antigravity", "unrecognized quota")
+                }),
+                Err(_) => AccountUsage::unavailable("antigravity", "Antigravity", "read failed"),
+            },
+            Ok(r) if r.status().as_u16() == 429 => {
+                let retry_after = safe_retry_after(r.headers());
+                AccountUsage::unavailable("antigravity", "Antigravity", "rate limited").with_reason(
+                    thegn_core::usage::UsageReason::RateLimited { retry_after },
+                    "rate limited",
                 )
-        }
-        Err(error) if error.is_timeout() || error.is_connect() => {
-            AccountUsage::unavailable("antigravity", "Antigravity", "unreachable")
-                .with_reason(thegn_core::usage::UsageReason::Unreachable, "unreachable")
-        }
-        Err(_) => AccountUsage::unavailable("antigravity", "Antigravity", "fetch failed"),
-    }
+            }
+            Ok(r) if r.status().as_u16() == 401 => {
+                AccountUsage::unavailable("antigravity", "Antigravity", "session expired")
+                    .with_reason(
+                        thegn_core::usage::UsageReason::SessionExpired,
+                        "session expired",
+                    )
+            }
+            Ok(r) => {
+                let status = r.status().as_u16();
+                AccountUsage::unavailable("antigravity", "Antigravity", format!("HTTP {status}"))
+                    .with_reason(
+                        thegn_core::usage::UsageReason::Http(status),
+                        format!("HTTP {status}"),
+                    )
+            }
+            Err(error) if error.is_timeout() || error.is_connect() => {
+                AccountUsage::unavailable("antigravity", "Antigravity", "unreachable")
+                    .with_reason(thegn_core::usage::UsageReason::Unreachable, "unreachable")
+            }
+            Err(_) => AccountUsage::unavailable("antigravity", "Antigravity", "fetch failed"),
+        },
+    )
 }
 
 #[cfg(test)]
@@ -1117,6 +1405,51 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn claude_consent_off_sanitizes_configured_label_without_statusline_snapshot() {
+        let home = UsageHome {
+            provider: "claude".into(),
+            dir: PathBuf::from("/fixture/claude-home"),
+            origin: HomeOrigin::Configured,
+            label: Some("work\rZAP".into()),
+        };
+        let cfg = UsageConfig {
+            allow_network: false,
+            ..hermetic(&["claude"])
+        };
+        let row = claude_usage_with(&cfg, None, &home, |_| None, |_| None);
+
+        assert_eq!(row.account_label, "workZAP");
+        assert_eq!(row.reason, thegn_core::usage::UsageReason::ConsentOff);
+        assert!(!row.account_label.chars().any(char::is_control));
+    }
+
+    #[test]
+    fn claude_legacy_fetch_sanitizes_configured_label() {
+        let home = UsageHome {
+            provider: "claude".into(),
+            dir: PathBuf::from("/fixture/claude-home"),
+            origin: HomeOrigin::Configured,
+            label: Some(format!("work\rZAP{}", "x".repeat(80))),
+        };
+        let cfg = UsageConfig {
+            allow_network: true,
+            ..hermetic(&["claude"])
+        };
+        let row = claude_usage_at_with(&cfg, None, &home, "http://127.0.0.1:1/usage", |_| {
+            Some(thegn_core::usage::ClaudeCreds {
+                token: "fixture-token".into(),
+                plan: None,
+                rate_limit_tier: None,
+                expires_at: None,
+            })
+        });
+
+        assert_eq!(row.account_label, format!("workZAP{}", "x".repeat(57)));
+        assert!(!row.account_label.chars().any(char::is_control));
+        assert!(row.account_label.chars().count() <= 64);
     }
 
     #[test]
@@ -1235,6 +1568,44 @@ mod tests {
     }
 
     #[test]
+    fn codex_local_rollout_is_visible_without_consent_and_partial_data_is_unknown() {
+        let root = tempfile::tempdir().unwrap();
+        let sessions = root.path().join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let rollout = sessions.join("rollout-1.jsonl");
+        std::fs::write(
+            &rollout,
+            br#"{"timestamp":1700000000,"payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":123,"output_tokens":10}},"rate_limits":{"primary":{"used_percent":64.5,"window_minutes":300,"resets_at":1700003600}}}}"#,
+        )
+        .unwrap();
+        let home = UsageHome {
+            provider: "codex".into(),
+            dir: root.path().to_path_buf(),
+            origin: HomeOrigin::Configured,
+            label: Some("Codex fixture".into()),
+        };
+        let offline = hermetic(&["codex"]);
+        let row = codex_usage_with(&offline, &home, 1_700_000_100, |_| {
+            panic!("local rollout data must not start app-server")
+        });
+        assert_eq!(row.state, thegn_core::usage::UsageState::Ok);
+        assert_eq!(row.windows[0].used_percent, 64.5);
+        assert_eq!(row.tokens.as_ref().map(|tokens| tokens.total), Some(133));
+        assert_eq!(row.fetched_at, Some(1_700_000_000));
+
+        std::fs::write(
+            &rollout,
+            br#"{"timestamp":1700000000,"payload":{"type":"token_count","rate_limits":{"primary":{"resets_at":1700003600}}}}"#,
+        )
+        .unwrap();
+        let partial = codex_usage_with(&offline, &home, 1_700_000_100, |_| {
+            panic!("partial local data must not start app-server")
+        });
+        assert_eq!(partial.state, thegn_core::usage::UsageState::Unavailable);
+        assert_eq!(partial.note.as_deref(), Some("no local rate-limit data"));
+    }
+
+    #[test]
     fn resolve_identity_falls_back_to_last_good() {
         let home = PathBuf::from("/scratch/claude-home");
         let identity = thegn_core::usage::ClaudeIdentity {
@@ -1331,7 +1702,7 @@ mod tests {
                 }
             }
         });
-        let client = reqwest::blocking::Client::builder()
+        let client = crate::blocking_reqwest_client_builder()
             .timeout(Duration::from_secs(1))
             .build()
             .unwrap();
@@ -1371,7 +1742,7 @@ mod tests {
             &home,
             thegn_core::util::now(),
             &endpoint,
-            || {
+            |_| {
                 antigravity_reads.fetch_add(1, Ordering::SeqCst);
                 Some("usage-consent-sentinel".into())
             },
@@ -1536,7 +1907,7 @@ mod tests {
             allow_network: true,
             ..hermetic(&["claude"])
         };
-        let client = reqwest::blocking::Client::builder()
+        let client = crate::blocking_reqwest_client_builder()
             .timeout(Duration::from_secs(2))
             .build()
             .unwrap();
@@ -1683,7 +2054,7 @@ mod tests {
             allow_network: true,
             ..hermetic(&["claude"])
         };
-        let client = reqwest::blocking::Client::builder()
+        let client = crate::blocking_reqwest_client_builder()
             .timeout(Duration::from_secs(2))
             .build()
             .unwrap();
@@ -1970,6 +2341,97 @@ mod tests {
     }
 
     #[test]
+    fn ambient_default_home_does_not_make_the_users_parent_dir_a_profile_root() {
+        // `$HOME/.claude` has the `<root>/<profile>/.claude` shape, but its
+        // "root" is the directory holding every user's home. It used to be
+        // admitted as a profile root, scanning other users' credential homes.
+        let temp = tempfile::tempdir().unwrap();
+        let user_home = temp.path().join("users/me");
+        let neighbour = temp.path().join("users/someone-else/.claude");
+        std::fs::create_dir_all(user_home.join(".claude")).unwrap();
+        std::fs::create_dir_all(&neighbour).unwrap();
+        let marker = account::provider("claude").unwrap().auth_marker;
+        std::fs::write(user_home.join(".claude").join(marker), b"{} ").unwrap();
+        std::fs::write(neighbour.join(marker), b"{} ").unwrap();
+        let aliased_home = user_home.join("../me");
+        let mut env = thegn_core::testenv::state_env_all(&user_home);
+        env.push(("CLAUDE_CONFIG_DIR", aliased_home.join(".claude")));
+        let env: Vec<_> = env
+            .iter()
+            .map(|(key, value)| (*key, value.to_str().unwrap()))
+            .collect();
+        let _env = thegn_core::testenv::EnvGuard::set(&env);
+        let cfg = UsageConfig {
+            discover_profiles: true,
+            profile_roots: Vec::new(),
+            providers: vec!["claude".into()],
+            ..Default::default()
+        };
+
+        assert!(
+            discovery_roots(&cfg).is_empty(),
+            "{:?}",
+            discovery_roots(&cfg)
+        );
+        assert!(
+            !candidate_homes(&cfg, &[])
+                .iter()
+                .any(|candidate| candidate.dir == neighbour),
+            "another user's home must not be discovered"
+        );
+    }
+
+    #[test]
+    fn derived_profile_root_only_comes_from_a_profile_home() {
+        let user_home = Path::new("/home/me");
+        assert_eq!(
+            derived_profile_root(
+                Path::new("/home/me/.claude-profiles/work/.claude"),
+                ".claude",
+                Some(user_home)
+            ),
+            Some(PathBuf::from("/home/me/.claude-profiles"))
+        );
+        assert_eq!(
+            derived_profile_root(Path::new("/home/me/.claude"), ".claude", Some(user_home)),
+            None
+        );
+        assert_eq!(
+            derived_profile_root(Path::new("/home/me/elsewhere"), ".claude", Some(user_home)),
+            None
+        );
+        assert_eq!(
+            derived_profile_root(Path::new("/p/.claude"), ".claude", None),
+            None
+        );
+    }
+
+    #[test]
+    fn panicked_fetch_reports_its_own_provider_and_home() {
+        let home = UsageHome {
+            provider: "antigravity".into(),
+            dir: PathBuf::from("/fixture/antigravity-cli"),
+            origin: HomeOrigin::Default,
+            label: None,
+        };
+        let ok = UsageHome {
+            provider: "antigravity".into(),
+            dir: PathBuf::from("/fixture/other"),
+            origin: HomeOrigin::Configured,
+            label: Some("other".into()),
+        };
+        let rows = fetch_concurrently(&[home.clone(), ok], |h| {
+            assert!(h.label.is_some(), "fixture fetch panics");
+            AccountUsage::unavailable("antigravity", "other", "fixture")
+        });
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].provider, "antigravity");
+        assert_eq!(rows[0].home.as_deref(), Some(home.dir.as_path()));
+        assert_eq!(rows[0].note.as_deref(), Some("gather panicked"));
+        assert_eq!(rows[1].note.as_deref(), Some("fixture"));
+    }
+
+    #[test]
     fn token_rollup_reads_a_profile_under_another_homes_derived_root() {
         let temp = tempfile::tempdir().unwrap();
         let profile_root = temp.path().join("profiles");
@@ -2003,6 +2465,119 @@ mod tests {
         let result = token_rollup(&cfg).expect("rollup enabled");
         assert_eq!(result.rollup.total.input, 10);
         assert_eq!(result.rollup.total.output, 2);
+    }
+
+    #[test]
+    fn token_rollup_reports_capped_and_invalid_lines_while_folding_valid_neighbors() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join(".claude");
+        let project = home.join("projects/project");
+        std::fs::create_dir_all(&project).unwrap();
+        let marker = account::provider("claude").unwrap().auth_marker;
+        std::fs::write(home.join(marker), b"{}").unwrap();
+        let mut transcript = br#"{"requestId":"r1","message":{"id":"m1","model":"claude-opus-4-8","usage":{"input_tokens":10,"output_tokens":2}}}"#.to_vec();
+        transcript.extend_from_slice(b"\n\xff\n");
+        transcript.extend_from_slice(br#"{"requestId":"r2","message":{"id":"m2","model":"claude-opus-4-8","usage":{"input_tokens":5,"output_tokens":1}}}"#);
+        transcript.push(b'\n');
+        transcript.extend_from_slice(br#"{"requestId":"r3","message":{"id":"m3","model":"claude-opus-4-8","usage":{"input_tokens":100,"output_tokens":10}}}"#);
+        transcript.extend(std::iter::repeat_n(b' ', TRANSCRIPT_LINE_CAP));
+        transcript.push(b'\n');
+        std::fs::write(project.join("session.jsonl"), transcript).unwrap();
+        let _env = thegn_core::testenv::IsolatedState::with_env(&[(
+            "CLAUDE_CONFIG_DIR",
+            home.to_str().unwrap(),
+        )]);
+        let cfg = UsageConfig {
+            enabled: true,
+            token_rollups: true,
+            providers: vec!["claude".into()],
+            ..Default::default()
+        };
+
+        let result = token_rollup(&cfg).expect("rollup enabled");
+        assert_eq!(result.rollup.records, 2);
+        assert_eq!(result.rollup.total.input, 15);
+        assert_eq!(result.rollup.total.output, 3);
+        assert_eq!(result.skipped, 1, "incomplete transcript must be disclosed");
+    }
+
+    #[test]
+    fn antigravity_gather_keeps_configured_home_rows_distinct() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let temp = tempfile::tempdir().unwrap();
+        let first = temp.path().join("first");
+        let second = temp.path().join("second");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        std::fs::write(first.join("antigravity-oauth-token"), "token-a").unwrap();
+        std::fs::write(second.join("antigravity-oauth-token"), "token-b").unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/quota", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = Vec::new();
+                let mut buffer = [0; 4096];
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let bytes = stream.read(&mut buffer).unwrap();
+                    assert_ne!(bytes, 0, "request ended before its headers");
+                    request.extend_from_slice(&buffer[..bytes]);
+                }
+                let request = String::from_utf8_lossy(&request);
+                let percent = if request.contains("Bearer token-a") {
+                    31
+                } else {
+                    assert!(request.contains("Bearer token-b"), "{request}");
+                    62
+                };
+                let body = format!(
+                    r#"{{"quotaSummary":{{"quotas":[{{"name":"daily","usedPercent":{percent}}}]}}}}"#
+                );
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+                .unwrap();
+            }
+        });
+        let cfg = UsageConfig {
+            accounts: vec![
+                thegn_core::usage::UsageAccount {
+                    name: "first".into(),
+                    label: "Primary account".into(),
+                    provider: "antigravity".into(),
+                    dir: first.display().to_string(),
+                    ..Default::default()
+                },
+                thegn_core::usage::UsageAccount {
+                    name: "second".into(),
+                    label: "Secondary account".into(),
+                    provider: "antigravity".into(),
+                    dir: second.display().to_string(),
+                    ..Default::default()
+                },
+            ],
+            allow_network: true,
+            ..hermetic(&["antigravity"])
+        };
+
+        let rows = gather_enabled_at(&cfg, &[], &endpoint);
+        server.join().unwrap();
+        assert_eq!(rows.len(), 2, "both configured accounts survive dedupe");
+        assert!(rows.iter().any(|row| {
+            row.account_label == "Primary account"
+                && row.home.as_deref() == Some(first.as_path())
+                && row.windows[0].used_percent == 31.0
+        }));
+        assert!(rows.iter().any(|row| {
+            row.account_label == "Secondary account"
+                && row.home.as_deref() == Some(second.as_path())
+                && row.windows[0].used_percent == 62.0
+        }));
     }
 
     #[test]
@@ -2078,5 +2653,184 @@ mod tests {
         assert_eq!(gather_with(&cfg, &[]).len(), 1);
 
         assert_eq!(CLIENT_BUILDS.load(Ordering::SeqCst), 1);
+    }
+
+    // --- THE-3467 regressions ---------------------------------------------
+
+    #[test]
+    fn antigravity_token_is_read_from_each_configured_home() {
+        // Two configured homes, two different tokens. The reader used to ignore
+        // its home and always read `$HOME/.gemini/antigravity-cli`, so every
+        // configured entry re-sent one token.
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        std::fs::write(a.path().join("antigravity-oauth-token"), "token-a\n").unwrap();
+        std::fs::write(
+            b.path().join("antigravity-oauth-token"),
+            r#"{"access_token":"token-b"}"#,
+        )
+        .unwrap();
+        assert_eq!(antigravity_token(a.path()).as_deref(), Some("token-a"));
+        assert_eq!(antigravity_token(b.path()).as_deref(), Some("token-b"));
+        let empty = tempfile::tempdir().unwrap();
+        assert_eq!(antigravity_token(empty.path()), None);
+    }
+
+    #[test]
+    fn antigravity_usage_hands_the_fetched_home_to_the_token_reader() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = UsageHome {
+            provider: "antigravity".into(),
+            dir: dir.path().to_path_buf(),
+            origin: HomeOrigin::Configured,
+            label: Some("fixture".into()),
+        };
+        let cfg = UsageConfig {
+            allow_network: true,
+            ..hermetic(&["antigravity"])
+        };
+        let mut seen = None;
+        let row = antigravity_usage_at_with(&cfg, None, &home, 0, "http://127.0.0.1:9/", |d| {
+            seen = Some(d.to_path_buf());
+            None
+        });
+        assert_eq!(row.reason, thegn_core::usage::UsageReason::SignedOut);
+        assert_eq!(row.account_label, "fixture");
+        assert_eq!(row.home.as_deref(), Some(dir.path()));
+        assert_eq!(row.key, format!("antigravity:{}", dir.path().display()));
+        assert_eq!(seen.as_deref(), Some(dir.path()));
+    }
+
+    #[test]
+    fn app_server_reader_rejects_a_line_past_the_cap() {
+        // One over-long junk line, then the response being waited for. An
+        // unbounded `read_line` buffered the whole junk line, skipped it as
+        // non-JSON and returned the response; the bounded reader refuses.
+        let mut input = vec![b'x'; APP_SERVER_LINE_CAP + 1];
+        input.extend_from_slice(b"\n{\"id\":1,\"result\":{\"ok\":true}}\n");
+        let mut reader = std::io::BufReader::with_capacity(16, input.as_slice());
+        assert_eq!(read_app_server_response(&mut reader, 1), Err(()));
+
+        // A line within the cap still parses.
+        let ok = b"noise\n{\"id\":1,\"result\":{\"ok\":true}}\n";
+        let mut reader = std::io::BufReader::new(&ok[..]);
+        assert_eq!(
+            read_app_server_response(&mut reader, 1),
+            Ok(serde_json::json!({"ok": true}))
+        );
+    }
+
+    #[test]
+    fn bounded_line_reader_never_buffers_past_the_cap() {
+        let mut input = vec![b'y'; 1000];
+        input.extend_from_slice(b"\nshort\ntail");
+        let mut reader = std::io::BufReader::with_capacity(8, input.as_slice());
+        let mut buf = Vec::new();
+        assert_eq!(
+            read_bounded_line(&mut reader, &mut buf, 10).unwrap(),
+            BoundedLine::TooLong
+        );
+        assert_eq!(buf.len(), 11);
+        skip_rest_of_line(&mut reader).unwrap();
+        assert_eq!(
+            read_bounded_line(&mut reader, &mut buf, 10).unwrap(),
+            BoundedLine::Line
+        );
+        assert_eq!(buf, b"short\n");
+        assert_eq!(
+            read_bounded_line(&mut reader, &mut buf, 10).unwrap(),
+            BoundedLine::Line
+        );
+        assert_eq!(buf, b"tail");
+        assert_eq!(
+            read_bounded_line(&mut reader, &mut buf, 10).unwrap(),
+            BoundedLine::Eof
+        );
+    }
+
+    #[test]
+    fn watchdog_timeout_is_not_reported_as_unexpected() {
+        // The watchdog fires and exits, dropping its receiver. The old code
+        // treated the resulting send error as "stopped unexpectedly".
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let watchdog =
+            std::thread::spawn(move || rx.recv_timeout(Duration::from_millis(1)).is_err());
+        while !watchdog.is_finished() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let ended = finish_watchdog(&tx, watchdog).unwrap();
+        assert_eq!(ended, WatchdogEnd::TimedOut);
+        assert!(!watchdog_should_warn(ended));
+
+        // Finishing before the timeout stands the watchdog down cleanly.
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let watchdog =
+            std::thread::spawn(move || rx.recv_timeout(Duration::from_secs(30)).is_err());
+        let ended = finish_watchdog(&tx, watchdog).unwrap();
+        assert_eq!(ended, WatchdogEnd::Finished);
+        assert!(!watchdog_should_warn(ended));
+
+        // A watchdog that exited without timing out is the genuine anomaly.
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let watchdog = std::thread::spawn(move || {
+            drop(rx);
+            false
+        });
+        while !watchdog.is_finished() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let ended = finish_watchdog(&tx, watchdog).unwrap();
+        assert_eq!(ended, WatchdogEnd::Unexpected);
+        assert!(watchdog_should_warn(ended));
+    }
+
+    #[test]
+    fn transcript_stream_skips_oversized_lines_and_bounds_each_chunk() {
+        let line_cap = 64;
+        let chunk_bytes = 32;
+        let mut input = Vec::new();
+        input.extend_from_slice(b"first line\n");
+        input.extend_from_slice(&vec![b'z'; line_cap * 10]);
+        input.extend_from_slice(b"\nsecond line\nunterminated tail");
+        let mut reader = std::io::BufReader::with_capacity(16, input.as_slice());
+        let mut chunks: Vec<Vec<u8>> = Vec::new();
+        let oversized = stream_transcript_chunks(&mut reader, line_cap, chunk_bytes, |c| {
+            chunks.push(c.to_vec())
+        });
+        assert_eq!(oversized, 1);
+        assert!(chunks.iter().all(|c| c.len() < chunk_bytes + line_cap + 1));
+        assert!(chunks.iter().all(|c| c.ends_with(b"\n")));
+        assert_eq!(
+            chunks.concat(),
+            b"first line\nsecond line\nunterminated tail\n".to_vec()
+        );
+    }
+
+    #[test]
+    fn streamed_transcript_fold_matches_a_whole_file_fold() {
+        let mut text = String::new();
+        for i in 0..50 {
+            text.push_str(&format!(
+                "{{\"timestamp\":\"2026-12-1{}T00:00:00Z\",\"requestId\":\"r{i}\",\"message\":{{\"id\":\"m{i}\",\"model\":\"claude-x\",\"usage\":{{\"input_tokens\":{i},\"output_tokens\":3}}}}}}\n",
+                i % 3
+            ));
+        }
+        let mut whole = thegn_core::usage_tokens::TokenRollup::default();
+        thegn_core::usage_tokens::fold_transcript(
+            text.as_bytes(),
+            "proj",
+            &mut std::collections::HashSet::new(),
+            &mut whole,
+        );
+        assert!(whole.total.total() > 0);
+
+        let mut streamed = thegn_core::usage_tokens::TokenRollup::default();
+        let mut seen = std::collections::HashSet::new();
+        let oversized = stream_transcript_chunks(&mut text.as_bytes(), 4096, 200, |chunk| {
+            thegn_core::usage_tokens::fold_transcript(chunk, "proj", &mut seen, &mut streamed)
+        });
+        assert_eq!(oversized, 0);
+        assert_eq!(streamed.total.total(), whole.total.total());
+        assert_eq!(streamed.records, whole.records);
     }
 }

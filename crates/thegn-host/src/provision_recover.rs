@@ -70,8 +70,13 @@ pub(crate) fn sanitize_detail(s: &str) -> String {
                 }
                 Some(']') => {
                     chars.next();
-                    for d in chars.by_ref() {
-                        if d == '\u{7}' || d == '\u{1b}' {
+                    while let Some(d) = chars.next() {
+                        if d == '\u{7}' {
+                            break;
+                        }
+                        if d == '\u{1b}' {
+                            // ST is `ESC \`: drop its backslash too.
+                            chars.next_if_eq(&'\\');
                             break;
                         }
                     }
@@ -224,6 +229,16 @@ mod tests {
         assert_eq!(s, "Build dev shell (exit 2): error: foo bar baz");
         assert_eq!(sanitize_detail("a\u{1b}]0;title\u{7}b"), "ab");
         assert!(sanitize_detail(&"x".repeat(500)).chars().count() <= 201);
+    }
+
+    #[test]
+    fn sanitize_detail_drops_the_whole_st_terminator_of_an_osc() {
+        // OSC 8 hyperlinks (cargo, gh, ls --hyperlink) end with ST = `ESC \`.
+        assert_eq!(sanitize_detail("a\u{1b}]0;title\u{1b}\\b"), "ab");
+        assert_eq!(
+            sanitize_detail("see \u{1b}]8;;https://x.test\u{1b}\\link\u{1b}]8;;\u{1b}\\ now"),
+            "see link now"
+        );
     }
 
     #[test]

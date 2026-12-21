@@ -41,7 +41,7 @@ pub fn expand_keys_directives(src: &str) -> String {
                 "Keys: {}",
                 pairs
                     .iter()
-                    .map(|(c, l)| format!("`{c}` {}", escape(l)))
+                    .map(|(c, l)| format!("{} {}", code(c), escape(l)))
                     .collect::<Vec<_>>()
                     .join(" · ")
             )
@@ -78,9 +78,25 @@ fn escape(label: &str) -> String {
         .replace('|', "\\|")
 }
 
-/// One table row: the chords, then the action label.
+/// A chord as a code span. A backtick key (the default ``Alt-` ``) cannot
+/// sit in a single-backtick span, so it gets the double-backtick form.
+fn code(chord: &str) -> String {
+    if chord.contains('`') {
+        format!("`` {chord} ``")
+    } else {
+        format!("`{chord}`")
+    }
+}
+
+/// One table row: the chords, then the action label. A `|` key is escaped so
+/// it cannot split the cell (the table splitter unescapes it before inline
+/// parsing, so the code span still shows a bare `|`).
 fn row(b: &Binding) -> String {
-    let chords: Vec<String> = b.chords.iter().map(|c| format!("`{c}`")).collect();
+    let chords: Vec<String> = b
+        .chords
+        .iter()
+        .map(|c| code(c).replace('|', "\\|"))
+        .collect();
     format!("| {} | {} |\n", chords.join(" / "), escape(&b.label))
 }
 
@@ -262,6 +278,52 @@ mod tests {
                 assert!(rows.iter().all(|r| r.len() == 2));
             }
         }
+    }
+
+    fn label_of(cfg: &thegn_core::config::Config, id: &str) -> String {
+        collect(cfg)
+            .into_iter()
+            .find(|b| b.id == id)
+            .unwrap_or_else(|| panic!("{id} is bound"))
+            .label
+    }
+
+    /// The parsed table row whose label is `label`, as (chord cell, label cell).
+    fn parsed_row(src: &str, label: &str) -> Vec<Vec<thegn_core::help::markdown::Inline>> {
+        let (_, body) = thegn_core::help::frontmatter::parse(src).unwrap();
+        thegn_core::help::markdown::parse(body)
+            .into_iter()
+            .filter_map(|b| match b {
+                thegn_core::help::markdown::Block::Table { rows, .. } => Some(rows),
+                _ => None,
+            })
+            .flatten()
+            .find(|r| thegn_core::help::markdown::plain(&r[1]) == label)
+            .unwrap_or_else(|| panic!("no row labelled {label:?}"))
+    }
+
+    /// The default `Alt-`+backtick chord (toggle-region) must render as one
+    /// code span, not `Alt-` in code plus a stray backtick.
+    #[test]
+    fn backtick_chord_renders_as_one_code_span() {
+        use thegn_core::help::markdown::Inline;
+        let src = page();
+        let label = label_of(&thegn_core::config::Config::default(), "toggle-region");
+        let r = parsed_row(&src, &label);
+        assert_eq!(r[0], vec![Inline::Code("Alt-`".to_string())], "{r:?}");
+    }
+
+    /// A `|` key must not split the table cell and swallow the action label.
+    #[test]
+    fn pipe_chord_keeps_its_row_intact() {
+        use thegn_core::help::markdown::Inline;
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.keybinds
+            .insert("new-worktree".to_string(), "Alt |".to_string());
+        let src = keybindings_page(&cfg);
+        let label = label_of(&cfg, "new-worktree");
+        let r = parsed_row(&src, &label);
+        assert_eq!(r[0], vec![Inline::Code("Alt-|".to_string())], "{r:?}");
     }
 
     #[test]

@@ -7,7 +7,9 @@
 //! - Accounts are polled when due (`last_poll_ms` + the account's effective
 //!   interval), at most [`MAX_ACCOUNTS_PER_TICK`] per tick, rotating by name
 //!   so none starves, and no account is started once its fetch could run past
-//!   [`TICK_BUDGET`] (the lease is renewed after the tick).
+//!   [`TICK_BUDGET`] (the first due account always starts; the elapsed-time
+//!   check applies to remaining accounts, and the lease is renewed after the
+//!   tick).
 //! - The first successful poll of an account, or the first after its
 //!   `config_digest` changed, is a baseline: at most
 //!   `inbox::FIRST_POLL_SURFACE` rows are written directly, with no routing,
@@ -122,13 +124,17 @@ pub(crate) fn tick_with(
     };
     let started = Instant::now();
     let mut work = 0;
-    for (account, state) in due
+    for (polled, (account, state)) in due
         .iter()
         .cycle()
         .skip(start)
         .take(due.len().min(MAX_ACCOUNTS_PER_TICK))
+        .enumerate()
     {
-        if started.elapsed() + fetch_timeout(account) > TICK_BUDGET {
+        // The first account of a tick always runs: its timeout is capped at
+        // `MAX_TIMEOUT_SECS` (== TICK_BUDGET). The elapsed-time check applies
+        // only to remaining accounts.
+        if polled > 0 && started.elapsed() + fetch_timeout(account) > TICK_BUDGET {
             break;
         }
         work += poll_account(&db, account, state.clone(), ctx.now_ms, backend_for, submit);
@@ -158,7 +164,9 @@ fn rotation_start(sorted: &[&str], after: Option<&str>) -> usize {
     })
 }
 
-fn fetch_timeout(account: &InboxAccount) -> Duration {
+/// The account's whole-fetch deadline (`timeout_secs`, clamped); shared with
+/// `thegn inbox test` so the CLI honours it too.
+pub(crate) fn fetch_timeout(account: &InboxAccount) -> Duration {
     Duration::from_secs(
         account
             .timeout_secs
@@ -499,6 +507,181 @@ mod tests {
     }
 
     #[test]
+    fn repeated_ids_keep_read_state_account_scoped_across_failed_refresh_and_reopen() {
+        let _serial = SERIAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _state = crate::testenv::IsolatedState::new();
+        let cfg = cfg(&["work", "personal", "empty"]);
+        let empty = InboxPage::default();
+        tick_with(
+            &TickCtx {
+                cfg: cfg.clone(),
+                now_ms: 1_000_000,
+            },
+            &|account| {
+                let page = if account.name == "empty" {
+                    empty.clone()
+                } else {
+                    page([0])
+                };
+                Ok(Box::new(Fake(Ok(page))) as Box<dyn InboxBackend>)
+            },
+            &|_, _, _, _, _| {},
+        );
+
+        let db = Db::open().unwrap();
+        let mut first_panel = crate::panel::PanelData::default();
+        crate::hydrate_feed::populate_notifications(
+            &db,
+            std::path::Path::new("/repo"),
+            &Config::default(),
+            &crate::panel::scope::PanelScope::default(),
+            &mut first_panel,
+        );
+        assert_eq!(first_panel.notifications.len(), 2);
+        assert!(
+            !first_panel
+                .notifications
+                .iter()
+                .any(|row| row.source_ref.starts_with("inbox:empty:"))
+        );
+        let mut ui = crate::panel::PanelUi {
+            open: crate::panel::Section::Notifications,
+            ..Default::default()
+        };
+        let visible = crate::panel::sections::notifications::visible_indices(&first_panel, &ui);
+        let work_cursor = visible
+            .iter()
+            .position(|&index| first_panel.notifications[index].source_ref == "inbox:work:m0")
+            .unwrap();
+        ui.notifications_cursor = work_cursor;
+        let selected =
+            crate::panel::sections::notifications::selected_notification(&first_panel, &ui)
+                .unwrap();
+        assert_eq!(selected.source_ref, "inbox:work:m0");
+        assert_eq!(db.mark_notification_read(selected.id).unwrap(), 1);
+
+        tick_with(
+            &TickCtx {
+                cfg,
+                now_ms: 1_300_000,
+            },
+            &|account| {
+                let result = match account.name.as_str() {
+                    "personal" => Err(InboxError::Auth("expired token".into())),
+                    "work" => Ok(page([0])),
+                    _ => Ok(empty.clone()),
+                };
+                Ok(Box::new(Fake(result)) as Box<dyn InboxBackend>)
+            },
+            &|_, _, _, _, _| {},
+        );
+        drop(db);
+
+        let reopened = Db::open().unwrap();
+        let work_state = reopened.inbox_state("work").unwrap().unwrap();
+        let personal_state = reopened.inbox_state("personal").unwrap().unwrap();
+        let empty_state = reopened.inbox_state("empty").unwrap().unwrap();
+        assert_eq!(work_state.last_ok_ms, 1_300_000);
+        assert_eq!(empty_state.last_ok_ms, 1_300_000);
+        assert_eq!(personal_state.last_ok_ms, 1_000_000);
+        assert_eq!(
+            personal_state.last_error,
+            "authentication failed: expired token"
+        );
+
+        let mut model = crate::chrome::FrameModel::default();
+        crate::hydrate_feed::populate_notifications(
+            &reopened,
+            std::path::Path::new("/repo"),
+            &Config::default(),
+            &crate::panel::scope::PanelScope::default(),
+            &mut model.panel,
+        );
+        let mut ui = crate::panel::PanelUi {
+            open: crate::panel::Section::Notifications,
+            ..Default::default()
+        };
+        // Work's row was marked read, so render with read rows shown to see
+        // both account chips; the default (unread-only) view is checked below.
+        ui.notifications_show_read = true;
+        let rendered =
+            crate::panel::sections::notifications::content(&crate::panel::sections::SectionCtx {
+                model: &model,
+                ui: &ui,
+                pipeline_lane: None,
+                cols: 80,
+                rows: 20,
+            });
+        let rendered_text = rendered
+            .iter()
+            .filter_map(|row| match &row.line {
+                crate::seg::Line::Segs(segs) => Some(
+                    segs.iter()
+                        .map(|part| part.text.as_str())
+                        .collect::<String>(),
+                ),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered_text.contains("[personal] inbox refresh failed: authentication failed"));
+        assert!(rendered_text.contains("[work]"));
+        assert!(rendered_text.contains("item 0"));
+        assert!(!rendered_text.contains("[empty]"));
+        ui.notifications_show_read = false;
+
+        let mut rows = rows(&reopened);
+        rows.sort_by(|a, b| a.source_ref.cmp(&b.source_ref));
+        assert_eq!(
+            rows.iter()
+                .map(|row| row.source_ref.as_str())
+                .collect::<Vec<_>>(),
+            ["inbox:personal:m0", "inbox:work:m0"]
+        );
+        // Sorted by source ref: rows[0] is personal (failed), rows[1] is work.
+        assert!(
+            rows[1].read,
+            "work's read state survives refresh and reopen"
+        );
+        assert!(!rows[0].read, "the failed account's row stays unread");
+        assert!(empty_state.seen.is_empty());
+
+        let unread = crate::panel::sections::notifications::visible_indices(&model.panel, &ui);
+        assert_eq!(unread.len(), 1, "read rows stay hidden by default");
+        assert_eq!(
+            model.panel.notifications[unread[0]].source_ref,
+            "inbox:personal:m0"
+        );
+        ui.notifications_show_read = true;
+        let visible = crate::panel::sections::notifications::visible_indices(&model.panel, &ui);
+        assert_eq!(visible.len(), 2, "show-read restores both account rows");
+        let mut selected_refs = Vec::new();
+        for cursor in 0..visible.len() {
+            ui.notifications_cursor = cursor;
+            let selected =
+                crate::panel::sections::notifications::selected_notification(&model.panel, &ui)
+                    .unwrap();
+            selected_refs.push(selected.source_ref.clone());
+            assert_eq!(
+                thegn_core::inbox::parse_source_ref(&selected.source_ref),
+                Some(if selected.read {
+                    ("work", "m0")
+                } else {
+                    ("personal", "m0")
+                }),
+                "selection resolves to the selected account's provider item"
+            );
+        }
+        selected_refs.sort();
+        assert_eq!(
+            selected_refs,
+            ["inbox:personal:m0".to_owned(), "inbox:work:m0".to_owned()]
+        );
+    }
+
+    #[test]
     fn a_replayed_new_item_is_not_inserted_or_fired_twice() {
         let _serial = SERIAL
             .lock()
@@ -523,6 +706,157 @@ mod tests {
                 .seen
                 .contains(&"m2".to_owned())
         );
+    }
+
+    #[test]
+    fn todoist_backend_refreshes_durably_and_surfaces_revoked_credentials() {
+        use std::io::{Read, Write};
+
+        #[derive(Clone)]
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+        impl Write for Capture {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
+            type Writer = Self;
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        let _serial = SERIAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let token = "todoist-lane-token-2215";
+        let _state = crate::testenv::IsolatedState::with_env(&[("THE_2215_TODOIST_TOKEN", token)]);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let served_requests = requests.clone();
+        let responses = [
+            (
+                "200 OK",
+                r#"{"results":[{"id":"old","content":"baseline"}],"next_cursor":null}"#,
+            ),
+            (
+                "200 OK",
+                concat!(
+                    r#"{"results":[{"id":"old","content":"baseline"},"#,
+                    r#"{"id":"new","content":"after baseline"}],"next_cursor":null}"#,
+                ),
+            ),
+            (
+                "200 OK",
+                concat!(
+                    r#"{"results":[{"id":"old","content":"baseline"},"#,
+                    r#"{"id":"new","content":"after baseline"}],"next_cursor":null}"#,
+                ),
+            ),
+            ("401 Unauthorized", "{}"),
+        ];
+        let server = std::thread::spawn(move || {
+            for (status, body) in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = Vec::new();
+                let mut chunk = [0; 4096];
+                loop {
+                    let n = stream.read(&mut chunk).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&chunk[..n]);
+                    if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                served_requests
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&request).into_owned());
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\n\
+                     content-type: application/json\r\n\
+                     content-length: {}\r\n\
+                     connection: close\r\n\
+                     \r\n\
+                     {body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+
+        let mut todoist = (*cfg(&["tasks"])).clone();
+        todoist.inbox.accounts[0].kind = InboxKind::Todoist;
+        todoist.inbox.accounts[0].token = "env:THE_2215_TODOIST_TOKEN".into();
+        todoist.inbox.accounts[0].base_url = base_url;
+        let todoist = Arc::new(todoist);
+        let submitted = RefCell::new(Vec::new());
+        let submit = |kind, key, _wt, msg, facts| {
+            assert_eq!(kind, AutomationEventKind::InboxItem);
+            submitted.borrow_mut().push((key, facts, msg));
+        };
+        let capture = Capture(Arc::new(Mutex::new(Vec::new())));
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .without_time()
+            .with_ansi(false)
+            .with_writer(capture.clone())
+            .finish();
+        let _subscriber = tracing::subscriber::set_default(subscriber);
+
+        let tick = |now_ms| {
+            tick_with(
+                &TickCtx {
+                    cfg: todoist.clone(),
+                    now_ms,
+                },
+                &thegn_svc::inbox::backend_for,
+                &submit,
+            )
+        };
+        assert_eq!(tick(0), TickOutcome::Done { work: 0 });
+        assert!(submitted.borrow().is_empty(), "baseline submits no fact");
+        assert_eq!(tick(300_000), TickOutcome::Done { work: 1 });
+        assert_eq!(tick(600_000), TickOutcome::Done { work: 0 });
+        assert_eq!(tick(900_000), TickOutcome::Done { work: 0 });
+        server.join().unwrap();
+
+        let submitted = submitted.into_inner();
+        assert_eq!(submitted.len(), 1);
+        assert_eq!(submitted[0].0, "inbox:tasks:new");
+        assert_eq!(submitted[0].1.inbox.as_ref().unwrap().item_id, "new");
+
+        let db = Db::open().unwrap();
+        let durable = rows(&db);
+        assert_eq!(durable.len(), 2);
+        assert_eq!(
+            durable
+                .iter()
+                .filter(|row| row.source_ref == "inbox:tasks:new")
+                .count(),
+            1
+        );
+        let state = db.inbox_state("tasks").unwrap().unwrap();
+        assert_eq!(state.last_error, "authentication failed: HTTP 401");
+
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 4);
+        assert!(requests.iter().all(|request| {
+            request
+                .to_ascii_lowercase()
+                .contains(&format!("bearer {token}"))
+        }));
+        let log = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        assert!(log.contains("inbox fetch failed"), "log: {log}");
+        assert!(!log.contains(token), "token leaked into logs: {log}");
     }
 
     #[test]
@@ -581,6 +915,198 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn command_backend_acceptance_runs_through_polling_persistence_and_restart() {
+        let _serial = SERIAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _state = crate::testenv::IsolatedState::new();
+        *CURSOR
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mode_file = dir.path().join("mode");
+        let secret_file = dir.path().join("token");
+        let pid_file = dir.path().join("child.pid");
+        let leader_file = dir.path().join("leader.pid");
+        std::fs::write(&mode_file, "baseline").unwrap();
+        std::fs::write(&secret_file, "inbox-acceptance-secret").unwrap();
+        thegn_core::fsperm::restrict_to_owner(&secret_file).unwrap();
+
+        let command = r#"
+test "$TOKEN" = inbox-acceptance-secret || exit 91
+case "$(cat "$MODE_FILE")" in
+  baseline) printf '%s\n' '{"method":"items","params":{"items":[{"id":"same","title":"Baseline"},{"id":"same","title":"Duplicate"}],"cursor":"base"}}' ;;
+  update) printf '%s\n' '{"method":"items","params":{"items":[{"id":"same","title":"Baseline"},{"id":"new","title":"A\u202e title"},{"id":"new","title":"Duplicate"}],"cursor":"next"}}' ;;
+  malformed) printf '%s\n' '{"method":"items","params":{"items":[{"id":"partial"}],"cursor":"partial"}}' '{"method":"items","params":{"items":"malformed","cursor":"broken"}}' ;;
+  oversized) printf '%s\n' '{"method":"items","params":{"items":[{"id":"partial"}]}}'; printf '%1048577s' x ;;
+  slow) sleep 120 & echo $! > "$PID_FILE"; echo $$ > "$LEADER_FILE"; wait ;;
+esac
+"#;
+        let account = InboxAccount {
+            name: "work".into(),
+            kind: InboxKind::Command,
+            command: vec!["sh".into(), "-c".into(), command.into()],
+            env: [
+                ("TOKEN".into(), format!("file:{}", secret_file.display())),
+                ("MODE_FILE".into(), mode_file.to_string_lossy().into_owned()),
+                ("PID_FILE".into(), pid_file.to_string_lossy().into_owned()),
+                (
+                    "LEADER_FILE".into(),
+                    leader_file.to_string_lossy().into_owned(),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            timeout_secs: 1,
+            ..Default::default()
+        };
+        let mut config = Config::default();
+        config.inbox.enabled = true;
+        config.inbox.accounts = vec![account];
+        let config = Arc::new(config);
+
+        let probe = thegn_svc::inbox::probes(&config);
+        assert_eq!(probe.len(), 1);
+        assert!(probe[0].availability.is_ready(), "{probe:?}");
+
+        let submitted = RefCell::new(Vec::new());
+        let tick = |now_ms| {
+            tick_with(
+                &TickCtx {
+                    cfg: config.clone(),
+                    now_ms,
+                },
+                &thegn_svc::inbox::backend_for,
+                &|kind, key, _wt, msg, facts| {
+                    assert_eq!(kind, AutomationEventKind::InboxItem);
+                    submitted.borrow_mut().push((key, msg, facts));
+                },
+            )
+        };
+
+        assert_eq!(tick(1_000_000), TickOutcome::Done { work: 0 });
+        let db = Db::open().unwrap();
+        let state = db.inbox_state("work").unwrap().unwrap();
+        assert_eq!(state.cursor, "base");
+        assert_eq!(state.seen, ["same"]);
+        assert_eq!(rows(&db).len(), 1, "duplicate provider ids make one row");
+        assert!(submitted.borrow().is_empty(), "baseline creates no facts");
+
+        std::fs::write(&mode_file, "update").unwrap();
+        assert_eq!(tick(1_300_000), TickOutcome::Done { work: 1 });
+        let after_update = db.inbox_state("work").unwrap().unwrap();
+        assert_eq!(after_update.cursor, "next");
+        assert!(after_update.seen.contains(&"new".to_owned()));
+        let inbox_rows = rows(&db);
+        assert_eq!(inbox_rows.len(), 2);
+        assert!(
+            inbox_rows
+                .iter()
+                .all(|row| row.source_ref.starts_with("inbox:work:"))
+        );
+        assert!(
+            !inbox_rows
+                .iter()
+                .any(|row| row.message.contains('\u{202e}'))
+        );
+        let facts = submitted.borrow();
+        assert_eq!(facts.len(), 1);
+        assert_eq!(facts[0].0, "inbox:work:new");
+        let inbox_fact = facts[0].2.inbox.as_ref().unwrap();
+        assert_eq!(
+            (inbox_fact.account.as_str(), inbox_fact.item_id.as_str()),
+            ("work", "new")
+        );
+        drop(facts);
+
+        // Reopen the store and replay the persisted provider result as after a
+        // daemon restart: the account seen-set suppresses a second row or fact.
+        drop(db);
+        assert_eq!(tick(1_600_000), TickOutcome::Done { work: 0 });
+        let db = Db::open().unwrap();
+        assert_eq!(rows(&db).len(), 2);
+        assert_eq!(submitted.borrow().len(), 1);
+
+        let persisted = db.inbox_state("work").unwrap().unwrap();
+        for (mode, now_ms) in [("malformed", 1_900_000), ("oversized", 2_200_000)] {
+            std::fs::write(&mode_file, mode).unwrap();
+            assert_eq!(tick(now_ms), TickOutcome::Done { work: 0 });
+            let failed = db.inbox_state("work").unwrap().unwrap();
+            assert_eq!(failed.seen, persisted.seen, "{mode} changed the seen-set");
+            assert_eq!(failed.cursor, persisted.cursor, "{mode} changed the cursor");
+            assert_eq!(
+                failed.last_ok_ms, persisted.last_ok_ms,
+                "{mode} marked success"
+            );
+            assert!(
+                !failed.last_error.is_empty(),
+                "{mode} did not record an error"
+            );
+            assert_eq!(rows(&db).len(), 2, "{mode} published a partial page");
+        }
+
+        std::fs::write(&mode_file, "slow").unwrap();
+        assert_eq!(tick(2_500_000), TickOutcome::Done { work: 0 });
+        let failed = db.inbox_state("work").unwrap().unwrap();
+        assert_eq!(failed.seen, persisted.seen);
+        assert_eq!(failed.cursor, persisted.cursor);
+        assert!(
+            failed.last_error.contains("timed out"),
+            "{}",
+            failed.last_error
+        );
+        let child_pid = wait_numeric_pid(&pid_file);
+        let leader_pid = wait_numeric_pid(&leader_file);
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if process_terminated(child_pid) && process_reaped(leader_pid) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "poll timeout left child {child_pid} or unreaped command {leader_pid}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn wait_numeric_pid(path: &std::path::Path) -> u32 {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(contents) = std::fs::read_to_string(path)
+                && let Ok(pid) = contents.trim().parse::<u32>()
+                && pid > 0
+            {
+                return pid;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "command did not publish pid at {}",
+                path.display()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn process_terminated(pid: u32) -> bool {
+        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(stat) => stat
+                .rsplit_once(')')
+                .is_some_and(|(_, rest)| rest.trim_start().starts_with('Z')),
+            Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn process_reaped(pid: u32) -> bool {
+        !std::path::Path::new(&format!("/proc/{pid}")).exists()
+    }
+
     #[test]
     fn a_disabled_accounts_state_is_pruned() {
         let _serial = SERIAL
@@ -614,6 +1140,30 @@ mod tests {
         changed.inbox.accounts[0].command = vec!["other".into()];
         let (_, submitted) = run(&Arc::new(changed), 300_000, Ok(page(5..8)));
         assert!(submitted.is_empty(), "a new source is a baseline");
+    }
+
+    /// `timeout_secs = 120` is the documented maximum. It equals the tick
+    /// budget, so the account (and every account rotated after it) must still
+    /// be polled rather than refused by the budget check on every tick.
+    #[test]
+    fn an_account_at_the_maximum_timeout_is_still_polled() {
+        let _serial = SERIAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _state = crate::testenv::IsolatedState::new();
+        *CURSOR
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        let mut slow = (*cfg(&["a", "b"])).clone();
+        slow.inbox.accounts[0].timeout_secs = thegn_core::config_inbox::MAX_TIMEOUT_SECS;
+        run(&Arc::new(slow), 0, Ok(page(0..1)));
+        let db = Db::open().unwrap();
+        let state = db.inbox_state("a").unwrap();
+        assert!(
+            state.is_some_and(|s| s.baselined),
+            "the 120 s account was never polled"
+        );
+        assert!(db.inbox_state("b").unwrap().is_some());
     }
 
     #[test]

@@ -25,11 +25,19 @@ fn policy_url(http: &SpritesHttp<'_>) -> Result<String> {
 
 /// Apply the memory policy, then read it back; a mismatch is an error.
 pub(crate) async fn apply(http: &SpritesHttp<'_>, limit_mb: u32) -> Result<()> {
+    if http.api_version == 2 {
+        return Err(anyhow::Error::new(
+            crate::provider::SpritesUnsupportedError {
+                operation: "memory policy",
+            },
+        ));
+    }
     let name = http.name;
     let response = http
         .client
         .post(policy_url(http)?)
         .bearer_auth(http.token)
+        .headers(sprites_headers(http.api_version))
         .timeout(CONTROL_TIMEOUT)
         .json(&policy_body(limit_mb))
         .send()
@@ -42,6 +50,13 @@ pub(crate) async fn apply(http: &SpritesHttp<'_>, limit_mb: u32) -> Result<()> {
         })?;
     let status = response.status();
     if !status.is_success() {
+        if status == reqwest::StatusCode::UNAUTHORIZED {
+            return Err(crate::provider::lifecycle_status_error(
+                "sprites",
+                "set memory policy",
+                status,
+            ));
+        }
         bail!("sprites: setting the memory policy of `{name}` returned HTTP {status}");
     }
     let got = read(http).await?;
@@ -53,11 +68,19 @@ pub(crate) async fn apply(http: &SpritesHttp<'_>, limit_mb: u32) -> Result<()> {
 
 /// The sprite's current memory limit in MiB (`None` = no limit set).
 pub(crate) async fn read(http: &SpritesHttp<'_>) -> Result<Option<u32>> {
+    if http.api_version == 2 {
+        return Err(anyhow::Error::new(
+            crate::provider::SpritesUnsupportedError {
+                operation: "memory policy",
+            },
+        ));
+    }
     let name = http.name;
     let response = http
         .client
         .get(policy_url(http)?)
         .bearer_auth(http.token)
+        .headers(sprites_headers(http.api_version))
         .timeout(CONTROL_TIMEOUT)
         .send()
         .await
@@ -68,6 +91,13 @@ pub(crate) async fn read(http: &SpritesHttp<'_>) -> Result<Option<u32>> {
         })?;
     let status = response.status();
     if !status.is_success() {
+        if status == reqwest::StatusCode::UNAUTHORIZED {
+            return Err(crate::provider::lifecycle_status_error(
+                "sprites",
+                "read memory policy",
+                status,
+            ));
+        }
         bail!("sprites: reading the memory policy of `{name}` returned HTTP {status}");
     }
     let deadline = tokio::time::Instant::now() + CONTROL_TIMEOUT;
@@ -87,6 +117,17 @@ fn parse_limit(v: &serde_json::Value) -> Option<u32> {
         .and_then(|n| u32::try_from(n).ok())
 }
 
+fn sprites_headers(api_version: u8) -> reqwest::header::HeaderMap {
+    let mut headers = reqwest::header::HeaderMap::new();
+    if api_version == 2 {
+        headers.insert(
+            reqwest::header::HeaderName::from_static("sprites-api-version"),
+            reqwest::header::HeaderValue::from_static("2026-12-01"),
+        );
+    }
+    headers
+}
+
 /// The policy request body: `{"memory":{"limit_mb":N}}`.
 pub fn policy_body(limit_mb: u32) -> serde_json::Value {
     serde_json::json!({ "memory": { "limit_mb": limit_mb } })
@@ -96,6 +137,7 @@ impl crate::provider::SpritesProvider {
     /// The memory limit (MiB) of sprite `name` from `GET …/policy/resources`;
     /// `None` = no limit set. Read only; UNVERIFIED whether it wakes a cold sprite.
     pub async fn memory_policy_mb(&self, name: &str) -> Result<Option<u32>> {
+        self.require_sprites1("memory policy")?;
         let base = self.sprites_http()?;
         let http = super::SpritesHttp { name, ..base };
         read(&http).await
@@ -117,12 +159,13 @@ mod tests {
 
     #[test]
     fn policy_url_refuses_a_slash() {
-        let client = reqwest::Client::new();
+        let client = crate::reqwest_client();
         let http = SpritesHttp {
             client: &client,
             base: "https://api.sprites.dev/v1",
             token: "tok-secret",
             name: "a/b",
+            api_version: 1,
         };
         assert!(policy_url(&http).is_err());
     }
@@ -148,13 +191,14 @@ mod tests {
 
     #[tokio::test]
     async fn apply_mismatch_is_an_error_and_match_is_ok() {
-        let client = reqwest::Client::new();
+        let client = crate::reqwest_client();
         let base = serve(vec!["{}".into(), r#"{"memory":{"limit_mb":1024}}"#.into()]).await;
         let http = SpritesHttp {
             client: &client,
             base: &base,
             token: "tok-secret",
             name: "sp1",
+            api_version: 1,
         };
         let err = apply(&http, 2048).await.unwrap_err().to_string();
         assert!(err.contains("sp1") && !err.contains("tok-secret"), "{err}");
@@ -164,6 +208,7 @@ mod tests {
             base: &base,
             token: "tok-secret",
             name: "sp1",
+            api_version: 1,
         };
         apply(&http, 2048).await.unwrap();
     }

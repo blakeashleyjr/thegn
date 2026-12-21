@@ -35,6 +35,13 @@ no Go templates, and rejects `--security-opt` and `--pids-limit` outright.
   `container image exists` / `container pull`, both of which exit 64 (EX_USAGE)
   and would fail the backend out of the chain on every launch
 
+#### Scenario: Internal network listing accepts Apple's id field
+
+- **WHEN** `container network ls --format json` returns network objects with
+  their name in `id`
+- **THEN** thegn recognizes an existing `thegn-none` network and does not try
+  to recreate it
+
 #### Scenario: Unsupported hardening flags are dropped and reported
 
 - **WHEN** a hardened profile resolves onto a backend whose `run` rejects
@@ -219,6 +226,12 @@ threshold.
   capabilities, so it cannot contradict what the compositor renders over
   ssh/tmux
 
+#### Scenario: Probe overrides have a bounded wait
+
+- **WHEN** `THEGN_PROBE_MS` is set above two seconds
+- **THEN** both startup and `thegn doctor` cap the terminal probe wait at two
+  seconds, even when the terminal does not answer
+
 #### Scenario: Terminal.app's truecolor gate is colour-only
 
 - **WHEN** Terminal.app reports a `TERM_PROGRAM_VERSION` at or above the
@@ -261,6 +274,45 @@ application SHALL target the terminal that is running.
 - **WHEN** the font picker runs under WezTerm, Terminal.app or iTerm2
 - **THEN** thegn declines and prints the exact setting to change, rather than
   editing a config the running terminal does not read
+
+#### Scenario: Ghostty font fallback families are preserved
+
+- **WHEN** the font picker changes the active font in a Ghostty config with
+  repeated `font-family` assignments, including an empty reset assignment
+- **THEN** it preserves the reset and replaces the first family in the effective
+  fallback list after the last reset
+
+### Requirement: Manual port forwarding reports requests rejected after a target switch
+
+The port forwarder SHALL report a manual request that cannot start because its
+worktree is no longer the active target.
+
+#### Scenario: A queued manual request is declined after switching targets
+
+- **WHEN** a manual forward request for one worktree is queued and that worktree
+  is no longer the active target when its detected event is handled
+- **THEN** the forwarder does not start a proxy for the old target and reports
+  the refusal in the status line
+
+#### Scenario: Font family changes preserve normal style settings
+
+- **WHEN** the Alacritty config stores `[font].normal` as an inline table with
+  a literal or multiline TOML family string and another key such as `style`
+- **THEN** the picker replaces the complete family value, preserves `style` and
+  the rest of the config, and writes valid TOML
+
+### Requirement: Local sandbox forwards drain replies after client EOF
+
+The host-side forward bridge SHALL propagate client EOF to the sandbox process
+and continue copying sandbox stdout until it closes. The production `socat`
+bridge retains its default 0.5-second post-EOF wait, so this does not guarantee
+delivery when a sandbox service delays its reply longer than that wait.
+
+#### Scenario: A client half-closes after sending a request
+
+- **WHEN** a local client shuts down its write half after sending a request
+- **THEN** the host bridge closes the sandbox process's stdin and relays its
+  stdout until EOF, subject to the production `socat` post-EOF wait
 
 ### Requirement: The pane-daemon socket fits Darwin's sun_path
 

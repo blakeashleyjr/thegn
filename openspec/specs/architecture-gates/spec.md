@@ -10,6 +10,8 @@ The invariants that keep thegn portable and plugin-friendly — platform code in
 
 Every architectural invariant the project documents SHALL have a named gate that runs in `just lint` or `just test`. A ratchet gate MUST hold a committed allowlist of the files currently violating the invariant, MUST fail when a file not in the allowlist violates it, MUST fail when an allowlisted file no longer violates it (stale entry), and MUST offer a single regeneration switch. Allowlists only shrink.
 
+Every `unsafe { ... }` block and `unsafe impl` in the scanned Rust source trees SHALL have a nearby `// SAFETY:` comment explaining its soundness, or its file SHALL be pinned in the corresponding `test/safety-comment-<crate>-ratchet.txt` allowlist. The gate scans code with comments stripped, recognizes the comment within six lines above the unsafe site (or on its line), and regenerates through `just ratchet-update`.
+
 #### Scenario: New violation fails
 
 - **WHEN** a `#[cfg(unix)]` is added to a file outside `platform/` that is not in `test/platform-cfg-ratchet.txt`
@@ -24,6 +26,11 @@ Every architectural invariant the project documents SHALL have a named gate that
 
 - **WHEN** the ratchet runs with its update switch set
 - **THEN** the allowlist is rewritten to the current violating set, preserving its header comment
+
+#### Scenario: Undocumented unsafe code fails unless already pinned
+
+- **WHEN** an `unsafe { ... }` block or `unsafe impl` without a nearby `// SAFETY:` comment is added to a scanned source file
+- **THEN** the safety-comment ratchet fails and names the file and allowlist
 
 ### Requirement: Crate dependency boundaries are enforced
 
@@ -76,6 +83,20 @@ re-asked.
 - **WHEN** a manifest change creates another major version of a crate
 - **THEN** cargo-deny reports the split and the change either aligns the direct
   pin or extends the documented known-splits note
+
+### Requirement: Nix source roots cover external Rust includes
+
+Every `include_str!` and `include_bytes!` path in Rust sources under `crates/`
+or `vendor/` that resolves outside `crates/` SHALL be covered by a root in
+`nix/source.nix`. The Nix metadata preflight SHALL enforce this before the
+Cargo release checks run.
+
+#### Scenario: A compile-time include is omitted from the Nix source
+
+- **WHEN** an external Rust include path is not covered by a root in
+  `nix/source.nix`
+- **THEN** `just test-nix-metadata` fails and names the Rust source and missing
+  path
 
 ### Requirement: Render chokepoints are enforced
 
@@ -142,3 +163,16 @@ invocations remain recognized even though their command text is quoted.
 - **WHEN** an agent runs `git commit -m "run just ci before pushing"` or
   `grep -r "just test" docs/`
 - **THEN** the guard does not block the command
+
+### Requirement: Pre-push workspace checks are announced before execution
+
+The generated pre-push hook path SHALL expose a notice before starting local
+workspace checks, including the full test suite, so a push does not appear idle
+while those checks run. If a push targets a non-protected remote, the hook path
+MAY skip those checks instead.
+
+#### Scenario: A push announces its local checks
+
+- **WHEN** a push starts the generated pre-push hooks for a protected remote
+- **THEN** the user can see that workspace clippy, tests, and smoke checks are
+  running locally before the first check starts

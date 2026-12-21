@@ -53,12 +53,12 @@ fn h1_profile_names_are_distinct() {
     // Default profile matches plain container_name.
     assert_eq!(default, container_name("/wt/feat"));
 
-    // Profile names appear in the container name.
-    assert!(work.contains("work"), "work profile name absent: {work}");
-    assert!(
-        personal.contains("personal"),
-        "personal profile name absent: {personal}"
-    );
+    // THE-513 bounds generated names: the profile is carried as a truncated
+    // label plus a digest of the exact identity, so assert the bounded v2 form.
+    for name in [&work, &personal] {
+        assert!(name.starts_with("thegn-v2-"), "bounded v2 name: {name}");
+        assert!(name.len() <= 63, "name within backend limits: {name}");
+    }
 }
 
 // ── H2: profile sandbox overlay flows into repo_sandbox SandboxConfig ────────

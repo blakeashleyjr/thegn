@@ -2,7 +2,7 @@
 //! sidebar-width and panel-width separator drags. Columns in, columns out: no
 //! `Rect`, no model, no I/O, so every rule here is unit tested at the module.
 //!
-//! A separator is painted on exactly one column ([`crate::layout`]), which is
+//! A separator is painted on exactly one column (`crate::layout`), which is
 //! too fine a target for cell-quantized mouse reports. The band widens it to two
 //! columns, and it always takes its extra cell from the **center** column's
 //! outer frame cell — the second vertical rule the user already sees at that

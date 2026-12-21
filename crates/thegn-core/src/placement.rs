@@ -11,11 +11,10 @@
 //! `placement.interactive_argv( backend_enter_argv( wrap_script(inner) ) )` —
 //! the inner backend wrap is unchanged; only the outer wrap is polymorphic.
 //!
-//! Invariant: for `Local` and a plain `Ssh` (no extra knobs) the emitted argv is
-//! byte-identical to the pre-refactor `Transport` path, so the existing remote
-//! argv tests hold unchanged.
+//! Invariant: `Local` remains a passthrough, while SSH keeps its target and
+//! option ordering and sends remote scripts through the shared safe wrapper.
 
-use crate::remote::{control_mux, ssh_base_with};
+use crate::remote::{control_mux, ssh_base_with, ssh_remote_command, ssh_remote_command_body};
 use crate::util;
 use sha2::{Digest, Sha256};
 
@@ -71,13 +70,23 @@ fn dtach_session_id(ssh: &SshPlacement, raw_command: &str) -> String {
         .collect()
 }
 
+/// Start of every line the remote launch script prints when it refuses to
+/// start an SSH pane. `agent run --wait` reads it in the output tail, because
+/// the transport can lose the script's exit code (THE-3121).
+pub const PANE_REFUSED_PREFIX: &str = "thegn: refusing to start this ssh pane";
+
+/// Exit code of the remote launch script when it refuses to start a pane.
+pub const PANE_REFUSED_EXIT: i32 = 125;
+
 /// Warning printed when an SSH pane cannot launch because the host has no
-/// usable dtach (missing, or its socket dir can't be made safe).
+/// usable dtach (missing, or its socket dir can't be made safe). Starts with
+/// [`PANE_REFUSED_PREFIX`].
 pub fn dtach_missing_warning() -> &'static str {
     concat!(
         "thegn: refusing to start this ssh pane: no usable dtach on this host. ",
         "Install dtach (brew install dtach / apt install dtach), or install mosh-server ",
-        "and use mosh transport to keep it alive."
+        "and use mosh transport to keep it alive. ",
+        "Ensure dtach is on the non-interactive SSH PATH."
     )
 }
 
@@ -86,7 +95,10 @@ pub fn dtach_missing_warning() -> &'static str {
 /// not need dtach. A fallback from mosh to SSH uses this refusal path.
 fn remote_launch_script(kind: TransportKind, session_id: &str, raw: &str) -> String {
     let fallback = match kind {
-        TransportKind::Ssh => format!("printf '%s\\n' '{}' >&2; exit 125", dtach_missing_warning()),
+        TransportKind::Ssh => format!(
+            "printf '%s\\n' '{}' >&2; exit {PANE_REFUSED_EXIT}",
+            dtach_missing_warning()
+        ),
         TransportKind::Mosh => format!("exec {raw}"),
     };
     format!(
@@ -250,7 +262,7 @@ pub(crate) fn classify_probe(exit_code: Option<i32>, stdout: &str) -> RuntimePro
 /// An SSH (or mosh-over-ssh) placement. The first four fields reproduce the old
 /// `Remote`; the rest are per-environment SSH knobs (empty/`None` for a worktree
 /// whose target was derived from its `GitLoc`, which keeps argv identical).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SshPlacement {
     pub host: String,
     pub port: u16,
@@ -281,12 +293,44 @@ impl SshPlacement {
         }
     }
 
+    /// Host spelling for file-transfer operands, which use `host:path` and
+    /// therefore need brackets around an IPv6 literal.
+    pub fn file_transfer_host(&self) -> String {
+        let (user, host) = match self.host.rsplit_once('@') {
+            Some((user, host)) => (Some(user), host),
+            None => (None, self.host.as_str()),
+        };
+        if host.starts_with('[') && host.ends_with(']') {
+            return self.host.clone();
+        }
+        if host.parse::<std::net::Ipv6Addr>().is_ok() {
+            return match user {
+                Some(user) => format!("{user}@[{host}]"),
+                None => format!("[{host}]"),
+            };
+        }
+        self.host.clone()
+    }
+
     /// The multiplexed ssh argv prefix (without host). `batch` selects the
     /// control plane (BatchMode) vs the interactive pane — see [`ssh_base_with`].
     /// Extra knobs are appended only when set, so a plain target is unchanged.
     pub fn ssh_base(&self, batch: bool) -> Vec<String> {
-        let mux = control_mux(&self.host, self.port);
-        let mut v = ssh_base_with(self.port, self.forward_agent, batch, &mux);
+        let mux = if self.jump_host.is_some() {
+            crate::remote::ControlMux::Off(crate::remote::MuxOffReason::JumpHost)
+        } else {
+            control_mux(&self.host, self.port)
+        };
+        self.ssh_base_mux(batch, self.forward_agent, &mux)
+    }
+
+    fn ssh_base_mux(
+        &self,
+        batch: bool,
+        forward_agent: bool,
+        mux: &crate::remote::ControlMux,
+    ) -> Vec<String> {
+        let mut v = ssh_base_with(self.port, forward_agent, batch, mux);
         if let Some(cfg) = &self.ssh_config {
             v.push("-F".into());
             v.push(cfg.clone());
@@ -358,8 +402,12 @@ impl SshPlacement {
                     self.host.clone(),
                     "--".into(),
                     "/bin/sh".into(),
-                    "-lc".into(),
-                    remote_cmd,
+                    "-c".into(),
+                    ssh_remote_command_body(&util::sh_join(&[
+                        "/bin/sh".into(),
+                        "-lc".into(),
+                        remote_cmd,
+                    ])),
                 ]
             }
             TransportKind::Ssh => self.ssh_tty_argv(&remote_cmd),
@@ -373,17 +421,14 @@ impl SshPlacement {
         v.push("-t".into());
         v.push(self.host.clone());
         v.push("--".into());
-        // ssh appends the remaining argv space-joined and hands the RESULT to
-        // the remote login shell — it does NOT re-quote. So a multi-word
-        // `if…then…fi` script must be ONE pre-quoted arg, else the remote shell
-        // re-parses it ("syntax error near `then`"). sh_join quotes
-        // `/bin/sh -lc <script>` as one word — matching how `control_wrap`
-        // passes control-plane commands.
-        v.push(util::sh_join(&[
+        // ssh appends the remaining argv space-joined and hands the result to
+        // the remote login shell. Keep the real command behind the shared
+        // wrapper so that shell only parses a fixed, ASCII-safe command.
+        v.push(ssh_remote_command(&util::sh_join(&[
             "/bin/sh".to_string(),
             "-lc".to_string(),
             remote_cmd.to_string(),
-        ]));
+        ])));
         v
     }
 
@@ -392,7 +437,79 @@ impl SshPlacement {
         let mut v = self.ssh_base(true);
         v.push(self.host.clone());
         v.push("--".into());
-        v.push(util::sh_join(argv));
+        v.push(ssh_remote_command(&util::sh_join(argv)));
+        v
+    }
+
+    /// Stable identity of this transport target. A private preview forward is
+    /// bound to it: when the placement is re-pointed (another host, port,
+    /// bastion or ssh config) the key changes and the old forward is stale.
+    pub fn generation_key(&self) -> String {
+        let mut hasher = Sha256::new();
+        let port = self.port.to_string();
+        let kind = format!("{:?}", self.kind);
+        let mut values = vec![
+            self.host.as_str(),
+            port.as_str(),
+            self.jump_host.as_deref().unwrap_or(""),
+            self.ssh_config.as_deref().unwrap_or(""),
+            self.identity.as_deref().unwrap_or(""),
+            kind.as_str(),
+        ];
+        values.extend(self.extra_args.iter().map(String::as_str));
+        for value in values {
+            hasher.update((value.len() as u64).to_be_bytes());
+            hasher.update(value.as_bytes());
+        }
+        let digest = hasher.finalize();
+        digest[..16]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
+    /// argv for a point-to-point private preview forward:
+    /// `127.0.0.1:<local_port>` on the client to `127.0.0.1:<remote_port>` on the
+    /// workspace host. The listener is always client-loopback, the forward owns
+    /// its own ssh process (no shared control master, no agent forwarding, no
+    /// interactive prompts), and it carries raw TCP only: HTTP, WebSocket
+    /// upgrades and HMR pass through unmodified.
+    pub fn preview_forward_argv(&self, local_port: u16, remote_port: u16) -> Vec<String> {
+        let mux = crate::remote::ControlMux::Off(crate::remote::MuxOffReason::NoHost);
+        // Preview children must remain foreground-owned and carry the private
+        // forward below. SSH configuration may add other forwards. Keep placement
+        // connection selectors, but do not inherit the advanced raw-argv escape
+        // hatch: it can add public forwards, background the child, or override
+        // ownership settings.
+        let mut v = ssh_base_with(self.port, false, true, &mux);
+        if let Some(cfg) = &self.ssh_config {
+            v.push("-F".into());
+            v.push(cfg.clone());
+        }
+        if let Some(j) = &self.jump_host {
+            v.push("-J".into());
+            v.push(j.clone());
+        }
+        if let Some(id) = &self.identity {
+            v.push("-i".into());
+            v.push(id.clone());
+        }
+        v.extend([
+            "-N".into(),
+            "-o".into(),
+            "ExitOnForwardFailure=yes".into(),
+            "-o".into(),
+            "ForkAfterAuthentication=no".into(),
+            "-o".into(),
+            "ControlMaster=no".into(),
+            "-o".into(),
+            "ControlPath=none".into(),
+            "-o".into(),
+            "ForwardAgent=no".into(),
+            "-L".into(),
+            format!("127.0.0.1:{local_port}:127.0.0.1:{remote_port}"),
+            self.host.clone(),
+        ]);
         v
     }
 
@@ -402,7 +519,7 @@ impl SshPlacement {
     pub fn sshfs_mount_argv(&self, remote_path: &str, mountpoint: &str) -> Vec<String> {
         let mut v = vec![
             "sshfs".to_string(),
-            format!("{}:{remote_path}", self.host),
+            format!("{}:{remote_path}", self.file_transfer_host()),
             mountpoint.to_string(),
         ];
         if self.port != 22 {
@@ -826,11 +943,15 @@ impl Placement {
     }
 
     /// Bring the placement's environment up: for `k8s`, apply/run the pod and
-    /// wait for it to be `Ready`. Local/ssh/provider are no-ops here (an ssh
-    /// host pre-exists; a static-id provider sandbox is pre-created — the async
-    /// provider create/discover lifecycle lives in `thegn-svc`). Best-effort
-    /// errors are returned so the caller can surface them without blocking.
+    /// wait for it to be `Ready`; for providers with a configured `up_command`,
+    /// run that command. Other local/ssh/provider placements are no-ops here.
+    /// Lifecycle commands have a bounded deadline and return errors for the
+    /// caller to surface.
     pub fn ensure(&self) -> Result<(), String> {
+        self.ensure_with_timeout(LIFECYCLE_TIMEOUT)
+    }
+
+    fn ensure_with_timeout(&self, timeout: std::time::Duration) -> Result<(), String> {
         match self {
             Placement::AgentOnly { .. } => Err(self.transport_refusal().map_or_else(
                 || "agent-only placement has no process transport".to_string(),
@@ -840,11 +961,17 @@ impl Placement {
                 if let Some(argv) = k.ensure_argv() {
                     // `run` errors if the pod already exists — tolerate that, the
                     // subsequent wait confirms readiness either way.
-                    let _ = run_argv(&argv);
+                    if let Err(error) = run_argv_bounded(&argv, timeout)
+                        && !is_already_exists(&error)
+                    {
+                        return Err(error);
+                    }
                 }
-                run_argv(&k.wait_argv())
+                run_argv_bounded(&k.wait_argv(), timeout)
             }
-            Placement::Provider(p) if !p.up_command.is_empty() => run_argv(&p.up_command),
+            Placement::Provider(p) if !p.up_command.is_empty() => {
+                run_argv_bounded(&p.up_command, timeout)
+            }
             _ => Ok(()),
         }
     }
@@ -852,14 +979,34 @@ impl Placement {
     /// Tear the placement's environment down (k8s: delete the pod/manifest;
     /// provider: run its `down_command`).
     pub fn teardown(&self) -> Result<(), String> {
+        self.teardown_with_timeout(LIFECYCLE_TIMEOUT)
+    }
+
+    fn teardown_with_timeout(&self, timeout: std::time::Duration) -> Result<(), String> {
         match self {
             Placement::AgentOnly { .. } => Err(self.transport_refusal().map_or_else(
                 || "agent-only placement has no process transport".to_string(),
                 |refusal| refusal.to_string(),
             )),
-            Placement::K8s(k) => run_argv(&k.teardown_argv()),
-            Placement::Provider(p) if !p.down_command.is_empty() => run_argv(&p.down_command),
+            Placement::K8s(k) => run_argv_bounded(&k.teardown_argv(), timeout),
+            Placement::Provider(p) if !p.down_command.is_empty() => {
+                run_argv_bounded(&p.down_command, timeout)
+            }
             _ => Ok(()),
+        }
+    }
+
+    /// The transport a private browser-preview forward can use, or the reason
+    /// this placement has none. Only ssh/mosh targets have a point-to-point
+    /// forward today; k8s, providers and agent-only environments are reported as
+    /// unsupported rather than falling back to the host's loopback.
+    pub fn preview_transport(&self) -> Result<&SshPlacement, String> {
+        match self {
+            Placement::Ssh(s) => Ok(s),
+            other => Err(format!(
+                "Private browser preview is unavailable for {} placement; open the app from a browser on that host",
+                other.kind()
+            )),
         }
     }
 
@@ -873,21 +1020,57 @@ impl Placement {
     }
 }
 
-/// Run an argv to completion, mapping a non-zero exit (or spawn failure) to an
-/// `Err` with the captured stderr — the shared runner for placement lifecycle.
-fn run_argv(argv: &[String]) -> Result<(), String> {
-    let Some((cmd, rest)) = argv.split_first() else {
+/// Ceiling for one placement lifecycle command (`kubectl run`/`apply`/
+/// `wait`/`delete`, a provider's `up_command`/`down_command`). Above the
+/// `kubectl wait --timeout=120s` it bounds, so a slow-but-progressing pod
+/// still reports its own readiness error; but finite, so an exec credential
+/// plugin waiting on a prompt or a black-holed API server fails `ensure()`
+/// instead of blocking pane-spawn resolution or `thegn env up` forever.
+const LIFECYCLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+
+/// Run an argv with an explicit deadline through the sandbox's bounded
+/// runner: stdin is `/dev/null` (a command that wants to prompt reads EOF
+/// rather than the host's terminal) and the process group is killed and
+/// reaped at the deadline.
+fn run_argv_bounded(argv: &[String], timeout: std::time::Duration) -> Result<(), String> {
+    use crate::sandbox::proc;
+    if argv.is_empty() {
         return Err("empty command".into());
-    };
-    match std::process::Command::new(cmd).args(rest).output() {
-        Ok(o) if o.status.success() => Ok(()),
-        Ok(o) => Err(format!(
-            "`{}` failed: {}",
-            argv.join(" "),
-            String::from_utf8_lossy(&o.stderr).trim()
-        )),
-        Err(e) => Err(format!("`{}` could not run: {e}", argv.join(" "))),
     }
+    let outcome = proc::run_bounded_detached(
+        argv,
+        timeout,
+        proc::Capture {
+            stdout: None,
+            stderr: Some(64 * 1024),
+        },
+    );
+    match outcome {
+        proc::ProcOutcome::Timeout(_) => Err(format!(
+            "`{}` timed out after {}s",
+            argv.join(" "),
+            timeout.as_secs()
+        )),
+        proc::ProcOutcome::Spawn(_) => Err(format!("`{}` could not run", argv.join(" "))),
+        other => {
+            let success = other.exit_success();
+            match other.into_stderr() {
+                Some((true, _)) => Ok(()),
+                Some((false, stderr)) => {
+                    Err(format!("`{}` failed: {}", argv.join(" "), stderr.trim()))
+                }
+                None if success == Some(true) => Ok(()),
+                None => Err(format!(
+                    "`{}` failed (its exit could not be read cleanly)",
+                    argv.join(" ")
+                )),
+            }
+        }
+    }
+}
+
+fn is_already_exists(error: &str) -> bool {
+    error.contains("already exists") || error.contains("AlreadyExists")
 }
 
 /// Re-export: the reconnect/retry policy moved to [`crate::retry`] when the
@@ -897,6 +1080,231 @@ pub use crate::retry::ReconnectPolicy;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn decode_ssh_wrapper(command: &str) -> String {
+        use base64::Engine as _;
+
+        const PREFIX: &str = "/bin/sh -c 'if decoded=$(printf %s ";
+        let payload = command
+            .strip_prefix(PREFIX)
+            .and_then(|body| {
+                body.split_once(" | base64 -d 2>/dev/null)")
+                    .map(|parts| parts.0)
+            })
+            .expect("fixed SSH wrapper");
+        String::from_utf8(
+            base64::engine::general_purpose::STANDARD
+                .decode(payload)
+                .expect("decode SSH script"),
+        )
+        .expect("SSH script is UTF-8")
+    }
+
+    // --- lifecycle runner (THE-3511) ------------------------------------------
+
+    fn argv(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|p| (*p).to_string()).collect()
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_hung_lifecycle_command_times_out_with_an_error_naming_it() {
+        // A provider `up_command` (or `kubectl run` whose API server
+        // black-holes) used to block `ensure()` forever: no deadline at all.
+        let started = std::time::Instant::now();
+        let err = run_argv_bounded(
+            &argv(&["sleep", "30"]),
+            std::time::Duration::from_millis(300),
+        )
+        .expect_err("a hung lifecycle command must fail, not block");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "the deadline was not enforced: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            err.contains("`sleep 30`"),
+            "error must name the command: {err}"
+        );
+        assert!(
+            err.contains("timed out"),
+            "error must say it timed out: {err}"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_lifecycle_command_that_prompts_reads_eof_not_the_terminal() {
+        // An exec credential plugin that prompts must see EOF on stdin (and
+        // fail) rather than wait on the host's inherited terminal.
+        let err = run_argv_bounded(
+            &argv(&["sh", "-c", "read -r answer || exit 7; exit 0"]),
+            std::time::Duration::from_secs(20),
+        )
+        .expect_err("stdin must be at EOF, so the prompt fails");
+        assert!(
+            err.contains("failed"),
+            "expected a non-zero exit, got: {err}"
+        );
+        assert!(
+            !err.contains("timed out"),
+            "the prompt blocked on stdin: {err}"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn lifecycle_failures_keep_their_stderr_and_success_is_ok() {
+        assert_eq!(
+            run_argv_bounded(&argv(&["true"]), LIFECYCLE_TIMEOUT),
+            Ok(())
+        );
+        let err = run_argv_bounded(
+            &argv(&["sh", "-c", "echo pod exists >&2; exit 1"]),
+            LIFECYCLE_TIMEOUT,
+        )
+        .expect_err("non-zero exit is an error");
+        assert!(err.contains("failed: pod exists"), "stderr lost: {err}");
+        let err = run_argv_bounded(&argv(&["/nonexistent/thegn-up"]), LIFECYCLE_TIMEOUT)
+            .expect_err("spawn failure is an error");
+        assert!(err.contains("could not run"), "{err}");
+        assert_eq!(
+            run_argv_bounded(&[], LIFECYCLE_TIMEOUT),
+            Err("empty command".to_string())
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn ensure_propagates_a_timed_out_kubectl_apply_without_waiting() {
+        let (dir, kubectl) =
+            fake_kubectl("#!/bin/sh\necho apply-called > \"$0.called\"\nsleep 30\n");
+        let placement = Placement::K8s(K8sPlacement {
+            kubectl: kubectl.to_string_lossy().into_owned(),
+            context: None,
+            namespace: None,
+            pod: "work".into(),
+            container: None,
+            pod_template: Some("manifest.yaml".into()),
+            image: None,
+        });
+        let error = placement
+            .ensure_with_timeout(std::time::Duration::from_millis(300))
+            .expect_err("apply timeout must fail ensure");
+        assert!(
+            error.contains("apply -f manifest.yaml"),
+            "wrong command: {error}"
+        );
+        assert!(error.contains("timed out"), "timeout was lost: {error}");
+        let called = std::fs::read_to_string(dir.join("kubectl.called")).expect("apply ran");
+        assert!(called.contains("apply"));
+        assert!(
+            !dir.join("kubectl.waited").exists(),
+            "a timed-out apply must not fall through to kubectl wait"
+        );
+        std::fs::remove_dir_all(dir).expect("remove fake kubectl directory");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn ensure_keeps_the_readiness_check_for_an_already_existing_pod() {
+        let (dir, kubectl) = fake_kubectl(
+            "#!/bin/sh\ncase \"$1\" in\n  apply) echo 'AlreadyExists: resource exists' >&2; exit 1 ;;\n  wait) echo wait > \"$0.waited\"; exit 0 ;;\nesac\n",
+        );
+        let placement = Placement::K8s(K8sPlacement {
+            kubectl: kubectl.to_string_lossy().into_owned(),
+            context: None,
+            namespace: None,
+            pod: "work".into(),
+            container: None,
+            pod_template: Some("manifest.yaml".into()),
+            image: None,
+        });
+        assert_eq!(
+            placement.ensure_with_timeout(std::time::Duration::from_secs(2)),
+            Ok(())
+        );
+        assert!(
+            dir.join("kubectl.waited").exists(),
+            "readiness check was skipped"
+        );
+        std::fs::remove_dir_all(dir).expect("remove fake kubectl directory");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn successful_lifecycle_command_with_oversized_stderr_stays_successful() {
+        let err = run_argv_bounded(
+            &argv(&[
+                "/bin/sh",
+                "-c",
+                "i=0; while [ $i -lt 70000 ]; do printf x >&2; i=$((i + 1)); done",
+            ]),
+            std::time::Duration::from_secs(10),
+        );
+        assert_eq!(err, Ok(()));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_successful_lifecycle_command_leaves_its_redirected_helper_running() {
+        let root = std::env::temp_dir().join(format!(
+            "thegn-placement-helper-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock after epoch")
+                .as_nanos()
+        ));
+        std::fs::create_dir(&root).expect("create helper test directory");
+        let marker = root.join("survived");
+        let command = format!(
+            "(sleep 0.2; touch '{}') </dev/null >/dev/null 2>&1 & exit 0",
+            marker.display()
+        );
+        assert_eq!(
+            run_argv_bounded(
+                &argv(&["/bin/sh", "-c", &command]),
+                std::time::Duration::from_secs(5)
+            ),
+            Ok(())
+        );
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert!(
+            marker.exists(),
+            "background helper was killed after leader exit"
+        );
+        std::fs::remove_dir_all(root).expect("remove helper test directory");
+    }
+
+    #[cfg(unix)]
+    fn fake_kubectl(script: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!(
+            "thegn-placement-kubectl-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock after epoch")
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).expect("create fake kubectl directory");
+        let kubectl = dir.join("kubectl");
+        std::fs::write(&kubectl, script).expect("write fake kubectl");
+        let mut permissions = std::fs::metadata(&kubectl)
+            .expect("read fake kubectl metadata")
+            .permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&kubectl, permissions).expect("make fake kubectl executable");
+        (dir, kubectl)
+    }
+
+    #[test]
+    fn the_lifecycle_deadline_outlasts_the_kubectl_wait_it_bounds() {
+        // `kubectl wait --timeout=120s` must report its own readiness error
+        // before the outer deadline fires.
+        assert!(LIFECYCLE_TIMEOUT > std::time::Duration::from_secs(120));
+    }
 
     /// Regression pin (THE-2044): EVERY provider kind, with default config
     /// (no exec_command), either reaches its sandbox through a non-host
@@ -914,6 +1322,7 @@ mod tests {
             let envc = EnvConfig {
                 placement: PlacementMode::Provider,
                 provider: EnvProviderConfig {
+                    api_version: None,
                     provider: kind.as_str().into(),
                     ..Default::default()
                 },
@@ -929,8 +1338,10 @@ mod tests {
             );
             assert!(p.is_provider(), "{kind}: provider placement expected");
             if let Some(reason) = p.transport_refusal() {
+                // Agent-only kinds (claude-cloud) refuse every pane transport.
                 assert!(
-                    reason.to_string().contains("no remote exec transport"),
+                    matches!(reason, TransportRefusal::AgentOnly { .. })
+                        || reason.to_string().contains("no remote exec transport"),
                     "{kind}: {reason}"
                 );
                 continue;
@@ -987,7 +1398,7 @@ mod tests {
     #[test]
     fn agent_only_transport_refusal_is_exact_and_starts_no_process() {
         let placement = Placement::AgentOnly {
-            provider: "claude-cloud".into(),
+            provider: "codex-cloud".into(),
             environment: "cloud-dev".into(),
         };
         let refusal = placement.transport_refusal().expect("agent-only refusal");
@@ -1033,10 +1444,10 @@ mod tests {
     fn probe_argv_emits_sentinels_through_login_shell() {
         let p = SshPlacement::plain("dev@box".into(), 22, true, TransportKind::Ssh);
         let argv = Placement::Ssh(p).probe_argv("podman");
-        let joined = argv.join(" ");
-        assert!(joined.contains("-lc"), "probes via login shell: {joined}");
-        assert!(joined.contains(PROBE_HIT) && joined.contains(PROBE_MISS));
-        assert!(joined.contains("command -v podman"));
+        let decoded = decode_ssh_wrapper(argv.last().unwrap());
+        assert!(decoded.contains("-lc"), "probes via login shell: {decoded}");
+        assert!(decoded.contains(PROBE_HIT) && decoded.contains(PROBE_MISS));
+        assert!(decoded.contains("command -v podman"));
     }
 
     #[test]
@@ -1096,9 +1507,13 @@ mod tests {
         assert!(out.contains(&"-A".to_string()));
         assert!(out.contains(&"-t".to_string()));
         assert!(out.contains(&"dev@box".to_string()));
-        // The remote command is ONE pre-quoted arg (ssh re-parses otherwise).
+        // The remote command is one fixed wrapper; its script is base64 data.
         assert_eq!(out[out.len() - 2], "--");
-        assert!(out.last().unwrap().starts_with("/bin/sh -lc "));
+        assert!(
+            out.last()
+                .unwrap()
+                .starts_with("/bin/sh -c 'if decoded=$(printf %s ")
+        );
 
         let raw = util::sh_join(&argv);
         let session_id = dtach_session_id(
@@ -1106,7 +1521,11 @@ mod tests {
             &raw,
         );
         let remote_cmd = remote_launch_script(TransportKind::Ssh, &session_id, &raw);
-        let expected = util::sh_join(&["/bin/sh".to_string(), "-lc".to_string(), remote_cmd]);
+        let expected = ssh_remote_command(&util::sh_join(&[
+            "/bin/sh".to_string(),
+            "-lc".to_string(),
+            remote_cmd,
+        ]));
         assert_eq!(out[out.len() - 1], expected);
         // Plain target adds no -F/-J/-i.
         assert!(!out.contains(&"-F".to_string()));
@@ -1125,24 +1544,25 @@ mod tests {
         let out = p.interactive_argv(&argv);
         let cmd = out.last().unwrap();
 
-        // Assert the dtach command is well-formed
-        assert!(cmd.contains("if command -v dtach"));
-        assert!(cmd.contains("-E -z -r winch"));
         // The command only runs inside dtach. The no-dtach branch warns and
         // exits, so detaching can never silently lose the remote shell.
-        assert!(cmd.contains("exec dtach -A"));
-        // The pane command is the script re-quoted as one `sh -lc` argument, so
-        // single quotes inside it appear escaped; assert the refusal branch on the
-        // unquoted script and that the pane command is exactly its quoting.
+        // Check the decoded script's refusal branch and that the SSH command
+        // carries it through the fixed wrapper.
         let raw = util::sh_join(&argv);
         let ssh = SshPlacement::plain("dev@box".into(), 22, true, TransportKind::Ssh);
         let script = remote_launch_script(TransportKind::Ssh, &dtach_session_id(&ssh, &raw), &raw);
         assert!(script.contains("; else printf '%s\\n' 'thegn: refusing to start this ssh pane"));
         assert!(script.contains("; exit 125; fi"));
+        assert_eq!(PANE_REFUSED_EXIT, 125);
+        assert!(dtach_missing_warning().starts_with(PANE_REFUSED_PREFIX));
         assert!(!script.contains("else exec echo hello"));
         assert_eq!(
             *cmd,
-            util::sh_join(&["/bin/sh".to_string(), "-lc".to_string(), script])
+            ssh_remote_command(&util::sh_join(&[
+                "/bin/sh".to_string(),
+                "-lc".to_string(),
+                script,
+            ]))
         );
     }
 
@@ -1166,6 +1586,7 @@ mod tests {
         assert!(!String::from_utf8_lossy(&output.stdout).contains("remote command ran"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn mosh_ssh_fallback_warns_and_refuses_without_dtach() {
         let Some(shell) = crate::util::which_path("sh") else {
@@ -1180,6 +1601,14 @@ mod tests {
             .unwrap_or(0);
         let fake_bin = std::env::temp_dir().join(format!("thegn-mosh-fallback-{id}"));
         if std::fs::create_dir(&fake_bin).is_err() {
+            return;
+        }
+        let Some(base64) = crate::util::which_path("base64") else {
+            std::fs::remove_dir_all(&fake_bin).expect("remove fake SSH tools");
+            return;
+        };
+        if std::os::unix::fs::symlink(base64, fake_bin.join("base64")).is_err() {
+            std::fs::remove_dir_all(&fake_bin).expect("remove fake SSH tools");
             return;
         }
         let mosh = fake_bin.join("mosh");
@@ -1204,18 +1633,17 @@ mod tests {
             "printf '%s\\n' 'mosh-server: command not found' >&2\n",
             "exit 1\n",
         );
-        let ssh_script = concat!(
-            "#!/bin/sh\n",
-            "while [ \"$1\" != -- ] && [ $# -gt 0 ]; do shift; done\n",
-            "[ $# -gt 0 ] && shift\n",
-            "PATH=''\n",
-            "export PATH\n",
-            "# Decode ssh's single remote command argument, then run the remote\n",
-            "# script without a login shell that could source host startup files.\n",
-            "remote_command=$1\n",
-            "exec /bin/sh -c \"$remote_command\"\n",
+        let ssh_script = format!(
+            "#!/bin/sh\n\
+             while [ \"$1\" != -- ] && [ $# -gt 0 ]; do shift; done\n\
+             [ $# -gt 0 ] && shift\n\
+             PATH={}\n\
+             export PATH\n\
+             remote_command=$1\n\
+             exec /bin/sh -c \"$remote_command\"\n",
+            util::sh_quote(&fake_bin.to_string_lossy())
         );
-        if write_fake(&mosh, mosh_script).is_err() || write_fake(&ssh, ssh_script).is_err() {
+        if write_fake(&mosh, mosh_script).is_err() || write_fake(&ssh, &ssh_script).is_err() {
             std::fs::remove_dir_all(&fake_bin).expect("remove fake SSH tools");
             return;
         }
@@ -1244,6 +1672,7 @@ mod tests {
         assert!(w.contains("brew install dtach"));
         assert!(w.contains("apt install dtach"));
         assert!(w.contains("install mosh-server and use mosh transport"));
+        assert!(w.contains("dtach is on the non-interactive SSH PATH"));
         assert!(!w.contains('\''), "must stay safe inside single quotes");
     }
 
@@ -1271,17 +1700,18 @@ mod tests {
         ));
         let command = placement.interactive_argv(&argv);
         let remote = command.last().unwrap();
+        let decoded = decode_ssh_wrapper(&format!("/bin/sh -c '{remote}'"));
 
         let ssh = SshPlacement::plain("dev@box".into(), 22, true, TransportKind::Mosh);
         let session_id = dtach_session_id(&ssh, &util::sh_join(&argv));
         assert_eq!(session_id, "c7502a83e59a8b5c8c0554f0972505b4");
-        assert!(remote.contains(&format!("$d/{session_id}")));
-        assert!(remote.contains("XDG_RUNTIME_DIR"));
-        assert!(remote.contains("[ ! -L \"$d\" ]") && remote.contains("[ -O \"$d\" ]"));
-        assert!(remote.contains("chmod 700 \"$d\""));
-        assert!(!remote.contains("THEGN_WORKTREE"));
-        assert!(!remote.contains("md5sum"));
-        assert!(!remote.contains("/tmp/tg-socket"));
+        assert!(decoded.contains(&format!("$d/{session_id}")));
+        assert!(decoded.contains("XDG_RUNTIME_DIR"));
+        assert!(decoded.contains("[ ! -L \"$d\" ]") && decoded.contains("[ -O \"$d\" ]"));
+        assert!(decoded.contains("chmod 700 \"$d\""));
+        assert!(!decoded.contains("THEGN_WORKTREE"));
+        assert!(!decoded.contains("md5sum"));
+        assert!(!decoded.contains("/tmp/tg-socket"));
     }
 
     #[test]
@@ -1340,16 +1770,24 @@ mod tests {
         ));
         let command = placement.interactive_argv(&argv);
         let remote = command.last().unwrap();
+        let decoded = decode_ssh_wrapper(&format!("/bin/sh -c '{remote}'"));
         let ssh = SshPlacement::plain("dev@box".into(), 22, true, TransportKind::Mosh);
         let session_id = dtach_session_id(&ssh, &raw);
 
-        assert!(remote.contains(&format!("$d/{session_id}")));
+        assert!(decoded.contains(&format!("$d/{session_id}")));
         assert!(
             session_id
                 .bytes()
                 .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
         );
-        assert_eq!(remote.matches(&raw).count(), 2);
+        // The decoded body runs `/bin/sh -lc <script>`, so the launch script
+        // is quoted once more inside it; check the script itself.
+        let script = remote_launch_script(TransportKind::Mosh, &session_id, &raw);
+        assert_eq!(
+            decoded,
+            util::sh_join(&["/bin/sh".to_string(), "-lc".to_string(), script.clone()])
+        );
+        assert_eq!(script.matches(&raw).count(), 2);
         assert!(raw.contains("'a b*;$(x)\n'"));
     }
 
@@ -1366,14 +1804,14 @@ mod tests {
             TransportKind::Ssh,
         ));
         let argv = p.probe_argv("podman");
-        let joined = argv.join(" ");
+        let decoded = decode_ssh_wrapper(argv.last().unwrap());
         assert!(
-            joined.contains("/bin/sh -lc"),
-            "probe not login-shell: {joined}"
+            decoded.contains("/bin/sh -lc"),
+            "probe not login-shell: {decoded}"
         );
         assert!(
-            joined.contains("command -v podman"),
-            "probe missing bin: {joined}"
+            decoded.contains("command -v podman"),
+            "probe missing bin: {decoded}"
         );
     }
 
@@ -1397,6 +1835,63 @@ mod tests {
         assert!(mosh[1].contains("-p"));
         assert!(mosh[1].contains("2222"));
         assert_eq!(mosh[2], "h");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn successful_mosh_receives_shell_executable_and_arguments_separately() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().expect("create fake mosh directory");
+        let log = temp.path().join("mosh-argv");
+        let fake_mosh = temp.path().join("mosh");
+        std::fs::write(
+            &fake_mosh,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > {}\n",
+                util::sh_quote(&log.to_string_lossy())
+            ),
+        )
+        .expect("write fake mosh");
+        let mut permissions = std::fs::metadata(&fake_mosh)
+            .expect("read fake mosh metadata")
+            .permissions();
+        permissions.set_mode(0o700);
+        std::fs::set_permissions(&fake_mosh, permissions).expect("make fake mosh executable");
+
+        let placement = Placement::Ssh(SshPlacement::plain(
+            "example-host".into(),
+            2222,
+            false,
+            TransportKind::Mosh,
+        ));
+        let argv = placement.interactive_argv(&["echo".into(), "hello".into()]);
+        let output = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&argv[2])
+            .args(&argv[3..])
+            .env("PATH", temp.path())
+            .output()
+            .expect("run successful mosh wrapper");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let received = std::fs::read_to_string(log).expect("read fake mosh argv");
+        let arguments = received.lines().collect::<Vec<_>>();
+        assert!(arguments[0].starts_with("--ssh=ssh "), "{received}");
+        assert!(arguments[0].contains("-p 2222"), "{received}");
+        assert_eq!(arguments[1], "example-host");
+        assert_eq!(arguments[2], "--");
+        assert_eq!(arguments[3], "/bin/sh");
+        assert_eq!(arguments[4], "-c");
+        assert!(arguments[5].starts_with("if decoded=$(printf %s "));
+        assert!(!arguments[5].contains("/bin/sh -c"));
+        let server_command = format!("/bin/sh -c '{}'", arguments[5]);
+        let decoded = decode_ssh_wrapper(&server_command);
+        assert!(decoded.contains("/bin/sh -lc"), "{decoded}");
+        assert!(decoded.contains("echo hello"), "{decoded}");
     }
 
     #[test]
@@ -1496,6 +1991,7 @@ mod tests {
         s.identity = Some("/id".into());
         s.extra_args = vec!["-o".into(), "StrictHostKeyChecking=no".into()];
         let base = s.ssh_base(true);
+        assert!(base.windows(2).any(|w| w == ["-o", "ControlPath=none"]));
         assert!(base.windows(2).any(|w| w == ["-F", "/cfg"]));
         assert!(base.windows(2).any(|w| w == ["-J", "bastion"]));
         assert!(base.windows(2).any(|w| w == ["-i", "/id"]));
@@ -1798,5 +2294,123 @@ mod tests {
         assert_eq!(&out[..4], &["daytona", "ssh", "abc123", "--"]);
         assert_eq!(out[4], "/bin/sh");
         assert_eq!(p.label(), "daytona:abc123");
+    }
+    #[test]
+    fn ssh_preview_forward_is_loopback_only_point_to_point() {
+        let mut ssh = SshPlacement::plain("build-host-1".into(), 2222, true, TransportKind::Ssh);
+        ssh.jump_host = Some("bastion".into());
+        let argv = ssh.preview_forward_argv(5173, 5173);
+        let joined = argv.join(" ");
+        assert!(
+            joined.contains("-L 127.0.0.1:5173:127.0.0.1:5173"),
+            "{joined}"
+        );
+        assert!(argv.contains(&"-N".to_string()));
+        assert!(
+            !argv.contains(&"-A".to_string()),
+            "agent must not be forwarded"
+        );
+        assert!(joined.contains("ExitOnForwardFailure=yes"));
+        assert!(joined.contains("BatchMode=yes"));
+        assert!(!joined.contains("ClearAllForwardings=yes"));
+        assert!(joined.contains("ForkAfterAuthentication=no"));
+        assert!(joined.contains("ControlPath=none"));
+        assert!(joined.contains("ForwardAgent=no"));
+        assert!(joined.contains("-J bastion"));
+        assert!(
+            !joined.contains("ControlMaster=auto"),
+            "own process, no shared master"
+        );
+        assert_eq!(argv.last().unwrap(), "build-host-1");
+    }
+
+    #[test]
+    fn preview_generation_changes_when_the_target_is_repointed() {
+        let a = SshPlacement::plain("build-host-1".into(), 22, false, TransportKind::Ssh);
+        let mut b = a.clone();
+        assert_eq!(a.generation_key(), b.generation_key());
+        b.host = "build-host-2".into();
+        assert_ne!(a.generation_key(), b.generation_key());
+    }
+
+    #[test]
+    fn preview_generation_includes_advanced_routing_arguments() {
+        let a = SshPlacement::plain("build-host-1".into(), 22, false, TransportKind::Ssh);
+        let mut b = a.clone();
+        b.extra_args.push("-oProxyCommand=ssh proxy".into());
+        assert_ne!(a.generation_key(), b.generation_key());
+    }
+
+    #[test]
+    fn preview_forward_ignores_raw_forwarding_and_backgrounding_arguments() {
+        let mut ssh = SshPlacement::plain("build-host-1".into(), 22, false, TransportKind::Ssh);
+        ssh.extra_args = vec![
+            "-L0.0.0.0:8080:private:80".into(),
+            "-R0.0.0.0:9090:localhost:90".into(),
+            "-D1080".into(),
+            "-f".into(),
+            "-oForkAfterAuthentication=yes".into(),
+        ];
+        let argv = ssh.preview_forward_argv(5173, 5173);
+        let joined = argv.join(" ");
+        assert!(!joined.contains("ClearAllForwardings=yes"));
+        assert!(joined.contains("ForkAfterAuthentication=no"));
+        assert!(!joined.contains("0.0.0.0"));
+        assert!(!argv.contains(&"-f".to_string()));
+        assert!(!joined.contains("1080"));
+    }
+
+    #[test]
+    fn ssh_preview_forward_is_present_in_effective_openssh_config() {
+        let ssh = SshPlacement::plain("build-host-1".into(), 2222, false, TransportKind::Ssh);
+        let argv = ssh.preview_forward_argv(5173, 5174);
+        let host = argv.last().unwrap();
+        let output = match std::process::Command::new(&argv[0])
+            .args(&argv[1..argv.len() - 1])
+            .args(["-G", "-F", "none"])
+            .arg(host)
+            .output()
+        {
+            Ok(output) => output,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // OpenSSH is a test prerequisite; skip the ssh -G regression without it.
+                return;
+            }
+            Err(error) => panic!("failed to run ssh -G: {error}"),
+        };
+
+        assert!(
+            output.status.success(),
+            "ssh -G failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let effective_config = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            effective_config.lines().any(|line| {
+                line.starts_with("localforward ")
+                    && line.contains("[127.0.0.1]:5173")
+                    && line.contains("[127.0.0.1]:5174")
+            }),
+            "expected the point-to-point preview forward in effective SSH config:\n{effective_config}"
+        );
+    }
+
+    #[test]
+    fn only_ssh_placements_have_a_preview_transport() {
+        let ssh = Placement::Ssh(SshPlacement::plain(
+            "build-host-1".into(),
+            22,
+            false,
+            TransportKind::Ssh,
+        ));
+        assert!(ssh.preview_transport().is_ok());
+        assert!(Placement::Local.preview_transport().is_err());
+        let err = Placement::AgentOnly {
+            provider: "sprite".into(),
+            environment: "e".into(),
+        }
+        .preview_transport()
+        .unwrap_err();
+        assert!(err.contains("sprite placement"), "{err}");
     }
 }

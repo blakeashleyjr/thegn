@@ -20,7 +20,28 @@ Compared with `origin/main` at `86ead72ccd74ae50124a2a7a691bc1df3b2befed`,
 `.github/workflows/release.yml` and `packaging/release.py` already contain
 digest-checked no-replacement uploads, generation binding, exact manifest
 verification, and a per-run cross-target saga artifact. The prior handoff's
-remaining retirement requirement was absent. Saga reconciliation is still not
-implemented: the ledger exposes partial/unknown outcomes but does not query
-remote tips and deterministically roll forward or persist a cross-run recovery
-record. Existing receipt artifacts are retained for 90 days.
+remaining retirement requirement was absent. The per-run artifact does not
+query remote tips or deterministically roll forward after a partial publish;
+the durable ledger added below preserves intents and observed outcomes for
+cross-run recovery. Receipt artifacts are still retained for 90 days.
+
+## Durable external publication ledger
+
+The two publication brokers CAS-update a dedicated repository branch under
+`refs/heads/release-publication-ledger/`, keyed by a hash of the release tag.
+The JSON record pins one manifest generation, each exact destination repository
+and full branch ref, immutable old and candidate tips, candidate Git bundles,
+and an append-only observation history. Each broker validates candidate bytes
+before making the intent eligible and waits until both target intents are
+present before pushing. Outcome writes use the same CAS branch; a new workflow
+can recover candidate objects and observations without a prior Actions run.
+
+The publication jobs require a dedicated ledger writer token and verify the
+active `release-publication-ledger/*` ruleset before publishing. The ruleset
+must require create, update, delete and non-fast-forward restrictions, with
+bypass limited to the configured writer actor. The token's repository-wide
+contents permission is not ref-scoped by GitHub, so the ruleset setup must also
+prevent that actor from writing any other source ref. The external deploy keys
+remain scoped to their respective package repositories. Repository setup is
+still a prerequisite; an absent or mismatched ruleset makes both brokers fail
+closed.

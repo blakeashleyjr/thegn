@@ -7,7 +7,7 @@
 The state database SHALL persist programs and workspace membership: a
 `projects` table (unique name, manual `position`) and a nullable
 `workspaces.project_id` (added by the additive migration ladder with a
-`user_version` bump; NULL = unprojected). Membership is exclusive (one
+`user_version` bump; NULL = outside any program). Membership is exclusive (one
 column, not a join table). The store SHALL resolve a workspace's program and
 list programs with member counts, and deleting a program SHALL be refused
 while it has members unless forced, in which case its members are unassigned

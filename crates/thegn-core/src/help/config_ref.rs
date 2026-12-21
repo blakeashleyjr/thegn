@@ -21,17 +21,28 @@ struct Section {
 }
 
 /// Wrap `[[...]]` occurrences in backticks so prose that *mentions* an
-/// array-of-tables header doesn't parse as an internal help link.
+/// array-of-tables header doesn't parse as an internal help link. A mention
+/// already inside a code span is left alone (re-wrapping it would render
+/// stray backticks around the code).
 fn escape_wikilinks(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let mut rest = line;
+    let mut offset = 0;
     while let Some(start) = rest.find("[[") {
         if let Some(end) = rest[start..].find("]]") {
-            out.push_str(&rest[..start]);
-            out.push('`');
-            out.push_str(&rest[start..start + end + 2]);
-            out.push('`');
-            rest = &rest[start + end + 2..];
+            let before = &rest[..start];
+            let mention = &rest[start..start + end + 2];
+            out.push_str(before);
+            if is_page_link_at(line, offset + start, offset + start + end + 2) {
+                out.push('`');
+                out.push_str(mention);
+                out.push('`');
+            } else {
+                out.push_str(mention);
+            }
+            let consumed = start + end + 2;
+            rest = &rest[consumed..];
+            offset += consumed;
         } else {
             break;
         }
@@ -40,9 +51,167 @@ fn escape_wikilinks(line: &str) -> String {
     out
 }
 
+/// Ask the Markdown parser whether this occurrence becomes an internal link.
+/// This follows its marker precedence, unlike counting every backtick (some
+/// backticks are consumed as part of bold or link markup before code parsing).
+fn is_page_link_at(line: &str, start: usize, end: usize) -> bool {
+    const PROBE_ID: &str = "thegn-wikilink-probe";
+    let mut probe = String::with_capacity(line.len());
+    probe.push_str(&line[..start]);
+    probe.push_str("[[");
+    probe.push_str(PROBE_ID);
+    probe.push_str("]]");
+    probe.push_str(&line[end..]);
+    crate::help::markdown::inlines(&probe).iter().any(|inline| {
+        matches!(
+            inline,
+            crate::help::Inline::Link {
+                target: crate::help::LinkTarget::Page(id),
+                ..
+            } if id.as_str() == PROBE_ID
+        )
+    })
+}
+
 fn strip_hash(line: &str) -> &str {
     let t = line.trim_start().trim_start_matches('#');
     t.strip_prefix(' ').unwrap_or(t)
+}
+
+/// The header text when `line` is a TOML table header: an unindented
+/// `[name]` / `[[name]]` with an optional trailing comment, where `name` is a
+/// dotted key (bare or quoted parts). Array context is tracked by the page
+/// renderer, so array values that look like headers are not section breaks.
+fn table_header(line: &str) -> Option<&str> {
+    let (open, close) = if line.starts_with("[[") {
+        ("[[", "]]")
+    } else if line.starts_with('[') {
+        ("[", "]")
+    } else {
+        return None;
+    };
+    let inner_start = open.len();
+    // Find the closing bracket outside quotes.
+    let bytes = line.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut end = None;
+    let mut escaped = false;
+    for (i, &b) in bytes.iter().enumerate().skip(inner_start) {
+        match quote {
+            Some(b'"') if escaped => escaped = false,
+            Some(b'"') if b == b'\\' => escaped = true,
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None if b == b'"' || b == b'\'' => quote = Some(b),
+            None if b == b']' => {
+                end = Some(i);
+                break;
+            }
+            None => {}
+        }
+    }
+    let end = end?;
+    if !line[end..].starts_with(close) {
+        return None;
+    }
+    let rest = line[end + close.len()..].trim_start();
+    if !(rest.is_empty() || rest.starts_with('#')) {
+        return None;
+    }
+    let name = line[inner_start..end].trim();
+    dotted_key(name).then_some(line)
+}
+
+/// Whether `name` is a dotted TOML key (`a`, `a.b`, `a."b c"`, or `"c"`).
+fn dotted_key(name: &str) -> bool {
+    let mut rest = name;
+    loop {
+        rest = rest.trim_start();
+        if let Some(q @ ('"' | '\'')) = rest.chars().next() {
+            let mut escaped = false;
+            let mut close = None;
+            for (index, ch) in rest.char_indices().skip(1) {
+                if q == '"' && escaped {
+                    escaped = false;
+                    continue;
+                }
+                if q == '"' && ch == '\\' {
+                    escaped = true;
+                    continue;
+                }
+                if ch == q {
+                    close = Some(index);
+                    break;
+                }
+            }
+            let Some(close) = close else {
+                return false;
+            };
+            rest = &rest[close + q.len_utf8()..];
+        } else {
+            let len = rest
+                .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-')))
+                .unwrap_or(rest.len());
+            if len == 0 {
+                return false;
+            }
+            rest = &rest[len..];
+        }
+        rest = rest.trim_start();
+        match rest.strip_prefix('.') {
+            Some(r) => rest = r,
+            None => return rest.is_empty(),
+        }
+    }
+}
+
+/// Update the open TOML array depth for a non-header line. Quoted strings and
+/// comments do not contribute brackets; quoted-key escapes are handled too.
+fn update_array_depth(line: &str, depth: &mut usize, multiline_quote: &mut Option<u8>) {
+    let bytes = line.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if let Some(q) = *multiline_quote {
+            if q == b'"' && bytes[index] == b'\\' {
+                index += 2;
+            } else if bytes[index..].starts_with(&[q, q, q]) {
+                *multiline_quote = None;
+                index += 3;
+            } else {
+                index += 1;
+            }
+            continue;
+        }
+        match bytes[index] {
+            b'#' => break,
+            q @ (b'"' | b'\'') if bytes[index..].starts_with(&[q, q, q]) => {
+                *multiline_quote = Some(q);
+                index += 3;
+            }
+            q @ (b'"' | b'\'') => {
+                index += 1;
+                while index < bytes.len() {
+                    if q == b'"' && bytes[index] == b'\\' {
+                        index += 2;
+                    } else if bytes[index] == q {
+                        index += 1;
+                        break;
+                    } else {
+                        index += 1;
+                    }
+                }
+            }
+            b'[' => {
+                *depth += 1;
+                index += 1;
+            }
+            b']' => {
+                *depth = depth.saturating_sub(1);
+                index += 1;
+            }
+            _ => index += 1,
+        }
+    }
 }
 
 fn push_body_blank(body: &mut Vec<String>) {
@@ -74,14 +243,16 @@ pub fn page(example: &str) -> String {
         body: Vec::new(),
     }];
     let mut pending: Vec<String> = Vec::new();
+    let mut array_depth = 0;
+    let mut multiline_quote = None;
 
     for line in lines {
         let t = line.trim_start();
-        if t.starts_with('#') {
+        if multiline_quote.is_none() && t.starts_with('#') {
             pending.push(line.to_string());
             continue;
         }
-        if t.starts_with('[') {
+        if array_depth == 0 && multiline_quote.is_none() && table_header(line).is_some() {
             // A comment block directly above a table header is its prose.
             let prose = pending
                 .drain(..)
@@ -101,6 +272,7 @@ pub fn page(example: &str) -> String {
             push_body_blank(&mut cur.body);
             continue;
         }
+        update_array_depth(line, &mut array_depth, &mut multiline_quote);
         // A key line: preceding comments document it — keep them in the fence.
         cur.body.append(&mut pending);
         cur.body.push(line.to_string());
@@ -261,6 +433,103 @@ name = \"x\"
     }
 
     #[test]
+    fn nested_array_lines_are_not_table_headers() {
+        let example = "\
+[agents]
+# Argument pairs, one per line.
+pairs = [
+  [\"a\", \"b\"],
+[1]
+]
+message = \"\"\"
+[1]
+\"\"\"
+after = 1
+
+[ui] # trailing comment
+language = \"auto\"
+";
+        let src = page(example);
+        let headers: Vec<&str> = src.lines().filter(|l| l.starts_with("## ")).collect();
+        assert_eq!(
+            headers,
+            vec!["## `[agents]`", "## `[ui] # trailing comment`"],
+            "{src}"
+        );
+        let agents_fence = src
+            .split("## `[agents]`")
+            .nth(1)
+            .unwrap()
+            .split("```toml\n")
+            .nth(1)
+            .unwrap()
+            .split("```")
+            .next()
+            .unwrap();
+        // The whole multi-line value, and its comment, stay in one fence.
+        assert!(agents_fence.contains("# Argument pairs, one per line."));
+        assert!(agents_fence.contains("pairs = ["));
+        assert!(agents_fence.contains("  [\"a\", \"b\"],"));
+        assert!(agents_fence.contains("[1]"));
+        assert!(agents_fence.contains("message = \"\"\"\n[1]\n\"\"\""));
+        assert!(agents_fence.contains("after = 1"));
+    }
+
+    #[test]
+    fn quoted_table_headers_keep_their_own_sections() {
+        let example = "\
+[\"agent settings\"]
+enabled = true
+
+[\"agent \\\"settings\\\"\"]
+mode = \"safe\"
+
+[[\"named agents\"]]
+name = \"worker\"
+";
+        let src = page(example);
+        let headers: Vec<&str> = src.lines().filter(|l| l.starts_with("## ")).collect();
+        assert_eq!(
+            headers,
+            vec![
+                "## `[\"agent settings\"]`",
+                "## `[\"agent \\\"settings\\\"\"]`",
+                "## `[[\"named agents\"]]`",
+            ],
+            "{src}"
+        );
+        assert!(src.contains("enabled = true"));
+        assert!(src.contains("mode = \"safe\""));
+        assert!(src.contains("name = \"worker\""));
+    }
+
+    #[test]
+    fn table_header_shapes() {
+        assert_eq!(table_header("[theme]"), Some("[theme]"));
+        assert_eq!(table_header("[[actions]]"), Some("[[actions]]"));
+        assert_eq!(
+            table_header("[a.\"b c\"] # note"),
+            Some("[a.\"b c\"] # note")
+        );
+        assert_eq!(table_header("  [theme]"), None, "indented");
+        assert_eq!(table_header("[\"a\", \"b\"],"), None, "array value");
+        assert_eq!(table_header("[\"c\"]"), Some("[\"c\"]"));
+        assert_eq!(
+            table_header("[\"agent \\\"settings\\\"\"]"),
+            Some("[\"agent \\\"settings\\\"\"]"),
+            "escaped quote in quoted table name"
+        );
+        assert_eq!(
+            table_header("[[\"named agents\"]]"),
+            Some("[[\"named agents\"]]"),
+            "quoted array-of-tables name"
+        );
+        assert_eq!(table_header("[1, 2]"), None);
+        assert_eq!(table_header("[]"), None);
+        assert_eq!(table_header("[theme] x"), None, "trailing junk");
+    }
+
+    #[test]
     fn wikilink_mentions_in_prose_are_escaped() {
         let src = page(EXAMPLE);
         assert!(src.contains("`[[actions]]` entries"), "{src}");
@@ -271,6 +540,54 @@ name = \"x\"
         assert_eq!(escape_wikilinks("no links"), "no links");
         assert_eq!(escape_wikilinks("a [[b]] c [[d]]"), "a `[[b]]` c `[[d]]`");
         assert_eq!(escape_wikilinks("unclosed [[b"), "unclosed [[b");
+    }
+
+    /// Prose that already code-spans a header (`config.toml.example` does,
+    /// e.g. "NO `[[agents]]` are configured") must stay one clean code span.
+    /// Before the fix it became ``[[agents]]`` and rendered stray backticks.
+    #[test]
+    fn escape_wikilinks_leaves_code_spans_alone() {
+        assert_eq!(
+            escape_wikilinks("only when NO `[[agents]]` are configured"),
+            "only when NO `[[agents]]` are configured"
+        );
+        assert_eq!(
+            escape_wikilinks("`x` then [[a]] and `[[b]].forge` and [[c]]"),
+            "`x` then `[[a]]` and `[[b]].forge` and `[[c]]`"
+        );
+        let spans = markdown::inlines(&escape_wikilinks("NO `[[agents]]` set"));
+        assert_eq!(
+            spans,
+            vec![
+                crate::help::Inline::Text("NO ".into()),
+                crate::help::Inline::Code("[[agents]]".into()),
+                crate::help::Inline::Text(" set".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn generated_page_escapes_mentions_after_backticks_consumed_by_bold() {
+        let src = page("# **a literal `** before [[actions]]`\n");
+        let (_, body) = frontmatter::parse(&src).expect("generated page must parse");
+        let blocks = markdown::parse(body);
+        assert!(
+            blocks.iter().any(|block| matches!(
+                block,
+                Block::Para(inlines)
+                    if inlines.iter().any(|inline| matches!(
+                        inline,
+                        crate::help::Inline::Code(text) if text == "[[actions]]"
+                    ))
+            )),
+            "the mention should render as a literal code span: {blocks:?}"
+        );
+        assert!(
+            markdown::links(&blocks)
+                .iter()
+                .all(|target| !matches!(target, crate::help::LinkTarget::Page(_))),
+            "the generated page must not contain an internal page link: {blocks:?}"
+        );
     }
 
     #[test]
@@ -353,22 +670,40 @@ name = \"x\"
         value: &Value,
         out: &mut BTreeSet<String>,
     ) {
+        schema_leaf_names_on_path(defs, value, out, &mut Vec::new());
+    }
+
+    /// `path` holds the definitions being walked, so a self-referential
+    /// config type (a definition reachable from itself) ends the walk
+    /// instead of recursing until the stack overflows.
+    fn schema_leaf_names_on_path<'a>(
+        defs: &'a serde_json::Map<String, Value>,
+        value: &'a Value,
+        out: &mut BTreeSet<String>,
+        path: &mut Vec<*const Value>,
+    ) {
         let value = resolve(defs, value);
+        let id: *const Value = value;
+        if path.contains(&id) {
+            return;
+        }
+        path.push(id);
         if let Some(properties) = value.get("properties").and_then(Value::as_object) {
             for (name, child) in properties {
                 if table_like(defs, child) {
-                    schema_leaf_names(defs, child, out);
+                    schema_leaf_names_on_path(defs, child, out, path);
                 } else {
                     out.insert(name.clone());
                 }
             }
         }
         if let Some(additional) = value.get("additionalProperties") {
-            schema_leaf_names(defs, additional, out);
+            schema_leaf_names_on_path(defs, additional, out, path);
         }
         if let Some(items) = value.get("items") {
-            schema_leaf_names(defs, items, out);
+            schema_leaf_names_on_path(defs, items, out, path);
         }
+        path.pop();
     }
 
     fn generated_key_names(source: &str) -> BTreeSet<String> {

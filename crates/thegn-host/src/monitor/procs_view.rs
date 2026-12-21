@@ -1,7 +1,7 @@
 //! Pure ordering/filter/tree logic for the monitor's Processes tab.
 //!
-//! Kept out of both the renderer ([`super::build`]) and the key handler
-//! ([`super::MonitorOverlay`]) so there is exactly ONE definition of "which rows,
+//! Kept out of both the renderer (`super::build`) and the key handler
+//! (`super::MonitorOverlay`) so there is exactly ONE definition of "which rows,
 //! in what order" — the list the user sees and the list the signal action
 //! indexes into cannot drift. Everything here is pure over a [`ProcSnapshot`]
 //! plus the view toggles, so it is unit-testable without a live process table.
@@ -25,7 +25,7 @@ pub struct ProcRow {
     pub start_ticks: Option<u64>,
     pub name: String,
     pub owner: ProcOwner,
-    pub cpu_pct: f32,
+    pub cpu_pct: Option<f32>,
     pub rss_bytes: u64,
     /// Tree indent depth; `0` in flat mode and for tree roots.
     pub depth: usize,
@@ -70,7 +70,7 @@ impl procs_query::QueryRow for ProcSample {
     }
 
     fn cpu_pct(&self) -> Option<f32> {
-        Some(self.cpu_pct)
+        self.cpu_pct
     }
 
     fn rss_bytes(&self) -> Option<u64> {
@@ -167,7 +167,10 @@ impl Matcher<'_> {
 /// comparator here so flat and tree paths share the same direction semantics.
 fn cmp(a: &ProcSample, b: &ProcSample, sort: ProcSort) -> std::cmp::Ordering {
     match sort {
-        ProcSort::Cpu => a.cpu_pct.total_cmp(&b.cpu_pct),
+        ProcSort::Cpu => a
+            .cpu_pct
+            .unwrap_or(0.0)
+            .total_cmp(&b.cpu_pct.unwrap_or(0.0)),
         ProcSort::Rss => a.rss_bytes.cmp(&b.rss_bytes),
         ProcSort::Name => a.name.cmp(&b.name),
         ProcSort::Pid => a.pid.cmp(&b.pid),
@@ -369,7 +372,7 @@ mod tests {
             pid,
             ppid,
             name: name.into(),
-            cpu_pct: cpu,
+            cpu_pct: Some(cpu),
             rss_bytes: rss,
             run_secs: 0,
             start_time: 100,

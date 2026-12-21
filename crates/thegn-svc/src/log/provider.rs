@@ -57,7 +57,11 @@ pub struct FileLogProvider {
 }
 
 /// The log watcher, its nudge receiver, and the parent-directory reset flag.
-type LogWatch = (notify::RecommendedWatcher, Receiver<()>, Arc<AtomicBool>);
+type LogWatch = (
+    Vec<notify::RecommendedWatcher>,
+    Receiver<()>,
+    Arc<AtomicBool>,
+);
 
 /// Clamp and parse source lines into bounded pushes. `push` returns whether
 /// its queue transitioned from empty and therefore needs a host wake.
@@ -190,7 +194,24 @@ fn tail_file(
 
 fn watch_log_directory(
     path: &Path,
-) -> notify::Result<(notify::RecommendedWatcher, Receiver<()>, Arc<AtomicBool>)> {
+) -> notify::Result<(
+    Vec<notify::RecommendedWatcher>,
+    Receiver<()>,
+    Arc<AtomicBool>,
+)> {
+    watch_log_directory_with(path, |watcher, directory| {
+        watcher.watch(directory, notify::RecursiveMode::NonRecursive)
+    })
+}
+
+fn watch_log_directory_with(
+    path: &Path,
+    mut register: impl FnMut(&mut notify::RecommendedWatcher, &Path) -> notify::Result<()>,
+) -> notify::Result<(
+    Vec<notify::RecommendedWatcher>,
+    Receiver<()>,
+    Arc<AtomicBool>,
+)> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let file_name = path.file_name().map(std::ffi::OsStr::to_os_string);
     let parent_path = parent.to_path_buf();
@@ -201,58 +222,76 @@ fn watch_log_directory(
         .unwrap_or_else(|_| parent.to_path_buf());
     let watch_parent_buf = canonical_parent.clone();
     let reset_requested = Arc::new(AtomicBool::new(false));
-    let callback_reset = Arc::clone(&reset_requested);
     let (sender, receiver) = mpsc::sync_channel(1);
-    let mut watcher = notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
-        if let Ok(event) = result {
-            let kind = &event.kind;
-            let is_change = matches!(
-                kind,
-                EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
-            );
-            let is_metadata = matches!(kind, EventKind::Modify(ModifyKind::Metadata(_)));
-            let is_parent_reset = matches!(kind, EventKind::Create(_) | EventKind::Remove(_))
-                && event.paths.iter().any(|event_path| {
-                    event_path == &parent_path || event_path == &canonical_parent
-                });
-            let is_file_change = is_change
-                && !is_metadata
-                && file_name.as_deref().is_some_and(|name| {
-                    event
-                        .paths
-                        .iter()
-                        .any(|event_path| event_path.file_name() == Some(name))
-                });
-            // Dropped events (FSEvents `MustScanSubDirs` on a loaded Mac, inotify queue
-            // overflow) arrive as an `EventKind::Other` rescan notice that names no
-            // file: the append may be among them, so re-read. A read never drops events.
-            let is_rescan = event.need_rescan();
-            let signal = if is_parent_reset {
-                callback_reset.store(true, Ordering::Release);
-                true
-            } else {
-                is_file_change || is_rescan
-            };
-            if signal {
-                // best-effort: a full queue records a pending read; a disconnected
-                // receiver means the tailer is already shutting down.
-                match sender.try_send(()) {
-                    Ok(()) | Err(TrySendError::Full(())) => {}
-                    Err(TrySendError::Disconnected(())) => {}
+    let make_handler = || {
+        let parent_path = parent_path.clone();
+        let canonical_parent = canonical_parent.clone();
+        let file_name = file_name.clone();
+        let callback_reset = Arc::clone(&reset_requested);
+        let sender = sender.clone();
+        move |result: notify::Result<notify::Event>| {
+            if let Ok(event) = result {
+                let kind = &event.kind;
+                let is_change = matches!(
+                    kind,
+                    EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
+                );
+                let is_metadata = matches!(kind, EventKind::Modify(ModifyKind::Metadata(_)));
+                let is_parent_reset = matches!(kind, EventKind::Create(_) | EventKind::Remove(_))
+                    && event.paths.iter().any(|event_path| {
+                        event_path == &parent_path || event_path == &canonical_parent
+                    });
+                let is_file_change = is_change
+                    && !is_metadata
+                    && file_name.as_deref().is_some_and(|name| {
+                        event
+                            .paths
+                            .iter()
+                            .any(|event_path| event_path.file_name() == Some(name))
+                    });
+                // Dropped events (FSEvents `MustScanSubDirs` on a loaded Mac, inotify queue
+                // overflow) arrive as an `EventKind::Other` rescan notice that names no
+                // file: the append may be among them, so re-read. A read never drops events.
+                let is_rescan = event.need_rescan();
+                let signal = if is_parent_reset {
+                    callback_reset.store(true, Ordering::Release);
+                    true
+                } else {
+                    is_file_change || is_rescan
+                };
+                if signal {
+                    // best-effort: a full queue records a pending read; a disconnected
+                    // receiver means the tailer is already shutting down.
+                    match sender.try_send(()) {
+                        Ok(()) | Err(TrySendError::Full(())) => {}
+                        Err(TrySendError::Disconnected(())) => {}
+                    }
                 }
             }
         }
-    })?;
+    };
+    let mut watcher = notify::recommended_watcher(make_handler())?;
     // Watch the canonical spelling: FSEvents handed a symlinked path (`/var/..` ->
     // `/private/var/..`) can silently deliver nothing for it.
     let watch_parent = watch_parent_buf.as_path();
-    watcher.watch(watch_parent, notify::RecursiveMode::NonRecursive)?;
+    register(&mut watcher, watch_parent)?;
+    let mut watchers = vec![watcher];
     if let Some(grandparent) = watch_parent.parent()
         && grandparent.is_dir()
     {
-        watcher.watch(grandparent, notify::RecursiveMode::NonRecursive)?;
+        match notify::recommended_watcher(make_handler()) {
+            Ok(mut grandparent_watcher) => match register(&mut grandparent_watcher, grandparent) {
+                Ok(()) => watchers.push(grandparent_watcher),
+                Err(error) => {
+                    tracing::debug!(target: "thegn::log", %error, "could not watch log directory ancestor");
+                }
+            },
+            Err(error) => {
+                tracing::debug!(target: "thegn::log", %error, "could not create log ancestor watcher");
+            }
+        }
     }
-    Ok((watcher, receiver, reset_requested))
+    Ok((watchers, receiver, reset_requested))
 }
 
 struct TailControl<E, W, O, C> {
@@ -595,6 +634,60 @@ mod tests {
     }
 
     #[test]
+    fn grandparent_watch_failure_keeps_primary_watcher_active() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("thegn.log");
+        std::fs::write(&path, b"initial\n").unwrap();
+        let canonical_parent = path.parent().unwrap().canonicalize().unwrap();
+        let grandparent = canonical_parent.parent().unwrap().to_path_buf();
+        let grandparent_failure_injected = std::cell::Cell::new(false);
+        let (_watchers, events, _reset_requested) =
+            watch_log_directory_with(&path, |watcher, directory| {
+                if directory == grandparent {
+                    grandparent_failure_injected.set(true);
+                    Err(notify::Error::generic("injected grandparent failure"))
+                } else {
+                    watcher.watch(directory, notify::RecursiveMode::NonRecursive)
+                }
+            })
+            .unwrap();
+        assert!(
+            grandparent_failure_injected.get(),
+            "grandparent registration failure was not injected"
+        );
+
+        std::thread::sleep(Duration::from_millis(500));
+        while events.try_recv().is_ok() {}
+        std::fs::write(&path, b"updated\n").unwrap();
+        assert!(
+            events.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "primary directory watcher did not nudge after a grandparent failure"
+        );
+    }
+
+    #[test]
+    fn primary_watch_failure_is_returned() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("thegn.log");
+        std::fs::write(&path, b"initial\n").unwrap();
+
+        let primary_failure_injected = std::cell::Cell::new(false);
+        let result = watch_log_directory_with(&path, |_, _| {
+            primary_failure_injected.set(true);
+            Err(notify::Error::generic("injected primary failure"))
+        });
+
+        assert!(
+            primary_failure_injected.get(),
+            "primary registration failure was not injected"
+        );
+        assert!(
+            result.is_err(),
+            "primary registration failure must propagate"
+        );
+    }
+
+    #[test]
     fn append_poll_fallback_wakes_without_events_and_closes_on_disconnect() {
         let (sender, events) = mpsc::sync_channel::<()>(1);
         let started = Instant::now();
@@ -663,7 +756,7 @@ mod tests {
         // The first (and only) batch we receive must be the appended line, never
         // the pre-existing history.
         let batch = loop {
-            let batch = rx.take(100);
+            let (batch, _) = rx.take(100);
             if !batch.is_empty() {
                 break batch;
             }

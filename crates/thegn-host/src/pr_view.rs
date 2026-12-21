@@ -10,8 +10,10 @@
 //! comments / reviews. Writes never touch the loop: `handle_key` returns a
 //! [`PrViewAction`] the loop runs off-thread via `spawn_pr_action`.
 
+use finl_unicode::grapheme_clusters::Graphemes;
 use termwiz::input::{KeyCode, Modifiers};
 use termwiz::surface::Surface;
+use unicode_width::UnicodeWidthStr;
 
 use crate::chrome::S;
 use crate::compositor::Rect;
@@ -93,10 +95,19 @@ impl TextArea {
         self.buf.push(c);
     }
     /// Paste keeps newlines (a comment body is multi-line), unlike the single
-    /// line picker field.
+    /// line picker field. Terminals commonly deliver pasted line breaks as a
+    /// bare CR, so CRLF and lone CR both become one `\n`.
     fn insert_str(&mut self, s: &str) {
-        for c in s.chars().filter(|c| *c != '\r') {
-            self.buf.push(c);
+        let mut chars = s.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\r' {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                self.buf.push('\n');
+            } else {
+                self.buf.push(c);
+            }
         }
     }
     fn backspace(&mut self) -> bool {
@@ -318,6 +329,13 @@ impl PrView {
 
     /// Apply an async data delivery (from `pr_view_tx`).
     pub fn apply_data(&mut self, data: PrViewData) {
+        // A partial refresh (e.g. conversation fetched, diff failed, no cache)
+        // replaces some halves without a fresh snapshot. The old snapshot no
+        // longer matches what is shown, so drop it: the Files feedback and the
+        // `p`/`P` handoff must not send feedback that misses new threads.
+        if data.review.is_none() && (data.conversation.is_some() || data.diff.is_some()) {
+            self.review = None;
+        }
         if let Some(c) = data.conversation {
             self.conversation = Some(c);
         }
@@ -406,9 +424,28 @@ impl PrView {
     }
 
     fn visible_threads(&self) -> Vec<thegn_core::forge::model::ReviewThread> {
-        self.anchored_review()
-            .map(|review| thegn_core::review::visible_threads(&review, self.include_resolved))
-            .unwrap_or_default()
+        if let Some(review) = self.anchored_review() {
+            return thegn_core::review::visible_threads(&review, self.include_resolved);
+        }
+        // No review snapshot (a read-only by-number view, or a partial fetch
+        // with no cache): only the Conversation tab lists these fetched
+        // threads. Files navigation needs anchored review rows.
+        if self.tab != PrTab::Conversation {
+            return Vec::new();
+        }
+        let mut threads: Vec<_> = self
+            .conversation
+            .as_ref()
+            .map(|c| {
+                c.threads
+                    .iter()
+                    .filter(|t| self.include_resolved || !t.resolved)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        threads.sort_by_key(|t| t.resolved);
+        threads
     }
 
     fn switch_tab(&mut self, tab: PrTab) {
@@ -1449,20 +1486,17 @@ impl PrView {
         // Body: the text field, split into lines, cursor bar on the last. The
         // bar is its own seg rather than a char pushed onto the string so it
         // can claim the real terminal cursor (see `crate::caret`).
-        let text = comp.field.as_str();
-        let lines: Vec<&str> = text.split('\n').collect();
-        let last_row = lines.len().saturating_sub(1);
         let inner_w = rect.cols.saturating_sub(2);
+        let window = composer_window(comp.field.as_str(), rect.rows - 1, inner_w);
         for row in 1..rect.rows {
             let y = rect.y + row;
-            let line = match lines.get(row - 1) {
-                Some(s) if row - 1 == last_row => Line::segs(vec![
+            let line = match window.get(row - 1) {
+                Some((s, true)) => Line::segs(vec![
                     sp(1),
-                    // Reserve the caret's cell so it survives truncation.
-                    seg(Tok::Slot(S::Text), trunc(s, inner_w.saturating_sub(1))),
+                    seg(Tok::Slot(S::Text), s.clone()),
                     crate::seg::caret(),
                 ]),
-                Some(s) => Line::segs(vec![sp(1), seg(Tok::Slot(S::Text), trunc(s, inner_w))]),
+                Some((s, false)) => Line::segs(vec![sp(1), seg(Tok::Slot(S::Text), s.clone())]),
                 None => Line::Blank,
             };
             crate::seg::draw_line(surface, rect.x, y, rect.cols, &line, bg);
@@ -1475,7 +1509,85 @@ pub(crate) fn pr_view_write_refusal(view: &PrView) -> Option<&'static str> {
         .then_some("read-only: open the PR's worktree (w) to act")
 }
 
+/// Why the view must not run `action`, if anything. Adds a head guard on top of
+/// `pr_view_write_refusal`: Approve, Review and LineComment pin the displayed
+/// PR head (`expected_head` / `commit_id`), and no fetch fills `head_sha` for a
+/// view that opened without it, so an empty head is refused rather than sent.
+pub(crate) fn pr_view_action_refusal(view: &PrView, action: &PrViewAction) -> Option<&'static str> {
+    if matches!(action, PrViewAction::OpenUrl(_)) {
+        return None;
+    }
+    if let Some(message) = pr_view_write_refusal(view) {
+        return Some(message);
+    }
+    let head = match action {
+        PrViewAction::Approve { expected_head, .. }
+        | PrViewAction::Review { expected_head, .. } => expected_head,
+        PrViewAction::LineComment { commit_id, .. } => commit_id,
+        _ => return None,
+    };
+    head.trim()
+        .is_empty()
+        .then_some("PR head is still loading; refresh the panel and reopen the PR view")
+}
+
 // --- free helpers ----------------------------------------------------------
+
+/// The composer body rows to paint in `visible` rows of `width` cells: the
+/// tail of the text, so the caret line (flagged `true`) is always on screen.
+/// The caret line keeps its end (where typing happens) and reserves one cell
+/// for the caret; earlier lines keep their start.
+fn composer_window(text: &str, visible: usize, width: usize) -> Vec<(String, bool)> {
+    if visible == 0 {
+        return Vec::new();
+    }
+    let lines: Vec<&str> = text.split('\n').collect();
+    let start = lines.len().saturating_sub(visible);
+    let last = lines.len() - 1;
+    lines
+        .iter()
+        .enumerate()
+        .skip(start)
+        .map(|(i, s)| {
+            if i == last {
+                (trunc_head(s, width.saturating_sub(1)), true)
+            } else {
+                (trunc(s, width), false)
+            }
+        })
+        .collect()
+}
+
+/// Keep the END of `s` within `max` terminal cells, with a leading ellipsis
+/// when cut. Grapheme clusters and display width match `seg::draw_line`.
+fn trunc_head(s: &str, max: usize) -> String {
+    let width = |text: &str| {
+        Graphemes::new(text)
+            .map(UnicodeWidthStr::width)
+            .sum::<usize>()
+    };
+    if width(s) <= max {
+        return s.to_string();
+    }
+    let ellipsis = crate::caps::active_glyphs().ellipsis;
+    let ellipsis_width = width(ellipsis);
+    if max <= ellipsis_width {
+        return crate::seg::take_cols(ellipsis, max).to_string();
+    }
+    let suffix_budget = max - ellipsis_width;
+    let mut start = s.len();
+    let mut used = 0;
+    let graphemes: Vec<&str> = Graphemes::new(s).collect();
+    for grapheme in graphemes.into_iter().rev() {
+        let grapheme_width = width(grapheme);
+        if used + grapheme_width > suffix_budget {
+            break;
+        }
+        used += grapheme_width;
+        start -= grapheme.len();
+    }
+    format!("{ellipsis}{}", &s[start..])
+}
 
 fn submodule_diff(f: &DiffFile) -> thegn_core::submodule::SubmoduleDiff {
     let mut old_sha = String::new();
@@ -1609,6 +1721,182 @@ mod tests {
             Some("read-only: open the PR's worktree (w) to act")
         );
         assert_eq!(pr_view_write_refusal(&sample()), None);
+    }
+
+    #[test]
+    fn partial_refresh_drops_the_stale_review_snapshot() {
+        let mut v = sample();
+        let old = PrConversation::default();
+        v.apply_data(PrViewData {
+            generation: 1,
+            conversation: Some(old.clone()),
+            diff: Some(PrDiff::default()),
+            review: Some(PrReviewSnapshot {
+                conversation: old,
+                ..PrReviewSnapshot::default()
+            }),
+            review_status: None,
+        });
+        assert!(v.review.is_some());
+
+        // A total failure changes nothing shown, so the snapshot still matches.
+        v.apply_data(PrViewData {
+            generation: 2,
+            conversation: None,
+            diff: None,
+            review: None,
+            review_status: Some("PR review unavailable or unsupported".into()),
+        });
+        assert!(v.review.is_some());
+
+        // Conversation refetched (with a new thread), diff failed, no cache.
+        let fresh = PrConversation {
+            threads: vec![ReviewThread {
+                id: "new-thread".into(),
+                ..ReviewThread::default()
+            }],
+            ..PrConversation::default()
+        };
+        v.apply_data(PrViewData {
+            generation: 3,
+            conversation: Some(fresh),
+            diff: None,
+            review: None,
+            review_status: Some("PR review unavailable or unsupported".into()),
+        });
+        assert_eq!(v.conversation.as_ref().unwrap().threads.len(), 1);
+        assert!(
+            v.review.is_none(),
+            "a snapshot missing the new thread must not stay available for handoff"
+        );
+    }
+
+    #[test]
+    fn head_pinned_writes_refuse_an_empty_head() {
+        let mut v = PrView::for_number(
+            "acme".into(),
+            "widget".into(),
+            42,
+            "https://github.com/acme/widget/pull/42".into(),
+        );
+        assert_eq!(v.head_sha, "");
+        let approve = PrViewAction::Approve {
+            number: 42,
+            expected_head: v.head_sha.clone(),
+        };
+        assert_eq!(
+            pr_view_action_refusal(&v, &approve),
+            Some("read-only: open the PR's worktree (w) to act")
+        );
+        // Even if a by-number (or not-yet-hydrated) view becomes writable, an
+        // empty head must not be sent as expected_head / commit_id.
+        v.target = thegn_core::forge::PrRef::Current;
+        let head_msg = Some("PR head is still loading; refresh the panel and reopen the PR view");
+        assert_eq!(pr_view_action_refusal(&v, &approve), head_msg);
+        let review = PrViewAction::Review {
+            state: ReviewState::Comment,
+            body: "x".into(),
+            number: 42,
+            expected_head: String::new(),
+        };
+        assert_eq!(pr_view_action_refusal(&v, &review), head_msg);
+        let line = PrViewAction::LineComment {
+            owner: "acme".into(),
+            repo: "widget".into(),
+            number: 42,
+            commit_id: String::new(),
+            path: "a".into(),
+            line: 1,
+            body: "x".into(),
+        };
+        assert_eq!(pr_view_action_refusal(&v, &line), head_msg);
+        let comment = PrViewAction::Comment { body: "x".into() };
+        assert_eq!(pr_view_action_refusal(&v, &comment), None);
+        assert_eq!(
+            pr_view_action_refusal(
+                &sample(),
+                &PrViewAction::Approve {
+                    number: 42,
+                    expected_head: "deadbeef".into(),
+                }
+            ),
+            None
+        );
+        assert_eq!(
+            pr_view_action_refusal(
+                &PrView::for_number("acme".into(), "widget".into(), 42, String::new()),
+                &PrViewAction::OpenUrl("u".into())
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn dispatch_refuses_inline_comment_with_empty_head_before_running_action() {
+        let mut view = sample();
+        view.head_sha.clear();
+        view.composer = Some(Composer {
+            target: ComposerTarget::LineComment {
+                path: "src/lib.rs".into(),
+                line: 4,
+            },
+            field: TextArea::default(),
+        });
+        view.composer.as_mut().unwrap().field.insert_str("comment");
+        let mut view = Some(view);
+        let mut session = crate::session::Session::default();
+        let (pane_tx, _pane_rx) = tokio::sync::mpsc::channel(1);
+        let mut panes = crate::panes::Panes::new(pane_tx);
+        let mut focus = crate::focus::FocusState::default();
+        let cfg = thegn_core::config::Config::default();
+        let (refresh_tx, _refresh_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (waker, _waker_fixture) = crate::platform::sound_process::test_support::test_waker();
+        let mut model = crate::chrome::FrameModel::default();
+        let mut active_menu = None;
+        let (ide_tx, _ide_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        crate::actions::dispatch_pr_view_key(
+            &mut view,
+            &termwiz::input::KeyCode::Char('d'),
+            termwiz::input::Modifiers::CTRL,
+            &mut session,
+            &mut panes,
+            &mut focus,
+            &cfg,
+            &refresh_tx,
+            &waker,
+            &mut model,
+            &mut active_menu,
+            &ide_tx,
+        );
+
+        assert_eq!(
+            model.status,
+            "PR head is still loading; refresh the panel and reopen the PR view"
+        );
+        assert!(view.as_ref().unwrap().composer.is_none());
+
+        let mut view = Some(sample());
+        let mut model = crate::chrome::FrameModel::default();
+        crate::actions::dispatch_pr_view_key(
+            &mut view,
+            &termwiz::input::KeyCode::Char('P'),
+            termwiz::input::Modifiers::NONE,
+            &mut session,
+            &mut panes,
+            &mut focus,
+            &cfg,
+            &refresh_tx,
+            &waker,
+            &mut model,
+            &mut active_menu,
+            &ide_tx,
+        );
+        assert!(active_menu.is_none());
+        assert_eq!(
+            view.as_ref().unwrap().status.as_deref(),
+            Some("review feedback is still loading")
+        );
     }
 
     #[test]
@@ -2328,6 +2616,122 @@ mod tests {
 
         assert_eq!(v.sel, v.row_count() - 1);
         assert!(v.files_body(80).iter().any(|(_, selected)| *selected));
+    }
+
+    #[test]
+    fn composer_paste_turns_bare_cr_line_breaks_into_newlines() {
+        let mut v = sample();
+        v.start_comment();
+        v.handle_paste("first\rsecond\r\nthird\nfourth");
+        let body = v.composer.as_ref().unwrap().field.as_str().to_string();
+        assert_eq!(body, "first\nsecond\nthird\nfourth");
+    }
+
+    #[test]
+    fn composer_window_keeps_the_caret_line_visible() {
+        let text = (1..=10)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let window = composer_window(&text, 3, 40);
+        assert_eq!(
+            window,
+            vec![
+                ("line 8".to_string(), false),
+                ("line 9".to_string(), false),
+                ("line 10".to_string(), true),
+            ]
+        );
+        // A caret line wider than the box keeps its typed end, not its start.
+        let long = format!("{}TAIL", "x".repeat(50));
+        let window = composer_window(&long, 3, 12);
+        assert_eq!(window.len(), 1);
+        let (shown, caret) = &window[0];
+        assert!(*caret);
+        assert!(shown.ends_with("TAIL"), "{shown}");
+        assert!(shown.chars().count() <= 11, "{shown}");
+        assert!(composer_window("", 0, 10).is_empty());
+        assert_eq!(composer_window("", 2, 10), vec![(String::new(), true)]);
+    }
+
+    #[test]
+    fn composer_render_keeps_wide_suffix_and_caret_visible_after_vertical_overflow() {
+        let view = sample();
+        let mut composer = Composer {
+            target: ComposerTarget::PrComment,
+            field: TextArea::default(),
+        };
+        composer
+            .field
+            .insert_str(&format!("hidden\nsecond\nthird\n{}TAIL", "界".repeat(20)));
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            cols: 24,
+            rows: 4,
+        };
+        let mut surface = Surface::new(rect.cols, rect.rows);
+
+        crate::caret::begin_frame();
+        view.render_composer(&mut surface, rect, &composer);
+
+        let final_row = surface.screen_cells()[3]
+            .iter()
+            .map(|cell| cell.str())
+            .collect::<String>();
+        assert!(final_row.contains("TAIL"), "{final_row:?}");
+        assert_eq!(crate::caret::resolve_frame(None), Some((22, 3)));
+    }
+
+    #[test]
+    fn thread_navigation_walks_conversation_threads_without_a_review_snapshot() {
+        let mut v = PrView::for_number(
+            "acme".into(),
+            "widget".into(),
+            42,
+            "https://github.com/acme/widget/pull/42".into(),
+        );
+        v.apply_data(PrViewData {
+            generation: 0,
+            conversation: Some(PrConversation {
+                comments: vec![PrComment::default()],
+                threads: vec![
+                    ReviewThread {
+                        id: "t1".into(),
+                        path: "src/a.rs".into(),
+                        line: Some(3),
+                        ..ReviewThread::default()
+                    },
+                    ReviewThread {
+                        id: "t2".into(),
+                        path: "src/b.rs".into(),
+                        line: Some(9),
+                        ..ReviewThread::default()
+                    },
+                ],
+                ..PrConversation::default()
+            }),
+            diff: Some(PrDiff {
+                files: vec![DiffFile {
+                    path: "src/a.rs".into(),
+                    ..DiffFile::default()
+                }],
+            }),
+            review: None,
+            review_status: None,
+        });
+        v.switch_tab(PrTab::Conversation);
+        v.handle_key(&KeyCode::Char('n'), Modifiers::NONE);
+        assert_eq!(v.status, None);
+        // Rows: comment(0), thread t1(1), thread t2(2). `n` from thread 0 steps to t2.
+        assert_eq!(v.sel, 2);
+        v.handle_key(&KeyCode::Char('n'), Modifiers::NONE);
+        assert_eq!(v.sel, 1);
+
+        v.switch_tab(PrTab::Files);
+        v.handle_key(&KeyCode::Char('n'), Modifiers::NONE);
+        assert_eq!(v.open_file, None);
+        assert_eq!(v.status.as_deref(), Some("no review threads"));
     }
 
     #[test]

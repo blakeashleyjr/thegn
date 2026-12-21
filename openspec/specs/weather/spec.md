@@ -75,7 +75,16 @@ shown at launch with no network access; a snapshot older than
 `stale_after_secs` MUST render with a staleness indication, and one older
 than a hard expiry MUST hide rather than mislead. A fetch failure MUST keep
 the last-good snapshot and produce no toast, statusbar error, or status-line
-noise — provider reachability is reported by `thegn doctor` only.
+noise — provider reachability is reported by `thegn doctor` only. The provider
+MUST stop reading and reject a response as soon as its body exceeds 1 MiB,
+including when `Content-Length` is absent, and MUST NOT follow redirects.
+
+#### Scenario: Oversized weather response
+
+- **WHEN** a successful weather response exceeds 1 MiB, with or without a
+  `Content-Length` header
+- **THEN** the provider stops reading when the limit is crossed and reports an
+  oversized-response error
 
 #### Scenario: Launch offline
 
@@ -118,3 +127,38 @@ unknown units and reject a raw credential value.
 - **WHEN** weather is enabled on any platform
 - **THEN** no OS location service is queried; only the configured string (or
   nothing) leaves the machine
+
+### Requirement: Weather cache timestamps tolerate clock correction
+
+A cached weather reading whose fetch timestamp is more than five minutes ahead
+of the current wall clock SHALL be considered stale for refresh purposes. A
+small forward skew within five minutes MAY remain fresh. Offline mode SHALL
+continue to suppress network fetches.
+
+#### Scenario: The system clock is corrected behind a cached timestamp
+
+- **WHEN** a cached reading's timestamp is more than five minutes ahead of the
+  current time and the host is online
+- **THEN** the next poll attempts a fetch
+
+#### Scenario: A small clock skew does not cause an extra fetch
+
+- **WHEN** a cached reading's timestamp is no more than five minutes ahead of
+  the current time
+- **THEN** normal refresh-interval freshness rules apply
+
+### Requirement: Enabling weather by live reload starts a poll
+
+When a live configuration reload changes weather from inactive to active, the
+host SHALL request a weather poll immediately. Disabling weather SHALL NOT
+request a poll.
+
+#### Scenario: Weather becomes active during reload
+
+- **WHEN** a live reload changes weather from inactive to active
+- **THEN** the host requests one immediate poll
+
+#### Scenario: Weather becomes inactive during reload
+
+- **WHEN** a live reload changes weather from active to inactive
+- **THEN** the host does not request a poll

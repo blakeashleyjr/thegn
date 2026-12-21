@@ -69,7 +69,7 @@ fn set_group(fs: &mut FakeFs, path: &Path, usage: u64, read: u64, write: u64, pe
 }
 
 fn filter() -> DeviceFilter {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::collect::linux::private_tempdir();
     let disk = temp.path().join("nvme0n1");
     std::fs::create_dir_all(disk.join("device")).unwrap();
     std::fs::write(disk.join("dev"), b"8:0\n").unwrap();
@@ -304,4 +304,144 @@ fn buffer_and_previous_table_reuse_capacity_over_steady_ticks() {
     assert_eq!(sampler.selected.capacity(), selected_capacity);
     assert_eq!(sampler.priority.capacity(), priority_capacity);
     assert_eq!(sampler.fs.reads, 64 * 11 * 2000);
+}
+
+#[test]
+fn unreadable_scopes_rotate_with_healthy_remainder_scopes() {
+    // 56 priority slots go to scopes 0..56 (all idle, ties by index); the
+    // 16 remainder scopes share 8 rotating slots. Scopes 64..72 never yield a
+    // `cpu` sample, so they must not reclaim the rotation every tick.
+    let mut fs = FakeFs::default();
+    let scopes: Vec<ResolvedContainerScope> = (0..72)
+        .map(|index| {
+            let path = PathBuf::from(format!("group-{index}"));
+            if index < 64 {
+                set_group(&mut fs, &root().join(&path), 1_000_000, 100, 200, 4096);
+            }
+            scope(format!("container-{index}"), path)
+        })
+        .collect();
+    let mut sampler = ContainerStatsSampler::new(fs, filter(), root());
+    let start = Instant::now();
+    let mut healthy_remainder_samples = 0;
+    for tick in 0..6 {
+        let rows = sampler.sample(&scopes, start + Duration::from_secs(tick));
+        healthy_remainder_samples += rows
+            .iter()
+            .filter(|row| {
+                row.id[10..]
+                    .parse::<usize>()
+                    .is_ok_and(|index| (56..64).contains(&index))
+            })
+            .count();
+    }
+    // Fair rotation samples the 8 healthy remainder scopes on ticks 0, 2, 4.
+    assert_eq!(healthy_remainder_samples, 24);
+}
+
+#[test]
+fn public_scope_fields_cannot_escape_the_cgroup_root() {
+    let mut sampler =
+        ContainerStatsSampler::new(FakeFs::default(), DeviceFilter::default(), root());
+    let escaped = ResolvedContainerScope {
+        id: "escape".into(),
+        path: PathBuf::from("../outside"),
+    };
+    let rows = sampler.sample(&[escaped], Instant::now());
+    assert!(rows.is_empty());
+    assert!(sampler.fs.paths.is_empty());
+}
+
+#[test]
+fn invalid_scope_paths_do_not_displace_valid_remainder_rotation() {
+    let mut fs = FakeFs::default();
+    let mut scopes = Vec::new();
+    for index in 0..56 {
+        let path = PathBuf::from(format!("group-{index}"));
+        set_group(&mut fs, &root().join(&path), 1_000_000, 100, 200, 4096);
+        scopes.push(scope(format!("container-{index}"), path));
+    }
+    for index in 0..8 {
+        scopes.push(ResolvedContainerScope {
+            id: format!("invalid-{index}").into(),
+            path: PathBuf::from(format!("../escape-{index}")),
+        });
+    }
+    for index in 56..72 {
+        let path = PathBuf::from(format!("group-{index}"));
+        set_group(&mut fs, &root().join(&path), 1_000_000, 100, 200, 4096);
+        scopes.push(scope(format!("container-{index}"), path));
+    }
+    let mut sampler = ContainerStatsSampler::new(fs, filter(), root());
+    let start = Instant::now();
+    let mut observed_remainder = std::collections::HashSet::new();
+    for tick in 0..4 {
+        let rows = sampler.sample(&scopes, start + Duration::from_secs(tick));
+        let mut tick_remainder = 0;
+        for row in rows {
+            assert!(!row.id.starts_with("invalid-"));
+            let index = row
+                .id
+                .strip_prefix("container-")
+                .and_then(|suffix| suffix.parse::<usize>().ok());
+            if index.is_some_and(|index| (56..72).contains(&index)) {
+                tick_remainder += 1;
+                observed_remainder.insert(row.id.to_string());
+            }
+        }
+        assert_eq!(tick_remainder, 8);
+    }
+    assert_eq!(observed_remainder.len(), 16);
+    assert!(
+        sampler
+            .fs
+            .paths
+            .iter()
+            .all(|path| !path.to_string_lossy().contains("escape"))
+    );
+}
+
+#[test]
+fn invalid_scope_path_drops_previously_sampled_baseline() {
+    let mut fs = FakeFs::default();
+    let target_path = PathBuf::from("target-group");
+    set_group(&mut fs, &root().join(&target_path), 1_000_000, 100, 200, 4096);
+    let mut sampler = ContainerStatsSampler::new(fs, filter(), root());
+    let start = Instant::now();
+    let valid_target = [scope("container-a", target_path.clone())];
+    assert_eq!(sampler.sample(&valid_target, start).len(), 1);
+
+    let mut healthy = Vec::new();
+    for index in 0..64 {
+        let path = PathBuf::from(format!("healthy-{index}"));
+        healthy.push(scope(format!("healthy-{index}"), path));
+    }
+    let mut mixed = healthy;
+    mixed.push(ResolvedContainerScope {
+        id: "container-a".into(),
+        path: PathBuf::from("../outside"),
+    });
+    let rows = sampler.sample(&mixed, start + Duration::from_secs(1));
+    assert!(!rows.iter().any(|row| &*row.id == "container-a"));
+    assert!(
+        sampler
+            .fs
+            .paths
+            .iter()
+            .all(|path| !path.to_string_lossy().contains("outside"))
+    );
+    assert!(!sampler.previous.contains_key("container-a"));
+
+    set_group(
+        &mut sampler.fs,
+        &root().join(&target_path),
+        2_000_000,
+        100,
+        200,
+        4096,
+    );
+    let restored = sampler.sample(&valid_target, start + Duration::from_secs(2));
+    assert_eq!(restored.len(), 1);
+    assert_eq!(restored[0].cpu_pct, None);
+    assert!(!restored[0].gap);
 }

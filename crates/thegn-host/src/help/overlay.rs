@@ -356,11 +356,14 @@ impl HelpOverlay {
         let Some(s) = self.search.take() else { return };
         let Some(hit) = s.hits.get(s.sel) else { return };
         let target = hit.page.clone();
-        let section = hit.snippet.as_ref().and_then(|sn| sn.section.clone());
+        let section_ordinal = hit
+            .snippet
+            .as_ref()
+            .and_then(|snippet| snippet.section_ordinal);
         self.goto(target, 0);
-        if let Some(section) = section {
+        if let Some(section_ordinal) = section_ordinal {
             let rendered = self.rendered();
-            if let Some((line, _)) = rendered.headings.iter().find(|(_, h)| *h == section) {
+            if let Some((line, _)) = rendered.headings.get(section_ordinal) {
                 self.scroll = (*line).min(self.max_scroll(rendered.lines.len()));
             }
         }
@@ -911,6 +914,34 @@ mod tests {
         HelpOverlay::new(registry(), "index".to_string(), "F1".to_string())
     }
 
+    #[test]
+    fn search_hit_with_duplicate_heading_text_opens_the_matching_heading() {
+        let code_lines = (0..24)
+            .map(|line| format!("line {line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let source = format!(
+            "---\nid: index\ntitle: Welcome\n---\n# Keys\nfirst section\n\
+             ## Keys\nneedle-two appears here\n```text\n{code_lines}\n```\n"
+        );
+        let (reg, errors) = HelpRegistry::build(&[source.as_str()], &[]);
+        assert!(errors.is_empty(), "{errors:?}");
+        let mut ov = HelpOverlay::new(Arc::new(reg), "index".into(), "F1".into());
+
+        key(&mut ov, KeyCode::Char('/'));
+        for c in "needle-two".chars() {
+            key(&mut ov, KeyCode::Char(c));
+        }
+        key(&mut ov, KeyCode::Enter);
+
+        let rendered = ov.rendered();
+        assert_eq!(rendered.headings[0].1, "Keys");
+        assert_eq!(rendered.headings[1].1, "Keys");
+        assert!(rendered.lines.len() > ov.last_dims.1);
+        assert!(rendered.headings[1].0 <= ov.max_scroll(rendered.lines.len()));
+        assert_eq!(ov.scroll, rendered.headings[1].0);
+    }
+
     fn render_at(ov: &mut HelpOverlay, cols: usize, rows: usize) {
         let mut surface = Surface::new(cols, rows);
         ov.render(
@@ -1228,6 +1259,7 @@ mod tests {
             hl_start: 8,
             hl_len: 4,
             section: None,
+            section_ordinal: None,
         };
         let segs = snippet_segs(&sn, 80);
         let joined: String = segs.iter().map(|s| s.text.as_str()).collect();
@@ -1238,6 +1270,7 @@ mod tests {
             hl_start: 99,
             hl_len: 99,
             section: None,
+            section_ordinal: None,
         };
         let segs = snippet_segs(&bad, 80);
         let joined: String = segs.iter().map(|s| s.text.as_str()).collect();
@@ -1253,6 +1286,7 @@ mod tests {
             hl_start: text[..start].chars().count(),
             hl_len: "EXPORT".chars().count(),
             section: None,
+            section_ordinal: None,
         };
         let segs = snippet_segs(&sn, 30);
         assert!(

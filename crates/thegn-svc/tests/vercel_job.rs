@@ -1717,8 +1717,12 @@ async fn reconcile_pending_settles_a_stale_row_and_skips_a_reserved_one() {
     let runner = runner(&mock, store.clone());
     finished_attempt(&runner).await;
     revive(&store, &fs, 0);
+    // A reservation that never named a sandbox touched nothing: skipped.
     let mut reserved = store.read(1).unwrap().unwrap();
+    let sandbox = reserved.sandbox.clone();
     reserved.state = AttemptState::Reserved;
+    reserved.sandbox = String::new();
+    reserved.cleanup = Cleanup::NotNeeded;
     store.mark(&reserved).unwrap();
 
     assert!(runner.reconcile_pending().await.unwrap().is_empty());
@@ -1729,6 +1733,8 @@ async fn reconcile_pending_settles_a_stale_row_and_skips_a_reserved_one() {
 
     let mut running = store.read(1).unwrap().unwrap();
     running.state = AttemptState::Running;
+    running.sandbox = sandbox;
+    running.cleanup = Cleanup::Pending;
     store.mark(&running).unwrap();
 
     let touched = runner.reconcile_pending().await.unwrap();
@@ -1743,6 +1749,74 @@ async fn reconcile_pending_settles_a_stale_row_and_skips_a_reserved_one() {
     let settled = store.read(1).unwrap().unwrap();
     assert_eq!(settled.state, AttemptState::Indeterminate);
     assert_eq!(settled.cleanup, Cleanup::Done);
+}
+
+/// A crash during create/transfer leaves a Reserved row naming a live sandbox
+/// with cleanup pending; once stale, the pending pass deletes the sandbox and
+/// releases the cap instead of skipping it forever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reconcile_pending_cleans_a_stale_reserved_row_that_named_a_sandbox() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let (mock, fs) = start(script(vec![exit_line(0)]));
+    let (_dir, store) = store();
+    let unpriced_runner = runner(&mock, store.clone());
+    let receipt = finished_attempt(&unpriced_runner).await;
+    revive(&store, &fs, 0);
+    let mut reserved = store.read(1).unwrap().unwrap();
+    reserved.state = AttemptState::Reserved;
+    reserved.lease = None;
+    reserved.session = None;
+    reserved.command = None;
+    reserved.spent_micros = None;
+    reserved.reserved_micros = 2_000_000;
+    store.mark(&reserved).unwrap();
+    assert!(!reserved.sandbox.is_empty());
+    let deletes = mock.count("DELETE", &receipt.sandbox);
+    let priced_runner = runner_with(
+        &mock,
+        store.clone(),
+        AttemptOptions {
+            micros_per_second: 1,
+            ..options()
+        },
+    );
+
+    let touched = priced_runner.reconcile_pending().await.unwrap();
+
+    assert_eq!(
+        touched,
+        vec![Reconciled {
+            attempt: 1,
+            outcome: ReconcileOutcome::Cleaned
+        }]
+    );
+    let settled = store.read(1).unwrap().unwrap();
+    assert_eq!(settled.state, AttemptState::Indeterminate);
+    assert_eq!(settled.cleanup, Cleanup::Done);
+    assert!(settled.sandbox_deleted);
+    let spent = settled
+        .spent_micros
+        .expect("a priced, confirmed cleanup records estimated spend");
+    assert!(spent < reserved.reserved_micros);
+    assert_eq!(mock.count("DELETE", &receipt.sandbox), deletes + 1);
+
+    let source = content().digest().unwrap();
+    let next_cap = 1_000;
+    let next = store
+        .reserve(
+            &JobBinding::new("proj", TEAM, PROJECT).unwrap(),
+            ReserveRequest {
+                attempt: None,
+                recipe: Recipe::CargoBuild,
+                source: &source,
+                checkout_root: DEFAULT_CHECKOUT_ROOT,
+                deadline_ms: 0,
+                spend_cap_micros: next_cap,
+                spend_envelope_micros: spent.saturating_add(next_cap),
+            },
+        )
+        .expect("the recovered estimate frees the unused reservation");
+    assert_eq!(next.attempt, 2);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

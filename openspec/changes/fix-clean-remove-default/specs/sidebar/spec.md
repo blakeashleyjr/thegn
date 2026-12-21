@@ -28,3 +28,11 @@ option SHALL delete the branch ref on this path.
 - **WHEN** the remove targets a worktree with uncommitted changes
 - **THEN** the menu names the dirty worktrees, warns that work will be lost, and
   pre-selects Cancel
+
+#### Scenario: Edits acquired after a clean snapshot are preserved
+
+- **WHEN** `confirm_delete = false` schedules removal from a clean cached
+  snapshot, but local edits exist by the time the worker invokes Git
+- **THEN** Git refuses removal and the worktree and edits remain on disk
+- **AND** local edits are discarded only when the user explicitly chooses the
+  force-delete arm

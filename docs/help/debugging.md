@@ -25,7 +25,8 @@ verified, an SSH pane has no persistence path for its configured transport, or
 a remote launch requires an unavailable resident bridge. Unreachable SSH
 targets and daemon identities that cannot be checked are marked unverified.
 Mosh persistence requires a local `mosh` client and remote `mosh-server`; if
-either is missing, the SSH fallback needs remote `dtach`. An available update
+either is missing, the SSH fallback needs remote `dtach` on the non-interactive
+SSH PATH; the doctor hint includes that requirement. An available update
 and optional features that are off do not fail strict mode. With `--json`, the
 `strict` object lists each violation and its next step, plus daemon and bridge
 claim states.
@@ -35,12 +36,29 @@ channel and build, daemon reachability, log sinks, crash reports, and other
 local diagnostics. `--json` emits the same kind of report as one
 machine-readable object, which is useful when collecting a report in a
 script.
-Doctor reads the state database read-only and never creates or migrates it.
-Its report shows `no database yet`, `not read` with the on-disk and build
-schema versions (older databases migrate on the next start; a newer database
-means this build is too old), or `unavailable` with an error. Host sections
-below may be incomplete when the database cannot be read. `doctor --json`
-reports this as `worktree_identity.state_db` (`ok` when read).
+The **Headless server posture** section checks keyring-only SecretRefs, file
+secret permissions, Sprites model-credential explicitness, live admin-scoped
+remote pairings, and the configured TCP bind. Its JSON object is
+`headless_posture`; it reports field paths, labels, bind addresses, and full
+permission modes only, never secret contents. Missing or uninspectable files
+and unavailable pairing data are shown as unknown; an absent state database
+means there are no persisted pairings. Unknown checks make the posture
+incomplete unless another known finding already determines the result.
+
+The **Execution placement** row shows the current process's cgroup path,
+delegated v2 CPU controller, `cpu.max`, `cpu.weight`, and throttling counters on
+Linux. On macOS it reports the process nice level instead. The JSON field is
+`execution_placement`.
+Doctor reads the state database read-only by default and never creates or
+migrates it. Its report shows `no database yet`, `not read` with the on-disk
+and build schema versions (older databases migrate on the next start; a newer
+database means this build is too old), or `unavailable` with an error. Host
+sections below may be incomplete when the database cannot be read.
+`doctor --json` reports this as `worktree_identity.state_db` (`ok` when read).
+The worktree registry section previews stale rows without changing state. Run
+`thegn doctor --fix` to remove those rows after review; it waits for the shared
+database maintenance lock and reports which unchanged rows it removed. Remote
+rows and rows whose Git check fails are kept.
 
 Doctor output is designed to be pasted into an issue: the
 `host_discovery`/`tailnet` probe prints `***redacted***` where your tailnet
@@ -51,10 +69,29 @@ a triager needs and nothing that identifies you. `thegn doctor --full`
 both the text report and `--json`. `thegn doctor bundle` always archives the
 redacted view: the bundle is made for sharing.
 
-The **Provider dev-env cache** section prints host-cache `scope` and
-`require_sigs` (`yes (explicit)` or `yes (nix default)`) beside the signer;
-`doctor --json` carries these as `scope`, `require_sigs`, and
-`require_sigs_explicit`.
+The **Provider dev-env cache** section prints the host-cache signer name,
+closure scope, provider-store/checkpoint sharing scope, and verification state.
+`doctor --json` exposes these as `signer`, `closure_scope`, `sharing_scope`,
+`selected_store`, `host_cache_admission_state`, and `verification`, plus
+`require_sigs` and `require_sigs_explicit`. The `host_cache` setting is
+configuration; `host_cache_effective` reports whether the bridge and provider
+make that cache available. It never prints public or secret key material.
+
+For an effective host cache, the server offers only paths signed by the
+installation key, and the sandbox trusts that public key while leaving Nix's
+`require-sigs` check enabled. Nix checks signatures from its configured trusted
+keys; the installation-signing policy is the host cache's admission boundary,
+not a special Nix rule. Nix also checks downloaded bytes against the NAR hash
+from the signed metadata. This applies to input-addressed paths; content
+addressing provides its own hash check. The signing key covers every
+installation-signed path, and there is no per-worktree closure manifest.
+
+The selected provider store is `/nix/store` and it persists with provider
+checkpoints. Because older checkpoints have no authenticated store trust-scope
+identity, manual checkpoint restore and warm-spare recycling are refused when
+host-cache substitution is configured. This does not establish a per-worktree
+boundary for already shared provider stores; doctor reports the broader
+closure and sharing scopes. See Nix's [`require-sigs` documentation](https://releases.nixos.org/nix/nix-2.32.3/manual/command-ref/conf-file.html#conf-require-sigs).
 
 `thegn doctor` also lists a "Worktree sandbox pins" section: one line per
 pinned worktree as `<path>: <pinned profile> (default <profile>; same|differs)`,
@@ -107,10 +144,10 @@ write-ahead log.
 `thegn doctor` also prints Voice readiness and configuration, including the
 state, language, model, native build, live preview and credential status. Its
 Document preview renderers block reports containment, where `pdftoppm`,
-`pdftotext` and `mmdc` resolve, and whether each would run under `bwrap`. On
-Linux, PDF previews require usable `bwrap`; Mermaid previews are refused as
-uncontained and fall back to source text. Other platforms mark an uncontained
-preview with `(renderer ran uncontained)`. Provider bridge (local artifact)
+`pdftotext` and `mmdc` resolve, and whether each would run under `bwrap`.
+PDF and Mermaid previews require usable `bwrap` on every platform; otherwise
+the renderer is refused and a safe text fallback reports containment as
+unavailable. Provider bridge (local artifact)
 reports whether the bridge is `none`, unreadable or present with its path, size,
 SHA-256 and content-addressed resident path. These checks only read; they do
 not start or install anything.
@@ -123,12 +160,16 @@ For a support archive, run:
 thegn doctor bundle --out /tmp/thegn-bundle.tar.gz
 ```
 
-The command prints a manifest and writes a local gzip archive containing the
-extended doctor report, `config.redacted.toml`, retained crash reports, and
+The command prints a manifest and writes a local, owner-only (mode 0600) gzip
+archive containing the extended doctor report, `config.redacted.toml`, retained crash reports, and
 bounded tails of existing `thegn.log`, `thegn-daemon.log`,
 `thegn-stderr.log`, and `audit.log` files. Secret scalar values in the
 effective config and log text are redacted, including URL userinfo and PEM
-private-key blocks; each log tail is limited to the most recent 500 lines. The
+private-key blocks. In the config, calendar account URLs, usernames and
+command arguments, every `env` value, and the query string of any URL are
+also masked. Each log tail is limited to the most recent 500 lines (read from
+at most the last 1 MiB, with invalid UTF-8 replaced), and the archive is
+created readable by your user only. The
 archive also includes the WARN+ diagnostics ring from the current bundle
 process.
 
@@ -161,6 +202,11 @@ capture: while the compositor owns the alternate screen, stray writes to
 stderr are redirected to `thegn-stderr.log`, with the configured size cap.
 The bundle treats those as separate log sinks.
 
+An unclassified startup failure is also appended to `thegn-stderr.log` in the
+state log directory, even when tracing is disabled. The terminal keeps
+the generic error message and points to that file. Set `THEGN_LOG` to print the
+redacted error chain to stderr as well.
+
 The stdio bridge verbs keep stdout and stderr byte-for-byte clean. To capture
 their traces, set `THEGN_TRACE_FILE` to an absolute path and request a level
 with `THEGN_LOG` or `THEGN_LOG_LEVEL`; the file is append-only, owner-only,
@@ -172,6 +218,15 @@ unopenable paths are ignored.
 `thegn logs tail` replaces terminal control and formatting characters in each
 log line, while `thegn logs tail --json` escapes them, so hostile log messages
 cannot drive your terminal.
+
+`thegn logs tail --run <id>` looks up that process run id in either plain-text
+Brand log file, `thegn.log` or `thegn-daemon.log`, and merges matches by
+timestamp. Run ids are per-process; this lookup does not correlate a client
+session across processes. Without `--run`, `tail` and `count` read `thegn.log`
+only. JSON-formatted file sinks are not parsed by this command. A record that
+spans several lines (a backtrace or pretty-printed error) is kept whole, so
+`--filter` can match its later lines, and an invalid byte from a torn write is
+shown as the U+FFFD replacement character instead of failing the command.
 
 `THEGN_SYNC_WRITER=1`, and the stock renderer selected with
 `THEGN_RENDERER=termwiz`, make terminal writes wait for completion in FIFO
@@ -216,8 +271,9 @@ excluded from the input and writer input latency percentiles.
 
 With `THEGN_PERF` enabled, each runtime rollup also writes a thread census to
 `thegn::perf::rt`: a summary reports thread and runtime-thread counts plus wake
-rates, and up to 12 ranked lines show each thread's id, name, wake and CPU
-rates, current syscall, its file-descriptor target, and wait channel. On Linux,
+rates, and up to 12 ranked lines show each thread's id, name, wake rate, CPU
+rate (user plus system time), current syscall, its file-descriptor target, and
+wait channel. On Linux,
 a background thread reads at most 256 entries from `/proc/self/task`; this
 bounded read burst runs once per rollup. Other platforms log an empty census.
 The rollup also carries `git_spawn_top`, the top source-site, thread, and Git
@@ -259,18 +315,33 @@ behavior. Reserved and unknown IDs are refused before resolving or installing
 an executable. There is no adapter-selection config key or debugger-specific
 feature flag. `setup` installs or verifies the managed BugStalker copy; `path`
 reports a resolved binary; `run` starts a program under it; and `attach` joins a
-running process. The host's typed adapter seam plans launch and attach commands
+running process. `run` hands the program's arguments to BugStalker after `--`,
+so they reach the program even when they look like options; a program name that
+itself starts with `-` is refused (name it `./-name`). `attach` takes a positive
+process id and refuses `0` or a negative pid before resolving BugStalker. The
+host's typed adapter seam plans launch and attach commands
 but does not manage debugger session state.
 
 BugStalker sessions are supported only on Linux x86-64. `setup`, `run`, and
 `attach` refuse on other hosts. `path` still reports the resolved path and tier,
 adds a platform note, and succeeds there. `setup` takes no config and installs
 or verifies the managed copy regardless of an override or `bs` on `PATH`.
+The contained Cargo install currently has no seeded registry cache, and
+`debug setup` has no unsafe-host-install option, so a fresh setup cannot fetch
+BugStalker from crates.io. Install `bs` separately and use `path`, `run`, or
+`attach` to resolve it from PATH instead.
 `path`, `run`, and `attach` use this executable order: the existing
 `[managed_tools.bugstalker].path` override, `PATH`, then the managed BugStalker
-`0.4.6` pin. Run a session in a thegn pane when the program needs that pane's
+`0.4.6` pin. When the override wins, its `args` are passed to `bs` before the
+program (or the attach flags), for example `args = ["--theme", "none"]`. Run a
+session in a thegn pane when the program needs that pane's
 sandbox or placement. The command inherits the invoking process context; it
 does not create a separate remote placement.
+
+If `thegn debug setup` cannot safely run its managed installer because
+containment is unavailable, install the `bs` executable yourself and put it on
+`PATH` or set `[managed_tools.bugstalker].path`; `thegn debug run` and
+`thegn debug attach` can then use that executable directly.
 
 Overrides and PATH binaries are user-trusted executables and run with the
 invoking process's operating-system authority. BugStalker itself is not

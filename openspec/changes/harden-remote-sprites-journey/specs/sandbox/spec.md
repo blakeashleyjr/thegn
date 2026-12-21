@@ -12,6 +12,33 @@ Sprites create API, and a `ready` record after it succeeds.
 - **WHEN** the create call fails
 - **THEN** the `creating` record remains until `env reap` cleans it up
 
+### Requirement: Reconcile unresolved create intents
+
+`env reap --provider sprites` SHALL report a `creating` record whose sprite is
+listed as unresolved and preserve both the sprite and intent, regardless of the
+configured lifetime ceiling. A listed sprite does not prove that the create
+intent owns it. When a complete inventory confirms the sprite is absent and
+the intent is older than the existing one-hour grace period, `--apply` SHALL
+remove only the stale intent, without sending DELETE. Partial or unavailable
+inventory SHALL preserve the intent.
+
+#### Scenario: Listed create remains unresolved
+
+- **WHEN** a complete inventory lists a sprite with a `creating` record
+- **THEN** the report identifies the unresolved create and `--apply` leaves the
+  sprite and intent in place
+
+#### Scenario: Complete inventory confirms a stale create is absent
+
+- **WHEN** a complete inventory omits a `creating` record older than one hour
+- **THEN** `--apply` removes the intent without sending DELETE
+
+#### Scenario: Incomplete inventory cannot resolve an absent create
+
+- **WHEN** inventory is partial or unavailable and does not list a sprite with
+  a `creating` record
+- **THEN** `--apply` preserves the intent
+
 ### Requirement: Proof before delete
 
 thegn MUST delete a sprite only when this host's ledger recorded it. A sprite
@@ -22,6 +49,26 @@ recorded by this host" and never deleted by thegn.
 
 - **WHEN** `env reap --provider sprites --apply` or `env down --all` meets a sprite with no record
 - **THEN** it is skipped and counted, not destroyed
+
+### Requirement: Disown a sprite during handover
+
+`thegn env disown <name>` SHALL remove this controller's ownership of a Sprites
+ledger record without calling the Sprites API. It SHALL retain a non-owning
+handover marker so `env reap` omits that name, while continuing to report other
+unrecorded inventory. It SHALL refuse an unknown name and leave records
+belonging to another provider or controller untouched. A disowned sprite SHALL
+never be deleted by this controller's reaper.
+
+#### Scenario: Disown a recorded sprite
+
+- **WHEN** the current controller disowns a sprite in its ledger
+- **THEN** the record no longer proves ownership, `env reap` omits the sprite,
+  and the sprite itself is unchanged
+
+#### Scenario: Unknown sprite name
+
+- **WHEN** the current controller disowns a name with no ledger record
+- **THEN** the command refuses and changes nothing
 
 ### Requirement: Headless hold with ceiling
 

@@ -34,7 +34,7 @@ pub(super) async fn ci_runs(
     headers: RequestAuth,
     Query(query): Query<CiRunsQuery>,
 ) -> Response {
-    if let Err(response) = authed_target(&state, &headers, Verb::CiRuns, &query.worktree) {
+    if let Err(response) = authed_target(&state, &headers, Verb::CiRuns, &query.worktree).await {
         return response;
     }
     match state
@@ -52,7 +52,7 @@ pub(super) async fn ci_logs(
     headers: RequestAuth,
     Query(query): Query<CiLogsQuery>,
 ) -> Response {
-    if let Err(response) = authed_target(&state, &headers, Verb::CiLogs, &query.worktree) {
+    if let Err(response) = authed_target(&state, &headers, Verb::CiLogs, &query.worktree).await {
         return response;
     }
     if query.run.is_empty() || query.job.is_empty() {
@@ -63,6 +63,48 @@ pub(super) async fn ci_logs(
         .ci_logs(&query.worktree, &query.run, &query.job, query.tail_lines)
         .await
     {
+        Ok(reply) => axum::Json(reply).into_response(),
+        Err(error) => error.into_response(),
+    }
+}
+
+pub(super) async fn ci_rerun(
+    State(state): State<ControlState>,
+    headers: RequestAuth,
+    axum::Json(body): axum::Json<super::CiRerunReq>,
+) -> Response {
+    if let Err(response) = authed_target(&state, &headers, Verb::CiRerun, &body.worktree).await {
+        return response;
+    }
+    match state.api.ci_rerun(body).await {
+        Ok(reply) => axum::Json(reply).into_response(),
+        Err(error) => error.into_response(),
+    }
+}
+
+pub(super) async fn ci_cancel(
+    State(state): State<ControlState>,
+    headers: RequestAuth,
+    axum::Json(body): axum::Json<super::CiCancelReq>,
+) -> Response {
+    if let Err(response) = authed_target(&state, &headers, Verb::CiCancel, &body.worktree).await {
+        return response;
+    }
+    match state.api.ci_cancel(body).await {
+        Ok(reply) => axum::Json(reply).into_response(),
+        Err(error) => error.into_response(),
+    }
+}
+
+pub(super) async fn ci_trigger(
+    State(state): State<ControlState>,
+    headers: RequestAuth,
+    axum::Json(body): axum::Json<super::CiTriggerReq>,
+) -> Response {
+    if let Err(response) = authed_target(&state, &headers, Verb::CiTrigger, &body.worktree).await {
+        return response;
+    }
+    match state.api.ci_trigger(body).await {
         Ok(reply) => axum::Json(reply).into_response(),
         Err(error) => error.into_response(),
     }

@@ -465,7 +465,7 @@ pub struct PluginSpec {
     /// `exec` / `admin`). Write, Git, and Exec are independent; Admin implies
     /// all of them. Plugin `merge.add` is currently refused because the daemon
     /// cannot bind the plugin session to its canonical worktree and branch.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_plugin_scopes")]
     pub scopes: Vec<crate::control::Scope>,
     #[serde(default)]
     pub mode: PluginMode,
@@ -489,6 +489,25 @@ pub enum NativeTrust {
     Ungated,
     Trusted,
     Refused { gated_by: Vec<String> },
+}
+
+/// A manifest is user-authored, so a scope it names that this build does not
+/// know is an error, not a silently empty grant. (On the wire `Scope` decodes
+/// an unknown value to `Scope::Unknown`, which grants nothing; that tolerance
+/// is for a newer daemon's reply, not for a typo in a plugin's `scopes`.)
+fn deserialize_plugin_scopes<'de, D>(
+    deserializer: D,
+) -> Result<Vec<crate::control::Scope>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let scopes = Vec::<crate::control::Scope>::deserialize(deserializer)?;
+    if scopes.contains(&crate::control::Scope::Unknown) {
+        return Err(serde::de::Error::custom(
+            "unknown scope (expected read, write, git, merge_add, exec or admin)",
+        ));
+    }
+    Ok(scopes)
 }
 
 impl PluginSpec {
@@ -614,6 +633,8 @@ impl Display for PluginApiError {
     }
 }
 
+impl std::error::Error for PluginApiError {}
+
 /// A negotiated load session: the host's answer to the manifest.
 #[derive(Debug, Clone, Default)]
 pub struct NegotiatedManifest {
@@ -707,6 +728,17 @@ impl HostContract {
         &self,
         manifest: &PluginManifest,
     ) -> Result<NegotiatedManifest, PluginApiError> {
+        self.negotiate_in_mode(manifest, None)
+    }
+
+    /// Mode and cadence are checked before the duplicate checks, so a
+    /// contribution refused for its mode or cadence never claims an id,
+    /// surface, or the issue-provider slot from a later valid one.
+    fn negotiate_in_mode(
+        &self,
+        manifest: &PluginManifest,
+        mode: Option<PluginMode>,
+    ) -> Result<NegotiatedManifest, PluginApiError> {
         validate_manifest_bounds(manifest)?;
         if manifest.api.major != self.api_version.major
             || manifest.api.minor > self.api_version.minor
@@ -775,6 +807,10 @@ impl HostContract {
                     "extension point {} requires a surface",
                     contrib.extension_point.wire_name()
                 ))
+            } else if let Some(reason) = mode.and_then(|mode| {
+                support.and_then(|row| mode_or_cadence_rejection(row, contrib, mode))
+            }) {
+                Some(reason)
             } else if accepted_ids.contains(contrib.id.as_str()) {
                 Some(format!("duplicate contribution id {}", contrib.id.as_str()))
             } else if let Some(surface) = &contrib.surface
@@ -817,7 +853,7 @@ impl HostContract {
     /// Negotiate a runnable plugin spec, adding mode and cadence checks that
     /// cannot be decided from a manifest alone.
     pub fn negotiate_spec(&self, spec: &PluginSpec) -> Result<NegotiatedManifest, PluginApiError> {
-        let mut neg = self.negotiate(&spec.manifest)?;
+        let mut neg = self.negotiate_in_mode(&spec.manifest, Some(spec.mode))?;
         // Runtime `register` must match an accepted declaration. Repeating an
         // identical registration is idempotent; registrations cannot add new
         // contributions after startup.
@@ -826,37 +862,6 @@ impl HostContract {
                 row.state == SupportState::Wired && row.modes.contains(&spec.mode)
             })
         });
-        let accepted = std::mem::take(&mut neg.accepted_contributions);
-        for contribution in accepted {
-            let rejection = self.support_for(&contribution.extension_point).and_then(|row| {
-                if !row.modes.contains(&spec.mode) {
-                    Some(format!(
-                        "extension point {} does not support mode {}; supported modes: {}",
-                        contribution.extension_point.wire_name(),
-                        spec.mode.wire_name(),
-                        row.mode_names().join(",")
-                    ))
-                } else if !row.cadences.contains(&contribution.cadence.kind()) {
-                    Some(format!(
-                        "extension point {} does not support cadence {}; supported cadences: {}",
-                        contribution.extension_point.wire_name(),
-                        contribution.cadence.kind().as_str(),
-                        row.cadence_names().join(",")
-                    ))
-                } else {
-                    None
-                }
-            });
-            if let Some(reason) = rejection {
-                neg.unsupported_contributions.push(contribution.clone());
-                neg.rejected_contributions.push(ContributionRejection {
-                    contribution,
-                    reason,
-                });
-            } else {
-                neg.accepted_contributions.push(contribution);
-            }
-        }
         let background = Capability::new("background", "sync");
         if spec.background
             && spec.mode == PluginMode::Resident
@@ -866,6 +871,30 @@ impl HostContract {
             neg.granted.insert(background);
         }
         Ok(neg)
+    }
+}
+
+fn mode_or_cadence_rejection(
+    row: &ExtensionPointSupport,
+    contribution: &Contribution,
+    mode: PluginMode,
+) -> Option<String> {
+    if !row.modes.contains(&mode) {
+        Some(format!(
+            "extension point {} does not support mode {}; supported modes: {}",
+            contribution.extension_point.wire_name(),
+            mode.wire_name(),
+            row.mode_names().join(",")
+        ))
+    } else if !row.cadences.contains(&contribution.cadence.kind()) {
+        Some(format!(
+            "extension point {} does not support cadence {}; supported cadences: {}",
+            contribution.extension_point.wire_name(),
+            contribution.cadence.kind().as_str(),
+            row.cadence_names().join(",")
+        ))
+    } else {
+        None
     }
 }
 
@@ -1123,18 +1152,28 @@ impl IoRequest {
     }
 }
 
-fn host_from_url(url: &str) -> &str {
+/// Derive the `network:` capability target from a URL: the authority's host,
+/// without scheme, userinfo, port, path, query or fragment, lowercased so it
+/// compares against a declared `network:<host>` case-insensitively. IPv6
+/// literals keep their brackets (`[::1]`) and are never split on their colons.
+fn host_from_url(url: &str) -> String {
     let after_scheme = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
-    after_scheme
+    let authority = after_scheme
         .split(['/', '?', '#'])
         .next()
-        .unwrap_or(after_scheme)
-        .split('@')
-        .next_back()
-        .unwrap_or(after_scheme)
-        .split(':')
-        .next()
-        .unwrap_or(after_scheme)
+        .unwrap_or(after_scheme);
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, host)| host)
+        .unwrap_or(authority);
+    let host = match host_port.strip_prefix('[') {
+        Some(rest) => match rest.split_once(']') {
+            Some((literal, _port)) => &host_port[..literal.len() + 2],
+            None => host_port,
+        },
+        None => host_port.split(':').next().unwrap_or(host_port),
+    };
+    host.to_ascii_lowercase()
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
@@ -1289,6 +1328,13 @@ impl PluginRuntime {
         &self.subscriptions
     }
 
+    /// Forget every event subscription. Subscriptions belong to the process
+    /// that sent them, so the host clears them when a respawned process takes
+    /// over; the new process subscribes again for itself.
+    pub fn clear_subscriptions(&mut self) {
+        self.subscriptions.clear();
+    }
+
     /// Authorize an application view without mixing its widget tree into the
     /// statusbar View cache. The host retains the last validated app frame.
     pub fn authorize_app_update(
@@ -1339,6 +1385,40 @@ impl PluginRuntime {
         self.audit(plugin, cap, "rowfield.update")
     }
 
+    /// The capability a statusbar-style `update` / `invalidate` is audited
+    /// against. App and row-field surfaces have their own authorization paths
+    /// and never render from the View cache, so they are rejected before
+    /// checking grants for the fallback `surface:unknown` capability.
+    fn view_surface_capability(&self, surface: &SurfaceId) -> Capability {
+        self.surface_caps
+            .get(surface)
+            .filter(|c| !matches!(c.as_str(), "surface:app" | "surface:rowfield"))
+            .cloned()
+            .unwrap_or_else(|| Capability::new("surface", "unknown"))
+    }
+
+    fn deny_view_operation(&mut self, plugin: PluginId, operation: &str) -> PluginApiError {
+        let capability = Capability::new("surface", "unknown");
+        self.push_audit(
+            plugin,
+            capability.clone(),
+            operation,
+            AuditDecision::Denied,
+            None,
+        );
+        PluginApiError::CapabilityDenied {
+            capability,
+            operation: operation.to_string(),
+        }
+    }
+
+    fn is_app_or_row_field_surface(&self, surface: &SurfaceId) -> bool {
+        matches!(
+            self.surface_caps.get(surface).map(Capability::as_str),
+            Some("surface:app" | "surface:rowfield")
+        )
+    }
+
     pub fn update(
         &mut self,
         plugin: PluginId,
@@ -1353,11 +1433,10 @@ impl PluginRuntime {
                 MAX_PLUGIN_IDENTIFIER_BYTES,
             ));
         }
-        let cap = self
-            .surface_caps
-            .get(&surface)
-            .cloned()
-            .unwrap_or_else(|| Capability::new("surface", "unknown"));
+        if self.is_app_or_row_field_surface(&surface) {
+            return Err(self.deny_view_operation(plugin, "update"));
+        }
+        let cap = self.view_surface_capability(&surface);
         self.audit(plugin, cap, "update")?;
         let (rows, spans, text_bytes) = view_footprint(&view);
         if rows > MAX_VIEW_ROWS {
@@ -1410,11 +1489,10 @@ impl PluginRuntime {
         plugin: PluginId,
         surface: SurfaceId,
     ) -> Result<(), PluginApiError> {
-        let cap = self
-            .surface_caps
-            .get(&surface)
-            .cloned()
-            .unwrap_or_else(|| Capability::new("surface", "unknown"));
+        if self.is_app_or_row_field_surface(&surface) {
+            return Err(self.deny_view_operation(plugin, "invalidate"));
+        }
+        let cap = self.view_surface_capability(&surface);
         self.audit(plugin, cap, "invalidate")?;
         self.views.invalidate(&surface);
         Ok(())
@@ -2094,9 +2172,16 @@ impl SurfaceCache {
     pub fn degrade(&mut self, surface: &SurfaceId, _reason: DegradeReason) -> CachedView {
         let view = if let Some((v, _)) = self.surfaces.get(surface) {
             let mut degraded_view = v.clone();
-            degraded_view
-                .spans
-                .push(Span::styled(" ⚠", StyleRole::Warning));
+            let marker = Span::styled(" ⚠", StyleRole::Warning);
+            // Preserve the v0.2 compatibility row as well as the effective
+            // content of a multi-row view.
+            match degraded_view.rows.last_mut() {
+                Some(row) => {
+                    row.push(marker.clone());
+                    degraded_view.spans.push(marker);
+                }
+                None => degraded_view.spans.push(marker),
+            }
             degraded_view
         } else {
             View::line([Span::styled("⚠", StyleRole::Warning)])
@@ -2351,6 +2436,12 @@ pub struct HostVerbSupport {
     pub owner: &'static str,
 }
 
+impl HostVerbSupport {
+    pub fn mode_names(&self) -> Vec<&'static str> {
+        self.modes.iter().map(|mode| mode.wire_name()).collect()
+    }
+}
+
 const BOTH_MODES: &[PluginMode] = &[PluginMode::OneShot, PluginMode::Resident];
 const RESIDENT_MODE: &[PluginMode] = &[PluginMode::Resident];
 const ON_DEMAND_INTERVAL: &[CadenceKind] = &[CadenceKind::OnDemand, CadenceKind::Interval];
@@ -2551,7 +2642,7 @@ pub static HOST_VERB_SUPPORT: &[HostVerbSupport] = &[
         verb: HostVerb::Subscribe,
         since: ApiVersion::new(0, 1, 0),
         state: SupportState::Wired,
-        authority: "none",
+        authority: "accepted WorktreeField contribution with valid caps",
         modes: RESIDENT_MODE,
         owner: "event bridge",
     },
@@ -2575,8 +2666,8 @@ pub static HOST_VERB_SUPPORT: &[HostVerbSupport] = &[
         verb: HostVerb::Io,
         since: ApiVersion::new(0, 1, 0),
         state: SupportState::Reserved,
-        authority: "declared scheme:target capability",
-        modes: BOTH_MODES,
+        authority: "none",
+        modes: &[],
         owner: "THE-162 (no bounded I/O implementation)",
     },
     HostVerbSupport {
@@ -2616,7 +2707,7 @@ pub static HOST_VERB_SUPPORT: &[HostVerbSupport] = &[
         since: ApiVersion::new(0, 2, 0),
         state: SupportState::Reserved,
         authority: "none",
-        modes: RESIDENT_MODE,
+        modes: &[],
         owner: "THE-162 (the host seeds no host values)",
     },
     HostVerbSupport {
@@ -2649,6 +2740,21 @@ pub enum RpcErrorCode {
     Other,
 }
 
+impl std::fmt::Display for RpcErrorCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Unsupported => "unsupported",
+            Self::NotFound => "not_found",
+            Self::Denied => "denied",
+            Self::Auth => "auth",
+            Self::RateLimited => "rate_limited",
+            Self::Timeout => "timeout",
+            Self::Invalid => "invalid",
+            Self::Other => "other",
+        })
+    }
+}
+
 impl RpcErrorCode {
     /// The seam classification of this code.
     pub fn class(self) -> crate::seam::ErrorClass {
@@ -2672,6 +2778,14 @@ pub struct RpcError {
     pub data: serde_json::Value,
 }
 
+impl std::fmt::Display for RpcError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for RpcError {}
+
 impl RpcError {
     pub fn new(code: RpcErrorCode, message: impl Into<String>) -> Self {
         RpcError {
@@ -2687,10 +2801,24 @@ impl RpcError {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct RpcResponse {
     pub id: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    // A present `"result": null` decodes as `Some(Value::Null)` (a successful
+    // reply whose value is null), distinct from an absent `result`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_value"
+    )]
     pub result: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<RpcError>,
+}
+
+/// Serde's `Option` treats a present JSON `null` as `None`; a JSON-RPC result of
+/// `null` is still a result, so a present member always decodes to `Some`.
+fn deserialize_present_value<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<serde_json::Value>, D::Error> {
+    serde_json::Value::deserialize(deserializer).map(Some)
 }
 
 impl RpcResponse {
@@ -2723,8 +2851,36 @@ pub enum Frame {
 
 impl Frame {
     /// Decode one NDJSON line.
+    ///
+    /// A response must carry exactly one of `result` / `error` (a present
+    /// `"result": null` counts as a result; `"error": null` is rejected).
+    /// Unknown members are ignored by this helper; the host's wire decoder is
+    /// stricter. Duplicate known members are rejected by Serde.
     pub fn parse_line(line: &str) -> Result<Frame, serde_json::Error> {
-        serde_json::from_str(line)
+        use serde::de::Error as _;
+        let mut deserializer = serde_json::Deserializer::from_str(line);
+        let frame = Frame::deserialize(&mut deserializer)?;
+        deserializer.end()?;
+        let value: serde_json::Value = serde_json::from_str(line)?;
+        if let Frame::Response(mut response) = frame {
+            let has_result = value.get("result").is_some();
+            let has_error = value.get("error").is_some();
+            if has_result == has_error {
+                return Err(serde_json::Error::custom(
+                    "response must carry exactly one of `result` or `error`",
+                ));
+            }
+            if has_result && response.result.is_none() {
+                response.result = Some(serde_json::Value::Null);
+            }
+            if has_error && response.error.is_none() {
+                return Err(serde_json::Error::custom(
+                    "response `error` must not be null",
+                ));
+            }
+            return Ok(Frame::Response(response));
+        }
+        Ok(frame)
     }
 }
 
@@ -2966,6 +3122,26 @@ mod wire_tests {
     }
 
     #[test]
+    fn response_line_requires_exactly_one_of_result_or_error() {
+        for line in [
+            r#"{"id":1}"#,
+            r#"{"id":1,"result":1,"error":{"code":"unsupported","message":"x"}}"#,
+            r#"{"id":1,"result":null,"error":{"code":"unsupported","message":"x"}}"#,
+            r#"{"id":1,"error":null}"#,
+            r#"{"id":1,"id":2,"result":true}"#,
+            r#"{"id":2,"result":1,"result":true}"#,
+        ] {
+            assert!(Frame::parse_line(line).is_err(), "{line} must be rejected");
+        }
+        let null_result = Frame::parse_line(r#"{"id":2,"result":null}"#).unwrap();
+        assert!(matches!(
+            null_result,
+            Frame::Response(ref r)
+                if r.id == 2 && r.result == Some(serde_json::Value::Null) && r.error.is_none()
+        ));
+    }
+
+    #[test]
     fn legacy_message_line_decodes() {
         let f = Frame::parse_line(r#"{"method":"manifest"}"#).unwrap();
         match f {
@@ -2997,10 +3173,31 @@ mod wire_tests {
         );
         let back = Frame::parse_line(&j).unwrap();
         assert_eq!(back, Frame::Response(err));
+        let null_ok = RpcResponse::ok(2, serde_json::Value::Null);
+        let j = serde_json::to_string(&null_ok).unwrap();
+        assert_eq!(j, r#"{"id":2,"result":null}"#);
+        assert_eq!(Frame::parse_line(&j).unwrap(), Frame::Response(null_ok));
         let msg = RpcMessage::request(3, HostVerb::HostCall, serde_json::json!({"cap": "me"}));
         let j = serde_json::to_string(&msg).unwrap();
         assert!(j.contains(r#""method":"host.call""#));
         assert_eq!(Frame::parse_line(&j).unwrap(), Frame::Message(msg));
+    }
+
+    #[test]
+    fn null_result_response_round_trips_as_a_result() {
+        // `RpcResponse::ok(id, Null)` (e.g. a successful verb with no value)
+        // serializes as `"result":null`; decoding it must keep the result arm
+        // instead of producing a reply with neither result nor error.
+        let ok = RpcResponse::ok(4, serde_json::Value::Null);
+        let j = serde_json::to_string(&ok).unwrap();
+        assert_eq!(j, r#"{"id":4,"result":null}"#);
+        let back: RpcResponse = serde_json::from_str(&j).unwrap();
+        assert_eq!(back, ok);
+        assert_eq!(Frame::parse_line(&j).unwrap(), Frame::Response(ok));
+        // An absent result stays absent.
+        let err: RpcResponse =
+            serde_json::from_str(r#"{"id":5,"error":{"code":"other","message":"x"}}"#).unwrap();
+        assert_eq!(err.result, None);
     }
 
     #[test]
@@ -3145,6 +3342,23 @@ command = ["true"]
     }
 
     #[test]
+    fn a_plugin_manifest_with_an_unknown_scope_is_refused_not_emptied() {
+        let error = toml::from_str::<PluginSpec>(
+            r#"
+id = "p"
+name = "P"
+version = "1"
+api = "0.2.0"
+command = ["p"]
+scopes = ["read", "wirte"]
+"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("unknown scope"), "{error}");
+    }
+
+    #[test]
     fn plugin_spec_scopes_use_the_token_lattice() {
         let spec: PluginSpec = toml::from_str(
             r#"
@@ -3268,6 +3482,7 @@ timeout_secs = 5
         assert!(set.contains(&"sessions.list"));
         assert!(set.contains(&"git.commit"));
         assert!(set.contains(&"tools.run"));
+        assert!(!set.contains(&"workers.approve"));
         assert!(
             !set.contains(&"merge.add"),
             "merge.add is denied to plugins"
@@ -4186,6 +4401,49 @@ timeout_secs = 5
         assert_eq!(cache.view(&surface), Some(&original));
     }
 
+    #[test]
+    fn degrading_a_multi_row_view_marks_its_effective_rows() {
+        // `rows` is the effective content of a multi-row view; a marker added
+        // only to `spans` would be invisible to the renderer.
+        let mut cache = SurfaceCache::default();
+        let surface = SurfaceId::new("panel");
+        let original = View::multi([
+            vec![Span::styled("one", StyleRole::Default)],
+            vec![Span::styled("two", StyleRole::Default)],
+        ]);
+        cache.update(surface.clone(), original.clone());
+        let degraded = cache.degrade(&surface, DegradeReason::Crash);
+        assert!(degraded.degraded);
+        assert_eq!(degraded.text_content(), "one\ntwo ⚠");
+        let rows = degraded.view.effective_rows();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            degraded
+                .view
+                .spans
+                .iter()
+                .map(|span| span.text.as_str())
+                .collect::<String>(),
+            "one ⚠"
+        );
+        assert_eq!(
+            degraded.view.spans.last().map(|span| span.role),
+            Some(StyleRole::Warning)
+        );
+        assert_eq!(
+            rows[1]
+                .iter()
+                .map(|span| span.text.as_str())
+                .collect::<String>(),
+            "two ⚠"
+        );
+        assert_eq!(
+            rows[1].last().map(|span| span.role),
+            Some(StyleRole::Warning)
+        );
+        assert_eq!(cache.view(&surface), Some(&original));
+    }
+
     fn current_host_contract() -> HostContract {
         HostContract::new(API_VERSION)
             .with_extension_support(HOST_EXTENSION_SUPPORT.iter().cloned())
@@ -4230,6 +4488,41 @@ timeout_secs = 5
             background: false,
             trusted_native: false,
         }
+    }
+
+    #[test]
+    fn cadence_rejected_contribution_does_not_claim_the_issue_provider_slot() {
+        // The first IssueProvider asks for an unsupported cadence; the second is
+        // valid. Rejecting the first must not leave the second refused as a
+        // duplicate of a provider that was never accepted.
+        let host = current_host_contract();
+        let mut spec = support_spec(
+            ExtensionPoint::IssueProvider,
+            vec![Capability::new("surface", "provider")],
+            PluginMode::Resident,
+        );
+        spec.manifest.contributions[0].cadence = CadenceHint::Interval { millis: 1000 };
+        let mut valid = spec.manifest.contributions[0].clone();
+        valid.id = ContributionId::new("support-test.valid");
+        valid.surface = Some(SurfaceId::new("support-test.valid-surface"));
+        valid.cadence = CadenceHint::OnDemand;
+        spec.manifest.contributions.push(valid);
+
+        let negotiated = host.negotiate_spec(&spec).unwrap();
+        let accepted: Vec<_> = negotiated
+            .accepted_contributions
+            .iter()
+            .map(|contribution| contribution.id.as_str())
+            .collect();
+        assert_eq!(accepted, ["support-test.valid"]);
+        assert_eq!(negotiated.rejected_contributions.len(), 1);
+        assert!(
+            negotiated.rejected_contributions[0]
+                .reason
+                .contains("does not support cadence interval"),
+            "{:?}",
+            negotiated.rejected_contributions
+        );
     }
 
     #[test]
@@ -4429,6 +4722,82 @@ timeout_secs = 5
     }
 
     #[test]
+    fn io_capability_parsing_handles_ipv6_literals_and_host_case() {
+        for (url, host) in [
+            ("http://[::1]:8080/", "[::1]"),
+            ("http://[::1]/", "[::1]"),
+            ("https://user@[2001:DB8::1]:443/x", "[2001:db8::1]"),
+            ("http://API.Example.com/", "api.example.com"),
+            ("https://User@API.Example.COM:8443/v1", "api.example.com"),
+        ] {
+            assert_eq!(host_from_url(url), host);
+            assert_eq!(
+                IoRequest::network("GET", url).required_capability(),
+                Capability::new("network", host)
+            );
+        }
+    }
+
+    #[test]
+    fn statusbar_update_and_invalidate_refuse_app_and_rowfield_surfaces() {
+        for (point, kind) in [
+            (ExtensionPoint::AppTab, "app"),
+            (ExtensionPoint::WorktreeField, "rowfield"),
+        ] {
+            let plugin = PluginId::new("view-kind-test");
+            let is_row_field = point == ExtensionPoint::WorktreeField;
+            let mut spec = support_spec(
+                point,
+                vec![
+                    Capability::new("surface", kind),
+                    Capability::new("surface", "unknown"),
+                ],
+                PluginMode::Resident,
+            );
+            if is_row_field {
+                spec.manifest.contributions[0].caps = serde_json::json!({"field": "ci"});
+            }
+            let negotiated = current_host_contract()
+                .with_grants([Capability::new("surface", "unknown")])
+                .negotiate_spec(&spec)
+                .unwrap();
+            assert!(
+                negotiated
+                    .granted
+                    .contains(&Capability::new("surface", "unknown"))
+            );
+            let surface = spec.manifest.contributions[0].surface.clone().unwrap();
+            let mut runtime = PluginRuntime::new(negotiated);
+
+            assert!(matches!(
+                runtime.update(
+                    plugin.clone(),
+                    surface.clone(),
+                    View::line([Span::styled("x", StyleRole::Accent)])
+                ),
+                Err(PluginApiError::CapabilityDenied { .. })
+            ));
+            let audit = runtime.audit_log().last().unwrap();
+            assert_eq!(audit.operation, "update");
+            assert_eq!(audit.decision, AuditDecision::Denied);
+            assert_eq!(audit.capability, Capability::new("surface", "unknown"));
+            assert!(runtime.view(&surface).is_none());
+            assert_eq!(runtime.view_bytes, 0);
+
+            assert!(matches!(
+                runtime.invalidate(plugin.clone(), surface.clone()),
+                Err(PluginApiError::CapabilityDenied { .. })
+            ));
+            let audit = runtime.audit_log().last().unwrap();
+            assert_eq!(audit.operation, "invalidate");
+            assert_eq!(audit.decision, AuditDecision::Denied);
+            assert_eq!(audit.capability, Capability::new("surface", "unknown"));
+            assert!(runtime.view(&surface).is_none());
+            assert_eq!(runtime.view_bytes, 0);
+        }
+    }
+
+    #[test]
     fn authorize_app_update_audits_app_capability_and_checks_surface_quota() {
         let plugin = PluginId::new("app-update-test");
         let spec = support_spec(
@@ -4540,6 +4909,8 @@ timeout_secs = 5
             .expect("io has a host support row");
 
         assert_eq!(row.state, SupportState::Reserved);
+        assert_eq!(row.authority, "none");
+        assert!(row.modes.is_empty());
         assert!(row.owner.contains("THE-162"));
     }
 
@@ -4553,7 +4924,24 @@ timeout_secs = 5
             .expect("host.value has a host support row");
 
         assert_eq!(row.state, SupportState::Reserved);
+        assert_eq!(row.authority, "none");
+        assert!(row.modes.is_empty());
         assert!(row.owner.contains("THE-162"));
+    }
+
+    #[test]
+    fn subscribe_authority_requires_an_accepted_worktree_field() {
+        let row = HOST_VERB_SUPPORT
+            .iter()
+            .find(|row| row.verb == HostVerb::Subscribe)
+            .expect("subscribe has a host support row");
+
+        assert_eq!(row.state, SupportState::Wired);
+        assert_eq!(
+            row.authority,
+            "accepted WorktreeField contribution with valid caps"
+        );
+        assert_eq!(row.modes, RESIDENT_MODE);
     }
 
     #[test]

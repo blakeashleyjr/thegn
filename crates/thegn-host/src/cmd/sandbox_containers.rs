@@ -95,17 +95,52 @@ pub fn list(json: bool, stats: bool) -> Result<()> {
 /// Control an owned container. The ownership claim happens before the
 /// confirmation or any runtime command, so a foreign name is a hard error.
 pub fn ctl(op: Control, name: &str, yes: bool) -> Result<()> {
-    let plans = control_plan(op, name)?;
-    if !yes && !super::confirm(&format!("{} {}?", op.core().label(), name)) {
-        thegn_core::outln!("aborted");
-        return Ok(());
+    ctl_with(
+        op,
+        name,
+        yes,
+        std::io::IsTerminal::is_terminal(&std::io::stdin()),
+        || control_plan(op, name),
+        super::confirm,
+        |argv| run_argv(argv, CONTROL_TIMEOUT, 0),
+    )
+}
+
+fn ctl_with(
+    op: Control,
+    name: &str,
+    yes: bool,
+    has_tty: bool,
+    plan: impl FnOnce() -> Result<Vec<(Backend, Vec<String>)>>,
+    confirm: impl FnOnce(&str) -> bool,
+    execute: impl FnMut(&[String]) -> CommandResult,
+) -> Result<()> {
+    if !yes {
+        require_confirmation_tty(has_tty)?;
+        if !confirm(&format!("{} {}?", op.core().label(), name)) {
+            thegn_core::outln!("aborted");
+            return Ok(());
+        }
     }
+    let plans = plan()?;
     execute_plans(
         plans,
         &format!("could not {} {name}", op.core().label()),
-        |argv| run_argv(argv, CONTROL_TIMEOUT, 0),
+        execute,
     )?;
     thegn_core::outln!("{} {}", op.core().label(), name);
+    Ok(())
+}
+
+/// Without a TTY the prompt would read EOF as "no" and exit 0 having done
+/// nothing, so a script that forgot `--yes` would never learn its stop or
+/// restart was skipped. Refuse instead, like `sandbox prune`.
+fn require_confirmation_tty(has_tty: bool) -> Result<()> {
+    if !has_tty {
+        return Err(crate::public_refusal(
+            "refusing to control a container without a TTY — pass --yes to confirm",
+        ));
+    }
     Ok(())
 }
 
@@ -373,6 +408,47 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("foreign container"));
+    }
+
+    #[test]
+    fn ctl_without_yes_or_tty_is_an_error_not_a_silent_abort() {
+        let error = require_confirmation_tty(false).unwrap_err().to_string();
+        assert!(error.contains("pass --yes"), "{error}");
+        assert!(require_confirmation_tty(true).is_ok());
+    }
+
+    #[test]
+    fn ctl_without_yes_on_non_tty_renders_hint_without_running_runtime() {
+        let mut planned = false;
+        let mut invoked = false;
+        let error = ctl_with(
+            Control::Stop,
+            "thegn-wt",
+            false,
+            false,
+            || {
+                planned = true;
+                Ok(vec![(
+                    Backend::Podman,
+                    vec!["fake-runtime".into(), "stop".into()],
+                )])
+            },
+            |_| panic!("non-TTY refusal must happen before prompting"),
+            |_| {
+                invoked = true;
+                CommandResult {
+                    success: true,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    message: String::new(),
+                }
+            },
+        )
+        .unwrap_err();
+        let rendered = crate::user_error_message(&error);
+        assert!(rendered.contains("pass --yes"), "{rendered}");
+        assert!(!planned);
+        assert!(!invoked);
     }
 
     #[test]

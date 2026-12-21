@@ -61,10 +61,17 @@ fn attention_edge_memo() -> &'static Mutex<AttentionEdgeState> {
 /// Return only live attention rows that represent a newly raised or changed
 /// hand. The first snapshot establishes a baseline, and vanished sessions are
 /// removed so a later re-raise is an edge again.
+///
+/// `None` is a failed read: it says nothing about which hands are up, so it
+/// neither seeds nor clears the baseline (treating it as "no hands" would
+/// re-announce every live hand on the next successful read).
 fn attention_edges(
     state: &mut AttentionEdgeState,
-    rows: &[thegn_core::osc_attention::SessionAttention],
+    rows: Option<&[thegn_core::osc_attention::SessionAttention]>,
 ) -> Vec<thegn_core::osc_attention::SessionAttention> {
+    let Some(rows) = rows else {
+        return Vec::new();
+    };
     let current: HashMap<String, i64> = rows
         .iter()
         .map(|row| (row.session.clone(), row.since))
@@ -83,8 +90,30 @@ fn attention_edges(
     edges
 }
 
-fn observe_attention_edges(rows: &[thegn_core::osc_attention::SessionAttention]) {
-    let edges = attention_edges(&mut attention_edge_memo().lock().unwrap(), rows);
+fn read_attention_snapshot(
+    db: &thegn_core::db::Db,
+    state: &mut AttentionEdgeState,
+) -> (
+    Vec<thegn_core::osc_attention::SessionAttention>,
+    Vec<thegn_core::osc_attention::SessionAttention>,
+) {
+    match db.list_session_attention() {
+        Ok(rows) => {
+            let edges = attention_edges(state, Some(&rows));
+            (rows, edges)
+        }
+        Err(error) => {
+            tracing::debug!(
+                target: "thegn::attention",
+                %error,
+                "raised-hand lookup failed; edge baseline kept"
+            );
+            (Vec::new(), attention_edges(state, None))
+        }
+    }
+}
+
+fn route_attention_edges(edges: Vec<thegn_core::osc_attention::SessionAttention>) {
     let Some(notify) = crate::notify::global() else {
         return;
     };
@@ -96,14 +125,30 @@ fn observe_attention_edges(rows: &[thegn_core::osc_attention::SessionAttention])
         };
         // This is live state, not an inbox event: route transient channels only
         // and never insert a duplicate notification row.
+        let kind = if is_turn_end_message(&message) {
+            NotificationKind::AgentDone
+        } else {
+            NotificationKind::AgentAttention
+        };
         crate::notify::route(
             &notify,
-            NotificationKind::AgentAttention.as_str(),
+            kind.as_str(),
             &row.session,
             &message,
             &row.worktree_path,
         );
     }
+}
+
+/// The agent's ordinary turn-end notification is phrased like a request, but
+/// it means the agent is idle and ready for another prompt. Explicit permission
+/// and question wording remains a live input request.
+fn is_turn_end_message(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    message.contains("claude is waiting for your input")
+        && !message.contains("permission")
+        && !message.contains("approve")
+        && !message.contains("question")
 }
 
 /// CI config + worktree locations the scorer needs to check a cached run's provider context.
@@ -121,6 +166,36 @@ struct CachedCiSignals {
     running: bool,
     episode: attention::Episode,
     since: Option<i64>,
+}
+
+/// The repo root for a row's repo/branch CI key, without re-deriving it per
+/// row: a local checkout (it has a `.git` entry) of registry repo `repo`
+/// shares that repo's main worktree, resolved once per repo through `roots`.
+/// Rows with no local checkout (remote, missing) or no registry repo resolve
+/// individually, exactly as `ci_repo_root` does.
+fn ci_key_repo_root(
+    path: &str,
+    repo: &str,
+    roots: &mut HashMap<String, Option<std::path::PathBuf>>,
+) -> std::path::PathBuf {
+    let host_path = std::path::Path::new(path);
+    let has_git = std::fs::symlink_metadata(host_path.join(".git")).is_ok();
+    if !repo.is_empty() && !has_git && host_path.is_dir() {
+        // A dormant checkout can be partially removed while its registry
+        // branch and CI cache remain useful. Use the registered repo key
+        // without rediscovering a main worktree from a `.git`-less path.
+        return std::path::PathBuf::from(repo);
+    }
+    // A missing row path (remote or deleted checkout) keys itself.
+    if !repo.is_empty() && has_git {
+        let root = roots
+            .entry(repo.to_string())
+            .or_insert_with(|| thegn_core::repo::main_worktree(std::path::Path::new(repo)));
+        if let Some(root) = root {
+            return root.clone();
+        }
+    }
+    crate::ci_refresh::ci_repo_root(host_path)
 }
 
 /// The newest run with a valid id decides. A cached failure counts as the
@@ -364,8 +439,14 @@ fn collect_attention_inner(
         {
             continue;
         }
+        let kind = if n.kind == NotificationKind::AgentAttention && is_turn_end_message(&n.message)
+        {
+            NotificationKind::AgentDone
+        } else {
+            n.kind
+        };
         unread.entry(n.worktree_path).or_default().push(UnreadNote {
-            kind: n.kind,
+            kind,
             at: n.created_at_ms, // unix seconds despite the legacy name
         });
     }
@@ -453,20 +534,35 @@ fn collect_attention_inner(
     // query's order: two sessions raising a hand in ONE worktree must report the
     // longest wait, which is what the tier's longest-waiting-first tie-break
     // then sorts on.
-    let attention_rows = db.list_session_attention().unwrap_or_default();
-    observe_attention_edges(&attention_rows);
+    let (attention_rows, attention_edges) = read_attention_snapshot(
+        db,
+        &mut attention_edge_memo()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()),
+    );
+    route_attention_edges(attention_edges);
     let mut raised: BTreeMap<String, i64> = BTreeMap::new();
     for a in attention_rows {
-        raised
-            .entry(a.worktree_path)
-            .and_modify(|since| *since = (*since).min(a.since))
-            .or_insert(a.since);
+        if is_turn_end_message(&format!("{} {}", a.title, a.body)) {
+            unread.entry(a.worktree_path).or_default().push(UnreadNote {
+                kind: NotificationKind::AgentDone,
+                at: a.since,
+            });
+        } else {
+            raised
+                .entry(a.worktree_path)
+                .and_modify(|since| *since = (*since).min(a.since))
+                .or_insert(a.since);
+        }
     }
 
     // Score every worktree.
     let mut scores: BTreeMap<String, AttentionScore> = BTreeMap::new();
     let mut ci_states: BTreeMap<String, crate::sidebar::CiBadge> = BTreeMap::new();
-    for path in meta.keys() {
+    // Repo roots for the repo/branch CI key, resolved once per registry repo
+    // rather than once (twice) per row.
+    let mut repo_roots: HashMap<String, Option<std::path::PathBuf>> = HashMap::new();
+    for (path, row) in &meta {
         let act = activity.get(path);
         let (activity_kind, activity_since) = match act.map(|e| e.state.as_str()) {
             Some("active") => (
@@ -483,16 +579,18 @@ fn collect_attention_inner(
             ),
             _ => (ActivityKind::None, None),
         };
+        let branch = ci
+            .and_then(|ci| ci.branches.get(path))
+            .and_then(|branch| branch.branch());
+        let ci_root = branch.map(|_| ci_key_repo_root(path, &row.repo, &mut repo_roots));
         // Latest cached CI run (newest first in the cache), last-known-good.
         let cache = match ci {
-            Some(ci) => ci
-                .branches
-                .get(path)
-                .and_then(|branch| branch.branch())
+            Some(ci) => branch
                 .and_then(|branch| {
-                    crate::ci_refresh::get_ci_cache_entry_for_branch(
+                    crate::ci_refresh::get_ci_cache_entry_for_branch_in(
                         db,
                         std::path::Path::new(path),
+                        ci_root.as_deref(),
                         branch,
                     )
                 })
@@ -520,14 +618,10 @@ fn collect_attention_inner(
                 .flatten()
                 .and_then(|(json, _)| thegn_core::ci::decode_run_cache(&json)),
         };
-        let refresh_key = ci
-            .and_then(|ci| ci.branches.get(path))
-            .and_then(|branch| branch.branch())
-            .map(|branch| {
-                let path = std::path::Path::new(path);
-                let repo_root =
-                    thegn_core::repo::main_worktree(path).unwrap_or_else(|| path.to_path_buf());
-                crate::ci_refresh::repo_branch_ci_cache_key(&repo_root, branch)
+        let refresh_key = branch
+            .zip(ci_root.as_deref())
+            .map(|(branch, repo_root)| {
+                crate::ci_refresh::repo_branch_ci_cache_key(repo_root, branch)
             })
             .unwrap_or_else(|| path.clone());
         let refresh_failing = crate::ci_refresh::note_for(&refresh_key).is_some();
@@ -989,11 +1083,86 @@ mod tests {
     #[test]
     fn attention_edges_seed_change_and_forget_sessions() {
         let mut state = AttentionEdgeState::default();
-        assert!(attention_edges(&mut state, &[hand("s1", 10)]).is_empty());
-        assert!(attention_edges(&mut state, &[hand("s1", 10)]).is_empty());
-        assert_eq!(attention_edges(&mut state, &[hand("s1", 11)]).len(), 1);
-        assert!(attention_edges(&mut state, &[]).is_empty());
-        assert_eq!(attention_edges(&mut state, &[hand("s1", 12)]).len(), 1);
+        assert!(attention_edges(&mut state, Some(&[hand("s1", 10)])).is_empty());
+        assert!(attention_edges(&mut state, Some(&[hand("s1", 10)])).is_empty());
+        assert_eq!(
+            attention_edges(&mut state, Some(&[hand("s1", 11)])).len(),
+            1
+        );
+        assert!(attention_edges(&mut state, Some(&[])).is_empty());
+        assert_eq!(
+            attention_edges(&mut state, Some(&[hand("s1", 12)])).len(),
+            1
+        );
+    }
+
+    /// A failed `list_session_attention` read used to be folded to "no hands"
+    /// (`unwrap_or_default`), which forgot every live session — so the next
+    /// successful read re-announced each one — and, before the first good
+    /// read, seeded an empty baseline that announced every hand already up at
+    /// startup.
+    #[test]
+    fn attention_edges_failed_read_keeps_the_baseline() {
+        fn break_read(path: &std::path::Path) {
+            rusqlite::Connection::open(path)
+                .unwrap()
+                .execute_batch("DROP TABLE session_attention")
+                .unwrap();
+        }
+
+        fn restore_read(path: &std::path::Path) {
+            rusqlite::Connection::open(path)
+                .unwrap()
+                .execute_batch(
+                    "CREATE TABLE session_attention (
+                        session TEXT PRIMARY KEY,
+                        worktree_path TEXT NOT NULL,
+                        title TEXT NOT NULL,
+                        body TEXT NOT NULL,
+                        since INTEGER NOT NULL
+                    )",
+                )
+                .unwrap();
+        }
+
+        // A failed first read leaves the memo unseeded; the first real
+        // snapshot establishes a quiet baseline.
+        let cold_dir = tempfile::tempdir().unwrap();
+        let cold_path = cold_dir.path().join("attention.sqlite");
+        let cold_db = thegn_core::db::Db::open_at(&cold_path).unwrap();
+        break_read(&cold_path);
+        let mut cold = AttentionEdgeState::default();
+        let (rows, edges) = read_attention_snapshot(&cold_db, &mut cold);
+        assert!(rows.is_empty());
+        assert!(edges.is_empty());
+        restore_read(&cold_path);
+        cold_db.put_session_attention(&hand("s1", 10)).unwrap();
+        let (rows, edges) = read_attention_snapshot(&cold_db, &mut cold);
+        assert_eq!(rows.len(), 1);
+        assert!(
+            edges.is_empty(),
+            "the first successful snapshot is a baseline"
+        );
+
+        // A failed read between identical snapshots must preserve the memo
+        // and avoid routing a duplicate edge after recovery.
+        let warm_dir = tempfile::tempdir().unwrap();
+        let warm_path = warm_dir.path().join("attention.sqlite");
+        let warm_db = thegn_core::db::Db::open_at(&warm_path).unwrap();
+        warm_db.put_session_attention(&hand("s1", 10)).unwrap();
+        let mut warm = AttentionEdgeState::default();
+        let (rows, edges) = read_attention_snapshot(&warm_db, &mut warm);
+        assert_eq!(rows.len(), 1);
+        assert!(edges.is_empty());
+        break_read(&warm_path);
+        let (rows, edges) = read_attention_snapshot(&warm_db, &mut warm);
+        assert!(rows.is_empty());
+        assert!(edges.is_empty());
+        restore_read(&warm_path);
+        warm_db.put_session_attention(&hand("s1", 10)).unwrap();
+        let (rows, edges) = read_attention_snapshot(&warm_db, &mut warm);
+        assert_eq!(rows.len(), 1);
+        assert!(edges.is_empty(), "an unchanged hand must not re-notify");
     }
 
     fn session_with(paths: &[(&str, &str)]) -> Session {
@@ -1055,6 +1224,87 @@ mod tests {
         let mut status2 = crate::sidebar::SidebarStatus::default();
         collect_attention(&session, &db, &mut status2);
         assert_eq!(status2.attention_ranks, ranks_before);
+    }
+
+    #[test]
+    fn turn_end_notifications_score_as_finished_and_live_hands_are_classified() {
+        use thegn_core::attention::{AttentionReason as R, AttentionTier as T};
+        use thegn_core::osc_attention::SessionAttention;
+
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        db.put_worktree("app/end", "/repo", "/wt/end", "end", None, None)
+            .unwrap();
+        db.put_worktree("app/osc", "/repo", "/wt/osc", "osc", None, None)
+            .unwrap();
+        db.put_worktree("app/ask", "/repo", "/wt/ask", "ask", None, None)
+            .unwrap();
+        db.put_worktree("app/exit", "/repo", "/wt/exit", "exit", None, None)
+            .unwrap();
+        db.put_notification(
+            "agent_attention",
+            "inbox",
+            "Claude is waiting for your input",
+            "/wt/end",
+        )
+        .unwrap();
+        db.put_notification(
+            "process_exited",
+            "pty-drain",
+            "agent process exited",
+            "/wt/exit",
+        )
+        .unwrap();
+        db.put_notification(
+            "agent_attention",
+            "permission",
+            "Claude is waiting for your input to approve this permission request",
+            "/wt/ask",
+        )
+        .unwrap();
+        db.put_session_attention(&SessionAttention {
+            session: "session-osc".into(),
+            worktree_path: "/wt/osc".into(),
+            title: "Claude is waiting for your input".into(),
+            body: "Claude is waiting for your input".into(),
+            since: 1_800_000_000,
+        })
+        .unwrap();
+
+        let session = session_with(&[
+            ("app/end", "/wt/end"),
+            ("app/osc", "/wt/osc"),
+            ("app/ask", "/wt/ask"),
+            ("app/exit", "/wt/exit"),
+        ]);
+        let mut status = crate::sidebar::SidebarStatus::default();
+        order_memo().lock().unwrap().clear();
+        collect_attention(&session, &db, &mut status);
+
+        for path in ["/wt/end", "/wt/osc"] {
+            assert_eq!(
+                (status.attention[path].tier, status.attention[path].reason),
+                (T::Waiting, R::AgentDone),
+                "turn-end traffic on {path} is finished work, not a request"
+            );
+        }
+        assert_eq!(
+            (
+                status.attention["/wt/ask"].tier,
+                status.attention["/wt/ask"].reason
+            ),
+            (T::Blocked, R::AgentNeedsInput),
+            "a permission request remains an input signal"
+        );
+        assert_ne!(
+            status.attention["/wt/exit"].reason,
+            R::AgentDone,
+            "a process exit is not an agent turn-end prompt"
+        );
+        assert!(is_turn_end_message("Claude is waiting for your input"));
+        assert!(!is_turn_end_message("Claude needs permission to run this"));
+        assert!(!is_turn_end_message(
+            "Claude has a question about the change"
+        ));
     }
 
     /// THE-68 wiring: a `session_attention` row — with NO notification row
@@ -1751,5 +2001,61 @@ mod tests {
         collect_attention_inner(&session, &db, &mut status, None, thegn_core::util::now());
 
         assert!(status.linked_issues.is_empty());
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test fixture: create an isolated repository and linked worktree"
+    )]
+    fn ci_key_repo_root_shares_the_registry_repo_and_matches_per_row_resolution() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        add_github_origin(&repo);
+        let commit = thegn_core::util::git_cmd(&repo)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.test"])
+            .args(["commit", "-q", "--allow-empty", "-m", "init"])
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .status()
+            .unwrap();
+        assert!(commit.success());
+        let linked = temp.path().join("linked");
+        let add = thegn_core::util::git_cmd(&repo)
+            .args(["worktree", "add", "-q", "-b", "feat"])
+            .arg(&linked)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .status()
+            .unwrap();
+        assert!(add.success());
+        let repo_s = repo.to_string_lossy().into_owned();
+        let linked_s = linked.to_string_lossy().into_owned();
+
+        let mut roots = HashMap::new();
+        let shared = ci_key_repo_root(&linked_s, &repo_s, &mut roots);
+        assert_eq!(shared, crate::ci_refresh::ci_repo_root(&linked));
+        assert_eq!(roots.len(), 1, "resolved once for the registry repo");
+        assert_eq!(ci_key_repo_root(&repo_s, &repo_s, &mut roots), shared);
+        assert_eq!(roots.len(), 1);
+
+        // No local checkout (a remote or deleted row): the row path keys itself.
+        let missing = temp.path().join("gone");
+        let missing_s = missing.to_string_lossy().into_owned();
+        assert_eq!(ci_key_repo_root(&missing_s, &repo_s, &mut roots), missing);
+        assert_eq!(ci_key_repo_root(&linked_s, "", &mut roots), shared);
+
+        // A partially removed dormant checkout still has useful registry CI
+        // context. Its existing directory has no `.git`, so do not rediscover
+        // the repo by spawning Git from that remnant.
+        let remnant = temp.path().join("remnant");
+        std::fs::create_dir(&remnant).unwrap();
+        let remnant_s = remnant.to_string_lossy().into_owned();
+        let before = thegn_core::util::core_git_spawn_count();
+        assert_eq!(
+            ci_key_repo_root(&remnant_s, &repo_s, &mut roots),
+            repo,
+            "dormant partial-removal rows retain the registered CI repo key"
+        );
+        assert_eq!(thegn_core::util::core_git_spawn_count() - before, 0);
     }
 }

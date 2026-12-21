@@ -46,6 +46,14 @@ pub(super) struct FakeApi {
     pub(super) get_fails: bool,
     /// Make every extend answer "session gone".
     pub(super) extend_gone: bool,
+    /// Make every extend answer "at the plan ceiling".
+    pub(super) extend_at_ceiling: bool,
+    /// Pause the next extend until the test releases it.
+    pub(super) extend_pause: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    /// Hold extend responses until the test releases all participating calls.
+    pub(super) extend_barrier: Mutex<Option<Arc<tokio::sync::Barrier>>>,
+    /// Signals how many extend calls reached the response gate.
+    pub(super) extend_waiting: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
     /// Name-keyed answers for `get` and (when no page is scripted) `list`.
     pub(super) by_name: Mutex<BTreeMap<String, SandboxView>>,
     /// Set by the conformance suite: the ledger file whose existence `create`
@@ -194,8 +202,22 @@ impl Api for FakeApi {
     ) -> BoxFuture<'a, Result<client::ExtendOutcome>> {
         Box::pin(async move {
             self.record(format!("extend {session} {ms}"));
+            let pause = self.extend_pause.lock().unwrap().take();
+            if let Some(pause) = pause {
+                pause.notified().await;
+            }
             if self.extend_gone {
                 return Err(client::SessionGone { status: 404 }.into());
+            }
+            if self.extend_at_ceiling {
+                return Ok(client::ExtendOutcome::AtCeiling);
+            }
+            if let Some(waiting) = self.extend_waiting.lock().unwrap().clone() {
+                waiting.add_permits(1);
+            }
+            let barrier = self.extend_barrier.lock().unwrap().clone();
+            if let Some(barrier) = barrier {
+                barrier.wait().await;
             }
             Ok(client::ExtendOutcome::Extended)
         })
@@ -494,6 +516,7 @@ fn ledger_record(name: &str, state: &str) -> registry::VpsRecord {
         instance_id: String::new(),
         ip: String::new(),
         created_at: thegn_core::util::now(),
+        intent_id: None,
         owner: String::new(),
         account: String::new(),
         worktree: String::new(),
@@ -883,6 +906,124 @@ async fn run_exec_extends_the_session_during_a_long_command() {
     assert!(fake.count("extend") >= 1, "{:?}", fake.calls());
 }
 
+/// The plan ceiling bounds one session: after a resume (a new session id) the
+/// sandbox extends again instead of staying latched for the process lifetime.
+#[tokio::test]
+async fn extension_ceiling_is_per_session_not_per_sandbox() {
+    // CEILING_WARNED is process-global: use a name no other test touches.
+    const CEILING_NAME: &str = "tg-vercel-ceiling-session";
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let ledger = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeApi {
+        extend_at_ceiling: true,
+        ..FakeApi::default()
+    });
+    let mut first_view = view(CEILING_NAME, SessionStatus::Running, Some("sess_1"));
+    first_view.created_at_ms = Some(now_ms() - 60_000);
+    fake.by_name
+        .lock()
+        .unwrap()
+        .insert(CEILING_NAME.into(), first_view);
+    let mut test_spec = spec(2);
+    test_spec.max_lifetime_secs = 10 * 365 * 24 * 60 * 60;
+    let api: Arc<dyn Api> = fake.clone();
+    let p = VercelProvider::with_client_for_test(test_spec, api, ledger.path().into())
+        .expect("test provider admits its spec");
+
+    assert_eq!(p.extend_if_due(CEILING_NAME).await.unwrap(), None);
+    assert_eq!(p.extend_if_due(CEILING_NAME).await.unwrap(), None);
+    assert_eq!(
+        fake.count("extend"),
+        1,
+        "latched for sess_1: {:?}",
+        fake.calls()
+    );
+
+    // The sandbox stopped and resumed: a fresh session with its own ceiling.
+    let mut second_view = view(CEILING_NAME, SessionStatus::Running, Some("sess_2"));
+    second_view.created_at_ms = Some(now_ms() - 60_000);
+    fake.by_name
+        .lock()
+        .unwrap()
+        .insert(CEILING_NAME.into(), second_view);
+    assert_eq!(p.extend_if_due(CEILING_NAME).await.unwrap(), None);
+    assert!(
+        fake.calls()
+            .iter()
+            .any(|call| call.starts_with("extend sess_2 ")),
+        "the new session is extended again: {:?}",
+        fake.calls()
+    );
+    let extend_count = fake.count("extend");
+    assert_eq!(p.extend_if_due(CEILING_NAME).await.unwrap(), None);
+    assert_eq!(fake.count("extend"), extend_count, "sess_2 remains latched");
+
+    p.forget_session(CEILING_NAME);
+    let mut third_view = view(CEILING_NAME, SessionStatus::Running, Some("sess_3"));
+    third_view.created_at_ms = Some(now_ms() - 60_000);
+    fake.by_name
+        .lock()
+        .unwrap()
+        .insert(CEILING_NAME.into(), third_view);
+    assert_eq!(p.extend_if_due(CEILING_NAME).await.unwrap(), None);
+    assert!(
+        fake.calls()
+            .iter()
+            .any(|call| call.starts_with("extend sess_3 ")),
+        "removing the cached session retires its ceiling marker"
+    );
+}
+
+#[tokio::test]
+async fn late_ceiling_reply_from_old_session_keeps_current_marker() {
+    const CEILING_NAME: &str = "tg-vercel-ceiling-late-reply";
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let ledger = tempfile::tempdir().unwrap();
+    let pause = Arc::new(tokio::sync::Notify::new());
+    let fake = Arc::new(FakeApi {
+        extend_at_ceiling: true,
+        extend_pause: Mutex::new(Some(pause.clone())),
+        ..FakeApi::default()
+    });
+    let mut first_view = view(CEILING_NAME, SessionStatus::Running, Some("sess_old"));
+    first_view.created_at_ms = Some(now_ms() - 60_000);
+    fake.by_name
+        .lock()
+        .unwrap()
+        .insert(CEILING_NAME.into(), first_view);
+    let mut test_spec = spec(2);
+    test_spec.max_lifetime_secs = 10 * 365 * 24 * 60 * 60;
+    let api: Arc<dyn Api> = fake.clone();
+    let p = Arc::new(
+        VercelProvider::with_client_for_test(test_spec, api, ledger.path().into())
+            .expect("test provider admits its spec"),
+    );
+
+    let old_provider = Arc::clone(&p);
+    let old_reply = tokio::spawn(async move { old_provider.extend_if_due(CEILING_NAME).await });
+    while fake.count("extend") == 0 {
+        tokio::task::yield_now().await;
+    }
+
+    let mut current_view = view(CEILING_NAME, SessionStatus::Running, Some("sess_current"));
+    current_view.created_at_ms = Some(now_ms() - 60_000);
+    fake.by_name
+        .lock()
+        .unwrap()
+        .insert(CEILING_NAME.into(), current_view);
+    assert_eq!(p.extend_if_due(CEILING_NAME).await.unwrap(), None);
+    let current_extend_count = fake.count("extend");
+    pause.notify_one();
+    assert_eq!(old_reply.await.unwrap().unwrap(), None);
+
+    assert_eq!(p.extend_if_due(CEILING_NAME).await.unwrap(), None);
+    assert_eq!(
+        fake.count("extend"),
+        current_extend_count,
+        "the late old response must not clear the current session marker"
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn run_exec_surfaces_a_gone_session() {
     let _state = thegn_core::testenv::IsolatedState::new();
@@ -1255,6 +1396,160 @@ async fn interactive_open_never_resumes_past_the_lifetime_ceiling() {
     let p = provider(&fake, ledger.path(), 2);
     assert_eq!(p.interactive_session(NAME).await.unwrap(), "sess_2");
     assert_eq!(fake.count("resume"), 1);
+}
+
+/// A view with `createdAt` 0 has an unknown age, as every other caller reads
+/// it: the terminal open resumes it instead of refusing with the
+/// "past its max_lifetime_secs ceiling" message.
+#[tokio::test]
+async fn interactive_open_treats_a_zero_created_at_as_unknown_age() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let ledger = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeApi::default());
+    fake.gets.lock().unwrap().push_back(Some(SandboxView {
+        created_at_ms: Some(0),
+        ..view(NAME, SessionStatus::Stopped, None)
+    }));
+    *fake.resume.lock().unwrap() = Some(view(NAME, SessionStatus::Running, Some("sess_2")));
+    let p = provider(&fake, ledger.path(), 2);
+    assert_eq!(p.interactive_session(NAME).await.unwrap(), "sess_2");
+    assert_eq!(fake.count("resume"), 1, "{:?}", fake.calls());
+}
+
+/// After an extension made from a stale (past) estimate, the stored estimate
+/// is `max(stored, now) + step`, so the next check does not extend again early.
+#[tokio::test]
+async fn extend_if_due_extends_a_stale_estimate_from_now() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let ledger = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeApi::default());
+    fake.by_name.lock().unwrap().insert(
+        NAME.into(),
+        view(NAME, SessionStatus::Running, Some("sess_1")),
+    );
+    let mut test_spec = spec(2);
+    test_spec.max_lifetime_secs = 10 * 365 * 24 * 60 * 60;
+    let api: Arc<dyn Api> = fake.clone();
+    let p = VercelProvider::with_client_for_test(test_spec, api, ledger.path().into())
+        .expect("test provider admits its spec");
+    let stale = now_ms() - 20 * 60 * 1000;
+    p.expiry
+        .lock()
+        .unwrap()
+        .insert(NAME.into(), ("sess_1".into(), stale));
+
+    let before = now_ms();
+    let ms = p.extend_if_due(NAME).await.unwrap().expect("due");
+    let step = i64::try_from(ms).unwrap();
+    let (_, est) = p.expiry.lock().unwrap().get(NAME).cloned().unwrap();
+    assert!(
+        est >= before + step,
+        "est {est} < now {before} + step {step}"
+    );
+    // Not due again right away: exactly one extension.
+    assert_eq!(p.extend_if_due(NAME).await.unwrap(), None);
+    assert_eq!(fake.count("extend"), 1, "{:?}", fake.calls());
+}
+
+/// Successful overlapping extends both add their step to the current estimate.
+#[tokio::test]
+async fn overlapping_extends_both_advance_the_matching_session_estimate() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let ledger = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeApi::default());
+    fake.by_name.lock().unwrap().insert(
+        NAME.into(),
+        view(NAME, SessionStatus::Running, Some("sess_1")),
+    );
+    let barrier = Arc::new(tokio::sync::Barrier::new(3));
+    let waiting = Arc::new(tokio::sync::Semaphore::new(0));
+    *fake.extend_barrier.lock().unwrap() = Some(barrier.clone());
+    *fake.extend_waiting.lock().unwrap() = Some(waiting.clone());
+    let mut test_spec = spec(2);
+    test_spec.max_lifetime_secs = 10 * 365 * 24 * 60 * 60;
+    let api: Arc<dyn Api> = fake.clone();
+    let provider = Arc::new(
+        VercelProvider::with_client_for_test(test_spec, api, ledger.path().into())
+            .expect("test provider admits its spec"),
+    );
+    let stale = now_ms() - 20 * 60 * 1000;
+    provider
+        .expiry
+        .lock()
+        .unwrap()
+        .insert(NAME.into(), ("sess_1".into(), stale));
+
+    let before = now_ms();
+    let one = {
+        let provider = provider.clone();
+        tokio::spawn(async move { provider.extend_if_due(NAME).await })
+    };
+    let two = {
+        let provider = provider.clone();
+        tokio::spawn(async move { provider.extend_if_due(NAME).await })
+    };
+    let permits = waiting.acquire_many(2).await.unwrap();
+    permits.forget();
+    barrier.wait().await;
+    let one = one.await.unwrap().unwrap().expect("first extension");
+    let two = two.await.unwrap().unwrap().expect("second extension");
+
+    let (session, estimate) = provider.expiry.lock().unwrap().get(NAME).cloned().unwrap();
+    let both_steps = i64::try_from(one).unwrap() + i64::try_from(two).unwrap();
+    assert_eq!(session, "sess_1");
+    assert!(
+        estimate >= before + both_steps,
+        "{estimate} < {before} + {both_steps}"
+    );
+    assert_eq!(fake.count("extend"), 2, "{:?}", fake.calls());
+}
+
+/// A response for an old session cannot overwrite a replacement session estimate.
+#[tokio::test]
+async fn extension_response_does_not_overwrite_a_replacement_session_estimate() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let ledger = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeApi::default());
+    fake.by_name.lock().unwrap().insert(
+        NAME.into(),
+        view(NAME, SessionStatus::Running, Some("sess_old")),
+    );
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let waiting = Arc::new(tokio::sync::Semaphore::new(0));
+    *fake.extend_barrier.lock().unwrap() = Some(barrier.clone());
+    *fake.extend_waiting.lock().unwrap() = Some(waiting.clone());
+    let mut test_spec = spec(2);
+    test_spec.max_lifetime_secs = 10 * 365 * 24 * 60 * 60;
+    let api: Arc<dyn Api> = fake.clone();
+    let provider = Arc::new(
+        VercelProvider::with_client_for_test(test_spec, api, ledger.path().into())
+            .expect("test provider admits its spec"),
+    );
+    provider
+        .expiry
+        .lock()
+        .unwrap()
+        .insert(NAME.into(), ("sess_old".into(), now_ms() - 20 * 60 * 1000));
+
+    let task = {
+        let provider = provider.clone();
+        tokio::spawn(async move { provider.extend_if_due(NAME).await })
+    };
+    let permits = waiting.acquire().await.unwrap();
+    permits.forget();
+    let replacement_estimate = now_ms() + 60 * 60 * 1000;
+    provider
+        .expiry
+        .lock()
+        .unwrap()
+        .insert(NAME.into(), ("sess_new".into(), replacement_estimate));
+    barrier.wait().await;
+    assert!(task.await.unwrap().unwrap().is_some());
+
+    assert_eq!(
+        provider.expiry.lock().unwrap().get(NAME).cloned(),
+        Some(("sess_new".into(), replacement_estimate))
+    );
 }
 
 /// The `vercel-exec` login upload resumes through `resume_interactive`: past

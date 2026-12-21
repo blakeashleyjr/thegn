@@ -336,10 +336,12 @@ fn load_capturing(body: &str) -> (Config, Vec<String>) {
 }
 
 #[test]
-fn smol_config_value_warns_reserved_and_resolves_auto() {
+fn smol_config_value_warns_reserved_and_is_retained() {
     for spelling in ["smol", "smolmachines"] {
         let (cfg, warnings) = load_capturing(&format!("[sandbox]\nbackend = \"{spelling}\"\n"));
-        assert_eq!(cfg.sandbox.backend, SandboxBackend::Auto, "{spelling}");
+        // Kept (not defaulted) so backend resolution can name it as reserved
+        // and fall through the chain (THE-3351).
+        assert_eq!(cfg.sandbox.backend, SandboxBackend::Smol, "{spelling}");
         assert!(
             warnings
                 .iter()
@@ -353,7 +355,11 @@ fn smol_config_value_warns_reserved_and_resolves_auto() {
 fn appcontainer_config_value_warns_reserved() {
     for spelling in ["appcontainer", "winappcontainer"] {
         let (cfg, warnings) = load_capturing(&format!("[sandbox]\nbackend = \"{spelling}\"\n"));
-        assert_eq!(cfg.sandbox.backend, SandboxBackend::Auto, "{spelling}");
+        assert_eq!(
+            cfg.sandbox.backend,
+            SandboxBackend::WinAppContainer,
+            "{spelling}"
+        );
         assert!(
             warnings
                 .iter()
@@ -1024,68 +1030,6 @@ fn sandbox_warm_direnv_and_prepare_parse() {
 
 // ---- launch_spec full env coverage ----
 
-// ---- AppsConfig::effective_tab_order / normalized_default_tab edges ----
-
-#[test]
-fn effective_tab_order_dedups_and_preserves_configured_ids() {
-    let a = AppsConfig {
-        // duplicates, unknown ids, and a whitespace-padded built-in.
-        default_tab: "work".into(),
-        tab_order: vec![
-            "bogus".into(),
-            "comms".into(),
-            " work ".into(),
-            "observe".into(),
-            "observe".into(),
-            "work".into(),
-        ],
-    };
-    // Unknown ids are filtered here for tolerant callers; config validation
-    // separately refuses them. Known ids are trimmed and deduped in user order.
-    assert_eq!(a.effective_tab_order(true), vec!["work", "observe"]);
-    // A known app named in `[apps]` is omitted while disabled, but enabling it
-    // adds it even when the order list does not name it.
-    assert_eq!(a.effective_tab_order(false), vec!["work"]);
-    let enabled_but_unlisted = AppsConfig {
-        default_tab: "work".into(),
-        tab_order: vec!["work".into()],
-    };
-    assert_eq!(
-        enabled_but_unlisted.effective_tab_order(true),
-        vec!["work", "observe"]
-    );
-}
-
-#[test]
-fn effective_tab_order_empty_adds_every_enabled_app_after_work() {
-    let a = AppsConfig {
-        default_tab: "work".into(),
-        tab_order: Vec::new(),
-    };
-    assert_eq!(a.effective_tab_order(false), vec!["work"]);
-    assert_eq!(a.effective_tab_order(true), vec!["work", "observe"]);
-}
-
-#[test]
-fn normalized_default_tab_present_and_falls_back_to_first() {
-    let present = AppsConfig {
-        default_tab: " work ".into(),
-        tab_order: vec!["work".into(), "observe".into()],
-    };
-    assert_eq!(present.normalized_default_tab(true), "work");
-    let enabled_but_unlisted = AppsConfig {
-        default_tab: "observe".into(),
-        tab_order: vec!["work".into()],
-    };
-    assert_eq!(enabled_but_unlisted.normalized_default_tab(true), "observe");
-    // Unknown default → first of the effective order (`work`).
-    let bad = AppsConfig {
-        default_tab: "nonexistent".into(),
-        tab_order: vec!["comms".into(), "work".into()],
-    };
-    assert_eq!(bad.normalized_default_tab(true), "work");
-}
-
 // ---- ConfigOverlay::apply field-by-field ----
 
 #[test]
@@ -1107,6 +1051,7 @@ fn config_overlay_apply_sets_every_field() {
         worktree_mode: Some(WorktreeMode::InRepo),
         name_scheme: Some(NameScheme::Numbered),
         auto_remove_worktree: Some(true),
+        worktree_auto_suspend_secs: Some(420),
         repo_scan_depth: Some(7),
         profile: Some("vim".into()),
         accent: Some("#111111".into()),
@@ -1118,12 +1063,14 @@ fn config_overlay_apply_sets_every_field() {
         pr_ttl_secs: Some(99),
         merge_queue_gate_timeout_secs: Some(45),
         merge_queue_gate_setup_timeout_secs: Some(23),
+        workers_idle_archive_after_secs: Some(321),
         watch_pr_interval_secs: Some(43),
         metrics_interval_secs: Some(11.0),
         metrics_timeout_ms: Some(1234),
         metrics_max_body_bytes: Some(4096),
         apps_default_tab: Some("chat".into()),
         apps_tab_order: Some(vec!["chat".into(), "work".into()]),
+        sidebar_inactive_workspaces: Some(InactiveWorkspaces::Main),
         log_level: Some(LogLevel::Debug),
         log_file: Some(true),
         log_dir: Some("/logs".into()),
@@ -1169,6 +1116,7 @@ fn config_overlay_apply_sets_every_field() {
             max_body_bytes: Some(8192),
             allow_external_urls: Some(true),
         },
+        palette_atuin_history: Some(true),
         sandbox: SandboxOverlay {
             enabled: Some(false),
             ..Default::default()
@@ -1192,6 +1140,7 @@ fn config_overlay_apply_sets_every_field() {
     assert_eq!(cfg.worktree_mode, WorktreeMode::InRepo);
     assert_eq!(cfg.name_scheme, NameScheme::Numbered);
     assert!(cfg.auto_remove_worktree);
+    assert_eq!(cfg.worktree.auto_suspend_secs, 420);
     assert_eq!(cfg.repo_scan_depth, 7);
     assert_eq!(cfg.profile, "vim");
     assert_eq!(cfg.theme.accent, "#111111");
@@ -1201,12 +1150,14 @@ fn config_overlay_apply_sets_every_field() {
     assert_eq!(cfg.pr.ttl_secs, 99);
     assert_eq!(cfg.merge_queue.gate_timeout_secs, 45);
     assert_eq!(cfg.merge_queue.gate_setup_timeout_secs, 23);
+    assert_eq!(cfg.workers.idle_archive_after_secs, 321);
     assert_eq!(cfg.watch.pr_interval_secs, 43);
     assert_eq!(cfg.metrics.interval_secs, 11.0);
     assert_eq!(cfg.metrics.timeout_ms, 1234);
     assert_eq!(cfg.metrics.max_body_bytes, 4096);
     assert_eq!(cfg.apps.default_tab, "chat");
     assert_eq!(cfg.apps.tab_order, vec!["chat", "work"]);
+    assert_eq!(cfg.sidebar.inactive_workspaces, InactiveWorkspaces::Main);
     assert_eq!(cfg.log.level, LogLevel::Debug);
     assert!(cfg.log.file);
     assert_eq!(cfg.log.dir, "/logs");
@@ -1253,6 +1204,7 @@ fn config_overlay_apply_sets_every_field() {
     assert_eq!(cfg.preview.fetch_timeout_ms, 850);
     assert_eq!(cfg.preview.max_body_bytes, 8192);
     assert!(cfg.preview.allow_external_urls);
+    assert!(cfg.palette.atuin_history);
     assert!(!cfg.sandbox.enabled);
 }
 
@@ -1446,27 +1398,22 @@ fn remote_overlay_apply_sets_each_field() {
 #[test]
 fn env_overlay_apps_tab_order_parses_csv() {
     let env = map_env(&[
-        ("THEGN_APPS_TAB_ORDER", " observe , work ,, observe "),
-        ("THEGN_APPS_DEFAULT_TAB", "observe"),
+        ("THEGN_APPS_TAB_ORDER", " plugin:a:b , work ,, plugin:a:b "),
+        ("THEGN_APPS_DEFAULT_TAB", "plugin:a:b"),
     ]);
     let o = env_overlay(&env);
-    // Env overlays feed the same registry-aware resolver as file config.
     assert_eq!(
         o.apps_tab_order,
         Some(vec![
-            "observe".to_string(),
+            "plugin:a:b".to_string(),
             "work".to_string(),
-            "observe".to_string()
+            "plugin:a:b".to_string()
         ])
     );
     let mut cfg = Config::default();
     o.apply(&mut cfg);
-    cfg.observe.enabled = true;
-    assert_eq!(cfg.apps.default_tab, "observe");
-    assert_eq!(
-        cfg.apps.effective_tab_order(cfg.observe.enabled),
-        ["observe", "work"]
-    );
+    assert_eq!(cfg.apps.default_tab, "plugin:a:b");
+    assert_eq!(cfg.apps.tab_order, ["plugin:a:b", "work", "plugin:a:b"]);
 }
 
 #[test]
@@ -1488,6 +1435,7 @@ fn env_overlay_bad_enum_values_yield_none() {
         ("THEGN_SANDBOX_BACKEND", "bogus"),
         ("THEGN_SANDBOX_NETWORK", "bogus"),
         ("THEGN_SANDBOX_ON_MISSING", "bogus"),
+        ("THEGN_SIDEBAR_INACTIVE_WORKSPACES", "bogus"),
     ]);
     let o = env_overlay(&env);
     assert_eq!(o.editor_provider, None);
@@ -1498,6 +1446,7 @@ fn env_overlay_bad_enum_values_yield_none() {
     assert_eq!(o.sandbox.backend, None);
     assert_eq!(o.sandbox.network, None);
     assert_eq!(o.sandbox.on_missing, None);
+    assert_eq!(o.sidebar_inactive_workspaces, None);
 }
 
 #[test]
@@ -1533,6 +1482,21 @@ fn get_dotted_theme_preset_padding_undercurl_and_hues() {
     // Unset hue → empty string; unknown hue → None.
     assert_eq!(c.get_dotted("theme.hues.red").as_deref(), Some(""));
     assert_eq!(c.get_dotted("theme.hues.bogus"), None);
+    // Every `[theme.colors]` field is a known key — including the activity
+    // dots, which the hand-written arm used to reject as unknown.
+    c.theme.colors.activity_waiting = Some("#0a0b0c".into());
+    assert_eq!(
+        c.get_dotted("theme.colors.activity_waiting").as_deref(),
+        Some("#0a0b0c")
+    );
+    for key in ["activity_active", "activity_done", "panel_alt", "chip_fg"] {
+        assert_eq!(
+            c.get_dotted(&format!("theme.colors.{key}")).as_deref(),
+            Some(""),
+            "{key}"
+        );
+    }
+    assert_eq!(c.get_dotted("theme.colors.bogus"), None);
     // confirm_delete + remote sub-keys.
     assert_eq!(c.get_dotted("confirm_delete").as_deref(), Some("true"));
     assert_eq!(
@@ -1592,18 +1556,15 @@ fn post_process_expands_pin_cwd_tilde() {
 #[test]
 fn apply_override_str_apps_tab_order_splits_csv() {
     let mut cfg = Config::default();
-    cfg.observe.enabled = true;
-    Config::apply_override_str(&mut cfg, "apps.tab_order", " observe , work ,, observe ").unwrap();
-    assert_eq!(cfg.apps.tab_order, vec!["observe", "work", "observe"]);
-    assert_eq!(
-        cfg.apps.effective_tab_order(cfg.observe.enabled),
-        ["observe", "work"]
-    );
-    Config::apply_override_str(&mut cfg, "apps.default_tab", "observe").unwrap();
-    assert_eq!(
-        cfg.apps.normalized_default_tab(cfg.observe.enabled),
-        "observe"
-    );
+    Config::apply_override_str(
+        &mut cfg,
+        "apps.tab_order",
+        " plugin:a:b , work ,, plugin:a:b ",
+    )
+    .unwrap();
+    assert_eq!(cfg.apps.tab_order, vec!["plugin:a:b", "work", "plugin:a:b"]);
+    Config::apply_override_str(&mut cfg, "apps.default_tab", "plugin:a:b").unwrap();
+    assert_eq!(cfg.apps.default_tab, "plugin:a:b");
 }
 
 #[test]
@@ -1801,10 +1762,10 @@ fn failover_parses_legacy_bool_and_modern_string() {
     // Per-env legacy bool override too.
     let c: Config = toml::from_str("[env.m0]\nfailover = false\n").unwrap();
     assert_eq!(c.env["m0"].failover, Some(FailoverMode::Halt));
-    // `halt`/`ask` block (modal); `auto` degrades silently.
+    // Every mode blocks (modal): `auto` halts like `halt` since THE-418.
     assert!(FailoverMode::Halt.blocks());
     assert!(FailoverMode::Ask.blocks());
-    assert!(!FailoverMode::Auto.blocks());
+    assert!(FailoverMode::Auto.blocks());
     // An unknown string warns and falls back to the default (halt), never panics.
     let c: Config = toml::from_str("[sandbox]\nfailover = \"nonsense\"\n").unwrap();
     assert_eq!(c.sandbox.failover, FailoverMode::Halt);
@@ -1851,15 +1812,28 @@ fn repo_overlay_parse_error_surfaces_dropped_env_selection() {
 
 #[test]
 fn lenient_env_selector_reads_toml_and_yaml_not_tables() {
-    assert_eq!(lenient_env_selector("env = \"sprites\"\n"), "sprites");
-    assert_eq!(lenient_env_selector("env: bigbox\n"), "bigbox");
+    use crate::config_repo::lenient_env_selector;
+    assert_eq!(
+        lenient_env_selector("env = \"sprites\"\n", OverlayFormat::Toml),
+        "sprites"
+    );
+    assert_eq!(
+        lenient_env_selector("env: bigbox\n", OverlayFormat::Yaml),
+        "bigbox"
+    );
     // Must not match table headers or sibling keys.
     assert_eq!(
-        lenient_env_selector("[env.sprites]\nprovider = \"sprites\"\n"),
+        lenient_env_selector(
+            "[env.sprites]\nprovider = \"sprites\"\n",
+            OverlayFormat::Toml
+        ),
         ""
     );
     assert_eq!(
-        lenient_env_selector("env_name = \"x\"\nenvironment = \"y\"\n"),
+        lenient_env_selector(
+            "env_name = \"x\"\nenvironment = \"y\"\n",
+            OverlayFormat::Toml
+        ),
         ""
     );
 }
@@ -1975,12 +1949,9 @@ run = "echo hi"
     let a = &cfg.actions[0];
     assert!(a.menu);
     assert_eq!(a.hint.as_deref(), Some("logs"));
-    assert!(a.floating); // default_true
-    assert!(a.close_on_exit); // default_true
-    // bare action keeps menu=false and the default_true flags.
+    // bare action keeps menu=false.
     let b = &cfg.actions[1];
     assert!(!b.menu);
-    assert!(b.floating && b.close_on_exit);
     // run-form leaves the composite fields empty.
     assert_eq!(a.run.as_deref(), Some("journalctl -f"));
     assert!(a.action.is_none() && a.params.is_empty());
@@ -2224,8 +2195,15 @@ fn filter_front_is_reserved_and_strict_rejects() {
 
 #[test]
 fn filter_front_lenient_load_behaves_as_tunnel() {
+    // The reserved value survives the lenient load (THE-3351)…
     let cfg: Config = toml::from_str("[sandbox.vpn]\ndns = \"filter-front\"\n").unwrap();
-    assert_eq!(cfg.sandbox.vpn.dns, VpnDnsMode::Tunnel);
+    assert_eq!(cfg.sandbox.vpn.dns, VpnDnsMode::FilterFront);
+    // …but the runtime spec treats it as `tunnel`.
+    let mut vpn = cfg.sandbox.vpn.clone();
+    vpn.provider = crate::config_vpn::VpnProviderKind::Tailscale;
+    let spec = crate::sandbox::build_vpn_spec(&vpn, "c", crate::config::SandboxProfile::Hardened)
+        .expect("enabled vpn yields a spec");
+    assert_eq!(spec.dns_mode, VpnDnsMode::Tunnel);
 }
 
 #[test]

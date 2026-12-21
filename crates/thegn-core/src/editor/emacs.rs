@@ -39,9 +39,11 @@ impl Editor for Emacs {
         let mut argv = vec![EXECUTABLE.into(), "-n".into()];
         if let Some(line) = target.line() {
             argv.push(match target.col() {
-                // The handoff seam is 1-based, while Emacs action-argument
-                // columns are zero-based (column 0 is the leftmost column).
-                Some(col) => format!("+{line}:{}", col.saturating_sub(1)),
+                // Both the handoff seam and Emacs's `+LINE:COLUMN` are
+                // 1-based: server.el's `server-goto-line-column` (and
+                // startup.el for plain `emacs`) call `(move-to-column (1-
+                // column))`, so the column is passed through unchanged.
+                Some(col) => format!("+{line}:{col}"),
                 None => format!("+{line}"),
             });
         }

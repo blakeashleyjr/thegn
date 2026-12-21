@@ -5,7 +5,9 @@ use std::time::Duration;
 use thegn_core::config::PushKind;
 use thegn_core::config_push::PushSinkConfig;
 use thegn_core::notification::Priority;
-use thegn_core::notification_render::{MarkdownFlavor, RenderedNotification, truncate_chars};
+use thegn_core::notification_render::{
+    MarkdownFlavor, RenderedNotification, truncate_chars, truncate_escaped,
+};
 use thegn_core::seam::{Availability, BoxFuture, ProbeReport};
 
 use super::{
@@ -17,18 +19,25 @@ const PUBLISH_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_ATTEMPTS: u32 = 3;
 const RETRY_BACKOFF: Duration = Duration::from_millis(400);
 pub const DISCORD_MESSAGE_LIMIT: usize = 2_000;
+/// Discord rejects an embed whose title exceeds 256 characters.
+pub const DISCORD_EMBED_TITLE_LIMIT: usize = 256;
 
 /// Build a valid Discord incoming-webhook JSON envelope. `content` is bounded
 /// by visible Unicode scalar values, including the marker.
 pub fn payload(notification: &RenderedNotification) -> serde_json::Value {
     serde_json::json!({
-        "content": truncate_chars(&notification.message, DISCORD_MESSAGE_LIMIT, "…"),
+        "content": truncate_escaped(
+        &notification.message,
+        DISCORD_MESSAGE_LIMIT,
+        "…",
+        MarkdownFlavor::Discord,
+    ),
         // Notification text can originate from issue/forge content. Incoming
         // webhooks parse @everyone/@here and user/role mentions by default;
         // outbound alerts must never turn untrusted text into a broadcast.
         "allowed_mentions": { "parse": [] },
         "embeds": [{
-            "title": notification.title,
+            "title": truncate_chars(&notification.title, DISCORD_EMBED_TITLE_LIMIT, "…"),
             "color": priority_color(notification.priority),
         }]
     })
@@ -45,6 +54,8 @@ pub fn priority_color(priority: Priority) -> u32 {
 pub struct DiscordPublisher {
     url: String,
     client: reqwest::Client,
+    /// Re-attempts this provider actually made (reported to the delivery view).
+    retries: std::sync::atomic::AtomicU64,
 }
 
 impl DiscordPublisher {
@@ -52,6 +63,7 @@ impl DiscordPublisher {
         Ok(Self {
             url: resolve_endpoint(&cfg.url)?,
             client: crate::provider::provider_http_client(),
+            retries: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -64,6 +76,7 @@ impl DiscordPublisher {
         Ok(Self {
             url: url.into(),
             client: crate::provider::provider_http_client(),
+            retries: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -90,6 +103,10 @@ impl DiscordPublisher {
     async fn publish_inner(&self, notification: &RenderedNotification) -> Result<(), PushError> {
         let mut last = PushError::Other("no attempt made".into());
         for attempt in 0..MAX_ATTEMPTS {
+            if attempt > 0 {
+                self.retries
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             match self.post_once(notification).await {
                 Ok(()) => return Ok(()),
                 Err(error @ PushError::Transient(_)) => {
@@ -114,6 +131,10 @@ impl DiscordPublisher {
 impl PushProvider for DiscordPublisher {
     fn kind(&self) -> PushKind {
         PushKind::Discord
+    }
+
+    fn retries_made(&self) -> u64 {
+        self.retries.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     fn publish<'a>(&'a self, msg: &'a PushMessage) -> BoxFuture<'a, Result<(), PushError>> {
@@ -172,11 +193,73 @@ mod tests {
     }
 
     #[test]
+    fn payload_bounds_embed_title() {
+        let mut long = notification("body");
+        long.title = "界".repeat(DISCORD_EMBED_TITLE_LIMIT + 10);
+        let value = payload(&long);
+        let title = value["embeds"][0]["title"].as_str().unwrap();
+        assert_eq!(title.chars().count(), DISCORD_EMBED_TITLE_LIMIT);
+        assert!(title.ends_with('…'));
+        assert_eq!(
+            payload(&notification("x"))["embeds"][0]["title"],
+            "tests failed"
+        );
+    }
+
+    #[test]
+    fn legacy_publish_empty_body_falls_back_to_title() {
+        let msg = PushMessage {
+            title: "thegn".into(),
+            body: String::new(),
+            priority: Priority::Notice,
+            tags: Vec::new(),
+        };
+        let value = payload(&legacy_rendered(&msg, MarkdownFlavor::Discord));
+        assert_eq!(value["content"], "thegn");
+    }
+
+    #[test]
+    fn payload_truncation_keeps_discord_escape_pairs_intact() {
+        use thegn_core::notification_render::render;
+
+        let body = format!("{}[example]", "a".repeat(1_991));
+        let rendered = render(
+            NotificationKind::InboxItem,
+            Priority::Notice,
+            &body,
+            "source",
+            "worktree",
+            7,
+            MarkdownFlavor::Discord,
+        );
+        let value = payload(&rendered);
+        let content = value["content"].as_str().unwrap();
+        assert_eq!(content, format!("Inbox: {}…", "a".repeat(1_991)));
+        assert!(content.chars().count() <= DISCORD_MESSAGE_LIMIT);
+        assert!(!content.ends_with("\\…"));
+    }
+
+    #[test]
     fn direct_url_errors_are_redacted() {
         let error = match DiscordPublisher::from_url("not a URL") {
             Ok(_) => panic!("invalid URL accepted"),
             Err(error) => error,
         };
         assert!(!error.to_string().contains("not a URL"));
+    }
+
+    #[test]
+    fn payload_truncation_does_not_escape_the_marker() {
+        // Regression: a cut after the `\\` of `\\*` left a lone backslash
+        // that escaped the `…` marker.
+        let message = format!("{}\\*tail", "a".repeat(DISCORD_MESSAGE_LIMIT - 2));
+        let value = payload(&notification(&message));
+        let content = value["content"].as_str().unwrap();
+        assert!(content.chars().count() <= DISCORD_MESSAGE_LIMIT);
+        assert!(
+            content.ends_with("a…"),
+            "{}",
+            &content[content.len() - 10..]
+        );
     }
 }

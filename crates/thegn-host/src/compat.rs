@@ -17,7 +17,7 @@ fn legacy_alias(args: &[String]) -> Option<LegacyAlias> {
         let arg = args[i].as_str();
         if command.is_none() {
             match arg {
-                "--config" | "--log-level" | "--profile" | "--set" => {
+                "--config" | "--instance" | "--log-level" | "--profile" | "--set" => {
                     i += 2;
                     continue;
                 }
@@ -119,6 +119,27 @@ mod tests {
         assert_eq!(
             legacy_alias(&argv(&["thegn", "--set", "foo=project", "program", "list"])),
             None
+        );
+    }
+
+    #[test]
+    fn instance_selector_value_is_not_mistaken_for_the_command() {
+        assert_eq!(
+            legacy_alias(&argv(&["thegn", "--instance", "dev", "project", "list"])),
+            Some(LegacyAlias::ProjectCommand)
+        );
+        assert_eq!(
+            legacy_alias(&argv(&[
+                "thegn",
+                "--instance",
+                "stable",
+                "wt",
+                "new",
+                "x",
+                "--project",
+                "p"
+            ])),
+            Some(LegacyAlias::ProjectFlag)
         );
     }
 }

@@ -262,8 +262,6 @@ fn probe(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
         .env("GIT_OPTIONAL_LOCKS", "0")
         .args([
             "-c",
-            "core.fsmonitor=false",
-            "-c",
             "core.hooksPath=/dev/null",
             "-c",
             "gc.auto=0",
@@ -773,6 +771,15 @@ type GateSelection = (
     bool,
 );
 
+fn warn_reusable_gate_admission_unavailable(base: &Path, error: &anyhow::Error) {
+    tracing::warn!(
+        target: "thegn::merge_gate",
+        path = %base.display(),
+        error = %format!("{error:#}"),
+        "reused gate admission unavailable; selecting an isolated gate"
+    );
+}
+
 fn unique_selection(config: &MergeQueueConfig) -> Result<GateSelection> {
     // Once Git may populate the child, do not let TempDir::drop perform
     // recursive cleanup after a failed/replaced identity check.
@@ -825,13 +832,7 @@ impl Workspace {
         );
         let resolved = String::from_utf8(probe(
             repo.path(),
-            &[
-                "-c",
-                "core.fsmonitor=false",
-                "rev-parse",
-                "--verify",
-                &format!("{oid}^{{commit}}"),
-            ],
+            &["rev-parse", "--verify", &format!("{oid}^{{commit}}")],
         )?)
         .context("requested gate commit could not be resolved")?;
         ensure!(
@@ -858,14 +859,8 @@ impl Workspace {
                         Lock::acquire(&base.join("wt.lock")).context("gate lock unavailable")?;
                     Ok((parent, lock, base.clone()))
                 })()
-                .map_err(|error| {
-                    tracing::warn!(
-                        target: "thegn::merge_gate",
-                        path = %base.display(),
-                        error = %error,
-                        "reused gate admission unavailable; selecting an isolated gate"
-                    );
-                    error
+                .inspect_err(|error| {
+                    warn_reusable_gate_admission_unavailable(base, error);
                 })
                 .ok()
             });
@@ -914,32 +909,14 @@ impl Workspace {
                     lock.verify()?;
                 }
                 ensure!(
-                    gate_git_ok(
-                        &wt,
-                        &[
-                            "-c",
-                            "core.fsmonitor=false",
-                            "checkout",
-                            "--detach",
-                            "--force",
-                            oid
-                        ]
-                    ),
+                    gate_git_ok(&wt, &["checkout", "--detach", "--force", oid]),
                     "gate checkout failed; existing path retained without repair"
                 );
                 previous.verify(Some(oid))?;
                 ensure!(
                     gate_git_ok(
                         &wt,
-                        &[
-                            "-c",
-                            "core.fsmonitor=false",
-                            "-c",
-                            "core.hooksPath=/dev/null",
-                            "clean",
-                            "-ffdx",
-                            "-q"
-                        ]
+                        &["-c", "core.hooksPath=/dev/null", "clean", "-ffdx", "-q"]
                     ),
                     "gate cleanup of untracked files failed; existing path retained"
                 );
@@ -952,7 +929,7 @@ impl Workspace {
                         repo.path(),
                         &[
                             "-c",
-                            "core.fsmonitor=false",
+                            "worktree.useRelativePaths=false",
                             "worktree",
                             "add",
                             "--detach",
@@ -1009,14 +986,7 @@ impl Workspace {
             command
                 .env("GIT_INDEX_FILE", &index.path)
                 .env("GIT_TERMINAL_PROMPT", "0")
-                .args([
-                    "-c",
-                    "core.fsmonitor=false",
-                    "-c",
-                    "core.trustctime=true",
-                    "-c",
-                    "core.checkstat=default",
-                ])
+                .args(["-c", "core.trustctime=true", "-c", "core.checkstat=default"])
                 .args(args)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -1131,10 +1101,11 @@ impl Workspace {
                 command,
             );
         }
-        let direct = thegn_core::shellinv::direct_argv(command);
+        let shell = thegn_core::util::shell();
+        let direct = thegn_core::shellinv::direct_argv(command, &shell);
         let inner = direct
             .clone()
-            .unwrap_or_else(|| thegn_core::shellinv::run_argv(&thegn_core::util::shell(), command));
+            .unwrap_or_else(|| gate_shell_argv(&shell, command));
         let (argv, wrap) = thegn_core::sandbox_cpucap::wrap_background_argv_tagged_reporting(
             inner,
             &thegn_core::sandbox_cpucap::ScopeTag {
@@ -1142,8 +1113,12 @@ impl Workspace {
                 worktree: self.repo.root.path().to_string_lossy().into_owned(),
             },
         );
-        let exec_confirmed =
-            direct.is_some() && wrap != thegn_core::sandbox_cpucap::BackgroundWrap::Wrapped;
+        let exec_confirmed = direct.is_some()
+            && !matches!(
+                wrap,
+                thegn_core::sandbox_cpucap::BackgroundWrap::Wrapped
+                    | thegn_core::sandbox_cpucap::BackgroundWrap::NotInSlice
+            );
         let scope_wrapped = systemd_scope_argv(&argv);
         let mut command = std::process::Command::new(&argv[0]);
         command
@@ -1188,12 +1163,57 @@ struct NativeWorkspace {
     common: Option<PathBuf>,
 }
 
+fn quarantine_failed_native_prepare<T>(
+    worktree: &Path,
+    prepare: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let result = prepare();
+    if let Err(error) = &result {
+        record_external_quarantine(
+            worktree,
+            &format!("isolated gate preparation failed after worktree registration: {error}"),
+        );
+    }
+    result
+}
+
 impl NativeWorkspace {
+    fn prepare(repo: &Path, oid: &str, config: &MergeQueueConfig) -> Result<Self> {
+        Self::prepare_with(repo, oid, |repo, parent, worktree| {
+            let tracked_snapshot = TrackedSnapshot::capture(&worktree)?;
+            if !config.gate_target_dir.is_empty() {
+                tracing::info!(
+                    target: "thegn::merge_gate",
+                    configured = %config.gate_target_dir,
+                    "isolated gate ignores gate_target_dir; it builds in a private target"
+                );
+            }
+            let (target, _) = gate_target_for(&config.gate_target_dir, None, &parent)?;
+            let this = Self {
+                repo,
+                parent,
+                worktree: worktree.clone(),
+                oid: oid.to_owned(),
+                target,
+                tracked_snapshot,
+                exec: GateExec::Host,
+                common: None,
+            };
+            this.verify()?;
+            this.verify_no_workspace_inputs()?;
+            Ok(this)
+        })
+    }
+
     #[expect(
         clippy::disallowed_methods,
         reason = "the isolated gate is an off-loop worker and captures bounded Git output"
     )]
-    fn prepare(repo: &Path, oid: &str, config: &MergeQueueConfig) -> Result<Self> {
+    fn prepare_with(
+        repo: &Path,
+        oid: &str,
+        prepare: impl FnOnce(PathBuf, PathBuf, PathBuf) -> Result<Self>,
+    ) -> Result<Self> {
         let repo = std::fs::canonicalize(repo).context("gate repository unavailable")?;
         let temporary = tempfile::Builder::new()
             .prefix("thegn-gate-")
@@ -1203,7 +1223,7 @@ impl NativeWorkspace {
         let output = gate_git(&repo)
             .args([
                 "-c",
-                "core.fsmonitor=false",
+                "worktree.useRelativePaths=false",
                 "worktree",
                 "add",
                 "--detach",
@@ -1220,28 +1240,7 @@ impl NativeWorkspace {
             worktree.display(),
             output_tail(&output)
         );
-        let tracked_snapshot = TrackedSnapshot::capture(&worktree)?;
-        if !config.gate_target_dir.is_empty() {
-            tracing::info!(
-                target: "thegn::merge_gate",
-                configured = %config.gate_target_dir,
-                "isolated gate ignores gate_target_dir; it builds in a private target"
-            );
-        }
-        let (target, _) = gate_target_for(&config.gate_target_dir, None, &parent)?;
-        let this = Self {
-            repo,
-            parent,
-            worktree,
-            oid: oid.to_owned(),
-            target,
-            tracked_snapshot,
-            exec: GateExec::Host,
-            common: None,
-        };
-        this.verify()?;
-        this.verify_no_workspace_inputs()?;
-        Ok(this)
+        quarantine_failed_native_prepare(&worktree.clone(), || prepare(repo, parent, worktree))
     }
 
     #[expect(
@@ -1250,7 +1249,7 @@ impl NativeWorkspace {
     )]
     fn verify(&self) -> Result<()> {
         let output = gate_git(&self.worktree)
-            .args(["-c", "core.fsmonitor=false", "rev-parse", "HEAD"])
+            .args(["rev-parse", "HEAD"])
             .output()
             .context("isolated gate HEAD could not be inspected")?;
         ensure!(
@@ -1312,10 +1311,11 @@ impl NativeWorkspace {
                 command,
             );
         }
-        let direct = thegn_core::shellinv::direct_argv(command);
+        let shell = thegn_core::util::shell();
+        let direct = thegn_core::shellinv::direct_argv(command, &shell);
         let inner = direct
             .clone()
-            .unwrap_or_else(|| thegn_core::shellinv::run_argv(&thegn_core::util::shell(), command));
+            .unwrap_or_else(|| gate_shell_argv(&shell, command));
         let (argv, wrap) = thegn_core::sandbox_cpucap::wrap_background_argv_tagged_reporting(
             inner,
             &thegn_core::sandbox_cpucap::ScopeTag {
@@ -1323,8 +1323,12 @@ impl NativeWorkspace {
                 worktree: self.repo.to_string_lossy().into_owned(),
             },
         );
-        let exec_confirmed =
-            direct.is_some() && wrap != thegn_core::sandbox_cpucap::BackgroundWrap::Wrapped;
+        let exec_confirmed = direct.is_some()
+            && !matches!(
+                wrap,
+                thegn_core::sandbox_cpucap::BackgroundWrap::Wrapped
+                    | thegn_core::sandbox_cpucap::BackgroundWrap::NotInSlice
+            );
         let scope_wrapped = systemd_scope_argv(&argv);
         let mut command = std::process::Command::new(&argv[0]);
         command
@@ -1355,8 +1359,6 @@ impl NativeWorkspace {
     fn cleanup(&self) -> Result<()> {
         let output = gate_git(&self.repo)
             .args([
-                "-c",
-                "core.fsmonitor=false",
                 "worktree",
                 "remove",
                 "--force",
@@ -1444,8 +1446,14 @@ fn run_native_isolated(
         Ok(verdict)
     })();
     if poisoned {
-        if let Ok(GateVerdict::Error { reason, .. }) = &verdict {
-            record_external_quarantine(&workspace.worktree, reason);
+        // The retained workspace must be operator-visible whether the hold
+        // is a poisoned capture or a snapshot/input verification error.
+        match &verdict {
+            Ok(GateVerdict::Error { reason, .. }) => {
+                record_external_quarantine(&workspace.worktree, reason);
+            }
+            Err(error) => record_external_quarantine(&workspace.worktree, &format!("{error:#}")),
+            Ok(_) => {}
         }
         return verdict;
     }
@@ -1628,6 +1636,18 @@ fn sealed_command(
     crate::gate_sandbox::scrub_sealed_env(&mut command, &spec.env);
     let scope_wrapped = systemd_scope_argv(&argv);
     Ok((command, false, env_file, scope_wrapped))
+}
+
+fn gate_shell_argv(shell: &str, command: &str) -> Vec<String> {
+    if thegn_core::shellinv::flavor_of(shell) == thegn_core::shellinv::ShellFlavor::Pwsh {
+        let command = format!(
+            "try {{ {command} }} catch \
+             [System.Management.Automation.CommandNotFoundException] {{ exit 127 }}"
+        );
+        thegn_core::shellinv::run_argv(shell, &command)
+    } else {
+        thegn_core::shellinv::run_argv(shell, command)
+    }
 }
 
 /// Run a prepared gate command under the shared capture (timeout and reap).
@@ -1920,6 +1940,15 @@ fn capture_verdict_inner(
                 class: GateErrorClass::Cancelled,
             },
             false,
+        ),
+        Capture::CancelledPoisoned { reason, log } => (
+            GateVerdict::Error {
+                reason,
+                log,
+                phase: if setup { GatePhase::Setup } else { GatePhase::Gate },
+                class: GateErrorClass::Cancelled,
+            },
+            true,
         ),
         Capture::SpawnFailed { reason, log } => (
             GateVerdict::Error {

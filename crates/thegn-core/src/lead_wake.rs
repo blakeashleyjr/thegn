@@ -257,29 +257,24 @@ pub type SessionRow = (String, Option<String>, Option<String>, bool, i64);
 /// canonical notes dir and whose worktree, if any, is that same dir (a
 /// compositor pane reports its cwd as its worktree). `None` means no tab is
 /// open (the host runs a headless turn instead).
-pub fn pick_lead_session(sessions: &[SessionRow], notes_dir: &str) -> Option<String> {
-    let want = trim_slash(notes_dir);
-    if want.is_empty() {
+pub fn pick_lead_session(sessions: &[SessionRow], notes_dir: &std::path::Path) -> Option<String> {
+    if notes_dir.as_os_str().is_empty() {
         return None;
     }
+    let want = notes_dir;
     sessions
         .iter()
         .filter(|(_, cwd, worktree, live, _)| {
             *live
-                && worktree.as_deref().is_none_or(|w| trim_slash(w) == want)
-                && cwd.as_deref().map(trim_slash) == Some(want)
+                && worktree
+                    .as_deref()
+                    .is_none_or(|w| std::path::Path::new(w) == want)
+                && cwd
+                    .as_deref()
+                    .is_some_and(|cwd| std::path::Path::new(cwd) == want)
         })
         .max_by_key(|(id, .., created)| (*created, id.clone()))
         .map(|(id, ..)| id.clone())
-}
-
-fn trim_slash(p: &str) -> &str {
-    let t = p.trim_end_matches('/');
-    if t.is_empty() && p.starts_with('/') {
-        "/"
-    } else {
-        t
-    }
 }
 
 #[cfg(test)]
@@ -455,10 +450,16 @@ mod tests {
             row("other", Some("/home/u/code"), None, true, 50),
             row("nocwd", None, None, true, 60),
         ];
-        assert_eq!(pick_lead_session(&rows, notes).as_deref(), Some("tabwt"));
-        assert_eq!(pick_lead_session(&rows, "/nowhere"), None);
-        assert_eq!(pick_lead_session(&rows, ""), None);
-        assert_eq!(pick_lead_session(&[], notes), None);
+        assert_eq!(
+            pick_lead_session(&rows, std::path::Path::new(notes)).as_deref(),
+            Some("tabwt")
+        );
+        assert_eq!(
+            pick_lead_session(&rows, std::path::Path::new("/nowhere")),
+            None
+        );
+        assert_eq!(pick_lead_session(&rows, std::path::Path::new("")), None);
+        assert_eq!(pick_lead_session(&[], std::path::Path::new(notes)), None);
         let prefix = vec![row(
             "p",
             Some("/home/u/.local/state/thegn/lead-x"),
@@ -466,6 +467,9 @@ mod tests {
             true,
             1,
         )];
-        assert_eq!(pick_lead_session(&prefix, notes), None);
+        assert_eq!(
+            pick_lead_session(&prefix, std::path::Path::new(notes)),
+            None
+        );
     }
 }

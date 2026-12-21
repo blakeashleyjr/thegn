@@ -64,8 +64,8 @@ struct LeadHost<'a> {
     /// The config file (`Config::path()`): its dir is masked and only the
     /// file itself is re-exposed read-only.
     config_path: PathBuf,
-    /// Resolve the agent command's program on the host `PATH`.
-    agent_program: &'a dyn Fn(&str) -> Option<PathBuf>,
+    /// Resolve the agent command's program on the host, relative to its launch cwd.
+    agent_program: &'a dyn Fn(&str, &Path) -> Option<PathBuf>,
     /// The thegn executable (`thegn mcp serve` runs it inside the Lead).
     current_exe: &'a dyn Fn() -> Option<PathBuf>,
 }
@@ -152,7 +152,7 @@ fn host_paths() -> LeadHost<'static> {
         home: env_home(),
         thegn_dir: thegn_core::util::thegn_dir(),
         config_path: Config::path(),
-        agent_program: &which_program,
+        agent_program: &which_program_at,
         current_exe: &current_exe,
     }
 }
@@ -171,7 +171,17 @@ fn real_sandbox_backend() -> anyhow::Result<SandboxBackend> {
     }
 }
 
-fn which_program(word: &str) -> Option<PathBuf> {
+pub(super) fn which_program_at(word: &str, cwd: &Path) -> Option<PathBuf> {
+    let path = Path::new(word);
+    if path.is_absolute() || word.contains('/') || word.contains('\\') {
+        let path = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            cwd.join(path)
+        };
+        let path = path.canonicalize().ok()?;
+        return thegn_core::util::is_executable_file(&path).then_some(path);
+    }
     thegn_core::util::which_path(word).map(PathBuf::from)
 }
 
@@ -179,10 +189,30 @@ fn current_exe() -> Option<PathBuf> {
     std::env::current_exe().ok()
 }
 
-fn revoke_mcp_token(cfg: &Config, caller: &str) {
-    if let Err(error) = crate::lead::mcp::revoke_tab_token(cfg, caller) {
+/// A launch that failed after the mint revokes only its own token: it shifted
+/// no tab, so the close path's "this index and above" revoke would cut off
+/// every running tab above it.
+fn revoke_mcp_token(_cfg: &Config, caller: &str) {
+    let result = (|| {
+        let db = thegn_core::db::Db::open()?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| thegn_core::time_policy::saturating_i64(d.as_millis()))
+            .unwrap_or(0);
+        revoke_mcp_token_in(&db, &thegn_core::util::xdg_state_home(), now, caller)
+    })();
+    if let Err(error) = result {
         tracing::debug!(%caller, %error, "could not revoke Lead token after launch preflight failed");
     }
+}
+
+fn revoke_mcp_token_in(
+    store: &dyn thegn_core::store::ControlStore,
+    state_home: &Path,
+    now: i64,
+    caller: &str,
+) -> anyhow::Result<usize> {
+    crate::lead::mcp::revoke_launch_token_in(store, state_home, now, caller)
 }
 
 #[cfg(test)]
@@ -318,14 +348,8 @@ fn launch_spec_with(
     let kept = reexposed_repos(&repo_roots, &masks.state_dirs);
     let mut reexposed = writable.clone();
     reexposed.extend(kept.iter().cloned());
-    let program_name = if backend == SandboxBackend::Seatbelt {
-        split_lead_argv(&command).and_then(|argv| argv.into_iter().next())
-    } else {
-        command.split_whitespace().next().map(str::to_owned)
-    };
-    let program = program_name
-        .as_deref()
-        .and_then(|word| (host.agent_program)(word));
+    let program_name = lead_program_arg(&command)?;
+    let program = (host.agent_program)(&program_name, &notes);
     let current_exe = (host.current_exe)();
     for (what, path) in [
         ("agent binary", program.clone()),
@@ -431,7 +455,16 @@ fn launch_spec_with(
 
     let plan = LeadMountPlan {
         writable,
-        masked,
+        masked: {
+            let mut masked = masked;
+            if backend == SandboxBackend::Seatbelt
+                && !lead.macos_keychain
+                && let Some(home) = &host.home
+            {
+                masked.push(home.join("Library/Keychains"));
+            }
+            masked
+        },
         state_masked,
         masked_files,
         readable,
@@ -474,7 +507,8 @@ fn launch_spec_with(
             ];
             let mut sandbox_inner = relay;
             sandbox_inner.extend(inner);
-            let sandboxed = lead_sandbox::bwrap_argv(&plan, &sandbox_inner);
+            let sandboxed = lead_sandbox::bwrap_argv(&plan, &sandbox_inner)
+                .map_err(|why| anyhow::anyhow!("the Lead sandbox was refused: {why}"))?;
             let sandboxed = wrap_lead_cpu(mode, &notes, sandboxed);
             let mut argv = vec![
                 exe.to_string_lossy().into_owned(),
@@ -507,15 +541,19 @@ fn launch_spec_with(
             let program = resolved;
             inner[0] = program.to_string_lossy().into_owned();
             let temp_dir = runtime_dir.join("tmp");
-            let aliases = seatbelt_aliases(&plan, &temp_dir);
+            let aliases = seatbelt_aliases(&plan, &temp_dir, host.home.as_deref(), &guarded);
             let profile = lead_sandbox::seatbelt_profile(
                 &plan,
                 &lead_sandbox::LeadSeatbeltNet {
                     proxy_port,
                     control_port: listener_port,
                     temp_dir: temp_dir.clone(),
+                    runtime_dir: runtime_dir.clone(),
                 },
                 &aliases,
+                host.home.as_deref(),
+                &guarded,
+                !lead.macos_keychain,
             )
             .map_err(|error| anyhow::anyhow!("rendering the Lead Seatbelt profile: {error}"))?;
             let mut sandboxed = vec![
@@ -572,6 +610,7 @@ fn launch_spec_with(
             argv,
             cwd: Some(notes),
             env,
+            secret_env_file: None,
             backend: match backend {
                 SandboxBackend::Bwrap => "bwrap",
                 SandboxBackend::Seatbelt => "sandbox-exec",
@@ -580,6 +619,7 @@ fn launch_spec_with(
             warnings: Vec::new(),
             degraded: false,
             remote: false,
+            provider_sandbox: false,
         },
         prompt_file,
     };
@@ -665,6 +705,45 @@ fn split_lead_argv(command: &str) -> Option<Vec<String>> {
     (!argv.is_empty()).then_some(argv)
 }
 
+/// Parse the command's first argv word without shell evaluation. A leading
+/// environment assignment would make the actual program differ from argv[0]
+/// and must not bypass the host-side hidden-binary check.
+pub(super) fn lead_program_arg(command: &str) -> anyhow::Result<String> {
+    let mut quote = None;
+    let mut escaped = false;
+    let mut end = command.len();
+    for (index, ch) in command.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match (quote, ch) {
+            (Some('\''), '\'') | (Some('"'), '"') => quote = None,
+            (Some('"'), '\\') | (None, '\\') => escaped = true,
+            (Some(_), _) => {}
+            (None, '\'') => quote = Some('\''),
+            (None, '"') => quote = Some('"'),
+            (None, ch) if ch.is_whitespace() => {
+                end = index;
+                break;
+            }
+            _ => {}
+        }
+    }
+    let argv = split_lead_argv(&command[..end])
+        .context("the Lead command's program is not a supported argv word")?;
+    let program = argv.first().context("the Lead command has no program")?;
+    if let Some((name, _)) = program.split_once('=')
+        && !name.is_empty()
+        && name.bytes().enumerate().all(|(index, byte)| {
+            byte == b'_' || byte.is_ascii_alphabetic() || (index > 0 && byte.is_ascii_digit())
+        })
+    {
+        bail!("the Lead command must not start with an environment assignment");
+    }
+    Ok(program.clone())
+}
+
 fn lead_runtime_dir(state_home: &Path) -> anyhow::Result<PathBuf> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -687,7 +766,12 @@ fn lead_runtime_dir(state_home: &Path) -> anyhow::Result<PathBuf> {
     Ok(path)
 }
 
-fn seatbelt_aliases(plan: &LeadMountPlan, temp_dir: &Path) -> lead_sandbox::LeadSeatbeltAliases {
+fn seatbelt_aliases(
+    plan: &LeadMountPlan,
+    temp_dir: &Path,
+    home: Option<&Path>,
+    guarded_roots: &[PathBuf],
+) -> lead_sandbox::LeadSeatbeltAliases {
     let mut paths = plan
         .masked
         .iter()
@@ -710,6 +794,13 @@ fn seatbelt_aliases(plan: &LeadMountPlan, temp_dir: &Path) -> lead_sandbox::Lead
         .map(PathBuf::from),
     );
     paths.insert(temp_dir.to_path_buf());
+    if let Some(runtime_dir) = temp_dir.parent() {
+        paths.insert(runtime_dir.to_path_buf());
+    }
+    if let Some(home) = home {
+        paths.insert(home.to_path_buf());
+    }
+    paths.extend(guarded_roots.iter().cloned());
     lead_sandbox::LeadSeatbeltAliases {
         paths: paths
             .into_iter()
@@ -1362,6 +1453,37 @@ mod tests {
         );
         assert!(split_lead_argv("claude && touch marker").is_none());
         assert!(split_lead_argv("claude $HOME").is_none());
+        assert_eq!(
+            lead_program_arg("'/opt/My Tools/claude' --flag").unwrap(),
+            "/opt/My Tools/claude"
+        );
+        assert_eq!(
+            lead_program_arg("claude --add-dir \"$HOME/notes\"").unwrap(),
+            "claude"
+        );
+        assert!(lead_program_arg("FOO=1 claude").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn explicit_program_lookup_uses_launch_cwd_and_requires_executable_files() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path().join("notes");
+        let bin = cwd.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let program = bin.join("claude");
+        std::fs::write(&program, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert_eq!(which_program_at("bin/claude", &cwd), Some(program));
+        std::fs::set_permissions(
+            cwd.join("bin/claude"),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        assert_eq!(which_program_at("bin/claude", &cwd), None);
     }
 
     struct Fixture {
@@ -1372,6 +1494,8 @@ mod tests {
         listener: Option<std::net::SocketAddr>,
         /// What the injected `PATH` lookup and `current_exe` answer.
         program: Option<PathBuf>,
+        /// Optional exact word expected by the injected program resolver.
+        program_word: Option<String>,
         exe: Option<PathBuf>,
     }
 
@@ -1402,6 +1526,7 @@ mod tests {
             cfg,
             listener: Some("127.0.0.1:4242".parse().unwrap()),
             program: None,
+            program_word: None,
             exe: Some(exe),
         }
     }
@@ -1466,7 +1591,14 @@ mod tests {
                 })
             };
         let program = fx.program.clone();
-        let agent_program = move |_: &str| program.clone();
+        let expected = fx.program_word.clone();
+        let agent_program = move |word: &str, _: &Path| {
+            if expected.as_deref().is_none_or(|expected| expected == word) {
+                program.clone()
+            } else {
+                None
+            }
+        };
         let exe = fx.exe.clone();
         let current_exe = move || exe.clone();
         launch_spec_with(
@@ -1493,6 +1625,101 @@ mod tests {
 
     fn headless(fx: &Fixture, prompt: &str, bwrap: bool) -> anyhow::Result<LeadLaunch> {
         run_mode(fx, LeadMode::Headless { prompt }, bwrap, vec![], vec![])
+    }
+
+    #[test]
+    fn launch_cleanup_callback_revokes_failed_tab_and_preserves_higher_running_tab() {
+        use thegn_core::store::ControlStore;
+
+        let mut fx = fixture();
+        isolated(&mut fx);
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        let state_home = fx.root.join("state");
+        let ro = thegn_core::control::ScopeSet::of(&[thegn_core::control::Scope::Read]);
+        for label in ["lead:lead/0", "lead:lead/1", "lead:lead/2"] {
+            let token = crate::lead::mcp::mint_lead_token(&db, ro, 1, label, 0).unwrap();
+            assert!(!token.token.is_empty());
+        }
+        let ctl = crate::lead::mcp::control_dir_in(&state_home).unwrap();
+        for label in ["lead:lead/0", "lead:lead/2"] {
+            ctl.write_owner_only_atomic(&crate::lead::mcp::mcp_file_name(label), b"{}")
+                .unwrap();
+        }
+
+        let mcp = |_: &Config, _: &Path, caller: &str| {
+            let token = crate::lead::mcp::mint_lead_token(&db, ro, 2, caller, 0)?;
+            assert!(!token.token.is_empty());
+            ctl.write_owner_only_atomic(&crate::lead::mcp::mcp_file_name(caller), b"{}")?;
+            Ok(crate::lead::mcp::LeadMcpPlan {
+                // The invalid address fails after the token has been minted
+                // and the launch cleanup guard has been armed.
+                control_addr: Some("0.0.0.0:4242".parse().unwrap()),
+                ..Default::default()
+            })
+        };
+        let revoke = |_: &Config, caller: &str| {
+            let revoked = revoke_mcp_token_in(&db, &state_home, 3, caller).unwrap();
+            assert_eq!(revoked, 1);
+        };
+        let backend = || Ok(SandboxBackend::Bwrap);
+        let roots = || Ok(Vec::new());
+        let control_dirs = |_: &Config| Vec::new();
+        let program = fx.program.clone();
+        let agent_program = move |_: &str, _: &Path| program.clone();
+        let exe = fx.exe.clone();
+        let current_exe = move || exe.clone();
+        let result = launch_spec_with(
+            &fx.cfg,
+            LeadMode::Interactive {
+                group: "lead",
+                tab: 1,
+            },
+            &LeadHost {
+                sandbox_backend: &backend,
+                repo_roots: &roots,
+                control_dirs: &control_dirs,
+                mcp: &mcp,
+                revoke_mcp: &revoke,
+                daemon_owned: true,
+                state_home: state_home.clone(),
+                data_home: fx.root.join("data"),
+                cache_home: fx.root.join("cache"),
+                home: Some(fx.root.join("home")),
+                thegn_dir: fx.root.join("thegn-home"),
+                config_path: fx.root.join("config/thegn/config.toml"),
+                agent_program: &agent_program,
+                current_exe: &current_exe,
+            },
+        );
+        assert!(
+            result.is_err(),
+            "the injected non-loopback listener must fail"
+        );
+
+        let mut live: Vec<String> = db
+            .pairings()
+            .unwrap()
+            .into_iter()
+            .filter(|row| row.revoked_at.is_none())
+            .map(|row| row.label)
+            .collect();
+        live.sort();
+        assert_eq!(live, ["lead:lead/0", "lead:lead/2"]);
+        assert!(
+            ctl.path()
+                .join(crate::lead::mcp::mcp_file_name("lead:lead/0"))
+                .exists()
+        );
+        assert!(
+            !ctl.path()
+                .join(crate::lead::mcp::mcp_file_name("lead:lead/1"))
+                .exists()
+        );
+        assert!(
+            ctl.path()
+                .join(crate::lead::mcp::mcp_file_name("lead:lead/2"))
+                .exists()
+        );
     }
 
     fn set_agent(fx: &mut Fixture, toml_entry: &str) {
@@ -1674,8 +1901,55 @@ mod tests {
     }
 
     #[test]
+    fn launch_spec_refuses_environment_prefixed_programs() {
+        let mut fx = fixture();
+        fx.cfg.agents =
+            vec![toml::from_str("name = \"lead-agent\"\ncommand = \"FOO=1 claude\"").unwrap()];
+
+        let error = run(&fx, true, vec![], vec![]).unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("must not start with an environment assignment"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn seatbelt_launch_default_omits_keychain_specific_denies() {
+        let mut fx = fixture();
+        let program = fx.root.join("lead-agent");
+        std::fs::write(&program, "fixture executable").unwrap();
+        fx.program = Some(program);
+
+        let launch = run_mode_backend(
+            &fx,
+            LeadMode::Interactive {
+                group: "lead",
+                tab: 0,
+            },
+            Ok(SandboxBackend::Seatbelt),
+            vec![],
+            vec![],
+        )
+        .unwrap();
+        let profile = launch
+            .spec
+            .argv
+            .iter()
+            .find(|arg| arg.contains("(allow default"))
+            .unwrap();
+
+        assert!(!profile.contains("com.apple.SecurityServer"));
+        assert!(!profile.contains("com.apple.securityd"));
+        assert!(!profile.contains("Library/Keychains"));
+    }
+
+    #[test]
     fn seatbelt_launch_uses_host_proxy_and_absolute_agent_program() {
         let mut fx = fixture();
+        fx.cfg.lead.as_mut().unwrap().macos_keychain = false;
         let state = fx.root.join("state");
         std::fs::remove_dir(&state).unwrap();
         let canonical_state = fx.root.join("resolved-state");
@@ -1727,6 +2001,9 @@ mod tests {
         assert_eq!(profile.matches("(allow network-outbound").count(), 2);
         assert!(profile.contains("(deny network*\n)"));
         assert!(profile.contains("com.apple.dnssd.service"));
+        assert!(profile.contains("com.apple.SecurityServer"));
+        assert!(profile.contains("com.apple.securityd"));
+        assert!(profile.contains("Library/Keychains"));
         assert!(profile.contains("mDNSResponder"));
         let temp_dir = spec
             .env
@@ -2298,7 +2575,7 @@ mod tests {
             |_: &Config, _: &Path, _: &str| -> anyhow::Result<crate::lead::mcp::LeadMcpPlan> {
                 panic!("the mask set mints nothing")
             };
-        let none = |_: &str| -> Option<PathBuf> { None };
+        let none = |_: &str, _: &Path| -> Option<PathBuf> { None };
         let no_exe = || -> Option<PathBuf> { None };
         mask_set_for_platform(
             &LeadHost {
@@ -2398,6 +2675,24 @@ mod tests {
             "{err}"
         );
         assert!(err.contains("~/.local/bin"), "{err}");
+    }
+
+    #[test]
+    fn bwrap_checks_a_quoted_program_word_even_when_later_args_expand() {
+        let mut fx = fixture();
+        let local = fx.root.join("home/.claude/local");
+        std::fs::create_dir_all(&local).unwrap();
+        let program = local.join("claude");
+        std::fs::write(&program, "").unwrap();
+        let command = format!("'{}' --add-dir \"$HOME/notes\"", program.display());
+        fx.cfg.agents[0].command = command;
+        fx.program = Some(program.clone());
+        fx.program_word = Some(program.to_string_lossy().into_owned());
+
+        let err = run(&fx, true, vec![], vec![]).unwrap_err().to_string();
+
+        assert!(err.starts_with("the Lead's agent binary "), "{err}");
+        assert!(err.contains(&program.display().to_string()), "{err}");
     }
 
     #[test]

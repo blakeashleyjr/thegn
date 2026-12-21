@@ -40,6 +40,52 @@ fn compiled_command_keeps_configured_timeout_and_validates_its_range() {
     assert!(!errors[0].contains("echo safe"));
 }
 
+#[test]
+fn terminal_mode_ignores_timeout_range() {
+    // Terminal-mode commands are not timed, so an out-of-range timeout must
+    // not refuse an otherwise valid command; captured modes still reject it.
+    for timeout in [0, MAX_TIMEOUT_SECS + 1] {
+        let mut cmd = config("echo safe");
+        cmd.output = GitCmdOutput::Terminal;
+        cmd.timeout_secs = timeout;
+        assert!(validate_commands(std::slice::from_ref(&cmd)).is_empty());
+        assert!(compile(&cmd, &TemplateCtx::default()).is_ok());
+        cmd.output = GitCmdOutput::None;
+        assert_eq!(validate_commands(&[cmd]).len(), 1);
+    }
+}
+
+#[test]
+fn reserved_menu_keys_still_compile_for_enter_selection() {
+    for key in ["j", "J", "k", "K", "q", "Q"] {
+        let mut cmd = config("echo safe");
+        cmd.key = key.into();
+        assert!(
+            validate_commands(std::slice::from_ref(&cmd)).is_empty(),
+            "key {key}"
+        );
+        assert!(compile(&cmd, &TemplateCtx::default()).is_ok(), "key {key}");
+    }
+}
+
+#[test]
+fn config_validation_warns_about_reserved_custom_command_keys() {
+    for key in ["j", "K", "q"] {
+        let body = format!(
+            "[[git_commands]]\nkey = '{key}'\ncommand = 'echo safe'\ntemplate_policy = 'safe'\n"
+        );
+        let diagnostics = crate::config_validate::validate_diagnostics(&body);
+        assert!(
+            diagnostics.iter().any(|diagnostic| {
+                diagnostic.severity == crate::config_validate::ValidationSeverity::Warning
+                    && diagnostic.message.contains("git_commands[0].key")
+                    && diagnostic.message.contains("reserved menu key")
+            }),
+            "key {key}: {diagnostics:?}"
+        );
+    }
+}
+
 fn context(value: &str) -> TemplateCtx {
     TemplateCtx {
         selected_commit: Some(CommitVars {
@@ -125,6 +171,15 @@ fn cumulative_and_quote_amplification_budgets_fail_during_construction() {
 }
 
 #[test]
+fn argv_size_limit_counts_quotes_for_a_leading_equals_argument() {
+    let mut cmd = config("");
+    cmd.template_policy = None;
+    cmd.argv = vec!["printf".into(), "{{.SelectedFile}}".into()];
+    let value_len = 1024 * 1024 - "printf".len() - 1;
+    assert!(compile(&cmd, &context(&format!("={}", "x".repeat(value_len - 1)))).is_err());
+}
+
+#[test]
 fn every_data_family_is_inert_across_modes_and_transport_projections() {
     let dir = tempfile::tempdir().unwrap();
     let sentinel = dir.path().join("must-not-exist");
@@ -192,6 +247,50 @@ fn every_data_family_is_inert_across_modes_and_transport_projections() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn production_remote_projection_keeps_hostile_values_literal_under_fish() {
+    let Some(fish) = crate::util::which_path("fish") else {
+        return;
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let sentinel = temp.path().join("must-not-exist");
+    let value = format!("\\';touch {};#", sentinel.display());
+    let ctx = context(&value);
+    let loc = GitLoc::Remote {
+        ssh: SshTarget::plain("example-host".into(), 22, false),
+        path: temp.path().to_string_lossy().into_owned(),
+    };
+
+    let mut safe = config("printf '%s' {{.SelectedCommit.Subject}}");
+    safe.output = GitCmdOutput::None;
+    let mut argv = config("");
+    argv.output = GitCmdOutput::None;
+    argv.template_policy = None;
+    argv.argv = vec![
+        "printf".into(),
+        "%s".into(),
+        "{{.SelectedCommit.Subject}}".into(),
+    ];
+
+    for command in [safe, argv] {
+        let expanded = compile(&command, &ctx).unwrap();
+        let projected = expanded.command(&loc);
+        let remote_command = projected.get_args().last().expect("remote wrapper");
+        let output = std::process::Command::new(&fish)
+            .arg("-c")
+            .arg(remote_command)
+            .output()
+            .expect("run production projection through fish");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout.as_slice(), value.as_bytes());
+        assert!(!sentinel.exists(), "shell injection created the sentinel");
     }
 }
 
@@ -339,4 +438,50 @@ fn changed_commands_are_rejected_before_write_and_unrelated_repairs_remain_possi
     assert_eq!(cfg.pr.ttl_secs, 33);
     assert_eq!(cfg.sandbox.network, crate::config::Network::None);
     assert!(compile(&cfg.git_commands[0], &context("secret")).is_err());
+}
+
+#[test]
+fn carriage_return_and_form_feed_do_not_separate_shell_words() {
+    // `sh` keeps CR and FF inside a word, so these would glue the quoted
+    // value onto the command name or the previous argument.
+    for script in [
+        "printf\r{{.SelectedFile}}",
+        "printf\x0c{{.SelectedFile}}",
+        "printf '%s' x\r{{.SelectedFile}}",
+        "printf '%s' {{.SelectedFile}}\rx",
+    ] {
+        assert!(
+            compile(&config(script), &context("value")).is_err(),
+            "{script:?}"
+        );
+    }
+    let ok = compile(&config("printf '%s'\t{{.SelectedFile}}"), &context("v")).unwrap();
+    assert_eq!(ok.shell_script(), "printf '%s'\tv");
+}
+
+#[test]
+fn write_admission_checks_only_added_or_edited_definitions() {
+    let a = "[[git_commands]]\nkey='a'\ncommand='echo {{.SelectedFile}}'\n";
+    let b = "[[git_commands]]\nkey='b'\ncommand='echo {{.SelectedBranch.Name}}'\n";
+    let safe = "[[git_commands]]\nkey='s'\nargv=['printf', '%s', '{{.SelectedFile}}']\n";
+    // Deleting one unmigrated legacy command keeps the other unchanged.
+    assert!(validate_write(&format!("{a}{b}"), a).is_ok());
+    // Adding a valid command beside an unchanged legacy one.
+    assert!(validate_write(a, &format!("{a}{safe}")).is_ok());
+    // A new or edited invalid definition is still refused, by its index.
+    let error = validate_write(a, &format!("{a}{b}")).unwrap_err();
+    assert!(error.starts_with("git_commands[1]:"), "{error}");
+    assert!(!error.contains("git_commands[0]"), "{error}");
+    let edited = "[[git_commands]]\nkey='a'\ncommand='echo x {{.SelectedFile}}'\n";
+    assert!(validate_write(a, edited).is_err());
+}
+
+#[test]
+fn write_admission_matches_retained_definitions_only_once() {
+    let legacy = "[[git_commands]]\nkey='x'\ncommand='echo {{.SelectedFile}}'\n";
+    let duplicated = format!("{legacy}{legacy}");
+
+    let error = validate_write(legacy, &duplicated).unwrap_err();
+
+    assert!(error.starts_with("git_commands[1]:"), "{error}");
 }

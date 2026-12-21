@@ -19,7 +19,7 @@ use thegn_core::theme::Hue;
 /// Appends a dim ` +N ` when other repos have needs-you worktrees too, so
 /// scoping is visible rather than silent. `g` in the System tab widens both.
 ///
-/// Everything comes from [`crate::handlers::attention::rollup`], deliberately
+/// Everything comes from `crate::handlers::attention::rollup`, deliberately
 /// not a filter of its own: there used to be two chips (this `✋` and a `⚑`
 /// inbox flag) fed by two predicates, and one failed pane lit both.
 pub(crate) fn push_attention_badge(model: &FrameModel, items: &mut Vec<(BarItemId, Vec<Seg>)>) {
@@ -182,7 +182,7 @@ pub(crate) fn push_mq_widget(model: &FrameModel, items: &mut Vec<(BarItemId, Vec
 }
 
 /// Compatibility helper for the old unit-test call site. The default bar
-/// never emits the legacy badge; configured `mq` uses [`push_mq_widget`].
+/// never emits the legacy badge; configured `mq` uses `push_mq_widget`.
 #[cfg(test)]
 fn push_mq_badge(model: &FrameModel, items: &mut Vec<(BarItemId, Vec<Seg>)>) {
     push_mq_widget(model, items);
@@ -196,6 +196,7 @@ fn push_mq_badge(model: &FrameModel, items: &mut Vec<(BarItemId, Vec<Seg>)>) {
 /// the normal resting state of a healthy pull request, and a permanently red
 /// statusbar teaches people to ignore it.
 pub(crate) fn push_prq_badge(model: &FrameModel, items: &mut Vec<(BarItemId, Vec<Seg>)>) {
+    let glyphs = crate::caps::active_glyphs();
     let q = &model.panel.pr_queue;
     let blocked = q
         .iter()
@@ -219,20 +220,23 @@ pub(crate) fn push_prq_badge(model: &FrameModel, items: &mut Vec<(BarItemId, Vec
             BarItemId::Badge(BarBadge::PrQueue),
             vec![Seg::chip(
                 Tok::Hue(Hue::Red),
-                format!(" {} {blocked} PR ", crate::caps::active_glyphs().flag),
+                format!(" {} {blocked} PR ", glyphs.flag),
             )],
         ));
     } else if working > 0 {
         items.push((
             BarItemId::Badge(BarBadge::PrQueue),
-            vec![Seg::chip(Tok::Hue(Hue::Amber), format!(" ⧉ {working} PR "))],
+            vec![Seg::chip(
+                Tok::Hue(Hue::Amber),
+                format!(" {} {working} PR ", glyphs.pr_queue),
+            )],
         ));
     } else if idle > 0 {
         items.push((
             BarItemId::Badge(BarBadge::PrQueue),
             vec![Seg::chip(
                 Tok::Slot(crate::chrome::S::Dim),
-                format!(" ⧉ {idle} PR "),
+                format!(" {} {idle} PR ", glyphs.pr_queue),
             )],
         ));
     }
@@ -260,14 +264,7 @@ pub(crate) fn push_usage_badge(model: &FrameModel, items: &mut Vec<(BarItemId, V
     let visible: Vec<_> = model
         .usage
         .iter()
-        .filter(|account| {
-            !cfg.hidden.iter().any(|hidden| {
-                hidden == &account.account_label
-                    || account.home.as_ref().is_some_and(|home| {
-                        thegn_core::util::expand_tilde(hidden) == home.display().to_string()
-                    })
-            })
-        })
+        .filter(|account| !thegn_core::usage::account_hidden(&cfg.hidden, account))
         .cloned()
         .collect();
     let Some((idx, w)) = thegn_core::usage::peak_across(&visible) else {
@@ -296,8 +293,10 @@ pub(crate) fn push_usage_badge(model: &FrameModel, items: &mut Vec<(BarItemId, V
     let segs = vec![Seg::chip(
         tone,
         format!(
-            " {provider_label} {:.0}% · {}{age} ",
-            w.used_percent, w.label
+            " {provider_label} {:.0}% {} {}{age} ",
+            w.used_percent,
+            crate::caps::active_glyphs().middot,
+            w.label
         ),
     )];
     items.push((BarItemId::Badge(BarBadge::Usage), segs));
@@ -562,6 +561,34 @@ mod tests {
     }
 
     #[test]
+    fn statusbar_badge_golden_set() {
+        use crate::chrome::DaemonChipState;
+        crate::caps::test_override::with_unicode(
+            thegn_core::termcaps::UnicodeLevel::Full,
+            || {
+                let golden = [
+                    (DaemonChipState::NonPersist, " ○ "),
+                    (DaemonChipState::Persist, " ◆ "),
+                    (DaemonChipState::Server, " ▲ "),
+                    (DaemonChipState::Client, " ▽ "),
+                    (DaemonChipState::Error, " ⚠ "),
+                ];
+                for (state, expected) in golden {
+                    let model = FrameModel {
+                        daemon_state: state,
+                        ..Default::default()
+                    };
+                    let mut items = Vec::new();
+                    push_daemon_chip(&model, &mut items);
+                    assert_eq!(items.len(), 1, "{state:?} emits one badge");
+                    assert_eq!(items[0].0, BarItemId::Badge(BarBadge::Persist));
+                    assert_eq!(chip_text(&items), expected, "{state:?}");
+                }
+            },
+        );
+    }
+
+    #[test]
     fn daemon_chip_renders_far_right() {
         // Force another right-cluster badge (Sync) so we can prove the daemon
         // chip sorts AFTER the rest of the cluster, at the far right.
@@ -693,8 +720,36 @@ mod tests {
         assert_eq!(text.trim(), "claude 13% · 5h");
 
         let mut model = usage_model(&[("work", 13.0), ("test", 99.0)]);
-        model.usage[1].account_label = "Test".into();
-        model.usage_cfg.hidden = vec!["Test".into()];
+        model.usage[1].account_label = "Work".into();
+        model.usage_cfg.hidden = vec!["Work ".into()];
+        let (text, _) = usage_chip(&model).expect("visible account remains");
+        assert!(text.contains("13%"), "{text}");
+        assert!(!text.contains("99%"), "{text}");
+
+        // A credential-home entry hides the account despite a trailing slash.
+        let mut model = usage_model(&[("work", 13.0), ("test", 99.0)]);
+        model.usage[1] = model.usage[1].clone().with_home("/accounts/test/.claude");
+        model.usage_cfg.hidden = vec!["/accounts/test/.claude/".into()];
+        let (text, _) = usage_chip(&model).expect("visible account remains");
+        assert!(text.contains("13%"), "{text}");
+        assert!(!text.contains("99%"), "{text}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn usage_badge_hides_home_through_symlinked_parent() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("accounts");
+        std::fs::create_dir(&target).unwrap();
+        let linked = root.path().join("linked");
+        symlink(&target, &linked).unwrap();
+        let home = linked.join("work/.claude");
+        std::fs::create_dir_all(&home).unwrap();
+        let mut model = usage_model(&[("visible", 13.0), ("hidden", 99.0)]);
+        model.usage[1] = model.usage[1].clone().with_home(home);
+        model.usage_cfg.hidden = vec![target.join("work/.claude").to_string_lossy().into_owned()];
         let (text, _) = usage_chip(&model).expect("visible account remains");
         assert!(text.contains("13%"), "{text}");
         assert!(!text.contains("99%"), "{text}");
@@ -758,6 +813,64 @@ mod tests {
         let mut disabled = usage_model(&[("work", 50.0)]);
         disabled.usage_cfg.enabled = false;
         assert!(usage_chip(&disabled).is_none());
+    }
+
+    fn prq_row(status: &str) -> thegn_core::db::PrQueueRow {
+        thegn_core::db::PrQueueRow {
+            key: format!("/repo#{status}"),
+            repo_root: "/repo".into(),
+            number: 1,
+            worktree: Some("/w".into()),
+            branch: "feat".into(),
+            base_branch: "main".into(),
+            forge: "github".into(),
+            pr_url: None,
+            forge_host: None,
+            project: None,
+            checkout_gen: 0,
+            status: status.into(),
+            blocker: None,
+            detail: None,
+            agent_attempts: 0,
+            ci_rerun_head: None,
+            last_head_oid: None,
+            admission_refusal: None,
+            admission_refusal_head: None,
+            queued_at: 0,
+            updated_at: 0,
+        }
+    }
+
+    /// `[theme] glyphs = "ascii"` promises 7-bit chrome. The PR-queue chip
+    /// hard-coded `⧉` and the usage gauge a literal `·`, so both painted
+    /// non-ASCII cells (tofu on the terminals the setting exists for).
+    #[test]
+    fn prq_and_usage_badges_are_ascii_under_the_ascii_glyph_set() {
+        use thegn_core::termcaps::UnicodeLevel;
+        crate::caps::test_override::with_unicode(UnicodeLevel::Ascii, || {
+            for status in ["agent_running", "watching", "needs_human"] {
+                let mut model = FrameModel::default();
+                model.panel.pr_queue = vec![prq_row(status)];
+                let mut items = Vec::new();
+                push_prq_badge(&model, &mut items);
+                let text = chip_text(&items);
+                assert!(text.contains("1 PR"), "{status}: {text:?}");
+                assert!(text.is_ascii(), "{status}: {text:?}");
+            }
+            assert_eq!(crate::caps::active_glyphs().pr_queue, "#");
+            let (text, _) = usage_chip(&usage_model(&[("work", 13.0)])).expect("a chip");
+            assert!(text.is_ascii(), "{text:?}");
+            assert!(text.contains("13%") && text.contains("5h"), "{text:?}");
+        });
+        // The unicode look is unchanged.
+        crate::caps::test_override::with_unicode(UnicodeLevel::Full, || {
+            let mut model = FrameModel::default();
+            model.panel.pr_queue = vec![prq_row("watching")];
+            let mut items = Vec::new();
+            push_prq_badge(&model, &mut items);
+            assert_eq!(chip_text(&items), " \u{29c9} 1 PR ");
+            assert_eq!(crate::caps::active_glyphs().pr_queue, "\u{29c9}");
+        });
     }
 
     #[test]

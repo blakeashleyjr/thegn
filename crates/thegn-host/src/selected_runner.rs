@@ -1,4 +1,4 @@
-//! The explicitly selected build/test runner, built from an env's provider
+//! The explicitly selected build/test/lint runner, built from an env's provider
 //! config (`[jobs] runner = "<env>"` or `thegn job run --runner <env>`).
 //!
 //! The Sprites and Vercel executors (`thegn_svc::{sprites,vercel}::job`) take a
@@ -7,18 +7,21 @@
 //! uses (`provider_factory`): the token is resolved here through the one audited
 //! secret chokepoint and moves straight into the provider's client, so it never
 //! reaches the recipe's environment. Every missing piece is a typed
-//! [`RunnerError`] naming what to configure.
+//! `RunnerError` naming what to configure. SSH placements use a host-side
+//! runner directly.
 //!
 //! It also owns the daemon's startup reconcile of attempts a crash left behind.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use thegn_core::config::{Config, EnvProviderConfig, EnvProviderKind};
+use thegn_core::config::{Config, EnvConfig, EnvProviderConfig, EnvProviderKind};
+use thegn_core::remote::SshTarget;
 use thegn_svc::provider::Provider;
-use thegn_svc::selected_job::{SelectedJobResult, SelectedRunner};
+use thegn_svc::selected_job::{ExactCommitSource, SelectedJobResult, SelectedRunner};
 use thegn_svc::sprites::job as sprites_job;
 use thegn_svc::sprites::job::Reconciled;
+use thegn_svc::ssh_job::{SshRunnerSpec, SshSelectedRunner};
 use thegn_svc::vercel::job as vercel_job;
 
 /// Why a selected runner could not be built. Each variant names the env and the
@@ -50,13 +53,13 @@ impl fmt::Display for RunnerError {
         match self {
             Self::NotSelected => f.write_str(
                 "no job runner is selected: pass --runner <env>, or set [jobs] runner to an \
-                 [env.<name>] whose provider is sprites or vercel",
+                 [env.<name>] whose provider is sprites or vercel, or whose placement is ssh",
             ),
             Self::UnknownEnv(env) => write!(f, "job runner: no [env.{env}] is configured"),
             Self::UnsupportedProvider { env, provider } => write!(
                 f,
                 "job runner: [env.{env}] uses provider {provider:?}; only sprites and vercel \
-                 can run selected jobs"
+                 providers, or an ssh placement, can run selected jobs"
             ),
             Self::NoToken { env, detail } => {
                 write!(f, "job runner [env.{env}]: no usable token: {detail}")
@@ -153,6 +156,7 @@ pub(crate) fn orphaned_running(rows: &[sprites_job::AttemptRecord], now_ms: i64)
 pub(crate) enum Runner {
     Sprites(Box<sprites_job::SpritesSelectedRunner>),
     Vercel(Box<vercel_job::VercelSelectedRunner>),
+    Ssh(Box<SshSelectedRunner>),
 }
 
 /// What the ledger recorded about the attempt behind a receipt.
@@ -186,6 +190,7 @@ impl Runner {
         match self {
             Self::Sprites(runner) => runner.alias(),
             Self::Vercel(runner) => runner.alias(),
+            Self::Ssh(runner) => runner.alias(),
         }
     }
 
@@ -193,6 +198,7 @@ impl Runner {
         match self {
             Self::Sprites(runner) => runner.as_ref(),
             Self::Vercel(runner) => runner.as_ref(),
+            Self::Ssh(runner) => runner.as_ref(),
         }
     }
 
@@ -202,6 +208,7 @@ impl Runner {
         match self {
             Self::Sprites(runner) => runner.reconcile_pending().await,
             Self::Vercel(runner) => runner.reconcile_pending().await,
+            Self::Ssh(_) => Ok(Vec::new()),
         }
     }
 
@@ -285,6 +292,7 @@ impl Runner {
                         row.reserved_micros,
                     )
                 }),
+            Self::Ssh(_) => None,
         }
     }
 }
@@ -299,14 +307,113 @@ pub(crate) fn build(
     root: &Path,
     handle: tokio::runtime::Handle,
 ) -> Result<Runner, RunnerError> {
+    build_inner(cfg, env_name, project, root, handle, None)
+}
+
+/// Build an executor for a submission bound to one committed tree. Only SSH
+/// needs this source binding; provider runners already receive a captured CAS
+/// snapshot through their normal submission path.
+pub(crate) fn build_for_commit(
+    cfg: &Config,
+    env_name: &str,
+    project: &str,
+    root: &Path,
+    handle: tokio::runtime::Handle,
+    exact_source: ExactCommitSource,
+) -> Result<Runner, RunnerError> {
+    build_inner(cfg, env_name, project, root, handle, Some(exact_source))
+}
+
+fn build_inner(
+    cfg: &Config,
+    env_name: &str,
+    project: &str,
+    root: &Path,
+    handle: tokio::runtime::Handle,
+    exact_source: Option<ExactCommitSource>,
+) -> Result<Runner, RunnerError> {
     let env = cfg
         .env
         .get(env_name)
         .ok_or_else(|| RunnerError::UnknownEnv(env_name.to_owned()))?;
+    if env.placement == thegn_core::config::PlacementMode::Ssh {
+        return build_ssh(cfg, env_name, env, project, root, exact_source);
+    }
     build_from(env_name, &env.provider, project, root, handle)
 }
 
-/// [`build`] from the env's provider table.
+fn build_ssh(
+    cfg: &Config,
+    env_name: &str,
+    env: &EnvConfig,
+    project: &str,
+    root: &Path,
+    exact_source: Option<ExactCommitSource>,
+) -> Result<Runner, RunnerError> {
+    let target = effective_ssh_target(cfg, env_name, env, project).map_err(|detail| {
+        RunnerError::InvalidBinding {
+            env: env_name.to_owned(),
+            detail,
+        }
+    })?;
+    let runner = SshSelectedRunner::new(SshRunnerSpec {
+        env: env_name.to_owned(),
+        project: project.to_owned(),
+        target,
+        max_heavy: 1,
+        root: root.to_path_buf(),
+    })
+    .map_err(|detail| RunnerError::InvalidBinding {
+        env: env_name.to_owned(),
+        detail,
+    })?
+    .with_builder_config(env.builder.clone().unwrap_or_default());
+    let runner = match exact_source {
+        Some(source) => runner.with_exact_commit_source(source),
+        None => runner,
+    };
+    Ok(Runner::Ssh(Box::new(runner)))
+}
+
+pub(crate) fn effective_ssh_target(
+    cfg: &Config,
+    env_name: &str,
+    env: &EnvConfig,
+    project: &str,
+) -> Result<SshTarget, String> {
+    let binding = cfg
+        .resolve_host_binding(env_name, env)
+        .ok_or_else(|| "placement is ssh but no usable SSH target is configured".to_owned())?;
+    let thegn_core::host::Reach::Ssh(ssh) = binding.reach else {
+        return Err(format!(
+            "placement is ssh but host reference {:?} does not resolve to an SSH target",
+            env.host.trim()
+        ));
+    };
+    if ssh.host.trim().is_empty() {
+        return Err("resolved SSH target has no host".to_owned());
+    }
+    let target = SshTarget {
+        host: ssh.host,
+        port: ssh.port,
+        forward_agent: ssh.forward_agent,
+        ssh_config: ssh.ssh_config,
+        jump_host: ssh.jump_host,
+        identity: ssh.identity,
+        extra_args: ssh.extra_args,
+    };
+    SshSelectedRunner::new(SshRunnerSpec {
+        env: env_name.to_owned(),
+        project: project.to_owned(),
+        target: target.clone(),
+        max_heavy: 1,
+        root: PathBuf::new(),
+    })
+    .map_err(|detail| format!("invalid SSH runner binding: {detail}"))?;
+    Ok(target)
+}
+
+/// `build` from the env's provider table.
 pub(crate) fn build_from(
     env_name: &str,
     pc: &EnvProviderConfig,

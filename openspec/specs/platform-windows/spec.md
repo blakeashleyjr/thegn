@@ -49,28 +49,39 @@ saying so.
 - **THEN** the spawn argv is `[pwsh.exe, -NoProfile, -Command, <command>]`
   (no `-lc`, no `exec` prefix)
 
-#### Scenario: A pin command on unix is unchanged
+#### Scenario: A simple external pin command on unix uses exec
 
-- **WHEN** the same pin launches on a unix host
+- **WHEN** a pin's bare `command` is a single simple external command eligible
+  for `exec` and launches on a unix host
 - **THEN** the argv is `[$SHELL, -lc, exec <command>]` exactly as before
+
+#### Scenario: A compound pin command on unix is not exec'd
+
+- **WHEN** a pin's bare `command` is not a single simple command (it contains
+  a list or pipeline operator such as `&&`, `;` or `|`, a grouping, a leading
+  `VAR=value` assignment, or starts with a shell builtin such as `cd`)
+- **THEN** the argv is `[$SHELL, -lc, <command>]` without the `exec` prefix, so
+  the shell preserves the command's control flow, including short-circuiting
 
 ### Requirement: Unix-substrate features stub with explicit errors on Windows
 
-Features whose substrate is inherently unix — the merge-queue headless agent
+Features whose substrate is inherently unix — the shared headless agent runner
 (POSIX `sh_quote` templating), the SIGUSR2 profiler, and `thegn debug`
 exec-replace — SHALL return an explicit error (or logged warning, for
-best-effort paths) on Windows rather than silently no-op or panic. The pane
-daemon, control client, and the profile singleton lock are NOT in this set:
-the daemon IPC runs over named pipes and the singleton lock uses std's
-cross-platform `File::try_lock`.
+best-effort paths) on Windows rather than silently no-op or panic. `thegn
+doctor` SHALL report `unsupported_headless_platform` for headless agent
+handoffs. Dispatch SHALL hold work before activation or attempt accounting and
+report the stable capability code. The pane daemon, control client, and the
+profile singleton lock are NOT in this set: the daemon IPC runs over named
+pipes and the singleton lock uses std's cross-platform `File::try_lock`.
 
-#### Scenario: Merge-queue headless agent on Windows
+#### Scenario: Any headless handoff on Windows
 
-- **WHEN** a merge-queue drain would dispatch the headless conflict agent
-  (`agent_command`) on native Windows
-- **THEN** the dispatch returns an explicit error naming the missing POSIX
-  shell substrate rather than silently no-opping, and the branch is left for
-  a human
+- **WHEN** a merge, PR, CI, review, or issue queue would dispatch a headless
+  agent on native Windows
+- **THEN** the handoff is rejected with the stable
+  `unsupported_headless_platform` capability code before active-state or attempt
+  mutations, and the work remains held for a human
 
 #### Scenario: Singleton detection on Windows
 
@@ -92,6 +103,16 @@ Windows assigns the child to a kill-on-close Job Object
 and a failed job assignment MUST degrade to direct-child termination rather
 than failing the spawn. Termination on Windows is hard (no SIGTERM window);
 call sites that rely on child-side cleanup are cancel-and-discard paths.
+When the bounded runner's spawn fails, `Run.containment` SHALL report the
+platform's configured containment mode (`Containment::ProcessGroup` on
+Windows); the spawn error and the group and leader state describe the failed
+spawn.
+
+#### Scenario: Bounded runner reports containment on a spawn error
+
+- **WHEN** the bounded runner cannot spawn the command on native Windows
+- **THEN** `Run.containment` is `Containment::ProcessGroup`, while the spawn
+  error and the unknown group and not-spawned leader describe the failed spawn
 
 #### Scenario: Superseded test run is reaped whole
 
@@ -113,23 +134,106 @@ call sites that rely on child-side cleanup are cancel-and-discard paths.
 - **THEN** the shutdown flag is set and the terminal waker is pulsed — the same
   contract as SIGTERM/SIGHUP on unix — so session state persists before exit
 
+#### Scenario: One console signal registration fails
+
+- **WHEN** Windows refuses to register one compositor shutdown signal
+- **THEN** the host logs a warning for that event and continues listening for
+  every event that registered successfully
+
+#### Scenario: The shared console registration call fails
+
+- **WHEN** Windows refuses the shared console-control handler registration
+  used by the compositor's Ctrl+C, close, and shutdown receivers
+- **THEN** the compositor logs a warning for each event and continues with no
+  receiver registered
+
+### Requirement: Long-lived process owners fail closed and verify job quiescence
+
+`thegn-proc::spawn_tree` on Windows SHALL return owned pipes and an owner only
+after the suspended child has been assigned to its kill-on-close Job Object
+and its initial thread has resumed successfully. Assignment or resume failure
+SHALL attempt to terminate and reap the suspended child without returning
+pipes or an owner; if exit cannot be confirmed, the error SHALL report
+incomplete cleanup. The owner SHALL retain the Job Object across leader exit,
+bound its grace, termination, and leader-reap phases, and report unverified job
+quiescence as `TreeStopState::Unverified`.
+
+#### Scenario: A leader exits while a job member holds a pipe
+
+- **WHEN** the owner is stopped after its leader exits while a descendant in
+  the Job Object still holds an owned pipe
+- **THEN** stopping terminates the job within its phase budgets and reports
+  whether the job was verified empty
+
+#### Scenario: Containment setup fails
+
+- **WHEN** Job Object assignment or initial thread resume fails
+- **THEN** `spawn_tree` returns an error, returns no owner or pipes, and the
+  suspended child cannot execute payload code
+
 ### Requirement: Daemon IPC rides one endpoint seam on both platforms
 
 Local daemon IPC (the pane daemon's listener, the control client's requests,
 and the warm-attach WebSocket) SHALL go through `thegn_svc::ipc`: unix-domain
 sockets on unix, named pipes on Windows. The pipe name MUST be derived
 deterministically from the per-state-dir socket path
-(`\\.\pipe\thegn-<hex(sha256(path))[..16]>`) so per-`$XDG_STATE_HOME` daemon
-isolation is preserved, and a stored `\\.\pipe\…` endpoint string MUST be
+(`\\.\pipe\thegn-v2-<hex(sha256("thegn/daemon-pipe/v2\0" || identity))[..32]>`,
+where valid UTF-8 Windows paths fold `/` to `\`, case, repeated separators,
+`.` and `..` components in ordinary paths, the `\\.\` prefix for drive-absolute
+and UNC paths, and the `\\?\` prefix for drive-absolute and UNC paths written
+with backslash separators and no repeated separators, trailing separator,
+`.` or `..` components. Drive-relative paths,
+single-rooted paths,
+unmatched device prefixes, and verbatim paths with dot components retain
+distinct path identities. For
+non-UTF-8 encoded paths, identity is the raw encoded byte sequence with no
+normalization. Per-`$XDG_STATE_HOME` daemon isolation is preserved, and a
+stored `\\.\pipe\…` endpoint string MUST be
 recognized as-is by classification (discovery round-trips with no schema
 change).
 
 #### Scenario: Daemon serves over a named pipe
 
 - **WHEN** `thegn daemon` starts on native Windows
-- **THEN** it binds `\\.\pipe\thegn-…` derived from its state dir, registers
+- **THEN** it binds `\\.\pipe\thegn-v2-…` derived from its state dir, registers
   that name as its `DaemonRow.endpoint`, and control-client verbs and
   daemon-backed pane attaches connect through it
+
+#### Scenario: Relative or non-UTF-8 control socket paths are refused
+
+- **WHEN** the resolved control socket path (from `[daemon] socket`,
+  `--socket`, or `XDG_RUNTIME_DIR`) is relative or not valid UTF-8 and, on
+  Windows, is not an explicit `\\.\pipe\…` name
+- **THEN** daemon startup fails with an error naming the value, instead of
+  hashing a cwd-dependent path to a shared pipe name or registering a lossy
+  endpoint string that discovery cannot reach
+
+#### Scenario: Client verifies the connected pipe object's owner
+
+- **WHEN** a Windows control client opens a named pipe
+- **THEN** it checks the owner SID on that connected pipe handle and compares
+  it with its own SID before returning the stream; an unverifiable or
+  different owner fails with `PermissionDenied`
+- **AND** daemon pipe instances set the daemon SID as owner and use a
+  protected DACL limited to that owner and SYSTEM
+
+#### Scenario: Spellings of one socket path share one pipe
+
+- **WHEN** two processes spell the same socket path differently (for example
+  `C:\thegn\daemon.sock`, `C:/thegn//run/../daemon.sock` when both resolve to
+  the same location, `\\.\C:\thegn\daemon.sock`, or
+  `\\?\C:\thegn\daemon.sock`)
+- **THEN** they derive the same pipe name, so the second sees the first
+  daemon as already running instead of starting another one on the same
+  state dir
+
+#### Scenario: Distinct path types retain distinct pipe names
+
+- **WHEN** socket paths differ by drive-relative versus drive-rooted form,
+  volume-device versus relative namespace, or ordinary versus verbatim
+  dot-component semantics
+- **THEN** they derive different pipe names, and non-UTF-8 paths are keyed by
+  their raw encoded bytes
 
 #### Scenario: Pipe names isolate state dirs
 
@@ -137,6 +241,12 @@ change).
   instance under `just start` beside the daily driver)
 - **THEN** their pipe names differ and neither sees the other as
   "already running"
+
+#### Scenario: Upgrade retains the previous path identity lock
+
+- **WHEN** a new daemon starts for a path whose previous v2 spelling derives a
+  different pipe name, and a pre-normalization daemon still owns that name
+- **THEN** startup returns `AlreadyRunning` and does not bind a second pipe
 
 ### Requirement: The IPC endpoint is the single-daemon lock on both platforms
 
@@ -153,6 +263,51 @@ the lock (`ACCESS_DENIED` for the loser), created with
 - **WHEN** two `thegn daemon` processes race to start for the same state dir
 - **THEN** exactly one owns the pipe and serves; the other observes
   `AlreadyRunning` and exits 0, and clients connect to the winner
+
+### Requirement: Named-pipe control access is owner-scoped and identity-verified
+
+Every Windows daemon pipe instance SHALL be created with a protected DACL that
+grants access only to the daemon process user and SYSTEM, and SHALL reject
+remote clients. Before a connection receives implicit local-admin access, the
+listener SHALL impersonate that pipe client and compare the client token's user
+SID with the daemon process user's SID. A failed or malformed token query and
+a mismatched SID SHALL fall through to scoped-token authentication; they MUST
+NOT grant implicit admin. Pipe ACL creation and successor-instance failures
+SHALL be surfaced to diagnostics and MUST NOT silently create a weaker pipe.
+
+#### Scenario: Same-user client uses local admin
+
+- **WHEN** a local named-pipe client connects with the same user SID as the
+  daemon
+- **THEN** the listener records both token SIDs and the configured local-admin
+  policy may grant implicit admin
+
+#### Scenario: Different or unknown client identity
+
+- **WHEN** the client SID differs from the daemon SID or cannot be queried
+- **THEN** the connection does not receive implicit admin and must present a
+  valid scoped token
+
+#### Scenario: Client refuses a pipe served by another user
+
+- **WHEN** the control client opens the daemon pipe name and the serving
+  process's token user SID differs from the client's, or cannot be queried
+- **THEN** the client fails with PermissionDenied before writing any request
+  bytes, so no bearer token reaches a pipe squatted by another local user
+
+#### Scenario: A client failing during the identity read is dropped
+
+- **WHEN** an accepted pipe client errors or resets during the one-byte
+  identity read
+- **THEN** the listener logs and drops that connection without reporting a
+  listener accept error, so other pending accepts are not delayed
+
+#### Scenario: Pipe creation and restart retain the access policy
+
+- **WHEN** the daemon creates its first pipe instance or a successor after an
+  accepted connection
+- **THEN** each instance has the protected owner/SYSTEM DACL and rejects
+  remote clients, and a failed setup is reported rather than weakened
 
 ### Requirement: The compositor targets Windows Terminal and refuses conhost
 

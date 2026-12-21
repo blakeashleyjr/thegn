@@ -44,11 +44,13 @@ It is deliberately narrow and defense-in-depth:
 
 - **Off by default, and refuses to half-enable.** Turning it on requires a
   SecretRef `inbox_secret` and a non-empty `allow` list; a raw token, a
-  missing secret, or an empty allow list is a startup configuration error,
-  not a silent no-op.
+  missing secret, a bare `env:`/`file:` that names nothing, or an empty
+  allow list is a startup configuration error, not a silent no-op.
 - **Every message is a signed envelope.** A command runs only if its
   HMAC-SHA256 verifies against `inbox_secret`, its timestamp is fresh, and
-  its id has not been seen (replay protection). The topic is guessable by
+  its id has not been seen (replay protection). If the replay cache is ever
+  full of still-fresh ids, new commands are refused (`replay_cache_full`)
+  rather than forgetting a recent id. The topic is guessable by
   nature, so the signature — not the topic — is the authenticator.
 - **Allowlist ∩ scope ceiling ∩ admin-deny.** An accepted command still
   runs only if its capability is in `allow` **and** its required scope is
@@ -71,7 +73,9 @@ When push is configured, every new approval request (a lane waiting to
 land, a proposed automation start, a rule asking to be armed, an outward
 action) is pushed with the title **thegn approval**. The body is the
 daemon's own trusted description of what you are approving (never the
-requester's free-text reason) and a reply line. Phone approval needs a
+requester's free-text reason; selector values are quoted and escaped,
+truncated values are marked, and free-text predicates are redacted) and a
+reply line. Phone approval needs a
 token-protected topic: when any push topic has no `env:`/`file:` token, no
 approval is pushed and you answer in the panel or CLI instead.
 
@@ -119,6 +123,14 @@ caller over HTTP, the Lead included, is refused. The only paths are the
 signed inbox envelope and a caller on the local machine's own control socket. Never let an agent read the inbox secret: thegn
 hides `env:` and `file:` refs for it and the push tokens from the Lead.
 
+An inbox-admitted call is a remote caller, not you at the keyboard. It holds
+exactly the one capability its envelope names, at that capability's scope,
+and nothing else. It cannot read user-level topics (`views.get` of
+`notifications`, `calendar` or `shares`), the notification inbox
+(`notifications.list`, `overview.get`) or the whole `info.get` report; such a
+capability in `allow` answers `forbidden_topic` or a redacted report. It
+cannot invoke actions, mint a WebSocket ticket or open a stream.
+
 ## A terminal on your phone (mosh)
 
 For a full interactive session, use a mosh client app (Blink, Termius) to
@@ -139,4 +151,8 @@ the command-inbox status (off / on with its allowlist size and scope
 ceiling / a named config error), and whether `mosh-server` is installed.
 The push provider also appears in the doctor **Providers** list.
 
-See [[configuration]] for every key, and [[cli]] for `thegn api list`.
+## See also
+
+- [[configuration]] for every key, and [[cli]] for `thegn api list`.
+- [Iroh relay hosting](https://github.com/blakeashleyjr/thegn/blob/main/docs/dev/iroh-relay-hosting.md):
+  which relays the iroh paths use and how to self-host one.
