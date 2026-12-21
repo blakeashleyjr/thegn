@@ -130,7 +130,10 @@ impl WinSandboxRequest {
             return Err(ProtoError::InvalidRequest);
         }
         if !self.env.iter().all(|(name, value)| {
-            !name.is_empty() && !name.contains('=') && !has_control(name) && !value.contains('\0')
+            !name.is_empty()
+                && !name.contains('=')
+                && !has_control(name)
+                && !value.contains('\0')
         }) {
             return Err(ProtoError::InvalidRequest);
         }
@@ -159,7 +162,10 @@ impl WinSandboxRequest {
             match &mxc.net {
                 WinNetPolicy::None | WinNetPolicy::Open => {}
                 WinNetPolicy::Outbound { deny, .. } => {
-                    if deny.iter().any(|cidr| cidr.is_empty() || has_control(cidr)) {
+                    if deny
+                        .iter()
+                        .any(|cidr| cidr.is_empty() || has_control(cidr))
+                    {
                         return Err(ProtoError::InvalidRequest);
                     }
                 }
@@ -196,10 +202,7 @@ fn is_absolute_windows_path(path: &str) -> bool {
     {
         return true;
     }
-    match path
-        .strip_prefix("\\\\")
-        .or_else(|| path.strip_prefix("//"))
-    {
+    match path.strip_prefix("\\\\").or_else(|| path.strip_prefix("//")) {
         Some(rest) => !rest.is_empty() && !rest.starts_with(['\\', '/']),
         None => false,
     }
@@ -1077,13 +1080,7 @@ mod tests {
         request.argv = vec!["app.exe".to_owned()];
         bad.push(request);
         let mut request = fixture();
-        request
-            .mxc
-            .as_mut()
-            .unwrap()
-            .fs
-            .read_only
-            .push("..\\outside".to_owned());
+        request.mxc.as_mut().unwrap().fs.read_only.push("..\\outside".to_owned());
         bad.push(request);
         let mut request = fixture();
         request
