@@ -128,22 +128,34 @@ impl Db {
     /// Delete every row whose account is not in `keep`. Returns the number
     /// deleted.
     pub fn prune_inbox_states(&self, keep: &[&str]) -> Result<usize> {
-        let tx = self.conn().unchecked_transaction()?;
-        let mut stmt = tx.prepare("SELECT account FROM inbox_account_state")?;
-        let accounts = stmt
-            .query_map([], |row| row.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<String>>>()?;
-        drop(stmt);
+        prune_inbox_states_after_read(self, keep, || {})
+    }
+}
+
+fn prune_inbox_states_after_read(
+    db: &Db,
+    keep: &[&str],
+    after_read: impl FnOnce(),
+) -> Result<usize> {
+    // Read and delete in one immediate write transaction: a deferred
+    // read-to-write upgrade under WAL contention fails with SQLITE_BUSY_SNAPSHOT
+    // instead of waiting for the busy handler.
+    db.transaction_immediate(|db| {
+        let accounts = {
+            let mut stmt = db.conn().prepare("SELECT account FROM inbox_account_state")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<Vec<String>>>()?
+        };
+        after_read();
         let mut removed = 0;
         for account in accounts.iter().filter(|a| !keep.contains(&a.as_str())) {
-            removed += tx.execute(
+            removed += db.conn().execute(
                 "DELETE FROM inbox_account_state WHERE account = ?1",
                 [account],
             )?;
         }
-        tx.commit()?;
         Ok(removed)
-    }
+    })
 }
 
 #[cfg(test)]
@@ -250,6 +262,58 @@ mod tests {
         assert_eq!(names, ["mid"]);
         assert_eq!(db.prune_inbox_states(&["mid"]).unwrap(), 0);
         assert_eq!(db.prune_inbox_states(&[]).unwrap(), 1);
+        assert!(db.inbox_states().unwrap().is_empty());
+    }
+
+    #[test]
+    fn prune_avoids_wal_read_to_write_upgrade_under_contention() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("inbox.db");
+        let db = Db::open_at(&path).unwrap();
+        let writer = Db::open_at(&path).unwrap();
+        db.put_inbox_state(&state("old")).unwrap();
+        writer.conn().execute_batch("BEGIN IMMEDIATE").unwrap();
+        writer.put_inbox_state(&state("committed")).unwrap();
+
+        let (read_tx, read_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let prune = std::thread::spawn(move || {
+            let result = prune_inbox_states_after_read(&db, &["kept"], || {
+                read_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            });
+            (result, db)
+        });
+        // Commit soon, whether the transaction begins before or after this
+        // release. The bounded wait turns a stuck test into a clear failure.
+        let (commit_now_tx, commit_now_rx) = mpsc::channel();
+        let (commit_tx, commit_rx) = mpsc::channel();
+        let commit = std::thread::spawn(move || {
+            match commit_now_rx.recv_timeout(Duration::from_secs(1)) {
+                Ok(()) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    panic!("prune contention coordinator stopped before commit")
+                }
+            }
+            writer.conn().execute_batch("COMMIT").unwrap();
+            commit_tx.send(()).unwrap();
+        });
+        match read_rx.recv_timeout(Duration::from_secs(1)) {
+            Ok(()) | Err(mpsc::RecvTimeoutError::Timeout) => {
+                commit_now_tx.send(()).unwrap();
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                panic!("prune exited before the contention writer committed")
+            }
+        }
+        commit_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        release_tx.send(()).unwrap();
+        commit.join().unwrap();
+        let (result, db) = prune.join().unwrap();
+        assert_eq!(result.unwrap(), 2);
         assert!(db.inbox_states().unwrap().is_empty());
     }
 }
