@@ -108,6 +108,60 @@ fn classify_probe_keeps_a_timeout_unknown() {
 }
 
 #[test]
+fn probe_runtimes_asks_every_runtime_at_once_and_keeps_their_order() {
+    // Each probe holds until all three are in flight (or a bounded wait runs
+    // out), so probing in turn would leave every probe alone and fail here.
+    let in_flight = std::sync::Mutex::new(0usize);
+    let all_started = std::sync::Condvar::new();
+    let runtimes = vec![
+        runtime(&["podman"]),
+        runtime(&["docker"]),
+        runtime(&["sudo", "-n", "podman"]),
+    ];
+    let expected = runtimes.len();
+
+    let outcomes = probe_runtimes(runtimes, |probed| {
+        let mut started = in_flight.lock().unwrap();
+        *started += 1;
+        all_started.notify_all();
+        let (started, _) = all_started
+            .wait_timeout_while(started, std::time::Duration::from_secs(2), |started| {
+                *started < expected
+            })
+            .unwrap();
+        if *started < expected {
+            Reach::Unknown(format!("only {} probes in flight", *started))
+        } else if probed.prefix == names(&["docker"]) {
+            Reach::Reached(ports(&[8080]))
+        } else {
+            Reach::Absent
+        }
+    });
+
+    assert_eq!(
+        outcomes,
+        vec![
+            (runtime(&["podman"]), Reach::Absent),
+            (runtime(&["docker"]), Reach::Reached(ports(&[8080]))),
+            (runtime(&["sudo", "-n", "podman"]), Reach::Absent),
+        ]
+    );
+}
+
+#[test]
+fn probe_runtimes_reports_a_panicking_probe_as_unknown() {
+    let outcomes = probe_runtimes(vec![runtime(&["podman"]), runtime(&["docker"])], |probed| {
+        assert!(probed.prefix != names(&["docker"]), "fixture probe panic");
+        Reach::Reached(ports(&[3000]))
+    });
+
+    assert_eq!(outcomes[0].1, Reach::Reached(ports(&[3000])));
+    assert!(matches!(&outcomes[1].1, Reach::Unknown(reason) if reason.contains("panicked")));
+    // An unknown probe still blocks selection, as for a timed-out runtime.
+    assert!(pick_runtime("thegn-app", outcomes).is_err());
+}
+
+#[test]
 fn ss_probe_cmd_prefers_ss_then_netstat() {
     let c = ss_probe_cmd();
     assert_eq!(c[0], "sh");

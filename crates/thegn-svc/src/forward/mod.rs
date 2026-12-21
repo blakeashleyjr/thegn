@@ -152,16 +152,40 @@ fn pick_runtime(
     Err(anyhow!(message))
 }
 
-/// Probe every likely runtime once and pick the one that holds `container`.
+/// Ask every runtime at the same time and return the answers in `runtimes`
+/// order. Each probe is a bounded subprocess, so probing in turn makes the
+/// detector wait for the sum of the runtimes' answers (a hung daemon costs its
+/// whole timeout before the next runtime is even asked) where waiting for the
+/// slowest one is enough.
+fn probe_runtimes<P>(runtimes: Vec<OciRuntime>, probe: P) -> Vec<(OciRuntime, Reach)>
+where
+    P: Fn(&OciRuntime) -> Reach + Sync,
+{
+    let reaches: Vec<Reach> = std::thread::scope(|scope| {
+        let probe = &probe;
+        let handles: Vec<_> = runtimes
+            .iter()
+            .map(|runtime| scope.spawn(move || probe(runtime)))
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| {
+                handle
+                    .join()
+                    .unwrap_or_else(|_| Reach::Unknown("runtime probe panicked".to_string()))
+            })
+            .collect()
+    });
+    runtimes.into_iter().zip(reaches).collect()
+}
+
+/// Probe every likely runtime once, concurrently, and pick the one that holds
+/// `container`.
 pub fn resolve_container_runtime(container: &str) -> Result<(Vec<String>, BTreeSet<u16>)> {
     let command = ss_probe_cmd();
-    let outcomes = likely_runtimes()
-        .into_iter()
-        .map(|runtime| {
-            let reach = classify_probe(exec_in(&runtime, container, &command));
-            (runtime, reach)
-        })
-        .collect();
+    let outcomes = probe_runtimes(likely_runtimes(), |runtime| {
+        classify_probe(exec_in(runtime, container, &command))
+    });
     pick_runtime(container, outcomes)
 }
 
