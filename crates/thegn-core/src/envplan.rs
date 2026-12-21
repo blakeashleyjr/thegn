@@ -235,7 +235,13 @@ pub fn detect_with_mise_env(worktree: &Path, mise_env: Option<&str>) -> EnvRequi
     // Byte-wise (lossy) like the probe's `LC_ALL=C grep`: a non-UTF-8 byte in a
     // comment must not hide a flake devShell or `use flake` locally.
     let read = |name: &str| {
-        std::fs::read(worktree.join(name)) // best-effort: optional input: a missing/unreadable manifest just means 'not detected'
+        let path = worktree.join(name);
+        // Regular files only, like the probe's `[ -f ... ]`: a symlink to
+        // /dev/zero or a FIFO would read forever (or block on open).
+        if !path.is_file() {
+            return None;
+        }
+        std::fs::read(&path) // best-effort: optional input: a missing/unreadable manifest just means 'not detected'
             .ok()
             .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
     };
@@ -2340,6 +2346,99 @@ mod tests {
                 probe.nix_classic
             )
         );
+        // best-effort: test cleanup: scratch removal must never fail the test
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detect_does_not_read_non_regular_flake_or_envrc() {
+        // The probe guards reads with `[ -f ... ]`; a FIFO would otherwise block
+        // `detect` forever on open (and a /dev/zero symlink would read forever).
+        let d = tmp("non_regular");
+        for name in ["flake.nix", ".envrc"] {
+            let path = d.join(name);
+            let status = std::process::Command::new("mkfifo")
+                .arg(&path)
+                .status()
+                .unwrap();
+            assert!(status.success(), "mkfifo {name} failed");
+        }
+        write(&d, "default.nix", "{ }: { }");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let probe_dir = d.clone();
+        std::thread::spawn(move || {
+            let r = detect_with_mise_env(&probe_dir, None);
+            // best-effort: test thread: receiver is gone only if the test timed out
+            let _ = tx.send(r);
+        });
+        let r = rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("detect blocked on a non-regular flake.nix/.envrc");
+        assert!(!r.nix_flake_devshell, "{r:?}");
+        assert!(!r.direnv, "{r:?}");
+        assert!(!r.direnv_uses_flake, "{r:?}");
+        assert!(r.nix_classic, "{r:?}");
+        let probe = detect_from_probe("NIX_CLASSIC=1\n");
+        assert_eq!(
+            (
+                r.nix_flake_devshell,
+                r.direnv,
+                r.direnv_uses_flake,
+                r.nix_classic
+            ),
+            (
+                probe.nix_flake_devshell,
+                probe.direnv,
+                probe.direnv_uses_flake,
+                probe.nix_classic
+            )
+        );
+        // best-effort: test cleanup: scratch removal must never fail the test
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detect_unreadable_envrc_keeps_direnv_presence() {
+        // `.envrc` presence is the probe's `[ -f .envrc ]`, independent of
+        // whether the file can be read for `use flake`.
+        use std::os::unix::fs::PermissionsExt;
+        let d = tmp("envrc_unreadable");
+        write(&d, "flake.nix", "{ outputs = { devShells.default = 1; }; }");
+        write(&d, ".envrc", "use flake\n");
+        let envrc = d.join(".envrc");
+        std::fs::set_permissions(&envrc, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Privileged users who can bypass file permissions cannot exercise the
+        // genuine read error this regression depends on.
+        if std::fs::read(&envrc).is_ok() {
+            // best-effort: test cleanup: scratch removal must never fail the test
+            let _ = std::fs::remove_dir_all(&d);
+            return;
+        }
+        let r = detect_with_mise_env(&d, None);
+        assert!(r.nix_flake_devshell, "{r:?}");
+        assert!(r.direnv, "{r:?}");
+        assert!(!r.direnv_uses_flake, "{r:?}");
+        let probe = detect_from_probe("FLAKE_DEVSHELL=1\nDIRENV=1\n");
+        assert_eq!(
+            (
+                r.nix_flake_devshell,
+                r.direnv,
+                r.direnv_uses_flake
+            ),
+            (
+                probe.nix_flake_devshell,
+                probe.direnv,
+                probe.direnv_uses_flake
+            )
+        );
+        let p = plan(&r, &PlanOpts::default());
+        assert!(
+            p.steps.iter().any(|s| s.id == "direnv"),
+            "direnv install step must stay in the Nix plan"
+        );
+        std::fs::set_permissions(&envrc, std::fs::Permissions::from_mode(0o644)).unwrap();
         // best-effort: test cleanup: scratch removal must never fail the test
         let _ = std::fs::remove_dir_all(&d);
     }
