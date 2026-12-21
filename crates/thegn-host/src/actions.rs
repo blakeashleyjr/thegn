@@ -430,6 +430,53 @@ pub(crate) fn open_url_detached(url: &str) -> Result<(), OpenError> {
     open_url_with(url, "")
 }
 
+/// Open `url` on the blocking pool so process creation (one spawn per opener
+/// candidate, each waiting on the child-exec pipe) never runs on the event
+/// loop, then deliver the [`open_status`] line through the refresh channel as
+/// `RefreshKind::PrActionStatus` and pulse the waker. `browser` is the explicit
+/// opener command (`[forward] browser`), or empty for `$BROWSER`/the OS opener.
+/// `ok` is the status shown once a child has actually been spawned.
+pub(crate) fn spawn_open_url(
+    url: String,
+    browser: String,
+    ok: String,
+    refresh_tx: &UnboundedSender<RefreshKind>,
+    waker: &TerminalWaker,
+) {
+    let waker = waker.clone();
+    spawn_open_url_with(
+        url,
+        ok,
+        refresh_tx.clone(),
+        move |url| open_url_with(url, &browser),
+        move || {
+            // best-effort: waker pulse: the status is already queued and is
+            // applied on the loop's next wake either way.
+            let _ = waker.wake();
+        },
+    );
+}
+
+/// Testable core of [`spawn_open_url`]: the opener and the wake are seams so a
+/// test can observe where the open runs and what status is delivered.
+fn spawn_open_url_with(
+    url: String,
+    ok: String,
+    refresh_tx: UnboundedSender<RefreshKind>,
+    open: impl FnOnce(&str) -> Result<(), OpenError> + Send + 'static,
+    wake: impl FnOnce() + Send + 'static,
+) {
+    drop(tokio::task::spawn_blocking(move || {
+        let status = open_status(open(&url), || ok);
+        match refresh_tx.send(RefreshKind::PrActionStatus(status)) {
+            Ok(()) => wake(),
+            Err(error) => {
+                tracing::debug!(target: "thegn::actions", %error, "browser open status consumer is gone");
+            }
+        }
+    }));
+}
+
 /// Status line for an open attempt: `ok` on success, the truthful failure
 /// otherwise.
 pub(crate) fn open_status(result: Result<(), OpenError>, ok: impl FnOnce() -> String) -> String {
@@ -1449,7 +1496,13 @@ pub(crate) fn run_pr_view_action(
     use thegn_core::forge::{ForgeError, LineComment, PrRef, RepoRef};
 
     if let A::OpenUrl(url) = &action {
-        model.status = open_status(open_url_detached(url), || "Opened PR in the browser".into());
+        spawn_open_url(
+            url.clone(),
+            String::new(),
+            "Opened PR in the browser".into(),
+            refresh_tx,
+            waker,
+        );
         return;
     }
     let (label, status): (&'static str, &'static str) = match &action {
@@ -2650,9 +2703,13 @@ impl CiActionCtx<'_> {
         let keep = action.keeps_overlay();
         match action {
             DetailAction::OpenUrl(u) => {
-                self.model.status = open_status(open_url_detached(&u), || {
-                    "Opened CI run in the browser".into()
-                });
+                spawn_open_url(
+                    u,
+                    String::new(),
+                    "Opened CI run in the browser".into(),
+                    self.refresh_tx,
+                    self.waker,
+                );
             }
             // Intercepted by the loop's Act arm, which owns the monitor slot
             // and the saved prefs this needs. Unreachable here.
@@ -2914,9 +2971,13 @@ impl CiActionCtx<'_> {
                     .map(|r| r.url.clone())
                     && !url.is_empty()
                 {
-                    self.model.status = open_status(open_url_detached(&url), || {
-                        "Opened CI run in the browser".into()
-                    });
+                    spawn_open_url(
+                        url,
+                        String::new(),
+                        "Opened CI run in the browser".into(),
+                        self.refresh_tx,
+                        self.waker,
+                    );
                 }
                 true
             }
@@ -3681,6 +3742,63 @@ mod tests {
             OpenError::Url(thegn_core::url_launch::UrlRejection::Scheme),
         ] {
             assert!(!e.label().is_empty());
+        }
+    }
+
+    /// THE-3819: the browser spawn must not run on the caller (the event loop).
+    /// The opener is held until the test releases it; the call has to return
+    /// first, and the truthful status then arrives through the refresh channel.
+    #[tokio::test]
+    async fn spawn_open_url_runs_off_the_caller_and_delivers_status() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let opened = Arc::new(AtomicBool::new(false));
+        let woke = Arc::new(AtomicBool::new(false));
+        let caller = std::thread::current().id();
+        let (opened_in, woke_in) = (opened.clone(), woke.clone());
+        spawn_open_url_with(
+            "https://example.com/pr/1".into(),
+            "Opened PR in the browser".into(),
+            tx.clone(),
+            move |url| {
+                assert_eq!(url, "https://example.com/pr/1");
+                assert_ne!(std::thread::current().id(), caller, "opener ran inline");
+                // Inline, this would hold the caller for the full timeout.
+                let _ = release_rx.recv_timeout(std::time::Duration::from_secs(5));
+                opened_in.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+            move || woke_in.store(true, Ordering::SeqCst),
+        );
+        assert!(
+            !opened.load(Ordering::SeqCst),
+            "spawn_open_url returned only after the opener finished"
+        );
+        release_tx.send(()).unwrap();
+        match tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv()).await {
+            Ok(Some(RefreshKind::PrActionStatus(status))) => {
+                assert_eq!(status, "Opened PR in the browser");
+            }
+            other => panic!("expected a status, got {other:?}"),
+        }
+        assert!(woke.load(Ordering::SeqCst));
+
+        // A spawn failure is reported truthfully, never as "Opened".
+        spawn_open_url_with(
+            "https://example.com/".into(),
+            "Opened".into(),
+            tx,
+            |_| Err(OpenError::Spawn),
+            || {},
+        );
+        match tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv()).await {
+            Ok(Some(RefreshKind::PrActionStatus(status))) => {
+                assert_eq!(status, "Could not open link: could not start a browser");
+            }
+            other => panic!("expected a status, got {other:?}"),
         }
     }
 
