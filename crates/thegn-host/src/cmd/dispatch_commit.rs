@@ -698,7 +698,13 @@ mod tests {
     fn dispatch_commit_scrubbed_message_is_committed_without_a_scratch_copy() {
         let _state = crate::testenv::IsolatedState::new();
         let (dir, root) = repo();
-        let cfg = thegn_core::config::Config::default();
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.privacy
+            .replacements
+            .push(thegn_core::privacy_scrub::Replacement {
+                from: "SECRET-LANE-TOKEN-42".into(),
+                to: "<redacted>".into(),
+            });
         // An empty message is refused naming the operator's file: the scrubbed
         // text is no longer copied to a scratch file and read back.
         let empty = msg(dir.path(), "  \n");
@@ -711,11 +717,15 @@ mod tests {
             "{error}"
         );
         std::fs::write(root.join("b.txt"), "new\n").unwrap();
-        let m = msg(dir.path(), "feat: direct\n");
+        let m = msg(dir.path(), "feat: direct SECRET-LANE-TOKEN-42\n");
         let out = commit_in_with_policy(&cfg, &root, &m, &["Claude-Session: s3".into()]).unwrap();
         assert!(out.committed && !out.retried, "{out:?}");
         let body = sh_git(&root, &["log", "-1", "--format=%B"]);
-        assert!(body.contains("feat: direct") && body.contains("Claude-Session: s3"));
+        assert!(
+            body.contains("feat: direct <redacted>") && body.contains("Claude-Session: s3"),
+            "{body}"
+        );
+        assert!(!body.contains("SECRET-LANE-TOKEN-42"), "{body}");
     }
 
     #[test]

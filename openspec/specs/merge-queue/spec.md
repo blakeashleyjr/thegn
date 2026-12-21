@@ -27,6 +27,14 @@ and SHALL NOT make the completion result successful by itself.
 - **THEN** `dispatch verify` returns an unsuccessful completion verdict and
   identifies the trusted gate refusal
 
+#### Scenario: Known-invalid evidence is refused without observing cleanliness
+
+- **WHEN** the newest trusted gate attestation failed, has no execution log, or
+  is bound to another commit or tree, and the worktree index is unreadable
+- **THEN** `dispatch verify` reports the trusted gate refusal for that failed or
+  stale evidence without observing cleanliness, while an unreadable index still
+  fails closed when the attestation matches HEAD
+
 ### Requirement: Pipeline gate overrides are auditable
 
 When a user explicitly overrides pipeline gate admission with `merge add
