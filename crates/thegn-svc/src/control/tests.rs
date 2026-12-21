@@ -6037,9 +6037,16 @@ async fn device_me_reports_expiry_fields() {
     );
     minted.row.device_kind = Some("phone".into());
     minted.row.device_policy = Some(policy.to_json().unwrap());
+    minted.row.bound_peer = Some(DEVICE_PEER.into());
     r.db.lock().unwrap().put_pairing(&minted.row).unwrap();
 
-    let (status, body) = get_json(&r, "/v1/me", &minted.token).await;
+    let (status, body) = get_json_as(
+        &r,
+        "/v1/me",
+        &minted.token,
+        Some(crate::ipc::PeerIdentity::IrohEndpointId(DEVICE_PEER.into())),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     let stored_expiry =
         r.db.lock()
@@ -9703,12 +9710,29 @@ const SNAPSHOT_SECRET: &str =
     "tgp1_0123abcd_ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
 
 async fn get_json(rig: &Rig, path: &str, bearer: &str) -> (StatusCode, serde_json::Value) {
-    let request = Request::builder()
+    get_json_as(rig, path, bearer, None).await
+}
+
+async fn get_json_as(
+    rig: &Rig,
+    path: &str,
+    bearer: &str,
+    peer: Option<crate::ipc::PeerIdentity>,
+) -> (StatusCode, serde_json::Value) {
+    let mut request = Request::builder()
         .method("GET")
         .uri(path)
         .header("authorization", format!("Bearer {bearer}"))
         .body(Body::empty())
         .unwrap();
+    if let Some(peer) = peer {
+        request
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo(crate::ipc::IpcConnectInfo {
+                endpoint: "test-iroh".into(),
+                peer,
+            }));
+    }
     let response = router(rig.state.clone()).oneshot(request).await.unwrap();
     let status = response.status();
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
