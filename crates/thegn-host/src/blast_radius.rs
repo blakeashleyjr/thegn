@@ -182,11 +182,16 @@ fn invalidate_cancelled_file(
 /// the file) comes back from the server as N locations. Each entity upsert is
 /// its own SQLite transaction, so writing one per location made a hot symbol's
 /// build cost one commit per reference instead of one per caller.
+///
+/// Upserts are folded per `(file, name, kind)` declaration group, keeping each
+/// change of declaration id. `Db::upsert_entity` remaps and deletes the sole
+/// other id in that group, so folding distinct same-named declarations by id
+/// alone would change which declaration survives and can drop its edges.
 #[derive(Default)]
 struct CallerRows {
     upserts: Vec<SemEntityRow>,
     edges: Vec<SemEdgeRow>,
-    seen_callers: std::collections::HashSet<String>,
+    last_caller_by_decl: HashMap<(String, String, &'static str), String>,
     seen_edges: std::collections::HashSet<(String, String)>,
 }
 
@@ -207,13 +212,17 @@ impl CallerRows {
             caller.kind,
             caller.start_line,
         );
-        if !self
-            .seen_edges
-            .insert((caller_id.clone(), callee_id.to_string()))
+        let decl_key = (
+            caller_file.to_string(),
+            caller.name.clone(),
+            caller.kind.as_db_str(),
+        );
+        if self
+            .last_caller_by_decl
+            .get(&decl_key)
+            .map(String::as_str)
+            != Some(caller_id.as_str())
         {
-            return;
-        }
-        if self.seen_callers.insert(caller_id.clone()) {
             self.upserts.push(SemEntityRow {
                 id: caller_id.clone(),
                 file: caller_file.to_string(),
@@ -223,6 +232,13 @@ impl CallerRows {
                 end_line: caller.end_line,
                 source_hash: caller_hash.to_string(),
             });
+            self.last_caller_by_decl.insert(decl_key, caller_id.clone());
+        }
+        if !self
+            .seen_edges
+            .insert((caller_id.clone(), callee_id.to_string()))
+        {
+            return;
         }
         let is_test = is_test_entity(caller_file, &caller.name);
         self.edges.push(SemEdgeRow {
@@ -875,6 +891,52 @@ mod tests {
         assert_eq!(rows.upserts[0].name, "caller");
         assert_eq!(rows.upserts[0].source_hash, "hash");
         assert!(rows.edges.iter().all(|e| e.kind == "ref"));
+    }
+
+    /// Regression: `Db::upsert_entity` remaps and deletes the sole other id
+    /// sharing `(file, name, kind)`. Folding same-named callers by id alone can
+    /// change which declaration survives and drop a caller that the original
+    /// upsert sequence kept.
+    #[test]
+    fn interleaved_same_named_callers_keep_the_original_upsert_sequence() {
+        let root = "/wt/repo";
+        let file = "/wt/repo/src/a.rs";
+        let src = "impl First { fn new() {} }\nimpl Second { fn new() {} }\n";
+        let entities = semantic::parse_entities(src, Lang::from_path(file).unwrap());
+        let methods: Vec<_> = entities.iter().filter(|e| e.name == "new").collect();
+        assert_eq!(methods.len(), 2);
+        let a = methods[0];
+        let b = methods[1];
+        let callee_file = "/wt/repo/src/b.rs";
+        let g = entity_id_at(root, callee_file, "g", a.kind, 1);
+        let h = entity_id_at(root, callee_file, "h", a.kind, 1);
+
+        let mut rows = CallerRows::default();
+        // g's references are [A]; h's are [B, A], so the original builder
+        // upserted A, B, A (leaving A's row present).
+        rows.record(root, file, a, "hash", &g);
+        rows.record(root, file, b, "hash", &h);
+        rows.record(root, file, a, "hash", &h);
+        assert_eq!(rows.upserts.len(), 3, "A, B, A transitions are preserved");
+
+        let db = Db::open_memory().unwrap();
+        for c in &rows.upserts {
+            db.upsert_entity(c).unwrap();
+        }
+        db.replace_edges_for_dsts(&[g.clone(), h.clone()], &rows.edges)
+            .unwrap();
+
+        let expected_id = entity_id_at(root, file, &a.name, a.kind, a.start_line);
+        let callers = db.callers_of(&g).unwrap();
+        assert_eq!(callers.len(), 1, "A remains visible as g's caller");
+        assert_eq!(callers[0].id, expected_id);
+        let h_callers: Vec<String> = db
+            .callers_of(&h)
+            .unwrap()
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        assert_eq!(h_callers, vec![expected_id]);
     }
 
     #[test]
