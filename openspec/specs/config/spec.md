@@ -30,8 +30,9 @@ own policy.
 
 Repo-overlay keybinds SHALL be treated as untrusted. They MUST NOT bind
 sensitive actions (including remote Git operations, merge queue operations,
-quit, detach, key lock, pane synchronization, deletion, rollback, and port
-sharing), and other repo keybinds MUST have a modified first stroke or a leader
+quit, detach, key lock, pane synchronization, deletion, rollback, port
+sharing, and every action that closes a pane, tab or worktree or kills a
+session), and other repo keybinds MUST have a modified first stroke or a leader
 first stroke followed by another stroke. Each ignored binding SHALL produce a
 warning.
 

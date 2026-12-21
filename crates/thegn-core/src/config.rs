@@ -1631,13 +1631,18 @@ impl RecordingConfig {
     /// The directory `.cast` files are written to: the configured `dir` if set,
     /// else the per-profile default `$XDG_STATE_HOME/thegn/recordings`. Shared by
     /// the daemon recorder and the replay-ring export so both land in one place.
+    ///
+    /// A leading `~` is expanded like every other path key. Left literal,
+    /// `dir = "~/casts"` named a `~` directory under whatever directory the
+    /// daemon was started in, so raw terminal output could land inside a
+    /// repository checkout.
     pub fn resolved_dir(&self) -> std::path::PathBuf {
         if self.dir.trim().is_empty() {
             crate::util::xdg_state_home()
                 .join("thegn")
                 .join("recordings")
         } else {
-            std::path::PathBuf::from(self.dir.trim())
+            std::path::PathBuf::from(crate::util::expand_tilde(self.dir.trim()))
         }
     }
 }
@@ -1657,6 +1662,26 @@ mod recording_config_tests {
         // Empty ⇒ the per-profile recordings dir.
         let cfg = RecordingConfig::default();
         assert!(cfg.resolved_dir().ends_with("thegn/recordings"));
+    }
+
+    #[test]
+    fn resolved_dir_expands_a_leading_tilde() {
+        // `~/casts` must not become a literal `~` directory relative to the
+        // daemon's working directory (which may be a repository checkout).
+        let home = crate::util::home();
+        for (dir, want) in [
+            ("~/casts", home.join("casts")),
+            ("  ~/casts  ", home.join("casts")),
+            ("~", home.clone()),
+        ] {
+            let cfg = RecordingConfig {
+                dir: dir.to_string(),
+                max_bytes: 0,
+            };
+            let got = cfg.resolved_dir();
+            assert_eq!(got, want, "{dir:?}");
+            assert!(!got.starts_with("~"), "{dir:?} stayed literal: {got:?}");
+        }
     }
 }
 
@@ -7782,7 +7807,17 @@ impl Config {
                             | "rollback"
                             | "discard-window"
                             | "share-worktree-port"
+                            // Every spelling that ends a pane, tab, worktree
+                            // or session: `close` and `close-tab` reach at
+                            // least what `close-pane` does, and the native
+                            // client resolves its own `gui-*` ids from this
+                            // same layer.
                             | "close-pane"
+                            | "close"
+                            | "close-tab"
+                            | "close-worktree"
+                            | "gui-kill-session"
+                            | "gui-panel-discard"
                     );
                 let tokens: Vec<_> = chord
                     .split(|c: char| c.is_whitespace() || c == '-')
