@@ -637,11 +637,20 @@ wait; completion of other piped streams continues to determine the wait.
 The fallback supervisor SHALL drain reader output in bounded batches without
 sleeping between batches while a full batch was handled, still checking cancel,
 timeout and quiesce deadlines between batches, and SHALL keep draining while it
-waits for the process tree to settle after termination. After supervision the
-final drain SHALL consume all queued output and keep reading arriving output
-until both streams finish; only the wait on an empty channel for a still-open
-pipe is bounded, by `reader_grace` when survivors may hold the pipe and by the
-larger of `reader_grace` and `kill_settle` when nothing remains alive.
+waits for the process tree to settle after termination. Each batch SHALL be
+fully processed even when one or more `HeadOrFail` chunks overflow; overflow
+reporting SHALL NOT prevent the supervisor from checking its deadlines after
+the batch. After supervision, the final drain SHALL consume all available
+messages in each bounded batch, including messages after an overflow. When no
+process can still hold a pipe, the final drain SHALL continue through finite
+backlog and EOF even if its wait budget expires. When survivors may hold a
+pipe, the budget SHALL bound waiting for further output and continuous output;
+at cutoff, the final drain SHALL still process one complete bounded batch.
+Waiting for an empty channel SHALL be bounded by `reader_grace` when survivors
+may hold the pipe and by the larger of `reader_grace` and `kill_settle` when
+nothing remains alive. Captured bytes SHALL obey each stream's configured
+retention cap, while `total` SHALL count all drained bytes, including bytes
+discarded after that cap is reached.
 
 #### Scenario: A quiesce-zero command writes far more than one batch and exits
 
