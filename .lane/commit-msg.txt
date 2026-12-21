@@ -1,1 +1,9 @@
-Use the current RootedDir::read_regular API for both anchored builder image digests, preserving the held-parent security behavior covered by the swap regression test.
+fix(devcontainer): fix env ordering, compose caches and path edge cases
+
+Prepend postStart before container env exports so exports run first in
+init_script, disable host-toolchain injection for compose sources, reject
+non-UTF-8 resolved build/Compose paths instead of lossy conversion, check
+every source field on merged mounts, and compare selectors against OsStr
+so non-UTF-8 variant names cannot match through replacement characters.
+
+Refs: HUNT2-bug-core-44

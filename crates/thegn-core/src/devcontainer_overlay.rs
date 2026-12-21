@@ -230,8 +230,9 @@ pub fn apply_gated_with_policy(
     }
 
     // env always applies (literal values); postStart/postAttach + initialize +
-    // the one-time steps are all part of the single lifecycle category.
-    fold_env(dc, sb, ctx, local_env_allowed, &mut o.substitution);
+    // the one-time steps are all part of the single lifecycle category. Emit
+    // postStart before env so the env exports, prepended last, run first in
+    // init_script.
     if let Some(req) = lifecycle_request(dc)
         && ok(&req, &mut o)
     {
@@ -240,6 +241,7 @@ pub fn apply_gated_with_policy(
         o.steps =
             lifecycle_steps_with_policy(dc, workdir, ctx, local_env_allowed, &mut o.substitution);
     }
+    fold_env(dc, sb, ctx, local_env_allowed, &mut o.substitution);
 
     // features: gate only — the install steps are emitted by the provisioner
     // via `gated_feature_steps` (they run in-container, not at overlay time).
@@ -350,7 +352,11 @@ fn fold_source(dc: &DevContainer, sb: &mut SandboxConfig) -> Vec<String> {
             sb.auto_caches = false;
             w
         }
-        ImageSource::Compose(c) => fold_compose(dc, c, sb),
+        ImageSource::Compose(c) => {
+            let w = fold_compose(dc, c, sb);
+            sb.auto_caches = false;
+            w
+        }
     }
 }
 
@@ -533,7 +539,7 @@ fn resolve_under(dir: &Path, p: &str) -> Result<String, &'static str> {
             }
         }
     }
-    Ok(resolved.to_string_lossy().into_owned())
+    resolved.to_str().map(str::to_owned).ok_or("is not valid UTF-8")
 }
 
 fn repository_root(dir: &Path) -> PathBuf {
@@ -700,7 +706,9 @@ fn fold_poststart(
     prepend_init(sb, lines);
 }
 
-/// Convenience for the ungated all-in-one path: env + postStart together.
+/// Convenience for the ungated all-in-one path: postStart + env together.
+/// postStart is prepended first so the env exports, prepended after it, run
+/// before the postStart commands in `init_script`.
 fn fold_env_and_poststart(
     dc: &DevContainer,
     sb: &mut SandboxConfig,
@@ -708,8 +716,8 @@ fn fold_env_and_poststart(
     local_env_allowed: &dyn Fn(&str) -> bool,
     report: &mut SubstitutionReport,
 ) {
-    fold_env(dc, sb, ctx, local_env_allowed, report);
     fold_poststart(dc, sb, ctx, local_env_allowed, report);
+    fold_env(dc, sb, ctx, local_env_allowed, report);
 }
 
 /// `initializeCommand` → host-side `prepare` (one-time, before the container).
@@ -1960,6 +1968,41 @@ mod tests {
     }
 
     #[test]
+    fn container_env_exports_precede_poststart_commands() {
+        let dc = parse(
+            r#"{ "image": "x",
+                "containerEnv": { "TZ": "UTC" },
+                "postStartCommand": "echo tz" }"#,
+        )
+        .unwrap();
+        let mut sb = SandboxConfig::default();
+        apply_to_sandbox(&dc, &mut sb, &ctx());
+        let env = sb.init_script.find("export TZ=UTC").expect("env export");
+        let start = sb.init_script.find("echo tz").expect("postStart command");
+        assert!(
+            env < start,
+            "env export must run before postStart: {}",
+            sb.init_script
+        );
+
+        let mut gated = SandboxConfig::default();
+        apply_gated(&dc, &mut gated, &ctx(), "/w", &approvals_for(&dc));
+        let env = gated
+            .init_script
+            .find("export TZ=UTC")
+            .expect("gated env export");
+        let start = gated
+            .init_script
+            .find("echo tz")
+            .expect("gated postStart command");
+        assert!(
+            env < start,
+            "gated env export must run before postStart: {}",
+            gated.init_script
+        );
+    }
+
+    #[test]
     fn poststart_and_postattach_go_to_init_script() {
         let dc = parse(
             r#"{ "image": "x",
@@ -2463,6 +2506,19 @@ mod tests {
     }
 
     #[test]
+    fn compose_disables_host_toolchain_injection() {
+        let (_temp, config_dir) = real_config_dir("");
+        let dc = parse_with_dir(
+            r#"{ "dockerComposeFile": "compose.yml", "service": "app" }"#,
+            config_dir.to_str().unwrap(),
+        );
+        let mut sb = SandboxConfig::default();
+        apply_to_sandbox(&dc, &mut sb, &ctx());
+        assert!(sb.compose.is_some());
+        assert!(!sb.auto_caches, "compose source must disable host-toolchain inject");
+    }
+
+    #[test]
     fn compose_folds_into_encoded_field() {
         let (_temp, config_dir) = real_config_dir("");
         let dc = parse_with_dir(
@@ -2771,6 +2827,19 @@ mod tests {
             error.contains("escapes the repository through a symlink"),
             "{error}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn referenced_files_refuses_non_utf8_config_path() {
+        use std::os::unix::ffi::OsStringExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let config_dir = root.join(std::ffi::OsString::from_vec(vec![b'p', 0xff]));
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let config = parse(r#"{ "build": { "dockerfile": "Dockerfile" } }"#).unwrap();
+        let error = referenced_files(&config, &config_dir).unwrap_err();
+        assert!(error.contains("not valid UTF-8"), "{error}");
     }
 
     #[test]
