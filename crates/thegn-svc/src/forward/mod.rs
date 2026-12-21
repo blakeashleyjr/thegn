@@ -152,6 +152,8 @@ fn pick_runtime(
     Err(anyhow!(message))
 }
 
+type ProbeWork = Box<dyn FnOnce() -> Reach + Send + 'static>;
+
 /// Ask every runtime at the same time and return the answers in `runtimes`
 /// order. Each probe is a bounded subprocess, so probing in turn makes the
 /// detector wait for the sum of the runtimes' answers (a hung daemon costs its
@@ -159,34 +161,57 @@ fn pick_runtime(
 /// slowest one is enough.
 fn probe_runtimes<P>(runtimes: Vec<OciRuntime>, probe: P) -> Vec<(OciRuntime, Reach)>
 where
-    P: Fn(&OciRuntime) -> Reach + Sync,
+    P: Fn(&OciRuntime) -> Reach + Send + Sync + 'static,
 {
-    let reaches: Vec<Reach> = std::thread::scope(|scope| {
-        let probe = &probe;
-        let handles: Vec<_> = runtimes
-            .iter()
-            .map(|runtime| scope.spawn(move || probe(runtime)))
-            .collect();
-        handles
-            .into_iter()
-            .map(|handle| {
-                handle
+    probe_runtimes_with(runtimes, probe, |name, work| {
+        thegn_core::thread_name::try_spawn_named(name, work)
+    })
+}
+
+fn probe_runtimes_with<P>(
+    runtimes: Vec<OciRuntime>,
+    probe: P,
+    spawn: impl Fn(&'static str, ProbeWork) -> std::io::Result<std::thread::JoinHandle<Reach>>,
+) -> Vec<(OciRuntime, Reach)>
+where
+    P: Fn(&OciRuntime) -> Reach + Send + Sync + 'static,
+{
+    let probe = std::sync::Arc::new(probe);
+    let mut workers = Vec::with_capacity(runtimes.len());
+    for runtime in runtimes {
+        let probe = std::sync::Arc::clone(&probe);
+        let claimed = runtime.clone();
+        let work: ProbeWork = Box::new(move || probe(&claimed));
+        // A refused thread fails closed for this runtime instead of unwinding
+        // the detector; the other workers still start and are all joined below.
+        let handle = spawn("thegn-fwd-probe", work);
+        workers.push((runtime, handle));
+    }
+    workers
+        .into_iter()
+        .map(|(runtime, handle)| {
+            let reach = match handle {
+                Ok(handle) => handle
                     .join()
-                    .unwrap_or_else(|_| Reach::Unknown("runtime probe panicked".to_string()))
-            })
-            .collect()
-    });
-    runtimes.into_iter().zip(reaches).collect()
+                    .unwrap_or_else(|_| Reach::Unknown("runtime probe panicked".to_string())),
+                Err(error) => Reach::Unknown(format!(
+                    "runtime probe thread failed to start: {error}"
+                )),
+            };
+            (runtime, reach)
+        })
+        .collect()
 }
 
 /// Probe every likely runtime once, concurrently, and pick the one that holds
 /// `container`.
 pub fn resolve_container_runtime(container: &str) -> Result<(Vec<String>, BTreeSet<u16>)> {
+    let container = container.to_string();
     let command = ss_probe_cmd();
-    let outcomes = probe_runtimes(likely_runtimes(), |runtime| {
-        classify_probe(exec_in(runtime, container, &command))
+    let outcomes = probe_runtimes(likely_runtimes(), move |runtime| {
+        classify_probe(exec_in(runtime, &container, &command))
     });
-    pick_runtime(container, outcomes)
+    pick_runtime(&container, outcomes)
 }
 
 /// Probe ports through the already-resolved runtime prefix only.
