@@ -9,17 +9,19 @@
 //! `thegn agent setup`).
 
 use crate::config::{config_enum, config_warn};
-use crate::grants::{Action, Grant};
+use crate::grants::{Action, Grant, GrantKind};
 use crate::managed_tool::{ManagedTool, UpdatePolicy};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::path::Path;
 
 config_enum! {
     /// `[mcp_servers.<name>.proxy] scope` — the partition granularity the
     /// mcp-proxy hub runs an upstream at. `global` shares one instance across
     /// every connection; `workspace`/`worktree` give one instance per scope
-    /// key, with `{workspace}`/`{worktree}`/`{repo_root}`/`{branch}` templated
-    /// into that instance's env/args (per-project memory namespaces — THE-49).
+    /// key, with `{workspace}`/`{worktree}`/`{repo_root}`/`{worktree_root}`/
+    /// `{branch}` templated into that instance's env/args (per-project memory
+    /// namespaces — THE-49).
     pub enum ProxyScope: "mcp proxy scope" {
         Global = "global", Workspace = "workspace", Worktree = "worktree",
     } default = Global;
@@ -124,26 +126,95 @@ impl McpProxyConfig {
     }
 }
 
+/// Config errors for `[mcp_servers.<name>] grants`: every grant `kind` must be
+/// a known [`GrantKind`] token. An unknown kind (a typo such as
+/// `npm-install`) would otherwise parse, never match, and surface only later
+/// as a "no `npm:install` grant" refusal that never names the typo.
+pub fn validate_grants(servers: &BTreeMap<String, McpServerConfig>) -> Vec<String> {
+    let mut errs = Vec::new();
+    for (name, cfg) in servers {
+        for (index, grant) in cfg.grants.iter().enumerate() {
+            if GrantKind::parse(&grant.kind).is_none() {
+                errs.push(format!(
+                    "mcp_servers.{name}.grants[{index}].kind: unknown grant kind {:?} (expected one of: {})",
+                    grant.kind,
+                    GrantKind::ALL.map(GrantKind::token).join(", ")
+                ));
+            }
+        }
+    }
+    errs
+}
+
 /// How to acquire a declared server's binary. Only the single-artifact cases
 /// (npm / cargo) are declarable; a server already on PATH needs no source.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum McpSource {
-    Npm { package: String, version: String },
-    Cargo { crate_name: String, version: String },
+    Npm {
+        package: String,
+        version: String,
+        /// Installed binary name when it differs from the server name (e.g.
+        /// `mcp-server-git` for `@modelcontextprotocol/server-git`). Defaults
+        /// to the `[mcp_servers.<name>]` key.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bin: Option<String>,
+    },
+    Cargo {
+        crate_name: String,
+        version: String,
+        /// Installed binary name when it differs from the server name.
+        /// Defaults to the `[mcp_servers.<name>]` key.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bin: Option<String>,
+    },
 }
 
 impl McpSource {
+    /// The installed binary name for server `name`: the declared `bin`, else
+    /// the server name itself. A blank `bin` counts as unset.
+    pub fn bin_name<'a>(&'a self, name: &'a str) -> &'a str {
+        let bin = match self {
+            McpSource::Npm { bin, .. } | McpSource::Cargo { bin, .. } => bin.as_deref(),
+        };
+        bin.map(str::trim).filter(|b| !b.is_empty()).unwrap_or(name)
+    }
+
+    /// Validate the effective binary as a single filename before acquisition
+    /// can probe or write under the managed directory.
+    pub fn validate_bin_name(&self, name: &str) -> Result<(), &'static str> {
+        let bin = self.bin_name(name);
+        let path = Path::new(bin);
+        if bin.is_empty()
+            || bin == "."
+            || bin == ".."
+            || bin.contains('/')
+            || bin.contains('\\')
+            || path.file_name().is_none()
+            || path.components().count() != 1
+        {
+            return Err("MCP source bin must be a single filename");
+        }
+        Ok(())
+    }
+
+    /// The managed-tool spec for server `name`, checking the declared binary
+    /// ([`Self::bin_name`]) rather than assuming it equals the server name.
+    pub fn tool_for(&self, name: &str) -> ManagedTool {
+        self.to_tool(name, self.bin_name(name))
+    }
+
     /// The managed-tool spec for this source (binary `bin`, resolved under the
     /// namespaced tools dir with the given PATH fallback).
     pub fn to_tool(&self, name: &str, bin: &str) -> ManagedTool {
         match self {
-            McpSource::Npm { package, version } => {
-                ManagedTool::npm(name, package, bin, version).with_policy(UpdatePolicy::Once)
-            }
+            McpSource::Npm {
+                package, version, ..
+            } => ManagedTool::npm(name, package, bin, version).with_policy(UpdatePolicy::Once),
             McpSource::Cargo {
                 crate_name,
                 version,
+                ..
             } => ManagedTool::cargo(name, crate_name, bin, version).with_policy(UpdatePolicy::Once),
         }
     }
@@ -202,7 +273,8 @@ impl McpServerConfig {
 /// binary — either a declared [`McpSource`] (npm/cargo fetch) or a fetch-on-run
 /// launcher (`npx`/`uvx`/`bunx`/…, the common `npx -y @scope/server` form).
 /// Servers already on PATH (a plain command, no source) launch offline fine and
-/// return `false`. Pure — used to skip network MCPs while the app is offline.
+/// return `false`. Pure classifier only: the MCP launch path does not consult
+/// it, and offline mode currently does not skip or pause network MCPs.
 pub fn needs_network_acquire(cfg: &McpServerConfig) -> bool {
     if cfg.source.is_some() {
         return true;
@@ -212,6 +284,23 @@ pub fn needs_network_acquire(cfg: &McpServerConfig) -> bool {
         .first()
         .map(|s| s.rsplit(['/', '\\']).next().unwrap_or(s));
     matches!(bin, Some("npx" | "uvx" | "bunx" | "pnpx" | "dlx"))
+}
+
+/// Config errors for source-backed `[mcp_servers.<name>]` keys. The name is
+/// used as the managed tool name and install directory, so it must follow the
+/// managed installer name policy.
+pub fn validate_server_names(servers: &BTreeMap<String, McpServerConfig>) -> Vec<String> {
+    servers
+        .iter()
+        .filter(|(name, server)| {
+            server.source.is_some() && !crate::managed_tool::valid_tool_name(name)
+        })
+        .map(|(name, _)| {
+            format!(
+                "mcp_servers.{name:?} is not a valid install name; use 1-64 ASCII letters, digits, `.`, `_` or `-`, starting with a letter or digit"
+            )
+        })
+        .collect()
 }
 
 /// The full launch argv (`command` then `args`).
@@ -252,6 +341,38 @@ mod tests {
             command: cmd.iter().map(|s| s.to_string()).collect(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn validate_grants_names_unknown_kind() {
+        let mut typo = server(&["x"]);
+        typo.grants = vec![
+            Grant {
+                kind: "npm:install".into(),
+                scope: "**".into(),
+            },
+            Grant {
+                kind: "npm-install".into(),
+                scope: "**".into(),
+            },
+        ];
+        let servers = BTreeMap::from([("notes".to_string(), typo)]);
+        let errs = validate_grants(&servers);
+        assert_eq!(errs.len(), 1, "{errs:?}");
+        assert!(errs[0].contains("mcp_servers.notes.grants[1].kind"));
+        assert!(errs[0].contains("\"npm-install\""));
+        assert!(errs[0].contains("npm:install"));
+
+        let mut ok = server(&["x"]);
+        ok.grants = GrantKind::ALL
+            .iter()
+            .map(|k| Grant {
+                kind: k.token().into(),
+                scope: "**".into(),
+            })
+            .collect();
+        let servers = BTreeMap::from([("notes".to_string(), ok)]);
+        assert!(validate_grants(&servers).is_empty());
     }
 
     #[test]
@@ -328,6 +449,7 @@ mod tests {
         // A declared npm/cargo source needs the network to acquire.
         let mut with_source = server(&["server-git"]);
         with_source.source = Some(McpSource::Npm {
+            bin: None,
             package: "@scope/srv".into(),
             version: "1.0.0".into(),
         });
@@ -350,10 +472,52 @@ mod tests {
     }
 
     #[test]
+    fn source_names_follow_installer_policy_but_direct_launch_labels_remain_keys() {
+        let source = Some(McpSource::Npm {
+            package: "example-package".into(),
+            version: "1.0.0".into(),
+            bin: None,
+        });
+        let servers: BTreeMap<String, McpServerConfig> = [
+            ("-worker", source.clone()),
+            ("worker/ops", source),
+            ("ops/docs", None),
+        ]
+        .into_iter()
+        .map(|(name, source)| {
+            (
+                name.to_string(),
+                McpServerConfig {
+                    command: vec!["worker".into()],
+                    source,
+                    ..Default::default()
+                },
+            )
+        })
+        .collect();
+        let errs = validate_server_names(&servers);
+        assert_eq!(errs.len(), 2, "{errs:?}");
+        assert!(
+            errs.iter().any(|error| error.contains("-worker")),
+            "{errs:?}"
+        );
+        assert!(
+            errs.iter().any(|error| error.contains("worker/ops")),
+            "{errs:?}"
+        );
+        assert!(
+            !errs.iter().any(|error| error.contains("ops/docs")),
+            "{errs:?}"
+        );
+        assert!(settings_block(&servers).get("ops/docs").is_some());
+    }
+
+    #[test]
     fn source_maps_to_tool_and_action() {
         let npm = McpSource::Npm {
             package: "@scope/srv".into(),
             version: "1.2.3".into(),
+            bin: None,
         };
         let tool = npm.to_tool("srv", "srv-bin");
         assert_eq!(tool.name, "srv");
@@ -363,9 +527,84 @@ mod tests {
         let cargo = McpSource::Cargo {
             crate_name: "mcp-thing".into(),
             version: "0.1.0".into(),
+            bin: None,
         };
         assert!(cargo.to_tool("t", "t").bin_path().ends_with("bin/t"));
         assert!(matches!(cargo.install_action(), Action::Cargo("mcp-thing")));
+    }
+
+    /// Regression (THE-3392): `thegn mcp install` used the server name as the
+    /// binary name, so `[mcp_servers.git]` from `@modelcontextprotocol/server-git`
+    /// checked `node_modules/.bin/git` instead of `mcp-server-git`.
+    #[test]
+    fn source_bin_overrides_server_name_for_installed_binary() {
+        let cfg: McpServerConfig = toml::from_str(
+            r#"
+[source]
+type = "npm"
+package = "@modelcontextprotocol/server-git"
+version = "0.5.0"
+bin = "mcp-server-git"
+"#,
+        )
+        .unwrap();
+        let source = cfg.source.expect("source");
+        assert_eq!(source.bin_name("git"), "mcp-server-git");
+        let tool = source.tool_for("git");
+        assert_eq!(tool.name, "git");
+        assert!(
+            tool.bin_path()
+                .ends_with("node_modules/.bin/mcp-server-git"),
+            "{}",
+            tool.bin_path().display()
+        );
+
+        // Absent (or blank) `bin` keeps the old default: the server name.
+        let plain = McpSource::Cargo {
+            crate_name: "mcp-thing".into(),
+            version: "0.1.0".into(),
+            bin: Some("  ".into()),
+        };
+        assert_eq!(plain.bin_name("thing"), "thing");
+        assert!(plain.tool_for("thing").bin_path().ends_with("bin/thing"));
+    }
+
+    #[test]
+    fn source_rejects_bin_values_that_are_not_single_filenames() {
+        let invalid = [
+            "/tmp/elsewhere",
+            "../outside",
+            "nested/bin",
+            "..",
+            "C:\\outside",
+        ];
+        let sources = [
+            McpSource::Npm {
+                package: "@scope/server".into(),
+                version: "1.0.0".into(),
+                bin: None,
+            },
+            McpSource::Cargo {
+                crate_name: "server".into(),
+                version: "1.0.0".into(),
+                bin: None,
+            },
+        ];
+        for source in sources {
+            for bin in invalid {
+                let mut source = source.clone();
+                match &mut source {
+                    McpSource::Npm { bin: value, .. } | McpSource::Cargo { bin: value, .. } => {
+                        *value = Some(bin.into());
+                    }
+                }
+                assert!(
+                    source.validate_bin_name("server").is_err(),
+                    "accepted {bin:?}"
+                );
+            }
+            assert!(source.validate_bin_name("server").is_ok());
+        }
     }
 
     #[test]

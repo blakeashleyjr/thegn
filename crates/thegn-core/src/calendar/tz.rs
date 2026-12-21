@@ -56,6 +56,14 @@ impl TzRef {
     pub fn resolve(&self) -> Option<Tz> {
         resolve_tzid(&self.0)
     }
+    /// Whether two references name the same zone. Resolvable names compare by
+    /// the zone they resolve to; unresolvable names fall back to string equality.
+    pub fn same_zone(&self, other: &TzRef) -> bool {
+        match (self.resolve(), other.resolve()) {
+            (Some(a), Some(b)) => a == b,
+            _ => self.0 == other.0,
+        }
+    }
 }
 
 impl std::fmt::Display for TzRef {
@@ -622,9 +630,10 @@ impl Onset {
     }
 }
 
+/// Parse an RFC 5545 UTC-OFFSET (`+HHMM` or `+HHMMSS`) into seconds.
 fn parse_vtz_offset(value: &str) -> Option<i32> {
     let bytes = value.as_bytes();
-    if bytes.len() != 5
+    if !matches!(bytes.len(), 5 | 7)
         || !matches!(bytes[0], b'+' | b'-')
         || !bytes[1..].iter().all(|byte| byte.is_ascii_digit())
     {
@@ -632,11 +641,18 @@ fn parse_vtz_offset(value: &str) -> Option<i32> {
     }
     let hours = i32::from(value[1..3].parse::<u8>().ok()?);
     let minutes = i32::from(value[3..5].parse::<u8>().ok()?);
-    if hours > 23 || minutes > 59 {
+    let seconds = match value.get(5..7) {
+        Some(field) => i32::from(field.parse::<u8>().ok()?),
+        None => 0,
+    };
+    if bytes[0] == b'-' && hours == 0 && minutes == 0 && seconds == 0 {
+        return None;
+    }
+    if hours > 23 || minutes > 59 || seconds > 59 {
         return None;
     }
     let sign = if bytes[0] == b'-' { -1 } else { 1 };
-    Some(sign * (hours * 3600 + minutes * 60))
+    Some(sign * (hours * 3600 + minutes * 60 + seconds))
 }
 
 fn parse_vtz_yearly_rule(value: &str) -> Option<(u32, i8, Weekday, Option<NaiveDateTime>)> {

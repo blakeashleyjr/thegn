@@ -91,6 +91,46 @@ impl EnvGuard {
         Self::mutate(vars.iter().map(|(k, v)| ((*k).to_string(), Some(*v))))
     }
 
+    /// Set environment values that may contain non-UTF-8 bytes, snapshotting
+    /// prior values for restore on drop. Use for path-resolution regressions.
+    pub fn set_os(vars: &[(&str, &std::ffi::OsStr)]) -> Self {
+        let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _ambient_roots = ambient_state_roots();
+        let mut restore = Vec::new();
+        for (key, value) in vars {
+            restore.push(((*key).to_string(), std::env::var_os(key)));
+            // SAFETY: this guard holds ENV_LOCK for its whole lifetime, so no
+            // other ENV_LOCK-respecting test reads/writes the environment concurrently.
+            unsafe { std::env::set_var(*key, *value) };
+        }
+        Self {
+            _lock: lock,
+            restore,
+        }
+    }
+
+    /// Put `bin_dir` first on PATH while holding the environment lock before
+    /// reading the inherited PATH. `vars` are changed under the same guard.
+    pub fn prepend_path_and_set(bin_dir: &Path, vars: &[(&str, &str)]) -> Self {
+        let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _ambient_roots = ambient_state_roots();
+        let old_path = std::env::var_os("PATH").unwrap_or_default();
+        let path = format!("{}:{}", bin_dir.display(), old_path.to_string_lossy());
+        let mut restore = Vec::with_capacity(vars.len() + 1);
+        restore.push(("PATH".to_string(), std::env::var_os("PATH")));
+        // SAFETY: ENV_LOCK serializes all test environment mutations.
+        unsafe { std::env::set_var("PATH", path) };
+        for (key, value) in vars {
+            restore.push(((*key).to_string(), std::env::var_os(key)));
+            // SAFETY: ENV_LOCK serializes all test environment mutations.
+            unsafe { std::env::set_var(key, value) };
+        }
+        Self {
+            _lock: lock,
+            restore,
+        }
+    }
+
     /// Remove each `key` from the environment, snapshotting prior values for
     /// restore on drop.
     pub fn unset(keys: &[&str]) -> Self {
@@ -100,19 +140,38 @@ impl EnvGuard {
     /// Put a fake `gh` first on `PATH` that answers the authenticated-account
     /// probe with `account` and returns `[]` for everything else, so a test
     /// never reaches the real provider CLI. `bin_dir` must outlive the guard.
+    ///
+    /// The account is shell-quoted into the script, so any text (quotes
+    /// included) round-trips verbatim without relying on utilities from `PATH`.
+    /// The new `PATH` is built from the value seen under `ENV_LOCK`.
     pub fn fake_gh_account(bin_dir: &Path, account: &str) -> Self {
+        Self::fake_gh_account_with_path_read_hook(bin_dir, account, || {})
+    }
+
+    fn fake_gh_account_with_path_read_hook(
+        bin_dir: &Path,
+        account: &str,
+        path_read_hook: impl FnOnce(),
+    ) -> Self {
         let gh = bin_dir.join("gh");
+        let quoted_account = account.replace('\'', "'\\''");
         let script = format!(
-            "#!/bin/sh\ncase \" $* \" in *\" api user \"*) printf '%s\\n' '{account}' ;; *) printf '[]\\n' ;; esac\n"
+            "#!/bin/sh\n\
+             case \" $* \" in *\" api user \"*|*\" api \"*\"/user \"*) printf '%s\\n' '{quoted_account}' ;; \\
+             *) printf '[]\\n' ;; esac\n"
         );
         std::fs::write(&gh, script).expect("write fake gh");
         crate::fsperm::make_executable_for_test(&gh).expect("make fake gh executable");
-        let path = format!(
-            "{}:{}",
-            bin_dir.display(),
-            std::env::var("PATH").unwrap_or_default()
-        );
-        Self::mutate_pairs(&[("PATH", Some(&path))])
+        let bin_dir = bin_dir.to_path_buf();
+        Self::mutate_locked(move || {
+            path_read_hook();
+            let inherited = std::env::var_os("PATH").unwrap_or_default();
+            let path = std::env::join_paths(
+                std::iter::once(bin_dir).chain(std::env::split_paths(&inherited)),
+            )
+            .expect("fake gh bin dir is a valid PATH entry");
+            vec![("PATH".to_string(), Some(path))]
+        })
     }
 
     /// Mixed set/unset in one guard (`Some` sets, `None` unsets). Use this
@@ -122,11 +181,27 @@ impl EnvGuard {
     }
 
     fn mutate<'a>(ops: impl Iterator<Item = (String, Option<&'a str>)>) -> Self {
+        let ops: Vec<_> = ops
+            .map(|(k, v)| (k, v.map(std::ffi::OsString::from)))
+            .collect();
+        Self::mutate_locked(move || ops)
+    }
+
+    /// Take `ENV_LOCK`, then compute and apply the changes. Values derived
+    /// from the current environment must be read inside `ops`, or another
+    /// test's transient value can be captured before the lock is held.
+    fn mutate_locked(ops: impl FnOnce() -> Vec<(String, Option<std::ffi::OsString>)>) -> Self {
         let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _ambient_roots = ambient_state_roots();
-        let mut restore = Vec::new();
-        for (k, new) in ops {
-            restore.push((k.clone(), std::env::var_os(&k)));
+        // Build the guard before the first mutation: `set_var` panics on a
+        // malformed key or value, and the unwind must still restore every
+        // variable this guard already changed.
+        let mut guard = Self {
+            _lock: lock,
+            restore: Vec::new(),
+        };
+        for (k, new) in ops() {
+            let previous = std::env::var_os(&k);
             // SAFETY: the guard holds ENV_LOCK for its whole lifetime, so no
             // other ENV_LOCK-respecting test reads/writes the env concurrently.
             unsafe {
@@ -135,18 +210,20 @@ impl EnvGuard {
                     None => std::env::remove_var(&k),
                 }
             }
+            guard.restore.push((k, previous));
         }
-        Self {
-            _lock: lock,
-            restore,
-        }
+        guard
     }
 }
 
 #[cfg(any(test, feature = "test-utils"))]
 impl Drop for EnvGuard {
     fn drop(&mut self) {
-        for (k, prev) in self.restore.drain(..) {
+        // Undo in reverse: when a key appears more than once (for example an
+        // `IsolatedState::with_env` extra that names a state variable), only
+        // its first snapshot holds the pre-guard value, so it must be
+        // restored last.
+        for (k, prev) in self.restore.drain(..).rev() {
             // SAFETY: ENV_LOCK is still held until this guard finishes dropping.
             unsafe {
                 match prev {
@@ -242,6 +319,24 @@ pub fn symlink_file_target_bytes(target: &[u8], link: &Path) -> std::io::Result<
     }
 }
 
+/// Create a UTF-8-visible symlink whose target directory has a non-UTF-8 name.
+#[cfg(any(test, feature = "test-utils"))]
+pub fn symlink_non_utf8_dir(parent: &Path, link: &Path) -> std::io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        let target = parent.join(std::ffi::OsString::from_vec(b"nonutf8-\xff".to_vec()));
+        std::fs::create_dir(&target)?;
+        std::os::unix::fs::symlink(target, link)?;
+        Ok(true)
+    }
+    #[cfg(not(unix))]
+    {
+        std::mem::drop((parent, link));
+        Ok(false)
+    }
+}
+
 /// Set the executable bit in a mode fixture, returning false when the host
 /// platform has no portable executable-bit operation.
 #[cfg(any(test, feature = "test-utils"))]
@@ -292,6 +387,14 @@ pub fn state_env_all(root: &Path) -> Vec<(&'static str, PathBuf)> {
         ("APPDATA", root.join("AppData").join("Roaming")),
         ("LOCALAPPDATA", root.join("AppData").join("Local")),
     ]
+}
+
+/// Git environment pairs for a hermetic child process. The global config path
+/// is a writable file under `root`; callers should clear inherited variables
+/// before applying it so a stray `GIT_CONFIG` cannot redirect writes elsewhere.
+#[cfg(any(test, feature = "test-utils"))]
+pub fn git_config_env(root: &Path) -> Vec<(&'static str, PathBuf)> {
+    vec![("GIT_CONFIG_GLOBAL", root.join("gitconfig"))]
 }
 
 /// Private filesystem roots and environment for a test that writes state.
@@ -453,8 +556,8 @@ pub fn bind_unix_socket_for_test(path: &Path) -> std::io::Result<Box<dyn std::an
 #[cfg(test)]
 mod tests {
     use super::{
-        IsolatedState, SkipVerdict, ambient_roots_from, is_real_state_path, require_or_skip_in,
-        skip_verdict, state_env_for, symlinked_tempdir,
+        IsolatedState, SkipVerdict, ambient_roots_from, git_config_env, is_real_state_path,
+        require_or_skip_in, skip_verdict, state_env_for, symlinked_tempdir,
     };
     use crate::sandbox_backend::HostOs;
     use std::ffi::OsStr;
@@ -610,6 +713,53 @@ mod tests {
     }
 
     #[test]
+    fn git_config_env_uses_a_writable_file_under_the_fixture_root() {
+        let root = Path::new("/tmp/fixture");
+        assert_eq!(
+            git_config_env(root),
+            vec![("GIT_CONFIG_GLOBAL", root.join("gitconfig"))]
+        );
+    }
+
+    #[test]
+    fn env_guard_restores_a_repeated_key_to_its_pre_guard_value() {
+        const KEY: &str = "THEGN_TESTENV_REPEATED_KEY";
+        // KEY is unique to this test, so it is absent before and after.
+        {
+            let _env =
+                super::EnvGuard::mutate_pairs(&[(KEY, Some("first")), (KEY, Some("second"))]);
+            assert_eq!(std::env::var(KEY).as_deref(), Ok("second"));
+        }
+        assert_eq!(std::env::var_os(KEY), None);
+    }
+
+    #[test]
+    fn env_guard_restores_earlier_vars_when_a_later_set_panics() {
+        const KEY: &str = "THEGN_TESTENV_PANIC_RESTORE";
+        let result = std::panic::catch_unwind(|| {
+            super::EnvGuard::set(&[(KEY, "leaked"), ("THEGN_TESTENV_BAD_VALUE", "nul\0byte")])
+        });
+        assert!(result.is_err(), "a NUL in a value must make set_var panic");
+        let _lock = super::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(std::env::var_os(KEY), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn env_guard_restores_earlier_vars_when_a_later_key_is_invalid() {
+        const KEY: &str = "THEGN_TESTENV_INVALID_KEY_RESTORE";
+        let result = std::panic::catch_unwind(|| {
+            super::EnvGuard::set(&[(KEY, "leaked"), ("THEGN_TESTENV_BAD=KEY", "value")])
+        });
+        assert!(
+            result.is_err(),
+            "an equals sign in a key must make set_var panic"
+        );
+        let _lock = super::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(std::env::var_os(KEY), None);
+    }
+
+    #[test]
     fn skip_verdict_covers_every_combination() {
         let cases = [
             (false, false, SkipVerdict::Unsupported),
@@ -646,6 +796,77 @@ mod tests {
             ));
             assert!(output.is_empty());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fake_gh_account_reports_an_account_with_shell_metacharacters_verbatim() {
+        let bin = tempfile::tempdir().unwrap();
+        let account = "it's'; echo injected; '$(id)";
+        let _gh = super::EnvGuard::fake_gh_account(bin.path(), account);
+        let output = std::process::Command::new(bin.path().join("gh"))
+            .args(["api", "user", "--jq", ".login"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, format!("{account}\n").as_bytes());
+        let other = std::process::Command::new(bin.path().join("gh"))
+            .args(["pr", "list"])
+            .output()
+            .unwrap();
+        assert_eq!(other.stdout, b"[]\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fake_gh_account_works_when_child_path_contains_only_the_fixture_dir() {
+        let bin = tempfile::tempdir().unwrap();
+        let account = "account with spaces";
+        let _gh = super::EnvGuard::fake_gh_account(bin.path(), account);
+        let output = std::process::Command::new(bin.path().join("gh"))
+            .args(["api", "user", "--jq", ".login"])
+            .env("PATH", bin.path())
+            .output()
+            .unwrap();
+
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        assert_eq!(output.stdout, b"account with spaces\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fake_gh_account_prepends_a_non_utf8_bin_dir_losslessly() {
+        use std::os::unix::ffi::OsStrExt;
+        let temp = tempfile::tempdir().unwrap();
+        let bin = temp.path().join(OsStr::from_bytes(b"bin-\xff"));
+        std::fs::create_dir(&bin).unwrap();
+        let _gh = super::EnvGuard::fake_gh_account(&bin, "41");
+        let path = std::env::var_os("PATH").unwrap();
+        assert_eq!(std::env::split_paths(&path).next(), Some(bin));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fake_gh_account_reads_path_only_after_taking_the_env_lock() {
+        let bin = tempfile::tempdir().unwrap();
+        let bin_path = bin.path().to_path_buf();
+        let marker = "/transient-path-from-another-test";
+        let transient = super::EnvGuard::set(&[("PATH", marker)]);
+        let waiter = std::thread::spawn(move || {
+            let guard =
+                super::EnvGuard::fake_gh_account_with_path_read_hook(&bin_path, "41", || {
+                    assert!(super::ENV_LOCK.try_lock().is_err())
+                });
+            let path = std::env::var_os("PATH").unwrap();
+            drop(guard);
+            path
+        });
+        drop(transient);
+        let path = waiter.join().unwrap();
+        assert!(
+            !std::env::split_paths(&path).any(|dir| dir == Path::new(marker)),
+            "{path:?}"
+        );
     }
 
     #[test]

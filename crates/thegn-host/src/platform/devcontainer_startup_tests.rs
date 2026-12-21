@@ -117,15 +117,9 @@ impl DevcontainerProvider for ReadyCli {
     }
     fn prepare_start(
         &self,
-        workspace: &Path,
-        path: &Path,
-        identity: &thegn_core::devcontainer_select::SelectedIdentity,
-        digest: &[u8; 32],
-        content: &[u8],
-        env: &[(String, String)],
+        input: crate::devcontainer_provider::ProviderStartInput<'_>,
     ) -> anyhow::Result<PreparedStartup> {
-        self.0
-            .prepare_start(workspace, path, identity, digest, content, env)
+        self.0.prepare_start(input)
     }
     fn exec_argv(
         &self,
@@ -146,6 +140,7 @@ pub(crate) struct OwnedFixture {
     digest: [u8; 32],
     content: Vec<u8>,
     env: Vec<(String, String)>,
+    endpoint: crate::devcontainer_provider::OciEndpoint,
     releases: Vec<PathBuf>,
     cleanup_timeout: Duration,
 }
@@ -198,12 +193,17 @@ impl OwnedFixture {
             digest,
             content: content.to_vec(),
             env: env.to_vec(),
+            endpoint: crate::devcontainer_provider::OciEndpoint {
+                executable: "fake-engine".into(),
+                context: crate::devcontainer_provider::OciEndpointContext::Local,
+            },
             releases: Vec::new(),
             cleanup_timeout: Duration::from_secs(5),
         }
     }
     fn inputs(&self) -> StartInputs<'_> {
         StartInputs {
+            endpoint: &self.endpoint,
             workspace: &self.workspace,
             config_path: &self.config_path,
             config_identity: &self.config_identity,
@@ -476,6 +476,10 @@ fn zero_timeout_refuses_before_provider_factory() {
     }));
     let result = controller.start(
         StartInputs {
+            endpoint: &crate::devcontainer_provider::OciEndpoint {
+                executable: "fake-engine".into(),
+                context: crate::devcontainer_provider::OciEndpointContext::Local,
+            },
             workspace: Path::new("unused"),
             config_path: &config_path,
             config_identity: &identity,
@@ -491,6 +495,59 @@ fn zero_timeout_refuses_before_provider_factory() {
     ));
     assert_eq!(calls.load(Ordering::Acquire), 0);
     assert!(controller.slot.lock().unwrap().is_none());
+}
+
+fn summary(stderr: &[u8]) -> String {
+    let mut diagnostic = Diagnostic::default();
+    diagnostic.summarize(stderr);
+    String::from_utf8(diagnostic.bytes[..diagnostic.len].to_vec()).unwrap()
+}
+
+#[test]
+fn diagnostic_skips_banner_and_blank_lines_and_strips_control_bytes() {
+    // Previously only the first line was kept: a banner hid the error and a
+    // leading blank line produced no diagnostic at all.
+    assert_eq!(
+        summary(b"[1 ms] @devcontainers/cli 0.70.0\nError: image not found\n"),
+        "Error: image not found"
+    );
+    assert_eq!(summary(b"\n\nprovider broke\n"), "provider broke");
+    assert_eq!(
+        summary(b"warming up\nERROR pull denied\ncleanup done\n"),
+        "ERROR pull denied"
+    );
+    assert_eq!(summary(b"step one\nstep two\n\n"), "step two");
+    assert_eq!(summary(b"provider broke\n\x1b[0m\n"), "provider broke");
+    assert_eq!(
+        summary(b"\x1b[31mError:\x1b[0m bad\tconfig\r\n"),
+        "Error: badconfig"
+    );
+    assert_eq!(
+        summary("\u{009b}31mprovider\u{0085} broke\u{009d}0;hidden title\u{0007}".as_bytes()),
+        "provider broke"
+    );
+    assert_eq!(
+        summary(b"provider broke\x1b]0;hidden title\x07"),
+        "provider broke"
+    );
+    assert_eq!(summary(b"\r\n \x1b[0m\n"), "");
+    let long = [b'x'; 2048];
+    assert_eq!(summary(&long).len(), 512);
+}
+
+#[test]
+fn nonzero_display_prints_exit_integer_or_signal_not_debug_option() {
+    let mut diagnostic = Diagnostic {
+        exit_code: Some(23),
+        ..Diagnostic::default()
+    };
+    let text = StartFailure::HeldUnknown(StartReason::Nonzero, Arc::new(diagnostic)).to_string();
+    assert!(text.contains("up failed with exit code 23"), "{text}");
+    assert!(!text.contains("Some("), "{text}");
+    diagnostic.exit_code = None;
+    let text = StartFailure::HeldUnknown(StartReason::Nonzero, Arc::new(diagnostic)).to_string();
+    assert!(text.contains("up was terminated by a signal"), "{text}");
+    assert!(!text.contains("None"), "{text}");
 }
 
 #[cfg(unix)]
@@ -537,8 +594,20 @@ mod unix {
         let release = workspace.join("release");
         let content = b"{\"image\":\"fixture\"}";
         std::fs::write(&config, content).unwrap();
+        std::fs::write(
+            workspace.join("merged.json"),
+            r#"{"configuration":{"image":"fixture"},"mergedConfiguration":{"image":"fixture","init":true}}"#,
+        )
+        .unwrap();
         let digest = super::super::super::config_digest(&config).unwrap();
-        std::fs::write(&script, format!("#!{}\nif [ \"$1\" = --version ]; then printf 'fixture 1\\n'; exit 0; fi\n[ \"$#\" = 5 ] && [ \"$1\" = up ] && [ \"$2\" = --workspace-folder ] && [ \"$4\" = --config ] || exit 91\n[ -f \"$5\" ] || exit 92\nprintf 'up\\n' >> \"$3/starts\"\n{body}\n", tool("sh").display())).unwrap();
+        std::fs::write(
+            &script,
+            format!(
+                "#!{}\nif [ \"$1\" = --version ]; then printf '0.70.0\\n'; exit 0; fi\nif [ \"$1\" = read-configuration ]; then [ \"$2\" = --include-merged-configuration ] && [ \"$3\" = --docker-path ] && [ \"$4\" = fake-engine ] && [ \"$5\" = --workspace-folder ] && [ \"$7\" = --config ] || exit 90; if [ -f \"$6/unsupported\" ]; then printf 'unknown option\\n' >&2; exit 2; fi; if [ -f \"$6/oversized\" ]; then head -c 1048577 /dev/zero; exit 0; fi; cat \"$6/merged.json\"; exit 0; fi\n[ \"$#\" = 7 ] && [ \"$1\" = up ] && [ \"$2\" = --docker-path ] && [ \"$3\" = fake-engine ] && [ \"$4\" = --workspace-folder ] && [ \"$6\" = --config ] || exit 91\n[ -f \"$7\" ] || exit 92\nprintf 'up\\n' >> \"$5/starts\"\n{body}\n",
+                tool("sh").display()
+            ),
+        )
+        .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
         // Pay the first exec of the freshly written script (slow on macOS) before any
         // caller deadline starts.
@@ -546,10 +615,27 @@ mod unix {
             clippy::disallowed_methods,
             reason = "test-only warm-up of a local fixture script, never on the event loop"
         )]
-        let warmed = std::process::Command::new(&script)
-            .arg("--version")
-            .output()
-            .unwrap();
+        let warm = || {
+            std::process::Command::new(&script)
+                .arg("--version")
+                .output()
+        };
+        // A sibling test thread's fork can inherit this script's just-closed
+        // write descriptor until that child execs, so the first exec may see
+        // ETXTBSY under parallel `cargo test`. Retry briefly; that window is
+        // over before any caller deadline below starts.
+        let busy_deadline = Instant::now() + Duration::from_secs(10);
+        let warmed = loop {
+            match warm() {
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::ExecutableFileBusy
+                        && Instant::now() < busy_deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                result => break result.unwrap(),
+            }
+        };
         assert!(warmed.status.success());
         let env = vec![
             ("FIXTURE_RELEASE".into(), release.display().to_string()),
@@ -592,15 +678,9 @@ mod unix {
         }
         fn prepare_start(
             &self,
-            workspace: &Path,
-            path: &Path,
-            identity: &thegn_core::devcontainer_select::SelectedIdentity,
-            digest: &[u8; 32],
-            content: &[u8],
-            env: &[(String, String)],
+            input: crate::devcontainer_provider::ProviderStartInput<'_>,
         ) -> anyhow::Result<PreparedStartup> {
-            self.inner
-                .prepare_start(workspace, path, identity, digest, content, env)
+            self.inner.prepare_start(input)
         }
         fn exec_argv(
             &self,
@@ -676,13 +756,66 @@ mod unix {
             let session = h.fixture.start().unwrap();
             let argv = session.exec_argv("printf fixture").unwrap();
             assert!(argv.contains(&"exec".to_string()));
+            assert_eq!(
+                session.handle.endpoint.executable,
+                PathBuf::from("fake-engine")
+            );
+            assert_eq!(
+                session.handle.endpoint.context,
+                crate::devcontainer_provider::OciEndpointContext::Local
+            );
             assert!(session.handle.config_snapshot.path().exists());
+            assert_eq!(
+                std::fs::read_to_string(session.handle.config_snapshot.path()).unwrap(),
+                r#"{"image":"fixture"}"#
+            );
             assert_eq!(
                 std::fs::read_to_string(h.directory.path().join("starts")).unwrap(),
                 "up\n"
             );
             h.fixture.finish();
             assert!(h.fixture.operation().clean.load(Ordering::Acquire));
+        }
+    }
+
+    #[test]
+    fn merged_privilege_preflight_refuses_before_up() {
+        let h = harness("exit 0");
+        std::fs::write(
+            h.directory.path().join("merged.json"),
+            r#"{"configuration":{"features":{"example/feature:1":{}}},"mergedConfiguration":{"privileged":true}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            h.fixture.pending(Duration::from_secs(3)),
+            Err(StartFailure::NotStarted(StartReason::Preparation))
+        ));
+        assert!(!h.directory.path().join("starts").exists());
+    }
+
+    #[test]
+    fn malformed_or_incomplete_merged_preflight_refuses_before_up() {
+        for response in ["not-json", r#"{"configuration":{}}"#] {
+            let h = harness("exit 0");
+            std::fs::write(h.directory.path().join("merged.json"), response).unwrap();
+            assert!(matches!(
+                h.fixture.pending(Duration::from_secs(3)),
+                Err(StartFailure::NotStarted(StartReason::Preparation))
+            ));
+            assert!(!h.directory.path().join("starts").exists());
+        }
+    }
+
+    #[test]
+    fn unsupported_merge_flag_and_oversized_output_refuse_before_up() {
+        for marker in ["unsupported", "oversized"] {
+            let h = harness("exit 0");
+            std::fs::write(h.directory.path().join(marker), "").unwrap();
+            assert!(matches!(
+                h.fixture.pending(Duration::from_secs(3)),
+                Err(StartFailure::NotStarted(StartReason::Preparation))
+            ));
+            assert!(!h.directory.path().join("starts").exists());
         }
     }
 
@@ -706,13 +839,14 @@ mod unix {
     #[test]
     fn nonzero_exit_keeps_bounded_stderr_diagnostic_and_resource_marker() {
         let h =
-            harness("printf created > \"$3/resource\"; printf 'provider broke\\n' >&2; exit 23");
+            harness("printf created > \"$5/resource\"; printf 'provider broke\\n' >&2; exit 23");
         let error = assert_held(
             h.fixture.pending(Duration::from_secs(3)),
             StartReason::Nonzero,
         );
         assert!(error.to_string().contains("provider broke"));
-        assert!(error.to_string().contains("failed with exit code Some(23)"));
+        assert!(error.to_string().contains("failed with exit code 23"));
+        assert!(!error.to_string().contains("Some("));
         assert!(h.directory.path().join("resource").exists());
         assert_held(h.fixture.pending(Duration::from_secs(1)), StartReason::Busy);
     }
@@ -721,9 +855,9 @@ mod unix {
     fn hung_leader_and_nonzero_inherited_stderr_respect_the_caller_deadline() {
         for inherited in [false, true] {
             let body = if inherited {
-                format!("({HOLD}) &\nprintf 'created\\n' > \"$3/resource\"; exit 23")
+                format!("({HOLD}) &\nprintf 'created\\n' > \"$5/resource\"; exit 23")
             } else {
-                format!("printf 'created\\n' > \"$3/resource\"; {HOLD}")
+                format!("printf 'created\\n' > \"$5/resource\"; {HOLD}")
             };
             let h = harness(&body);
             let before = Instant::now();
@@ -910,7 +1044,12 @@ mod unix {
             fixture.pending(Duration::from_secs(1)),
             Err(StartFailure::NotStarted(StartReason::OwnerUnavailable))
         ));
-        assert_held(fixture.pending(Duration::from_secs(1)), StartReason::Busy);
+        // No owner ever ran, so nothing was started: refuse without claiming
+        // that work may still be running (callers may use their fallback).
+        assert!(matches!(
+            fixture.pending(Duration::from_secs(1)),
+            Err(StartFailure::NotStarted(StartReason::Busy))
+        ));
         assert_eq!(calls.load(Ordering::Acquire), 0);
         let controller = fixture.controller.clone();
         assert!(
@@ -922,6 +1061,107 @@ mod unix {
         );
         assert_held(fixture.pending(Duration::from_secs(1)), StartReason::Busy);
         assert_eq!(calls.load(Ordering::Acquire), 0);
+    }
+
+    /// Probe-unavailable provider whose destructor blocks on a gate, holding
+    /// the NotStarted owner between publishing NOT_STARTED and `clean`.
+    struct UnreadySlowDrop(Arc<Gate>);
+    impl Drop for UnreadySlowDrop {
+        fn drop(&mut self) {
+            self.0.wait();
+        }
+    }
+    impl DevcontainerProvider for UnreadySlowDrop {
+        fn probe(&self) -> super::super::super::ProbeReport {
+            super::super::super::ProbeReport {
+                state: super::super::super::ProbeState::Unavailable,
+                executable: None,
+                version: None,
+                reason: Some("fixture unavailable".into()),
+            }
+        }
+        fn prepare_start(
+            &self,
+            _: crate::devcontainer_provider::ProviderStartInput<'_>,
+        ) -> anyhow::Result<PreparedStartup> {
+            anyhow::bail!("unready fixture never prepares")
+        }
+        fn exec_argv(
+            &self,
+            _: &super::super::super::DevcontainerHandle,
+            _: &str,
+        ) -> anyhow::Result<Vec<String>> {
+            anyhow::bail!("unready fixture never executes")
+        }
+    }
+
+    #[test]
+    fn retry_while_not_started_owner_disposes_is_not_reported_as_held_work() {
+        let mut h = harness("exit 0");
+        let gate = Arc::new(Gate::default());
+        h.fixture
+            .controller
+            .hooks
+            .gates
+            .lock()
+            .unwrap()
+            .push(gate.clone());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = calls.clone();
+        let drop_gate = gate.clone();
+        Arc::get_mut(&mut h.fixture.controller).unwrap().factory = Arc::new(move || {
+            counted.fetch_add(1, Ordering::AcqRel);
+            Arc::new(UnreadySlowDrop(drop_gate.clone()))
+        });
+        assert!(matches!(
+            h.fixture.pending(Duration::from_secs(3)),
+            Err(StartFailure::NotStarted(StartReason::ProbeUnavailable))
+        ));
+        // The owner now sits in provider disposal: NOT_STARTED, not yet clean.
+        gate.entered();
+        assert!(!h.fixture.operation().clean.load(Ordering::Acquire));
+        let controller = h.fixture.controller.clone();
+        let workspace = h.fixture.workspace.clone();
+        let config_path = h.fixture.config_path.clone();
+        let config_identity = h.fixture.config_identity.clone();
+        let digest = h.fixture.digest;
+        let content = h.fixture.content.clone();
+        let env = h.fixture.env.clone();
+        let endpoint = h.fixture.endpoint.clone();
+        let retry = std::thread::spawn(move || {
+            controller.start(
+                StartInputs {
+                    endpoint: &endpoint,
+                    workspace: &workspace,
+                    config_path: &config_path,
+                    config_identity: &config_identity,
+                    digest: &digest,
+                    content: &content,
+                    env: &env,
+                },
+                Duration::from_secs(3),
+            )
+        });
+        match retry.join().unwrap() {
+            Err(StartFailure::NotStarted(StartReason::Busy)) => {}
+            Err(other) => panic!("NotStarted owner reported as: {other}"),
+            Ok(_) => panic!("unready fixture produced success"),
+        }
+        assert_eq!(calls.load(Ordering::Acquire), 1);
+
+        // Disposal finishing inside the bounded wait admits a fresh start.
+        let releaser = gate.clone();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            releaser.release();
+        });
+        assert!(matches!(
+            h.fixture.pending(Duration::from_secs(3)),
+            Err(StartFailure::NotStarted(StartReason::ProbeUnavailable))
+        ));
+        release.join().unwrap();
+        assert_eq!(calls.load(Ordering::Acquire), 2);
+        assert!(!h.directory.path().join("starts").exists());
     }
 
     #[test]
@@ -938,8 +1178,8 @@ mod unix {
     #[test]
     fn shipping_agent_startup_decision_holds_nonzero_and_inherited_pipe_without_fallback() {
         for body in [
-            "printf created > \"$3/resource\"; printf 'failure\\n' >&2; exit 23".to_string(),
-            format!("({HOLD}) & printf created > \"$3/resource\"; exit 23"),
+            "printf created > \"$5/resource\"; printf 'failure\\n' >&2; exit 23".to_string(),
+            format!("({HOLD}) & printf created > \"$5/resource\"; exit 23"),
         ] {
             let h = harness(&body);
             let fallback = AtomicUsize::new(0);

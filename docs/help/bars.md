@@ -99,8 +99,13 @@ and the burn is recent usage at the published CPU and memory rates, shown with
 an `est.` suffix (`$0.12/h est.`). The read is account-wide, so sprites that
 another host or session created on the same account count too (they show as
 unrecorded in `thegn fleet list`). Spend billed today keeps the widget on the
-bar even while nothing burns. A `[placement.price]` entry for `sprites` takes
-precedence over usage pricing.
+bar even while nothing burns. When the usage API reports an incomplete window,
+the figure is a lower bound: the widget shows `≥` before it (`≥$0.12/h est.`),
+rounding partial hourly values down to cents (`$0.004/h` displays as
+`≥$0.00/h`). The marker remains visible for a zero-valued partial reading,
+including with an empty fleet. Its popup lists "sprites usage: partial window:
+lower bound". A
+`[placement.price]` entry for `sprites` takes precedence over usage pricing.
 
 The meter is one combined burn: provider VMs plus **metered AI spend**, the
 pay-per-token cost the model proxy recorded over the trailing hour (see
@@ -175,8 +180,11 @@ When the bar is too narrow for everything, the free-text status message is
 clipped first, then items are shed in this order: the `loc`, `tests`, `pr`
 and `disk` widgets, `status`, other widgets, then the quieter badges (media,
 ingress, disk warning, network, usage, notifications, PR queue, merge queue,
-CI, zoom, maximized, sync, attention) — the `✋`, `LOCKED`, help and daemon
-chips are never the ones to go.
+CI, zoom, maximized, sync, attention). The attention `✋` chip is the last
+badge to go; the `LOCKED`, help and daemon chips are never the ones to go.
+When a locked bar gets too narrow for the full label, `LOCKED` shortens to its
+lock glyph so it and the daemon indicator can stay visible together. They take
+the remaining cells before the help chip and key hints.
 
 The `loc` and `disk` widgets are **measured in the background**, not computed
 per frame: a `du` and a `tokei` walk are both far too slow to sit on the render

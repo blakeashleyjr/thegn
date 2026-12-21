@@ -39,6 +39,119 @@ fn agent_backends_parse_in_order_without_changing_single_backend_defaults() {
 }
 
 #[test]
+fn backend_params_and_role_failover_default_and_round_trip() {
+    let plain: Config = toml::from_str("[[agents]]\nname='legacy'\ncommand='claude'\n").unwrap();
+    let role = &plain.agents[0];
+    assert!(role.backends.is_empty());
+    assert!(!role.failover.enabled);
+    assert_eq!(role.failover.max_switches, 1);
+    assert_eq!(role.failover.cooldown, AgentFailoverCooldown::ProviderReset);
+    assert_eq!(role.failover.cooldown_secs, 300);
+    assert_eq!(role.failover.recover, AgentFailoverRecover::AfterCooldown);
+    assert!(!role.failover.carry_context);
+    assert!(role.failover.signatures);
+    assert_eq!(
+        role.failover.triggers,
+        vec![
+            AgentFailoverTrigger::Quota,
+            AgentFailoverTrigger::RateLimit,
+            AgentFailoverTrigger::AuthExpired,
+            AgentFailoverTrigger::ModelUnavailable,
+        ]
+    );
+
+    let pi_legacy: Config = toml::from_str(
+        "[[agents]]\nname='pi-role'\ncommand='pi'\n\
+         [[agents.backends]]\nname='pi-defaults'\nharness='pi'\n",
+    )
+    .unwrap();
+    let pi_backend = &pi_legacy.agents[0].backends[0];
+    assert_eq!(pi_backend.headroom, BackendHeadroomPolicy::UnknownOk);
+    assert!(!pi_backend.allow_metered);
+    assert_eq!(pi_backend.cost_class, BackendCostClass::Subscription);
+    assert_eq!(pi_backend.params.effort, None);
+    assert_eq!(pi_backend.timeout_secs, None);
+
+    let configured: Config = toml::from_str(
+        "[[agents]]\nname='coder'\ncommand='codex'\n\
+         [agents.failover]\nenabled=true\ntriggers=['quota','timeout']\n\
+         max_switches=4\ncooldown='fixed'\ncooldown_secs=90\n\
+         recover='manual'\ncarry_context=true\nsignatures=false\n\
+         [[agents.backends]]\nname='codex'\nharness='codex'\n\
+         headroom='ignore'\ntimeout_secs=600\ncost_class='metered'\nallow_metered=true\n\
+         [agents.backends.params]\neffort='xhigh'\n",
+    )
+    .unwrap();
+    let backend = &configured.agents[0].backends[0];
+    assert_eq!(backend.params.effort, Some(AgentEffort::Xhigh));
+    assert_eq!(backend.headroom, BackendHeadroomPolicy::Ignore);
+    assert_eq!(backend.timeout_secs, Some(600));
+    assert_eq!(backend.cost_class, BackendCostClass::Metered);
+    assert!(backend.allow_metered);
+    assert_eq!(
+        configured.agents[0].failover.triggers,
+        vec![AgentFailoverTrigger::Quota, AgentFailoverTrigger::Timeout]
+    );
+    let encoded = toml::to_string(&configured).unwrap();
+    let round_trip: Config = toml::from_str(&encoded).unwrap();
+    assert_eq!(toml::to_string(&round_trip).unwrap(), encoded);
+}
+
+#[test]
+fn backend_and_failover_enum_typos_are_rejected_by_config_validation() {
+    let errors = crate::config_validate::validate_str(
+        "[[agents]]\nname='coder'\ncommand='codex'\n\
+         [agents.failover]\ntriggers=['quota','expired']\n\
+         [[agents.backends]]\nname='codex'\nharness='codex'\nheadroom='always'\n",
+    );
+    assert!(
+        errors.iter().any(|error| error.contains("expired")),
+        "{errors:?}"
+    );
+    assert!(
+        errors.iter().any(|error| error.contains("always")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn failover_stage_trigger_override_replaces_role_triggers_and_timeout_is_opt_in() {
+    use crate::config_pipeline::resolve_failover_triggers;
+
+    let mut role = AgentFailoverConfig::default();
+    role.triggers.push(AgentFailoverTrigger::Timeout);
+    assert_eq!(
+        resolve_failover_triggers(&role.triggers, None),
+        role.triggers
+    );
+    assert!(resolve_failover_triggers(&role.triggers, Some(&[])).is_empty());
+    assert_eq!(
+        resolve_failover_triggers(&role.triggers, Some(&[AgentFailoverTrigger::Timeout])),
+        vec![AgentFailoverTrigger::Timeout]
+    );
+    assert_eq!(
+        resolve_failover_triggers(&role.triggers, Some(&[AgentFailoverTrigger::Quota])),
+        vec![AgentFailoverTrigger::Quota]
+    );
+
+    let cfg: Config = toml::from_str(
+        "[[pipeline.stages]]\nname='slow'\nagent='coder'\nprompt='work'\n\
+         failover_triggers=['quota']\n",
+    )
+    .unwrap();
+    let stage = cfg.pipeline.stages[0].clone();
+    assert_eq!(
+        stage.effective_failover_triggers(&role),
+        vec![AgentFailoverTrigger::Quota]
+    );
+
+    let mut stage = crate::config_pipeline::PipelineStage::default();
+    assert_eq!(stage.effective_failover_triggers(&role), role.triggers);
+    stage.failover_triggers = Some(Vec::new());
+    assert!(stage.effective_failover_triggers(&role).is_empty());
+}
+
+#[test]
 fn forward_reverse_tunnel_caps_default_to_shipped_limits_and_parse() {
     let defaults = ForwardConfig::default();
     assert_eq!(defaults.reverse_max_connections, 256);
@@ -58,6 +171,23 @@ fn forward_allow_external_bind_defaults_off_and_parses() {
 
     let config: Config = toml::from_str("[forward]\nallow_external_bind = true\n").unwrap();
     assert!(config.forward.allow_external_bind);
+}
+
+#[test]
+fn remote_passthrough_drops_configured_provider_homes_and_keeps_api_keys() {
+    let _env = crate::testenv::EnvGuard::set(&[
+        ("CODEX_HOME", "/home/example/.codex"),
+        ("ANTHROPIC_API_KEY", "confidential-test-value"),
+    ]);
+    let sandbox = SandboxConfig {
+        env_passthrough: vec!["CODEX_HOME".into(), "ANTHROPIC_API_KEY".into()],
+        ..SandboxConfig::default()
+    };
+
+    assert_eq!(
+        sandbox.passthrough_env_remote(),
+        vec![("ANTHROPIC_API_KEY".into(), "confidential-test-value".into())]
+    );
 }
 
 #[test]
@@ -215,26 +345,8 @@ fn provider_exec_mode_parses_and_defaults_to_auto() {
 fn app_tab_config_defaults_to_work_first_and_default() {
     let cfg = Config::default();
     assert_eq!(cfg.apps.default_tab, "work");
-    assert_eq!(
-        cfg.apps.effective_tab_order(cfg.observe.enabled),
-        vec!["work"]
-    );
-    assert!(AppsConfig::BUILTIN_TABS.contains(&"observe"));
-}
-
-#[test]
-fn app_tab_config_orders_enabled_apps_without_making_them_membership_opt_in() {
-    let mut cfg = Config::default();
-    cfg.observe.enabled = true;
-    assert_eq!(
-        cfg.apps.effective_tab_order(cfg.observe.enabled),
-        vec!["work", "observe"]
-    );
-    cfg.apps.tab_order = vec!["observe".into()];
-    assert_eq!(
-        cfg.apps.effective_tab_order(cfg.observe.enabled),
-        vec!["observe", "work"]
-    );
+    assert_eq!(cfg.apps.tab_order, vec!["work"]);
+    assert_eq!(AppsConfig::BUILTIN_TABS, ["work"]);
 }
 
 #[test]
@@ -262,21 +374,17 @@ fn log_config_from_env_applies_the_rotation_knobs() {
 #[test]
 fn app_tab_config_honors_file_env_and_cli_order() {
     let mut env = MapEnv::default();
-    env.0
-        .insert("THEGN_APPS_TAB_ORDER".into(), "observe,work,observe".into());
-    env.0.insert("THEGN_APPS_DEFAULT_TAB".into(), "work".into());
-    let flags = vec!["apps.default_tab=observe".to_string()];
-    let mut cfg = Config::load_layered(&env, &flags, None);
-
-    // The tab preference can arrive from env/CLI overlays while the app's
-    // enable switch remains in its own config section.
-    cfg.observe.enabled = true;
-    assert!(cfg.apps.validate(cfg.observe.enabled).is_empty());
-    assert_eq!(cfg.apps.default_tab, "observe");
-    assert_eq!(
-        cfg.apps.effective_tab_order(cfg.observe.enabled),
-        vec!["observe", "work"]
+    env.0.insert(
+        "THEGN_APPS_TAB_ORDER".into(),
+        "plugin:todoist:workspace,work".into(),
     );
+    env.0.insert("THEGN_APPS_DEFAULT_TAB".into(), "work".into());
+    let flags = vec!["apps.default_tab=plugin:todoist:workspace".to_string()];
+    let cfg = Config::load_layered(&env, &flags, None);
+
+    assert!(cfg.apps.validate().is_empty());
+    assert_eq!(cfg.apps.default_tab, "plugin:todoist:workspace");
+    assert_eq!(cfg.apps.tab_order, vec!["plugin:todoist:workspace", "work"]);
 }
 
 #[test]
@@ -317,6 +425,45 @@ fn try_load_layered_handles_overrides_and_invalid_overrides() {
     assert_eq!(cfg.theme.accent, "#abcdef");
     assert!(!cfg.sandbox.enabled);
     assert_eq!(cfg.sandbox.remote.host, "user@box");
+}
+
+#[test]
+fn layered_loaders_warn_for_set_override_without_equals() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("config.toml");
+    std::fs::write(&file, "").unwrap();
+    let opaque = "credential-without-assignment-123";
+    let overrides = vec!["sandbox.enabled".to_string(), opaque.to_string()];
+    let (result, warnings, _) = crate::config_diagnostics::capture_quiet(|| {
+        Config::try_load_layered(&MapEnv::default(), &overrides, Some(file.clone()))
+    });
+    result.unwrap();
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("--set sandbox.enabled: expected key=value")),
+        "missing '=' must be reported: {warnings:?}"
+    );
+    assert!(
+        warnings.iter().all(|warning| !warning.contains(opaque)),
+        "opaque malformed arguments must not appear in diagnostics: {warnings:?}"
+    );
+
+    // The parse-error fallback path applies overrides itself; it must report too.
+    std::fs::write(&file, "[unterminated\n").unwrap();
+    let (_, warnings, _) = crate::config_diagnostics::capture_quiet(|| {
+        Config::load_layered(&MapEnv::default(), &overrides, Some(file.clone()))
+    });
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("--set sandbox.enabled: expected key=value")),
+        "fallback path must report missing '=': {warnings:?}"
+    );
+    assert!(
+        warnings.iter().all(|warning| !warning.contains(opaque)),
+        "fallback diagnostics must omit opaque malformed arguments: {warnings:?}"
+    );
 }
 
 #[test]
@@ -890,6 +1037,21 @@ fn sandbox_profile_defaults_and_env_overlay() {
     let mut base = SandboxConfig::default();
     o.sandbox.apply(&mut base);
     assert_eq!(base.profile, SandboxProfile::Open);
+}
+
+#[test]
+fn sidebar_inactive_workspaces_env_overlay_applies_to_config() {
+    let overlay = env_overlay(&map_env(&[("THEGN_SIDEBAR_INACTIVE_WORKSPACES", "main")]));
+    assert_eq!(
+        overlay.sidebar_inactive_workspaces,
+        Some(crate::config::InactiveWorkspaces::Main)
+    );
+    let mut config = Config::default();
+    overlay.apply(&mut config);
+    assert_eq!(
+        config.sidebar.inactive_workspaces,
+        crate::config::InactiveWorkspaces::Main
+    );
 }
 
 #[test]
@@ -1716,6 +1878,33 @@ fn strip_config_defaults_and_clamps() {
 }
 
 #[test]
+fn strip_clamped_ratio_rejects_non_finite_values() {
+    let default = StripConfig::default().ratio;
+    for ratio in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let strip = StripConfig {
+            ratio,
+            visible: true,
+        };
+        assert_eq!(strip.clamped_ratio(), default, "ratio {ratio}");
+    }
+    let parsed: StripConfig = toml::from_str("ratio = nan").unwrap();
+    assert_eq!(parsed.clamped_ratio(), default);
+}
+
+#[test]
+fn pins_for_workspace_none_excludes_star_named_workspace_pins() {
+    let body = "[[pins]]\nname='g'\ncommand='c'\nscope='global'\n\
+                [[pins]]\nname='star'\ncommand='c'\nscope='workspace'\nworkspace='*'\n";
+    let cfg: Config = toml::from_str(body).unwrap();
+    let home: Vec<_> = cfg
+        .pins_for_workspace(None)
+        .iter()
+        .map(|p| p.name.clone())
+        .collect();
+    assert_eq!(home, vec!["g"]);
+}
+
+#[test]
 fn pins_for_workspace_filters_by_scope() {
     let body = "[[pins]]\nname='g'\ncommand='c'\nscope='global'\n\
                     [[pins]]\nname='w'\ncommand='c'\nscope='workspace'\nworkspace='repoA'\n";
@@ -1772,6 +1961,10 @@ fn get_dotted_reads_values() {
     let c = Config::default();
     assert_eq!(c.get_dotted("picker").as_deref(), Some("auto"));
     assert_eq!(c.get_dotted("pr.ttl_secs").as_deref(), Some("30"));
+    assert_eq!(
+        c.get_dotted("worktree.auto_suspend_secs").as_deref(),
+        Some("300")
+    );
     assert_eq!(c.get_dotted("sandbox.backend").as_deref(), Some("auto"));
     assert!(c.get_dotted("nope.nope").is_none());
 }
@@ -1784,6 +1977,14 @@ fn effective_config_serializes_to_toml() {
     let back: Config = toml::from_str(&s).expect("reparse");
     assert_eq!(back.picker, c.picker);
     assert_eq!(back.sandbox.backend, c.sandbox.backend);
+    assert_eq!(back.worktree.auto_suspend_secs, 300);
+}
+
+#[test]
+fn auto_suspend_zero_is_a_valid_disable_value() {
+    let env = map_env(&[("THEGN_WORKTREE_AUTO_SUSPEND_SECS", "0")]);
+    let cfg = Config::load_layered(&env, &[], None);
+    assert_eq!(cfg.worktree.auto_suspend_secs, 0);
 }
 
 #[test]
@@ -1950,6 +2151,7 @@ fn env_overlay_covers_every_knob() {
         ("THEGN_DEFAULT_FOLDER", "Agents"),
         ("THEGN_MERGE_QUEUE_GATE_TIMEOUT_SECS", "60"),
         ("THEGN_MERGE_QUEUE_GATE_SETUP_TIMEOUT_SECS", "30"),
+        ("THEGN_WORKERS_IDLE_ARCHIVE_AFTER_SECS", "600"),
         ("THEGN_PICKER", "fzf"),
         ("THEGN_GIT_BACKEND", "cli"),
         ("THEGN_GIT_STRUCTURAL_DIFF", "difft"),
@@ -1960,8 +2162,11 @@ fn env_overlay_covers_every_knob() {
         ("THEGN_WORKTREE_MODE", "in_repo"),
         ("THEGN_NAME_SCHEME", "numbered"),
         ("THEGN_AUTO_REMOVE_WORKTREE", "yes"),
+        ("THEGN_WORKTREE_AUTO_SUSPEND_SECS", "420"),
         ("THEGN_REPO_SCAN_DEPTH", "9"),
         ("THEGN_PROFILE", "vim"),
+        ("THEGN_SIDEBAR_INACTIVE_WORKSPACES", "main"),
+        ("THEGN_PALETTE_ATUIN_HISTORY", "yes"),
         ("THEGN_THEME_ACCENT", "#abcdef"),
         ("THEGN_PR_TTL", "11"),
         ("THEGN_WATCH_PR_INTERVAL", "13"),
@@ -2004,8 +2209,8 @@ fn env_overlay_covers_every_knob() {
         ("THEGN_THEME_COLOR", "16"),
         ("THEGN_THEME_GLYPHS", "ascii"),
         ("THEGN_THEME_AGENT_GLYPHS", "letter"),
-        ("THEGN_APPS_DEFAULT_TAB", "observe"),
-        ("THEGN_APPS_TAB_ORDER", "observe,work"),
+        ("THEGN_APPS_DEFAULT_TAB", "plugin:todoist:workspace"),
+        ("THEGN_APPS_TAB_ORDER", "plugin:todoist:workspace,work"),
         ("THEGN_DISK_SHOW_SIZES", "no"),
         ("THEGN_DISK_WARN_THRESHOLD_GB", "77"),
         ("THEGN_ACTIVITY_RUNAWAY_CORE_FRACTION", "0.6"),
@@ -2039,6 +2244,7 @@ fn env_overlay_covers_every_knob() {
     let c = Config::load_layered(&env, &[], None);
     assert_eq!(c.merge_queue.gate_timeout_secs, 60);
     assert_eq!(c.merge_queue.gate_setup_timeout_secs, 30);
+    assert_eq!(c.workers.idle_archive_after_secs, 600);
     assert_eq!(c.worktrees_dir, "/wt");
     assert_eq!(c.workspaces_dir, "/ws");
     assert_eq!(c.base_branch, "develop");
@@ -2054,8 +2260,14 @@ fn env_overlay_covers_every_knob() {
     assert_eq!(c.worktree_mode, WorktreeMode::InRepo);
     assert_eq!(c.name_scheme, NameScheme::Numbered);
     assert!(c.auto_remove_worktree);
+    assert_eq!(c.worktree.auto_suspend_secs, 420);
     assert_eq!(c.repo_scan_depth, 9);
     assert_eq!(c.profile, "vim");
+    assert_eq!(
+        c.sidebar.inactive_workspaces,
+        crate::config::InactiveWorkspaces::Main
+    );
+    assert!(c.palette.atuin_history);
     assert_eq!(c.theme.accent, "#abcdef");
     assert_eq!(c.pr.ttl_secs, 11);
     assert_eq!(c.watch.pr_interval_secs, 13);
@@ -2104,10 +2316,10 @@ fn env_overlay_covers_every_knob() {
     assert_eq!(c.theme.color, ColorMode::Ansi16);
     assert_eq!(c.theme.glyphs, GlyphMode::Ascii);
     assert_eq!(c.theme.agent_glyphs, AgentGlyphs::Letter);
-    assert_eq!(c.apps.default_tab, "observe");
+    assert_eq!(c.apps.default_tab, "plugin:todoist:workspace");
     assert_eq!(
         c.apps.tab_order,
-        vec!["observe".to_string(), "work".to_string()]
+        vec!["plugin:todoist:workspace".to_string(), "work".to_string()]
     );
     assert!(!c.disk.show_sizes);
     assert_eq!(c.disk.warn_threshold_gb, 77);
@@ -2215,12 +2427,14 @@ fn env_bad_values_warn_and_skip() {
     let env = map_env(&[
         ("THEGN_PR_TTL", "lots"),
         ("THEGN_AUTO_REMOVE_WORKTREE", "maybe"),
+        ("THEGN_WORKTREE_AUTO_SUSPEND_SECS", "never"),
         ("THEGN_PICKER", "telescope"),
         ("THEGN_REPO_SCAN_DEPTH", "deep"),
     ]);
     let o = env_overlay(&env);
     assert_eq!(o.pr_ttl_secs, None);
     assert_eq!(o.auto_remove_worktree, None);
+    assert_eq!(o.worktree_auto_suspend_secs, None);
     assert_eq!(o.picker, None);
     assert_eq!(o.repo_scan_depth, None);
     // parse_bool accepts the documented spellings.
@@ -2232,6 +2446,10 @@ fn env_bad_values_warn_and_skip() {
 #[test]
 fn get_dotted_covers_all_keys() {
     let c = Config::default();
+    assert_eq!(
+        c.get_dotted("worktree.auto_suspend_secs").as_deref(),
+        Some("300")
+    );
     for key in [
         "worktrees_dir",
         "workspaces_dir",
@@ -2242,6 +2460,7 @@ fn get_dotted_covers_all_keys() {
         "worktree_mode",
         "name_scheme",
         "auto_remove_worktree",
+        "worktree.auto_suspend_secs",
         "repo_scan_depth",
         "repo_roots",
         "theme.accent",
@@ -2396,6 +2615,8 @@ fn agent_command() {
     let mut cfg = Config::default();
     cfg.agents.push(crate::config::NamedCommand {
         backends: Vec::new(),
+        failover: Default::default(),
+        params: Default::default(),
         name: "test".into(),
         command: "echo test".into(),
         hints: vec![],
@@ -2420,6 +2641,8 @@ fn default_agent_name_skips_the_shell_fallback() {
     let mut cfg = Config {
         agents: vec![NamedCommand {
             backends: Vec::new(),
+            failover: Default::default(),
+            params: Default::default(),
             name: "shell".into(),
             command: "__shell__".into(),
             hints: vec![],
@@ -2439,6 +2662,8 @@ fn default_agent_name_skips_the_shell_fallback() {
     // The first real agent wins, even when the shell precedes it.
     cfg.agents.push(NamedCommand {
         backends: Vec::new(),
+        failover: Default::default(),
+        params: Default::default(),
         name: "codex".into(),
         command: "codex".into(),
         hints: vec![],
@@ -2454,6 +2679,8 @@ fn default_agent_name_skips_the_shell_fallback() {
     });
     cfg.agents.push(NamedCommand {
         backends: Vec::new(),
+        failover: Default::default(),
+        params: Default::default(),
         name: "claude".into(),
         command: "claude".into(),
         hints: vec![],
@@ -2475,6 +2702,8 @@ fn tool_command() {
     let mut cfg = Config::default();
     cfg.tools.push(crate::config::NamedCommand {
         backends: Vec::new(),
+        failover: Default::default(),
+        params: Default::default(),
         name: "test".into(),
         command: "echo test".into(),
         hints: vec![],
@@ -3699,7 +3928,6 @@ fn clamp_to_channel_neutralises_experimental_in_stable() {
     cfg.sandbox.remote.host = "box.example".into();
     cfg.host.insert("gpu".into(), Default::default());
     cfg.voice.enabled = true;
-    cfg.observe.enabled = true;
     cfg.lead = Some(crate::config_lead::LeadConfig::default());
 
     let clamped = cfg.clamp_to_channel(Channel::Stable);
@@ -3716,33 +3944,30 @@ fn clamp_to_channel_neutralises_experimental_in_stable() {
     // Voice graduated to stable, so its opt-in survives the clamp.
     assert!(cfg.voice.enabled);
     assert!(!clamped.contains(&Feature::Voice));
-    assert!(!cfg.observe.enabled);
-    assert!(clamped.contains(&Feature::Observe));
     assert!(cfg.lead.is_none());
-    assert!(clamped.contains(&Feature::Lead));
-    // The still-experimental Observe and Lead report as clamped.
-    assert_eq!(clamped, [Feature::Observe, Feature::Lead]);
+    // The still-experimental Lead reports as clamped.
+    assert_eq!(clamped, [Feature::Lead]);
     assert!(!clamped.contains(&Feature::PluginApps));
 
     let mut graduated = Config::default();
-    graduated.observe.enabled = true;
     graduated.apps.default_tab = "plugin:todoist:workspace".into();
     graduated
         .apps
         .tab_order
         .push("plugin:todoist:workspace".into());
-    assert_eq!(graduated.clamp_to_channel(Channel::Stable), [Feature::Observe]);
-    assert!(!graduated.observe.enabled);
+    assert!(graduated.clamp_to_channel(Channel::Stable).is_empty());
     assert_eq!(graduated.apps.default_tab, "plugin:todoist:workspace");
     assert_eq!(
         graduated.apps.tab_order,
         ["work", "plugin:todoist:workspace"]
     );
 
-    let mut dev = Config::default();
-    dev.observe.enabled = true;
+    let mut dev = Config {
+        lead: Some(crate::config_lead::LeadConfig::default()),
+        ..Config::default()
+    };
     assert!(dev.clamp_to_channel(Channel::Dev).is_empty());
-    assert!(dev.observe.enabled);
+    assert!(dev.lead.is_some());
 }
 
 #[test]
@@ -3828,6 +4053,7 @@ fn clamp_to_channel_drops_k8s_and_provider_envs_in_stable() {
                 EnvConfig {
                     placement: PlacementMode::Provider,
                     provider: EnvProviderConfig {
+                        api_version: None,
                         provider: "fly".into(),
                         ..Default::default()
                     },
@@ -3838,6 +4064,7 @@ fn clamp_to_channel_drops_k8s_and_provider_envs_in_stable() {
                 "hinted".into(),
                 EnvConfig {
                     provider: EnvProviderConfig {
+                        api_version: None,
                         provider: "fly".into(),
                         ..Default::default()
                     },
@@ -3889,6 +4116,7 @@ fn clamp_to_channel_drops_k8s_and_provider_envs_in_stable() {
                 EnvConfig {
                     placement: PlacementMode::Provider,
                     provider: EnvProviderConfig {
+                        api_version: None,
                         provider: "fly".into(),
                         ..Default::default()
                     },
@@ -3899,6 +4127,7 @@ fn clamp_to_channel_drops_k8s_and_provider_envs_in_stable() {
                 "hinted".into(),
                 EnvConfig {
                     provider: EnvProviderConfig {
+                        api_version: None,
                         provider: "fly".into(),
                         ..Default::default()
                     },
@@ -3921,44 +4150,183 @@ fn clamp_to_channel_drops_k8s_and_provider_envs_in_stable() {
 }
 
 #[test]
-fn cloud_workers_clamp_agent_only_envs_on_stable_and_keep_them_in_dev() {
-    use crate::channel::{Channel, Feature};
+fn cloud_workers_clamp_agent_only_envs_on_stable_and_keep_them_on_dev() {
+    use crate::channel::Channel;
     use crate::config::{EnvConfig, PlacementMode};
 
     let mut stable = Config {
-        env: BTreeMap::from([(
-            "cloud-dev".into(),
-            EnvConfig {
-                placement: PlacementMode::AgentOnly,
-                provider: EnvProviderConfig {
-                    provider: "claude-cloud".into(),
+        env: BTreeMap::from([
+            (
+                "cloud-dev".into(),
+                EnvConfig {
+                    placement: PlacementMode::AgentOnly,
+                    provider: EnvProviderConfig {
+                        api_version: None,
+                        provider: "claude-cloud".into(),
+                        ..Default::default()
+                    },
                     ..Default::default()
                 },
-                ..Default::default()
-            },
-        )]),
+            ),
+            (
+                "other-worker".into(),
+                EnvConfig {
+                    placement: PlacementMode::AgentOnly,
+                    provider: EnvProviderConfig {
+                        api_version: None,
+                        provider: "claude-managed".into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            ),
+            (
+                "codex-cloud".into(),
+                EnvConfig {
+                    placement: PlacementMode::AgentOnly,
+                    provider: EnvProviderConfig {
+                        api_version: None,
+                        provider: "codex-cloud".into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            ),
+            (
+                "openai-agents".into(),
+                EnvConfig {
+                    placement: PlacementMode::AgentOnly,
+                    provider: EnvProviderConfig {
+                        api_version: None,
+                        provider: "openai-agents".into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            ),
+        ]),
         ..Default::default()
     };
-    let clamped = stable.clamp_to_channel(Channel::Stable);
-    assert!(clamped.contains(&Feature::CloudWorkers), "{clamped:?}");
+    assert_eq!(
+        stable.clamp_to_channel(Channel::Stable),
+        [crate::channel::Feature::CloudWorkers]
+    );
     assert!(!stable.env.contains_key("cloud-dev"));
+    assert!(!stable.env.contains_key("other-worker"));
+    assert!(!stable.env.contains_key("codex-cloud"));
+    assert!(!stable.env.contains_key("openai-agents"));
+    assert!(stable.env.is_empty());
 
     let mut dev = Config {
-        env: BTreeMap::from([(
-            "cloud-dev".into(),
-            EnvConfig {
-                placement: PlacementMode::AgentOnly,
-                provider: EnvProviderConfig {
-                    provider: "claude-cloud".into(),
+        env: BTreeMap::from([
+            (
+                "cloud-dev".into(),
+                EnvConfig {
+                    placement: PlacementMode::AgentOnly,
+                    provider: EnvProviderConfig {
+                        api_version: None,
+                        provider: "claude-cloud".into(),
+                        ..Default::default()
+                    },
                     ..Default::default()
                 },
-                ..Default::default()
-            },
-        )]),
+            ),
+            (
+                "other-worker".into(),
+                EnvConfig {
+                    placement: PlacementMode::AgentOnly,
+                    provider: EnvProviderConfig {
+                        api_version: None,
+                        provider: "claude-managed".into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            ),
+            (
+                "codex-cloud".into(),
+                EnvConfig {
+                    placement: PlacementMode::AgentOnly,
+                    provider: EnvProviderConfig {
+                        api_version: None,
+                        provider: "codex-cloud".into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            ),
+            (
+                "openai-agents".into(),
+                EnvConfig {
+                    placement: PlacementMode::AgentOnly,
+                    provider: EnvProviderConfig {
+                        api_version: None,
+                        provider: "openai-agents".into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            ),
+        ]),
         ..Default::default()
     };
     assert!(dev.clamp_to_channel(Channel::Dev).is_empty());
+    assert_eq!(dev.env.len(), 4);
     assert!(dev.env.contains_key("cloud-dev"));
+    assert!(dev.env.contains_key("other-worker"));
+}
+
+#[test]
+fn claude_cloud_toml_defaults_to_agent_only_and_rejects_shell_placements() {
+    use crate::channel::{Channel, Feature};
+    use crate::envbuild::build_env_placement;
+    use crate::placement::Placement;
+    use crate::remote::GitLoc;
+    use std::path::Path;
+
+    let source = r#"
+[env.cloud]
+[env.cloud.provider]
+provider = "claude-cloud"
+exec_command = ["sh", "-lc", "echo unsafe"]
+"#;
+    assert!(crate::config_validate::validate_str(source).is_empty());
+    let mut dev: Config = toml::from_str(source).expect("claude-cloud TOML parses");
+    assert_eq!(
+        dev.env["cloud"].placement,
+        crate::config::PlacementMode::Local
+    );
+    assert!(dev.clamp_to_channel(Channel::Dev).is_empty());
+    let wt = Path::new("/worktrees/build-host-1/repo/dev");
+    let loc = GitLoc::Local(wt.to_path_buf());
+    let placement = build_env_placement(
+        "cloud",
+        &dev.env["cloud"],
+        &dev.sandbox,
+        &loc,
+        wt,
+        Path::new("/repo"),
+    );
+    assert!(matches!(&placement, Placement::AgentOnly { .. }));
+    assert!(placement.transport_refusal().is_some());
+    assert!(placement.interactive_argv(&["sh".into()]).is_empty());
+
+    let mut stable: Config = toml::from_str(source).expect("claude-cloud TOML parses");
+    let clamped = stable.clamp_to_channel(Channel::Stable);
+    assert!(clamped.contains(&Feature::CloudWorkers), "{clamped:?}");
+    assert!(!stable.env.contains_key("cloud"));
+
+    for placement in ["ssh", "k8s", "provider"] {
+        let incompatible = format!(
+            "[env.cloud]\nplacement = \"{placement}\"\n[env.cloud.provider]\nprovider = \"claude-cloud\"\n"
+        );
+        assert!(
+            crate::config_validate::validate_str(&incompatible)
+                .iter()
+                .any(|error| error.contains("placement for claude-cloud")),
+            "{placement} must not route claude-cloud through a shell path"
+        );
+    }
 }
 
 #[test]
@@ -4103,19 +4471,11 @@ fn stable_clamp_keeps_every_provider_env_now_that_providers_are_stable() {
     assert!(Feature::Remote.allowed_in(Channel::Stable));
     assert!(!Feature::Lead.allowed_in(Channel::Stable));
 
-    let stable_kinds = [
-        EnvProviderKind::Custom,
-        EnvProviderKind::Daytona,
-        EnvProviderKind::Sprites,
-        EnvProviderKind::Hetzner,
-        EnvProviderKind::DigitalOcean,
-        EnvProviderKind::Fly,
-        EnvProviderKind::Machine0,
-        EnvProviderKind::Vercel,
-    ]
-    .into_iter()
-    .filter(|kind| kind.stable_channel())
-    .collect::<Vec<_>>();
+    let stable_kinds = <EnvProviderKind as crate::seam::Kind>::ALL
+        .iter()
+        .copied()
+        .filter(|kind| kind.stable_channel())
+        .collect::<Vec<_>>();
     assert_eq!(
         stable_kinds,
         [EnvProviderKind::Sprites, EnvProviderKind::Vercel]
@@ -4288,8 +4648,10 @@ fn repo_overlay_may_narrow_an_unpinned_global_scope() {
 #[test]
 fn clamp_to_channel_is_a_noop_in_dev() {
     use crate::channel::Channel;
-    let mut cfg = Config::default();
-    cfg.observe.enabled = true;
+    let mut cfg = Config {
+        lead: Some(crate::config_lead::LeadConfig::default()),
+        ..Config::default()
+    };
     cfg.voice.enabled = true;
     cfg.sandbox.remote.host = "box.example".into();
     let before = cfg.clone();
@@ -4297,7 +4659,7 @@ fn clamp_to_channel_is_a_noop_in_dev() {
     let clamped = cfg.clamp_to_channel(Channel::Dev);
 
     assert!(clamped.is_empty(), "dev honours every feature");
-    assert_eq!(cfg.observe.enabled, before.observe.enabled);
+    assert_eq!(cfg.lead.is_some(), before.lead.is_some());
     assert_eq!(cfg.voice.enabled, before.voice.enabled);
     assert_eq!(cfg.sandbox.remote.host, before.sandbox.remote.host);
 }
@@ -4510,7 +4872,7 @@ fn config_validate_checks_templates_in_the_per_repo_layer_too() {
     );
     assert!(
         errs.iter()
-            .any(|e| e.contains("workspace.widgets.merge_queue.prompts.gate_failure")),
+            .any(|e| e.contains("project.widgets.merge_queue.prompts.gate_failure")),
         "{errs:?}"
     );
 }
@@ -4941,6 +5303,25 @@ fn strftime_needs_seconds_distinguishes_minute_from_second_clocks() {
     assert!(strftime_needs_seconds("%r"));
     assert!(strftime_needs_seconds("%X"));
     assert!(strftime_needs_seconds("%s"));
+    // Offset rendering is timezone-aware data, not sub-minute clock data.
+    assert!(!strftime_needs_seconds("%H:%M %z"));
+}
+
+#[test]
+fn post_process_keeps_timezone_offset_in_a_world_clock_format() {
+    let mut cfg = Config {
+        calendar: CalendarConfig {
+            clocks: vec![WorldClock {
+                zone: "Europe/Rome".into(),
+                format: "%H:%M %z".into(),
+                ..Default::default()
+            }],
+            ..CalendarConfig::default()
+        },
+        ..Config::default()
+    };
+    cfg.post_process();
+    assert_eq!(cfg.calendar.clocks[0].format, "%H:%M %z");
 }
 
 #[test]
@@ -4980,11 +5361,42 @@ fn post_process_resets_unsafe_calendar_row_formats_to_inheritance() {
     assert!(cfg.calendar.clocks[3].format.is_empty());
 }
 
+#[test]
+fn post_process_pure_resets_calendar_row_formats_without_warning() {
+    let mut cfg = Config {
+        calendar: CalendarConfig {
+            clocks: vec![
+                WorldClock {
+                    zone: "UTC".into(),
+                    format: "%H:%M:%S".into(),
+                    ..Default::default()
+                },
+                WorldClock {
+                    zone: "UTC".into(),
+                    format: "%Q".into(),
+                    ..Default::default()
+                },
+            ],
+            ..CalendarConfig::default()
+        },
+        ..Config::default()
+    };
+    let paths = PathExpansionContext::from_home(PathBuf::from("/home/build-host-1"));
+    let ((), warnings, _) =
+        crate::config_diagnostics::capture_quiet(|| cfg.post_process_pure(&paths));
+    assert!(
+        !warnings.iter().any(|w| w.contains("calendar.clocks")),
+        "pure normalization must not emit diagnostics: {warnings:?}"
+    );
+    assert!(cfg.calendar.clocks[0].format.is_empty());
+    assert!(cfg.calendar.clocks[1].format.is_empty());
+}
+
 #[path = "config_tests_coverage.rs"]
 mod coverage;
 
 #[test]
-fn config_enum_reserved_marker_emits_kind_and_lenient_default() {
+fn config_enum_reserved_marker_emits_kind_and_lenient_keeps_reserved() {
     use crate::config_ci::CiProviderKind;
     use crate::seam::Kind;
     assert_eq!(CiProviderKind::ALL.len(), 8);
@@ -5007,9 +5419,13 @@ fn config_enum_reserved_marker_emits_kind_and_lenient_default() {
     // Strict parse rejects by name…
     let e = CiProviderKind::from_str_validated("jenkins").unwrap_err();
     assert!(e.contains("\"jenkins\" is reserved"), "{e}");
-    // …but the lenient loader warns and takes the default so a launch is
-    // never blocked by a forward-compatible config.
+    // …but the lenient loader warns and keeps the reserved kind, so a launch
+    // is never blocked and runtime `is_reserved()` guards can diagnose or
+    // skip it (THE-3351: it used to silently become the default kind).
     let cfg: Config = toml::from_str("[ci]\nprovider = \"jenkins\"\n").unwrap();
+    assert_eq!(cfg.ci.provider, CiProviderKind::Jenkins);
+    // Only an unknown spelling falls back to the default.
+    let cfg: Config = toml::from_str("[ci]\nprovider = \"no-such-ci\"\n").unwrap();
     assert_eq!(cfg.ci.provider, CiProviderKind::Auto);
     // Serialization of an implemented kind is unchanged.
     assert_eq!(CiProviderKind::Gitlab.as_str(), "gitlab");
@@ -5121,5 +5537,73 @@ fn network_allowlist_parses_with_aliases_and_fails_closed() {
     assert_eq!(
         crate::sandbox::lower_universal_deny(Network::Allowlist, &[]),
         Network::None
+    );
+}
+
+/// HUNT-core-14: `--set` on a float field (`metrics.interval_secs`) used to
+/// coerce `2.5` to the string `"2.5"` and fail with a type error, and a
+/// string field given a numeric/boolean-looking value (`base_branch=2024`)
+/// was coerced to a number/bool and rejected the same way.
+#[test]
+fn apply_override_str_coerces_floats_and_keeps_string_fields_strings() {
+    let mut cfg = Config::default();
+    Config::apply_override_str(&mut cfg, "metrics.interval_secs", "2.5").unwrap();
+    assert_eq!(cfg.metrics.interval_secs, 2.5);
+
+    Config::apply_override_str(&mut cfg, "base_branch", "2024").unwrap();
+    assert_eq!(cfg.base_branch, "2024");
+    Config::apply_override_str(&mut cfg, "branch_prefix", "true").unwrap();
+    assert_eq!(cfg.branch_prefix, "true");
+    Config::apply_override_str(&mut cfg, "default_folder", "1.5").unwrap();
+    assert_eq!(cfg.default_folder.as_deref(), Some("1.5"));
+    Config::apply_override_str(&mut cfg, "default_folder", "-1").unwrap();
+    assert_eq!(cfg.default_folder.as_deref(), Some("-1"));
+
+    // Typed fields keep their established inference and rejection.
+    Config::apply_override_str(&mut cfg, "repo_scan_depth", "7").unwrap();
+    assert_eq!(cfg.repo_scan_depth, 7);
+    assert!(Config::apply_override_str(&mut cfg, "repo_scan_depth", "1.5").is_err());
+    assert!(Config::apply_override_str(&mut cfg, "metrics.interval_secs", "nan").is_err());
+}
+
+#[test]
+fn tolerant_loader_keeps_optional_string_override_and_continues_after_float_overflow() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("config.toml");
+    std::fs::write(&base, "").unwrap();
+    let env = map_env(&[]);
+    let overrides = vec![
+        "default_folder=1.5".to_string(),
+        "strip.ratio=1e100".to_string(),
+        "base_branch=release".to_string(),
+    ];
+    let (cfg, _, _) = crate::config_diagnostics::capture_quiet(|| {
+        Config::load_layered(&env, &overrides, Some(base))
+    });
+    assert_eq!(cfg.default_folder.as_deref(), Some("1.5"));
+    assert_eq!(cfg.base_branch, "release");
+    assert_eq!(cfg.strip.ratio, Config::default().strip.ratio);
+}
+
+/// HUNT-core-14: an existing but unreadable profile overlay (here a
+/// directory at the profile's `config.toml` path) was silently skipped by the
+/// legacy loader, so the launch ran without the profile and with no signal.
+#[test]
+fn unreadable_profile_overlay_warns_instead_of_vanishing() {
+    let _state = crate::testenv::IsolatedState::new();
+    let env = map_env(&[("THEGN_PROFILE", "work")]);
+    let profile = Config::profile_overlay_path(&env).unwrap();
+    std::fs::create_dir_all(&profile).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("config.toml");
+    std::fs::write(&base, "").unwrap();
+
+    let (_cfg, warnings, _) =
+        crate::config_diagnostics::capture_quiet(|| Config::load_layered(&env, &[], Some(base)));
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("profile config") && w.contains("not a regular file")),
+        "{warnings:?}"
     );
 }

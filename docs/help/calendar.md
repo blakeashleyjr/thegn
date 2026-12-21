@@ -63,6 +63,9 @@ and a dot marks a day with events.
 | `r`                            | re-fetch the visible month                         |
 | `Esc` `q`                      | close                                              |
 
+With the agenda focused, `j` `k` walk the day's events instead. Moving to a day
+with no events hands focus back to the grid, so `j` `k` move by week again.
+
 Month arithmetic is instant — the grid never waits on anything, so you can page
 through a year as fast as you can hold a key. If you land on a month whose
 events aren't cached yet, the grid appears immediately and the dots and agenda
@@ -198,8 +201,10 @@ unauthenticated.
 Subscribed URLs are re-fetched conditionally, so an unchanged calendar costs one
 `304` and no parsing. CalDAV goes further and asks only for what changed since
 last time, which is how a deletion on the server becomes a deletion here rather
-than an event that lingers until the next full refetch. Syncs are floored at one
-minute apart no matter what `refresh_interval_secs` says.
+than an event that lingers until the next full refetch. Automatic syncs are
+floored at one minute apart no matter what `refresh_interval_secs` says. Press
+`r` in the calendar popup to bypass cache freshness and refetch accounts within
+the configured sync horizon.
 
 CalDAV replies are read strictly. A malformed, truncated or unauthorised reply
 fails the sync and keeps the cache instead of appearing as an empty calendar.
@@ -232,7 +237,9 @@ calendar how many problems it found; the notice returns only when the count chan
 Refused events are also counted by reason, without event details, such as
 `rejected: end precedes start (2)`. Reasons include empty UID, mixed all-day
 and timed endpoints, end before start, incompatible recurrence values and an
-unknown time zone. The last applied page's problem counts for each configured
+unknown time zone. Diagnostic detail is bounded; when the limit is reached, an
+event's quarantine count is kept even if its optional rejection reason cannot be
+retained. The last applied page's problem counts for each configured
 account are kept and listed by `thegn doctor` under `Calendar diagnostics`;
 `--json` includes them in `calendar_diagnostics`. Doctor only reads the state
 database and does not create it.
@@ -316,6 +323,11 @@ default; it does not mean unlimited.
 Recurring events are expanded from their `RRULE` in the event's own timezone,
 which is what keeps a weekly 09:00 meeting at 09:00 across a daylight-saving
 change instead of drifting an hour twice a year.
+
+An event's start remains an occurrence when it has no `RRULE`; `RDATE` adds
+dates and `EXDATE` removes matching occurrences. YEARLY rules support year-wide
+`BYDAY`, month-wide `BYMONTHDAY`, and `BYYEARDAY`/`BYWEEKNO` selectors combined
+with month and day limits.
 
 ## Writing a plugin
 

@@ -18,13 +18,31 @@ thegn-host  ── compositor: tokio runtime, portable-pty, termwiz Surface, chr
    │                        keymap registry, theme, termcaps, sandbox tables,
    │                        seam vocabulary, capability catalog, plugin wire,
    │                        forge/CI models + parsers
+   │                          └─► thegn-proto ── the portable wire contract: frame
+   │                                codec, control scopes/verbs, capability catalog,
+   │                                error taxonomy, terminal snapshots. No database,
+   │                                runtime or process code, so every frontend
+   │                                (TUI, daemon, native client) links one definition
+   ├─► thegn-ui-core ── substrate-free UI logic shared with the native client:
+   │                     geometry, the pane tree, the pure render decision
+   │                     (`render_plan`), the idle-poll policy, the `Waker` seam
+   ├─► thegn-term ── the pane emulator seam (`PaneEmulator`, sole owner of
+   │                  `alacritty_terminal`) and the key/paste/mouse encoder a
+   │                  frontend without an outer terminal needs
    ├─► thegn-media, thegn-metrics, thegn-proc ── per-OS leaf crates (core-free)
    ├─► thegn-voice ── optional CPAL/Whisper leaf; handles owned by voice worker
-   ├─► tg-kit + gtui-* ── the embedded-app contract (AppTile) and the Observe app
+   ├─► tg-kit ── the embedded-app contract (AppTile)
    ├─► thegn-plugin-ui ── pure widget engine for plugin app tabs (AppView → ratatui buffer;
    │                       input → AppEvent); no I/O
    └─► thegn-plugin-sdk ── plugin-side helper crate (NDJSON framing, session/request correlation, private state,
                            OS credential store); linked by plugin processes ONLY, never by thegn-host
+
+thegn-client ── reconnecting control client for thin frontends (attach, events,
+   └─► thegn-proto   input, resize). NOT a dependency of thegn-host.
+
+gui/ ── a SEPARATE cargo workspace (own Cargo.lock): thegn-gfx (wgpu renderer)
+        and thegn-gui (the native client). It path-depends on thegn-proto,
+        thegn-term and thegn-client; nothing in the root workspace depends on it.
 
 thegn-proxy ── OPT-IN model-proxy daemon (binary `tgproxy`): the axum I/O shell
    └─► thegn-core   around `thegn_core::proxy`'s pure routing logic. Its own
@@ -65,6 +83,15 @@ exit codes and the AppContainer/Job Object decisions.
 supervision; it has no core dependency. This is one of the sanctioned
 core-to-leaf edges — `thegn-media` and the serde-only `thegn-sandbox-proto` are
 the others — pinned in `crate_boundaries.rs`.
+
+`thegn-proto` holds the modules a client must share with the daemon but cannot
+take from core, because core links SQLite, tree-sitter grammars and process
+supervision and so does not build for a browser or a phone. Core re-exports
+each one under its original path (`thegn_core::control_wire`,
+`thegn_core::capability`, …), so the split is invisible to existing callers.
+`shared_crates_are_wasm_clean` in `crate_boundaries.rs` pins what a portable
+crate may depend on; the design record is the openspec change
+`add-native-client`.
 
 Native dictation is a default-on host edge (`voice-native`; `voice-metal` is implied on macOS), never
 a core dependency. The same binary's private worker owns microphone/Whisper;
@@ -111,7 +138,7 @@ When idle the loop blocks on termwiz `poll_input(None)` — no tick, no timeout.
 While work is already in hand (a dirty frame, queued input, an exhausted
 frame budget) it polls with an 8 ms batching timeout; a gate-deferred frame
 arms its exact remainder. That decision is the pure function
-`thegn-host/src/idle_poll.rs::poll_timeout`. Every off-thread producer (PTY
+`thegn-ui-core/src/idle_poll.rs::poll_timeout`. Every off-thread producer (PTY
 readers, hydration on `spawn_blocking`, fs-watchers, the 2 s ticker) sends on
 a tokio mpsc channel **and pulses the `TerminalWaker`**; the loop drains on
 wake. Never put blocking I/O on the loop — and the launch path before the first
@@ -120,11 +147,11 @@ the main-checkout heal (`startup_heal::spawn`, over the launch dir, each
 session worktree group and the canonical checkout) and the merge-sweep's repo
 root resolve — run off the loop: the heal on its own named `Background`-QoS
 thread, the sweep's resolve inside its existing `spawn_blocking` task. The
-heal's completion is
-a bounded barrier (`startup_heal::HealGate`, `BARRIER_TIMEOUT_MS`) that the
-first git-reading consumer (the initial model hydration) awaits, so a stray
-`core.worktree` can never poison a hydration pass; a healed checkout pulses
-one `RefreshKind::Model` + waker. The remaining sanctioned on-loop subprocess
+first successful composed-frame write admits the heal and startup scans. The
+initial model hydration waits off-loop on `startup_heal::HealGate` until
+healing completes, so a stray `core.worktree` cannot poison a hydration pass.
+A heal that changes repository state sends one `RefreshKind::Model` + waker so
+the UI converges on repaired state. The remaining sanctioned on-loop subprocess
 sites are interactive and post-frame (`git init` on explicit user confirm,
 documented at the site) or not the loop at all (`src/cmd/` CLI verbs, work
 already inside `spawn_blocking`/threads) — the host `clippy.toml`
@@ -139,7 +166,7 @@ zero-timeout drain; `render_plan::plan` tests lock the render decision
 
 ## 3. Rendering and terminal degradation
 
-A damage-region compositor (`render_plan.rs` + the `run.rs` render block):
+A damage-region compositor (`thegn-ui-core`'s `render_plan.rs` + the `run.rs` render block):
 `full` (geometry), `chrome` (sidebar/panel/bars/overlays/model) and
 `dirty_panes` (per-pane PTY content) map to `Skip`, `Panes` (bounded diff) or
 `Full`. The frame is always composed in truecolor + Unicode; degradation
@@ -289,6 +316,142 @@ plugin), `api_calls_mirror_routes`, `tests/plugin_api_wire.rs` +
 `tests/control_schema.rs` snapshots, the `examples/plugins/hello.sh` golden
 test, and `thegn plugin check` / `thegn plugin list` in `test/smoke.sh`.
 
+### ControlHandle: the frontend's one door
+
+Every interface (the TUI, the graphical and web clients, the CLI) uses the same
+control API, locally and remotely. **Frontend code reaches the service only
+through `ControlHandle`** (`crates/thegn-host/src/control_handle.rs`): one
+cheap-to-clone handle with typed methods (`sessions`, `open`, `attach`,
+`views`, …) and no knowledge of which transport it holds.
+
+- **Two transports, one interface.** _Socket_ wraps `ControlClient` (the local
+  daemon's unix socket, or a remote TCP/HTTP origin with a token, chosen by the
+  pure `select_transport`: `--connect`/`THEGN_CONNECT`, else `[daemon] enabled`).
+  _In-process_ is `[daemon] enabled = false`: the same `DaemonService`, built by
+  `DaemonService::new_in_process` (`daemon/in_process.rs`) and called directly
+  through `ControlApi` as `AuthCtx::local_admin()`. Every in-process call is
+  scope-checked and audited as the same record on `thegn::control::audit` that a
+  socket local-admin call leaves; nothing asks "am I in-process?" to skip a
+  check. There is no second code path.
+- **One stream type.** An attach, the event feed and the view stream are all a
+  `ControlStream`: frames plus a wake. Both transports feed frames through
+  `thegn_proto::attach_stream::StreamState`, so `Hello` first, snapshot then
+  deltas, stale-delta discard and lag-then-resnapshot behave identically, and
+  the consumer's `thegn_ui_core::Waker` is pulsed only when a frame was queued,
+  at most once until it drains (`ControlStream::try_next`). No polling task and
+  no timer.
+- **Idle.** An in-process service with no subscriber and no call runs no task,
+  timer, watcher or forge call; constructing one spawns nothing. Producers start
+  only for a subscription and end with it. The control socket that panes see as
+  `THEGN_CONTROL_SOCKET` is bound lazily, on the first session open, by the same
+  router a daemon's local listener serves.
+- **Who may host a service.** Only the terminal UI (`Caller::Tui`) hosts a
+  service in its own process or starts the daemon. A command-line verb
+  (`Caller::Cli`, the default) uses a service that is already running — the
+  socket `THEGN_CONTROL_SOCKET` names, else the daemon — or fails with an error
+  that names the fix (`open_for_cli`); it never builds a private, empty service
+  that would report "no sessions" while the UI that launched it has ten.
+  `thegn views tail` is the reference CLI consumer. Verbs that still call
+  `cmd::session::connect` directly are bypasses to migrate as their slice lands.
+- **The host's socket is private.** The in-process host binds
+  `tui-<pid>-<n>.sock` beside the daemon's canonical socket, never the canonical
+  path, so it cannot collide with a daemon or another UI and a pane is never
+  handed another process's service. Only the path actually bound is offered to
+  panes (`ControlHandle::pane_control_socket`, `None` when the bind failed, which
+  is logged once); a dead host's leftovers are swept on the next start. The
+  listener refuses `daemon.shutdown`: a program in a pane cannot stop the UI's
+  service.
+- **Producers have one owner.** `daemon::run` starts the push inbox, pipeline
+  retry, pipeline reaper and the daemon-event automation subscription; an
+  in-process service starts none of them by default. A migration slice that
+  moves one behind the service starts it through
+  `ControlHandle::start_producers(&[Producer::…])`, which is idempotent, and
+  deletes the UI-side copy in the same change.
+- **Version skew.** Sessions outlive upgrades, so the daemon a new UI meets is
+  often older. `ControlHandle::features()` reads the service's greeting once per
+  connection; `skew(required)` applies the pure `skew_policy` and answers `Ok`,
+  `Degraded { missing }` (do without) or `RestartDaemon { missing }` (an
+  essential feature, `views.v1`, is absent). The UI shows a restart prompt
+  rather than empty chrome.
+- **Commands are never silently dropped.** `StreamControl::try_send` coalesces
+  consecutive input into one ordered run (refused as `Refused::Full`, not
+  dropped, past 4 MiB, and the consumer is woken when room returns), keeps only
+  the latest resize, and queues view commands in order up to a bound.
+- **Calling from the event loop.** The loop never awaits. It owns a
+  `control_handle::loop_adapter::Driver`: `read(key, future)` or
+  `mutate(future)` returns a `ReqId` at once and runs the call on the runtime;
+  the task sends a `Completion` and pulses the loop's `Waker`; the loop calls
+  `drain` on the wake and handles completions like any other channel message.
+  A newer read of the same `Key` aborts the older one and discards its result
+  (switching worktree never paints the old panel); a mutation is never aborted,
+  only its result ignored; a call that ends without an answer is reported
+  `Lost`; in-flight calls are bounded. Optimistic UI is `Overlay`: a just-issued
+  change shown over the last confirmed view body until a revision newer than the
+  mutation's settle point arrives (`observe`), with an age backstop (`expire`)
+  that needs no timer. Frontend code calls the service from the loop **only**
+  through this adapter; topic changes are not requests but
+  `StreamCommand::Views` on the view stream.
+- **A wake is never lost.** The consumer's final empty look and the pump's
+  enqueue-then-flag are each one critical section of `WakeGate`, so there are
+  exactly two interleavings and both wake; the reasoning is in
+  `control_handle/stream.rs` and `no_wake_is_lost_across_threads` hammers it
+  with real threads.
+- **Enforced.** `test/daemon-import-ratchet.txt` pins every non-test host file
+  outside `daemon/` and `control_handle*` that imports `crate::daemon::`; it only
+  shrinks, and a migrated zone deletes its line (beside the `api-bypass`
+  ratchet). `control_handle/parity_tests.rs` runs one script of calls against
+  both transports and requires equal results, frames and audit records;
+  `control_handle/idle_tests.rs` pins the idle guarantee.
+
+**Gate:** the `control_handle` tests (`just test`), `just lint` (the
+`daemon-import` and `api-bypass` ratchets). Migration order and the data each
+zone reads: `openspec/changes/add-native-client/api-bypass-inventory.md`.
+
+**Frontend isolation gates (`just lint`, via `just ratchets`):**
+
+| Gate                                                             | Rule                                                                                                                                                                                                                                                   |
+| ---------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `crate_boundaries.rs::gui_crates_depend_only_on_frontend_crates` | `thegn-gfx` and `thegn-gui` may depend only on the four shared client crates from the root repo; `thegn-gui` may also depend on its sibling renderer. The check rejects host/core/service/database/git crates and tokio outside the native GUI target. |
+| `shared-frontend-io`                                             | Shared crates stay free of tokio, rusqlite, `std::process` and `std::fs`, except the native client module, Unix socket permission checks and test fixtures/snapshots.                                                                                  |
+| `gui-direct-io`                                                  | GUI source outside `shell/`, `web.rs` and `live/` does no filesystem, process, socket, HTTP-client or browser fetch/WebSocket I/O.                                                                                                                     |
+| `gui-purity`                                                     | App, view, surfaces and UI code do not read clocks, environment or randomness directly.                                                                                                                                                                |
+| `gui-route-literal`                                              | `/v1/` URL literals stay inside `gui/thegn-gui/src/net/`; UI actions use typed client commands and catalog routes.                                                                                                                                     |
+| `frontend-db`                                                    | Host frontend code outside daemon/database/CLI maintenance boundaries does not open the state database. This typed gate supersedes the DB matches in `api-bypass`.                                                                                     |
+| `frontend-git`                                                   | Host frontend code routes git and provider work through control verbs. This typed gate supersedes git/provider matches in `api-bypass`.                                                                                                                |
+| `daemon-import`                                                  | Existing gate: no frontend `crate::daemon::` or `super::daemon::` imports outside the service and ControlHandle. It already covers the requested import pattern.                                                                                       |
+| `cli-direct-connect`                                             | CLI verbs open the ControlHandle through `control_handle::open_for_cli`, not session/daemon connectors or direct `ControlClient` construction.                                                                                                         |
+
+The shell ratchets are seeded with today's baseline (RG5, on the gate box):
+`frontend-db` 161 files and `frontend-git` 125 (the compositor still opens the
+state database and runs git itself: the migration debt, mostly top-level
+`crates/thegn-host/src` files and `cmd/`), `gui-purity` 23, `cli-direct-connect`
+8, `gui-direct-io` 3, `shared-frontend-io` 3, `daemon-view-timer` 2,
+`gui-route-literal` 1. Test files are excluded by path where the scan is
+file-level. A baseline is file-granular: a pinned file can gain more violations
+unnoticed, so burn the list down rather than treating a pinned file as clean.
+Do not run `just ratchet-update` blind: it rewrites every baseline and drops the
+reason comments written inside them. The pre-existing `api-bypass` ratchet
+remains during migration; `frontend-db` and `frontend-git` provide narrower,
+typed replacements for its database and git/provider pattern families.
+
+#### API self-consistency gates
+
+| Gate                   | Rule                                                                                                                                                                                                                                                                                                                                                                                                                                                                 | Enforcement                                                                                                                                                                                                                                                                       |
+| ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| DTO compatibility      | Replies, frames and bodies tolerate unknown fields and unknown enum values (`Unknown` catch-alls; an unknown scope grants nothing); request DTOs reject unknown fields so a newer client's precondition is never silently dropped. The `deny_unknown_fields` set is pinned by type, mutating request types that still accept unknown fields may only shrink, closed `Deserialize` enums need a reasoned exception, and committed schema required fields cannot grow. | `dto_wire_types_reject_unknown_field_deny_attributes`, `open_request_dtos_only_shrink`, `deserializing_dto_enums_are_open_or_reasoned`, `schema_required_fields_do_not_grow` in `thegn-proto` (`just test`); pins in `test/dto-*-ratchet.txt` and `test/dto-required-fields.txt`. |
+| Error-code contract    | Error codes, wire names, HTTP statuses and prose documentation stay aligned; `status_for_code` covers every code.                                                                                                                                                                                                                                                                                                                                                    | `control_error_codes_are_pinned_append_only` in `thegn-proto` (`just test`); `test/error-codes.tsv`.                                                                                                                                                                              |
+| Mutation contract      | Every non-read verb (and every read verb with a POST route) has one reviewed row for audit, invalidation topics, preconditions, idempotency, confirmation and duration; unknown values fail, bad values (`idempotent=no`, a `none:` precondition) are accepted and are the to-do list for idempotency keys. The audit column must equal the audit rule.                                                                                                              | `mutating_verb_contract_is_complete_and_resolved` in `thegn-proto` (`just test`); `test/mutating-verbs.tsv`.                                                                                                                                                                      |
+| Verb / handle contract | Every control `Verb` has a `ControlHandle` method with a socket arm and an in-process arm that the transport parity script calls, or a reasoned row in the exemption list; a verb that gains a method must leave the list.                                                                                                                                                                                                                                           | `every_verb_is_on_the_handle_on_both_transports_or_exempt_with_a_reason` in `thegn-host` (`just test`); `test/verb-handle-exemptions.tsv`.                                                                                                                                        |
+| Feature contract       | Every `.v1` feature advertised by Hello is documented, and every GUI checked feature is advertised by the daemon.                                                                                                                                                                                                                                                                                                                                                    | `hello_features_and_gui_feature_checks_are_pinned_and_documented` in `thegn-host` (`just test`); `test/features.tsv`.                                                                                                                                                             |
+| View timer ownership   | View modules do not add independent timers or detached tasks; refresh remains owned by the subscriber-scoped registry pacer.                                                                                                                                                                                                                                                                                                                                         | `test/daemon-view-timer-ratchet.txt` through `just lint`.                                                                                                                                                                                                                         |
+| View topic registry    | Every topic sets `user_level` and `time_driven`; timed topics have a refresh arm; registry kinds stay one-to-one with the idle-test inventory and the general idle test remains present.                                                                                                                                                                                                                                                                             | `registry_topics_deliberately_set_policy_and_time_driven_refresh` and `every_registered_view_topic_is_pinned_to_the_idle_test` in `thegn-host` (`just test`); `test/topic-idle-tests.txt`.                                                                                        |
+
+The route catalog, `ROUTE_TYPES`, generated route table and schema already have
+separate consistency tests in `thegn-svc`; changes to a route must satisfy each
+projection. Source ratchets above intentionally do not infer semantics: DTO
+enum exceptions need human reasons, and a source scan cannot prove that a
+background timer is actually subscriber-scoped.
+
 ## 7. Configuration
 
 Rust structs are the schema (`schemars` → `thegn config schema`, the strict
@@ -336,7 +499,7 @@ Unknown keys follow a per-call-site policy (`config_validate::UnknownKeys`):
 the two admitted configuration layers (main file, selected profile overlay)
 refuse an unknown key only under a security-relevant table — one that can
 execute, reach a remote, hold or select credentials, gate migrations or set
-sandbox/placement/merge policy (`SECURITY_RELEVANT_ROOTS`, mirrored in
+sandbox/placement/merge/workflow policy (`SECURITY_RELEVANT_ROOTS`, mirrored in
 `docs/help/configuration.md`, and kept honest by a schema-derived rot guard
 that fails when a new root carries a command/argv, a credential or a
 URL/host field) — and warn elsewhere, because one

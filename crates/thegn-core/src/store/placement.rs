@@ -174,7 +174,10 @@ pub trait PlacementStore {
     /// fits math but are still accounted.
     fn tenancy_force(&self, t: &TenancyRow, now: i64) -> Result<()>;
     fn tenancy_activate(&self, sandbox: &str, now: i64) -> Result<()>;
-    fn tenancy_release(&self, sandbox: &str, now: i64) -> Result<()>;
+    /// Release a live tenancy, returning whether an unreleased row changed.
+    fn tenancy_release(&self, sandbox: &str, now: i64) -> Result<bool>;
+    /// Release only if the live row still matches the observed placement.
+    fn tenancy_release_if_matches(&self, observed: &TenancyRow, now: i64) -> Result<bool>;
     /// Pool-spare claim: rebind the reservation to its worktree — same
     /// sandbox, same host, amounts unchanged (never a release+re-reserve).
     fn tenancy_rebind(&self, sandbox: &str, worktree: &str) -> Result<()>;
@@ -193,7 +196,8 @@ pub trait PlacementStore {
 
     // ── cooldown health ─────────────────────────────────────────────────
     fn health_mark(&self, m: &HealthMarker) -> Result<()>;
-    fn health_clear(&self, key: &str) -> Result<()>;
+    /// Clear a lane marker, returning whether a marker row was removed.
+    fn health_clear(&self, key: &str) -> Result<bool>;
     fn health_get(&self, key: &str) -> Result<Option<HealthMarker>>;
     /// All markers still cooling at `now_ms` (expired ones are pruned).
     fn health_cooling(&self, now_ms: i64) -> Result<Vec<HealthMarker>>;

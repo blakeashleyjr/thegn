@@ -11,6 +11,7 @@
 //! by the Linux-testable `applescript_parse`.
 
 use futures::future::BoxFuture;
+use tokio::process::Command;
 
 use crate::model::{LoopMode, MediaState, Playlist};
 use crate::{MediaBackend, MediaCaps, MediaError};
@@ -18,27 +19,43 @@ use crate::{MediaBackend, MediaCaps, MediaError};
 /// Players probed, in priority order. The first running + non-stopped one wins.
 const APPS: &[&str] = &["Spotify", "Music"];
 
-/// Stateless `osascript` controller.
-pub struct AppleScript;
+/// `osascript` controller for the app selected by the last snapshot.
+pub struct AppleScript {
+    /// Target selected by the most recent snapshot. Control commands in the
+    /// GUI are state-derived, so they must not re-resolve to another app.
+    snapshot_app: std::sync::Mutex<Option<&'static str>>,
+    /// Whether controls use `snapshot_app` (off by default: the TUI's controls
+    /// act on whichever app is active now).
+    pin_controls: bool,
+}
 
 impl AppleScript {
     pub fn new() -> Self {
-        AppleScript
+        AppleScript {
+            snapshot_app: std::sync::Mutex::new(None),
+            pin_controls: false,
+        }
+    }
+
+    /// Send controls to the app the last snapshot read (the GUI's
+    /// read-then-write flow).
+    #[must_use]
+    pub fn with_pinned_controls(mut self, pin: bool) -> Self {
+        self.pin_controls = pin;
+        self
     }
 
     /// Read one app; `Ok(None)` when it isn't running or is stopped.
     async fn read_one(&self, app: &str) -> Result<Option<String>, MediaError> {
-        let line = osascript(&crate::applescript_parse::read_script(app)).await?;
+        let script = crate::applescript_parse::read_script(app);
+        let line = osascript(script.as_ref()).await?;
         Ok(if line.is_empty() { None } else { Some(line) })
     }
 
     /// The first running + non-stopped player (the control target).
     async fn active_app(&self) -> Result<Option<(&'static str, String)>, MediaError> {
-        let mut reads = Vec::with_capacity(APPS.len());
-        for app in APPS {
-            reads.push((*app, self.read_one(app).await));
-        }
-        crate::applescript_parse::pick_active(reads)
+        let reads = APPS.iter().map(|&app| (app, self.read_one(app))).collect();
+        crate::applescript_parse::pick_active_concurrent(reads).await
     }
 
     pub async fn list_players(&self) -> Result<Vec<String>, MediaError> {
@@ -52,13 +69,23 @@ impl AppleScript {
     /// Send a control body to the active app (Spotify and Music share most verbs;
     /// the differing ones pass distinct bodies).
     async fn control(&self, spotify_body: &str, music_body: &str) -> Result<(), MediaError> {
-        let (app, _) = self.active_app().await?.ok_or(MediaError::NoPlayer)?;
+        let app = self.selected_app().await?;
         let body = if app == "Spotify" {
             spotify_body
         } else {
             music_body
         };
         self.control_app(app, body).await
+    }
+
+    async fn selected_app(&self) -> Result<&'static str, MediaError> {
+        if self.pin_controls
+            && let Some(app) = self.snapshot_app.lock().ok().and_then(|app| *app)
+        {
+            return Ok(app);
+        }
+        let (app, _) = self.active_app().await?.ok_or(MediaError::NoPlayer)?;
+        Ok(app)
     }
 
     async fn control_app(&self, app: &str, body: &str) -> Result<(), MediaError> {
@@ -80,8 +107,18 @@ impl MediaBackend for AppleScript {
     fn snapshot(&self) -> BoxFuture<'_, Result<Option<MediaState>, MediaError>> {
         Box::pin(async move {
             match self.active_app().await? {
-                Some((_, line)) => Ok(Some(crate::applescript_parse::parse_line(&line)?)),
-                None => Ok(None),
+                Some((app, line)) => {
+                    if let Ok(mut selected) = self.snapshot_app.lock() {
+                        *selected = Some(app);
+                    }
+                    Ok(Some(crate::applescript_parse::parse_line(&line)?))
+                }
+                None => {
+                    if let Ok(mut selected) = self.snapshot_app.lock() {
+                        *selected = None;
+                    }
+                    Ok(None)
+                }
             }
         })
     }
@@ -107,7 +144,7 @@ impl MediaBackend for AppleScript {
     }
     fn set_loop(&self, mode: LoopMode) -> BoxFuture<'_, Result<(), MediaError>> {
         Box::pin(async move {
-            let (app, _) = self.active_app().await?.ok_or(MediaError::NoPlayer)?;
+            let app = self.selected_app().await?;
             let body = crate::applescript_parse::loop_body(app, mode)?;
             self.control_app(app, body).await
         })
@@ -189,7 +226,10 @@ impl MediaBackend for AppleScript {
 
 /// Run an AppleScript via `osascript -e`, returning trimmed stdout.
 async fn osascript(script: &str) -> Result<String, MediaError> {
-    let mut cmd = tokio::process::Command::new("osascript");
+    osascript_with_command(script, Command::new("osascript")).await
+}
+
+async fn osascript_with_command(script: &str, mut cmd: Command) -> Result<String, MediaError> {
     cmd.arg("-e").arg(script);
     let out = crate::helper::output(cmd, crate::helper::Limits::OP)
         .await
@@ -197,8 +237,34 @@ async fn osascript(script: &str) -> Result<String, MediaError> {
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
     } else {
-        Err(MediaError::Backend(
-            String::from_utf8_lossy(&out.stderr).trim().to_string(),
-        ))
+        Err(MediaError::Backend(crate::helper::exit_diagnostic(
+            "osascript",
+            out.status.code(),
+            &out.stderr,
+        )))
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::osascript_with_command;
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::process::Command;
+
+    #[tokio::test]
+    async fn failed_osascript_with_empty_stderr_reports_exit_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let helper = dir.path().join("osascript");
+        std::fs::write(&helper, "#!/bin/sh\nexit 7\n").unwrap();
+        let mut permissions = std::fs::metadata(&helper).unwrap().permissions();
+        permissions.set_mode(0o700);
+        std::fs::set_permissions(&helper, permissions).unwrap();
+
+        assert!(matches!(
+            osascript_with_command("ignored", Command::new(helper))
+                .await,
+            Err(crate::MediaError::Backend(message))
+                if message == "osascript exited with status 7"
+        ));
     }
 }

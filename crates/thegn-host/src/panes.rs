@@ -14,6 +14,16 @@ use crate::spawn_progress::SpawnProgress;
 
 #[cfg(test)]
 type TestDaemonSpawn = Box<dyn FnMut(&mut Panes, Option<&str>) -> Result<u32>>;
+/// The `(argv, env)` a hooked test daemon spawn was asked to open.
+#[cfg(test)]
+type TestDaemonSpawnRecord = (Vec<String>, Vec<(String, String)>);
+/// Test-only stand-in for the provider account read: given a leaf id, `Some`
+/// forces an account-read refusal for it with `(reason, plain_shell_argv)`.
+#[cfg(test)]
+type TestAccountRefusal = Box<dyn FnMut(u32) -> Option<(String, Vec<String>)>>;
+#[cfg(test)]
+type TestArgvSpawn =
+    Box<dyn FnMut(&mut Panes, &[String], Option<&std::path::Path>, Rect) -> Result<u32>>;
 
 /// The shell argv used for new panes. Non-login interactive shells are the
 /// default because login startup files are expensive and can trigger user
@@ -75,8 +85,30 @@ fn strip_git_scrub_prefix(argv: &[String]) -> Option<&[String]> {
     (!tail.is_empty()).then_some(tail)
 }
 
-fn spawn_failure_line(err: &anyhow::Error) -> String {
-    thegn_core::log_redact::redact_text_line(&format!("{err:#}"))
+pub(crate) fn spawn_failure_line(err: &anyhow::Error) -> String {
+    let message = format!("{err:#}");
+    // portable-pty 0.9 includes the complete CreateProcessW command line in
+    // its error string. Pattern redaction cannot catch positional secrets, so
+    // remove the embedded command and cwd while retaining the OS failure cause.
+    let message = if let Some(start) = message.find("CreateProcessW `") {
+        let error_start = start + "CreateProcessW ".len();
+        if let Some(relative_cause) = message[error_start..].rfind(" failed: ") {
+            let cause_start = error_start + relative_cause + " failed: ".len();
+            format!(
+                "{}CreateProcessW [command line redacted] failed: {}",
+                &message[..start],
+                &message[cause_start..]
+            )
+        } else {
+            format!(
+                "{}CreateProcessW [command line redacted]",
+                &message[..start]
+            )
+        }
+    } else {
+        message
+    };
+    thegn_core::log_redact::redact_text_line(&message)
 }
 
 /// Which pane-daemon fallback a notice describes.
@@ -218,6 +250,30 @@ fn git_scrubbed_env(env: &[(String, String)]) -> Vec<(String, String)> {
         .filter(|(key, _)| !thegn_core::util::GIT_ENV_VARS.contains(&key.as_str()))
         .cloned()
         .collect()
+}
+
+/// A pane open's scrubbed `(argv, env)` plus the cleanup admission held
+/// for the open.
+type AdmittedOpen<'a> = (
+    &'a [String],
+    Vec<(String, String)>,
+    crate::worktree_admission::PaneAdmission,
+);
+
+/// The guard every local pane open runs before it spawns: drop the Git
+/// scrub wrapper from `argv`, drop inherited Git selectors from `env`, and
+/// take cross-process cleanup admission (THE-728) for `root`. The returned
+/// admission must be held until the spawn has happened.
+fn admit_scrubbed_open<'a>(
+    argv: &'a [String],
+    env: &[(String, String)],
+    root: Option<&std::path::Path>,
+) -> Result<AdmittedOpen<'a>> {
+    let argv = strip_git_scrub_prefix(argv).unwrap_or(argv);
+    let env = git_scrubbed_env(env);
+    let admission =
+        crate::worktree_admission::admit_pane_open(root).map_err(|why| anyhow::anyhow!(why))?;
+    Ok((argv, env, admission))
 }
 
 #[cfg(not(windows))] // the windows resolver delegates to util::shell()
@@ -424,22 +480,11 @@ pub(crate) fn pane_shell_argv(
         phase.finish();
         argv
     } else {
-        // SSH / Mosh connection. Split the remainder on whitespace so a target
-        // carrying flags (e.g. `ssh -p 2222 user@host`, as the new-terminal
-        // wizard emits for a registered host on a non-default port) becomes
-        // distinct argv entries rather than one mangled hostname.
-        let mut v = vec![];
-        if let Some(rest) = terminal_connection.strip_prefix("mosh ") {
-            v.push("mosh".to_string());
-            v.extend(rest.split_whitespace().map(str::to_string));
-        } else {
-            let rest = terminal_connection
-                .strip_prefix("ssh ")
-                .unwrap_or(terminal_connection);
-            v.push("ssh".to_string());
-            v.extend(rest.split_whitespace().map(str::to_string));
+        let mut words = terminal_connection_words(terminal_connection);
+        if !matches!(words.first().map(String::as_str), Some("ssh" | "mosh")) {
+            words.insert(0, "ssh".into());
         }
-        v
+        words
     };
     if raw.is_empty() {
         return ("sh".to_string(), vec![]);
@@ -447,6 +492,71 @@ pub(crate) fn pane_shell_argv(
     let exe = raw[0].clone();
     let args = raw.into_iter().skip(1).collect();
     (exe, args)
+}
+
+/// Split a persisted terminal connection into argv words. Quoted words retain
+/// their argument boundaries; ordinary whitespace-separated connection strings
+/// keep their existing interpretation.
+pub(crate) fn terminal_connection_words(connection: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut quote = None;
+    let mut escaped = false;
+    let mut started = false;
+    for ch in connection.chars() {
+        if escaped {
+            word.push(ch);
+            escaped = false;
+            started = true;
+        } else if ch == '\\' && quote != Some('\'') {
+            escaped = true;
+            started = true;
+        } else if let Some(active_quote) = quote {
+            if ch == active_quote {
+                quote = None;
+            } else {
+                word.push(ch);
+            }
+        } else if ch == '\'' || ch == '"' {
+            quote = Some(ch);
+            started = true;
+        } else if ch.is_whitespace() {
+            if started {
+                words.push(std::mem::take(&mut word));
+                started = false;
+            }
+        } else {
+            word.push(ch);
+            started = true;
+        }
+    }
+    if escaped {
+        word.push('\\');
+    }
+    if started {
+        words.push(word);
+    }
+    words
+}
+
+/// Encode argv as a readable command string suitable for terminal persistence.
+/// Bare words stay readable while whitespace and shell quote characters are
+/// escaped so they return as one word through `terminal_connection_words`.
+pub(crate) fn terminal_connection_string(argv: &[String]) -> String {
+    argv.iter()
+        .map(|arg| {
+            if !arg.is_empty()
+                && arg
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || "-_./=:@".contains(ch))
+            {
+                arg.clone()
+            } else {
+                format!("'{}'", arg.replace('\'', "'\\''"))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Build a [`crate::agent::LaunchSpec`] for a terminal connection (local shell /
@@ -524,7 +634,7 @@ pub(crate) fn terminal_launch_spec_for_group(
             Ok(None) => {
                 let mut warnings = Vec::new();
                 let admission = match admit_terminal(
-                    &cfg.sandbox,
+                    &terminal_sandbox_config(&cfg.sandbox, backend),
                     backend,
                     TerminalOutcome::HostFallback,
                     &mut warnings,
@@ -557,6 +667,7 @@ pub(crate) fn terminal_launch_spec_for_group(
                     "host".to_string(),
                     warnings,
                     true,
+                    None,
                 ));
             }
         };
@@ -569,7 +680,7 @@ pub(crate) fn terminal_launch_spec_for_group(
         if !truth.degraded {
             let mut warnings = Vec::new();
             let admission = admit_terminal(
-                &cfg.sandbox,
+                &terminal_sandbox_config(&cfg.sandbox, backend),
                 backend,
                 TerminalOutcome::Wrapped(wrapped.isolation),
                 &mut warnings,
@@ -585,6 +696,7 @@ pub(crate) fn terminal_launch_spec_for_group(
                 truth.label,
                 warnings,
                 degraded,
+                wrapped.secret_env_file,
             ));
         }
         // THE-215: a sealed terminal that came back uncontained is refused, not
@@ -602,7 +714,7 @@ pub(crate) fn terminal_launch_spec_for_group(
         }
         let mut warnings = truth.warning.into_iter().collect::<Vec<_>>();
         let admission = admit_terminal(
-            &cfg.sandbox,
+            &terminal_sandbox_config(&cfg.sandbox, backend),
             backend,
             TerminalOutcome::DegradedToHost,
             &mut warnings,
@@ -617,17 +729,20 @@ pub(crate) fn terminal_launch_spec_for_group(
             "host".to_string(),
             warnings,
             true,
+            None,
         ));
     }
     Ok(crate::agent::LaunchSpec {
         argv: cap_local_shell(connection, argv),
         cwd: None,
         env: vec![],
+        secret_env_file: None,
         backend: "host".to_string(),
         warnings: vec![],
         degraded: false,
         // An ssh/mosh terminal runs on the remote end, not as a local host shell.
         remote: !connection.is_empty(),
+        provider_sandbox: false,
     })
 }
 
@@ -645,6 +760,7 @@ fn admitted_terminal_spec(
     backend: String,
     warnings: Vec<String>,
     degraded: bool,
+    secret_env_file: Option<thegn_core::sandbox::SecretEnvFile>,
 ) -> crate::agent::LaunchSpec {
     tracing::debug!(
         target: "thegn::sandbox",
@@ -656,10 +772,12 @@ fn admitted_terminal_spec(
         argv,
         cwd: None,
         env: vec![],
+        secret_env_file,
         backend,
         warnings,
         degraded,
         remote: false,
+        provider_sandbox: false,
     }
 }
 
@@ -686,6 +804,17 @@ fn admit_terminal(
         .map_err(|error| error.context(format!("requested terminal sandbox `{requested}`")))
 }
 
+fn terminal_sandbox_config(
+    sandbox: &thegn_core::config::SandboxConfig,
+    backend: &str,
+) -> thegn_core::config::SandboxConfig {
+    let mut effective = sandbox.clone();
+    effective.enabled = true;
+    effective.backend = thegn_core::config::SandboxBackend::from_str_validated(backend)
+        .unwrap_or(thegn_core::config::SandboxBackend::Auto);
+    effective
+}
+
 /// Apply the resource ceiling to a terminal pane that is running **uncontained**
 /// on the host — either because no runtime was asked for (`host`/`none`) or
 /// because the one that was asked for could not be delivered.
@@ -708,6 +837,7 @@ fn cap_local_shell(connection: &str, argv: Vec<String>) -> Vec<String> {
 #[derive(Debug)]
 struct WrappedShell {
     argv: Vec<String>,
+    secret_env_file: Option<thegn_core::sandbox::SecretEnvFile>,
     isolation: thegn_core::capabilities::IsolationClass,
     network_note: Option<String>,
 }
@@ -716,6 +846,85 @@ struct PreparedShell {
     spec: thegn_core::sandbox::SandboxSpec,
     isolation: thegn_core::capabilities::IsolationClass,
     network_note: Option<String>,
+}
+
+#[derive(Debug)]
+struct SelectedRuntimeFailed {
+    backend: thegn_core::sandbox::Backend,
+    reason: String,
+}
+
+impl std::fmt::Display for SelectedRuntimeFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.backend.label(), self.reason)
+    }
+}
+
+impl std::error::Error for SelectedRuntimeFailed {}
+
+fn drop_failed_backend_from_chain(chain: &mut Vec<String>, failed: thegn_core::sandbox::Backend) {
+    chain.retain(|candidate| thegn_core::sandbox::Backend::parse(candidate) != Some(failed));
+}
+
+fn resolve_shell_with_retry<T>(
+    sandbox: &mut thegn_core::config::SandboxConfig,
+    automatic: bool,
+    mut resolve: impl FnMut(&thegn_core::config::SandboxConfig) -> Option<T>,
+    mut preflight: impl FnMut(&T) -> anyhow::Result<()>,
+) -> anyhow::Result<Option<T>> {
+    let mut retried = false;
+    loop {
+        let Some(selected) = resolve(sandbox) else {
+            return Ok(None);
+        };
+        match preflight(&selected) {
+            Ok(()) => return Ok(Some(selected)),
+            Err(error) => {
+                let Some(unavailable) = error.downcast_ref::<SelectedRuntimeFailed>() else {
+                    return Err(error);
+                };
+                let failed = unavailable.backend;
+                thegn_core::sandbox_backend::invalidate_probe(
+                    &thegn_core::placement::Placement::Local,
+                    failed,
+                );
+                if !automatic || retried {
+                    return Err(error);
+                }
+                retried = true;
+                drop_failed_backend_from_chain(&mut sandbox.backend_chain, failed);
+            }
+        }
+    }
+}
+
+fn terminal_backend_preflight(spec: &thegn_core::sandbox::SandboxSpec) -> anyhow::Result<()> {
+    if spec.backend.is_oci() || spec.backend == thegn_core::sandbox::Backend::Bwrap {
+        return terminal_backend_preflight_with(
+            spec,
+            thegn_core::sandbox_backend::preflight_launch,
+        );
+    }
+    Ok(())
+}
+
+fn terminal_backend_preflight_with(
+    spec: &thegn_core::sandbox::SandboxSpec,
+    probe: impl FnOnce(&thegn_core::sandbox::SandboxSpec) -> thegn_core::sandbox_backend::LaunchProbe,
+) -> anyhow::Result<()> {
+    match probe(spec) {
+        thegn_core::sandbox_backend::LaunchProbe::Present => Ok(()),
+        thegn_core::sandbox_backend::LaunchProbe::Unavailable(reason) => {
+            Err(anyhow::Error::new(SelectedRuntimeFailed {
+                backend: spec.backend,
+                reason,
+            }))
+        }
+        thegn_core::sandbox_backend::LaunchProbe::Indeterminate(reason) => Err(anyhow::anyhow!(
+            "{} preflight indeterminate: {reason}",
+            spec.backend.label()
+        )),
+    }
 }
 
 /// Build the sandbox-wrapping argv for a local terminal shell: force the chosen
@@ -776,30 +985,47 @@ fn sandbox_prepare_shell(
     sb.backend = be;
     let loc = thegn_core::remote::GitLoc::Local(std::path::PathBuf::from(&home));
     let name = thegn_core::sandbox::container_name(&home);
-    let Some(mut spec) = thegn_core::sandbox::resolve_placed(
-        &sb,
-        &loc,
-        &name,
-        sb.profile,
-        thegn_core::placement::Placement::Local,
-    ) else {
+    let automatic = be == thegn_core::config::SandboxBackend::Auto;
+    let selected = resolve_shell_with_retry(
+        &mut sb,
+        automatic,
+        |sandbox| {
+            let mut spec = thegn_core::sandbox::resolve_placed(
+                sandbox,
+                &loc,
+                &name,
+                sandbox.profile,
+                thegn_core::placement::Placement::Local,
+            )?;
+            if should_auto_enable_nix_daemon_for_local_terminal(
+                sandbox,
+                &spec,
+                cfg!(target_os = "linux") && std::path::Path::new("/etc/NIXOS").exists(),
+            ) {
+                thegn_core::sandbox::add_nix_daemon_access(&mut spec);
+            }
+            Some(spec)
+        },
+        terminal_backend_preflight,
+    )?;
+    let Some(spec) = selected else {
         return if sealed {
             refuse("no usable backend resolved")
         } else {
             Ok(None)
         };
     };
-    if should_auto_enable_nix_daemon_for_local_terminal(
-        &sb,
-        &spec,
-        cfg!(target_os = "linux") && std::path::Path::new("/etc/NIXOS").exists(),
-    ) {
-        thegn_core::sandbox::add_nix_daemon_access(&mut spec);
-    }
+    finalize_terminal_shell(spec, crate::handlers::startup::daemon_active(cfg)).map(Some)
+}
+
+fn finalize_terminal_shell(
+    mut spec: thegn_core::sandbox::SandboxSpec,
+    daemon_persistent: bool,
+) -> anyhow::Result<PreparedShell> {
     // Terminal-connection tabs are center panes routed through the pane daemon,
     // so a local bwrap terminal must drop `--die-with-parent` to survive UI
     // detach (see the daemon-persistent gate in `sandbox::enter_argv`).
-    spec.daemon_persistent = crate::handlers::startup::daemon_active(cfg);
+    spec.daemon_persistent = daemon_persistent;
     // THE-215: a sealed terminal must hide the host `$HOME`. This pane is
     // anchored AT `$HOME`, so the worktree mount would bind it wholesale — the
     // gate sees that (and any other exposure) and the launch is refused visibly.
@@ -808,11 +1034,11 @@ fn sandbox_prepare_shell(
     }
     let isolation = spec.capabilities().isolation;
     let network_note = thegn_core::sandbox::hostname_rules_note(&spec);
-    Ok(Some(PreparedShell {
+    Ok(PreparedShell {
         spec,
         isolation,
         network_note,
-    }))
+    })
 }
 
 fn wrap_prepared_shell(
@@ -822,11 +1048,15 @@ fn wrap_prepared_shell(
     // `enter_argv` execs `inner` as the pane's foreground program; the shell
     // argv (path + login flags) is the interactive shell that owns the pane.
     let inner = shell_words_join(shell_argv);
-    Ok(WrappedShell {
-        argv: thegn_core::sandbox::enter_argv(&prepared.spec, &inner).map_err(|error| {
+    let entered =
+        thegn_core::sandbox::enter_argv_guarded(&prepared.spec, &inner).map_err(|error| {
             let hint = error.remediation_hint();
             anyhow::Error::new(error).context(hint)
-        })?,
+        })?;
+    let (argv, secret_env_file) = entered.into_parts();
+    Ok(WrappedShell {
+        argv,
+        secret_env_file,
         isolation: prepared.isolation,
         network_note: prepared.network_note,
     })
@@ -886,6 +1116,14 @@ pub(crate) fn tool_drawer_argv(command: &str) -> Vec<String> {
 pub(crate) struct Panes {
     pub(crate) table: std::collections::HashMap<u32, PtyPane>,
     next_id: u32,
+    /// Correlation token active while a worker result is being materialized.
+    pub(crate) active_request_id: Option<crate::perf_timing::PaneRequestId>,
+    /// Current materialize owner for each group/tab key; stale workers cannot
+    /// release a newer retry's in-flight reservation.
+    pub(crate) materialize_owners:
+        std::collections::HashMap<(String, usize), Option<crate::perf_timing::PaneRequestId>>,
+    /// Request IDs allocated when user gestures reserve their pane leaves.
+    pub(crate) leaf_request_ids: std::collections::HashMap<u32, crate::perf_timing::PaneRequestId>,
     tx: tokio_mpsc::Sender<PaneEvent>,
     /// Pulsed by reader threads after each send so the main loop's blocking
     /// `poll_input(None)` wakes to drain PTY output. `None` in unit tests that
@@ -894,7 +1132,7 @@ pub(crate) struct Panes {
     /// Wall-clock time each pane was spawned. Used by the crash debounce: if a
     /// pane exits within the threshold it's counted as a crash even if it wrote
     /// output (bwrap prints an error message before dying).
-    spawn_times: std::collections::HashMap<u32, std::time::Instant>,
+    pub(crate) spawn_times: std::collections::HashMap<u32, std::time::Instant>,
     /// Start stamps retained until each pane's first output, which is an
     /// explicit shell-readiness proxy rather than a prompt detector.
     launch_started_at: std::collections::HashMap<u32, std::time::Instant>,
@@ -925,6 +1163,15 @@ pub(crate) struct Panes {
     /// same selection and graft path.
     #[cfg(test)]
     test_daemon_spawn: Option<TestDaemonSpawn>,
+    /// Test-only record of the `(argv, env)` each hooked daemon spawn was
+    /// asked to open, so tests can check what reached the daemon route.
+    #[cfg(test)]
+    test_daemon_spawn_log: Vec<TestDaemonSpawnRecord>,
+    /// Test-only account-read refusal per leaf (see `TestAccountRefusal`).
+    #[cfg(test)]
+    test_account_refusal: Option<TestAccountRefusal>,
+    #[cfg(test)]
+    test_argv_spawn: Option<TestArgvSpawn>,
     /// Spawn-progress trackers (THE-213) for panes waiting for their first
     /// shell prompt, keyed by pane id. Created at the materialize fork from
     /// a pending leaf tracker; retired by the drain on the pane's first
@@ -942,6 +1189,22 @@ enum NativeRestoreAction {
     UseNative(Box<crate::agent::NativeShell>),
     OpenPlainShell(String),
     ProviderFallback,
+}
+
+/// The persisted session a native provider-exec pane may reattach: only one
+/// recorded by the same provider in the same sandbox. A `daemon` session (the
+/// leaf ran through the pane daemon last time) or one from a replaced sandbox
+/// names nothing on this exec API, so the leaf opens fresh instead.
+fn native_reattach_session(
+    persisted: Option<&crate::session::ProviderSession>,
+    provider_name: &str,
+    sandbox_id: &str,
+) -> Option<String> {
+    persisted
+        .filter(|s| {
+            s.provider.trim().eq_ignore_ascii_case(provider_name.trim()) && s.id == sandbox_id
+        })
+        .map(|s| s.session.clone())
 }
 
 fn native_restore_action(attempt: crate::agent::PaneNativeExec) -> NativeRestoreAction {
@@ -985,6 +1248,9 @@ impl Panes {
         Self {
             table: std::collections::HashMap::new(),
             next_id: 1,
+            active_request_id: None,
+            materialize_owners: std::collections::HashMap::new(),
+            leaf_request_ids: std::collections::HashMap::new(),
             tx,
             waker: None,
             spawn_times: std::collections::HashMap::new(),
@@ -997,6 +1263,12 @@ impl Panes {
             control_addr: None,
             #[cfg(test)]
             test_daemon_spawn: None,
+            #[cfg(test)]
+            test_daemon_spawn_log: Vec::new(),
+            #[cfg(test)]
+            test_account_refusal: None,
+            #[cfg(test)]
+            test_argv_spawn: None,
             spawn_progress: std::collections::HashMap::new(),
             spawn_pending: std::collections::HashMap::new(),
         }
@@ -1039,6 +1311,9 @@ impl Panes {
         Self {
             table: std::collections::HashMap::new(),
             next_id: 1,
+            active_request_id: None,
+            materialize_owners: std::collections::HashMap::new(),
+            leaf_request_ids: std::collections::HashMap::new(),
             tx,
             waker: Some(waker),
             spawn_times: std::collections::HashMap::new(),
@@ -1051,6 +1326,12 @@ impl Panes {
             control_addr: None,
             #[cfg(test)]
             test_daemon_spawn: None,
+            #[cfg(test)]
+            test_daemon_spawn_log: Vec::new(),
+            #[cfg(test)]
+            test_account_refusal: None,
+            #[cfg(test)]
+            test_argv_spawn: None,
             spawn_progress: std::collections::HashMap::new(),
             spawn_pending: std::collections::HashMap::new(),
         }
@@ -1109,6 +1390,27 @@ impl Panes {
         effect: impl FnMut(&mut Panes, Option<&str>) -> Result<u32> + 'static,
     ) {
         self.test_daemon_spawn = Some(Box::new(effect));
+    }
+
+    /// Install a test-only account-read refusal: for a leaf the closure
+    /// answers `Some((reason, argv))`, materialize takes the plain-shell
+    /// branch with `argv` as the shell, as if the provider account read had
+    /// been refused.
+    #[cfg(test)]
+    pub(crate) fn set_test_account_refusal(
+        &mut self,
+        refusal: impl FnMut(u32) -> Option<(String, Vec<String>)> + 'static,
+    ) {
+        self.test_account_refusal = Some(Box::new(refusal));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_argv_spawn(
+        &mut self,
+        effect: impl FnMut(&mut Panes, &[String], Option<&std::path::Path>, Rect) -> Result<u32>
+        + 'static,
+    ) {
+        self.test_argv_spawn = Some(Box::new(effect));
     }
 
     /// Attach a fresh recording ring to a just-spawned pane when replay is on.
@@ -1181,13 +1483,49 @@ impl Panes {
         env: &[(String, String)],
         center: Rect,
     ) -> Result<u32> {
-        let _phase = crate::perf_timing::LaunchPhase::start("pane.host_spawn_and_session_schedule");
-        let argv = strip_git_scrub_prefix(argv).unwrap_or(argv);
-        let env = git_scrubbed_env(env);
-        let _admission =
-            crate::worktree_admission::admit_pane_open(root).map_err(|why| anyhow::anyhow!(why))?;
+        self.spawn_argv_env_in_with_secret(argv, cwd, root, env, None, center)
+    }
+
+    pub(crate) fn spawn_argv_env_in_with_secret(
+        &mut self,
+        argv: &[String],
+        cwd: Option<&std::path::Path>,
+        root: Option<&std::path::Path>,
+        env: &[(String, String)],
+        secret_env_file: Option<thegn_core::sandbox::SecretEnvFile>,
+        center: Rect,
+    ) -> Result<u32> {
+        let _phase = self.active_request_id.map_or_else(
+            || crate::perf_timing::LaunchPhase::start("pane.host_spawn_and_session_schedule"),
+            |request_id| {
+                crate::perf_timing::LaunchPhase::start_for(
+                    request_id,
+                    "pane.host_spawn_and_session_schedule",
+                )
+            },
+        );
+        #[cfg(test)]
+        if let Some(mut spawn) = self.test_argv_spawn.take() {
+            let argv = strip_git_scrub_prefix(argv).unwrap_or(argv);
+            let result = spawn(self, argv, cwd, center);
+            self.test_argv_spawn = Some(spawn);
+            return result;
+        }
+        let (argv, env, _admission) = admit_scrubbed_open(argv, env, root)?;
         if self.daemon_cfg.is_some() {
-            match self.spawn_daemon_backed(argv, cwd, &env, center, None, None) {
+            if let Some(request_id) = self.active_request_id {
+                crate::perf_timing::pane_request_phase(request_id, "pane_spawn_transport", None);
+            }
+            match self.spawn_daemon_backed_with_secret(
+                argv,
+                cwd,
+                root,
+                &env,
+                center,
+                None,
+                None,
+                secret_env_file.clone(),
+            ) {
                 Ok(id) => return Ok(id),
                 Err(e) => {
                     let line = spawn_failure_line(&e);
@@ -1204,7 +1542,7 @@ impl Panes {
                 }
             }
         }
-        self.spawn_in_process(argv, cwd, &env, center)
+        self.spawn_in_process(argv, cwd, &env, secret_env_file, center)
     }
 
     /// As [`Panes::spawn_argv_env`], but ALWAYS in-process — never
@@ -1219,11 +1557,8 @@ impl Panes {
         env: &[(String, String)],
         center: Rect,
     ) -> Result<u32> {
-        let argv = strip_git_scrub_prefix(argv).unwrap_or(argv);
-        let env = git_scrubbed_env(env);
-        let _admission =
-            crate::worktree_admission::admit_pane_open(cwd).map_err(|why| anyhow::anyhow!(why))?;
-        self.spawn_in_process(argv, cwd, &env, center)
+        let (argv, env, _admission) = admit_scrubbed_open(argv, env, cwd)?;
+        self.spawn_in_process(argv, cwd, &env, None, center)
     }
 
     /// The in-process PTY spawn shared by the chokepoint's fallback and the
@@ -1233,11 +1568,12 @@ impl Panes {
         argv: &[String],
         cwd: Option<&std::path::Path>,
         env: &[(String, String)],
+        secret_env_file: Option<thegn_core::sandbox::SecretEnvFile>,
         center: Rect,
     ) -> Result<u32> {
         let id = self.next_id;
         self.next_id += 1;
-        let pane = PtyPane::spawn_with_env(
+        let pane = PtyPane::spawn_with_env_and_secret(
             id,
             argv,
             cwd,
@@ -1246,6 +1582,7 @@ impl Panes {
             center.cols.max(1) as u16,
             self.tx.clone(),
             self.waker.clone(),
+            secret_env_file,
         )?;
         self.table.insert(id, pane);
         self.spawn_times.insert(id, std::time::Instant::now());
@@ -1262,17 +1599,45 @@ impl Panes {
     /// derived program name when the caller knows better what the pane runs
     /// (attach-on-open labels the pane with the AGENT the daemon recorded at
     /// open, not the fallback shell the spec's argv names).
+    #[allow(clippy::too_many_arguments)] // admission root joined the existing spawn inputs
     pub(crate) fn spawn_daemon_backed(
         &mut self,
         argv: &[String],
         cwd: Option<&std::path::Path>,
+        admission_root: Option<&std::path::Path>,
         env: &[(String, String)],
         center: Rect,
         attach: Option<String>,
         label: Option<&str>,
     ) -> Result<u32> {
+        self.spawn_daemon_backed_with_secret(
+            argv,
+            cwd,
+            admission_root,
+            env,
+            center,
+            attach,
+            label,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_daemon_backed_with_secret(
+        &mut self,
+        argv: &[String],
+        cwd: Option<&std::path::Path>,
+        admission_root: Option<&std::path::Path>,
+        env: &[(String, String)],
+        center: Rect,
+        attach: Option<String>,
+        label: Option<&str>,
+        secret_env_file: Option<thegn_core::sandbox::SecretEnvFile>,
+    ) -> Result<u32> {
         #[cfg(test)]
         if self.test_daemon_spawn.is_some() {
+            self.test_daemon_spawn_log
+                .push((argv.to_vec(), env.to_vec()));
             let mut effect = self
                 .test_daemon_spawn
                 .take()
@@ -1324,7 +1689,7 @@ impl Panes {
                 session,
                 cols,
                 rows,
-                fallback: spec,
+                fallback: crate::pane::ExecFallback::Prepared(spec),
             },
             None => crate::pane::ExecOpen::Open(spec),
         };
@@ -1332,16 +1697,27 @@ impl Panes {
             cfg: dcfg,
             control_addr: self.control_addr.clone(),
             worktree: cwd_s.clone(),
+            pane_request_id: self
+                .active_request_id
+                .map(crate::perf_timing::PaneRequestId::value),
+            admission_root: admission_root.map(std::path::Path::to_path_buf),
+            secret_env_file_path: secret_env_file
+                .as_ref()
+                .map(|owner| owner.path().to_string_lossy().into_owned()),
+            secret_env_file: secret_env_file.clone(),
             // Fresh cell per pane: this pane's emulator is empty, so its first
             // attach takes the scrollback tail even if another pane in this
             // process already attached the same session.
             attached_once: Default::default(),
             gap_streak: Default::default(),
             last_client: Default::default(),
+            // Unique per pane: a shared id lets one pane's attach evict
+            // another's stream on the same daemon session.
+            client_id: crate::daemon::client::pane_client_id(),
         });
         let id = self.next_id;
         self.next_id += 1;
-        let pane = PtyPane::spawn_stream(
+        let pane = PtyPane::spawn_stream_with_secret(
             id,
             source,
             "daemon".to_string(),
@@ -1356,6 +1732,8 @@ impl Panes {
             self.tx.clone(),
             self.waker.clone(),
             &rt,
+            self.active_request_id,
+            secret_env_file,
         );
         self.table.insert(id, pane);
         self.spawn_times.insert(id, std::time::Instant::now());
@@ -1402,6 +1780,7 @@ impl Panes {
             self.tx.clone(),
             self.waker.clone(),
             &rt,
+            self.active_request_id,
         );
         self.table.insert(id, pane);
         self.spawn_times.insert(id, std::time::Instant::now());
@@ -1435,7 +1814,7 @@ impl Panes {
                 session,
                 cols,
                 rows,
-                fallback: n.open_spec(cols, rows),
+                fallback: crate::pane::ExecFallback::Prepared(n.open_spec(cols, rows)),
             },
             None => crate::pane::ExecOpen::Open(n.open_spec(cols, rows)),
         };
@@ -1453,6 +1832,11 @@ impl Panes {
     /// Used by the crash debounce: exits within 5s of spawn are fast-crashes.
     pub(crate) fn pane_age(&self, id: u32) -> Option<std::time::Duration> {
         self.spawn_times.get(&id).map(|t| t.elapsed())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_spawn_time_for_test(&mut self, id: u32, at: std::time::Instant) {
+        self.spawn_times.insert(id, at);
     }
 
     /// Remove the spawn-time entry for a pane that has exited.
@@ -1481,7 +1865,10 @@ impl Panes {
     /// Release per-pane bookkeeping when an explicit close or process exit
     /// removes the pane from the live table.
     pub(crate) fn forget_pane_metadata(&mut self, id: u32) {
-        self.spawn_times.remove(&id);
+        self.forget_spawn_time(id);
+        // A pane closed before its first output never reaches
+        // `record_first_output_proxy`, so its readiness stamp is retired here.
+        self.launch_started_at.remove(&id);
         self.editor_files.remove(&id);
         self.dispatch_panes.remove(&id);
         self.spawn_progress.remove(&id);
@@ -1528,6 +1915,25 @@ impl Panes {
             }
         }
         self.table.remove(&id);
+        self.forget_pane_metadata(id);
+    }
+
+    /// Undo a materialize batch that did not complete (THE-2004): detach the
+    /// panes that reattached a pre-existing session, kill and reap the freshly
+    /// opened ones, per `materialize_rollback_plan`.
+    fn rollback_materialize(
+        &mut self,
+        spawned: &std::collections::HashMap<u32, u32>,
+        reattached: &std::collections::HashSet<u32>,
+    ) {
+        let (detach, kill) = materialize_rollback_plan(spawned, reattached);
+        for id in detach {
+            self.detach_pane(id);
+        }
+        for id in kill {
+            self.table.remove(&id);
+            self.forget_pane_metadata(id);
+        }
     }
 
     /// Reserve `n` fresh, never-reused pane ids and return the first. Used to
@@ -1570,7 +1976,7 @@ impl Panes {
     /// this half is openpty+exec only, safe on the loop. `worktree` is the
     /// owning group's dir (tabs spawn their shells there). `remembered_agent`
     /// is that worktree's `worktrees.agent` row, read off-thread with the specs
-    /// ([`crate::handlers::provision::remembered_agent_row`]): a state-DB read,
+    /// (`crate::handlers::provision::remembered_agent_row`): a state-DB read,
     /// so this loop must not make it — it used to open the DB once per leaf.
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
@@ -1634,9 +2040,18 @@ impl Panes {
         // longer in the tree: spawning for its departed id would orphan the
         // fresh pane (the identity binding below would find no leaf to attach it to).
         let leaves: std::collections::HashSet<u32> = tab.center.pane_ids().into_iter().collect();
-        let spawn_phase =
-            crate::perf_timing::LaunchPhase::start("pane.materialize_host_spawn_batch");
+        let spawn_phase = tab_key.and(self.active_request_id).map_or_else(
+            || crate::perf_timing::LaunchPhase::start("pane.materialize_host_spawn_batch"),
+            |request_id| {
+                crate::perf_timing::LaunchPhase::start_for(
+                    request_id,
+                    "pane.materialize_host_spawn_batch",
+                )
+            },
+        );
+        let batch_request_id = self.active_request_id;
         for (old, spec) in specs {
+            self.active_request_id = self.leaf_request_ids.get(old).copied().or(batch_request_id);
             if !leaves.contains(old) {
                 tracing::debug!(
                     target: "thegn::startup",
@@ -1676,14 +2091,41 @@ impl Panes {
                     } else {
                         attach_target.map(|(_, t)| t.program.as_str())
                     };
+                    let attach_cwd = spec.cwd.as_deref().or(cwd.as_deref());
+                    // The attach's fallback spec can open a fresh shell, so it
+                    // takes the same Git scrub and cleanup admission (THE-728)
+                    // as every other local pane open. A refusal means no pane
+                    // may open in this worktree at all: roll back, no
+                    // daemon-fallback notice (the daemon did not fail).
+                    let admission_root = if worktree.is_empty() {
+                        attach_cwd
+                    } else {
+                        Some(std::path::Path::new(worktree))
+                    };
+                    let (argv, env, _admission) =
+                        match admit_scrubbed_open(&spec.argv, &spec.env, admission_root) {
+                            Ok(admitted) => admitted,
+                            Err(e) => {
+                                tracing::warn!(
+                                    target: "thegn::startup",
+                                    leaf = old,
+                                    "daemon reattach refused: {}",
+                                    spawn_failure_line(&e)
+                                );
+                                self.rollback_materialize(&map, &reattached);
+                                return Err(e);
+                            }
+                        };
                     match self.spawn_for_leaf(*old, |panes| {
-                        panes.spawn_daemon_backed(
-                            &spec.argv,
-                            spec.cwd.as_deref().or(cwd.as_deref()),
-                            &spec.env,
+                        panes.spawn_daemon_backed_with_secret(
+                            argv,
+                            attach_cwd,
+                            admission_root,
+                            &env,
                             center,
                             Some(session),
                             label,
+                            spec.secret_env_file.clone(),
                         )
                     }) {
                         Ok(fresh) => {
@@ -1786,6 +2228,15 @@ impl Panes {
                 }
                 None => crate::agent::PaneNativeExec::Unavailable,
             };
+            #[cfg(test)]
+            let (native_attempt, test_shell_argv) =
+                match self.test_account_refusal.as_mut().and_then(|f| f(*old)) {
+                    Some((reason, argv)) => (
+                        crate::agent::PaneNativeExec::AccountReadRefused(reason),
+                        Some(argv),
+                    ),
+                    None => (native_attempt, None),
+                };
             let native = match native_restore_action(native_attempt) {
                 NativeRestoreAction::UseNative(n) => {
                     let program = remembered_agent
@@ -1800,28 +2251,40 @@ impl Panes {
                     let notice = format!(
                         "provider pane was not started because its active account could not be read: {reason}; opened a plain shell instead"
                     );
-                    crate::launch_notice::post(worktree, &notice);
                     let (shell, args) = cached_pane_shell_argv_or_default(cfg);
                     let mut argv = vec![shell];
                     argv.extend(args);
+                    #[cfg(test)]
+                    if let Some(test_argv) = test_shell_argv {
+                        argv = test_argv;
+                    }
                     match self.spawn_for_leaf(*old, |panes| {
                         panes.spawn_argv(&argv, cwd.as_deref(), center)
                     }) {
                         Ok(fresh) => {
+                            crate::launch_notice::post(worktree, &notice);
                             map.insert(*old, fresh);
                             continue;
                         }
                         Err(e) => {
                             let line = spawn_failure_line(&e);
-                            tracing::warn!(target: "thegn::startup", "plain shell after account-read refusal failed to spawn: {line}");
-                            continue;
+                            tracing::warn!(target: "thegn::startup", leaf = old, "plain shell after account-read refusal failed to spawn: {line}");
+                            // The batch did not complete: roll back like the
+                            // final PTY branch (THE-2004) so the caller can
+                            // retry the still-unbacked leaves.
+                            self.rollback_materialize(&map, &reattached);
+                            return Err(e);
                         }
                     }
                 }
                 NativeRestoreAction::ProviderFallback => None,
             };
             if let Some((n, program)) = native {
-                let session = tab.pane_sessions.get(old).map(|s| s.session.clone());
+                let session = native_reattach_session(
+                    tab.pane_sessions.get(old),
+                    &n.provider_name,
+                    &n.sandbox_id,
+                );
                 let reattach = session.is_some();
                 match self.spawn_for_leaf(*old, |panes| {
                     panes.spawn_native_shell(n, session, program, center)
@@ -1858,7 +2321,14 @@ impl Panes {
                 .or(spec.cwd.as_deref())
                 .or(cwd.as_deref());
             match self.spawn_for_leaf(*old, |panes| {
-                panes.spawn_argv_env(&spec.argv, spawn_cwd, &spec.env, center)
+                panes.spawn_argv_env_in_with_secret(
+                    &spec.argv,
+                    spawn_cwd,
+                    spawn_cwd,
+                    &spec.env,
+                    spec.secret_env_file.clone(),
+                    center,
+                )
             }) {
                 Ok(fresh) => {
                     // Repaint this leaf's captured scrollback so the restored pane
@@ -1909,15 +2379,15 @@ impl Panes {
                     // (`handlers::close::close_pane`): the kill-on-drop default
                     // terminates and reaps a PTY child off-loop, and kills a
                     // fresh daemon-backed pane's server-side session.
-                    let (detach, kill) = materialize_rollback_plan(&map, &reattached);
-                    for id in detach {
-                        self.detach_pane(id);
-                    }
-                    for id in kill {
-                        self.table.remove(&id);
-                    }
+                    self.rollback_materialize(&map, &reattached);
                     return Err(e);
                 }
+            }
+        }
+        self.active_request_id = batch_request_id;
+        for (old, _) in specs {
+            if !leaves.contains(old) || self.table.contains_key(old) {
+                self.leaf_request_ids.remove(old);
             }
         }
         spawn_phase.finish();
@@ -1962,10 +2432,18 @@ impl Panes {
         let old_focus = tab.focused_pane;
         tab.center
             .remap(&mut |old| map.get(&old).copied().unwrap_or(old));
-        tab.remap_focus_history(&mut |old| map.get(&old).copied());
-        let next = map
-            .get(&old_focus)
-            .copied()
+        // Leaves this batch did not spawn (already live, or skipped) keep
+        // their ids: focus and focus history on them must survive, or a
+        // partial materialize (a split, a retry) yanks focus to the first
+        // leaf and forgets where focus should return on close.
+        let tree: std::collections::HashSet<u32> = tab.center.pane_ids().into_iter().collect();
+        let keep = |old: u32| {
+            map.get(&old)
+                .copied()
+                .or_else(|| tree.contains(&old).then_some(old))
+        };
+        tab.remap_focus_history(&mut |old| keep(old));
+        let next = keep(old_focus)
             .or_else(|| tab.center.pane_ids().first().copied())
             .unwrap_or(0);
         tab.focus_pane(next);
@@ -2153,6 +2631,250 @@ mod tests {
     use crate::layout;
     use crate::session::{GroupKind, Session, WorktreeGroup};
 
+    fn sandbox_spec(backend: thegn_core::sandbox::Backend) -> thegn_core::sandbox::SandboxSpec {
+        thegn_core::sandbox::SandboxSpec {
+            backend,
+            placement: thegn_core::placement::Placement::Local,
+            ..Default::default()
+        }
+    }
+
+    fn pick_terminal_spec(
+        sandbox: &thegn_core::config::SandboxConfig,
+    ) -> Option<thegn_core::sandbox::SandboxSpec> {
+        let backend = thegn_core::sandbox_backend::pick_backend_with_probe(
+            sandbox,
+            &thegn_core::placement::Placement::Local,
+            thegn_core::sandbox_backend::Fallthrough::Chain,
+            |_, candidate| match candidate {
+                thegn_core::sandbox::Backend::Docker
+                | thegn_core::sandbox::Backend::Podman
+                | thegn_core::sandbox::Backend::Bwrap => {
+                    thegn_core::placement::RuntimeProbe::Present
+                }
+                _ => thegn_core::placement::RuntimeProbe::Absent,
+            },
+        )?;
+        Some(sandbox_spec(backend))
+    }
+
+    #[test]
+    fn stopped_oci_runtime_preflight_is_typed_for_docker_and_podman() {
+        for backend in [
+            thegn_core::sandbox::Backend::Docker,
+            thegn_core::sandbox::Backend::Podman,
+        ] {
+            let spec = sandbox_spec(backend);
+            let error = terminal_backend_preflight_with(&spec, |_| {
+                thegn_core::sandbox_backend::LaunchProbe::Unavailable("daemon stopped".into())
+            })
+            .expect_err("a stopped OCI runtime is unavailable");
+            let unavailable = error
+                .downcast_ref::<SelectedRuntimeFailed>()
+                .expect("runtime failure must be typed for retry");
+            assert_eq!(unavailable.backend, backend);
+        }
+    }
+
+    #[test]
+    fn automatic_retry_uses_picker_and_admits_the_fallback() {
+        let mut sandbox = thegn_core::config::SandboxConfig {
+            backend: thegn_core::config::SandboxBackend::Auto,
+            backend_chain: [
+                thegn_core::sandbox::Backend::Docker.label().to_string(),
+                thegn_core::sandbox::Backend::Podman.label().to_string(),
+            ]
+            .to_vec(),
+            ..Default::default()
+        };
+        let selected = resolve_shell_with_retry(&mut sandbox, true, pick_terminal_spec, |spec| {
+            terminal_backend_preflight_with(spec, |spec| {
+                if spec.backend == thegn_core::sandbox::Backend::Docker {
+                    thegn_core::sandbox_backend::LaunchProbe::Unavailable("daemon stopped".into())
+                } else {
+                    thegn_core::sandbox_backend::LaunchProbe::Present
+                }
+            })
+        })
+        .expect("the picker finds the next backend")
+        .expect("the fallback is selected");
+        let prepared = finalize_terminal_shell(selected, false)
+            .expect("the home gate accepts the selected retry");
+        assert_eq!(prepared.spec.backend, thegn_core::sandbox::Backend::Podman);
+        let mut warnings = Vec::new();
+        let admission = admit_terminal(
+            &sandbox,
+            "auto",
+            TerminalOutcome::Wrapped(prepared.isolation),
+            &mut warnings,
+        )
+        .expect("the picker fallback satisfies the configured floor");
+        assert_eq!(admission.class(), prepared.isolation);
+    }
+
+    #[test]
+    fn denied_namespace_preflight_is_typed_for_bwrap() {
+        let spec = thegn_core::sandbox::SandboxSpec {
+            network: thegn_core::config::Network::None,
+            ..sandbox_spec(thegn_core::sandbox::Backend::Bwrap)
+        };
+        let error = terminal_backend_preflight_with(&spec, |spec| {
+            assert_eq!(spec.network, thegn_core::config::Network::None);
+            thegn_core::sandbox_backend::LaunchProbe::Unavailable("network namespace denied".into())
+        })
+        .expect_err("denied namespaces make bwrap unavailable");
+        let unavailable = error
+            .downcast_ref::<SelectedRuntimeFailed>()
+            .expect("namespace failure must be typed for retry");
+        assert_eq!(unavailable.backend, thegn_core::sandbox::Backend::Bwrap);
+        assert!(unavailable.reason.contains("namespace"));
+    }
+
+    #[test]
+    fn indeterminate_preflight_error_does_not_trigger_retry() {
+        let spec = sandbox_spec(thegn_core::sandbox::Backend::Docker);
+        let error = terminal_backend_preflight_with(&spec, |_| {
+            thegn_core::sandbox_backend::LaunchProbe::Indeterminate("probe timed out".into())
+        })
+        .expect_err("an indeterminate probe must stop launch preparation");
+        assert!(error.downcast_ref::<SelectedRuntimeFailed>().is_none());
+        assert!(error.to_string().contains("indeterminate"));
+    }
+
+    #[test]
+    fn explicit_backend_preflight_does_not_retry() {
+        let mut sandbox = thegn_core::config::SandboxConfig {
+            backend: thegn_core::config::SandboxBackend::Docker,
+            backend_chain: [
+                thegn_core::sandbox::Backend::Docker.label().to_string(),
+                thegn_core::sandbox::Backend::Bwrap.label().to_string(),
+            ]
+            .to_vec(),
+            ..Default::default()
+        };
+        let mut resolves = 0;
+        let error = resolve_shell_with_retry(
+            &mut sandbox,
+            false,
+            |sandbox| {
+                resolves += 1;
+                pick_terminal_spec(sandbox)
+            },
+            |spec| {
+                terminal_backend_preflight_with(spec, |_| {
+                    thegn_core::sandbox_backend::LaunchProbe::Unavailable("runtime stopped".into())
+                })
+            },
+        )
+        .expect_err("explicit backend failure must surface");
+        assert!(error.downcast_ref::<SelectedRuntimeFailed>().is_some());
+        assert_eq!(resolves, 1);
+        assert_eq!(sandbox.backend_chain, ["docker", "bwrap"]);
+    }
+
+    #[test]
+    fn automatic_retry_does_not_retry_an_untyped_preflight_error() {
+        let mut sandbox = thegn_core::config::SandboxConfig {
+            backend: thegn_core::config::SandboxBackend::Auto,
+            backend_chain: [
+                thegn_core::sandbox::Backend::Docker.label().to_string(),
+                thegn_core::sandbox::Backend::Bwrap.label().to_string(),
+            ]
+            .to_vec(),
+            ..Default::default()
+        };
+        let mut resolves = 0;
+        let error = resolve_shell_with_retry(
+            &mut sandbox,
+            true,
+            |sandbox| {
+                resolves += 1;
+                pick_terminal_spec(sandbox)
+            },
+            |_| Err(anyhow::anyhow!("exec path failed while runtime is healthy")),
+        )
+        .expect_err("an unrelated preflight error must surface");
+        assert!(error.downcast_ref::<SelectedRuntimeFailed>().is_none());
+        assert_eq!(resolves, 1);
+    }
+
+    #[test]
+    fn automatic_retry_exhaustion_stops_after_one_fallback() {
+        let mut sandbox = thegn_core::config::SandboxConfig {
+            backend: thegn_core::config::SandboxBackend::Auto,
+            backend_chain: [
+                thegn_core::sandbox::Backend::Docker.label().to_string(),
+                thegn_core::sandbox::Backend::Podman.label().to_string(),
+                "host".into(),
+            ]
+            .to_vec(),
+            ..Default::default()
+        };
+        let mut resolves = 0;
+        let error = resolve_shell_with_retry(
+            &mut sandbox,
+            true,
+            |sandbox| {
+                resolves += 1;
+                pick_terminal_spec(sandbox)
+            },
+            |spec| {
+                terminal_backend_preflight_with(spec, |_| {
+                    thegn_core::sandbox_backend::LaunchProbe::Unavailable("runtime stopped".into())
+                })
+            },
+        )
+        .expect_err("the single retry also failed");
+        let unavailable = error
+            .downcast_ref::<SelectedRuntimeFailed>()
+            .expect("exhaustion preserves typed failure");
+        assert_eq!(unavailable.backend, thegn_core::sandbox::Backend::Podman);
+        assert_eq!(resolves, 2);
+        assert_eq!(
+            sandbox.backend_chain,
+            [thegn_core::sandbox::Backend::Podman.label(), "host"]
+        );
+    }
+
+    #[test]
+    fn automatic_weaker_fallback_still_obeys_the_isolation_floor() {
+        let mut sandbox = thegn_core::config::SandboxConfig {
+            backend: thegn_core::config::SandboxBackend::Auto,
+            backend_chain: [
+                thegn_core::sandbox::Backend::Docker.label().to_string(),
+                thegn_core::sandbox::Backend::Bwrap.label().to_string(),
+            ]
+            .to_vec(),
+            isolation_floor: Some(thegn_core::config::IsolationFloor::GuestKernel),
+            on_floor_miss: thegn_core::config::OnFloorMiss::Fail,
+            ..Default::default()
+        };
+        let selected = resolve_shell_with_retry(&mut sandbox, true, pick_terminal_spec, |spec| {
+            terminal_backend_preflight_with(spec, |spec| {
+                if spec.backend == thegn_core::sandbox::Backend::Docker {
+                    thegn_core::sandbox_backend::LaunchProbe::Unavailable("runtime stopped".into())
+                } else {
+                    thegn_core::sandbox_backend::LaunchProbe::Present
+                }
+            })
+        })
+        .expect("the fallback is available")
+        .expect("fallback is selected");
+        let selected = finalize_terminal_shell(selected, false)
+            .expect("the home gate still runs on the retry");
+        assert_eq!(selected.spec.backend, thegn_core::sandbox::Backend::Bwrap);
+        let mut warnings = Vec::new();
+        assert!(
+            admit_terminal(
+                &sandbox,
+                "auto",
+                TerminalOutcome::Wrapped(selected.isolation),
+                &mut warnings,
+            )
+            .is_err()
+        );
+    }
+
     #[test]
     fn local_terminal_nix_daemon_auto_default_is_nixos_only_and_explicit_values_win() {
         fn spec(backend: thegn_core::sandbox::Backend) -> thegn_core::sandbox::SandboxSpec {
@@ -2336,6 +3058,22 @@ mod tests {
         assert!(panes.pane_age(7).is_none());
         panes.note_editor_file(8, "/repo/src/other.rs".into());
         assert!(panes.editor_files.is_empty());
+    }
+
+    #[test]
+    fn forgetting_pane_before_first_output_clears_launch_timestamp() {
+        let (tx, _rx) = tokio_mpsc::channel::<PaneEvent>(16);
+        let mut panes = Panes::new(tx);
+        panes.insert_test_pane(7);
+        panes.launch_started_at.insert(7, std::time::Instant::now());
+
+        panes.table.remove(&7);
+        panes.forget_pane_metadata(7);
+
+        assert!(
+            !panes.launch_started_at.contains_key(&7),
+            "reaping a pane before its first output must clear its timing entry"
+        );
     }
 
     #[test]
@@ -2603,10 +3341,12 @@ mod tests {
             argv: vec!["/bin/sh".into()],
             cwd: None,
             env: Vec::new(),
+            secret_env_file: None,
             backend: "host".into(),
             warnings: Vec::new(),
             degraded: false,
             remote: false,
+            provider_sandbox: false,
         };
         let chrome = layout::compute(160, 40, true, true);
 
@@ -2639,10 +3379,12 @@ mod tests {
             argv: argv.iter().map(|a| (*a).to_string()).collect(),
             cwd: None,
             env,
+            secret_env_file: None,
             backend: "host".into(),
             warnings: Vec::new(),
             degraded: false,
             remote: false,
+            provider_sandbox: false,
         }
     }
 
@@ -2700,11 +3442,119 @@ mod tests {
             0,
             "the first leaf's pane is rolled back after a partial batch"
         );
+        // Its spawn bookkeeping goes with it: a stale spawn time would make
+        // the crash debounce age a pane that no longer exists.
+        assert!(
+            panes.pane_age(first).is_none(),
+            "a rolled-back pane keeps no spawn time"
+        );
+        assert!(panes.launch_started_at.is_empty());
         // Dropping it starts the detached terminate-and-reap; every in-flight
         // reaper settling proves the first leaf's child was reaped, not leaked.
         assert!(
             crate::pane_pty::drain_detached_reapers(std::time::Duration::from_secs(5)),
             "the rolled-back pane's child must be terminated and reaped"
+        );
+    }
+
+    #[test]
+    fn native_reattach_only_uses_a_session_from_the_same_provider_and_sandbox() {
+        let session = |provider: &str, id: &str| crate::session::ProviderSession {
+            provider: provider.into(),
+            id: id.into(),
+            session: "sess-1".into(),
+        };
+        assert_eq!(
+            native_reattach_session(Some(&session("sprites", "sb-1")), "sprites", "sb-1"),
+            Some("sess-1".to_string())
+        );
+        assert_eq!(
+            native_reattach_session(Some(&session("Sprites", "sb-1")), "sprites", "sb-1"),
+            Some("sess-1".to_string()),
+            "provider identity matches the factory's case-insensitive normalization"
+        );
+        assert_eq!(
+            native_reattach_session(Some(&session("daemon", "sb-1")), "sprites", "sb-1"),
+            None,
+            "a pane-daemon session is not a provider exec session"
+        );
+        assert_eq!(
+            native_reattach_session(Some(&session("sprites", "sb-old")), "sprites", "sb-1"),
+            None,
+            "a session from a replaced sandbox cannot be reattached"
+        );
+        assert_eq!(native_reattach_session(None, "sprites", "sb-1"), None);
+    }
+
+    #[test]
+    fn closing_a_pane_before_first_output_forgets_its_launch_stamp() {
+        let (tx, _rx) = tokio_mpsc::channel::<PaneEvent>(16);
+        let mut panes = Panes::new(tx);
+        panes.insert_test_pane(7);
+        panes.launch_started_at.insert(7, std::time::Instant::now());
+        panes.table.remove(&7);
+        panes.forget_pane_metadata(7);
+        assert!(
+            panes.launch_started_at.is_empty(),
+            "an explicit close must not leak the readiness stamp"
+        );
+    }
+
+    #[test]
+    fn detaching_a_pane_forgets_its_spawn_metadata() {
+        let (tx, _rx) = tokio_mpsc::channel::<PaneEvent>(16);
+        let mut panes = Panes::new(tx);
+        panes.insert_test_pane(7);
+        panes.spawn_times.insert(7, std::time::Instant::now());
+        panes.launch_started_at.insert(7, std::time::Instant::now());
+
+        panes.detach_pane(7);
+
+        assert!(!panes.table.contains_key(&7));
+        assert!(panes.pane_age(7).is_none());
+        assert!(!panes.launch_started_at.contains_key(&7));
+    }
+
+    #[test]
+    fn partial_materialize_keeps_focus_and_history_on_live_leaves() {
+        // The middle leaf is missing; the first and last leaves are already
+        // live. Materialization must preserve the previously focused live leaf
+        // in history so closing the current focus returns to it.
+        let _state = crate::testenv::IsolatedState::new();
+        let mut session = one_tab_session();
+        let path = session.worktrees[0].path.clone();
+        let tab = &mut session.worktrees[0].tabs[0];
+        let first = tab.center.pane_ids()[0];
+        let second = first + 1000;
+        let third = first + 2000;
+        assert!(tab.center.split(first, crate::center::Dir::Row, second));
+        assert!(tab.center.split(second, crate::center::Dir::Row, third));
+        tab.focus_history.clear();
+        tab.focus_pane(third);
+        tab.focus_pane(first);
+        let (tx, _rx) = tokio_mpsc::channel::<PaneEvent>(1024);
+        let mut panes = Panes::new(tx);
+        panes.insert_test_pane(first);
+        panes.insert_test_pane(third);
+        let cfg = thegn_core::config::Config::default();
+        let specs = [(second, host_spec(&["/bin/sh"], Vec::new()))];
+        let chrome = layout::compute(160, 40, true, true);
+
+        panes
+            .materialize_with_specs(&cfg, tab, &path, &specs, chrome.center, &[], None)
+            .expect("materialize the missing leaf");
+
+        assert!(panes.table.contains_key(&second));
+        assert_eq!(tab.focused_pane, first, "focus stays on the live leaf");
+
+        assert!(
+            tab.remove_pane_and_refocus(first),
+            "close focused first leaf"
+        );
+        assert_eq!(tab.focused_pane, third, "focus returns to prior live leaf");
+        assert_ne!(
+            tab.focused_pane, first,
+            "return target is not first tree leaf"
         );
     }
 
@@ -2735,6 +3585,208 @@ mod tests {
     }
 
     #[test]
+    fn materialize_account_refusal_shell_failure_mid_batch_rolls_back_and_errs() {
+        // THE-3479: leaf 0 opens a real shell; leaf 1's provider account read
+        // is refused and the plain shell that replaces it cannot exec. The
+        // batch must fail like the final PTY branch does (THE-2004): Err, the
+        // first leaf's pane rolled back, tree and focus untouched. Before the
+        // fix the failure was logged and skipped, so the batch returned Ok
+        // with leaf 1 still unbacked and leaf 0's pane live.
+        let _state = crate::testenv::IsolatedState::new();
+        let mut session = one_tab_session();
+        let path = session.worktrees[0].path.clone();
+        let tab = &mut session.worktrees[0].tabs[0];
+        let first = tab.center.pane_ids()[0];
+        let second = first + 1000;
+        assert!(tab.center.split(first, crate::center::Dir::Row, second));
+        tab.focused_pane = first;
+        let (tx, _rx) = tokio_mpsc::channel::<PaneEvent>(1024);
+        let mut panes = Panes::new(tx);
+        let refusal_ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let refusal_ran_in_hook = std::sync::Arc::clone(&refusal_ran);
+        panes.set_test_account_refusal(move |leaf| {
+            if leaf == second {
+                refusal_ran_in_hook.store(true, std::sync::atomic::Ordering::SeqCst);
+                Some((
+                    "account store unreadable".to_string(),
+                    vec!["/nonexistent/thegn-missing-shell".to_string()],
+                ))
+            } else {
+                None
+            }
+        });
+        let cfg = thegn_core::config::Config::default();
+        let specs = [
+            (first, host_spec(&["/bin/sh"], Vec::new())),
+            (second, host_spec(&["/bin/sh"], Vec::new())),
+        ];
+        let chrome = layout::compute(160, 40, true, true);
+
+        let err = panes
+            .materialize_with_specs(&cfg, tab, &path, &specs, chrome.center, &[], None)
+            .expect_err("a plain-shell spawn failure mid-batch must surface as Err");
+
+        assert!(
+            refusal_ran.load(std::sync::atomic::Ordering::SeqCst),
+            "materialization must reach the second leaf's refusal hook"
+        );
+        assert_eq!(
+            err.to_string(),
+            "spawn child",
+            "the forced shell exec failed"
+        );
+
+        assert_eq!(tab.center.pane_ids(), vec![first, second]);
+        assert_eq!(tab.focused_pane, first, "focus is not remapped");
+        assert!(
+            panes.table.is_empty(),
+            "the first leaf's pane is rolled back after a partial batch"
+        );
+        assert!(
+            crate::pane_pty::drain_detached_reapers(std::time::Duration::from_secs(5)),
+            "the rolled-back pane's child must be terminated and reaped"
+        );
+    }
+
+    /// A one-leaf tab whose leaf has a persisted daemon session, with a
+    /// daemon route whose attach effect is a test stand-in.
+    fn daemon_reattach_fixture() -> (Session, Panes, u32) {
+        let mut session = one_tab_session();
+        let tab = &mut session.worktrees[0].tabs[0];
+        let leaf = tab.center.pane_ids()[0];
+        tab.pane_sessions.insert(
+            leaf,
+            crate::session::ProviderSession {
+                provider: "daemon".into(),
+                id: "local".into(),
+                session: "warm-1".into(),
+            },
+        );
+        let (tx, _rx) = tokio_mpsc::channel::<PaneEvent>(1024);
+        let mut panes = Panes::new(tx);
+        let mut daemon_cfg = thegn_core::config::Config::default().daemon;
+        daemon_cfg.enabled = true;
+        panes.set_daemon_config(daemon_cfg);
+        panes.set_test_daemon_spawn(|panes, session| {
+            let session = session.ok_or_else(|| anyhow::anyhow!("attach target missing"))?;
+            Ok(panes.insert_test_daemon_pane(session.to_string()))
+        });
+        (session, panes, leaf)
+    }
+
+    #[test]
+    fn daemon_reattach_is_refused_while_the_worktree_is_being_removed() {
+        // THE-3479 / THE-728: the warm-reattach's fallback spec can open a
+        // fresh shell, so it must take cleanup admission like every other
+        // pane open. Before the fix the daemon branch skipped admission and
+        // reattached into a worktree whose destroy held the lock.
+        let _state = crate::testenv::IsolatedState::new();
+        let worktree = tempfile::tempdir().unwrap();
+        let path = worktree.path().to_str().unwrap().to_string();
+        let (mut session, mut panes, leaf) = daemon_reattach_fixture();
+        let _destroy =
+            crate::worktree_admission::DestroyLock::try_acquire(&[worktree.path()]).unwrap();
+        let cfg = thegn_core::config::Config::default();
+        let specs = [(leaf, host_spec(&["/bin/sh"], Vec::new()))];
+        let chrome = layout::compute(160, 40, true, true);
+
+        let err = panes
+            .materialize_with_specs(
+                &cfg,
+                &mut session.worktrees[0].tabs[0],
+                &path,
+                &specs,
+                chrome.center,
+                &[],
+                None,
+            )
+            .expect_err("no pane may open in a worktree being removed");
+
+        assert_eq!(err.to_string(), crate::worktree_admission::REMOVING_MESSAGE);
+        assert!(
+            panes.test_daemon_spawn_log.is_empty(),
+            "the daemon attach must not be attempted"
+        );
+        assert!(panes.table.is_empty(), "no pane was opened");
+    }
+
+    #[test]
+    fn daemon_reattach_checks_admission_for_an_already_absent_worktree() {
+        // THE-3479 / THE-728: removal may unlink the directory before it
+        // releases the destroy lock. Admission must still key on the known
+        // worktree root when the fallback cwd has moved to HOME.
+        let _state = crate::testenv::IsolatedState::new();
+        let worktree = tempfile::tempdir().unwrap();
+        let path = worktree.path().to_path_buf();
+        let _destroy = crate::worktree_admission::DestroyLock::try_acquire(&[&path]).unwrap();
+        std::fs::remove_dir_all(&path).unwrap();
+        let (mut session, mut panes, leaf) = daemon_reattach_fixture();
+        let cfg = thegn_core::config::Config::default();
+        let specs = [(leaf, host_spec(&["/bin/sh"], Vec::new()))];
+        let chrome = layout::compute(160, 40, true, true);
+
+        let err = panes
+            .materialize_with_specs(
+                &cfg,
+                &mut session.worktrees[0].tabs[0],
+                path.to_str().unwrap(),
+                &specs,
+                chrome.center,
+                &[],
+                None,
+            )
+            .expect_err("a stale tab must not attach while removal still holds its lock");
+
+        assert_eq!(err.to_string(), crate::worktree_admission::REMOVING_MESSAGE);
+        assert!(panes.test_daemon_spawn_log.is_empty());
+        assert!(panes.table.is_empty());
+    }
+
+    #[test]
+    fn daemon_reattach_scrubs_git_wrapper_and_git_env_from_the_fallback_spec() {
+        // THE-3479: the attach's fallback spec reaches the daemon with the
+        // same Git scrub `spawn_argv_env_in` applies. Before the fix the
+        // `env -u GIT_* --` wrapper and GIT_* variables rode through as-is.
+        let _state = crate::testenv::IsolatedState::new();
+        let worktree = tempfile::tempdir().unwrap();
+        let path = worktree.path().to_str().unwrap().to_string();
+        let (mut session, mut panes, leaf) = daemon_reattach_fixture();
+        let cfg = thegn_core::config::Config::default();
+        let specs = [(
+            leaf,
+            host_spec(
+                &["env", "-u", "GIT_DIR", "--", "/bin/sh"],
+                vec![
+                    ("GIT_DIR".into(), "/wrong/repository".into()),
+                    ("SAFE_VALUE".into(), "kept".into()),
+                ],
+            ),
+        )];
+        let chrome = layout::compute(160, 40, true, true);
+
+        panes
+            .materialize_with_specs(
+                &cfg,
+                &mut session.worktrees[0].tabs[0],
+                &path,
+                &specs,
+                chrome.center,
+                &[],
+                None,
+            )
+            .expect("the warm reattach succeeds");
+
+        assert_eq!(
+            panes.test_daemon_spawn_log,
+            vec![(
+                vec!["/bin/sh".to_string()],
+                vec![("SAFE_VALUE".to_string(), "kept".to_string())],
+            )]
+        );
+        assert_eq!(panes.table.len(), 1);
+    }
+
+    #[test]
     fn prewarm_targets_returns_clamped_neighbors_excluding_active() {
         // Middle of a list: both neighbors.
         assert_eq!(prewarm_targets(2, 5, 1), vec![1, 3]);
@@ -2753,8 +3805,11 @@ mod tests {
 
     #[test]
     fn relayout_skips_panes_hidden_behind_a_fullscreen_panel() {
-        // Spawned panes read SHELL; pin it to one that exists, restored on drop.
-        let _env = crate::testenv::EnvVarGuard::set(&[("SHELL", "/bin/sh")]);
+        // Spawned panes read SHELL; pin it to one that exists, restored on
+        // drop. Materialize reaches the state DB, so isolate it from the real
+        // state root too (the THE-744 guard panics on a real-path test write).
+        // One guard: `EnvVarGuard` and `IsolatedState` share `ENV_LOCK`.
+        let _state = crate::testenv::IsolatedState::with_env(&[("SHELL", "/bin/sh")]);
         let mut session = one_tab_session();
         let chrome = layout::compute(160, 40, true, true);
         let (tx, _rx) = tokio_mpsc::channel::<PaneEvent>(1024);
@@ -2846,8 +3901,11 @@ mod tests {
     #[test]
     fn toggle_drawer_spawns_and_closes_drawer_pane() {
         // The test spawns a drawer, which reads SHELL. Pin it to one that
-        // exists, under the env guard so it's restored on drop.
-        let _env = crate::testenv::EnvVarGuard::set(&[("SHELL", "/bin/sh")]);
+        // exists, restored on drop. Materialize reaches the state DB, so
+        // isolate it from the real state root too (the THE-744 guard panics
+        // on a real-path test write). One guard: `EnvVarGuard` and
+        // `IsolatedState` share `ENV_LOCK`.
+        let _state = crate::testenv::IsolatedState::with_env(&[("SHELL", "/bin/sh")]);
         let mut session = one_tab_session();
         let chrome = layout::compute(160, 40, true, true);
 
@@ -3083,7 +4141,11 @@ mod tests {
     fn tool_drawer_argv_runs_configured_command_inside_shell() {
         let argv = tool_drawer_argv("${EDITOR:-vi} .");
         assert_eq!(argv[1], "-lc");
-        assert_eq!(argv[2], "exec ${EDITOR:-vi} .");
+        // A parameter expansion as the command word is not provably a simple
+        // external command, so it keeps the shell rather than `exec`.
+        assert_eq!(argv[2], "${EDITOR:-vi} .");
+        let argv = tool_drawer_argv("lazygit");
+        assert_eq!(argv[2], "exec lazygit");
     }
 
     #[test]
@@ -3128,6 +4190,19 @@ mod tests {
         let line = spawn_failure_line(&err);
         assert!(!line.contains("ghp_secret"));
         assert!(line.contains("spawn child"));
+    }
+
+    #[test]
+    fn spawn_failure_line_redacts_embedded_command_line_and_keeps_os_cause() {
+        let err = anyhow::anyhow!(
+            "CreateProcessW `\"C:\\tools\\watcher.exe\" --token positional-secret in cwd failed: injected` in cwd `C:\\work` failed: The system cannot find the file specified (os error 2)"
+        );
+        let line = spawn_failure_line(&err);
+        assert!(line.contains("The system cannot find the file specified"));
+        assert!(line.contains("os error 2"));
+        assert!(line.contains("command line redacted"));
+        assert!(!line.contains("positional-secret"));
+        assert!(!line.contains("watcher.exe"));
     }
 
     #[test]
@@ -3482,6 +4557,34 @@ mod tests {
     }
 
     #[test]
+    fn terminal_requested_backend_uses_effective_policy_for_fallback_admission() {
+        for (enabled, global_backend) in [
+            (false, thegn_core::config::SandboxBackend::Bwrap),
+            (true, thegn_core::config::SandboxBackend::None),
+        ] {
+            let mut cfg = thegn_core::config::Config::default();
+            cfg.sandbox.enabled = enabled;
+            cfg.sandbox.backend = global_backend;
+            cfg.sandbox.profile = thegn_core::config::SandboxProfile::Hardened;
+            let error = terminal_launch_spec_for_group(
+                &cfg,
+                "",
+                "definitely-not-a-backend",
+                "terminal-effective-policy",
+            )
+            .expect_err("requested sandbox must not fall back to host under implicit floor");
+            assert!(error.downcast_ref::<crate::agent::SandboxHalt>().is_some());
+        }
+
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.sandbox.enabled = false;
+        cfg.sandbox.backend = thegn_core::config::SandboxBackend::None;
+        let deliberate_host = terminal_launch_spec_for_group(&cfg, "", "host", "terminal-host")
+            .expect("explicit host selection remains available");
+        assert_eq!(deliberate_host.backend, "host");
+    }
+
+    #[test]
     fn terminal_unknown_backend_with_degrade_floor_is_labelled_degraded() {
         let mut cfg = thegn_core::config::Config::default();
         // Host-fallback semantics need a non-sealed profile (name it explicitly).
@@ -3647,6 +4750,7 @@ mod tests {
     fn wrapped_terminal_carries_dns_only_note_without_degrading() {
         let wrapped = WrappedShell {
             argv: vec!["bwrap".into()],
+            secret_env_file: None,
             isolation: thegn_core::capabilities::IsolationClass::SharedKernel,
             network_note: Some("network_allow/network_block are advisory".into()),
         };
@@ -3676,6 +4780,7 @@ mod tests {
 
         let no_note_wrapped = WrappedShell {
             argv: vec!["bwrap".into()],
+            secret_env_file: None,
             isolation: thegn_core::capabilities::IsolationClass::SharedKernel,
             network_note: None,
         };

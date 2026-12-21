@@ -2,6 +2,23 @@
 
 ## MODIFIED Requirements
 
+### Requirement: Apple containers are recreated when policy identity is unverifiable
+
+Thegn SHALL NOT reuse or automatically remove a running Apple sandbox
+container for a later launch, because Apple's runtime does not expose verified
+owner and policy identity. It SHALL refuse that launch and leave the existing
+container and workspace data untouched. The create path MAY verify mounts on a
+fresh container.
+
+#### Scenario: Apple policy changes between launches
+
+- **WHEN** a later Apple launch has unchanged mounts but a changed static
+  control, such as its memory limit
+- **THEN** launch is refused, and the prior container and workspace data are
+  left untouched
+
+## MODIFIED Requirements
+
 ### Requirement: Per-worktree tunnel via a sidecar leaves the host untouched
 
 A worktree MAY attach to its own overlay network through a per-worktree sidecar container whose network namespace the worktree joins (`--network container:<sidecar>`); thegn MUST NOT embed a tunnel datapath, and the host's networking (including any host `tailscaled`) MUST remain unchanged.
@@ -52,6 +69,11 @@ resolution continues with the clamped sandbox. The named-env `[env.<name>]
 sandbox` overlay is globally defined (trusted) and applies unclamped on top of
 the clamped repo base.
 
+An uncomparable configured trusted CPU or memory ceiling SHALL be retained,
+and the repo request SHALL be denied. Granted repo CPU and memory limits SHALL
+be normalized into values the selected backend can enforce. Approved repo
+ports SHALL accumulate onto the trusted port list.
+
 #### Scenario: A repo cannot disable the sandbox or choose a backend
 
 - **WHEN** a repo overlay sets `enabled = false` or `backend = "host"`
@@ -75,6 +97,25 @@ the clamped repo base.
 
 - **WHEN** a repo overlay sets `network_allow = []`
 - **THEN** the effective policy lowers to `network = none`
+
+#### Scenario: An uncomparable trusted resource ceiling is retained
+
+- **WHEN** the trusted CPU ceiling is `2e0` and the repo requests `8`, or the
+  trusted memory ceiling is `4gb` and the repo requests `8g`
+- **THEN** the trusted value remains effective and each repo request is denied
+
+#### Scenario: A granted resource limit reaches systemd
+
+- **WHEN** the trusted limits are CPU `2` and memory `4g`, and the repo requests
+  CPU `500m` and memory `32b`
+- **THEN** the granted limits are normalized to `0.5` cores and `32` bytes,
+  and the systemd backend emits `CPUQuota=50%` and `MemoryMax=32`
+
+#### Scenario: An approved repo port preserves trusted ports
+
+- **WHEN** trusted ports are `9000:9000` and `9100:9100`, and the repo requests
+  and receives approval for `3000:3000`
+- **THEN** all three ports are effective
 
 ### Requirement: A backend whose runtime was never verified says so
 

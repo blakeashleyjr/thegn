@@ -1,6 +1,8 @@
 # Reviewed package-name baseline for Cargo.lock. Update only after reviewing new dependency names.
 # 2026-12-09 DEPS-LATEST refresh: newly resolved names from the approved latest
 # releases (tonic-prost split, psm/stacker unwind support, and transitive crates).
+# 2026-12-18 fint-12: THE-3133 dev-dependency iroh `test-utils` (tests only; its
+# insecure test TLS verifier is cfg(test)) resolves rcgen/x509/ACME helper crates.
 addr2line
 adler2
 aead
@@ -290,11 +292,6 @@ gloo-timers
 granit-parser
 grep-matcher
 grep-searcher
-gtui-app
-gtui-core
-gtui-embed
-gtui-query
-gtui-render
 h2
 half
 hash32
@@ -673,6 +670,7 @@ termios
 termwiz
 tg-kit
 thegn-cas
+thegn-client
 thegn-core
 thegn-guest-proto
 thegn-host
@@ -684,9 +682,13 @@ thegn-metrics
 thegn-plugin-sdk
 thegn-plugin-ui
 thegn-proc
+# thegn-proto is an internal leaf crate using existing dependencies.
+thegn-proto
 thegn-proxy
 thegn-sandbox-proto
 thegn-svc
+thegn-term
+thegn-ui-core
 thegn-voice
 thiserror
 thiserror-impl
@@ -847,3 +849,20 @@ zune-jpeg
 zvariant
 zvariant_derive
 zvariant_utils
+# fint-12 THE-3133 iroh test-utils names:
+asn1-rs
+asn1-rs-derive
+asn1-rs-impl
+der-parser
+oid-registry
+pem
+rcgen
+reloadable-core
+reloadable-state
+rusticata-macros
+rustls-cert-file-reader
+rustls-cert-read
+rustls-cert-reloadable-resolver
+tokio-rustls-acme
+x509-parser
+yasna

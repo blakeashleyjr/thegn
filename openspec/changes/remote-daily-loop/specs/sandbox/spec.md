@@ -13,20 +13,31 @@ the sprite.
 
 #### Scenario: Foreign record
 
-- **WHEN** the sprite already has a record under another controller
-- **THEN** adopt refuses and writes nothing
+- **WHEN** the sprite already has a record under another controller, account or provider
+- **THEN** adopt refuses before typed confirmation and writes nothing
 
 ### Requirement: Opt-in reaper
 
 With `lifetime_reap = true` and `max_lifetime_secs > 0`, a running client SHALL
 destroy only recorded sprites older than the lifetime whose API status is not
 `running`, after a complete listing. It MUST NOT create, resume or exec, and
-MUST do no I/O when no env opts in.
+MUST do no I/O when no env opts in. If an environment's provider or ownership
+scope cannot be resolved and that environment lacks a valid opt-in, the reaper
+MUST veto lifetime destroys for every resolved account because the unknown
+environment could share any account. A valid opt-in from an unresolved
+environment MUST NOT change a resolved account's lifetime ceiling. After a
+complete listing, stale ledger records MAY still be removed while lifetime
+destroys are vetoed.
 
 #### Scenario: Partial listing
 
 - **WHEN** the org listing is partial or unknown
 - **THEN** nothing is deleted
+
+#### Scenario: A sibling environment cannot be resolved
+
+- **WHEN** any Sprites environment has no buildable provider or ownership scope
+- **THEN** the lifetime reaper skips lifetime destruction for every account in that pass
 
 ### Requirement: Land local then release
 
@@ -38,6 +49,13 @@ warning after "landed", not an error.
 
 - **WHEN** the pull is diverged or dirty
 - **THEN** land refuses and names the kept ref
+
+#### Scenario: Successful land preserves or releases the bound allocation
+
+- **WHEN** a provider worktree lands after its sandbox commits are pulled home
+- **THEN** the default path reports the named sandbox as kept and retains its provider location; `--release-sandbox` reports the named sandbox released and clears only that worktree's registry location after a complete inventory proves it gone or destruction is confirmed
+- **AND** if release is refused or unconfirmed, land reports the sandbox as kept and retains its provider location
+- **AND** if a proved warm-pool recycle succeeds, land reports the sandbox returned to the pool and clears only that worktree's registry location without destroying the recycled sandbox
 
 ### Requirement: Pull single-flight
 

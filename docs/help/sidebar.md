@@ -10,11 +10,13 @@ actions:
     move-item-up,
     move-item-down,
     move-worktree-to-folder,
+    close-worktree,
     toggle-region,
     sidebar-narrower,
     sidebar-wider,
     open-info,
     mark-unread,
+    explain-config,
   ]
 ---
 
@@ -25,7 +27,9 @@ terminals. `Alt-s` (or `Ctrl-←` from the leftmost pane) focuses it;
 `Ctrl-Alt-s` cycles it through three states: **full → rail → hidden**. The
 rail is a slim strip that keeps each row's activity dot and initial visible
 while reclaiming the columns; press `Alt-s` to grow it back into the full
-tree. `q` or `Esc` returns to the terminal.
+tree. `q` or `Esc` returns to the terminal. In the Info screen, press `c` to
+explain a configuration key for that project or worktree. The command palette
+also finds **Explain configuration key…**.
 
 Workspace headers show the workspace's zone after its name (`zone work`).
 `zone ?` means the zone catalog could not be read; a trailing `!` (amber)
@@ -59,6 +63,10 @@ deliberately quieter: plain text, a faint `▪`, and the filed count grayed —
 a drawer inside the repo, not a repo itself. Worktree and terminal rows are
 the body of the tree.
 
+Terminals are grouped by connection target under **TERMINALS**. A collapsed
+host group hides its terminal rows until a `/` filter matches one, which
+reveals the matching row and its group.
+
 Each project's block — its header, its worktrees and its folders — shares one
 background tint, and consecutive projects alternate between two, so two open
 repos never run together. The header band stays the darkest row either way, so
@@ -67,6 +75,21 @@ the alternation off for one uniform tint. This used to be a blank separator row
 above each header, which cost a screen row per repo; the tint says the same
 thing for nothing, so unlike the gap it also applies in the rail and while a `/`
 filter is active.
+
+Worktree names are bold by default when an unread agent has finished its turn
+or is waiting for your input. Gate and merge-queue states keep their own status
+indicators without bolding the name. Set `[sidebar] emphasize = "attention"`
+for the previous blocked/failed emphasis, `activity` for any unread work, or
+`off` to disable name emphasis. The selected row shows a short reason beside
+the name when it is bold.
+
+`[sidebar] inactive_workspaces = "main"` keeps inactive workspace blocks
+compact: each shows its header and `home` worktree, plus a `+N` count for the
+hidden worktrees. The header keeps the most urgent hidden activity marker.
+Enter or click the header to expand it for the current active workspace; it
+folds again when you switch away. The default, `"all"`, shows every row.
+This option applies to the grouped workspace tree; flat layout has no workspace
+headers to fold.
 
 When a project has active merge-queue entries, its full-mode header shows a
 compact token immediately before the warm-pool token: the count followed by a
@@ -78,15 +101,24 @@ mode.
 
 A local worktree removed outside the running TUI stays visible with a dim
 `folder gone` badge when its checkout is absent and Git no longer lists it. A
-leftover directory without a `.git` checkout marker is also marked gone. The row
-appears after the other worktrees in its repo so its stale registry entry is
-easy to identify. Remote worktrees are not judged by a local path check.
+leftover directory without a `.git` checkout marker is also marked gone, even
+if Git still lists the stale registration. If a filesystem or Git check fails,
+the row is kept. The row appears after the other worktrees in its repo so its
+stale registry entry is easy to identify. Remote worktrees are not judged by a
+local path check.
+Press `x` on a `folder gone` row to forget its registry entry. From the project
+menu, **Forget all gone worktrees** clears every such local row in that repo;
+both actions leave files and branches alone.
 
 ## Navigate
 
+The command palette finds **Move worktree to folder** with `wt folder` and
+**Remove worktree** with `wt rm`. Both actions use the selected worktree; the
+remove action keeps the existing close/delete confirmation choices.
+
 - `↑↓` / `j` `k` — move; `↵` opens the row (or folds a header; on the
   empty TERMINALS hint it creates a terminal)
-- `PgUp` `PgDn` — move by ten rows; `Home` `End` — first / last row
+- `PgUp` `PgDn` — move by one screen of rows; `Home` `End` — first / last row
 - `←` / `h` — fold a header (from a row inside one: jump to the header);
   `→` / `l` — unfold
 - `/` — filter the tree (`↵` applies it; the next `Esc` or `q` clears it)
@@ -107,7 +139,10 @@ easy to identify. Remote worktrees are not judged by a local path check.
 
 - `f` — move to a folder (or create one)
 - `r` / `F2` — rename
-- `p` — pin to top
+- `p` — pin to top; pinned rows keep the order you pinned them in, including
+  after restarting
+- Delete a folder from its row menu; a folder still being created must finish
+  its first save before it can be deleted.
 - `u` — mark unread: turn a hollow (seen) dot back to its filled amber/red
   state until you focus the tab again. Acts on every marked row, else the
   cursor row (on a batch row, every member of the batch); a row with no dot
@@ -120,7 +155,9 @@ easy to identify. Remote worktrees are not judged by a local path check.
   the `WORKSPACES` header, which you can also **click** to open this menu.
   The header drops the word rather than clipping it in a narrow column.
 - `Space` — mark rows for bulk actions (marks clear when you click or type
-  into a pane); `Shift-↑↓` — reorder manually
+  into a pane). Bulk close/delete acts on live worktrees; skipped project and
+  dormant worktree marks explain how to open or choose targets. `Shift-↑↓` —
+  reorder manually
 
 ## Reorder
 
@@ -156,9 +193,11 @@ gesture below has a keyboard equivalent.
   group (see Long groups below); the header mode chip and
   the rail's top glyph cycle the sidebar full → rail → hidden
 - **Right-click** opens that row's action menu, anchored under it; the menu
-  then takes clicks and the wheel until you pick an entry or click away
-- **Wheel** scrolls the tree, walking the selection with it (and focuses
-  the sidebar, like a click)
+  then takes clicks and the wheel until you pick an entry or click away. On a
+  short sidebar, the menu scrolls to keep the selected entry visible
+- **Wheel** scrolls the tree without moving the selection or taking focus;
+  a later cursor-relative key handled by the sidebar first brings the
+  selection back onto a visible row
 - **Drag** a worktree to reorder it. Release **on** a row to put the dragged
   worktree in that row's place — the row you drop on moves aside. Drop on the
   **last** row to land at the end. This works _inside_ a folder too, which
@@ -539,7 +578,9 @@ three sorts never move on their own, so it does nothing there.
 
 ## Width
 
-Four ways to set it, all persisted, all writing the same width:
+Four ways to set it, all persisted (with the rest of the sidebar's view
+state, in `client-prefs.json` under your state directory), all writing the same
+width:
 
 - `<` / `>` (or `,` / `.`) — 2 columns a press, while the sidebar has focus
 - `Ctrl-Alt-,` / `Ctrl-Alt-.` — the same nudge from any zone, so you can
@@ -554,10 +595,13 @@ Four ways to set it, all persisted, all writing the same width:
 - `sidebar_width` in [[config-reference]] `[ui]` — the resting width a
   fresh install starts at. Any of the three above beats it from then on
 
-The floor is 12 columns and the ceiling is ~half the window — the same
-ceiling `e` (wide mode) expands to, tunable with `sidebar_wide_ratio`. The
-status line reports the width you land on, so a nudge that hits the clamp
-says so rather than reading as a dead key.
+Resting and nudged widths have a floor of 12 columns and a ceiling of ~half
+the window. `e` uses the separate `sidebar_wide_ratio` setting for its
+expanded width, with the configured `sidebar_width` as a floor. For example,
+`sidebar_width = 150` with the default ratio on a 160-column window requests
+150 columns in Wide mode before the layout fits the other panes. The status
+line reports the width you land on, so a nudge
+that hits the clamp says so rather than reading as a dead key.
 
 Setting a width while in wide mode drops you out of it, so the width you
 asked for is the width you get — that holds for the nudge and the drag

@@ -16,6 +16,17 @@ pub(crate) const PLUGIN_APP_DRAFTS: &str = "plugin-app-drafts";
 const MAX_REQUESTS: usize = 8;
 const MAX_RECOVERY_BYTES: usize = 8 * 1024 * 1024;
 
+#[cfg(test)]
+thread_local! {
+    static EVENT_WIRE_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn event_wire(params: &AppEventParams) -> serde_json::Value {
+    #[cfg(test)]
+    EVENT_WIRE_BUILDS.with(|builds| builds.set(builds.get() + 1));
+    serde_json::json!({"kind":"App","payload": params})
+}
+
 #[derive(Clone)]
 struct Pending {
     event: AppEventParams,
@@ -293,7 +304,7 @@ impl AppState {
         event.validate()?;
         let session = self.session.ok_or("plugin is unavailable")?;
         let writer = self.writer.as_ref().ok_or("plugin is unavailable")?;
-        let wire = serde_json::json!({"kind":"App","payload": event});
+        let wire = event_wire(&event);
         let bytes = serde_json::to_vec(&wire)
             .map_err(|error| error.to_string())?
             .len();
@@ -360,6 +371,7 @@ pub(crate) struct PluginTile {
     area: Rect,
     recovery_open: bool,
     recovery_selected: usize,
+    recovery_displayed: Option<(crate::plugins::SessionGen, u64)>,
     recovery_scroll: u16,
     notified_unknown: BTreeSet<(crate::plugins::SessionGen, u64)>,
 }
@@ -384,6 +396,7 @@ impl PluginTile {
             area: Rect::default(),
             recovery_open: false,
             recovery_selected: 0,
+            recovery_displayed: None,
             recovery_scroll: 0,
             notified_unknown: BTreeSet::new(),
         }
@@ -430,12 +443,18 @@ impl PluginTile {
             self.ui.delivery_failed(error);
             return;
         }
-        let wire = serde_json::json!({"kind":"App","payload":params});
         if params.event.reliable() {
-            if let AppEvent::Submit(submission) = &params.event {
+            let submission = if let AppEvent::Submit(submission) = &params.event {
                 self.ui
                     .mark_submitted(&submission.widget, &submission.instance);
-            }
+                Some((
+                    params.state_scope.clone(),
+                    submission.widget.clone(),
+                    submission.instance.clone(),
+                ))
+            } else {
+                None
+            };
             state
                 .requests
                 .lock()
@@ -445,16 +464,12 @@ impl PluginTile {
                     self.surface.clone(),
                     (self.ui.dirty_records(), self.ui.retained_bytes()),
                 );
-            match state.request_event(params.clone()) {
+            match state.request_event(params) {
                 Ok(_) => {}
                 Err(error) => {
-                    if let AppEvent::Submit(submission) = &params.event {
-                        self.ui.submission_failed(
-                            &params.state_scope,
-                            &submission.widget,
-                            &submission.instance,
-                            &error,
-                        );
+                    if let Some((state_scope, widget, instance)) = submission {
+                        self.ui
+                            .submission_failed(&state_scope, &widget, &instance, &error);
                     } else {
                         self.ui.delivery_failed(error);
                     }
@@ -470,6 +485,7 @@ impl PluginTile {
                 }
             }
         } else {
+            let wire = event_wire(&params);
             let result = match &params.event {
                 AppEvent::Change(change) => writer.notify_coalesced(
                     PluginCallback::OnEvent,
@@ -539,6 +555,19 @@ impl PluginTile {
             );
         self.ui.set_external_recovery_usage(records, bytes);
     }
+    /// Records the request-recovery panel lists (unknown outcomes).
+    fn unknown_record_count(&self) -> usize {
+        self.shared
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .requests
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .pending
+            .values()
+            .filter(|pending| pending.unknown)
+            .count()
+    }
     fn recovery_input(&mut self, event: &InputEvent) -> bool {
         if !self.recovery_open {
             return false;
@@ -547,11 +576,15 @@ impl PluginTile {
             match key {
                 Key::Escape => self.recovery_open = false,
                 Key::Down => {
-                    self.recovery_selected = self.recovery_selected.saturating_add(1);
+                    // Clamp to the last record the panel shows, so Up moves
+                    // immediately after holding Down past the end.
+                    let last = self.unknown_record_count().saturating_sub(1);
+                    self.recovery_selected = self.recovery_selected.saturating_add(1).min(last);
                     self.recovery_scroll = 0;
                 }
                 Key::Up => {
-                    self.recovery_selected = self.recovery_selected.saturating_sub(1);
+                    let last = self.unknown_record_count().saturating_sub(1);
+                    self.recovery_selected = self.recovery_selected.min(last).saturating_sub(1);
                     self.recovery_scroll = 0;
                 }
                 Key::PageDown => self.recovery_scroll = self.recovery_scroll.saturating_add(10),
@@ -566,21 +599,29 @@ impl PluginTile {
                         .requests
                         .lock()
                         .unwrap_or_else(|error| error.into_inner());
-                    let key = ledger
-                        .pending
-                        .iter()
-                        .filter(|(_, pending)| pending.unknown)
-                        .nth(
-                            self.recovery_selected.min(
-                                ledger
-                                    .pending
-                                    .values()
-                                    .filter(|pending| pending.unknown)
-                                    .count()
-                                    .saturating_sub(1),
-                            ),
-                        )
-                        .map(|(key, _)| *key);
+                    // Discard the record the panel last showed. Before any
+                    // render, fall back to the clamped selection.
+                    let key = match self.recovery_displayed {
+                        Some(displayed) => Some(displayed).filter(|key| {
+                            ledger
+                                .pending
+                                .get(key)
+                                .is_some_and(|pending| pending.unknown)
+                        }),
+                        None => {
+                            let count = ledger
+                                .pending
+                                .values()
+                                .filter(|pending| pending.unknown)
+                                .count();
+                            ledger
+                                .pending
+                                .iter()
+                                .filter(|(_, pending)| pending.unknown)
+                                .nth(self.recovery_selected.min(count.saturating_sub(1)))
+                                .map(|(key, _)| *key)
+                        }
+                    };
                     if let Some(key) = key {
                         ledger.pending.remove(&key);
                         self.notified_unknown.remove(&key);
@@ -836,6 +877,7 @@ impl AppTile for PluginTile {
         match command {
             PLUGIN_APP_REQUESTS => {
                 self.recovery_open = !self.recovery_open;
+                self.recovery_displayed = None;
                 self.dirty = true;
                 true
             }
@@ -879,8 +921,10 @@ impl AppTile for PluginTile {
                 .pending
                 .iter()
                 .filter(|(_, pending)| pending.unknown)
+                .map(|(key, pending)| (*key, pending))
                 .collect();
             let selected = self.recovery_selected.min(records.len().saturating_sub(1));
+            self.recovery_displayed = records.get(selected).map(|(key, _)| *key);
             let text = records.get(selected).map_or_else(
                 || "No requests have an unknown outcome.".to_owned(),
                 |((session, id), pending)| {
@@ -1116,6 +1160,30 @@ mod tests {
     }
 
     #[test]
+    fn reliable_event_builds_wire_once() {
+        with_writer(|writer, _messages| {
+            let mut state = AppState::new(false);
+            state.session = Some(1);
+            state.writer = Some(writer);
+            state.ready = true;
+            let mut tile = tile(state);
+
+            EVENT_WIRE_BUILDS.with(|builds| builds.set(0));
+            tile.send(request().event);
+            let builds = EVENT_WIRE_BUILDS.with(|builds| builds.get());
+            assert_eq!(
+                builds, 1,
+                "reliable event must build its wire payload once, not eagerly and again on admission"
+            );
+
+            EVENT_WIRE_BUILDS.with(|builds| builds.set(0));
+            tile.send(AppEvent::Focus { focused: true });
+            let builds = EVENT_WIRE_BUILDS.with(|builds| builds.get());
+            assert_eq!(builds, 1, "non-reliable event still builds one wire payload");
+        });
+    }
+
+    #[test]
     fn command_toggles_recovery_panels_and_f3_key_is_inert() {
         let mut tile = tile(AppState::new(false));
         tile.handle_input(InputEvent::key(Key::Function(3)));
@@ -1268,6 +1336,126 @@ mod tests {
                 .pending
                 .is_empty()
         );
+    }
+    /// Holding Down past the last recovery record used to keep growing the
+    /// selection, so a following Up still pointed at the last record and
+    /// Ctrl+Delete discarded the wrong one.
+    #[test]
+    fn recovery_selection_is_clamped_to_the_listed_records() {
+        let state = AppState::new(false);
+        {
+            let mut ledger = state
+                .requests
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            for id in [1, 2] {
+                ledger.pending.insert(
+                    (1, id),
+                    Pending {
+                        event: request(),
+                        deadline: Instant::now(),
+                        session: 1,
+                        unknown: true,
+                        bytes: 64,
+                    },
+                );
+            }
+        }
+        let mut tile = tile(state);
+        tile.command(PLUGIN_APP_REQUESTS);
+        for _ in 0..5 {
+            tile.handle_input(InputEvent::key(Key::Down));
+        }
+        tile.handle_input(InputEvent::key(Key::Up));
+        tile.handle_input(InputEvent::Key {
+            key: Key::Delete,
+            modifiers: tg_kit::Modifiers {
+                ctrl: true,
+                ..tg_kit::Modifiers::NONE
+            },
+        });
+        let remaining: Vec<_> = tile
+            .shared
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .requests
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .pending
+            .keys()
+            .copied()
+            .collect();
+        assert_eq!(
+            remaining,
+            vec![(1, 2)],
+            "Up after overshooting Down selects the first record"
+        );
+    }
+
+    #[test]
+    fn recovery_discards_only_the_record_last_displayed() {
+        let mut state = AppState::new(false);
+        state.session = Some(1);
+        state.visible = true;
+        state.pending.extend([(1, 1), (1, 2)]);
+        {
+            let mut ledger = state
+                .requests
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            for id in [1, 2] {
+                ledger.pending.insert(
+                    (1, id),
+                    Pending {
+                        event: request(),
+                        deadline: Instant::now(),
+                        session: 1,
+                        unknown: false,
+                        bytes: 64,
+                    },
+                );
+            }
+        }
+        let mut tile = tile(state);
+        tile.pump();
+        tile.command(PLUGIN_APP_REQUESTS);
+        tile.on_resize(80, 24);
+        let area = Rect::new(0, 0, 80, 24);
+        let mut buffer = Buffer::empty(area);
+        tile.render(area, &mut buffer);
+        assert_eq!(tile.recovery_displayed, Some((1, 1)));
+
+        // A late acknowledgment is pumped before the terminal's delayed
+        // redraw, removing the displayed record from the live ledger.
+        {
+            let mut state = tile
+                .shared
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            assert!(state.push_response(
+                1,
+                RpcResponse::ok(1, serde_json::to_value(AppEventResult::default()).unwrap())
+            ));
+        }
+        tile.pump();
+        tile.handle_input(InputEvent::Key {
+            key: Key::Delete,
+            modifiers: tg_kit::Modifiers {
+                ctrl: true,
+                ..tg_kit::Modifiers::NONE
+            },
+        });
+
+        let state = tile
+            .shared
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let ledger = state
+            .requests
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        assert!(ledger.pending.contains_key(&(1, 2)));
+        assert_eq!(ledger.pending.len(), 1);
     }
     #[test]
     fn malformed_acknowledgment_preserves_unknown_snapshot() {

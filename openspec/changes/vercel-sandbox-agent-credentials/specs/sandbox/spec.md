@@ -20,9 +20,14 @@ the env's allowed domains, only to a tmpfs directory, with dir mode 0700 and
 file mode 0600, and MUST NOT upload in capture mode, the reaper, provisioning,
 doctor, fleet or any read.
 
+#### Scenario: Allowed domains are host patterns
+
+- **WHEN** `[env.<name>.sandbox] network_allow` (falling back to `[sandbox] network_allow`) holds `x.com`, `=y.com`, `*.z.com`, `w.com:443` or `*`
+- **THEN** the narrowed list carries `x.com` and `*.x.com`, `y.com` and `*.z.com`, and drops the port-suffixed and catch-all entries
+
 #### Scenario: Egress narrowing fails
 
-- **WHEN** the egress policy cannot be applied
+- **WHEN** the egress policy cannot be applied, including when an explicit block is covered by a widened allow pattern
 - **THEN** nothing is uploaded
 
 #### Scenario: Not a tmpfs
@@ -40,6 +45,16 @@ MUST refuse any value but `none` on a non-vercel kind.
 - **WHEN** a vercel env sets `model_credentials = "proxy"`
 - **THEN** provider admission refuses it
 
+### Requirement: OIDC doctor expiry is never reported as zero minutes while valid
+
+When an OIDC token is still valid but has less than one minute remaining,
+`thegn doctor` SHALL describe its expiry as `under 1m` rather than `0m`.
+
+#### Scenario: A valid OIDC token has under one minute remaining
+
+- **WHEN** doctor describes an OIDC token with 1 through 59 seconds remaining
+- **THEN** it reports `OIDC, expires in under 1m`
+
 ### Requirement: Orphan reap is a dry run by default
 
 `thegn env reap --provider vercel` SHALL list orphans without deleting, and
@@ -54,9 +69,16 @@ record, that pass the tag proof, and MUST refuse on a partial listing.
 ### Requirement: Unpulled marker
 
 thegn SHALL write an unpulled marker when a terminal session ends and MUST
-clear it on a successful `thegn env pull`.
+clear it on a successful `thegn env pull` or after a confirmed sandbox deletion
+through `env down`, `wt rm`, or `env reap --apply`.
 
 #### Scenario: Pull clears it
 
 - **WHEN** `thegn env pull` succeeds for a marked sandbox
 - **THEN** the marker is removed and `results not pulled` disappears
+
+#### Scenario: Deleting a sandbox clears its unpulled marker
+
+- **WHEN** `env down`, `wt rm`, or `env reap --apply` confirms a Vercel sandbox
+  is gone
+- **THEN** the sandbox's marker is removed

@@ -68,8 +68,13 @@ fn classify_cas_failure(reread: &RefRead, old: &str, stderr: &str) -> CasOutcome
     }
 }
 
-/// Host-automatic fold plumbing never runs repository hooks or fsmonitor;
-/// local only, like the read fence. User-invoked commits keep their hooks.
+/// Pseudo-refs whose presence means `git commit` would conclude an in-progress
+/// operation rather than record a plain snapshot.
+const SEQUENCER_PSEUDO_REFS: [&str; 3] = ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"];
+
+/// Host-automatic fold plumbing never runs repository hooks. Local commands
+/// get the shared fsmonitor override from `util::git_cmd`; user-invoked commits
+/// keep their hooks.
 fn fenced<'a>(loc: &GitLoc, args: &[&'a str]) -> Vec<&'a str> {
     super::read_argv(loc, args)
 }
@@ -77,14 +82,19 @@ fn fenced<'a>(loc: &GitLoc, args: &[&'a str]) -> Vec<&'a str> {
 /// Run git capturing the raw exit code plus both streams. `merge-tree` exits 1
 /// on conflicts and `update-ref` exits 1 on a CAS mismatch — both are normal
 /// outcomes, not errors, so the shared [`run`]/[`run_w`] helpers (which bail on
-/// any non-zero status) can't express them.
+/// any non-zero status) can't express them. Stdout is decoded strictly: a
+/// non-UTF-8 byte is an error, never a lossy substitution.
 fn run_status(loc: &GitLoc, args: &[&str]) -> Result<(i32, String, String)> {
     if let Some(b) = crate::bridge::for_loc(loc) {
         let mut argv: Vec<String> = vec!["git".into(), "-C".into(), loc.path()];
         argv.extend(args.iter().map(|s| s.to_string()));
         let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
         let r = b.exec(&refs, None, &[])?;
-        return Ok((r.exit, r.stdout, r.stderr));
+        return Ok((
+            r.exit,
+            super::decode_strict(r.stdout_bytes()?, args)?,
+            r.stderr,
+        ));
     }
     // Bound the local path so a ref lock held by a crashed process or a hung
     // NFS mount can't hang the merge-queue fold actor forever (merge-tree /
@@ -93,9 +103,12 @@ fn run_status(loc: &GitLoc, args: &[&str]) -> Result<(i32, String, String)> {
     // spawn failure or timeout, never on a non-zero exit.
     let out = super::output_bounded(loc.git_command(&fenced(loc, args)), args)
         .with_context(|| format!("git {}", args.join(" ")))?;
+    // Stdout is data (conflicted paths, object ids): decode it strictly so a
+    // non-UTF-8 path errors instead of becoming a U+FFFD string that names a
+    // different file. Stderr is diagnostic text only and may stay lossy.
     Ok((
         out.status.code().unwrap_or(-1),
-        String::from_utf8_lossy(&out.stdout).into_owned(),
+        super::decode_strict(out.stdout, args)?,
         String::from_utf8_lossy(&out.stderr).into_owned(),
     ))
 }
@@ -441,9 +454,21 @@ pub trait PlumbingOps: GitBackend {
         let (base_excl, tip) = (op::revision(base_excl)?, op::revision(tip)?);
         let fmt = "%H%x00%P%x00%an%x00%ae%x00%aI%x00%B";
         let range = format!("{base_excl}..{tip}");
-        let out = run(
+        // Strict decode: a lossy read would replay a non-UTF-8 author name
+        // with U+FFFD substitutions on a rebase land, rewriting history.
+        // `--no-show-signature`: an ambient `log.showSignature` prints the
+        // signer's verification text on stdout ahead of each signed commit,
+        // which would corrupt the NUL framing below.
+        let out = super::run_text_strict(
             loc,
-            &["log", "--reverse", "-z", &format!("--format={fmt}"), &range],
+            &[
+                "log",
+                "--no-show-signature",
+                "--reverse",
+                "-z",
+                &format!("--format={fmt}"),
+                &range,
+            ],
         )?;
         parse_commit_metas(&out)
     }
@@ -504,7 +529,9 @@ pub trait PlumbingOps: GitBackend {
         sources: &[(String, String)],
     ) -> Result<CasOutcome> {
         let target = op::revision(target)?;
-        let new = op::revision(new)?;
+        // Resolve revision expressions once so a failed transaction can
+        // distinguish our requested value from an unrelated target move.
+        let new = self.rev_parse(loc, new)?;
         let old = op::revision(old)?;
         let mut transaction = String::from("start\n");
         for (name, oid) in sources {
@@ -536,6 +563,18 @@ pub trait PlumbingOps: GitBackend {
             Err(error) => {
                 // The transaction error itself is locale-dependent; classify
                 // only by exact ref reads and fail closed otherwise.
+                let target_read = run_status(loc, &["rev-parse", "--verify", "--quiet", target]);
+                // A target already at `new` is ambiguous: the read timeout may
+                // have killed `update-ref --stdin` after it committed our own
+                // update. Reporting that as a lost race (or a moved source,
+                // whose verify already passed) would re-fold over a land that
+                // succeeded, so fail closed instead.
+                if matches!(&target_read, Ok((0, actual, _)) if actual.trim() == new) {
+                    return Ok(CasOutcome::Other(format!(
+                        "{target} is already at the new value {new} after a failed transaction; \
+                         the update may have committed ({error:#})"
+                    )));
+                }
                 for (name, expected) in sources {
                     let name = op::revision(name)?;
                     let expected = op::revision(expected)?;
@@ -556,7 +595,7 @@ pub trait PlumbingOps: GitBackend {
                         _ => {}
                     }
                 }
-                match run_status(loc, &["rev-parse", "--verify", "--quiet", target]) {
+                match target_read {
                     Ok((0, actual, _)) if is_object_id(actual.trim()) && actual.trim() != old => {
                         Ok(CasOutcome::Moved {
                             actual: actual.trim().to_owned(),
@@ -586,6 +625,10 @@ pub trait PlumbingOps: GitBackend {
         msg: &str,
         override_gpg: bool,
     ) -> Result<Option<String>> {
+        // Check before the clean fast path too: integration passes clean
+        // candidates' existing tips on for folding, and an operation in
+        // progress still makes that admission unsafe.
+        ensure_no_sequencer_operation(loc)?;
         if !self.is_dirty(loc)? {
             return Ok(None);
         }
@@ -598,6 +641,11 @@ pub trait PlumbingOps: GitBackend {
         } else {
             None
         };
+        // Recheck under the mutation lock in case an operation started after
+        // the first probe. `read_git_path_checked` checks the exact per-worktree
+        // pseudo-ref path; revision parsing could instead resolve a branch or
+        // tag with the same name in the shared repository.
+        ensure_no_sequencer_operation(loc)?;
         let index_tree = run_w(loc, &[], &fenced(loc, &["write-tree"])).context(
             "could not capture the index tree before snapshot; refusing to stage changes",
         )?;
@@ -621,6 +669,21 @@ pub trait PlumbingOps: GitBackend {
             },
         }
     }
+}
+
+fn ensure_no_sequencer_operation(loc: &GitLoc) -> Result<()> {
+    for pseudo_ref in SEQUENCER_PSEUDO_REFS {
+        let present = loc
+            .read_git_path_checked(pseudo_ref)
+            .with_context(|| format!("could not check worktree-local {pseudo_ref}"))?
+            .is_some();
+        anyhow::ensure!(
+            !present,
+            "refusing to snapshot: {pseudo_ref} exists (an operation is in progress); \
+             finish or abort it first"
+        );
+    }
+    Ok(())
 }
 
 impl<T: GitBackend + ?Sized> PlumbingOps for T {}
@@ -739,16 +802,20 @@ mod tests {
     }
 
     #[test]
-    fn fenced_argv_is_local_only() {
+    fn fenced_argv_disables_fsmonitor_hooks_and_submodule_recursion() {
+        // THE-390-S1-S3: the read fence now pins core.fsmonitor=false itself
+        // instead of relying only on the shared git command.
         let local = GitLoc::Local(Path::new("/repo").to_path_buf());
         let args = ["update-ref", "--stdin"];
         assert_eq!(
             fenced(&local, &args),
             [
                 "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
                 "core.fsmonitor=false",
                 "-c",
-                "core.hooksPath=/dev/null",
+                "submodule.recurse=false",
                 "update-ref",
                 "--stdin"
             ]
@@ -972,6 +1039,61 @@ mod tests {
             commit.message,
             String::from_utf8_lossy(&expected_message.stdout).into_owned()
         );
+    }
+
+    /// Regression: `log.showSignature = true` makes `git log` print the signer's
+    /// verification output on stdout ahead of each signed commit, even with a
+    /// custom `--format`, which corrupted the NUL-framed replay list.
+    #[cfg(unix)]
+    #[test]
+    fn commits_ignore_ambient_log_show_signature() {
+        let repo = TestRepo::new("plumb-commits-showsig");
+        ident(&repo.dir);
+        repo.commit_file("base.txt", "base\n", "base");
+        let base = repo.head();
+        let tree = repo.out(&["rev-parse", "HEAD^{tree}"]);
+        let raw = format!(
+            "tree {tree}\nparent {base}\nauthor t <t@e> 1700000000 +0000\n\
+             committer t <t@e> 1700000000 +0000\n\
+             gpgsig -----BEGIN PGP SIGNATURE-----\n \n garbage\n -----END PGP SIGNATURE-----\n\n\
+             signed\n"
+        );
+        let raw_path = repo.dir.join("raw-commit");
+        std::fs::write(&raw_path, raw).unwrap();
+        let signed = repo.out(&[
+            "hash-object",
+            "-t",
+            "commit",
+            "-w",
+            &raw_path.to_string_lossy(),
+        ]);
+        git_in(&repo.dir, &["update-ref", "refs/heads/main", &signed]);
+        let signer = repo.dir.join("fake-gpg.sh");
+        std::fs::write(
+            &signer,
+            "#!/bin/sh\necho 'gpg: injected verification line' >&2\nexit 1\n",
+        )
+        .unwrap();
+        assert!(
+            Command::new("chmod")
+                .arg("+x")
+                .arg(&signer)
+                .status()
+                .expect("chmod is available on Unix")
+                .success(),
+            "making the fake signer executable must succeed"
+        );
+        git_in(
+            &repo.dir,
+            &["config", "gpg.program", &signer.to_string_lossy()],
+        );
+        git_in(&repo.dir, &["config", "log.showSignature", "true"]);
+
+        let commits = CliGit.commits(&repo.loc(), &base, &signed).unwrap();
+        assert_eq!(commits.len(), 1);
+        assert_eq!(commits[0].oid, signed);
+        assert_eq!(commits[0].parent, base);
+        assert_eq!(commits[0].message, "signed\n\n");
     }
 
     #[test]
@@ -1279,6 +1401,135 @@ mod tests {
     }
 
     #[test]
+    fn fenced_update_ref_with_target_already_at_new_fails_closed_not_moved() {
+        // A read timeout can kill `update-ref --stdin` after it committed; the
+        // re-read then finds the target at our own `new`. That must not read
+        // as a lost race (`Moved`), which would re-fold over a landed update.
+        let repo = TestRepo::new("plumb-fence-landed");
+        ident(&repo.dir);
+        repo.commit_file("base", "base\n", "base");
+        let loc = repo.loc();
+        let target_old = repo.head();
+        git_in(&repo.dir, &["branch", "source"]);
+        let source = repo.out(&["rev-parse", "refs/heads/source"]);
+        repo.commit_file("target", "next\n", "target next");
+        let target_new = repo.head();
+        git_in(&repo.dir, &["branch", "candidate", &target_new]);
+        // main is already at `new`, so the `update new old` verify fails just
+        // like the post-commit re-read of a timed-out transaction would see.
+        assert_eq!(repo.out(&["rev-parse", "refs/heads/main"]), target_new);
+
+        let outcome = CliGit
+            .update_ref_cas_with_sources(
+                &loc,
+                "refs/heads/main",
+                "refs/heads/candidate",
+                &target_old,
+                &[("refs/heads/source".into(), source)],
+            )
+            .unwrap();
+        assert!(
+            matches!(outcome, CasOutcome::Other(_)),
+            "target at new must be ambiguous, got {outcome:?}"
+        );
+        assert_eq!(repo.out(&["rev-parse", "refs/heads/main"]), target_new);
+    }
+
+    #[test]
+    fn merge_tree_refuses_a_non_utf8_conflicted_path() {
+        let repo = TestRepo::new("plumb-conflict-non-utf8");
+        ident(&repo.dir);
+        let loc = repo.loc();
+
+        fn git_with_input(repo: &TestRepo, args: &[&str], input: &[u8]) -> Vec<u8> {
+            use std::io::Write as _;
+
+            let mut child = thegn_core::util::git_cmd(&repo.dir)
+                .args(args)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(input).unwrap();
+            let output = child.wait_with_output().unwrap();
+            assert!(
+                output.status.success(),
+                "git {} failed: {}",
+                args.join(" "),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            output.stdout
+        }
+
+        let blob = |contents: &[u8]| {
+            String::from_utf8(git_with_input(
+                &repo,
+                &["hash-object", "-w", "--stdin"],
+                contents,
+            ))
+            .unwrap()
+            .trim()
+            .to_string()
+        };
+        let tree = |blob: &str| {
+            let mut input = format!("100644 blob {blob}\t").into_bytes();
+            input.extend_from_slice(b"bad\xffname.txt\0");
+            String::from_utf8(git_with_input(&repo, &["mktree", "-z"], &input))
+                .unwrap()
+                .trim()
+                .to_string()
+        };
+        let commit = |tree: &str, parent: Option<&str>, message: &str| {
+            let mut args = vec!["commit-tree", tree];
+            if let Some(parent) = parent {
+                args.extend(["-p", parent]);
+            }
+            args.extend(["-m", message]);
+            repo.out(&args)
+        };
+
+        let base = commit(&tree(&blob(b"base\n")), None, "base");
+        let feat = commit(&tree(&blob(b"feat\n")), Some(&base), "feat edit");
+        let main = commit(&tree(&blob(b"main\n")), Some(&base), "main edit");
+
+        match CliGit.merge_tree(&loc, &main, &feat) {
+            Err(e) => assert!(format!("{e:#}").contains("not valid UTF-8"), "{e:#}"),
+            Ok(other) => panic!("non-UTF-8 conflict path must not decode lossily: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn commits_refuses_a_non_utf8_author_name() {
+        use std::io::Write as _;
+        let repo = TestRepo::new("plumb-commits-non-utf8");
+        ident(&repo.dir);
+        repo.commit_file("base.txt", "base\n", "base");
+        let base = repo.head();
+        let tree = repo.out(&["rev-parse", "HEAD^{tree}"]);
+        // `git commit` re-encodes a Latin-1 author into UTF-8, so write the
+        // raw object: an author header holding a lone 0xE9 byte.
+        let mut object = format!("tree {tree}\nparent {base}\nauthor Jos").into_bytes();
+        object.extend_from_slice(b"\xe9 Author <author@example.test> 1700000000 +0000\n");
+        object
+            .extend_from_slice(b"committer C <c@example.test> 1700000000 +0000\n\nlatin1 author\n");
+        let mut child = thegn_core::util::git_cmd(&repo.dir)
+            .args(["hash-object", "-t", "commit", "-w", "--stdin"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(&object).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        let tip = String::from_utf8(output.stdout).unwrap().trim().to_string();
+
+        match CliGit.commits(&repo.loc(), &base, &tip) {
+            Err(e) => assert!(format!("{e:#}").contains("not valid UTF-8"), "{e:#}"),
+            Ok(commits) => panic!("non-UTF-8 author must not decode lossily: {commits:?}"),
+        }
+    }
+
+    #[test]
     fn snapshot_worktree_commits_dirty_and_noops_clean() {
         let repo = TestRepo::new("plumb-snap");
         ident(&repo.dir);
@@ -1415,6 +1666,180 @@ mod tests {
         assert!(!detail.contains("also failed"), "{detail}");
         assert_eq!(repo.out(&["ls-files", "-s"]), before);
         assert_eq!(repo.out(&["rev-parse", "HEAD"]), head);
+    }
+
+    /// Regression: with a merge whose conflicts are resolved but not yet
+    /// committed, `write-tree` succeeds, so the snapshot `git commit` used to
+    /// conclude the user's merge (a two-parent commit, MERGE_HEAD consumed).
+    #[test]
+    fn snapshot_refuses_while_a_merge_is_in_progress() {
+        let repo = TestRepo::new("plumb-snap-mid-merge");
+        ident(&repo.dir);
+        repo.commit_file("f.txt", "base\n", "base");
+        git_in(&repo.dir, &["checkout", "-q", "-b", "side"]);
+        repo.commit_file("f.txt", "side\n", "side");
+        git_in(&repo.dir, &["checkout", "-q", "main"]);
+        repo.commit_file("f.txt", "main\n", "main");
+        let head_before = repo.head();
+        let merge = thegn_core::util::git_cmd(&repo.dir)
+            .args(["-c", "commit.gpgsign=false", "merge", "-q", "side"])
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(!merge.status.success(), "the merge must stop on a conflict");
+        std::fs::write(repo.dir.join("f.txt"), "resolved\n").unwrap();
+        git_in(&repo.dir, &["add", "f.txt"]);
+        assert!(repo.out(&["ls-files", "-u"]).is_empty());
+
+        let error = CliGit
+            .snapshot_worktree(&repo.loc(), "snap mid-merge", false)
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("MERGE_HEAD"), "{error:#}");
+        assert_eq!(repo.head(), head_before);
+        assert_eq!(
+            repo.out(&["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]),
+            repo.out(&["rev-parse", "side"])
+        );
+        assert_eq!(repo.out(&["status", "--porcelain"]), "M  f.txt");
+    }
+
+    #[test]
+    fn snapshot_ignores_same_named_refs_in_another_worktree() {
+        let repo = TestRepo::new("plumb-snap-pseudoref-name-ref");
+        ident(&repo.dir);
+        repo.commit_file("f.txt", "base\n", "base");
+        let linked = repo.dir.join("linked");
+        git_in(
+            &repo.dir,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "linked",
+                linked.to_str().unwrap(),
+            ],
+        );
+        for name in super::SEQUENCER_PSEUDO_REFS {
+            git_in(
+                &repo.dir,
+                &["update-ref", &format!("refs/heads/{name}"), &repo.head()],
+            );
+        }
+        std::fs::write(linked.join("f.txt"), "dirty\n").unwrap();
+
+        let tip = CliGit
+            .snapshot_worktree(
+                &GitLoc::Local(linked.clone()),
+                "snapshot with colliding refs",
+                false,
+            )
+            .unwrap()
+            .expect("dirty linked worktree should be snapshotted");
+        assert_eq!(
+            tip,
+            CliGit.rev_parse(&GitLoc::Local(linked), "HEAD").unwrap()
+        );
+        assert_eq!(
+            repo.out(&["rev-parse", "refs/heads/MERGE_HEAD"]),
+            repo.head()
+        );
+    }
+
+    #[test]
+    fn snapshot_refuses_clean_worktree_with_no_commit_merge_in_progress() {
+        let repo = TestRepo::new("plumb-snap-clean-merge");
+        ident(&repo.dir);
+        repo.commit_file("base.txt", "base\n", "base");
+        git_in(&repo.dir, &["checkout", "-q", "-b", "side"]);
+        repo.commit_file("side.txt", "side\n", "side");
+        let side = repo.head();
+        git_in(&repo.dir, &["checkout", "-q", "main"]);
+        let head_before = repo.head();
+        git_in(
+            &repo.dir,
+            &[
+                "-c",
+                "commit.gpgsign=false",
+                "merge",
+                "--no-commit",
+                "-s",
+                "ours",
+                "side",
+            ],
+        );
+        assert!(repo.out(&["status", "--porcelain"]).is_empty());
+        assert_eq!(repo.out(&["rev-parse", "MERGE_HEAD"]), side);
+
+        let error = CliGit
+            .snapshot_worktree(&repo.loc(), "must refuse clean operation", false)
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("MERGE_HEAD"), "{error:#}");
+        assert_eq!(repo.head(), head_before);
+        assert_eq!(repo.out(&["rev-parse", "MERGE_HEAD"]), side);
+        assert!(repo.out(&["status", "--porcelain"]).is_empty());
+    }
+
+    #[test]
+    fn snapshot_refuses_resolved_cherry_pick_conflict() {
+        let repo = TestRepo::new("plumb-snap-cherry-conflict");
+        ident(&repo.dir);
+        repo.commit_file("f.txt", "base\n", "base");
+        let base = repo.head();
+        git_in(&repo.dir, &["checkout", "-q", "-b", "pick"]);
+        repo.commit_file("f.txt", "picked\n", "picked");
+        let picked = repo.head();
+        git_in(&repo.dir, &["checkout", "-q", "main"]);
+        repo.commit_file("f.txt", "main\n", "main");
+        let head_before = repo.head();
+        let cherry = thegn_core::util::git_cmd(&repo.dir)
+            .args(["cherry-pick", &picked])
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(!cherry.status.success(), "the cherry-pick must conflict");
+        std::fs::write(repo.dir.join("f.txt"), "resolved cherry\n").unwrap();
+        git_in(&repo.dir, &["add", "f.txt"]);
+        let error = CliGit
+            .snapshot_worktree(&repo.loc(), "snap mid-cherry-pick", false)
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("CHERRY_PICK_HEAD"),
+            "{error:#}"
+        );
+        assert_eq!(repo.head(), head_before);
+        assert_eq!(repo.out(&["rev-parse", "CHERRY_PICK_HEAD"]), picked);
+        assert_eq!(repo.out(&["status", "--porcelain"]), "M  f.txt");
+        assert_eq!(repo.out(&["rev-parse", "HEAD~1"]), base);
+    }
+
+    #[test]
+    fn snapshot_refuses_resolved_revert_conflict() {
+        let repo = TestRepo::new("plumb-snap-revert-conflict");
+        ident(&repo.dir);
+        repo.commit_file("f.txt", "base\n", "base");
+        repo.commit_file("f.txt", "target\n", "target");
+        let target = repo.head();
+        repo.commit_file("f.txt", "later\n", "later");
+        let head_before = repo.head();
+        let revert = thegn_core::util::git_cmd(&repo.dir)
+            .args(["revert", &target])
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(!revert.status.success(), "the revert must conflict");
+        std::fs::write(repo.dir.join("f.txt"), "resolved revert\n").unwrap();
+        git_in(&repo.dir, &["add", "f.txt"]);
+        let error = CliGit
+            .snapshot_worktree(&repo.loc(), "snap mid-revert", false)
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("REVERT_HEAD"), "{error:#}");
+        assert_eq!(repo.head(), head_before);
+        assert_eq!(repo.out(&["rev-parse", "REVERT_HEAD"]), target);
+        assert_eq!(repo.out(&["status", "--porcelain"]), "M  f.txt");
     }
 
     #[test]

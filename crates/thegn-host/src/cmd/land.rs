@@ -9,23 +9,23 @@
 //! target checked out — main or linked — and prints the exact resync command for
 //! any it had to leave alone (see `thegn_core::util::resync_branch_checkouts`).
 //! A running instance also self-heals on the ref move (see
-//! [`crate::git_watch::spawn_main_checkout_heal`]), but that is a belt-and-braces
+//! `crate::git_watch::spawn_main_checkout_heal`), but that is a belt-and-braces
 //! second path: the CLI must not depend on an instance being up.
 //!
 //! Unlike `thegn merge land`, this neither requires `[merge_queue] enabled`
 //! nor uses the queue to select work; it shares the fold/gate/CAS core
-//! ([`crate::integrate::attempt_land`]) and records its final landed projection
+//! (`crate::integrate::attempt_land`) and records its final landed projection
 //! so the normal sweep lifecycle can collect the worktree.
 
 use anyhow::{Context, Result, bail};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use thegn_core::config::Config;
 use thegn_core::db::{CompatibleDb, Db, SchemaOperation};
 use thegn_core::merge_lifecycle::{LifecycleAction, LifecycleEvent, decide};
 use thegn_core::outln;
 use thegn_core::store::{
     LandedProvenance, MergeFinalOutcome, MergeFinalStatus, MergeOutcomeObservation,
-    MergeOutcomeOperation, MergeOutcomeWrite, WorktreeAuxStore,
+    MergeOutcomeOperation, MergeOutcomeWrite, WorkspaceStore, WorktreeAuxStore,
 };
 
 use crate::integrate::{self, AttemptOutcome};
@@ -157,7 +157,7 @@ pub(crate) fn land_branch_pinned_pulled(
 /// The loc `attempt_land` folds from. `thegn land` lands the branch checked
 /// out in `worktree`; its stored loc tells attempt_land whether that worktree is
 /// on this host (no ingest) or remote. An override (a provider worktree whose
-/// sandbox commits [`crate::provider_git::pull_before_land`] already brought
+/// sandbox commits `crate::provider_git::pull_before_land` already brought
 /// home) skips the lookup.
 fn branch_loc_for(
     worktree: &Path,
@@ -270,6 +270,40 @@ fn land_branch_pinned_with_options(
     Ok((branch, target, outcome, trusted_audit))
 }
 
+/// Find the existing registry spelling for a worktree by canonical filesystem
+/// identity. The registry may intentionally retain a symlinked `worktrees_dir`
+/// spelling, while Git reports the real path. Fail before the fold when there
+/// is no unique row: an unresolved alias cannot safely be used for bookkeeping.
+fn land_worktree_key(db: &Db, root: &Path, wt: &Path) -> Result<PathBuf> {
+    let requested = wt
+        .canonicalize()
+        .context("resolving land worktree filesystem identity")?;
+    let repo_root = root
+        .canonicalize()
+        .context("resolving land repository filesystem identity")?;
+    let matches = db
+        .worktrees()?
+        .into_iter()
+        .filter(|row| {
+            std::fs::canonicalize(&row.worktree).is_ok_and(|path| path == requested)
+                && std::fs::canonicalize(&row.repo_root).is_ok_and(|path| path == repo_root)
+        })
+        .map(|row| PathBuf::from(row.worktree))
+        .take(2)
+        .collect::<Vec<_>>();
+    match matches.as_slice() {
+        [key] => Ok(key.clone()),
+        [] => bail!(
+            "could not find a worktree registry row for {}",
+            wt.display()
+        ),
+        _ => bail!(
+            "worktree path {} matches multiple registry rows",
+            wt.display()
+        ),
+    }
+}
+
 /// `release_sandbox` (`--release-sandbox`): destroy a provider worktree's
 /// proven sandbox after a successful land. Off by default: a sandbox holds
 /// gitignored state that exists nowhere else, so landing alone never deletes it.
@@ -284,10 +318,16 @@ pub fn run(
     trust_gate: bool,
     release_sandbox: bool,
 ) -> Result<()> {
-    let wt = super::resolve_worktree(worktree);
-    let root = integrate::main_checkout(&wt).context("not inside a git repository")?;
+    let requested = super::resolve_worktree(worktree);
+    let root = integrate::main_checkout(&requested).context("not inside a git repository")?;
+    let requested_canonical = requested
+        .canonicalize()
+        .context("resolving land worktree filesystem identity")?;
+    let root_canonical = root
+        .canonicalize()
+        .context("resolving land repository filesystem identity")?;
+    let non_root = requested_canonical != root_canonical;
     let mq = cfg.repo_merge_queue(&root);
-    let non_root = Path::new(&wt) != root;
     let lifecycle_required = non_root
         && !matches!(
             decide(&mq, LifecycleEvent::LandedInPlace),
@@ -304,6 +344,11 @@ pub fn run(
     // through the git fold and the post-land write. A controller can migrate
     // either before this preflight or after the operation, never in between.
     let db = open_land_db(operation)?;
+    let wt = if non_root {
+        land_worktree_key(db.db(), &root, &requested)?
+    } else {
+        root.clone()
+    };
     if let Some(msg) = crate::merge_ops::remote_target_guard(db.db(), &root)? {
         anyhow::bail!("{msg}");
     }
@@ -390,27 +435,17 @@ pub fn run(
         .err()
         .map(|error| format!("sidebar lifecycle bookkeeping unavailable: {error}"))
     };
-    let record_landed = |commit: &str| -> Option<String> {
-        if !non_root {
-            return None;
-        }
-        let Some(observed) = observed.as_ref() else {
-            return Some("landed row observation unavailable".into());
-        };
-        persist_landed_row(
+    let record_landed = |commit: &str| {
+        record_manual_landed_row(
+            &wt,
+            &root,
             db.db(),
-            observed,
-            LandedRowFacts {
-                worktree: &wt,
-                branch: &branch,
-                repo_root: &root,
-                target_branch: &target,
-                result_oid: commit,
-                trusted_audit: trusted_audit.as_ref(),
-            },
+            observed.as_ref(),
+            &branch,
+            &target,
+            commit,
+            trusted_audit.as_ref(),
         )
-        .err()
-        .map(|error| format!("landed-row bookkeeping unavailable: {error}"))
     };
     match outcome {
         AttemptOutcome::Landed {
@@ -506,6 +541,52 @@ pub fn run(
         }
     }
     Ok(())
+}
+
+/// Whether `worktree` names the main checkout `root`. `--worktree .`, a
+/// symlinked path or a non-canonical `$THEGN_WORKTREE` spells the main checkout
+/// differently from `git worktree list`; a raw path comparison treated such a
+/// root land as a linked worktree (pulling, writing a landed queue row for the
+/// main checkout and filing it into the Merged folder). Compared canonically,
+/// as `land_branch_pinned_with_options` already does for the trust gate.
+fn is_main_checkout(worktree: &Path, root: &Path) -> bool {
+    let canon = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    worktree == root || canon(worktree) == canon(root)
+}
+
+/// Persist the manual-land queue projection only for linked worktrees. A
+/// symlink or other alias of the main checkout must stay on the no-row path.
+#[allow(clippy::too_many_arguments)]
+fn record_manual_landed_row(
+    worktree: &Path,
+    root: &Path,
+    db: &Db,
+    observed: Option<&MergeOutcomeObservation>,
+    branch: &str,
+    target: &str,
+    commit: &str,
+    trusted_audit: Option<&TrustedGateAudit>,
+) -> Option<String> {
+    if is_main_checkout(worktree, root) {
+        return None;
+    }
+    let Some(observed) = observed else {
+        return Some("landed row observation unavailable".into());
+    };
+    persist_landed_row(
+        db,
+        observed,
+        LandedRowFacts {
+            worktree,
+            branch,
+            repo_root: root,
+            target_branch: target,
+            result_oid: commit,
+            trusted_audit,
+        },
+    )
+    .err()
+    .map(|error| format!("landed-row bookkeeping unavailable: {error}"))
 }
 
 /// Print the pre-land pull and decide how to land. `None` = not a provider
@@ -1193,6 +1274,35 @@ mod landed_row_tests {
         assert_eq!(git(&repo, &["rev-parse", "main"]), root_head);
     }
 
+    /// The production bookkeeping boundary must not file an aliased main
+    /// checkout after a successful land.
+    #[test]
+    fn a_symlinked_main_checkout_success_creates_no_landed_queue_row() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let root = repo.canonicalize().unwrap();
+        let link = temp.path().join("link");
+        let target = repo.to_str().unwrap();
+        if crate::platform::private_fs::symlink_for_test(target, &link).unwrap() {
+            assert_ne!(link, root, "the fixture spells the root differently");
+            assert!(super::is_main_checkout(&link, &root));
+            let db = Db::open_memory().unwrap();
+            let result = super::record_manual_landed_row(
+                &link,
+                &root,
+                &db,
+                None,
+                "main",
+                "main",
+                "successful-land-commit",
+                None,
+            );
+            assert!(result.is_none());
+            assert!(db.list_merge_queue().unwrap().is_empty());
+        }
+    }
+
     #[test]
     fn branch_loc_override_skips_the_location_lookup() {
         let state = crate::testenv::IsolatedState::new();
@@ -1352,6 +1462,7 @@ mod landed_row_tests {
         destroys: std::cell::Cell<usize>,
         clears: std::cell::Cell<usize>,
         said: std::cell::RefCell<Vec<String>>,
+        worktrees: std::cell::RefCell<Vec<String>>,
     }
 
     impl Default for FakeRelease {
@@ -1370,6 +1481,7 @@ mod landed_row_tests {
                 destroys: std::cell::Cell::new(0),
                 clears: std::cell::Cell::new(0),
                 said: std::cell::RefCell::new(Vec::new()),
+                worktrees: std::cell::RefCell::new(Vec::new()),
             }
         }
         fn said(&self) -> String {
@@ -1378,15 +1490,18 @@ mod landed_row_tests {
     }
 
     impl super::SandboxRelease for FakeRelease {
-        fn target(&self, _worktree: &str) -> Result<(String, String), String> {
+        fn target(&self, worktree: &str) -> Result<(String, String), String> {
+            self.worktrees.borrow_mut().push(worktree.to_string());
             Ok(("sprite".into(), "tg-lane-abc".into()))
         }
-        fn destroy(&self, _worktree: &str, env: &str) -> DestroyOutcome {
+        fn destroy(&self, worktree: &str, env: &str) -> DestroyOutcome {
+            self.worktrees.borrow_mut().push(worktree.to_string());
             assert_eq!(env, "sprite");
             self.destroys.set(self.destroys.get() + 1);
             self.destroy_outcome.clone()
         }
-        fn clear_location(&self, _worktree: &str) -> Result<(), String> {
+        fn clear_location(&self, worktree: &str) -> Result<(), String> {
+            self.worktrees.borrow_mut().push(worktree.to_string());
             self.clears.set(self.clears.get() + 1);
             self.clear_error.clone().map_or(Ok(()), Err)
         }
@@ -1404,6 +1519,12 @@ mod landed_row_tests {
         let fake = FakeRelease::default();
         assert_eq!(release_after_land(&fake, wt, false, false), Release::Kept);
         assert_eq!((fake.destroys.get(), fake.clears.get()), (0, 0));
+        assert!(
+            fake.said().contains("sandbox tg-lane-abc kept"),
+            "{}",
+            fake.said()
+        );
+        assert!(!fake.said().contains("released"), "{}", fake.said());
         assert_eq!(release_after_land(&fake, wt, false, true), Release::Gone);
         assert_eq!((fake.destroys.get(), fake.clears.get()), (0, 0));
 
@@ -1414,6 +1535,15 @@ mod landed_row_tests {
             Release::Released
         );
         assert_eq!((fake.destroys.get(), fake.clears.get()), (1, 1));
+        assert_eq!(
+            fake.worktrees.borrow().as_slice(),
+            &[wt.to_string(), wt.to_string(), wt.to_string()]
+        );
+        assert!(
+            fake.said().contains("released sandbox tg-lane-abc"),
+            "{}",
+            fake.said()
+        );
 
         // A gone sandbox is not destroyed again; its location is cleared.
         let fake = FakeRelease::default();
@@ -1489,6 +1619,187 @@ mod landed_row_tests {
                 .contains("returned sandbox tg-spare-1 to the warm pool"),
             "{}",
             fake.said()
+        );
+    }
+
+    #[test]
+    fn release_location_clear_uses_the_worktree_registry_identity() {
+        use super::{LiveRelease, SandboxRelease};
+        use thegn_core::config::Config;
+
+        let db = Db::open_memory().unwrap();
+        db.put_worktree("tab", ROOT, WORKTREE, "feature", Some("provider-a"), None)
+            .unwrap();
+        db.put_worktree(
+            "tab",
+            ROOT,
+            "/repo/other",
+            "other",
+            Some("provider-b"),
+            None,
+        )
+        .unwrap();
+        let cfg = Config::default();
+        let ops = LiveRelease { cfg: &cfg, db: &db };
+
+        ops.clear_location(WORKTREE).unwrap();
+
+        assert_eq!(db.location_for(WORKTREE).unwrap(), None);
+        assert_eq!(
+            db.location_for("/repo/other").unwrap().as_deref(),
+            Some("provider-b")
+        );
+    }
+}
+
+#[cfg(test)]
+mod worktree_key_tests {
+    use std::path::Path;
+    use thegn_core::db::Db;
+    use thegn_core::store::{WorkspaceStore, WorktreeAuxStore};
+
+    /// THE-3298: `thegn land --worktree <alias>` must keep bookkeeping under
+    /// the existing registry key, even when Git and the argument resolve to a
+    /// different spelling. Before the fix `run` keyed by the Git path or the
+    /// argument verbatim, either of which could miss a symlinked registry key.
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "creates an isolated git worktree fixture"
+    )]
+    fn explicit_worktree_argument_keeps_the_existing_alias_registry_key() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let real_worktrees = temp.path().join("worktrees");
+        std::fs::create_dir(&real_worktrees).unwrap();
+        let linked_worktrees = temp.path().join("worktrees-link");
+        let linked =
+            crate::platform::symlink_dir_for_test(&real_worktrees, &linked_worktrees).is_ok();
+        let worktree_parent = if linked {
+            linked_worktrees
+        } else {
+            // Keep the lexical-alias case on hosts where symlinks are unavailable.
+            repo.join("..").join("worktrees")
+        };
+        let wt = worktree_parent.join("wt");
+        let git = |dir: &Path, args: &[&str]| {
+            let output = thegn_core::util::git_cmd(dir)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@e")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@e")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(
+            &repo,
+            &[
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--allow-empty",
+                "-q",
+                "-m",
+                "base",
+            ],
+        );
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feature",
+                wt.to_str().unwrap(),
+            ],
+        );
+        // The registry preserves the allocation spelling, including a symlinked
+        // worktrees directory when the host permits creating one.
+        let alias = wt.clone();
+        let cwd = std::env::current_dir().unwrap();
+        let cwd_components = cwd.components().collect::<Vec<_>>();
+        let alias_components = alias.components().collect::<Vec<_>>();
+        let common = cwd_components
+            .iter()
+            .zip(&alias_components)
+            .take_while(|(left, right)| left == right)
+            .count();
+        let mut selector = std::path::PathBuf::new();
+        for _ in common..cwd_components.len() {
+            selector.push("..");
+        }
+        for component in &alias_components[common..] {
+            selector.push(component.as_os_str());
+        }
+        let resolved = crate::cmd::resolve_worktree(Some(selector.to_string_lossy().into_owned()));
+        // The trial's resolve_worktree makes a relative selector absolute (and
+        // canonical); land must still map it back to the registry's alias key.
+        assert!(resolved.is_absolute());
+        assert_eq!(resolved.canonicalize().unwrap(), wt.canonicalize().unwrap());
+        let alias_key = alias.to_string_lossy().into_owned();
+        let root_key = repo.to_string_lossy().into_owned();
+        let db = Db::open_memory().unwrap();
+        db.put_workspace(&root_key, "repo", "repo").unwrap();
+        db.put_worktree("repo-feature", &root_key, &alias_key, "feature", None, None)
+            .unwrap();
+
+        let key = super::land_worktree_key(&db, &repo, &resolved).unwrap();
+        assert_eq!(key.to_string_lossy(), alias_key);
+        assert_eq!(key.canonicalize().unwrap(), wt.canonicalize().unwrap());
+
+        // Both the landed projection and sidebar filing use the existing key.
+        let observed = db.observe_merge_outcome(&alias_key).unwrap();
+        super::persist_landed_row(
+            &db,
+            &observed,
+            super::LandedRowFacts {
+                worktree: &key,
+                branch: "feature",
+                repo_root: &repo,
+                target_branch: "main",
+                result_oid: "folded-commit",
+                trusted_audit: None,
+            },
+        )
+        .unwrap();
+        let cfg = thegn_core::config::Config::default();
+        crate::merge_lifecycle::apply_landed_in_place_checked(
+            &cfg.repo_merge_queue(&repo),
+            &db,
+            &repo,
+            &alias_key,
+            "feature",
+        )
+        .unwrap();
+        assert_eq!(
+            db.list_merge_queue().unwrap()[0].worktree,
+            alias_key,
+            "landed row retains the registry key"
+        );
+        let rows = db.worktrees().unwrap();
+        assert_eq!(rows.len(), 1, "filing must not create a duplicate row");
+        assert_eq!(rows[0].worktree, alias_key);
+        let merged_folder = db
+            .folders_for_workspace(&root_key)
+            .unwrap()
+            .into_iter()
+            .find(|folder| folder.name == "Merged")
+            .expect("landed filing creates the Merged folder");
+        assert_eq!(
+            rows[0].folder_id,
+            Some(merged_folder.folder_id),
+            "sidebar filing updates the existing registry row"
         );
     }
 }

@@ -67,6 +67,15 @@ loop, and these viewers depend on no AI/agent layer.
 External document renderers SHALL receive a synthetic home and staging-local
 Puppeteer cache path. Host `PUPPETEER_CACHE_DIR` and
 `PUPPETEER_EXECUTABLE_PATH` values MUST NOT be passed to renderer processes.
+PDF and Mermaid renderers MUST receive only a private staged input, and MUST
+run with a minimal environment, no network, a read-only host runtime, and
+writes confined to the private staging directory. The host home and runtime
+socket tree MUST be hidden. Renderer binaries shadowed by the previewed
+repository MUST be refused. When the containment profile is unavailable, the
+renderer MUST NOT run and the preview MUST show a safe text fallback with an
+explicit containment-unavailable state on every platform. A timed-out
+containment probe MAY be retried by a later preview, while a second renderer
+attempt in the same PDF preview reuses that timeout outcome.
 
 #### Scenario: CSV renders as a table
 
@@ -74,11 +83,22 @@ Puppeteer cache path. Host `PUPPETEER_CACHE_DIR` and
 - **THEN** the preview pane shows the data as a bounded, scrollable table of rows
   and columns
 
+#### Scenario: CSV at the exact row cap is complete
+
+- **WHEN** a CSV contains exactly the preview row limit and no later row
+- **THEN** the preview shows every row without a truncation indicator
+
 #### Scenario: Mermaid renders via the graphics path on a capable terminal
 
 - **WHEN** the user previews a Mermaid document on a terminal that supports kitty
-  graphics and a Mermaid renderer is available
+  graphics and a usable contained Mermaid renderer is available
 - **THEN** the rendered diagram is shown through the graphics preview path
+
+#### Scenario: Mermaid safely falls back when contained rendering is unavailable
+
+- **WHEN** the user previews a Mermaid document and no usable contained renderer
+  is available
+- **THEN** the preview shows its source with the renderer refusal reason
 
 #### Scenario: PDF falls back to text without graphics support
 
@@ -86,11 +106,64 @@ Puppeteer cache path. Host `PUPPETEER_CACHE_DIR` and
 - **THEN** the preview pane shows an extracted-text representation instead of
   failing
 
+#### Scenario: PDF renders through graphics with usable containment
+
+- **WHEN** the user previews a PDF on a graphics-capable terminal and a usable
+  contained PDF renderer is available
+- **THEN** the first page is shown through the graphics preview path
+
+#### Scenario: PDF preserves a containment refusal in its text fallback
+
+- **WHEN** the user previews a PDF and no usable contained renderer is
+  available
+- **THEN** the preview shows extracted text with the renderer refusal reason,
+  or the refusal reason alone when text extraction is unavailable
+
 #### Scenario: Jupyter notebook renders cells in order
 
 - **WHEN** the user previews a `.ipynb` notebook
 - **THEN** its cells render in order with code cells highlighted, markdown cells
   shown as text, and image outputs noted for the graphics path
+
+#### Scenario: Word documents fall back to bounded extracted text
+
+- **WHEN** the user previews a `.docx` file
+- **THEN** the preview pane shows extracted document paragraphs within its
+  line and character limits, or a clear unavailable message when extraction
+  cannot proceed
+
+#### Scenario: Archives fall back to a bounded entry listing
+
+- **WHEN** the user previews a zip-based or tar archive
+- **THEN** the preview pane shows a bounded list of sanitized entry names and
+  sizes and indicates when the listing is truncated; a corrupt archive shows
+  an unavailable note followed by a bounded hex prefix
+
+#### Scenario: Unsupported binary files fall back to hex
+
+- **WHEN** the user previews an unrecognized binary file
+- **THEN** the preview pane shows a hex dump of its bounded prefix instead of
+  reporting that the file is unpreviewable
+
+### Requirement: Dragging a file inserts a context-safe payload
+
+Dragging a file row SHALL insert a shell-quoted repo-relative path into a
+terminal pane. Paths containing control characters SHALL be refused, and a
+click without pointer movement SHALL remain a row selection. A relative
+Markdown link SHALL be inserted into a Markdown editor when its UI-tracked
+document is compatible at release time; read-only previews and incompatible
+editors SHALL have no insertion affordance.
+
+#### Scenario: Drop a file on a terminal pane
+
+- **WHEN** the user drags a file row onto a terminal pane
+- **THEN** its shell-safe path is pasted without being executed
+
+#### Scenario: Drop a file on a Markdown editor
+
+- **WHEN** the user drags a file row onto a Markdown-compatible editor
+- **THEN** a link with a literal-text-escaped basename and a path relative to
+  the receiving document is pasted without being executed
 
 ### Requirement: The file manager is a provider seam
 
@@ -142,6 +215,31 @@ providers without the corresponding caps.
 - **WHEN** the default yazi kind opens the drawer
 - **THEN** the private config is prepared, the accent theme regenerated, git
   status and control plugins active — identical to the pre-seam behavior
+
+### Requirement: Drawer control messages survive PTY read boundaries and exact paths
+
+The host SHALL decode the drawer control channel as a stream per visible drawer
+pane. Bytes from an unterminated `ESC ]` MUST be carried into the next PTY read
+up to 12,352 wire bytes, enough for a 4 KiB native path encoded at three bytes
+per byte plus the OSC framing. A fresh `ESC` interrupts an unterminated OSC and
+starts a new escape sequence. Each complete command in a read MUST be yielded
+once and in order. Carry MUST be cleared when the drawer is hidden or restored.
+The versioned `editor;v1;` payload SHALL be percent-encoded path bytes; the host
+MUST decode it byte-exact to a path and open that exact path. It MUST reject
+legacy unversioned editor frames, relative paths, malformed escapes, embedded
+NULs and raw control bytes instead of opening a guessed path.
+
+#### Scenario: A close message split across two reads
+
+- **WHEN** yazi's `ESC ] 5379;close BEL` arrives as `ESC ] 5379;cl` in one PTY
+  read and `ose BEL` in the next
+- **THEN** the drawer closes once
+
+#### Scenario: A filename with non-UTF-8 or terminator bytes
+
+- **WHEN** the hovered file's name holds a non-UTF-8 byte, a `BEL` or `ESC \`
+- **THEN** the plugin percent-encodes those bytes, the host decodes and opens
+  the exact path, and no truncated or substituted path is opened
 
 ### Requirement: The drawer file manager reports a probe
 

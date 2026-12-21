@@ -12,6 +12,11 @@ on-demand build-output accounting so Cargo activity does not trigger repeated
 full-tree walks. Timer rounds SHALL preserve accurate totals and fresh inputs
 for reclaim while falling back to bounded polling when watch coverage cannot be
 established. Neither lane SHALL schedule fixed short-interval work while idle.
+If the LOC lane refuses a watch or lifecycle kick because its bounded queue is
+full, it SHALL retain that trigger for a later attempt. A round already in
+flight SHALL NOT close a gate that a later kick reopened. A registry read
+failure SHALL remain an error so orphan sweeps do not treat an unknown registry
+as empty.
 
 #### Scenario: An unchanged registry stays idle
 
@@ -27,3 +32,15 @@ established. Neither lane SHALL schedule fixed short-interval work while idle.
 - **THEN** LOC may recount that worktree after its existing debounce and disk
   retains the change until the active walk floor permits a measurement; build
   output does not cause repeated full-tree walks
+
+#### Scenario: A saturated LOC lane retries the watch
+
+- **WHEN** the LOC lane refuses a watcher-triggered round because its queue is
+  full
+- **THEN** the LOC change remains pending and a later scanner trigger may
+  process it
+
+#### Scenario: A kick arrives during a measurement round
+
+- **WHEN** a round is running as a lifecycle kick reopens its lane gate
+- **THEN** the older round SHALL leave the gate open for the next pump

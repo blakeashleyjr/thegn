@@ -160,6 +160,7 @@ mod tests {
 
     fn ok() -> EnvProviderConfig {
         EnvProviderConfig {
+            api_version: None,
             team_id: "team_abc1".into(),
             project_id: "prj_Xy9".into(),
             ..Default::default()
@@ -244,6 +245,7 @@ mod tests {
     #[test]
     fn model_credentials_modes() {
         let mode = |m| EnvProviderConfig {
+            api_version: None,
             model_credentials: m,
             ..ok()
         };
@@ -261,6 +263,7 @@ mod tests {
     #[test]
     fn interactive_host_suffixes_checked() {
         let with = |s: &[&str]| EnvProviderConfig {
+            api_version: None,
             interactive_host_suffixes: s.iter().map(|x| (*x).to_string()).collect(),
             ..ok()
         };
@@ -297,6 +300,7 @@ mod tests {
     #[test]
     fn egress_allow_checked() {
         let with = |s: &[&str]| EnvProviderConfig {
+            api_version: None,
             egress_allow: s.iter().map(|x| (*x).to_string()).collect(),
             ..ok()
         };
@@ -309,6 +313,7 @@ mod tests {
     #[test]
     fn host_suffix_error_has_no_value() {
         let pc = EnvProviderConfig {
+            api_version: None,
             interactive_host_suffixes: vec!["SECRET.example".into()],
             ..ok()
         };

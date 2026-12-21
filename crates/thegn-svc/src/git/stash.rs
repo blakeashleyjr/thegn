@@ -1,4 +1,4 @@
-//! Stash operations, including the staged-only (git ≥ 2.35) and
+//! Stash operations, including staged-only (git ≥ 2.35), keep-index, and
 //! unstaged-only (temp-commit dance) variants.
 
 use super::{GitBackend, run_w, run_w_locked};
@@ -83,6 +83,12 @@ pub trait StashOps: GitBackend {
         run_w(loc, &[], &["stash", "push", "--staged", "-m", message]).map(|_| ())
     }
 
+    /// Stash staged and unstaged changes while leaving the staged changes
+    /// applied in the index and worktree (`git stash push --keep-index`).
+    fn stash_keep_index(&self, loc: &GitLoc, message: &str) -> Result<()> {
+        run_w(loc, &[], &["stash", "push", "--keep-index", "-m", message]).map(|_| ())
+    }
+
     /// Stash only the UNSTAGED changes: park the index in a temp commit,
     /// stash what remains (incl. untracked), then soft-reset the temp commit
     /// away — the index comes back exactly as it was.
@@ -137,6 +143,28 @@ fn stash_unstaged_within(loc: &GitLoc, message: &str, wait: std::time::Duration)
     } else {
         None
     };
+    // The temp commit must be a plain one-parent commit that `reset --soft
+    // HEAD^` can undo. On an unborn branch it would be a root commit with no
+    // `HEAD^`, and during a merge/cherry-pick/revert `git commit` concludes
+    // that operation (consuming MERGE_HEAD etc.), so the soft reset would
+    // silently throw away the in-progress merge state. Refuse up front.
+    let (head_exit, _) = super::run_status(loc, &["rev-parse", "-q", "--verify", "HEAD^{commit}"])?;
+    match head_exit {
+        0 => {}
+        1 => {
+            bail!("cannot stash only unstaged changes before the first commit; nothing was changed")
+        }
+        status => bail!(
+            "cannot determine HEAD before unstaged-only stash (git exited {status}); nothing was changed"
+        ),
+    }
+    for pseudo in ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"] {
+        if loc.read_git_path_checked(pseudo)?.is_some() {
+            bail!(
+                "cannot stash only unstaged changes while {pseudo} exists (a merge, cherry-pick or revert is in progress); finish or abort it first; nothing was changed"
+            );
+        }
+    }
     run_w(
         loc,
         &[],
@@ -148,7 +176,23 @@ fn stash_unstaged_within(loc: &GitLoc, message: &str, wait: std::time::Duration)
             "[thegn] temp index",
         ],
     )?;
-    let stashed = run_w(loc, &[], &["stash", "push", "-u", "-m", message]);
+    // `refs/stash` is shared across linked worktrees and an identical stash
+    // can reuse its object id. Use this invocation's result instead. Git emits
+    // this stable English message when there was nothing to save.
+    let stashed = (|| {
+        #[cfg(test)]
+        UNSTAGED_STASH_STEP_HOOK.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().as_mut() {
+                hook("before-push");
+            }
+        });
+        let output = run_w(
+            loc,
+            &[("LC_ALL", "C")],
+            &["stash", "push", "-u", "-m", message],
+        )?;
+        ensure_stash_push_saved(&output)
+    })();
     // Always restore the index, even when the stash failed (e.g. nothing
     // unstaged to stash).
     #[cfg(test)]
@@ -168,6 +212,16 @@ fn stash_unstaged_within(loc: &GitLoc, message: &str, wait: std::time::Duration)
             "restoring the index after a failed stash also failed ({restore}); the temp commit \"[thegn] temp index\" is still on HEAD"
         ))),
     }
+}
+
+fn ensure_stash_push_saved(output: &str) -> Result<()> {
+    if output
+        .lines()
+        .any(|line| line.trim() == "No local changes to save")
+    {
+        bail!("no unstaged changes to stash; nothing was saved");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -323,6 +377,206 @@ mod tests {
         let patch = repo.out(&["stash", "show", "-p", "stash@{0}"]);
         assert!(patch.contains("b.txt"), "{patch}");
         assert!(!patch.contains("a.txt"), "{patch}");
+    }
+
+    /// Regression (THE-3434): with only staged changes, `git stash push -u`
+    /// after the temp commit has nothing to save and exits 0; the op must
+    /// report that rather than claim a stash that does not exist.
+    #[test]
+    fn stash_unstaged_reports_when_nothing_was_saved() {
+        let repo = TestRepo::new("st-unstaged-nothing");
+        ident(&repo.dir);
+        repo.commit_file("a.txt", "a1\n", "c0");
+        let head = repo.head();
+        let loc = repo.loc();
+        std::fs::write(repo.dir.join("a.txt"), "a2\n").unwrap();
+        git_in(&repo.dir, &["add", "a.txt"]);
+        let staged_before = repo.out(&["diff", "--cached"]);
+
+        let error = stash_unstaged_within(&loc, "unstaged only", std::time::Duration::from_secs(5))
+            .unwrap_err();
+
+        assert!(
+            format!("{error:#}").contains("nothing was saved"),
+            "{error:#}"
+        );
+        assert!(CliGit.stash_list(&loc).unwrap().is_empty());
+        assert_eq!(repo.head(), head, "temp commit was soft-reset away");
+        assert_eq!(repo.out(&["diff", "--cached"]), staged_before);
+    }
+
+    /// Regression (THE-3434): another writer can move the shared stash ref
+    /// after this operation starts. An empty push must still be reported as
+    /// empty, regardless of that ref movement, and the staged index is restored.
+    #[test]
+    fn stash_unstaged_does_not_claim_a_concurrent_stash_as_its_own() {
+        let repo = TestRepo::new("st-unstaged-concurrent-stash");
+        ident(&repo.dir);
+        repo.commit_file("a.txt", "a1\n", "c0");
+        let head = repo.head();
+        let loc = repo.loc();
+        std::fs::write(repo.dir.join("a.txt"), "a2\n").unwrap();
+        git_in(&repo.dir, &["add", "a.txt"]);
+        let staged_before = repo.out(&["diff", "--cached"]);
+        let hook_dir = repo.dir.clone();
+        UNSTAGED_STASH_STEP_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |step| {
+                if step == "before-push" {
+                    std::fs::write(hook_dir.join("concurrent.txt"), "external\n").unwrap();
+                    git_in(&hook_dir, &["stash", "push", "-u", "-m", "concurrent"]);
+                }
+            }));
+        });
+
+        let result =
+            stash_unstaged_within(&loc, "unstaged only", std::time::Duration::from_secs(5));
+        UNSTAGED_STASH_STEP_HOOK.with(|hook| *hook.borrow_mut() = None);
+
+        let error = result.unwrap_err();
+        assert!(
+            format!("{error:#}").contains("nothing was saved"),
+            "{error:#}"
+        );
+        assert_eq!(CliGit.stash_list(&loc).unwrap().len(), 1);
+        assert_eq!(repo.head(), head, "temp commit was soft-reset away");
+        assert_eq!(repo.out(&["diff", "--cached"]), staged_before);
+    }
+
+    /// Regression (THE-3434): a successful push is recognized from its own
+    /// output even when Git can reuse the existing stash object id.
+    #[test]
+    fn stash_push_success_result_does_not_depend_on_stash_oid_change() {
+        let output = "Saved working directory and index state WIP on main: abc1234 base\n";
+        assert!(super::ensure_stash_push_saved(output).is_ok());
+    }
+
+    #[test]
+    fn stash_unstaged_refuses_during_a_merge_and_keeps_merge_state() {
+        let repo = TestRepo::new("st-unstaged-merge");
+        ident(&repo.dir);
+        repo.commit_file("base.txt", "base\n", "c0");
+        let main = repo.out(&["rev-parse", "--abbrev-ref", "HEAD"]);
+        git_in(&repo.dir, &["checkout", "-q", "-b", "side"]);
+        repo.commit_file("side.txt", "side\n", "side");
+        git_in(&repo.dir, &["checkout", "-q", &main]);
+        repo.commit_file("main.txt", "main\n", "main");
+        git_in(
+            &repo.dir,
+            &["merge", "-q", "--no-commit", "--no-ff", "side"],
+        );
+        std::fs::write(repo.dir.join("main.txt"), "dirty\n").unwrap();
+        let head = repo.head();
+        let loc = repo.loc();
+
+        let error = CliGit.stash_unstaged(&loc, "unstaged only").unwrap_err();
+
+        assert!(error.to_string().contains("MERGE_HEAD"), "{error:#}");
+        assert_eq!(repo.head(), head, "no temp commit");
+        assert!(
+            repo.dir.join(".git/MERGE_HEAD").exists(),
+            "the in-progress merge must survive"
+        );
+        assert!(CliGit.stash_list(&loc).unwrap().is_empty());
+        assert_eq!(read(&repo, "main.txt"), "dirty\n");
+    }
+
+    #[test]
+    fn stash_unstaged_refuses_on_an_unborn_branch() {
+        let repo = TestRepo::new("st-unstaged-unborn");
+        ident(&repo.dir);
+        std::fs::write(repo.dir.join("a.txt"), "a\n").unwrap();
+        git_in(&repo.dir, &["add", "a.txt"]);
+        std::fs::write(repo.dir.join("a.txt"), "b\n").unwrap();
+        let loc = repo.loc();
+
+        assert!(CliGit.stash_unstaged(&loc, "unstaged only").is_err());
+        assert!(
+            repo.out(&["rev-list", "--all"]).is_empty(),
+            "no temp root commit left behind"
+        );
+        assert_eq!(read(&repo, "a.txt"), "b\n");
+    }
+
+    #[test]
+    fn stash_unstaged_ignores_a_same_named_ref_without_operation_marker() {
+        let repo = TestRepo::new("st-unstaged-marker-ref");
+        ident(&repo.dir);
+        repo.commit_file("a.txt", "one\n", "base");
+        git_in(&repo.dir, &["tag", "MERGE_HEAD"]);
+        std::fs::write(repo.dir.join("a.txt"), "two\n").unwrap();
+
+        CliGit.stash_unstaged(&repo.loc(), "unstaged only").unwrap();
+
+        assert_eq!(read(&repo, "a.txt"), "one\n");
+        assert_eq!(CliGit.stash_list(&repo.loc()).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn stash_unstaged_fails_closed_when_operation_marker_probe_fails() {
+        let repo = TestRepo::new("st-unstaged-marker-probe");
+        repo.commit_file("a.txt", "one\n", "base");
+        std::fs::create_dir(repo.dir.join(".git/CHERRY_PICK_HEAD")).unwrap();
+        std::fs::write(repo.dir.join("a.txt"), "two\n").unwrap();
+        let head = repo.head();
+
+        assert!(CliGit.stash_unstaged(&repo.loc(), "unstaged only").is_err());
+
+        assert_eq!(repo.head(), head);
+        assert_eq!(read(&repo, "a.txt"), "two\n");
+        assert!(CliGit.stash_list(&repo.loc()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn stash_keep_index_captures_mixed_changes_and_leaves_staged_changes_applied() {
+        let repo = TestRepo::new("st-keep-index");
+        ident(&repo.dir);
+        repo.commit_file("staged.txt", "base staged\n", "c0");
+        repo.commit_file("unstaged.txt", "base unstaged\n", "c1");
+        let loc = repo.loc();
+
+        std::fs::write(repo.dir.join("staged.txt"), "staged change\n").unwrap();
+        git_in(&repo.dir, &["add", "staged.txt"]);
+        std::fs::write(repo.dir.join("unstaged.txt"), "unstaged change\n").unwrap();
+
+        CliGit.stash_keep_index(&loc, "keep index").unwrap();
+
+        assert_eq!(
+            repo.out(&["diff", "--cached", "--name-only"]),
+            "staged.txt",
+            "the staged change remains in the index"
+        );
+        assert_eq!(read(&repo, "staged.txt"), "staged change\n");
+        assert_eq!(
+            read(&repo, "unstaged.txt"),
+            "base unstaged\n",
+            "the unstaged change is removed from the worktree"
+        );
+        let patch = repo.out(&["stash", "show", "-p", "stash@{0}"]);
+        assert!(patch.contains("staged.txt"), "{patch}");
+        assert!(patch.contains("unstaged.txt"), "{patch}");
+        assert!(patch.contains("+staged change"), "{patch}");
+        assert!(patch.contains("+unstaged change"), "{patch}");
+    }
+
+    #[test]
+    fn stash_keep_index_refuses_when_the_mutation_lock_is_held() {
+        let repo = TestRepo::new("st-keep-index-lock");
+        ident(&repo.dir);
+        repo.commit_file("staged.txt", "base staged\n", "c0");
+        repo.commit_file("unstaged.txt", "base unstaged\n", "c1");
+        std::fs::write(repo.dir.join("staged.txt"), "staged change\n").unwrap();
+        git_in(&repo.dir, &["add", "staged.txt"]);
+        std::fs::write(repo.dir.join("unstaged.txt"), "unstaged change\n").unwrap();
+        let loc = repo.loc();
+        let lock_path = thegn_core::util::git_common_dir(&repo.dir).join("thegn-git.lock");
+        std::fs::create_dir(lock_path).unwrap();
+
+        let error = CliGit.stash_keep_index(&loc, "keep index").unwrap_err();
+        assert!(error.to_string().contains("mutation lock"), "{error}");
+        assert!(CliGit.stash_list(&loc).unwrap().is_empty());
+        assert_eq!(repo.out(&["diff", "--cached", "--name-only"]), "staged.txt");
+        assert_eq!(read(&repo, "staged.txt"), "staged change\n");
+        assert_eq!(read(&repo, "unstaged.txt"), "unstaged change\n");
     }
 
     #[test]

@@ -742,7 +742,11 @@ pub fn parse_event_line(line: &str) -> Option<EngineEvent> {
     let exit_code = strv(attrs, "exitCode")
         .and_then(|s| s.parse().ok())
         .or_else(|| int(&v, "ContainerExitCode").and_then(|n| i32::try_from(n).ok()));
-    let time = int(&v, "time").or_else(|| int(&v, "Time"))?;
+    // Docker and podman 5 write an integer `time`; podman 4 writes `Time` as
+    // an RFC 3339 string.
+    let time = int(&v, "time")
+        .or_else(|| int(&v, "Time"))
+        .or_else(|| timestamp(v.get("Time")))?;
     Some(EngineEvent {
         id: id.to_owned(),
         name: name.to_owned(),

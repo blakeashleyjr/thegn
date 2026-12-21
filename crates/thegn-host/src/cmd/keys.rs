@@ -46,16 +46,23 @@ pub enum Action {
     },
 }
 
-pub fn run(cfg: &Config, action: &Action) -> Result<()> {
+pub fn run_with_context(
+    cfg: &Config,
+    action: &Action,
+    repo_root: Option<&std::path::Path>,
+    slug: Option<&str>,
+) -> Result<()> {
+    let layers = cfg.effective_keybinds(repo_root, slug);
     match action {
-        Action::List { zone, json } => list(cfg, zone.as_deref(), *json),
-        Action::Validate => validate(cfg),
-        Action::Hints { zone } => hints(cfg, zone),
+        Action::List { zone, json } => list(cfg, &layers, zone.as_deref(), *json),
+        Action::Validate => validate(cfg, &layers),
+        Action::Hints { zone } => hints(cfg, &layers, zone),
     }
 }
 
 /// One printable binding. A flattened [`crate::keymap_merge::Binding`]: the
-/// table shows a single chord per row, with `—` for palette-only actions.
+/// chord column shows every chord, separated by ` / `, or `—` for palette-only
+/// actions.
 struct Row {
     chord: String,
     id: String,
@@ -64,16 +71,23 @@ struct Row {
     source: &'static str,
 }
 
-/// Every binding, from the shared fold in [`crate::keymap_merge`] — the same
+/// Every binding, from the shared fold in `crate::keymap_merge` — the same
 /// set the generated Keybindings help page renders, so the CLI and the in-app
 /// page can never disagree.
+#[cfg(test)]
 fn collect(cfg: &Config) -> Vec<Row> {
-    crate::keymap_merge::collect(cfg)
+    let layers = cfg.effective_keybinds(None, None);
+    collect_with_layers(cfg, &layers)
+}
+
+fn collect_with_layers(cfg: &Config, layers: &[thegn_core::config::KeybindConfig]) -> Vec<Row> {
+    crate::keymap_merge::collect_with_layers(cfg, layers)
         .into_iter()
         .map(|b| Row {
             // Palette-only actions have no chord but are still bindable — list
-            // them so users can see the id they'd put in `[keybinds]`.
-            chord: b.chords.first().cloned().unwrap_or_else(|| "—".to_string()),
+            // them so users can see the id they'd put in `[keybinds]`. Keep
+            // every default chord on multi-chord host specs visible as well.
+            chord: display_chords(&b.chords),
             id: b.id,
             label: b.label,
             zone: b.zone,
@@ -82,8 +96,36 @@ fn collect(cfg: &Config) -> Vec<Row> {
         .collect()
 }
 
-fn list(cfg: &Config, zone: Option<&str>, json: bool) -> Result<()> {
-    let rows: Vec<Row> = collect(cfg)
+fn display_chords(chords: &[String]) -> String {
+    if chords.is_empty() {
+        "—".to_string()
+    } else {
+        chords
+            .iter()
+            .map(|chord| {
+                chord
+                    .chars()
+                    .map(|c| {
+                        if c.is_control() {
+                            c.escape_default().to_string()
+                        } else {
+                            c.to_string()
+                        }
+                    })
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join(" / ")
+    }
+}
+
+fn list(
+    cfg: &Config,
+    layers: &[thegn_core::config::KeybindConfig],
+    zone: Option<&str>,
+    json: bool,
+) -> Result<()> {
+    let rows: Vec<Row> = collect_with_layers(cfg, layers)
         .into_iter()
         .filter(|r| zone.is_none_or(|z| r.zone == z))
         .collect();
@@ -160,8 +202,8 @@ fn super_chords(actions: &[thegn_core::keymap::Resolved]) -> Vec<(String, String
         .collect()
 }
 
-fn validate(cfg: &Config) -> Result<()> {
-    let actions = keymap::effective(cfg);
+fn validate(cfg: &Config, layers: &[thegn_core::config::KeybindConfig]) -> Result<()> {
+    let actions = keymap::effective_with_keybind_layers(cfg, layers);
     for (chord, id) in super_chords(&actions) {
         outln!(
             "! {chord} ({id}) uses Super/Cmd, which macOS terminals do not \
@@ -193,15 +235,17 @@ fn validate(cfg: &Config) -> Result<()> {
     anyhow::bail!("keybind validation failed");
 }
 
-fn hints(cfg: &Config, zone: &str) -> Result<()> {
+fn hints(cfg: &Config, layers: &[thegn_core::config::KeybindConfig], zone: &str) -> Result<()> {
     let pairs = match zone {
         // `None` = unknown: this subcommand lists what is bound, it does not
         // own a raw tty to probe the terminal with, and unknown never hides a
         // row (THE-70).
         // A static listing, with no live sidebar to read a mode from.
-        "sidebar" => {
-            crate::sidebar_keytable::footer_hints(cfg, None, crate::sidebar::SortMode::default())
-        }
+        "sidebar" => crate::sidebar_keytable::footer_hints_with_layers(
+            layers,
+            None,
+            crate::sidebar::SortMode::default(),
+        ),
         "splash" => crate::logotype::splash_hints(cfg)
             .into_iter()
             .map(|h| (h.chord, h.label.to_string()))
@@ -231,7 +275,9 @@ mod tests {
     /// and this command both check.
     #[test]
     fn validate_passes_on_defaults() {
-        assert!(validate(&Config::default()).is_ok());
+        let cfg = Config::default();
+        let layers = cfg.effective_keybinds(None, None);
+        assert!(validate(&cfg, &layers).is_ok());
     }
 
     /// A forced duplicate fails, and fails loudly (non-zero exit).
@@ -240,7 +286,8 @@ mod tests {
         let mut cfg = Config::default();
         // Put two actions on one chord.
         cfg.keybinds.insert("toggle-sidebar".into(), "Alt w".into());
-        let err = validate(&cfg).expect_err("duplicate must fail validation");
+        let layers = cfg.effective_keybinds(None, None);
+        let err = validate(&cfg, &layers).expect_err("duplicate must fail validation");
         assert!(err.to_string().contains("validation failed"), "{err}");
     }
 
@@ -281,8 +328,75 @@ mod tests {
     }
 
     #[test]
+    fn list_rows_display_every_chord() {
+        assert_eq!(
+            display_chords(&["Ctrl-Left".to_string(), "Ctrl-h".to_string()]),
+            "Ctrl-Left / Ctrl-h"
+        );
+    }
+
+    #[test]
+    fn list_rows_include_all_host_chords_and_rebind_to_one() {
+        let cfg = Config::default();
+        let layers = cfg.effective_keybinds(None, None);
+        let row = collect_with_layers(&cfg, &layers)
+            .into_iter()
+            .find(|row| row.id == "scroll-up")
+            .expect("scroll-up host binding listed");
+        assert_eq!(row.chord, "Shift-PageUp / PageUp");
+
+        let mut cfg = Config::default();
+        cfg.keybinds.insert("scroll-up".into(), "Alt u".into());
+        let layers = cfg.effective_keybinds(None, None);
+        let row = collect_with_layers(&cfg, &layers)
+            .into_iter()
+            .find(|row| row.id == "scroll-up")
+            .expect("scroll-up host binding listed after rebind");
+        assert_eq!(row.chord, "Alt-u");
+    }
+
+    #[test]
+    fn list_display_escapes_terminal_control_characters() {
+        let rendered = display_chords(&["scroll\u{1b}[31m".to_string()]);
+        assert_eq!(rendered, "scroll\\u{1b}[31m");
+        assert!(!rendered.chars().any(char::is_control));
+    }
+
+    #[test]
+    fn workspace_override_is_listed_and_workspace_conflict_fails_validation() {
+        let cfg: Config =
+            toml::from_str("[workspace.myrepo.keybinds]\nnew-worktree = \"Ctrl Space\"\n").unwrap();
+        let layers = cfg.effective_keybinds(None, Some("myrepo"));
+        let rows = collect_with_layers(&cfg, &layers);
+        let row = rows
+            .iter()
+            .find(|row| row.id == "new-worktree")
+            .expect("worktree action is listed");
+        assert_eq!(row.chord, "Ctrl-Space");
+        assert!(
+            validate(&cfg, &layers).is_err(),
+            "workspace-only collision with palette must fail validation"
+        );
+        assert!(
+            run_with_context(
+                &cfg,
+                &Action::List {
+                    zone: None,
+                    json: true,
+                },
+                None,
+                Some("myrepo"),
+            )
+            .is_ok()
+        );
+        assert!(run_with_context(&cfg, &Action::Validate, None, Some("myrepo")).is_err());
+    }
+
+    #[test]
     fn hints_rejects_an_unknown_zone() {
-        assert!(hints(&Config::default(), "nope").is_err());
+        let cfg = Config::default();
+        let layers = cfg.effective_keybinds(None, None);
+        assert!(hints(&cfg, &layers, "nope").is_err());
     }
 
     #[test]

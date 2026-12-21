@@ -1,0 +1,4 @@
+$ podman machine inspect --format json
+Error: podman-machine-default: VM does not exist
+
+[rc=125]

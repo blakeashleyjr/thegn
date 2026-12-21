@@ -229,7 +229,9 @@ fn clean_or(value: &str, fallback: &str) -> String {
     }
 }
 
-fn clean(value: &str) -> String {
+/// Display-safe text for a status line / notice: controls, bidi and zero-width
+/// marks stripped, whitespace collapsed, capped at [`MAX_DISPLAY_CHARS`].
+pub(crate) fn clean(value: &str) -> String {
     thegn_core::inbox::sanitize_text(value, MAX_DISPLAY_CHARS)
 }
 

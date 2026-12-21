@@ -1,0 +1,8 @@
+[[plugins]]
+id = "hello"
+name = "Hello segment"
+version = "0.1.0"
+api = "0.6.0"
+capabilities = ["surface:statusbar"]
+command = ["sh", "../hello.sh"]
+mode = "one_shot"

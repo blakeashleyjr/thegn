@@ -153,7 +153,10 @@ fn sanitize(dev: Devshell) -> Devshell {
             .split(':')
             .filter(|entry| {
                 let path = Path::new(entry);
-                path.is_absolute()
+                // A NUL can never reach a process environment; an entry
+                // carrying one would make the whole pane spawn fail.
+                !entry.contains('\0')
+                    && path.is_absolute()
                     && path
                         .strip_prefix("/nix/store")
                         .is_ok_and(|rest| !rest.as_os_str().is_empty())
@@ -168,7 +171,10 @@ fn sanitize(dev: Devshell) -> Devshell {
         .vars
         .into_iter()
         .filter(|(name, value)| {
-            valid_name(name) && !is_noise(name) && value.len() <= MAX_ENV_VALUE_BYTES
+            valid_name(name)
+                && !is_noise(name)
+                && value.len() <= MAX_ENV_VALUE_BYTES
+                && !value.contains('\0')
         })
         .collect();
     vars.sort();
@@ -719,6 +725,30 @@ mod tests {
         );
         std::fs::write(&path, vec![b' '; 1024 * 1024 + 1]).unwrap();
         assert!(read_cache(&path).is_none());
+    }
+
+    #[test]
+    fn cache_reader_drops_values_containing_nul() {
+        // An environment value cannot hold a NUL: injecting one makes the pane
+        // spawn fail outright, so a corrupt cache entry must lose that value
+        // instead of breaking every sandboxed pane launch for the repo.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache.json");
+        let hostile = Devshell {
+            path: Some("/nix/store/a\0b/bin:/nix/store/ok/bin".into()),
+            vars: vec![
+                ("BROKEN".into(), "x\0y".into()),
+                ("SAFE_PROJECT_FLAG".into(), "yes".into()),
+            ],
+        };
+        std::fs::write(&path, serde_json::to_vec(&hostile).unwrap()).unwrap();
+        assert_eq!(
+            read_cache(&path).unwrap(),
+            Devshell {
+                path: Some("/nix/store/ok/bin".into()),
+                vars: vec![("SAFE_PROJECT_FLAG".into(), "yes".into())],
+            }
+        );
     }
 
     #[test]

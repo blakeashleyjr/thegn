@@ -3,9 +3,9 @@
 //!
 //! This is the *emit* half of the document-viewer graphics path: the preview
 //! pane rasterizes an image / Mermaid diagram / PDF page to RGBA off the loop
-//! (see [`crate::rasterize`]), and this module turns those pixels into the bytes
+//! (see `crate::rasterize`), and this module turns those pixels into the bytes
 //! the outer terminal draws — the same kitty protocol the corner relay
-//! ([`crate::kitty_relay`]) forwards, but transmitted first-party rather than
+//! (`crate::kitty_relay`) forwards, but transmitted first-party rather than
 //! relayed from a child. Terminals without kitty support fall back to a text
 //! representation upstream, so this module is only reached on a capable
 //! terminal. Pure over its inputs (unit-tested on the byte structure); the
@@ -140,7 +140,7 @@ pub fn delete_preview() -> Vec<u8> {
 }
 
 /// Standard base64 (padded). Small local encoder — the same reason
-/// [`crate::copymode`] rolls its own: not worth a dependency.
+/// `crate::copymode` rolls its own: not worth a dependency.
 fn base64(data: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);

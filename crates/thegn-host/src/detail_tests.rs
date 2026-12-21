@@ -9,6 +9,22 @@ fn screen() -> Rect {
     }
 }
 
+#[test]
+fn network_badge_says_mcps_may_still_need_network() {
+    let overlay = open_detail_for(
+        &BarItemId::Badge(BarBadge::Network),
+        item_at(0),
+        &FrameModel::default(),
+        &StatusCtx::new_for_test(&TelemetryHistory::default()),
+    )
+    .expect("network badge has a detail view");
+    let DetailContent::KeyVal(detail) = overlay.content else {
+        panic!("network detail should be key/value content");
+    };
+    assert!(detail.pairs[0].1.contains("MCPs may still need network"));
+    assert!(!detail.pairs[0].1.contains("MCPs paused"));
+}
+
 fn item_at(y: usize) -> Rect {
     Rect {
         x: 80,
@@ -1451,8 +1467,7 @@ fn status_modal_distinguishes_probe_states() {
     use crate::detail::DaemonSessions;
     let sc = Rect::full(120, 40);
     for (state, want) in [
-        (DaemonSessions::Probing, "probing"),
-        (DaemonSessions::NoDaemon, "inline panes only"),
+        (DaemonSessions::Unknown, "unavailable"),
         (DaemonSessions::Live(vec![]), "none"),
     ] {
         let text = rendered_text(&status_modal_on(&state, sc), sc);
@@ -1700,6 +1715,49 @@ fn sections_cursor_on_its_last_row_scrolls_to_trailing_sections() {
     assert_eq!(ov.sel, 28);
     let off = cursor_row_offset(28);
     assert!(ov.scroll <= off && off < ov.scroll + ov.rows);
+}
+
+#[test]
+fn sections_click_uses_the_scrolled_cursor_table_row() {
+    let screen = Rect::full(40, 8);
+    let rows = (0..6)
+        .map(|i| RowActs {
+            id: format!("worktree-{i}"),
+            enter: Some(DetailAction::FocusWorktree(format!("/wt/{i}"))),
+            keys: Vec::new(),
+        })
+        .collect();
+    let table = Section::Table(TableSection {
+        header: vec!["worktree".into()],
+        rows: (0..6)
+            .map(|i| vec![Cell::Text(format!("wt-{i}"), Tok::Slot(S::Text))])
+            .collect(),
+        sel: Some(2),
+    });
+    let mut overlay = sections_detail(
+        "Attribution",
+        30,
+        SectionsDetail {
+            sections: vec![
+                Section::Heading {
+                    label: "by workspace".into(),
+                    note: None,
+                },
+                table,
+            ],
+            cursor: Some(SectionsCursor { table: 1, rows }),
+        },
+        Placement::Center,
+        screen,
+    );
+    overlay.sel = 2;
+    overlay.scroll = 3;
+    let inner = overlay.inner_rect(screen).expect("popup interior");
+
+    assert_eq!(
+        overlay.handle_click(inner.x + 1, inner.y + 1, screen),
+        DetailOutcome::Act(DetailAction::FocusWorktree("/wt/2".into()))
+    );
 }
 
 #[test]
@@ -2540,6 +2598,106 @@ fn enter_on_a_notification_shows_its_full_text_in_place() {
     assert_eq!(ov.title(), "Notification");
 }
 
+/// Open the notifications surface on a `cols × rows` terminal.
+fn open_notifications_on(model: &FrameModel, cols: usize, rows: usize) -> DetailOverlay {
+    let hist = TelemetryHistory::default();
+    let screen = Rect {
+        x: 0,
+        y: 0,
+        cols,
+        rows,
+    };
+    open_detail_for(
+        &BarItemId::Badge(BarBadge::Notifications),
+        item_at(39),
+        model,
+        &StatusCtx::new_for_test_on(&hist, screen),
+    )
+    .expect("notifications always opens")
+}
+
+/// THE-3440: a resize after opening notifications must update the cap used by
+/// the in-place log drill, so the tail cursor follows the viewport actually drawn.
+#[test]
+fn log_drill_uses_resized_screen_clamp() {
+    let lines: Vec<LogLine> = (0..40).map(|i| err_line(&format!("boom {i}"))).collect();
+    let model = notif_model(
+        vec![notif(
+            NotificationKind::LogError,
+            "log:thegn",
+            "40 errors in thegn.log",
+            5,
+        )],
+        lines,
+    );
+    let mut ov = open_notifications_on(&model, 80, 24);
+    assert_eq!(
+        ov.handle_key_on_screen(
+            &KeyCode::Enter,
+            Modifiers::NONE,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 80,
+                rows: 12,
+            },
+        ),
+        DetailOutcome::Pending
+    );
+    assert!(matches!(ov.content, DetailContent::Log(_)));
+    assert_eq!(ov.rows, 12 - 3, "clamped to screen − 3");
+    let viewport = ov
+        .inner_rect(Rect {
+            x: 0,
+            y: 0,
+            cols: 80,
+            rows: 12,
+        })
+        .unwrap();
+    assert_eq!(viewport.rows, 9, "viewport drawn at the resized height");
+    // Tail-pinned: the last match sits on the last drawn body row.
+    assert_eq!(ov.sel, 39);
+    assert_eq!(ov.scroll, 40 - ov.visible_rows());
+    assert_eq!(ov.sel - ov.scroll, viewport.rows - 2);
+}
+
+/// THE-3440: growing the terminal after opening notifications must let the
+/// notification drill use the larger current screen cap.
+#[test]
+fn notification_drill_uses_resized_screen_clamp() {
+    let long = format!("spawn failed: {} end-marker", "word ".repeat(200));
+    let model = notif_model(
+        vec![notif(NotificationKind::LogError, "pane", &long, 5)],
+        vec![],
+    );
+    let mut ov = open_notifications_on(&model, 80, 12);
+    assert_eq!(
+        ov.handle_key_on_screen(
+            &KeyCode::Enter,
+            Modifiers::NONE,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 80,
+                rows: 24,
+            },
+        ),
+        DetailOutcome::Pending
+    );
+    assert_eq!(ov.title(), "Notification");
+    assert!(ov.rows > 9, "drill cap grows with the screen: {}", ov.rows);
+    let viewport = ov
+        .inner_rect(Rect {
+            x: 0,
+            y: 0,
+            cols: 80,
+            rows: 24,
+        })
+        .unwrap();
+    assert_eq!(viewport.rows, ov.rows, "viewport matches the current drill size");
+    assert!(ov.sel >= ov.scroll && ov.sel < ov.scroll + viewport.rows);
+}
+
 #[test]
 fn wrap_full_text_keeps_every_word_and_breaks_long_tokens() {
     let lines = super::wrap_full_text("aaa bbb\nccc", 8);
@@ -2713,6 +2871,32 @@ fn slash_filters_rows_and_escape_clears_before_closing() {
 }
 
 #[test]
+fn promoted_worktree_notification_stays_live_in_overlay_and_chip() {
+    // The age-only host predicates put this promoted Info-default kind in
+    // Older and omit it from the chip despite the hydrated Alert override.
+    let now = thegn_core::util::now();
+    let mut model = FrameModel::default();
+    model.panel.notifications.push(thegn_core::notification::Notification {
+        id: 7,
+        kind: thegn_core::notification::NotificationKind::WorktreeCreated,
+        source_ref: "worktree".into(),
+        message: "promoted ready worktree".into(),
+        created_at_ms: now - 90_000,
+        read: false,
+        worktree_path: String::new(),
+    });
+    model.panel.notification_priority.insert(
+        "worktree_created",
+        thegn_core::notification::Priority::Alert,
+    );
+
+    assert_eq!(crate::handlers::attention::rollup(&model).count(), 1);
+    let texts = list_texts(&open_notifications(&model));
+    assert!(texts.iter().any(|text| text.contains("promoted ready worktree")));
+    assert!(!texts.iter().any(|text| text.starts_with("Older")), "{texts:?}");
+}
+
+#[test]
 fn grouped_overlay_renders_counts_groups_older_and_key_footer() {
     let mut model = FrameModel::default();
     for i in 0..3 {
@@ -2732,4 +2916,107 @@ fn grouped_overlay_renders_counts_groups_older_and_key_footer() {
     ] {
         assert!(text.contains(want), "missing {want:?} in:\n{text}");
     }
+}
+
+fn painted_text(s: &mut Surface) -> String {
+    s.screen_cells()
+        .iter()
+        .map(|row| row.iter().map(|c| c.str().to_string()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn log_view_keeps_the_pinned_newest_line_visible_on_a_short_screen() {
+    // Regression: the log drill asks for 18 rows, but the layer clamps the box
+    // to the screen. The tail pin scrolled against the requested 17 body rows,
+    // so on a short terminal the newest error — the line the drill exists to
+    // show — was scrolled past the bottom of the drawn window.
+    let lines: Vec<LogLine> = (0..30).map(|i| err_line(&format!("err-{i:02}"))).collect();
+    let mut ov = list("Notifications", Vec::new(), "", 60, 10);
+    ov.enter_log_view(lines);
+    let short = Rect::full(100, 16);
+    let mut s = Surface::new(short.cols, short.rows);
+    ov.render(&mut s, short);
+    let text = painted_text(&mut s);
+    assert!(text.contains("err-29"), "newest line not drawn:\n{text}");
+    // On a screen tall enough for the requested box nothing changes.
+    let mut tall = Surface::new(120, 40);
+    ov.render(&mut tall, screen());
+    assert!(painted_text(&mut tall).contains("err-29"));
+}
+
+#[test]
+fn actionable_list_cursor_stays_visible_when_the_box_is_clamped() {
+    // The same mismatch for an actionable list opened unclamped (`list()` does
+    // not fit to the screen): the `❯` row must be painted.
+    let rows: Vec<DetailRow> = (0..20)
+        .map(|i| {
+            DetailRow::new(Tok::Slot(S::Text), "·", format!("row-{i:02}")).on_enter(
+                DetailAction::OpenUrl(format!("https://example.invalid/{i}")),
+            )
+        })
+        .collect();
+    let mut ov = list("CI runs", rows, "", 60, 14);
+    for _ in 0..13 {
+        ov.handle_key(&KeyCode::DownArrow, Modifiers::NONE);
+    }
+    assert_eq!(ov.sel, 13);
+    let short = Rect::full(100, 12);
+    let mut s = Surface::new(short.cols, short.rows);
+    ov.render(&mut s, short);
+    let text = painted_text(&mut s);
+    assert!(
+        text.lines()
+            .any(|l| l.contains('❯') && l.contains("row-13")),
+        "cursor row not drawn:\n{text}"
+    );
+}
+
+#[test]
+fn wheel_scroll_keeps_actionable_list_cursor_with_the_painted_window() {
+    let rows: Vec<DetailRow> = (0..30)
+        .map(|i| {
+            DetailRow::new(Tok::Slot(S::Text), "·", format!("run-{i:02}"))
+                .on_enter(DetailAction::OpenUrl(format!("https://example.invalid/{i}")))
+        })
+        .collect();
+    let mut ov = list("CI runs", rows, "", 60, 14);
+    let screen = screen();
+    assert_eq!(ov.handle_wheel(1, screen), DetailOutcome::Pending);
+    assert_eq!(ov.scroll, 1);
+    assert_eq!(ov.sel, 1);
+    let mut surface = Surface::new(screen.cols, screen.rows);
+    ov.render(&mut surface, screen);
+    let text = painted_text(&mut surface);
+    assert!(
+        text.lines()
+            .any(|line| line.contains('❯') && line.contains("run-01")),
+        "wheel did not move the painted cursor:\n{text}"
+    );
+}
+
+#[test]
+fn wheel_scroll_unpins_log_cursor_from_the_tail() {
+    let lines: Vec<LogLine> = (0..30).map(|i| err_line(&format!("err-{i:02}"))).collect();
+    let mut ov = list("Notifications", Vec::new(), "", 60, 18);
+    ov.enter_log_view(lines);
+    let screen = screen();
+    assert_eq!(ov.sel, 29);
+    assert_eq!(ov.handle_wheel(-1, screen), DetailOutcome::Pending);
+    assert_eq!(ov.sel, ov.scroll);
+    assert!(matches!(&ov.content, DetailContent::Log(log) if !log.tail));
+    let mut surface = Surface::new(screen.cols, screen.rows);
+    ov.render(&mut surface, screen);
+    let text = painted_text(&mut surface);
+    assert!(text.contains("err-12"), "wheel-up row not drawn:\n{text}");
+    assert!(!text.contains("err-29"), "tail pin overrode wheel-up:\n{text}");
+}
+
+#[test]
+fn keep_row_visible_follows_the_drawn_window() {
+    assert_eq!(keep_row_visible(0, 5, 10), 0);
+    assert_eq!(keep_row_visible(0, 12, 10), 3);
+    assert_eq!(keep_row_visible(8, 3, 10), 3);
+    assert_eq!(keep_row_visible(4, 7, 0), 4);
 }

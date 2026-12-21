@@ -38,6 +38,50 @@ fn heartbeat_failure_is_terminal(error: &anyhow::Error, lease_until_ms: i64, now
         || now_ms >= lease_until_ms
 }
 
+/// One heartbeat renewal. The lease mutex is held only to snapshot and to store
+/// the renewed lease, never across the database open and write, so the agent
+/// thread's fenced writes do not queue behind a busy SQLite renewal. Returns
+/// false once the lease is confirmed lost or has expired.
+fn heartbeat_tick(
+    lease: &Mutex<PrAgentLease>,
+    renew: impl FnOnce(&PrAgentLease) -> anyhow::Result<PrAgentLease>,
+) -> bool {
+    let snapshot = lease
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    match renew(&snapshot) {
+        Ok(renewed) => {
+            let mut current = lease
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if current.key == renewed.key && current.generation == renewed.generation {
+                *current = renewed;
+            }
+            true
+        }
+        Err(error) => {
+            if heartbeat_failure_is_terminal(
+                &error,
+                snapshot.lease_until_ms,
+                thegn_core::util::now_ms(),
+            ) {
+                tracing::debug!(target: "thegn::prq", %error, "PR-agent lease heartbeat confirmed lease loss or reached its expiry");
+                return false;
+            }
+            tracing::debug!(target: "thegn::prq", %error, lease_until_ms = snapshot.lease_until_ms, "PR-agent lease heartbeat could not confirm ownership; retrying before lease expiry");
+            true
+        }
+    }
+}
+
+/// Wake no later than the lease expiry, so a run of transient renew failures is
+/// noticed as lease loss when the lease lapses, not up to one interval later.
+fn heartbeat_wait(renew_every: Duration, lease_until_ms: i64, now_ms: i64) -> Duration {
+    let left = u64::try_from(lease_until_ms.saturating_sub(now_ms)).unwrap_or(0);
+    renew_every.min(Duration::from_millis(left))
+}
+
 pub(crate) fn lease_until_ms() -> i64 {
     thegn_core::util::now_ms() + LEASE_MS
 }
@@ -78,27 +122,47 @@ impl PrAgentGuard {
             let handle = thegn_core::thread_name::spawn_named("thegn-prlease", move || {
                 crate::platform::qos::set_self(crate::platform::qos::Qos::Utility);
                 loop {
-                    match stop_rx.recv_timeout(renew_every) {
+                    let lease_until = thread_lease
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .lease_until_ms;
+                    let wait = heartbeat_wait(renew_every, lease_until, thegn_core::util::now_ms());
+                    match stop_rx.recv_timeout(wait) {
                         Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
                         Err(mpsc::RecvTimeoutError::Timeout) => {
-                            let mut current = thread_lease.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                            let result = Db::open_at(&path)
-                                .and_then(|db| db.renew_pr_agent(&current, lease_until_ms()));
-                            match result {
-                                Ok(renewed) => *current = renewed,
-                                Err(error) => {
-                                    let terminal = heartbeat_failure_is_terminal(
-                                        &error,
-                                        current.lease_until_ms,
-                                        thegn_core::util::now_ms(),
-                                    );
-                                    if terminal {
-                                        tracing::debug!(target: "thegn::prq", %error, "PR-agent lease heartbeat confirmed lease loss or reached its expiry");
-                                        thread_lost.store(true, Ordering::Release);
-                                        break;
-                                    }
-                                    tracing::debug!(target: "thegn::prq", %error, lease_until_ms = current.lease_until_ms, "PR-agent lease heartbeat could not confirm ownership; retrying before lease expiry");
+                            let renewed = heartbeat_tick(&thread_lease, |lease| {
+                                // Bound every SQLite wait by the lease's own
+                                // remaining life: a renewal that contends
+                                // past expiry is lease loss, not a retry.
+                                let remaining = |now_ms: i64| {
+                                    Duration::from_millis(
+                                        u64::try_from(lease.lease_until_ms.saturating_sub(now_ms))
+                                            .unwrap_or(0),
+                                    )
+                                };
+                                let now_ms = thegn_core::util::now_ms();
+                                if now_ms >= lease.lease_until_ms {
+                                    anyhow::bail!(thegn_core::pr_queue::PR_AGENT_LEASE_LOST);
                                 }
+                                Db::open_at_with_busy_timeout(&path, remaining(now_ms)).and_then(
+                                    |db| {
+                                        let now_ms = thegn_core::util::now_ms();
+                                        if now_ms >= lease.lease_until_ms {
+                                            anyhow::bail!(
+                                                thegn_core::pr_queue::PR_AGENT_LEASE_LOST
+                                            );
+                                        }
+                                        db.renew_pr_agent_with_timeout(
+                                            lease,
+                                            lease_until_ms(),
+                                            remaining(now_ms),
+                                        )
+                                    },
+                                )
+                            });
+                            if !renewed {
+                                thread_lost.store(true, Ordering::Release);
+                                break;
                             }
                         }
                     }
@@ -491,6 +555,249 @@ mod tests {
         std::thread::sleep(Duration::from_millis(150));
         assert!(!guard.cancel_flag().load(Ordering::Acquire));
         assert!(guard.finish(&db, None).unwrap());
+    }
+
+    fn admitted_lease(db: &Db) -> PrAgentLease {
+        db.enqueue_bound_pr(
+            "/repo",
+            1,
+            Some("/repo/wt"),
+            "feature",
+            "main",
+            "github",
+            "https://github.com/me/repo/pull/1",
+        )
+        .unwrap();
+        let row = db.list_pr_queue().unwrap().remove(0);
+        let request = PrAgentAdmit {
+            key: &row.key,
+            expected_attempts: 0,
+            expected_checkout_gen: row.checkout_gen,
+            max_attempts: 3,
+            head: "head-a",
+            blocker: "ci",
+            detail: "dispatch",
+            lease_until_ms: lease_until_ms(),
+            owner_hint: Some("test"),
+            ci_candidate: None,
+        };
+        match db.admit_pr_agent(&request).unwrap() {
+            PrAgentAdmission::Admitted(lease) => lease,
+            result => panic!("expected admission, got {result:?}"),
+        }
+    }
+
+    #[test]
+    fn heartbeat_renewal_does_not_hold_the_lease_mutex() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open_at(&dir.path().join("pr-agent.db")).unwrap();
+        let admitted = admitted_lease(&db);
+        let lease = Arc::new(Mutex::new(admitted.clone()));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let thread_lease = Arc::clone(&lease);
+        let renewed_until = admitted.lease_until_ms + 1_000;
+        let heartbeat = std::thread::spawn(move || {
+            heartbeat_tick(&thread_lease, |snapshot| {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                let mut renewed = snapshot.clone();
+                renewed.lease_until_ms = renewed_until;
+                Ok(renewed)
+            })
+        });
+        entered_rx.recv().unwrap();
+        // The agent thread's fenced writes and `attempt()` lock the lease; a slow
+        // (SQLite-busy) renewal must not block them.
+        assert!(
+            lease.try_lock().is_ok(),
+            "renewal must not hold the lease mutex"
+        );
+        release_tx.send(()).unwrap();
+        assert!(heartbeat.join().unwrap());
+        assert_eq!(lease.lock().unwrap().lease_until_ms, renewed_until);
+    }
+
+    #[test]
+    fn heartbeat_renewal_is_not_stored_over_a_newer_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open_at(&dir.path().join("pr-agent.db")).unwrap();
+        let admitted = admitted_lease(&db);
+        let lease = Mutex::new(admitted.clone());
+        let mut newer = admitted.clone();
+        newer.generation += 1;
+        assert!(heartbeat_tick(&lease, |snapshot| {
+            *lease.try_lock().expect("lease is free during renewal") = newer.clone();
+            let mut renewed = snapshot.clone();
+            renewed.lease_until_ms += 1_000;
+            Ok(renewed)
+        }));
+        let current = lease.lock().unwrap();
+        assert_eq!(current.generation, newer.generation);
+        assert_eq!(current.lease_until_ms, admitted.lease_until_ms);
+    }
+
+    #[test]
+    fn heartbeat_tick_reports_a_lost_lease() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open_at(&dir.path().join("pr-agent.db")).unwrap();
+        let lease = Mutex::new(admitted_lease(&db));
+        assert!(!heartbeat_tick(&lease, |_| Err(anyhow::anyhow!(
+            "{}",
+            thegn_core::pr_queue::PR_AGENT_LEASE_LOST
+        ))));
+        assert!(heartbeat_tick(&lease, |_| Err(anyhow::anyhow!(
+            "database is busy"
+        ))));
+    }
+
+    #[test]
+    fn heartbeat_wait_never_sleeps_past_the_lease_expiry() {
+        let every = Duration::from_secs(60);
+        assert_eq!(heartbeat_wait(every, 1_000_000, 0), every);
+        assert_eq!(
+            heartbeat_wait(every, 1_250, 1_000),
+            Duration::from_millis(250)
+        );
+        assert_eq!(heartbeat_wait(every, 1_000, 2_000), Duration::ZERO);
+    }
+
+    #[test]
+    fn transient_renew_failures_retry_while_the_lease_is_live() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pr-agent.db");
+        let db = Db::open_at(&path).unwrap();
+        db.enqueue_bound_pr(
+            "/repo",
+            1,
+            Some("/repo/wt"),
+            "feature",
+            "main",
+            "github",
+            "https://github.com/me/repo/pull/1",
+        )
+        .unwrap();
+        let row = db.list_pr_queue().unwrap().remove(0);
+        let request = PrAgentAdmit {
+            key: &row.key,
+            expected_attempts: 0,
+            expected_checkout_gen: row.checkout_gen,
+            max_attempts: 3,
+            head: "head-a",
+            blocker: "ci",
+            detail: "dispatch",
+            lease_until_ms: thegn_core::util::now_ms() + 2_000,
+            owner_hint: Some("test"),
+            ci_candidate: None,
+        };
+        let original_deadline = request.lease_until_ms;
+        let guard = PrAgentGuard::admit_with_renew_every(&db, &request, Duration::from_millis(20))
+            .unwrap()
+            .unwrap();
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER deny_renew BEFORE UPDATE OF agent_claim_lease_until_ms ON pr_queue
+                 BEGIN SELECT RAISE(ABORT, 'database is busy'); END;",
+            )
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            !guard.lease_lost(),
+            "a transient renewal error does not cancel a still-live lease"
+        );
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute("DROP TRIGGER deny_renew", [])
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while guard.lease.lock().unwrap().lease_until_ms <= original_deadline
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(guard.lease.lock().unwrap().lease_until_ms > original_deadline);
+        assert!(!guard.lease_lost());
+        assert!(guard.finish(&db, None).unwrap());
+    }
+
+    #[test]
+    fn database_contention_across_expiry_cancels_without_reviving_the_lease() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pr-agent.db");
+        let db = Db::open_at(&path).unwrap();
+        db.enqueue_bound_pr(
+            "/repo",
+            1,
+            Some("/repo/wt"),
+            "feature",
+            "main",
+            "github",
+            "https://github.com/me/repo/pull/1",
+        )
+        .unwrap();
+        let row = db.list_pr_queue().unwrap().remove(0);
+        let request = PrAgentAdmit {
+            key: &row.key,
+            expected_attempts: 0,
+            expected_checkout_gen: row.checkout_gen,
+            max_attempts: 3,
+            head: "head-a",
+            blocker: "ci",
+            detail: "dispatch",
+            lease_until_ms: thegn_core::util::now_ms() + 300,
+            owner_hint: Some("test"),
+            ci_candidate: None,
+        };
+        let guard = PrAgentGuard::admit_with_renew_every(&db, &request, Duration::from_millis(20))
+            .unwrap()
+            .unwrap();
+        let writer = rusqlite::Connection::open(&path).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let lease = guard.lease.lock().unwrap().clone();
+        let renewal_path = path.clone();
+        let renewal_barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let renewal_barrier_thread = std::sync::Arc::clone(&renewal_barrier);
+        let delayed_renewal = std::thread::spawn(move || {
+            renewal_barrier_thread.wait();
+            let db = Db::open_at_with_busy_timeout(&renewal_path, Duration::from_secs(2)).unwrap();
+            db.renew_pr_agent_with_timeout(
+                &lease,
+                thegn_core::util::now_ms() + 60_000,
+                Duration::from_secs(2),
+            )
+        });
+        renewal_barrier.wait();
+        // Let a renewal reach SQLite and block behind the held write lock.
+        std::thread::sleep(Duration::from_millis(80));
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !guard.lease_lost() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            guard.lease_lost(),
+            "expiry cancels while the writer still holds its lock"
+        );
+        let held_deadline: i64 = writer
+            .query_row(
+                "SELECT agent_claim_lease_until_ms FROM pr_queue WHERE key=?1",
+                [&row.key],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(held_deadline, request.lease_until_ms);
+        writer.execute_batch("ROLLBACK").unwrap();
+        assert!(delayed_renewal.join().unwrap().is_err());
+        let stored_deadline: i64 = rusqlite::Connection::open(&path)
+            .unwrap()
+            .query_row(
+                "SELECT agent_claim_lease_until_ms FROM pr_queue WHERE key=?1",
+                [&row.key],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(stored_deadline <= thegn_core::util::now_ms());
+        assert!(!guard.finish(&db, None).unwrap());
     }
 
     #[test]

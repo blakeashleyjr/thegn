@@ -76,11 +76,20 @@ version. `thegn debug setup` MUST install or verify the managed copy directly,
 independent of the override and PATH. `thegn debug path` MUST report the
 resolved binary and tier using the shared override → PATH → managed order.
 
-#### Scenario: setup installs or verifies the managed pin
+#### Scenario: setup reuses a verified managed pin
 
-- **WHEN** `thegn debug setup` runs on a supported platform
-- **THEN** `bs` is installed via `cargo install bugstalker --version <pin>` into
-  the managed location if needed, and the version marker is recorded
+- **WHEN** `thegn debug setup` runs on a supported platform and a verified
+  managed BugStalker copy already exists
+- **THEN** the existing copy is reused and its version marker remains recorded
+
+#### Scenario: fresh setup cannot fetch the registry package in contained mode
+
+- **WHEN** `thegn debug setup` needs a fresh BugStalker install
+- **THEN** the contained offline Cargo installer cannot fetch the package from
+  crates.io because no registry cache is seeded, and setup reports the failure
+
+`thegn debug setup` has no `--unsafe-host-install` option. A user who needs a
+fresh install SHALL install `bs` separately and use the PATH resolution tier.
 
 `setup` SHALL take no config and SHALL perform this managed install/verification
 even when an override or PATH `bs` exists. `path` SHALL print the resolved
@@ -130,12 +139,34 @@ no extra wiring.
 #### Scenario: Launch a program under the debugger
 
 - **WHEN** `thegn debug run <program> -- <args>` runs on a supported platform
-- **THEN** it exec-replaces into `bs <program> <args>` using the resolved `bs`
+- **THEN** it exec-replaces into `bs <program> -- <args>` using the resolved
+  `bs`, so BugStalker passes every argument to the debugee rather than parsing
+  an option-looking one as its own flag
+
+#### Scenario: An option-looking program is refused
+
+- **WHEN** `thegn debug run` names a program that starts with `-`
+- **THEN** it refuses before resolving or installing BugStalker and suggests
+  the `./`-prefixed spelling of the same file
 
 #### Scenario: Attach to a running process
 
 - **WHEN** `thegn debug attach <pid>` runs on a supported platform
 - **THEN** it exec-replaces into `bs` attaching to `<pid>` using the resolved `bs`
+
+#### Scenario: A non-positive pid is refused
+
+- **WHEN** `thegn debug attach` is given `0`, a negative pid, or a pid above
+  the 32-bit range
+- **THEN** it refuses before resolving or installing BugStalker
+
+#### Scenario: Override arguments reach the debugger
+
+- **WHEN** `[managed_tools.bugstalker]` sets both `path` and `args` and the user
+  runs `thegn debug run` or `thegn debug attach`
+- **THEN** the session argv is the override `path`, then the override `args`,
+  then the program and its arguments (or the attach flags); the PATH and
+  managed tiers add no extra arguments
 
 #### Scenario: A session inherits its pane's placement
 

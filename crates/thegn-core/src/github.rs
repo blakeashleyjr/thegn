@@ -33,6 +33,74 @@ struct GhDeadlineRule {
     cap: usize,
 }
 
+#[cfg(test)]
+mod review_window_tests {
+    use super::{CONVERSATION_QUERY, parse_conversation};
+    use crate::agent_task::{TaskKind, default_prompt};
+    use crate::issue::AgentDispatchStatus;
+    use crate::pr_review_tasks::{ExistingReviewTask, PrReviewTaskContext, reconcile_review_tasks};
+    use crate::review::PrReviewSnapshot;
+
+    #[test]
+    fn conversation_query_window_revises_task_prompt_for_the_newest_comment() {
+        assert!(CONVERSATION_QUERY.contains("comments(last:64)"));
+        assert!(CONVERSATION_QUERY.contains("nodes{id author{login} body createdAt diffHunk}"));
+
+        let make_response = |last_body: &str| {
+            let comments = (2..=65)
+                .map(|index| {
+                    serde_json::json!({
+                        "id": format!("COMMENT_{index}"),
+                        "author": {"login": "reviewer"},
+                        "body": if index == 65 { last_body } else { "older feedback" },
+                        "createdAt": "2026-12-13T12:00:00Z",
+                        "diffHunk": "@@ -1 +1 @@"
+                    })
+                })
+                .collect::<Vec<_>>();
+            serde_json::json!({"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[{
+                "id":"THREAD_1","isResolved":false,"path":"src/lib.rs","line":42,
+                "comments":{"nodes":comments}
+            }]}})
+        };
+        let make_snapshot = |body: &str| PrReviewSnapshot {
+            pr_number: 22,
+            head_oid: "HEAD_1".into(),
+            conversation: parse_conversation(&make_response(body)),
+            ..Default::default()
+        };
+        let context = PrReviewTaskContext {
+            forge: "github",
+            repository: "acme/widget",
+            pr_url: "https://github.com/acme/widget/pull/22",
+            pr_title: "Review feedback",
+            base: "main",
+            worktree_path: "/wt/feature",
+            role: "coder",
+            prompt_template: default_prompt(TaskKind::PrReview),
+        };
+        let before = reconcile_review_tasks(&make_snapshot("old tail"), context, &[]).unwrap();
+        let prior = ExistingReviewTask {
+            id: 7,
+            issue_id: before.upserts[0].issue_id.clone(),
+            source_key: before.upserts[0].source_key.clone(),
+            source_revision: before.upserts[0].source_revision.clone(),
+            content_revision: before.upserts[0].content_revision.clone(),
+            pending_source_revision: None,
+            pending_content_revision: None,
+            status: AgentDispatchStatus::Queued,
+        };
+        let after =
+            reconcile_review_tasks(&make_snapshot("edited comment 65"), context, &[prior]).unwrap();
+        assert_eq!(after.upserts[0].existing_id, Some(7));
+        assert_ne!(
+            before.upserts[0].source_revision,
+            after.upserts[0].source_revision
+        );
+        assert!(after.upserts[0].prompt.contains("edited comment 65"));
+    }
+}
+
 const GH_DEADLINE_TABLE: &[GhDeadlineRule] = &[
     GhDeadlineRule {
         command: &["pr", "diff"],
@@ -68,6 +136,19 @@ const GH_DEADLINE_TABLE: &[GhDeadlineRule] = &[
         command: &["run", "view"],
         deadline: GH_READ_TIMEOUT,
         cap: GH_READ_OUTPUT_CAP,
+    },
+    // Issue writes before the `issue` read catch-all: a 30s read deadline
+    // would kill a slow create/comment that GitHub may still apply, reporting
+    // a failure the user retries into a duplicate.
+    GhDeadlineRule {
+        command: &["issue", "create"],
+        deadline: GH_MUTATION_TIMEOUT,
+        cap: GH_MUTATION_OUTPUT_CAP,
+    },
+    GhDeadlineRule {
+        command: &["issue", "comment"],
+        deadline: GH_MUTATION_TIMEOUT,
+        cap: GH_MUTATION_OUTPUT_CAP,
     },
     GhDeadlineRule {
         command: &["issue"],
@@ -208,7 +289,16 @@ fn gh_bounded(
     };
     let run = thegn_proc::run(&mut command, &limits, &AtomicBool::new(false));
     match run.end {
-        thegn_proc::End::Spawn(error) => Err(spawn_err(error)),
+        thegn_proc::End::Spawn(error) => Err(match loc {
+            // A missing cwd also fails the spawn with ENOENT; that is a
+            // vanished worktree, not an absent `gh`.
+            GitLoc::Local(path)
+                if error.kind() == std::io::ErrorKind::NotFound && !path.is_dir() =>
+            {
+                GhError::Other(format!("worktree directory is missing: {}", path.display()))
+            }
+            _ => spawn_err(error),
+        }),
         thegn_proc::End::TimedOut => Err(GhError::Other(format!(
             "gh {} timed out after {}s",
             args.first().copied().unwrap_or("command"),
@@ -256,6 +346,41 @@ fn whoami_with_timeout(loc: &GitLoc, timeout: Duration) -> Result<String, GhErro
     )
 }
 
+/// `gh api <rest>`, pinned to the selected GitHub forge's origin host.
+///
+/// Unlike `gh pr …`, `gh api` never reads the worktree's remote: without
+/// `--hostname` it targets `GH_HOST` or github.com, so an enterprise
+/// worktree's reads would miss and its writes could land on a same-named
+/// github.com repository. The default forge accepts only github.com; an
+/// Enterprise forge accepts only a recognized non-public origin. Always
+/// passing the hostname prevents ambient GH_HOST from changing the target.
+fn api_args(loc: &GitLoc, rest: &[&str], enterprise: bool) -> Result<Vec<String>, GhError> {
+    let identity = origin_identity(loc)?;
+    let public = identity.host.eq_ignore_ascii_case("github.com");
+    if public == enterprise {
+        return Err(GhError::NotConfigured(
+            "origin authority does not match the selected GitHub forge".into(),
+        ));
+    }
+    let mut args = vec!["api".to_owned()];
+    if rest.first() == Some(&"graphql") {
+        args.push("graphql".to_owned());
+        args.extend(["--hostname".to_owned(), identity.host]);
+        args.extend(rest[1..].iter().map(|arg| (*arg).to_owned()));
+        return Ok(args);
+    }
+    args.extend(["--hostname".to_owned(), identity.host]);
+    args.extend(rest.iter().map(|arg| (*arg).to_owned()));
+    Ok(args)
+}
+
+/// `gh_out` for an `api` call built by `api_args`.
+fn gh_api_out(loc: &GitLoc, rest: &[&str], enterprise: bool) -> Result<String, GhError> {
+    let args = api_args(loc, rest, enterprise)?;
+    let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+    gh_out(loc, &argv)
+}
+
 /// Run `gh <args>` for its exit code (output discarded). Errors classified.
 pub fn gh_run(loc: &GitLoc, args: &[&str]) -> Result<(), GhError> {
     let (deadline, cap) = deadline_for(args);
@@ -276,7 +401,16 @@ pub(crate) fn spawn_err(e: std::io::Error) -> GhError {
 pub(crate) fn classify(stderr: &str) -> GhError {
     // Shell-shaped "not found" only — a bare "not found" also matches gh's REST
     // `Not Found (HTTP 404)`, so the NotInstalled patterns must be specific.
-    if stderr.contains("command not found")
+    // A remote `cd <worktree> && gh …` whose `cd` failed (bash: "cd: <path>: no
+    // such file or directory", dash: "cd: can't cd to <path>") never ran gh:
+    // the worktree is gone, so report the shell's message rather than
+    // NotInstalled.
+    if stderr.lines().any(|line| {
+        (line.starts_with("bash:") || line.starts_with("sh:") || line.starts_with("dash:"))
+            && line.contains(": cd: ")
+    }) {
+        GhError::Other(stderr.trim().to_string())
+    } else if stderr.contains("command not found")
         || stderr.contains("no such file or directory")
         // A shell's "gh: not found" means the binary is missing — but gh's own
         // REST error "Not Found (HTTP 404)" also contains ": not found", so only
@@ -497,13 +631,7 @@ pub fn origin_nwo(loc: &GitLoc) -> Option<String> {
 
 fn scope_for_identity(identity: &ForgeRepoIdentity) -> Option<String> {
     let path = identity.path.clone();
-    (path.matches('/').count() == 1).then(|| {
-        if identity.host.eq_ignore_ascii_case("github.com") {
-            path
-        } else {
-            format!("{}/{}", identity.host, path)
-        }
-    })
+    (path.matches('/').count() == 1).then(|| format!("{}/{}", identity.host, path))
 }
 
 fn gh_repo_scope_origin(loc: &GitLoc) -> Result<String, GhError> {
@@ -602,6 +730,47 @@ pub fn open_pr_for_branch(loc: &GitLoc, branch: &str) -> Result<(), GhError> {
     gh_run(loc, &args)
 }
 
+/// The verified `<number> --repo <scope>` selector for the worktree's own PR.
+///
+/// A bare `gh pr <verb>` lets `gh` infer the PR from the branch's push/upstream
+/// config, which can land on ANOTHER branch's PR (e.g. a worktree branch
+/// auto-tracking `origin/main`). Resolve it the way [`pr_status_raw`] does --
+/// captured checkout scope plus a scoped `--head` lookup -- so every mutating
+/// verb names the exact PR and repository it acts on.
+fn current_pr_target(loc: &GitLoc) -> Result<Vec<String>, GhError> {
+    let checkout = checkout_scope(loc)?;
+    let number = branch_pr_number(loc, &checkout)?;
+    let scope = scope_for_checkout(&checkout)?;
+    Ok(vec![number.to_string(), "--repo".into(), scope])
+}
+
+/// The `gh pr <verb>` selector for `pr`: an explicit number as given, or the
+/// verified current-branch target from [`current_pr_target`].
+fn pr_target(loc: &GitLoc, pr: PrRef) -> Result<Vec<String>, GhError> {
+    match pr {
+        PrRef::Number(n) => Ok(vec![n.to_string()]),
+        PrRef::Current => current_pr_target(loc),
+    }
+}
+
+/// `["pr", verb, <target>..., <rest>...]` as owned strings.
+fn pr_cmd(verb: &str, target: &[String], rest: &[&str]) -> Vec<String> {
+    let mut args = vec!["pr".to_owned(), verb.to_owned()];
+    args.extend(target.iter().cloned());
+    args.extend(rest.iter().map(|arg| (*arg).to_owned()));
+    args
+}
+
+fn gh_run_owned(loc: &GitLoc, args: &[String]) -> Result<(), GhError> {
+    let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+    gh_run(loc, &argv)
+}
+
+fn gh_out_owned(loc: &GitLoc, args: &[String]) -> Result<String, GhError> {
+    let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+    gh_out(loc, &argv)
+}
+
 #[cfg(test)]
 mod branch_resolution_tests {
     use super::{cli_head_repo_path, pr_status_raw};
@@ -688,7 +857,7 @@ esac
         assert_eq!(status.number, 42);
         assert_eq!(status.head_ref_name, "123");
         let args = std::fs::read_to_string(&log).unwrap();
-        assert!(args.contains("--repo\norg/base\n"));
+        assert!(args.contains("--repo\ngithub.com/org/base\n"));
     }
 }
 
@@ -716,8 +885,6 @@ mod deadline_tests {
             ["run", "view"].as_slice(),
             ["issue", "list"].as_slice(),
             ["issue", "view"].as_slice(),
-            ["issue", "create"].as_slice(),
-            ["issue", "comment"].as_slice(),
             ["api", "notifications"].as_slice(),
             ["api", "user", "--method", "GET"].as_slice(),
             [
@@ -767,6 +934,8 @@ mod deadline_tests {
             ["pr", "comment"].as_slice(),
             ["run", "rerun"].as_slice(),
             ["workflow", "run"].as_slice(),
+            ["issue", "create"].as_slice(),
+            ["issue", "comment", "7"].as_slice(),
             ["api", "graphql", "-f", "query=mutation"].as_slice(),
             [
                 "api",
@@ -949,6 +1118,44 @@ mod bounded_probe_tests {
     }
 
     #[test]
+    fn whoami_deadline_does_not_wait_for_origin_lookup() {
+        if !crate::testenv::require_or_skip("Unix shell process fixture", !cfg!(windows)) {
+            return;
+        }
+        let bin = tempfile::tempdir().unwrap();
+        let worktree = tempfile::tempdir().unwrap();
+        let fake_git = bin.path().join("git");
+        std::fs::write(
+            &fake_git,
+            "#!/bin/sh\nprintf '%s\\n' called > \"$FAKE_GIT_LOG\"\nexec sleep 10\n",
+        )
+        .unwrap();
+        let gh = bin.path().join("gh");
+        std::fs::write(&gh, "#!/bin/sh\nprintf '%s\\n' viewer\n").unwrap();
+        if crate::fsperm::make_executable_for_test(&fake_git).is_err()
+            || crate::fsperm::make_executable_for_test(&gh).is_err()
+        {
+            return;
+        }
+        let git_log = bin.path().join("git-calls").to_string_lossy().into_owned();
+        let _env = crate::testenv::EnvGuard::prepend_path_and_set(
+            bin.path(),
+            &[("FAKE_GIT_LOG", &git_log)],
+        );
+        let started = Instant::now();
+        assert_eq!(
+            whoami_with_timeout(
+                &GitLoc::Local(worktree.path().to_path_buf()),
+                Duration::from_secs(3),
+            )
+            .unwrap(),
+            "viewer"
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(!std::path::Path::new(&git_log).exists());
+    }
+
+    #[test]
     fn bounded_gh_probe_rejects_successful_leader_with_live_child() {
         if !crate::testenv::require_or_skip("Unix shell process-group fixture", !cfg!(windows)) {
             return;
@@ -978,6 +1185,49 @@ mod bounded_probe_tests {
     }
 
     #[test]
+    fn missing_local_worktree_is_not_reported_as_gh_not_installed() {
+        let bin = tempfile::tempdir().unwrap();
+        let gh = bin.path().join("gh");
+        std::fs::write(&gh, "#!/bin/sh\nexit 0\n").unwrap();
+        if crate::fsperm::set_mode_for_test(&gh, 0o755).is_err() {
+            return;
+        }
+        let old_path = std::env::var_os("PATH").unwrap_or_default();
+        let path = format!("{}:{}", bin.path().display(), old_path.to_string_lossy());
+        let _env = crate::testenv::EnvGuard::set(&[("PATH", &path)]);
+        let gone = bin.path().join("removed-worktree");
+        let error = gh_bounded(
+            &GitLoc::Local(gone.clone()),
+            &["pr", "list"],
+            Duration::from_secs(5),
+            4096,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            GhError::Other(format!("worktree directory is missing: {}", gone.display()))
+        );
+    }
+
+    #[test]
+    fn remote_cd_failure_is_not_reported_as_gh_not_installed() {
+        for stderr in [
+            "bash: line 1: cd: /r/wt: no such file or directory",
+            "sh: 1: cd: can't cd to /r/wt",
+        ] {
+            assert_eq!(super::classify(stderr), GhError::Other(stderr.into()));
+        }
+        assert_eq!(
+            super::classify("bash: line 1: gh: command not found"),
+            GhError::NotInstalled
+        );
+        assert_eq!(
+            super::classify("ssh: could not resolve hostname buildcd: name or service not known"),
+            GhError::Offline
+        );
+    }
+
+    #[test]
     fn bounded_gh_probe_maps_spawn_failure() {
         let worktree = tempfile::tempdir().unwrap();
         let empty_path = tempfile::tempdir().unwrap();
@@ -994,13 +1244,166 @@ mod bounded_probe_tests {
     }
 }
 
+#[cfg(test)]
+mod api_host_tests {
+    use super::{add_line_comment_for, review_threads_for, whoami_with_timeout};
+    use crate::remote::GitLoc;
+    use std::path::Path;
+    use std::time::Duration;
+
+    fn repo_with_origin(dir: &Path, origin: &str) {
+        for args in [
+            ["init", "-q"].as_slice(),
+            ["remote", "add", "origin", origin].as_slice(),
+        ] {
+            let status = crate::util::git_cmd(dir).args(args).status().unwrap();
+            assert!(status.success(), "git {args:?} failed: {status}");
+        }
+    }
+
+    /// Run the api helpers against a fake `gh` and return its logged argv.
+    fn api_argv(origin: &str, enterprise: bool) -> Option<String> {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let gh = bin.path().join("gh");
+        std::fs::write(
+            &gh,
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"$FAKE_GH_LOG\"\nprintf '%s\\n' '{}'\n",
+        )
+        .unwrap();
+        if crate::fsperm::make_executable_for_test(&gh).is_err() {
+            return None;
+        }
+        let log = bin.path().join("args").to_string_lossy().into_owned();
+        let _env = crate::testenv::EnvGuard::prepend_path_and_set(
+            bin.path(),
+            &[("FAKE_GH_LOG", &log), ("GH_HOST", "ambient.example")],
+        );
+        repo_with_origin(dir.path(), origin);
+        let loc = GitLoc::Local(dir.path().to_path_buf());
+        review_threads_for(&loc, "org", "repo", 7, enterprise).unwrap();
+        add_line_comment_for(
+            &loc,
+            "org",
+            "repo",
+            7,
+            "abc",
+            "src/lib.rs",
+            3,
+            "note",
+            enterprise,
+        )
+        .unwrap();
+        whoami_with_timeout(&loc, Duration::from_secs(10)).unwrap();
+        Some(std::fs::read_to_string(&log).unwrap())
+    }
+
+    #[test]
+    fn enterprise_origin_pins_repository_api_calls_to_its_host() {
+        let Some(log) = api_argv("git@example-host:org/repo.git", true) else {
+            return;
+        };
+        let calls = log.matches("api\n").count();
+        assert_eq!(calls, 3, "{log}");
+        assert_eq!(
+            log.matches("api\ngraphql\n--hostname\nexample-host\n")
+                .count(),
+            1,
+            "{log}"
+        );
+        assert!(
+            log.contains("api\n--hostname\nexample-host\n-X\nPOST\n"),
+            "{log}"
+        );
+        assert!(log.contains("api\nuser\n--jq\n.login\n"), "{log}");
+    }
+
+    #[test]
+    fn public_origin_overrides_ambient_gh_host_for_repository_requests() {
+        let Some(log) = api_argv("https://github.com/org/repo.git", false) else {
+            return;
+        };
+        assert_eq!(log.matches("api\n").count(), 3, "{log}");
+        assert_eq!(log.matches("--hostname\ngithub.com\n").count(), 2, "{log}");
+        assert!(!log.contains("ambient.example"), "{log}");
+        assert!(log.contains("api\nuser\n--jq\n.login\n"), "{log}");
+    }
+
+    #[test]
+    fn unconfigured_origin_cannot_select_authenticated_api_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let gh = bin.path().join("gh");
+        std::fs::write(
+            &gh,
+            "#!/bin/sh\nprintf '%s\\n' called >> \"$FAKE_GH_LOG\"\n",
+        )
+        .unwrap();
+        if crate::fsperm::make_executable_for_test(&gh).is_err() {
+            return;
+        }
+        let log = bin.path().join("calls").to_string_lossy().into_owned();
+        let _env = crate::testenv::EnvGuard::prepend_path_and_set(
+            bin.path(),
+            &[("FAKE_GH_LOG", &log), ("GH_HOST", "ambient.example")],
+        );
+        repo_with_origin(dir.path(), "git@unconfigured-host:org/repo.git");
+        let loc = GitLoc::Local(dir.path().to_path_buf());
+        let error = add_line_comment_for(
+            &loc,
+            "org",
+            "repo",
+            7,
+            "abc",
+            "src/lib.rs",
+            3,
+            "note",
+            false,
+        )
+        .unwrap_err();
+        assert!(matches!(error, super::GhError::NotConfigured(_)));
+        assert!(!std::path::Path::new(&log).exists());
+    }
+
+    #[test]
+    fn api_builder_keeps_graphql_query_and_mutation_deadlines() {
+        use super::{
+            GH_MUTATION_OUTPUT_CAP, GH_MUTATION_TIMEOUT, GH_READ_OUTPUT_CAP, GH_READ_TIMEOUT,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let _env = crate::testenv::EnvGuard::prepend_path_and_set(bin.path(), &[]);
+        repo_with_origin(dir.path(), "git@example-host:org/repo.git");
+        let loc = GitLoc::Local(dir.path().to_path_buf());
+        for (query, expected) in [
+            (
+                "query= query { viewer { login } }",
+                (GH_READ_TIMEOUT, GH_READ_OUTPUT_CAP),
+            ),
+            (
+                "query=mutation { update { ok } }",
+                (GH_MUTATION_TIMEOUT, GH_MUTATION_OUTPUT_CAP),
+            ),
+        ] {
+            let args = super::api_args(&loc, &["graphql", "-f", query], true).unwrap();
+            let argv = args.iter().map(String::as_str).collect::<Vec<_>>();
+            assert_eq!(super::deadline_for(&argv), expected, "{argv:?}");
+        }
+    }
+}
+
 /// Fetch the viewer's GitHub notification threads (`gh api notifications` —
 /// unread, participating). The caller filters to @mentions for this repo via
-/// [`parse_mention_notifications`]. Subprocess seam; throttled by the caller.
+/// `parse_mention_notifications`. Subprocess seam; throttled by the caller.
 pub fn fetch_gh_notifications(loc: &GitLoc) -> Result<String, GhError> {
-    gh_out(
+    fetch_gh_notifications_for(loc, false)
+}
+
+fn fetch_gh_notifications_for(loc: &GitLoc, enterprise: bool) -> Result<String, GhError> {
+    gh_api_out(
         loc,
-        &["api", "notifications?participating=true&per_page=50"],
+        &["notifications?participating=true&per_page=50"],
+        enterprise,
     )
 }
 
@@ -1012,16 +1415,27 @@ pub fn review_threads(
     repo: &str,
     number: u64,
 ) -> Result<Vec<ReviewThreadRow>, GhError> {
+    review_threads_for(loc, owner, repo, number, false)
+}
+
+fn review_threads_for(
+    loc: &GitLoc,
+    owner: &str,
+    repo: &str,
+    number: u64,
+    enterprise: bool,
+) -> Result<Vec<ReviewThreadRow>, GhError> {
     let num = number.to_string();
     let owner_arg = format!("owner={owner}");
     let name_arg = format!("name={repo}");
     let num_arg = format!("number={num}");
     let query_arg = format!("query={THREADS_QUERY}");
-    let json = gh_out(
+    let json = gh_api_out(
         loc,
         &[
-            "api", "graphql", "-f", &query_arg, "-f", &owner_arg, "-f", &name_arg, "-F", &num_arg,
+            "graphql", "-f", &query_arg, "-f", &owner_arg, "-f", &name_arg, "-F", &num_arg,
         ],
+        enterprise,
     )?;
     Ok(parse_review_threads(&json))
 }
@@ -1071,16 +1485,18 @@ pub fn create_pr(loc: &GitLoc, o: &CreateOpts) -> Result<String, GhError> {
 }
 
 pub fn open_pr(loc: &GitLoc) -> Result<(), GhError> {
-    gh_run(loc, &["pr", "view", "--web"])
+    let target = current_pr_target(loc)?;
+    gh_run_owned(loc, &pr_cmd("view", &target, &["--web"]))
 }
 
 pub fn approve_pr(loc: &GitLoc, body: Option<&str>) -> Result<(), GhError> {
-    let mut args = vec!["pr", "review", "--approve"];
+    let mut rest = vec!["--approve"];
     if let Some(b) = body {
-        args.push("--body");
-        args.push(b);
+        rest.push("--body");
+        rest.push(b);
     }
-    gh_run(loc, &args)
+    let target = current_pr_target(loc)?;
+    gh_run_owned(loc, &pr_cmd("review", &target, &rest))
 }
 
 pub fn merge_pr(
@@ -1089,52 +1505,162 @@ pub fn merge_pr(
     delete_branch: bool,
     auto: bool,
 ) -> Result<(), GhError> {
-    let mut args = vec!["pr", "merge", method.flag()];
-    if delete_branch {
-        args.push("--delete-branch");
+    let target = current_pr_target(loc)?;
+    gh_run_owned(loc, &merge_args(&target, method, delete_branch, None, auto))
+        .map(|()| cleanup_current_branch_after_merge(loc, &target, delete_branch, auto))
+}
+
+/// Best-effort local branch cleanup after an immediate merge. `gh pr merge`
+/// disables its local cleanup whenever `--repo` is set, so keep that verified
+/// selector on the merge and reproduce the safe primary-worktree case here.
+fn cleanup_current_branch_after_merge(
+    loc: &GitLoc,
+    target: &[String],
+    delete_branch: bool,
+    auto: bool,
+) {
+    if !delete_branch || auto {
+        return;
     }
-    if auto {
-        args.push("--auto");
+    let view = pr_cmd("view", target, &["--json", "state,headRefName,baseRefName"]);
+    let Ok(json) = gh_out_owned(loc, &view) else {
+        return;
+    };
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct CleanupPr {
+        state: String,
+        head_ref_name: String,
+        base_ref_name: String,
     }
-    gh_run(loc, &args)
+    let Ok(pr) = serde_json::from_str::<CleanupPr>(&json) else {
+        return;
+    };
+    if pr.state != "MERGED" || pr.head_ref_name.is_empty() || pr.base_ref_name.is_empty() {
+        return;
+    }
+    let Ok(worktrees) = loc.git_text(&["worktree", "list", "--porcelain", "-z"]) else {
+        return;
+    };
+    let Some(entries) = crate::util::parse_worktree_entries(&worktrees) else {
+        return;
+    };
+    let current_path = loc.path();
+    let Some(current) = entries.iter().find(|entry| entry.path == current_path) else {
+        return;
+    };
+    let checked_out_head = entries.iter().any(|entry| {
+        entry.branch.as_deref() == Some(pr.head_ref_name.as_str()) && entry.path != current_path
+    });
+    let base_checked_out_elsewhere = entries.iter().any(|entry| {
+        entry.branch.as_deref() == Some(pr.base_ref_name.as_str()) && entry.path != current_path
+    });
+    if checked_out_head || base_checked_out_elsewhere {
+        return;
+    }
+    if current.branch.as_deref() == Some(pr.head_ref_name.as_str()) {
+        // gh leaves the branch alone in linked worktrees. In the primary
+        // worktree, switch to the base only when the checkout is clean.
+        let Ok(status) = loc.git_text(&["status", "--porcelain", "--untracked-files=all"]) else {
+            return;
+        };
+        if entries
+            .first()
+            .is_none_or(|entry| entry.path != current_path)
+            || !status.is_empty()
+            || !git_action(
+                loc,
+                &[
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "switch",
+                    "--quiet",
+                    &pr.base_ref_name,
+                ],
+            )
+        {
+            return;
+        }
+    }
+    let _deleted = git_action(
+        loc,
+        &[
+            "-c",
+            "core.hooksPath=/dev/null",
+            "branch",
+            "-D",
+            "--",
+            &pr.head_ref_name,
+        ],
+    );
+}
+
+fn git_action(loc: &GitLoc, args: &[&str]) -> bool {
+    let mut fenced_args = Vec::with_capacity(args.len() + 2);
+    if loc.is_remote() {
+        fenced_args.extend(["-c", "core.fsmonitor=false"]);
+    }
+    fenced_args.extend_from_slice(args);
+    let cancel = AtomicBool::new(false);
+    let outcome = loc.git_run(
+        &fenced_args,
+        &crate::git_run::GitPolicy {
+            deadline: Duration::from_secs(60),
+            stdout_cap: crate::git_run::IDENTITY_STDOUT_CAP,
+            stderr_tail: 16 * 1024,
+            empty_ok: true,
+        },
+        &cancel,
+    );
+    outcome.is_success()
 }
 
 /// Convert the worktree's PR to a draft (`draft = true`) or mark it ready for
 /// review (`draft = false`). Ported from the forge-features work.
 pub fn set_draft_pr(loc: &GitLoc, draft: bool) -> Result<(), GhError> {
-    let flag = if draft { "--undo" } else { "" };
-    // `gh pr ready` marks ready; `gh pr ready --undo` converts back to draft.
-    let mut args = vec!["pr", "ready"];
-    if !flag.is_empty() {
-        args.push(flag);
+    let target = current_pr_target(loc)?;
+    gh_run_owned(loc, &ready_args(&target, draft))
+}
+
+/// `gh pr ready <target>` marks ready; `--undo` converts back to draft.
+fn ready_args(target: &[String], draft: bool) -> Vec<String> {
+    pr_cmd("ready", target, if draft { &["--undo"] } else { &[] })
+}
+
+/// `gh pr merge <target> --auto <method>` or `--disable-auto`.
+fn auto_merge_args(target: &[String], enable: bool, method: MergeMethod) -> Vec<String> {
+    if enable {
+        pr_cmd("merge", target, &["--auto", method.flag()])
+    } else {
+        pr_cmd("merge", target, &["--disable-auto"])
     }
-    gh_run(loc, &args)
 }
 
 /// Enable (`enable = true`) or disable auto-merge for the worktree's PR.
 pub fn set_auto_merge(loc: &GitLoc, enable: bool) -> Result<(), GhError> {
-    let args = if enable {
-        vec!["pr", "merge", "--auto", "--squash"]
-    } else {
-        vec!["pr", "merge", "--disable-auto"]
-    };
-    gh_run(loc, &args)
+    let target = current_pr_target(loc)?;
+    gh_run_owned(loc, &auto_merge_args(&target, enable, MergeMethod::Squash))
 }
 
 /// Print review comments / reviews as JSON.
 pub fn reviews(loc: &GitLoc) -> Result<String, GhError> {
-    gh_out(
+    let target = current_pr_target(loc)?;
+    gh_out_owned(
         loc,
-        &["pr", "view", "--json", "reviews,latestReviews,comments"],
+        &pr_cmd(
+            "view",
+            &target,
+            &["--json", "reviews,latestReviews,comments"],
+        ),
     )
 }
 
 const CONVERSATION_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!){\
 repository(owner:$owner,name:$name){pullRequest(number:$number){\
 comments(first:100){nodes{author{login} body createdAt}}\
-reviews(first:100){nodes{author{login} state body submittedAt}}\
-reviewThreads(first:100){nodes{id isResolved path line \
-comments(first:50){nodes{author{login} body createdAt diffHunk}}}}}}}";
+reviews(first:100){nodes{author{login} state body submittedAt} pageInfo{hasNextPage endCursor}}\
+reviewThreads(first:100){pageInfo{hasNextPage} nodes{id isResolved path line \
+comments(last:64){nodes{id author{login} body createdAt diffHunk}}}}}}}";
 
 /// Fetch the deep conversation feed (comments + reviews + review threads) in one
 /// `gh api graphql` round trip.
@@ -1144,16 +1670,27 @@ pub fn conversation(
     repo: &str,
     number: u64,
 ) -> Result<PrConversation, GhError> {
+    conversation_for(loc, owner, repo, number, false)
+}
+
+fn conversation_for(
+    loc: &GitLoc,
+    owner: &str,
+    repo: &str,
+    number: u64,
+    enterprise: bool,
+) -> Result<PrConversation, GhError> {
     let num = number.to_string();
     let owner_arg = format!("owner={owner}");
     let name_arg = format!("name={repo}");
     let num_arg = format!("number={num}");
     let query_arg = format!("query={CONVERSATION_QUERY}");
-    let json = gh_out(
+    let json = gh_api_out(
         loc,
         &[
-            "api", "graphql", "-f", &query_arg, "-f", &owner_arg, "-f", &name_arg, "-F", &num_arg,
+            "graphql", "-f", &query_arg, "-f", &owner_arg, "-f", &name_arg, "-F", &num_arg,
         ],
+        enterprise,
     )?;
     let v: serde_json::Value =
         serde_json::from_str(&json).map_err(|e| GhError::Other(format!("parse error: {e}")))?;
@@ -1162,31 +1699,45 @@ pub fn conversation(
 
 /// Fetch the PR's unified diff (`gh pr diff`) and parse it into a [`PrDiff`].
 pub fn pr_diff(loc: &GitLoc) -> Result<PrDiff, GhError> {
-    let raw = gh_out(loc, &["pr", "diff"])?;
+    let target = current_pr_target(loc)?;
+    let raw = gh_out_owned(loc, &pr_cmd("diff", &target, &[]))?;
     Ok(parse_unified_diff(&raw))
 }
 
-/// Post a PR-level comment (`gh pr comment --body <body>`).
+/// Post a PR-level comment (`gh pr comment <n> --repo <scope> --body <body>`).
 pub fn comment_pr(loc: &GitLoc, body: &str) -> Result<(), GhError> {
-    gh_run(loc, &["pr", "comment", "--body", body])
+    let target = current_pr_target(loc)?;
+    gh_run_owned(loc, &pr_cmd("comment", &target, &["--body", body]))
 }
 
 /// Submit a review with an explicit state + optional body. `gh` requires a body
 /// for `--request-changes` and `--comment`; we surface that as a clear error
 /// rather than a raw `gh` failure.
 pub fn submit_review(loc: &GitLoc, state: ReviewState, body: Option<&str>) -> Result<(), GhError> {
+    let body = review_body(state, body)?;
+    let target = current_pr_target(loc)?;
+    gh_run_owned(loc, &review_args(&target, state, body))
+}
+
+/// The trimmed review body, or the clear "body required" error for a
+/// request-changes / comment review whose body is missing or blank.
+fn review_body(state: ReviewState, body: Option<&str>) -> Result<Option<&str>, GhError> {
     let body = body.map(str::trim).filter(|b| !b.is_empty());
     if matches!(state, ReviewState::RequestChanges | ReviewState::Comment) && body.is_none() {
         return Err(GhError::Other(
             "a review body is required for request-changes / comment".into(),
         ));
     }
-    let mut args = vec!["pr", "review", state.flag()];
+    Ok(body)
+}
+
+fn review_args(target: &[String], state: ReviewState, body: Option<&str>) -> Vec<String> {
+    let mut rest = vec![state.flag()];
     if let Some(b) = body {
-        args.push("--body");
-        args.push(b);
+        rest.push("--body");
+        rest.push(b);
     }
-    gh_run(loc, &args)
+    pr_cmd("review", target, &rest)
 }
 
 const THREAD_REPLY_MUTATION: &str = "mutation($threadId:ID!,$body:String!){\
@@ -1201,15 +1752,24 @@ const MAX_REVIEW_RESOLVE_REPLY_CHARS: usize = 4 * 1024;
 /// Reply to an existing review thread via the GraphQL mutation (the CLI has no
 /// thread-reply verb). `thread_id` is the review-thread node id.
 pub fn reply_to_thread(loc: &GitLoc, thread_id: &str, body: &str) -> Result<(), GhError> {
+    reply_to_thread_for(loc, thread_id, body, false)
+}
+
+fn reply_to_thread_for(
+    loc: &GitLoc,
+    thread_id: &str,
+    body: &str,
+    enterprise: bool,
+) -> Result<(), GhError> {
     let query_arg = format!("query={THREAD_REPLY_MUTATION}");
     let id_arg = format!("threadId={thread_id}");
     let body_arg = format!("body={body}");
-    gh_run(
+    gh_api_out(
         loc,
-        &[
-            "api", "graphql", "-f", &query_arg, "-f", &id_arg, "-f", &body_arg,
-        ],
+        &["graphql", "-f", &query_arg, "-f", &id_arg, "-f", &body_arg],
+        enterprise,
     )
+    .map(|_| ())
 }
 
 /// Reply to and resolve one GitHub review thread in a single GraphQL request.
@@ -1220,6 +1780,15 @@ pub fn resolve_review_thread(
     thread_id: &str,
     bounded_reply: &str,
 ) -> Result<(), GhError> {
+    resolve_review_thread_for(loc, thread_id, bounded_reply, false)
+}
+
+fn resolve_review_thread_for(
+    loc: &GitLoc,
+    thread_id: &str,
+    bounded_reply: &str,
+    enterprise: bool,
+) -> Result<(), GhError> {
     let reply: String = bounded_reply
         .chars()
         .filter(|character| !matches!(*character as u32, 0x00..=0x08 | 0x0b..=0x1f | 0x7f..=0x9f))
@@ -1228,12 +1797,12 @@ pub fn resolve_review_thread(
     let query_arg = format!("query={THREAD_REPLY_RESOLVE_MUTATION}");
     let id_arg = format!("threadId={thread_id}");
     let body_arg = format!("body={reply}");
-    gh_run(
+    gh_api_out(
         loc,
-        &[
-            "api", "graphql", "-f", &query_arg, "-f", &id_arg, "-f", &body_arg,
-        ],
+        &["graphql", "-f", &query_arg, "-f", &id_arg, "-f", &body_arg],
+        enterprise,
     )
+    .map(|_| ())
 }
 
 /// Post an inline review comment on a specific new-side line via the REST API
@@ -1250,15 +1819,29 @@ pub fn add_line_comment(
     line: u64,
     body: &str,
 ) -> Result<(), GhError> {
+    add_line_comment_for(loc, owner, repo, number, commit_id, path, line, body, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_line_comment_for(
+    loc: &GitLoc,
+    owner: &str,
+    repo: &str,
+    number: u64,
+    commit_id: &str,
+    path: &str,
+    line: u64,
+    body: &str,
+    enterprise: bool,
+) -> Result<(), GhError> {
     let endpoint = format!("repos/{owner}/{repo}/pulls/{number}/comments");
     let body_arg = format!("body={body}");
     let commit_arg = format!("commit_id={commit_id}");
     let path_arg = format!("path={path}");
     let line_arg = format!("line={line}");
-    gh_run(
+    gh_api_out(
         loc,
         &[
-            "api",
             "-X",
             "POST",
             &endpoint,
@@ -1273,7 +1856,9 @@ pub fn add_line_comment(
             "-f",
             "side=RIGHT",
         ],
+        enterprise,
     )
+    .map(|_| ())
 }
 
 fn run_list_args(branch: &str) -> Vec<String> {
@@ -1331,11 +1916,9 @@ fn rerun_args(id: u64) -> Vec<String> {
 
 /// Re-run failed workflow runs pinned to the PR's current head commit. A total
 /// rerun failure is returned as an error; partial success returns its count.
-fn rerun_failed_for_pr<F, R>(
-    number: Option<u64>,
-    mut output: F,
-    mut rerun: R,
-) -> Result<u32, GhError>
+/// `target` is the PR selector from [`pr_target`]: a number, plus `--repo
+/// <scope>` for the current-branch PR, which then also scopes the run calls.
+fn rerun_failed_for_pr<F, R>(target: &[String], mut output: F, mut rerun: R) -> Result<u32, GhError>
 where
     F: FnMut(&[&str]) -> Result<String, GhError>,
     R: FnMut(&[&str]) -> Result<(), GhError>,
@@ -1347,11 +1930,12 @@ where
         head_ref_oid: String,
     }
 
-    let mut pr_args = vec!["pr".to_owned(), "view".to_owned()];
-    if let Some(number) = number {
-        pr_args.push(number.to_string());
-    }
-    pr_args.extend(["--json".to_owned(), "headRefName,headRefOid".to_owned()]);
+    let repo: Vec<String> = target
+        .iter()
+        .position(|arg| arg == "--repo")
+        .map(|index| target[index..].to_vec())
+        .unwrap_or_default();
+    let pr_args = pr_cmd("view", target, &["--json", "headRefName,headRefOid"]);
     let pr_refs: Vec<&str> = pr_args.iter().map(String::as_str).collect();
     let pr_json = output(&pr_refs)?;
     let pr_head: PrHead = serde_json::from_str(&pr_json)
@@ -1360,14 +1944,16 @@ where
         return Err(GhError::Other("PR has an empty head branch or SHA".into()));
     }
 
-    let list_args = run_list_args(&pr_head.head_ref_name);
+    let mut list_args = run_list_args(&pr_head.head_ref_name);
+    list_args.extend(repo.iter().cloned());
     let list_refs: Vec<&str> = list_args.iter().map(String::as_str).collect();
     let run_json = output(&list_refs)?;
     let ids = failed_run_ids(&run_json, &pr_head.head_ref_oid)?;
     let mut count = 0;
     let mut first_error: Option<GhError> = None;
     for id in ids {
-        let args = rerun_args(id);
+        let mut args = rerun_args(id);
+        args.extend(repo.iter().cloned());
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
         match rerun(&refs) {
             Ok(()) => count += 1,
@@ -1389,7 +1975,7 @@ where
     F: FnMut(&[&str]) -> Result<String, GhError>,
     R: FnMut(&[&str]) -> Result<(), GhError>,
 {
-    rerun_failed_for_pr(Some(number), output, rerun)
+    rerun_failed_for_pr(&[number.to_string()], output, rerun)
 }
 
 // ---------------------------------------------------------------------------
@@ -1476,7 +2062,7 @@ impl Forge for GithubCli {
         repo: &RepoRef,
         number: u64,
     ) -> Result<Vec<ReviewThreadRow>, GhError> {
-        review_threads(loc, &repo.owner, &repo.repo, number)
+        review_threads_for(loc, &repo.owner, &repo.repo, number, self.enterprise)
     }
     fn conversation(
         &self,
@@ -1484,7 +2070,7 @@ impl Forge for GithubCli {
         repo: &RepoRef,
         number: u64,
     ) -> Result<PrConversation, GhError> {
-        conversation(loc, &repo.owner, &repo.repo, number)
+        conversation_for(loc, &repo.owner, &repo.repo, number, self.enterprise)
     }
     fn reviews_json(&self, loc: &GitLoc) -> Result<String, GhError> {
         reviews(loc)
@@ -1500,7 +2086,7 @@ impl Forge for GithubCli {
     }
     fn pr_diff_raw(&self, loc: &GitLoc, pr: PrRef) -> Result<String, GhError> {
         match pr {
-            PrRef::Current => gh_out(loc, &["pr", "diff"]),
+            PrRef::Current => gh_out_owned(loc, &pr_cmd("diff", &current_pr_target(loc)?, &[])),
             PrRef::Number(n) => gh_out(loc, &["pr", "diff", &n.to_string()]),
         }
     }
@@ -1516,20 +2102,24 @@ impl Forge for GithubCli {
         expected_head: Option<&str>,
         auto: bool,
     ) -> Result<(), GhError> {
-        let args = merge_args(pr, method, delete_branch, expected_head, auto);
-        let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        gh_run(loc, &args)
+        let branch = match pr {
+            PrRef::Current => Some(checkout_scope(loc)?.branch),
+            PrRef::Number(_) => None,
+        };
+        let target = pr_target(loc, pr)?;
+        gh_run_owned(
+            loc,
+            &merge_args(&target, method, delete_branch, expected_head, auto),
+        )
+        .map(|()| {
+            if branch.is_some() {
+                cleanup_current_branch_after_merge(loc, &target, delete_branch, auto);
+            }
+        })
     }
     fn set_draft(&self, loc: &GitLoc, pr: PrRef, draft: bool) -> Result<(), GhError> {
-        let num = pr.number().map(|n| n.to_string());
-        let mut args: Vec<&str> = vec!["pr", "ready"];
-        if let Some(n) = num.as_deref() {
-            args.push(n);
-        }
-        if draft {
-            args.push("--undo");
-        }
-        gh_run(loc, &args)
+        let target = pr_target(loc, pr)?;
+        gh_run_owned(loc, &ready_args(&target, draft))
     }
     fn set_auto_merge(
         &self,
@@ -1538,27 +2128,12 @@ impl Forge for GithubCli {
         enable: bool,
         method: MergeMethod,
     ) -> Result<(), GhError> {
-        let num = pr.number().map(|n| n.to_string());
-        let mut args: Vec<&str> = vec!["pr", "merge"];
-        if let Some(n) = num.as_deref() {
-            args.push(n);
-        }
-        if enable {
-            args.push("--auto");
-            args.push(method.flag());
-        } else {
-            args.push("--disable-auto");
-        }
-        gh_run(loc, &args)
+        let target = pr_target(loc, pr)?;
+        gh_run_owned(loc, &auto_merge_args(&target, enable, method))
     }
     fn comment(&self, loc: &GitLoc, pr: PrRef, body: &str) -> Result<(), GhError> {
-        let num = pr.number().map(|n| n.to_string());
-        let mut args: Vec<&str> = vec!["pr", "comment"];
-        if let Some(n) = num.as_deref() {
-            args.push(n);
-        }
-        args.extend_from_slice(&["--body", body]);
-        gh_run(loc, &args)
+        let target = pr_target(loc, pr)?;
+        gh_run_owned(loc, &pr_cmd("comment", &target, &["--body", body]))
     }
     fn submit_review(
         &self,
@@ -1573,34 +2148,31 @@ impl Forge for GithubCli {
             (PrRef::Current, None) => submit_review(loc, state, body),
             (PrRef::Number(number), Some(head)) => {
                 let identity = origin_identity(loc)?;
+                if identity.host.eq_ignore_ascii_case("github.com") == self.enterprise {
+                    return Err(GhError::NotConfigured(
+                        "origin authority does not match the selected GitHub forge".into(),
+                    ));
+                }
                 let repo = self.repo_ref(loc).ok_or_else(|| {
                     GhError::Other(
                         "could not resolve the PR's repository; nothing was submitted".into(),
                     )
                 })?;
-                let host = (!identity.host.eq_ignore_ascii_case("github.com"))
-                    .then_some(identity.host.as_str());
+                let host = Some(identity.host.as_str());
                 let args = review_api_args(&repo, host, number, head, state, body)?;
                 let args = args.iter().map(String::as_str).collect::<Vec<_>>();
                 gh_run(loc, &args)
             }
             (PrRef::Number(n), None) => {
-                if !matches!(state, ReviewState::Approve) && body.is_none() {
-                    return Err(GhError::Other(
-                        "a body is required for request-changes / comment reviews".into(),
-                    ));
-                }
-                let n = n.to_string();
-                let mut args: Vec<&str> = vec!["pr", "review", &n, state.flag()];
-                if let Some(b) = body {
-                    args.extend_from_slice(&["--body", b]);
-                }
-                gh_run(loc, &args)
+                // Trim like the current-PR path: a blank body must fail here
+                // with the clear error, not later with gh's raw rejection.
+                let body = review_body(state, body)?;
+                gh_run_owned(loc, &review_args(&[n.to_string()], state, body))
             }
         }
     }
     fn reply_thread(&self, loc: &GitLoc, thread_id: &str, body: &str) -> Result<(), GhError> {
-        reply_to_thread(loc, thread_id, body)
+        reply_to_thread_for(loc, thread_id, body, self.enterprise)
     }
     fn resolve_review_thread(
         &self,
@@ -1608,10 +2180,10 @@ impl Forge for GithubCli {
         thread_id: &str,
         bounded_reply: &str,
     ) -> Result<(), GhError> {
-        resolve_review_thread(loc, thread_id, bounded_reply)
+        resolve_review_thread_for(loc, thread_id, bounded_reply, self.enterprise)
     }
     fn add_line_comment(&self, loc: &GitLoc, c: LineComment<'_>) -> Result<(), GhError> {
-        add_line_comment(
+        add_line_comment_for(
             loc,
             &c.repo.owner,
             &c.repo.repo,
@@ -1620,19 +2192,12 @@ impl Forge for GithubCli {
             c.path,
             c.line,
             c.body,
+            self.enterprise,
         )
     }
     fn rerun_failed(&self, loc: &GitLoc, pr: PrRef) -> Result<u32, GhError> {
-        match pr {
-            PrRef::Current => {
-                rerun_failed_for_pr(None, |args| gh_out(loc, args), |args| gh_run(loc, args))
-            }
-            PrRef::Number(number) => rerun_failed_for_pr(
-                Some(number),
-                |args| gh_out(loc, args),
-                |args| gh_run(loc, args),
-            ),
-        }
+        let target = pr_target(loc, pr)?;
+        rerun_failed_for_pr(&target, |args| gh_out(loc, args), |args| gh_run(loc, args))
     }
     fn issue_rows(&self, loc: &GitLoc, limit: usize) -> Result<Vec<IssueRow>, GhError> {
         issue_list(loc, limit)
@@ -1652,22 +2217,7 @@ impl Forge for GithubCli {
         serde_json::from_str(&json).map_err(|e| GhError::Other(format!("parse error: {e}")))
     }
     fn issue_create(&self, loc: &GitLoc, opts: &CreateIssueOpts) -> Result<ForgeIssue, GhError> {
-        let mut args: Vec<String> = vec![
-            "issue".into(),
-            "create".into(),
-            "--title".into(),
-            opts.title.clone(),
-        ];
-        if let Some(body) = &opts.body {
-            args.push("--body".into());
-            args.push(body.clone());
-        }
-        if !opts.labels.is_empty() {
-            args.push("--label".into());
-            args.push(opts.labels.join(","));
-        }
-        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        let url = gh_out(loc, &refs)?;
+        let url = gh_out_owned(loc, &issue_create_args(opts))?;
         // `gh issue create` prints the new issue's URL.
         let number = url
             .rsplit('/')
@@ -1683,8 +2233,8 @@ impl Forge for GithubCli {
         )
     }
     fn mentions(&self, loc: &GitLoc, repo: &RepoRef) -> Result<Vec<Mention>, GhError> {
-        let json = fetch_gh_notifications(loc)?;
-        Ok(parse_mention_notifications(&json, &repo.nwo()))
+        let json = fetch_gh_notifications_for(loc, self.enterprise)?;
+        parse_mention_notifications(&json, &repo.nwo())
     }
     fn open_in_browser(&self, loc: &GitLoc, branch: Option<&str>) -> Result<(), GhError> {
         match branch {
@@ -1705,17 +2255,45 @@ impl Forge for GithubCli {
     }
 }
 
+/// `gh issue create` argv. Each label gets its own `--label` flag: gh parses
+/// every flag value as one CSV record (pflag `StringSlice`), so a label
+/// containing a comma, quote or newline is CSV-quoted to stay one label.
+fn issue_create_args(opts: &CreateIssueOpts) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "issue".into(),
+        "create".into(),
+        "--title".into(),
+        opts.title.clone(),
+    ];
+    if let Some(body) = &opts.body {
+        args.push("--body".into());
+        args.push(body.clone());
+    }
+    for label in &opts.labels {
+        args.push("--label".into());
+        args.push(csv_field(label));
+    }
+    args
+}
+
+/// One CSV field as Go's `encoding/csv` reads it: quoted (with `"` doubled)
+/// when it holds a separator, quote or line break, else verbatim.
+fn csv_field(value: &str) -> String {
+    if value.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", value.replace('"', "\"\""))
+    } else {
+        value.to_owned()
+    }
+}
+
 fn merge_args(
-    pr: PrRef,
+    target: &[String],
     method: MergeMethod,
     delete_branch: bool,
     expected_head: Option<&str>,
     auto: bool,
 ) -> Vec<String> {
-    let mut args = vec!["pr".into(), "merge".into()];
-    if let Some(number) = pr.number() {
-        args.push(number.to_string());
-    }
+    let mut args = pr_cmd("merge", target, &[]);
     args.push(method.flag().into());
     if delete_branch {
         args.push("--delete-branch".into());
@@ -1841,8 +2419,9 @@ mod numbered_rerun_tests {
     fn current_rerun_resolves_the_current_pr_head_and_reruns_only_its_failed_runs() {
         let mut commands = Vec::<Vec<String>>::new();
         let mut reruns = Vec::<Vec<String>>::new();
+        let target = ["42", "--repo", "github.com/org/base"].map(str::to_owned);
         let count = rerun_failed_for_pr(
-            None,
+            &target,
             |args| {
                 commands.push(args.iter().map(|arg| (*arg).to_owned()).collect());
                 if args.first() == Some(&"pr") {
@@ -1867,13 +2446,21 @@ mod numbered_rerun_tests {
         assert_eq!(
             commands,
             vec![
-                ["pr", "view", "--json", "headRefName,headRefOid"]
-                    .map(str::to_owned)
-                    .to_vec(),
-                run_list_args("feature/pr-42"),
+                [
+                    "pr",
+                    "view",
+                    "42",
+                    "--repo",
+                    "github.com/org/base",
+                    "--json",
+                    "headRefName,headRefOid"
+                ]
+                .map(str::to_owned)
+                .to_vec(),
+                [run_list_args("feature/pr-42"), target[1..].to_vec()].concat(),
             ]
         );
-        assert_eq!(reruns, vec![rerun_args(1)]);
+        assert_eq!(reruns, vec![[rerun_args(1), target[1..].to_vec()].concat()]);
         assert!(!commands.iter().flatten().any(|arg| arg == "rev-parse"));
     }
 
@@ -1881,7 +2468,7 @@ mod numbered_rerun_tests {
     fn current_rerun_propagates_pr_lookup_failure_without_listing_runs() {
         let mut output_calls = 0;
         let error = rerun_failed_for_pr(
-            None,
+            &["42".to_owned()],
             |_| {
                 output_calls += 1;
                 Err(GhError::NoPr)
@@ -1897,7 +2484,7 @@ mod numbered_rerun_tests {
     fn rerun_reports_the_first_error_when_every_rerun_fails() {
         let mut rerun_calls = 0;
         let result = rerun_failed_for_pr(
-            Some(42),
+            &["42".to_owned()],
             |args| {
                 if args.first() == Some(&"pr") {
                     Ok(r#"{"headRefName":"feature/pr-42","headRefOid":"abc123"}"#.into())
@@ -1927,7 +2514,7 @@ mod numbered_rerun_tests {
     fn rerun_counts_partial_success() {
         let mut rerun_calls = 0;
         let result = rerun_failed_for_pr(
-            Some(42),
+            &["42".to_owned()],
             |args| {
                 if args.first() == Some(&"pr") {
                     Ok(r#"{"headRefName":"feature/pr-42","headRefOid":"abc123"}"#.into())
@@ -1957,7 +2544,7 @@ mod numbered_rerun_tests {
     fn current_rerun_rejects_a_malformed_run_list() {
         let mut commands = Vec::<Vec<String>>::new();
         let result = rerun_failed_for_pr(
-            None,
+            &["42".to_owned()],
             |args| {
                 commands.push(args.iter().map(|arg| (*arg).to_owned()).collect());
                 if args.first() == Some(&"pr") {
@@ -1977,14 +2564,13 @@ mod numbered_rerun_tests {
 #[cfg(test)]
 mod merge_args_tests {
     use super::merge_args;
-    use crate::forge::PrRef;
     use crate::forge::model::MergeMethod;
 
     #[test]
     fn merge_args_carry_match_head_commit() {
         assert_eq!(
             merge_args(
-                PrRef::Number(42),
+                &["42".to_owned()],
                 MergeMethod::Squash,
                 true,
                 Some("deadbeef"),
@@ -2002,7 +2588,7 @@ mod merge_args_tests {
             ]
         );
         assert_eq!(
-            merge_args(PrRef::Number(42), MergeMethod::Squash, true, None, true),
+            merge_args(&["42".to_owned()], MergeMethod::Squash, true, None, true),
             vec![
                 "pr".to_owned(),
                 "merge".to_owned(),
@@ -2033,15 +2619,25 @@ mod review_args_tests {
             repo: "r".into(),
         };
         for (host, state, body, event) in [
-            (None, ReviewState::Approve, None, "APPROVE"),
-            (None, ReviewState::Approve, Some("looks good"), "APPROVE"),
+            (Some("github.com"), ReviewState::Approve, None, "APPROVE"),
             (
-                None,
+                Some("github.com"),
+                ReviewState::Approve,
+                Some("looks good"),
+                "APPROVE",
+            ),
+            (
+                Some("github.com"),
                 ReviewState::RequestChanges,
                 Some("please revise"),
                 "REQUEST_CHANGES",
             ),
-            (None, ReviewState::Comment, Some("note"), "COMMENT"),
+            (
+                Some("github.com"),
+                ReviewState::Comment,
+                Some("note"),
+                "COMMENT",
+            ),
             (Some("ghe.example"), ReviewState::Approve, None, "APPROVE"),
         ] {
             let mut expected = vec!["api".to_owned()];
@@ -2076,19 +2672,50 @@ mod review_args_tests {
         };
         for head in ["", "1234567", "0123456789abcdef0123456789abcdef0123456g"] {
             assert!(matches!(
-                review_api_args(&repo, None, 7, head, ReviewState::Approve, None),
+                review_api_args(
+                    &repo,
+                    Some("github.com"),
+                    7,
+                    head,
+                    ReviewState::Approve,
+                    None
+                ),
                 Err(ForgeError::Other(_))
             ));
         }
         assert!(matches!(
-            review_api_args(&repo, None, 0, HEAD, ReviewState::Approve, None),
+            review_api_args(
+                &repo,
+                Some("github.com"),
+                0,
+                HEAD,
+                ReviewState::Approve,
+                None
+            ),
             Err(ForgeError::Other(_))
         ));
         assert!(matches!(
-            review_api_args(&repo, None, 7, HEAD, ReviewState::Comment, None),
+            review_api_args(
+                &repo,
+                Some("github.com"),
+                7,
+                HEAD,
+                ReviewState::Comment,
+                None
+            ),
             Err(ForgeError::Other(_))
         ));
-        assert!(review_api_args(&repo, None, 7, HEAD, ReviewState::Comment, Some("   ")).is_ok());
+        assert!(
+            review_api_args(
+                &repo,
+                Some("github.com"),
+                7,
+                HEAD,
+                ReviewState::Comment,
+                Some("   ")
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -2105,5 +2732,529 @@ mod review_args_tests {
             ),
             Err(ForgeError::Unsupported("submit_review expected head"))
         ));
+    }
+}
+
+/// HUNT-core-53 follow-ups (THE-3381): current-PR verbs must name the verified
+/// PR and repository, issue labels must survive commas, and a blank numbered
+/// review body must fail with the clear guard error.
+#[cfg(test)]
+mod current_pr_target_tests {
+    use super::GhError;
+    use crate::forge::model::{MergeMethod, ReviewState};
+    use crate::forge::{CreateIssueOpts, Forge, PrRef, RepoRef};
+    use crate::github::GithubCli;
+    use crate::remote::GitLoc;
+    use std::path::{Path, PathBuf};
+
+    /// A fake `gh` that logs each call as `arg|arg|...|` and answers the
+    /// branch lookup with `$FAKE_GH_ROWS`.
+    const FAKE_GH: &str = r#"#!/bin/sh
+for arg in "$@"; do printf '%s|' "$arg" >> "$FAKE_GH_LOG"; done
+printf '\n' >> "$FAKE_GH_LOG"
+case "$1 $2" in
+  "pr list") printf '%s\n' "$FAKE_GH_ROWS" ;;
+  "api graphql") cat "$FAKE_GH_CONVERSATION_FILE" ;;
+  "pr view") state=$(cat "$FAKE_GH_STATE_FILE"); printf '%s\n' "{\"number\":42,\"title\":\"t\",\"state\":\"$state\",\"url\":\"https://github.com/org/base/pull/42\",\"headRefName\":\"feature\",\"headRefOid\":\"abc123\",\"baseRefName\":\"main\"}" ;;
+  "run list") printf '%s\n' '[{"databaseId":7,"conclusion":"FAILURE","headSha":"abc123"}]' ;;
+  "issue create") printf '%s\n' 'https://github.com/org/base/issues/9' ;;
+  "issue view") printf '%s\n' '{"number":9,"title":"t","state":"OPEN","url":"https://github.com/org/base/issues/9"}' ;;
+esac
+"#;
+    const ROWS_42: &str = r#"[{"number":42,"state":"OPEN","headRefName":"feature","headRepository":{"nameWithOwner":"org/base"}}]"#;
+
+    struct Fixture {
+        // Dropped first: restores PATH while `bin` still exists.
+        _env: crate::testenv::EnvGuard,
+        _repo: tempfile::TempDir,
+        bin: tempfile::TempDir,
+        loc: GitLoc,
+    }
+
+    impl Fixture {
+        fn log(&self) -> PathBuf {
+            self.bin.path().join("calls")
+        }
+        fn clear_log(&self) {
+            if self.log().exists() {
+                std::fs::remove_file(self.log()).unwrap();
+            }
+        }
+        fn set_pr_state(&self, state: &str) {
+            std::fs::write(self.bin.path().join("pr-state"), state).unwrap();
+        }
+        fn set_conversation(&self, json: &str) {
+            std::fs::write(self.bin.path().join("conversation.json"), json).unwrap();
+        }
+        fn calls(&self) -> Vec<String> {
+            std::fs::read_to_string(self.log())
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        }
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        let status = crate::util::git_cmd(dir)
+            .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?} failed: {status}");
+    }
+
+    /// A worktree on branch `feature` whose upstream auto-tracks
+    /// `origin/main` -- the config that sends a bare `gh pr <verb>` to main's
+    /// PR instead of this branch's. The branch lookup answers `rows`.
+    ///
+    /// The env guard is taken before the fixture runs `git`: another test
+    /// points PATH at an empty directory while it holds the same lock.
+    fn fixture(rows: &str) -> Option<Fixture> {
+        let repo = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let gh = bin.path().join("gh");
+        std::fs::write(&gh, FAKE_GH).unwrap();
+        if crate::fsperm::make_executable_for_test(&gh).is_err() {
+            return None;
+        }
+        // Read the ambient PATH under the lock: unlocked, it can catch
+        // another test's temporary value.
+        let old_path = {
+            let _lock = crate::testenv::ENV_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::env::var_os("PATH").unwrap_or_default()
+        };
+        let path = format!("{}:{}", bin.path().display(), old_path.to_string_lossy());
+        let log = bin.path().join("calls").to_string_lossy().into_owned();
+        let state_file = bin.path().join("pr-state");
+        std::fs::write(&state_file, "OPEN").unwrap();
+        let state_file = state_file.to_string_lossy().into_owned();
+        let conversation_file = bin.path().join("conversation.json");
+        std::fs::write(&conversation_file, "{}").unwrap();
+        let conversation_file = conversation_file.to_string_lossy().into_owned();
+        let env = crate::testenv::EnvGuard::set(&[
+            ("PATH", &path),
+            ("FAKE_GH_LOG", &log),
+            ("FAKE_GH_ROWS", rows),
+            ("FAKE_GH_STATE_FILE", &state_file),
+            ("FAKE_GH_CONVERSATION_FILE", &conversation_file),
+            ("GH_HOST", "enterprise.example.invalid"),
+        ]);
+        let dir = repo.path();
+        git(dir, &["init", "-q"]);
+        git(dir, &["config", "user.name", "scope-test"]);
+        git(dir, &["config", "user.email", "scope@example.invalid"]);
+        std::fs::write(dir.join("README"), "scope\n").unwrap();
+        git(dir, &["add", "README"]);
+        git(dir, &["commit", "-qm", "scope"]);
+        git(dir, &["branch", "-M", "main"]);
+        git(dir, &["branch", "feature"]);
+        git(dir, &["checkout", "-q", "feature"]);
+        git(
+            dir,
+            &["remote", "add", "origin", "https://github.com/org/base.git"],
+        );
+        git(dir, &["config", "branch.feature.remote", "origin"]);
+        git(dir, &["config", "branch.feature.merge", "refs/heads/main"]);
+        let loc = GitLoc::Local(dir.to_path_buf());
+        Some(Fixture {
+            _env: env,
+            _repo: repo,
+            bin,
+            loc,
+        })
+    }
+
+    /// Every current-PR verb, through the Forge trait and the free helpers.
+    type Verb = Box<dyn Fn(&GitLoc) -> Result<(), GhError>>;
+
+    fn current_pr_verbs() -> Vec<(&'static str, Verb)> {
+        let f = GithubCli::new();
+        vec![
+            ("forge merge_pr", {
+                let f = f.clone();
+                Box::new(move |l: &GitLoc| {
+                    f.merge_pr(l, PrRef::Current, MergeMethod::Squash, true, None, false)
+                })
+            }),
+            ("forge set_draft", {
+                let f = f.clone();
+                Box::new(move |l: &GitLoc| f.set_draft(l, PrRef::Current, true))
+            }),
+            ("forge set_auto_merge", {
+                let f = f.clone();
+                Box::new(move |l: &GitLoc| {
+                    f.set_auto_merge(l, PrRef::Current, true, MergeMethod::Rebase)
+                })
+            }),
+            ("forge comment", {
+                let f = f.clone();
+                Box::new(move |l: &GitLoc| f.comment(l, PrRef::Current, "hi"))
+            }),
+            ("forge submit_review", {
+                let f = f.clone();
+                Box::new(move |l: &GitLoc| {
+                    f.submit_review(l, PrRef::Current, ReviewState::Comment, Some("hi"), None)
+                })
+            }),
+            ("forge rerun_failed", {
+                let f = f.clone();
+                Box::new(move |l: &GitLoc| f.rerun_failed(l, PrRef::Current).map(drop))
+            }),
+            ("forge pr_diff_raw", {
+                let f = f.clone();
+                Box::new(move |l: &GitLoc| f.pr_diff_raw(l, PrRef::Current).map(drop))
+            }),
+            ("forge pr_diff", {
+                let f = f.clone();
+                Box::new(move |l: &GitLoc| f.pr_diff(l, PrRef::Current).map(drop))
+            }),
+            ("forge reviews_json", {
+                let f = f.clone();
+                Box::new(move |l: &GitLoc| f.reviews_json(l).map(drop))
+            }),
+            ("forge open_in_browser", {
+                Box::new(move |l: &GitLoc| f.open_in_browser(l, None))
+            }),
+            (
+                "approve_pr",
+                Box::new(|l: &GitLoc| super::approve_pr(l, None)),
+            ),
+            (
+                "merge_pr",
+                Box::new(|l: &GitLoc| super::merge_pr(l, MergeMethod::Merge, false, false)),
+            ),
+            (
+                "set_draft_pr",
+                Box::new(|l: &GitLoc| super::set_draft_pr(l, false)),
+            ),
+            (
+                "set_auto_merge",
+                Box::new(|l: &GitLoc| super::set_auto_merge(l, false)),
+            ),
+            (
+                "comment_pr",
+                Box::new(|l: &GitLoc| super::comment_pr(l, "hi")),
+            ),
+            (
+                "submit_review",
+                Box::new(|l: &GitLoc| super::submit_review(l, ReviewState::Approve, None)),
+            ),
+        ]
+    }
+
+    #[test]
+    fn current_pr_verbs_name_the_verified_number_and_repo() {
+        let Some(fx) = fixture(ROWS_42) else { return };
+        for (name, verb) in current_pr_verbs() {
+            fx.clear_log();
+            verb(&fx.loc).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+            let calls = fx.calls();
+            let acting: Vec<&String> = calls
+                .iter()
+                .filter(|call| !call.starts_with("pr|list|"))
+                .collect();
+            assert!(!acting.is_empty(), "{name}: no gh call ran: {calls:?}");
+            for call in acting {
+                assert!(
+                    call.contains("|--repo|github.com/org/base|"),
+                    "{name}: call is not repo-scoped: {call}"
+                );
+                if call.starts_with("pr|") {
+                    let verb = call.split('|').nth(1).unwrap();
+                    assert!(
+                        call.starts_with(&format!("pr|{verb}|42|")),
+                        "{name}: call does not name PR 42: {call}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn current_pr_verbs_act_on_nothing_when_the_branch_has_no_pr() {
+        let Some(fx) = fixture("[]") else { return };
+        for (name, verb) in current_pr_verbs() {
+            fx.clear_log();
+            assert_eq!(verb(&fx.loc), Err(GhError::NoPr), "{name}");
+            let calls = fx.calls();
+            assert!(
+                calls.iter().all(|call| call.starts_with("pr|list|")),
+                "{name}: acted without a verified PR: {calls:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn public_checkout_scope_overrides_enterprise_default_for_pr_and_actions() {
+        let Some(fx) = fixture(ROWS_42) else { return };
+        let forge = GithubCli::new();
+        assert_eq!(forge.rerun_failed(&fx.loc, PrRef::Current).unwrap(), 1);
+
+        let calls = fx.calls();
+        assert!(
+            calls.iter().any(|call| call.contains(
+                "pr|list|--head|feature|--state|all|--json|number,state,headRefName,headRepository,headRepositoryOwner|--limit|20|--repo|github.com/org/base|"
+            )),
+            "branch lookup lost the public GitHub host: {calls:?}"
+        );
+        assert!(
+            calls.iter().any(|call| call
+                .contains("pr|view|42|--repo|github.com/org/base|--json|headRefName,headRefOid|")),
+            "PR view lost its verified public repository: {calls:?}"
+        );
+        assert!(
+            calls.iter().any(|call| call.contains(
+                "run|list|--branch|feature|--json|databaseId,conclusion,headSha|--limit|20|--repo|github.com/org/base|"
+            )),
+            "Actions lookup lost the public repository: {calls:?}"
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|call| call.contains("run|rerun|7|--failed|--repo|github.com/org/base|")),
+            "Actions mutation lost the public repository: {calls:?}"
+        );
+    }
+
+    #[test]
+    fn current_merge_cleans_the_local_branch_only_after_confirmed_merge() {
+        let Some(fx) = fixture(ROWS_42) else { return };
+        let forge = GithubCli::new();
+
+        forge
+            .merge_pr(
+                &fx.loc,
+                PrRef::Current,
+                MergeMethod::Squash,
+                true,
+                None,
+                false,
+            )
+            .unwrap();
+        assert_eq!(
+            fx.loc.git_text(&["branch", "--show-current"]).unwrap(),
+            "feature"
+        );
+        assert!(
+            fx.loc
+                .git_out(&["show-ref", "--verify", "refs/heads/feature"])
+                .is_some()
+        );
+
+        fx.set_pr_state("MERGED");
+        forge
+            .merge_pr(
+                &fx.loc,
+                PrRef::Current,
+                MergeMethod::Squash,
+                true,
+                None,
+                false,
+            )
+            .unwrap();
+        assert_eq!(
+            fx.loc.git_text(&["branch", "--show-current"]).unwrap(),
+            "main"
+        );
+        assert!(
+            fx.loc
+                .git_out(&["show-ref", "--verify", "refs/heads/feature"])
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn current_merge_skips_local_cleanup_for_a_linked_worktree() {
+        let Some(mut fx) = fixture(ROWS_42) else {
+            return;
+        };
+        let root = match &fx.loc {
+            GitLoc::Local(path) => path.clone(),
+            GitLoc::Remote { .. } | GitLoc::Provider { .. } => return,
+        };
+        git(&root, &["checkout", "-q", "main"]);
+        let linked = fx._repo.path().join("linked-feature");
+        git(
+            &root,
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                linked.to_str().unwrap(),
+                "feature",
+            ],
+        );
+        fx.loc = GitLoc::Local(linked);
+        fx.set_pr_state("MERGED");
+
+        GithubCli::new()
+            .merge_pr(
+                &fx.loc,
+                PrRef::Current,
+                MergeMethod::Squash,
+                true,
+                None,
+                false,
+            )
+            .unwrap();
+
+        assert_eq!(
+            fx.loc.git_text(&["branch", "--show-current"]).unwrap(),
+            "feature"
+        );
+        assert!(
+            fx.loc
+                .git_out(&["show-ref", "--verify", "refs/heads/feature"])
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn issue_labels_with_commas_stay_one_label_each() {
+        let Some(fx) = fixture("[]") else { return };
+        let opts = CreateIssueOpts {
+            title: "t".into(),
+            body: None,
+            labels: vec!["area: ui, ux".into(), "bug".into(), "say \"hi\"".into()],
+        };
+        let issue = GithubCli::new().issue_create(&fx.loc, &opts).unwrap();
+        assert_eq!(issue.number, 9);
+        let create = fx
+            .calls()
+            .into_iter()
+            .find(|call| call.starts_with("issue|create|"))
+            .unwrap();
+        assert_eq!(
+            create,
+            "issue|create|--title|t|--label|\"area: ui, ux\"|--label|bug|--label|\"say \"\"hi\"\"\"|"
+        );
+    }
+
+    #[test]
+    fn numbered_review_rejects_a_blank_body_before_calling_gh() {
+        let Some(fx) = fixture(ROWS_42) else { return };
+        let forge = GithubCli::new();
+        for state in [ReviewState::RequestChanges, ReviewState::Comment] {
+            for body in [Some(""), Some("   "), None] {
+                let result = forge.submit_review(&fx.loc, PrRef::Number(7), state, body, None);
+                assert!(
+                    matches!(&result, Err(GhError::Other(m)) if m.contains("body is required")),
+                    "{state:?} {body:?}: {result:?}"
+                );
+            }
+        }
+        assert!(fx.calls().is_empty(), "gh ran: {:?}", fx.calls());
+        forge
+            .submit_review(
+                &fx.loc,
+                PrRef::Number(7),
+                ReviewState::Comment,
+                Some("  note  "),
+                None,
+            )
+            .unwrap();
+        assert_eq!(fx.calls(), vec!["pr|review|7|--comment|--body|note|"]);
+    }
+
+    #[test]
+    fn github_conversation_provider_path_revises_prompt_for_comment_65() {
+        let Some(fx) = fixture(ROWS_42) else { return };
+        let make_response = |last_body: &str| {
+            let comments = (2..=65)
+                .map(|index| {
+                    serde_json::json!({
+                        "id": format!("COMMENT_{index}"),
+                        "author": {"login": "reviewer"},
+                        "body": if index == 65 { last_body } else { "older feedback" },
+                        "createdAt": "2026-12-13T12:00:00Z",
+                        "diffHunk": "@@ -1 +1 @@"
+                    })
+                })
+                .collect::<Vec<_>>();
+            serde_json::json!({"data":{"repository":{"pullRequest":{
+                "reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[{
+                    "id":"THREAD_1","isResolved":false,"path":"src/lib.rs","line":42,
+                    "comments":{"nodes":comments}
+                }]}
+            }}}})
+        };
+        let forge = GithubCli::new();
+        fx.set_conversation(&make_response("old comment 65").to_string());
+        let before_conversation = forge
+            .conversation(
+                &fx.loc,
+                &RepoRef {
+                    owner: "org".into(),
+                    repo: "base".into(),
+                },
+                42,
+            )
+            .unwrap();
+        let mut before = crate::review::PrReviewSnapshot {
+            pr_number: 42,
+            head_oid: "HEAD_1".into(),
+            conversation: before_conversation,
+            ..Default::default()
+        };
+        before.fetched_at = 1;
+        let context = crate::pr_review_tasks::PrReviewTaskContext {
+            forge: "github",
+            repository: "org/base",
+            pr_url: "https://github.com/org/base/pull/42",
+            pr_title: "Review feedback",
+            base: "main",
+            worktree_path: "/wt/feature",
+            role: "coder",
+            prompt_template: crate::agent_task::default_prompt(
+                crate::agent_task::TaskKind::PrReview,
+            ),
+        };
+        let first = crate::pr_review_tasks::reconcile_review_tasks(&before, context, &[]).unwrap();
+        let prior = crate::pr_review_tasks::ExistingReviewTask {
+            id: 7,
+            issue_id: first.upserts[0].issue_id.clone(),
+            source_key: first.upserts[0].source_key.clone(),
+            source_revision: first.upserts[0].source_revision.clone(),
+            content_revision: first.upserts[0].content_revision.clone(),
+            pending_source_revision: None,
+            pending_content_revision: None,
+            status: crate::issue::AgentDispatchStatus::Queued,
+        };
+
+        fx.set_conversation(&make_response("edited comment 65").to_string());
+        let after_conversation = forge
+            .conversation(
+                &fx.loc,
+                &RepoRef {
+                    owner: "org".into(),
+                    repo: "base".into(),
+                },
+                42,
+            )
+            .unwrap();
+        let after = crate::review::PrReviewSnapshot {
+            conversation: after_conversation,
+            ..before
+        };
+        let revised =
+            crate::pr_review_tasks::reconcile_review_tasks(&after, context, &[prior]).unwrap();
+        assert_eq!(revised.upserts[0].existing_id, Some(7));
+        assert_ne!(
+            revised.upserts[0].source_revision,
+            first.upserts[0].source_revision
+        );
+        assert!(revised.upserts[0].prompt.contains("edited comment 65"));
+        let calls = fx.calls();
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|call| call.starts_with("api|graphql|"))
+                .count(),
+            2
+        );
+        assert!(calls.iter().any(|call| call.contains("comments(last:64)")));
     }
 }

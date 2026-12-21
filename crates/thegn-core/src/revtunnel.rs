@@ -108,6 +108,8 @@ pub fn encode_data_chunked(id: u32, data: &[u8]) -> Vec<u8> {
 #[derive(Debug, Default)]
 pub struct FrameDecoder {
     buf: Vec<u8>,
+    #[cfg(test)]
+    resync_bytes_shifted: usize,
 }
 
 /// Why the decoder rejected the stream — a protocol violation the caller should
@@ -116,6 +118,7 @@ pub struct FrameDecoder {
 pub enum DecodeError {
     UnknownType(u8),
     PayloadTooLarge(usize),
+    InvalidControlFrameLength(usize),
 }
 
 impl FrameDecoder {
@@ -134,10 +137,19 @@ impl FrameDecoder {
             return Ok(None);
         }
         let t = self.buf[0];
+        // Reject an unknown type before trusting its length: consuming a bogus
+        // header's "payload" would swallow the real frames behind it (and wait
+        // for bytes that may never come) before `resync` gets a chance.
+        if !matches!(t, T_OPEN | T_DATA | T_CLOSE) {
+            return Err(DecodeError::UnknownType(t));
+        }
         let id = u32::from_be_bytes([self.buf[1], self.buf[2], self.buf[3], self.buf[4]]);
         let len = u32::from_be_bytes([self.buf[5], self.buf[6], self.buf[7], self.buf[8]]) as usize;
         if len > MAX_FRAME_PAYLOAD {
             return Err(DecodeError::PayloadTooLarge(len));
+        }
+        if matches!(t, T_OPEN | T_CLOSE) && len != 0 {
+            return Err(DecodeError::InvalidControlFrameLength(len));
         }
         let total = 9 + len;
         if self.buf.len() < total {
@@ -149,8 +161,7 @@ impl FrameDecoder {
         match t {
             T_OPEN => Ok(Some(Frame::Open(id))),
             T_CLOSE => Ok(Some(Frame::Close(id))),
-            T_DATA => Ok(Some(Frame::Data(id, payload))),
-            other => Err(DecodeError::UnknownType(other)),
+            _ => Ok(Some(Frame::Data(id, payload))),
         }
     }
 
@@ -191,38 +202,51 @@ impl FrameDecoder {
     }
 
     /// Attempt to re-align after a mid-stream [`DecodeError`]: drop leading bytes
-    /// one at a time (up to `max_skip`) until the head of the buffer is a plausible
-    /// frame header (known type + `len <= MAX_FRAME_PAYLOAD`) or more bytes are
-    /// needed. Returns `Some((dropped, preview))` on re-alignment (resume decoding),
-    /// or `None` if `max_skip` was exceeded without one (caller treats as fatal).
+    /// (up to `max_skip`) until the head of the buffer is a plausible frame header
+    /// (known type + `len <= MAX_FRAME_PAYLOAD`) or more bytes are needed. It scans
+    /// offsets first, then drains the skipped prefix once. Returns
+    /// `Some((dropped, preview))` on re-alignment (resume decoding), or `None` if
+    /// `max_skip` was exceeded without one (caller treats as fatal).
     /// Defense-in-depth beyond the startup handshake; mirrors the LSP framing's
     /// resync-on-garbage behavior.
     pub fn resync(&mut self, max_skip: usize) -> Option<(usize, Vec<u8>)> {
         let preview: Vec<u8> = self.buf[..self.buf.len().min(PREVIEW_LEN)].to_vec();
-        let mut dropped = 0usize;
-        loop {
-            if self.buf.is_empty() || self.plausible_header() {
-                return Some((dropped, preview));
+        // Scan for the first plausible offset, then drain once: dropping a
+        // byte at a time memmoves the whole buffer per byte, which is
+        // quadratic over a large pushed read.
+        let limit = max_skip.min(self.buf.len());
+        match (0..=limit).find(|&off| plausible_header(&self.buf[off..])) {
+            Some(dropped) => {
+                self.discard_resync_prefix(dropped);
+                Some((dropped, preview))
             }
-            if dropped >= max_skip {
-                return None;
+            None => {
+                self.discard_resync_prefix(limit);
+                None
             }
-            self.buf.drain(..1);
-            dropped += 1;
         }
     }
 
-    /// Whether the buffer head could begin a valid frame: fewer than 9 bytes (need
-    /// more — inconclusive but not garbage) or a known type byte with an in-bound
-    /// length. Used only by [`resync`](Self::resync) to decide when to stop dropping.
-    fn plausible_header(&self) -> bool {
-        if self.buf.len() < 9 {
-            return true;
+    fn discard_resync_prefix(&mut self, count: usize) {
+        #[cfg(test)]
+        if count > 0 {
+            self.resync_bytes_shifted += self.buf.len() - count;
         }
-        let known = matches!(self.buf[0], T_OPEN | T_DATA | T_CLOSE);
-        let len = u32::from_be_bytes([self.buf[5], self.buf[6], self.buf[7], self.buf[8]]) as usize;
-        known && len <= MAX_FRAME_PAYLOAD
+        self.buf.drain(..count);
     }
+}
+
+/// Whether `head` could begin a valid frame: fewer than 9 bytes (need more —
+/// inconclusive but not garbage) or a known type byte with an in-bound length.
+/// Used only by [`FrameDecoder::resync`] to decide where to stop dropping.
+fn plausible_header(head: &[u8]) -> bool {
+    if head.len() < 9 {
+        return true;
+    }
+    let known = matches!(head[0], T_OPEN | T_DATA | T_CLOSE);
+    let len = u32::from_be_bytes([head[5], head[6], head[7], head[8]]) as usize;
+    // Open and Close carry no payload, so a non-zero length is not a header.
+    known && len <= MAX_FRAME_PAYLOAD && (!matches!(head[0], T_OPEN | T_CLOSE) || len == 0)
 }
 
 /// Parse a reverse-forward spec into `(sandbox_port, host_target)` — i.e. "bind
@@ -231,30 +255,65 @@ impl FrameDecoder {
 /// - `"8080:5432"`       → `(8080, "127.0.0.1:5432")` (host loopback port)
 /// - `"8080:db.lan:5432"`→ `(8080, "db.lan:5432")` (explicit host:port)
 ///
-/// `None` on a malformed/empty spec. Used for `[sandbox.home] reverse_forwards`
-/// (host DB/API + host-bound MCP servers reachable from the sandbox).
+/// `None` on a malformed/empty spec, including port `0` on either side, an
+/// invalid explicit host, or a target port that is not a valid `u16`. Explicit
+/// hosts are DNS names, IPv4 literals, or bracketed IPv6 literals; parsing does
+/// not resolve DNS. Used for `[sandbox.home] reverse_forwards` (host DB/API +
+/// host-bound MCP servers reachable from the sandbox).
 pub fn parse_reverse_forward(spec: &str) -> Option<(u16, String)> {
     let s = spec.trim();
     if s.is_empty() {
         return None;
     }
+    let port = |p: &str| p.trim().parse::<u16>().ok().filter(|p| *p != 0);
     match s.split_once(':') {
         None => {
-            let p: u16 = s.parse().ok()?;
+            let p = port(s)?;
             Some((p, format!("127.0.0.1:{p}")))
         }
         Some((sp, rest)) => {
-            let sandbox_port: u16 = sp.trim().parse().ok()?;
+            let sandbox_port = port(sp)?;
             let rest = rest.trim();
-            let host = if rest.contains(':') {
-                rest.to_string()
-            } else {
-                let hp: u16 = rest.parse().ok()?;
-                format!("127.0.0.1:{hp}")
+            let host = match rest.rsplit_once(':') {
+                Some((h, hp)) => {
+                    let h = h.trim();
+                    if !valid_target_host(h) {
+                        return None;
+                    }
+                    format!("{h}:{}", port(hp)?)
+                }
+                None => format!("127.0.0.1:{}", port(rest)?),
             };
             Some((sandbox_port, host))
         }
     }
+}
+
+fn valid_target_host(host: &str) -> bool {
+    if let Some(ipv6) = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+    {
+        return ipv6.parse::<std::net::Ipv6Addr>().is_ok();
+    }
+    if host.is_empty() || host.chars().any(|ch| matches!(ch, '[' | ']' | ':')) {
+        return false;
+    }
+    if host.parse::<std::net::Ipv4Addr>().is_ok() {
+        return true;
+    }
+    let hostname = host.strip_suffix('.').unwrap_or(host);
+    hostname.len() <= 253
+        && !hostname.is_empty()
+        && hostname.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && label.as_bytes()[0].is_ascii_alphanumeric()
+                && label.as_bytes()[label.len() - 1].is_ascii_alphanumeric()
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
 }
 
 #[cfg(test)]
@@ -392,6 +451,19 @@ mod tests {
     }
 
     #[test]
+    fn rejects_payload_on_open_and_close_frames() {
+        for tag in [T_OPEN, T_CLOSE] {
+            let mut d = FrameDecoder::new();
+            d.push(&[tag, 0, 0, 0, 1, 0, 0, 0, 1, b'x']);
+            assert_eq!(
+                d.next_frame(),
+                Err(DecodeError::InvalidControlFrameLength(1))
+            );
+            assert!(!plausible_header(&d.buf));
+        }
+    }
+
+    #[test]
     fn empty_input_is_none() {
         let mut d = FrameDecoder::new();
         assert_eq!(d.next_frame().unwrap(), None);
@@ -456,6 +528,105 @@ mod tests {
         assert_eq!(
             d.next_frame().unwrap(),
             Some(Frame::Data(3, b"payload".to_vec()))
+        );
+    }
+
+    #[test]
+    fn resync_drops_exactly_up_to_the_bound() {
+        // Plausible header exactly at `max_skip`: realigns (the old loop
+        // checked before giving up at each offset, including the last).
+        let good = encode(&Frame::Data(3, b"x".to_vec()));
+        let mut wire = vec![0xFFu8; 64];
+        wire.extend_from_slice(&good);
+        let mut d = FrameDecoder::new();
+        d.push(&wire);
+        assert_eq!(d.resync(64).map(|(n, _)| n), Some(64));
+        assert_eq!(d.next_frame().unwrap(), Some(Frame::Data(3, b"x".to_vec())));
+        // A short garbage buffer keeps its final 8 bytes: they may be a
+        // partial header completed by the next push.
+        let mut d = FrameDecoder::new();
+        d.push(&[0xFFu8; 20]);
+        assert_eq!(d.resync(64).map(|(n, _)| n), Some(12));
+    }
+
+    #[test]
+    fn resync_over_a_large_buffer_is_linear() {
+        // Regression: dropping one byte at a time shifted the frame bytes once
+        // per garbage byte. One prefix drain shifts the remaining bytes once.
+        let mut wire = vec![0xFFu8; MAX_RESYNC_SKIP - 1];
+        let frame = encode(&Frame::Data(1, vec![0u8; MAX_FRAME_PAYLOAD]));
+        for _ in 0..4 {
+            wire.extend_from_slice(&frame);
+        }
+        let mut d = FrameDecoder::new();
+        d.push(&wire);
+        let (dropped, _) = d.resync(MAX_RESYNC_SKIP).expect("should realign");
+        assert_eq!(dropped, MAX_RESYNC_SKIP - 1);
+        assert_eq!(d.resync_bytes_shifted, wire.len() - dropped);
+        assert!(matches!(d.next_frame(), Ok(Some(Frame::Data(1, _)))));
+    }
+
+    #[test]
+    fn unknown_type_does_not_swallow_the_following_frame() {
+        // Four junk bytes ahead of a real Open(1): the bogus header's `len`
+        // field reads 1 out of the Open frame. The error must not consume
+        // anything, so resync can realign onto the real frame.
+        let mut wire = b"abcd".to_vec();
+        wire.extend(encode(&Frame::Open(1)));
+        wire.extend(encode(&Frame::Close(1)));
+        let mut d = FrameDecoder::new();
+        d.push(&wire);
+        assert_eq!(d.next_frame(), Err(DecodeError::UnknownType(b'a')));
+        assert_eq!(d.pending(), wire.len(), "the error consumed nothing");
+        let (dropped, _) = d.resync(MAX_RESYNC_SKIP).expect("realigns");
+        assert_eq!(dropped, 4);
+        assert_eq!(d.drain().unwrap(), vec![Frame::Open(1), Frame::Close(1)]);
+    }
+
+    #[test]
+    fn resync_does_not_misread_control_frame_id_as_a_header() {
+        let mut wire = vec![9, 1, 0, 0, 0, 0, 0, 0, 0];
+        wire.extend(encode(&Frame::Open(42)));
+        wire.extend(encode(&Frame::Close(42)));
+        let mut d = FrameDecoder::new();
+        d.push(&wire);
+        assert_eq!(d.next_frame(), Err(DecodeError::UnknownType(9)));
+        let (dropped, _) = d.resync(MAX_RESYNC_SKIP).expect("realigns");
+        assert_eq!(dropped, 9, "rejects the false Open header at byte one");
+        assert_eq!(d.drain().unwrap(), vec![Frame::Open(42), Frame::Close(42)]);
+    }
+
+    #[test]
+    fn unknown_type_errors_without_waiting_for_its_payload() {
+        // A garbage header claiming a 1000-byte payload must be rejected now,
+        // not after the stream delivers 1000 more bytes.
+        let mut d = FrameDecoder::new();
+        d.push(&[0x7Fu8, 0, 0, 0, 1, 0, 0, 0x03, 0xE8]);
+        assert_eq!(d.next_frame(), Err(DecodeError::UnknownType(0x7F)));
+    }
+
+    #[test]
+    fn parse_reverse_forward_rejects_malformed_targets() {
+        assert_eq!(parse_reverse_forward("8080:db.lan:"), None);
+        assert_eq!(parse_reverse_forward("8080::5432"), None);
+        assert_eq!(parse_reverse_forward("8080:db.lan:http"), None);
+        assert_eq!(parse_reverse_forward("8080:db.lan:99999"), None);
+        assert_eq!(parse_reverse_forward("8080:db.lan:extra:5432"), None);
+        assert_eq!(parse_reverse_forward("8080:[::1:5432"), None);
+        assert_eq!(parse_reverse_forward("8080:[::gg]:5432"), None);
+        assert_eq!(parse_reverse_forward("8080:::1:5432"), None);
+        assert_eq!(parse_reverse_forward("8080:db..lan:5432"), None);
+        assert_eq!(parse_reverse_forward("0"), None);
+        assert_eq!(parse_reverse_forward("0:5432"), None);
+        assert_eq!(parse_reverse_forward("8080:0"), None);
+        assert_eq!(parse_reverse_forward("8080:db.lan:0"), None);
+        assert_eq!(
+            parse_reverse_forward("8080:[::1]:5432"),
+            Some((8080, "[::1]:5432".into()))
+        );
+        assert_eq!(
+            parse_reverse_forward("8080: db.lan:5432 "),
+            Some((8080, "db.lan:5432".into()))
         );
     }
 

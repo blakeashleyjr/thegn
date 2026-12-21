@@ -8,8 +8,9 @@
 //!
 //! Resurrected from the pre-alpha `thegn_core::proxy` (excised in `85f3d1fb`):
 //! classification, cost estimation, credential pools, rate limiting, request
-//! transforms, protocol translation, and stats rollups — minus the token
-//! compression (`compress.rs`) and the sealed-egress bridge, which stay dead.
+//! transforms, protocol translation, and stats rollups. Pure fidelity-policy
+//! helpers are also available; daemon-level cache persistence and transform
+//! authorization remain outside this substrate-free module.
 //! Two modules are new to the resurrection: the deterministic
 //! [`route_select`](mod@route_select) `auto` tier classifier and
 //! [`usage_order`](mod@usage_order) usage-aware lane ordering.
@@ -19,11 +20,13 @@ pub mod classify;
 pub mod cost;
 pub mod creds;
 pub mod export;
+pub mod fidelity;
 pub mod ratelimit;
 pub mod route_select;
 pub mod stats;
 pub mod transform;
 pub mod translate;
+pub mod usage_export;
 pub mod usage_order;
 
 pub use classify::{FailKind, classify_response, is_auth_exhaustion_reason};

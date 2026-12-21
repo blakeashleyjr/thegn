@@ -249,8 +249,12 @@ pub struct IssueFilter {
     pub assignee_me: bool,
     /// Restrict to specific statuses; empty means all active statuses.
     pub statuses: Vec<IssueStatus>,
-    /// Optional project / team scope (provider-specific id).
+    /// Optional project scope (provider-specific id).
     pub project_id: Option<String>,
+    /// Optional Linear team key or ID; overrides the configured team.
+    pub team: Option<String>,
+    /// Optional provider-specific labels; an issue may match any supplied label.
+    pub labels: Vec<String>,
     /// Optional repository scope as `"owner/repo"` — used by the GitHub Issues
     /// backend to restrict to one repo (the repo-scoped "My Work" feed). Other
     /// providers ignore it (they scope via `project_id` / config team/project).
@@ -262,6 +266,9 @@ pub struct IssueFilter {
     /// `PartialList` (in svc), never as complete. A positive limit that is met
     /// is complete.
     pub limit: usize,
+    /// Provider pagination cursor for the next page, when supported.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
 }
 
 impl IssueFilter {
@@ -286,8 +293,12 @@ pub struct IssueDraft {
     pub title: String,
     pub body: Option<String>,
     pub priority: IssuePriority,
-    /// Provider-specific project/team id to create under (uses provider default when None).
+    /// Provider-specific project id to create under (uses provider default when None).
     pub project_id: Option<String>,
+    /// Parent issue id, when the provider supports sub-issues.
+    pub parent_id: Option<String>,
+    /// Label names to apply to the new issue.
+    pub labels: Vec<String>,
 }
 
 /// Partial update applied to an existing issue.
@@ -348,15 +359,26 @@ pub struct IssueComment {
 
 /// The branch name a worktree for this issue should take, **before**
 /// de-duplication against existing branches: the provider's `branch_hint` when
-/// it has one, else a slug of the issue number. The single rule both the TUI
-/// `D`-key dispatch and the headless `worktrees.create` door use, so the two
-/// can never derive a different branch for the same issue.
-pub fn issue_branch_seed(branch_hint: Option<&str>, number: &str) -> String {
-    branch_hint
-        .map(str::trim)
-        .filter(|h| !h.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| crate::util::slugify(number))
+/// it has one that passes [`crate::git_operand::branch_name`], else a slug of
+/// the issue number. The single rule the TUI `D`-key dispatch, autopilot,
+/// `wt new --from-issue` and the headless `worktrees.create` door all use, so
+/// they can never derive a different branch for the same issue.
+///
+/// A hint git would refuse (`feat..x`, `-x`, …) falls back to the slug. Errors
+/// only when that slug is itself not a valid branch name (e.g. a number with no
+/// alphanumerics slugifies to `""`), so callers refuse before `git worktree add`.
+pub fn issue_branch_seed(
+    branch_hint: Option<&str>,
+    number: &str,
+) -> Result<String, crate::git_operand::OperandError> {
+    if let Some(hint) = branch_hint.map(str::trim).filter(|h| !h.is_empty())
+        && crate::git_operand::branch_name(hint).is_ok()
+    {
+        return Ok(hint.to_owned());
+    }
+    let slug = crate::util::slugify(number);
+    crate::git_operand::branch_name(&slug)?;
+    Ok(slug)
 }
 
 /// An agent dispatch record: one AI coding agent working on one issue
@@ -1184,9 +1206,13 @@ mod spec {
             body: Some("details".into()),
             priority: IssuePriority::Urgent,
             project_id: Some("team-1".into()),
+            parent_id: Some("linear:THE-1".into()),
+            labels: vec!["bug".into()],
         };
         assert_eq!(draft.priority, IssuePriority::Urgent);
         assert_eq!(draft.project_id.as_deref(), Some("team-1"));
+        assert_eq!(draft.parent_id.as_deref(), Some("linear:THE-1"));
+        assert_eq!(draft.labels, vec!["bug".to_string()]);
 
         let patch = IssuePatch {
             status: Some(IssueStatus::Done),
@@ -1202,18 +1228,41 @@ mod spec {
     fn issue_branch_seed_prefers_the_hint_then_slugs_the_number() {
         // A provider hint wins verbatim (trimmed).
         assert_eq!(
-            issue_branch_seed(Some("  abc-42-fix-foo  "), "ABC-42"),
+            issue_branch_seed(Some("  abc-42-fix-foo  "), "ABC-42").unwrap(),
             "abc-42-fix-foo"
         );
         // No hint (or an empty/whitespace one) ⇒ slug of the number.
         assert_eq!(
-            issue_branch_seed(None, "ABC-42"),
+            issue_branch_seed(None, "ABC-42").unwrap(),
             crate::util::slugify("ABC-42")
         );
         assert_eq!(
-            issue_branch_seed(Some("   "), "PROJ-7"),
+            issue_branch_seed(Some("   "), "PROJ-7").unwrap(),
             crate::util::slugify("PROJ-7")
         );
+    }
+
+    #[test]
+    fn issue_branch_seed_rejects_hints_git_would_refuse() {
+        // THE-3388: the hint was only trimmed, so an invalid ref name reached
+        // `git worktree add -b` from the TUI, autopilot and `wt new
+        // --from-issue`, failing late with a raw git error. Such a hint now
+        // falls back to the slugified number.
+        for bad in ["feat..x", "-x", "a b", "x.lock", "@", "x//y", "HEAD"] {
+            assert_eq!(
+                issue_branch_seed(Some(bad), "ABC-42").unwrap(),
+                "abc-42",
+                "hint {bad:?} must fall back to the slug"
+            );
+        }
+        // Every Ok seed is a valid branch name.
+        let seed = issue_branch_seed(Some("feat/abc-42"), "ABC-42").unwrap();
+        assert!(crate::git_operand::branch_name(&seed).is_ok());
+        // A number that slugifies to "" with no usable hint is refused rather
+        // than yielding an empty branch name.
+        assert!(issue_branch_seed(None, "###").is_err());
+        assert!(issue_branch_seed(Some("-bad"), "!!").is_err());
+        assert!(issue_branch_seed(Some("HEAD"), "###").is_err());
     }
 
     #[test]

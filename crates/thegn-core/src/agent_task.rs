@@ -51,6 +51,89 @@ pub enum TaskKind {
     Issue,
 }
 
+/// Stable inventory of tasks that can be handed to the shared headless runner.
+pub const HEADLESS_TASK_KINDS: [TaskKind; 6] = [
+    TaskKind::MergeConflict,
+    TaskKind::GateFailure,
+    TaskKind::PrCiFailure,
+    TaskKind::PrConflict,
+    TaskKind::PrReview,
+    TaskKind::Issue,
+];
+
+/// Stable machine-readable reason for a headless capability refusal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HeadlessCapabilityCode {
+    UnsupportedHeadlessPlatform,
+}
+
+impl HeadlessCapabilityCode {
+    /// Stable wire id for persisting and reporting a headless capability hold.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::UnsupportedHeadlessPlatform => "unsupported_headless_platform",
+        }
+    }
+
+    /// Add the typed code to a durable human-readable hold detail.
+    pub fn hold_detail(self, reason: &str) -> String {
+        format!("{reason}\n[thegn-headless-hold:v1:{}]", self.as_str())
+    }
+
+    /// Recover a typed code from a durable hold detail, if one is present.
+    pub fn from_hold_detail(detail: &str) -> Option<Self> {
+        detail.lines().find_map(|line| match line {
+            "[thegn-headless-hold:v1:unsupported_headless_platform]" => {
+                Some(Self::UnsupportedHeadlessPlatform)
+            }
+            _ => None,
+        })
+    }
+}
+
+/// One task kind's execution capability on the current host/backend.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TaskKindCapability {
+    pub kind: TaskKind,
+    pub supported: bool,
+    pub reason_code: Option<HeadlessCapabilityCode>,
+    pub reason: Option<String>,
+}
+
+/// Shared capability result for every task handled by the headless agent runner.
+/// The aggregate fields keep older consumers compatible; `task_kinds` adds the
+/// per-kind detail needed by doctor and other capability consumers.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct HeadlessCapability {
+    pub supported: bool,
+    pub reason: Option<String>,
+    pub task_kinds: Vec<TaskKindCapability>,
+}
+
+impl HeadlessCapability {
+    /// Build the report for one shared backend decision.
+    pub fn new(reason: Option<String>) -> Self {
+        let supported = reason.is_none();
+        let task_kinds = HEADLESS_TASK_KINDS
+            .into_iter()
+            .map(|kind| TaskKindCapability {
+                kind,
+                supported,
+                reason_code: reason
+                    .as_ref()
+                    .map(|_| HeadlessCapabilityCode::UnsupportedHeadlessPlatform),
+                reason: reason.clone(),
+            })
+            .collect();
+        Self {
+            supported,
+            reason,
+            task_kinds,
+        }
+    }
+}
+
 impl TaskKind {
     /// Stable wire id — the `THEGN_TASK_KIND` value and the config key.
     pub fn as_str(self) -> &'static str {
@@ -321,6 +404,88 @@ fn parse(template: &str) -> Result<Vec<Piece>, TemplateError> {
 /// Render a **prompt** template: `{var}` substitution with no shell quoting.
 pub fn render_prompt(template: &str, vars: &TaskVars) -> Result<String, TemplateError> {
     render(template, vars, false)
+}
+
+/// Render a prompt while retaining at most `max_bytes`, reporting the full
+/// rendered byte length. Produces the same text as
+/// `bound_text(&render_prompt(...), max_bytes)` without materializing an
+/// oversized intermediate when a template repeats a large binding.
+pub(crate) fn render_prompt_capped(
+    template: &str,
+    vars: &TaskVars,
+    max_bytes: usize,
+) -> Result<(String, usize), TemplateError> {
+    let pieces = parse(template)?;
+    let mut total = 0usize;
+    for piece in &pieces {
+        total = total.saturating_add(piece_value(piece, vars)?.len());
+    }
+    if total <= max_bytes {
+        let mut out = String::with_capacity(total);
+        for piece in &pieces {
+            out.push_str(piece_value(piece, vars)?);
+        }
+        return Ok((out, total));
+    }
+    if max_bytes == 0 {
+        return Ok((String::new(), total));
+    }
+    let marker = if TEXT_OMISSION_MARKER.len() <= max_bytes {
+        TEXT_OMISSION_MARKER
+    } else {
+        ""
+    };
+    let content_budget = max_bytes - marker.len();
+    let head_budget = content_budget / 2;
+    let tail_budget = content_budget - head_budget;
+    let mut head = String::with_capacity(head_budget);
+    for piece in &pieces {
+        let remaining = head_budget - head.len();
+        if remaining == 0 {
+            break;
+        }
+        let value = piece_value(piece, vars)?;
+        if value.len() <= remaining {
+            head.push_str(value);
+        } else {
+            let cut = floor_char_boundary(value, remaining);
+            head.push_str(&value[..cut]);
+            break;
+        }
+    }
+    let mut tail_parts: Vec<&str> = Vec::new();
+    let mut remaining = tail_budget;
+    for piece in pieces.iter().rev() {
+        if remaining == 0 {
+            break;
+        }
+        let value = piece_value(piece, vars)?;
+        if value.len() <= remaining {
+            tail_parts.push(value);
+            remaining -= value.len();
+        } else {
+            let start = ceil_char_boundary(value, value.len() - remaining);
+            tail_parts.push(&value[start..]);
+            remaining = 0;
+        }
+    }
+    let mut out = String::with_capacity(max_bytes);
+    out.push_str(&head);
+    out.push_str(marker);
+    for part in tail_parts.iter().rev() {
+        out.push_str(part);
+    }
+    Ok((out, total))
+}
+
+fn piece_value<'a>(piece: &'a Piece, vars: &'a TaskVars) -> Result<&'a str, TemplateError> {
+    match piece {
+        Piece::Lit(text) => Ok(text.as_str()),
+        Piece::Var(name) => vars.get(name).ok_or_else(|| TemplateError::UnknownVar {
+            name: name.clone(),
+            valid: vars.names().into_iter().map(String::from).collect(),
+        }),
+    }
 }
 
 /// Render an agent task prompt and cap aggregate output while preserving
@@ -664,7 +829,7 @@ pub fn format_paths(paths: &[String]) -> String {
     let mut out = String::new();
     let mut included = 0;
     for path in paths.iter().take(MAX_PATH_ITEMS) {
-        let line_bytes = path.len().saturating_add(4);
+        let line_bytes = path.len().saturating_add(5);
         if out.len().saturating_add(line_bytes) > MAX_PATH_BYTES {
             break;
         }
@@ -791,7 +956,17 @@ pub fn auto_resume_id(cfg: &Config, agent: &str, latest_session: Option<&str>) -
         .agents
         .iter()
         .chain(cfg.tools.iter())
-        .find(|a| a.name == agent)?;
+        .find(|a| a.name == agent)
+        .or_else(|| {
+            let trimmed = agent.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            cfg.agents
+                .iter()
+                .chain(cfg.tools.iter())
+                .find(|a| a.name == trimmed)
+        })?;
     if !entry.resume {
         return None;
     }
@@ -817,6 +992,8 @@ pub struct EffectiveAgent {
     pub harness: String,
     /// The model to append via the harness's model flag, if any.
     pub model: Option<String>,
+    /// Backend launch parameters resolved for this invocation.
+    pub params: crate::config::AgentBackendParams,
     /// The env overlay, values still in their `env:`/`file:` form.
     pub env: BTreeMap<String, String>,
     /// The tool allow-list granted to this launch through the harness's
@@ -831,7 +1008,12 @@ impl EffectiveAgent {
     /// The command to launch interactively: the entry's command plus the model
     /// flag when a model is set, plus the command-scoped permission grant.
     pub fn interactive_command(&self) -> Result<String, String> {
-        let cmd = with_model(&self.command, &self.harness, self.model.as_deref())?;
+        let cmd = with_model_effort(
+            &with_model(&self.command, &self.harness, self.model.as_deref())?,
+            &self.harness,
+            self.model.as_deref(),
+            self.params.effort,
+        )?;
         Ok(format!("{cmd}{}", self.permission_args()?))
     }
 
@@ -840,10 +1022,17 @@ impl EffectiveAgent {
     /// model flag and the command-scoped permission grant. Substitute with
     /// [`substitute_command`].
     pub fn headless_template(&self) -> Result<String, String> {
-        let cmd = with_model(
-            &headless_command(&self.harness, &self.command),
+        // The model flag is literal text in a template (a model may contain
+        // braces): render it alone and escape it, unlike the harness command
+        // that carries the real `{prompt}` placeholder.
+        let model = with_model("", &self.harness, self.model.as_deref())?
+            .replace('{', "{{")
+            .replace('}', "}}");
+        let cmd = with_model_effort(
+            &format!("{}{model}", headless_command(&self.harness, &self.command)),
             &self.harness,
             self.model.as_deref(),
+            self.params.effort,
         )?;
         // The grant is literal text in a template: escape its braces (a JSON
         // object) so substitution renders it verbatim instead of reading a
@@ -928,6 +1117,41 @@ pub fn with_model(command: &str, harness: &str, model: Option<&str>) -> Result<S
     ))
 }
 
+/// Append a common effort setting through the harness's native CLI form.
+/// Unsupported levels and harnesses fail clearly instead of silently changing
+/// the requested launch policy.
+pub fn with_effort(
+    command: &str,
+    harness: &str,
+    effort: Option<crate::config::AgentEffort>,
+) -> Result<String, String> {
+    with_model_effort(command, harness, None, effort)
+}
+
+/// Append an effort setting after checking compatibility with the selected
+/// harness and model.
+pub fn with_model_effort(
+    command: &str,
+    harness: &str,
+    model: Option<&str>,
+    effort: Option<crate::config::AgentEffort>,
+) -> Result<String, String> {
+    let Some(effort) = effort else {
+        return Ok(command.to_string());
+    };
+    let value = effort.as_str();
+    let args = crate::harness::harness(harness)
+        .and_then(|h| h.effort_args(effort, model))
+        .ok_or_else(|| {
+            format!("harness {harness:?} or model {model:?} does not support effort {value:?}")
+        })?;
+    let suffix = args
+        .iter()
+        .map(|arg| format!(" {}", util::sh_quote(arg)))
+        .collect::<String>();
+    Ok(format!("{command}{suffix}"))
+}
+
 /// Render `allow` for `harness` as a shell-quoted command-line suffix (see
 /// [`EffectiveAgent::permission_args`]). Empty `allow` ⇒ `""`.
 pub fn permission_suffix(harness: &str, allow: &[String]) -> Result<String, String> {
@@ -989,6 +1213,7 @@ pub fn effective_agent_with(
             command: entry.command.clone(),
             harness: provider_id(entry),
             model: entry.model.clone().filter(|m| !m.trim().is_empty()),
+            params: entry.params.clone(),
             env: entry.env.clone(),
             permissions: entry.permissions.clone(),
             route_via_proxy: entry.route_via_proxy,
@@ -1052,6 +1277,12 @@ pub fn effective_agent_with(
     // Fail here, not at spawn: a model the harness cannot take is a config
     // error the caller should see before a session exists.
     with_model(&eff.command, &eff.harness, eff.model.as_deref())?;
+    with_model_effort(
+        &eff.command,
+        &eff.harness,
+        eff.model.as_deref(),
+        eff.params.effort,
+    )?;
     if !launch_permissions.is_empty() {
         permission_suffix(&eff.harness, &eff.permissions)?;
     }
@@ -1180,18 +1411,48 @@ pub fn validate_agent_models(cfg: &Config) -> Vec<String> {
 /// The provider id for an entry: its explicit `provider` field, else the
 /// command's program basename (`/usr/bin/aider --foo` → `aider`).
 pub fn provider_id(entry: &crate::config::NamedCommand) -> String {
-    if let Some(p) = entry
-        .harness
-        .as_deref()
-        .or(entry.provider.as_deref())
+    if let Some(p) = [entry.harness.as_deref(), entry.provider.as_deref()]
+        .into_iter()
+        .flatten()
         .map(str::trim)
-        .filter(|p| !p.is_empty())
+        .find(|p| !p.is_empty())
     {
         return p.to_string();
     }
-    let prog = entry.command.split_whitespace().next().unwrap_or_default();
+    let prog = command_program_word(&entry.command);
     let base = util::basename(prog);
     base.strip_suffix(".exe").unwrap_or(base).to_string()
+}
+
+/// The first shell-quoted command word, without evaluating expansions.
+/// Provider inference only needs the executable name, and must handle paths
+/// with spaces such as `'/opt/My Tools/claude' --flag`.
+fn command_program_word(command: &str) -> &str {
+    let bytes = command.as_bytes();
+    let mut quote = None;
+    let mut escaped = false;
+    let mut end = bytes.len();
+    for (index, byte) in bytes.iter().copied().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match (quote, byte) {
+            (Some(b'\''), b'\'') | (Some(b'"'), b'"') => quote = None,
+            (Some(b'"'), b'\\') => escaped = true,
+            (Some(_), _) => {}
+            (None, b'\'') => quote = Some(b'\''),
+            (None, b'"') => quote = Some(b'"'),
+            (None, b'\\') => escaped = true,
+            (None, b) if b.is_ascii_whitespace() => {
+                end = index;
+                break;
+            }
+            _ => {}
+        }
+    }
+    let word = &command[..end];
+    word.trim_matches(|ch| matches!(ch, '\'' | '"'))
 }
 
 #[cfg(test)]
@@ -1286,6 +1547,8 @@ mod tests {
     fn entry(name: &str, command: &str) -> crate::config::NamedCommand {
         crate::config::NamedCommand {
             backends: Vec::new(),
+            failover: Default::default(),
+            params: Default::default(),
             name: name.into(),
             command: command.into(),
             hints: Vec::new(),
@@ -1299,6 +1562,22 @@ mod tests {
             drawer_scope: None,
             drawer_cwd: None,
         }
+    }
+
+    #[test]
+    fn provider_id_skips_blank_harness_and_uses_provider() {
+        let mut e = entry("x", "/opt/wrap");
+        e.harness = Some("  ".into());
+        e.provider = Some("pi".into());
+        assert_eq!(provider_id(&e), "pi");
+    }
+
+    #[test]
+    fn provider_id_infers_from_a_quoted_executable_path() {
+        let e: crate::config::NamedCommand =
+            toml::from_str("name = \"quoted\"\ncommand = \"'/opt/My Tools/claude' --flag\"")
+                .unwrap();
+        assert_eq!(provider_id(&e), "claude");
     }
 
     #[test]
@@ -1333,6 +1612,41 @@ mod tests {
         assert!(err.contains("no model flag"), "{err}");
         let err = with_model("frobnicate", "frobnicate", Some("x")).unwrap_err();
         assert!(err.contains("frobnicate"), "{err}");
+    }
+
+    #[test]
+    fn effort_uses_native_codex_and_pi_flags_and_refuses_unsupported_values() {
+        assert_eq!(
+            with_effort(
+                "codex exec",
+                "codex",
+                Some(crate::config::AgentEffort::High)
+            )
+            .unwrap(),
+            "codex exec -c model_reasoning_effort=high"
+        );
+        assert_eq!(
+            with_effort("pi -p", "pi", Some(crate::config::AgentEffort::Medium)).unwrap(),
+            "pi -p --thinking medium"
+        );
+        assert!(
+            with_effort(
+                "claude -p",
+                "claude",
+                Some(crate::config::AgentEffort::High)
+            )
+            .unwrap_err()
+            .contains("claude")
+        );
+        let unsupported = with_model_effort(
+            "pi --model local/model",
+            "pi",
+            Some("local/model"),
+            Some(crate::config::AgentEffort::Xhigh),
+        )
+        .unwrap_err();
+        assert!(unsupported.contains("xhigh"), "{unsupported}");
+        assert!(unsupported.contains("local/model"), "{unsupported}");
     }
 
     #[test]
@@ -1611,7 +1925,10 @@ mod tests {
         let pi = effective_agent(&cfg, "pi", None).unwrap();
         assert_eq!(pi.command, "pi");
         assert_eq!(pi.harness, "pi");
-        assert_eq!(pi.headless_template().unwrap(), "pi --mode json -p {prompt}");
+        assert_eq!(
+            pi.headless_template().unwrap(),
+            "pi --mode json -p {prompt}"
+        );
         assert!(!pi.route_via_proxy);
         // Not launchable (no headless form, no home) ⇒ not a bare id.
         assert!(effective_agent(&cfg, "antigravity", None).is_err());
@@ -2144,6 +2461,20 @@ mod tests {
     }
 
     #[test]
+    fn format_paths_never_exceeds_the_cap_when_a_path_lands_on_the_boundary() {
+        // `  - ` (4 bytes) + path + newline (1 byte): a path of MAX-4 would
+        // push the rendered output one byte over the cap.
+        let boundary = vec!["p".repeat(MAX_PATH_BYTES - 4)];
+        let rendered = format_paths(&boundary);
+        assert!(rendered.len() <= MAX_PATH_BYTES, "{} bytes", rendered.len());
+        assert!(rendered.contains("1 more path(s) omitted"));
+
+        let exact = vec!["p".repeat(MAX_PATH_BYTES - 5)];
+        let rendered = format_paths(&exact);
+        assert_eq!(rendered.len(), MAX_PATH_BYTES);
+    }
+
+    #[test]
     fn format_submodule_conflicts_caps_item_count_and_bytes_with_omission_count() {
         let many: Vec<_> = (0..10_000)
             .map(|i| crate::submodule::SubmoduleConflict {
@@ -2180,6 +2511,22 @@ mod tests {
         assert!(rendered.contains("task data omitted"));
         assert!(rendered.starts_with("界"));
         assert!(rendered.ends_with("界"));
+    }
+
+    #[test]
+    fn render_prompt_capped_matches_bound_text_for_every_cap() {
+        let vars = TaskVars::new()
+            .set("a", "界".repeat(40))
+            .set("b", "tail");
+        for template in ["{a}", "{a}{b}", "x{{a}}y{a}", "hello"] {
+            let full = render_prompt(template, &vars).unwrap();
+            for max in [0usize, 1, 4, 12, 32, 100, 1000] {
+                let expected = bound_text(&full, max);
+                let (rendered, total) = render_prompt_capped(template, &vars, max).unwrap();
+                assert_eq!(total, full.len(), "{template:?} max={max}");
+                assert_eq!(rendered, expected, "{template:?} max={max}");
+            }
+        }
     }
 
     #[test]
@@ -2222,7 +2569,10 @@ mod tests {
             headless_command("claude", "claude"),
             "claude -p {prompt} --output-format stream-json --verbose --permission-mode acceptEdits --setting-sources user"
         );
-        assert_eq!(headless_command("codex", "codex"), "codex exec --json {prompt}");
+        assert_eq!(
+            headless_command("codex", "codex"),
+            "codex exec --json {prompt}"
+        );
         assert_eq!(
             headless_command("aider", "aider --model sonnet"),
             "aider --yes --message {prompt}"
@@ -2264,6 +2614,8 @@ mod tests {
                 .iter()
                 .map(|(name, command, provider)| crate::config::NamedCommand {
                     backends: Vec::new(),
+                    failover: Default::default(),
+                    params: Default::default(),
                     name: (*name).to_string(),
                     command: (*command).to_string(),
                     hints: Vec::new(),
@@ -2299,7 +2651,9 @@ mod tests {
         let cfg = cfg_with_agents(&[("claude", "claude", None)]);
         assert_eq!(
             resolve_agent(&cfg, "claude", "").as_deref(),
-            Some("claude -p {prompt} --output-format stream-json --verbose --permission-mode acceptEdits --setting-sources user")
+            Some(
+                "claude -p {prompt} --output-format stream-json --verbose --permission-mode acceptEdits --setting-sources user"
+            )
         );
     }
 
@@ -2350,6 +2704,8 @@ mod tests {
         let mut cfg = cfg_with_agents(&[]);
         cfg.tools = vec![crate::config::NamedCommand {
             backends: Vec::new(),
+            failover: Default::default(),
+            params: Default::default(),
             name: "codex".into(),
             command: "codex".into(),
             hints: Vec::new(),
@@ -2385,6 +2741,8 @@ mod tests {
         Config {
             agents: vec![crate::config::NamedCommand {
                 backends: Vec::new(),
+                failover: Default::default(),
+                params: Default::default(),
                 name: name.to_string(),
                 command: command.to_string(),
                 hints: Vec::new(),
@@ -2427,6 +2785,48 @@ mod tests {
         assert_eq!(auto_resume_id(&cfg, "aider", Some("sess-abc")), None);
         // An unknown agent name is not resumable.
         assert_eq!(auto_resume_id(&cfg, "nope", Some("sess-abc")), None);
+    }
+
+    #[test]
+    fn auto_resume_trims_the_agent_name_like_resolve_agent() {
+        let cfg = cfg_with_resume("claude", "claude", true);
+        assert_eq!(
+            auto_resume_id(&cfg, "  claude\n", Some("sess-abc")).as_deref(),
+            Some("sess-abc")
+        );
+    }
+
+    #[test]
+    fn auto_resume_prefers_an_exact_padded_agent_name() {
+        let mut cfg = cfg_with_resume("claude", "claude", false);
+        let mut padded = cfg.agents[0].clone();
+        padded.name = "claude ".to_string();
+        padded.resume = true;
+        cfg.agents.push(padded);
+
+        assert_eq!(
+            auto_resume_id(&cfg, "claude ", Some("sess-abc")).as_deref(),
+            Some("sess-abc")
+        );
+    }
+
+    #[test]
+    fn headless_template_escapes_braces_in_the_model() {
+        let eff = EffectiveAgent {
+            name: "claude".into(),
+            command: "claude".into(),
+            harness: "claude".into(),
+            model: Some("weird{x}model".into()),
+            ..EffectiveAgent::default()
+        };
+        let rendered =
+            substitute_command(&eff.headless_template().unwrap(), "do it", &TaskVars::new())
+                .unwrap();
+        assert!(
+            rendered.contains("--model 'weird{x}model'"),
+            "model braces must render verbatim: {rendered}"
+        );
+        assert!(rendered.contains("'do it'"), "{rendered}");
     }
 
     #[test]
@@ -2566,6 +2966,11 @@ mod tests {
         let mut cfg = cfg_with_agents(&[("worker", "claude", None)]);
         cfg.agents[0].backends = vec![
             crate::config::AgentBackend {
+                params: Default::default(),
+                headroom: Default::default(),
+                timeout_secs: None,
+                cost_class: Default::default(),
+                allow_metered: false,
                 name: "pi".into(),
                 harness: "pi".into(),
                 model: Some("provider/model".into()),
@@ -2573,6 +2978,11 @@ mod tests {
                 account: Some("/accounts/pi".into()),
             },
             crate::config::AgentBackend {
+                params: Default::default(),
+                headroom: Default::default(),
+                timeout_secs: None,
+                cost_class: Default::default(),
+                allow_metered: false,
                 name: "pi".into(),
                 harness: "unknown".into(),
                 model: Some("x".into()),

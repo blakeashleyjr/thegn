@@ -22,10 +22,28 @@ use super::{CalPane, CalState};
 /// The `pending` guard is what keeps a user paging quickly through months from
 /// firing a burst of duplicate fetches for the same one.
 fn ensure_loaded(st: &mut CalState) -> DetailOutcome {
+    request_month(st, false)
+}
+
+/// Request the visible month unless it is loaded or already pending. `force`
+/// is the `r` key: the sync behind it ignores the `ttl_secs` freshness guard.
+fn request_month(st: &mut CalState, force: bool) -> DetailOutcome {
     let month = st.cursor.visible_month();
     if !st.ui.has_sources || st.loaded.contains(&month) || st.pending == Some(month) {
         return DetailOutcome::Pending;
     }
+    fetch_visible(st, force)
+}
+
+/// Request the visible month unconditionally (the `r` refresh path).
+///
+/// The month stays in `loaded`: a refresh that fails must keep the last valid
+/// snapshot on screen marked stale, not demote it to "unavailable".
+fn fetch_visible(st: &mut CalState, force: bool) -> DetailOutcome {
+    if !st.ui.has_sources {
+        return DetailOutcome::Pending;
+    }
+    let month = st.cursor.visible_month();
     st.pending = Some(month);
     let Some((from, to)) = thegn_core::calendar::month_bounds(month.0, month.1) else {
         st.pending = None;
@@ -36,6 +54,7 @@ fn ensure_loaded(st: &mut CalState) -> DetailOutcome {
         month: month.1,
         from,
         to,
+        force,
     })
 }
 
@@ -47,6 +66,11 @@ fn nav(st: &mut CalState, n: CalNav) -> DetailOutcome {
     // Moving the day cursor resets the agenda cursor: the old row index means
     // nothing against a different day's event list.
     st.agenda_sel = 0;
+    // An empty day has nothing for the agenda cursor to walk: drop focus back
+    // to the grid so j/k move by week again instead of doing nothing.
+    if st.pane == CalPane::Agenda && st.selected_events().is_empty() {
+        st.pane = CalPane::Grid;
+    }
     if st.cursor.visible_month() != before {
         return ensure_loaded(st);
     }
@@ -54,10 +78,20 @@ fn nav(st: &mut CalState, n: CalNav) -> DetailOutcome {
 }
 
 /// Handle a key while the calendar popup is up.
+#[cfg(test)]
 pub(crate) fn handle_calendar_key(
     st: &mut CalState,
     key: &KeyCode,
     mods: Modifiers,
+) -> DetailOutcome {
+    handle_calendar_key_with_viewport(st, key, mods, None)
+}
+
+pub(crate) fn handle_calendar_key_with_viewport(
+    st: &mut CalState,
+    key: &KeyCode,
+    mods: Modifiers,
+    viewport_rows: Option<usize>,
 ) -> DetailOutcome {
     if mods.contains(Modifiers::CTRL) {
         return match key {
@@ -117,49 +151,66 @@ pub(crate) fn handle_calendar_key(
         // termwiz has no BackTab: Shift-Tab arrives as Tab with SHIFT, and
         // the pane cycle is two-state anyway, so both directions do the same.
         KeyCode::Tab => {
-            st.pane = other_pane(st);
+            st.pane = other_pane(st, viewport_rows);
             DetailOutcome::Pending
         }
 
         // Refresh the visible month, bypassing the loaded/pending guard.
-        KeyCode::Char('r') | KeyCode::Char('R') => {
-            st.loaded.remove(&st.cursor.visible_month());
-            st.pending = None;
-            ensure_loaded(st)
-        }
+        KeyCode::Char('r') | KeyCode::Char('R') => fetch_visible(st, true),
 
         KeyCode::Enter => match st.pane {
             // From the grid, Enter focuses the day's events rather than
             // closing — the popup is a place to look around in.
-            CalPane::Grid if !st.selected_events().is_empty() => {
+            CalPane::Grid
+                if agenda_drawn(st, viewport_rows) && !st.selected_events().is_empty() =>
+            {
                 st.pane = CalPane::Agenda;
                 st.agenda_sel = 0;
                 DetailOutcome::Pending
             }
             CalPane::Grid => DetailOutcome::Pending,
-            CalPane::Agenda => open_selected(st),
+            CalPane::Agenda => open_selected(st, viewport_rows),
         },
 
         _ => DetailOutcome::Pending,
     }
 }
 
+/// Whether the agenda block is part of the popup at all — the same condition
+/// `render::sections_of` uses. The cursor must never move into a pane that is
+/// not drawn: `j`/`k` would stop moving weeks and `Enter` would open an
+/// invisible event's link.
+fn agenda_drawn(st: &CalState, viewport_rows: Option<usize>) -> bool {
+    st.ui.show_agenda
+        && st.ui.has_sources
+        && viewport_rows.is_none_or(|rows| rows > grid_rows(st).saturating_add(2))
+}
+
+fn grid_rows(st: &CalState) -> usize {
+    super::render::sections_of(st)
+        .first()
+        .map_or(0, super::super::Section::height)
+}
+
 /// The pane Tab would move to. Only meaningful when there is an agenda with
 /// something in it.
-fn other_pane(st: &CalState) -> CalPane {
+fn other_pane(st: &CalState, viewport_rows: Option<usize>) -> CalPane {
     match st.pane {
-        CalPane::Grid if st.ui.show_agenda && !st.selected_events().is_empty() => CalPane::Agenda,
+        CalPane::Grid if agenda_drawn(st, viewport_rows) && !st.selected_events().is_empty() => {
+            CalPane::Agenda
+        }
         CalPane::Grid => CalPane::Grid,
         CalPane::Agenda => CalPane::Grid,
     }
 }
 
 /// Open the focused event's URL, if it has one.
-fn open_selected(st: &CalState) -> DetailOutcome {
+fn open_selected(st: &CalState, viewport_rows: Option<usize>) -> DetailOutcome {
     // Only a rendered (windowed) row can be the focused one.
     let window = super::render::agenda_window(st);
+    let row_on_screen = viewport_rows.is_none_or(|rows| rows > grid_rows(st).saturating_add(2));
     match st.selected_events().get(st.agenda_sel) {
-        Some(e) if window.contains(&st.agenda_sel) && !e.url.trim().is_empty() => {
+        Some(e) if row_on_screen && window.contains(&st.agenda_sel) && !e.url.trim().is_empty() => {
             DetailOutcome::Act(DetailAction::OpenUrl(e.url.clone()))
         }
         // Nothing to open is not a reason to close the popup.

@@ -108,8 +108,12 @@ static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
 fn shared_client() -> Result<&'static reqwest::Client, WeatherError> {
     CLIENT
         .get_or_init(|| {
-            reqwest::Client::builder()
+            crate::reqwest_client_builder()
                 .user_agent(USER_AGENT)
+                // Weather endpoints are fixed HTTPS origins; following a redirect
+                // could downgrade transport or forward the configured location URL
+                // as a Referer to a different origin.
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .map_err(|_| "weather HTTP client configuration failed".to_string())
         })
@@ -125,7 +129,7 @@ impl WeatherProvider for WttrInBackend {
     fn fetch<'a>(&'a self) -> BoxFuture<'a, Result<WeatherSnapshot, WeatherError>> {
         Box::pin(async move {
             let url = url_for_base(self.base, &self.location)?;
-            let resp = shared_client()?
+            let mut resp = shared_client()?
                 .get(url)
                 .timeout(self.timeout)
                 .send()
@@ -146,19 +150,25 @@ impl WeatherProvider for WttrInBackend {
                 return Err(WeatherError::Api(format!("HTTP {status}")));
             }
             // Two-step size guard (the `ics_url` shape): refuse an advertised
-            // oversize body before reading it, and re-check what actually
-            // arrived, since `content_length` is absent on a chunked response.
+            // oversize body before reading it, and cap what actually arrives
+            // chunk by chunk, since `content_length` is absent on a chunked
+            // response. Buffering the whole body first (`text()`) would let an
+            // endless chunked reply grow memory until the timeout.
             if let Some(len) = resp.content_length()
-                && len as usize > MAX_BODY
+                && len > MAX_BODY as u64
             {
                 return Err(WeatherError::Api(format!(
                     "weather response too large ({len} bytes)"
                 )));
             }
-            let body = resp.text().await.map_err(network_error)?;
-            if body.len() > MAX_BODY {
-                return Err(WeatherError::Api("weather response too large".into()));
+            let mut bytes = Vec::new();
+            while let Some(chunk) = resp.chunk().await.map_err(network_error)? {
+                if bytes.len().saturating_add(chunk.len()) > MAX_BODY {
+                    return Err(WeatherError::Api("weather response too large".into()));
+                }
+                bytes.extend_from_slice(&chunk);
             }
+            let body = String::from_utf8_lossy(&bytes);
 
             let mut snapshot =
                 thegn_core::weather::decode_wttr_j1(&body, self.units, thegn_core::util::now())

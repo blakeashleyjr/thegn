@@ -1,9 +1,9 @@
 //! Sprite and organization usage for `thegn fleet cost`: CPU seconds and
 //! reserved GB-hours from the Sprites usage API. Runs only from the explicit verb.
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Result, anyhow};
 
-use crate::provider::{CONTROL_TIMEOUT, response_json};
+use crate::provider::{CONTROL_TIMEOUT, redacted_transport_error, response_json};
 
 /// One sprite's usage since a start time.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -129,7 +129,8 @@ pub fn parse_usage_reading(v: &serde_json::Value) -> Result<UsageReading> {
 /// The usage window start for a sprite created at `created_at_secs`, floored
 /// to its UTC hour.
 pub fn usage_window_start(created_at_secs: i64) -> i64 {
-    created_at_secs - created_at_secs.rem_euclid(3600)
+    // Saturate: a corrupt `created_at` near `i64::MIN` must not overflow.
+    created_at_secs.saturating_sub(created_at_secs.rem_euclid(3600))
 }
 
 /// The first day of the UTC month containing `now_secs`, at 00:00 UTC.
@@ -168,7 +169,10 @@ impl crate::provider::SpritesProvider {
         start_rfc3339: &str,
     ) -> Result<Option<UsageReading>> {
         let http = self.sprites_http()?;
-        anyhow::ensure!(!name.is_empty(), "sprites: empty sprite name");
+        // `.` and `..` would be dropped as path segments below, turning the
+        // per-sprite request into the organization total.
+        crate::vps::registry::checked_name(name)
+            .map_err(|_| anyhow!("sprites: invalid sprite name"))?;
         let mut url = reqwest::Url::parse(http.base)?;
         url.path_segments_mut()
             .map_err(|_| anyhow!("sprites: invalid usage URL"))?
@@ -180,10 +184,11 @@ impl crate::provider::SpritesProvider {
             .client
             .get(url)
             .bearer_auth(http.token)
+            .headers(sprites_headers(http.api_version))
             .timeout(CONTROL_TIMEOUT)
             .send()
             .await
-            .context("sprites: usage request")?;
+            .map_err(|error| redacted_transport_error("sprites", "usage request", &error))?;
         if resp.status() == reqwest::StatusCode::NOT_FOUND {
             return Ok(None);
         }
@@ -205,10 +210,13 @@ impl crate::provider::SpritesProvider {
             .client
             .get(url)
             .bearer_auth(http.token)
+            .headers(sprites_headers(http.api_version))
             .timeout(CONTROL_TIMEOUT)
             .send()
             .await
-            .context("sprites: account usage request")?;
+            .map_err(|error| {
+                redacted_transport_error("sprites", "account usage request", &error)
+            })?;
         anyhow::ensure!(
             resp.status().is_success(),
             "sprites account usage failed ({})",
@@ -229,6 +237,17 @@ impl crate::provider::SpritesProvider {
             .await
             .map(|reading| reading.map(|reading| reading.usage))
     }
+}
+
+fn sprites_headers(api_version: u8) -> reqwest::header::HeaderMap {
+    let mut headers = reqwest::header::HeaderMap::new();
+    if api_version == 2 {
+        headers.insert(
+            reqwest::header::HeaderName::from_static("sprites-api-version"),
+            reqwest::header::HeaderValue::from_static("2026-12-01"),
+        );
+    }
+    headers
 }
 
 #[cfg(test)]
@@ -345,11 +364,62 @@ mod tests {
         assert!(reading.reported);
     }
 
+    #[tokio::test]
+    async fn usage_reading_since_refuses_dot_segment_names() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Answers every request with an organization-style usage total.
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut buf = vec![0u8; 8192];
+                sock.read(&mut buf).await.unwrap_or_default(); // best-effort: drain the request
+                let body = r#"{"usage":[{"cpu_time_sec":99.0}]}"#;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(response.as_bytes())
+                    .await
+                    .unwrap_or_default(); // best-effort: the client may have gone
+            }
+        });
+        let provider =
+            crate::provider::SpritesProvider::new(&format!("http://{addr}"), "tok-secret", "owned");
+        for name in [".", "..", "a/b"] {
+            let result = provider
+                .usage_reading_since(name, "2026-01-01T00:00:00Z")
+                .await;
+            assert!(
+                result
+                    .as_ref()
+                    .is_err_and(|error| error.to_string().contains("invalid sprite name")),
+                "{name:?} must not read another URL's usage: {result:?}"
+            );
+        }
+        assert!(
+            provider
+                .usage_reading_since("valid-name", "2026-01-01T00:00:00Z")
+                .await
+                .is_ok(),
+            "the mock API should accept a valid name"
+        );
+        server.abort();
+    }
+
     #[test]
     fn window_start_floors_to_the_hour() {
         assert_eq!(usage_window_start(3599), 0);
         assert_eq!(usage_window_start(3600), 3600);
         assert_eq!(usage_window_start(7322), 7200);
+        assert_eq!(usage_window_start(-1), -3600);
+        assert_eq!(usage_window_start(i64::MIN), i64::MIN);
+        // i64::MIN + 1808 is the lowest hour boundary; anything below saturates.
+        assert_eq!(usage_window_start(i64::MIN + 1807), i64::MIN);
+        assert_eq!(usage_window_start(i64::MIN + 1808), i64::MIN + 1808);
     }
 
     #[test]

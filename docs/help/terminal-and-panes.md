@@ -154,9 +154,11 @@ chrome too, keeping only the bars `[ui] fullscreen_keep_masthead` /
 - While zoomed the tab is drawn as a **stack**: the focused pane expanded, and
   every other pane collapsed to a one-row title bar above or below it, in
   order. The statusbar shows `MAX` / `ZOOM`.
-- **Click a collapsed bar** to expand that pane. `Alt-↑/↓` and `Ctrl-↑/↓` walk
-  the stack bar by bar, and past either end they carry on as usual (worktree
-  switch / bars). `←/→` keep following the split.
+- **Click a collapsed bar** to expand that pane. Arrow-key focus follows the
+  tiled split layout at every zoom level, so each direction reaches the same
+  pane it would in the unzoomed tab. Collapsed members of a real stack remain
+  reachable at their title-bar positions. At an edge, navigation carries on as
+  usual (worktree switch / bars).
 - Zoom is **per tab**: each worktree tab remembers its own zoom and pane. Leave
   a zoomed worktree and come back, and the same pane is still zoomed. Other
   worktrees keep their own layout. Moving focus to the sidebar or panel from a
@@ -230,8 +232,9 @@ entry can carry `preset = "<name>"` to open with that shape at creation, and
 - **Mouse on a pane's frame** — clicking a pane's title bar or outer edge
   focuses that pane (without typing into it), the same click a drag starts
   from: press on the frame and move to **rearrange** — drop onto a pane to
-  swap with it, onto an edge to anchor beside it. `Esc` abandons the drag and
-  a release without motion never moves anything.
+  swap with it, onto an edge to anchor beside it. On a pane only two cells
+  wide or tall, each outer cell still targets its corresponding edge. `Esc`
+  abandons the drag and a release without motion never moves anything.
 - **Drag a file onto a pane** — press on a file in the panel's Files list and
   drag it onto a terminal pane to type its repo-relative path at the prompt,
   shell-quoted when needed (`a b'c.txt` becomes `'a b'\''c.txt'`). Nothing is
@@ -278,6 +281,10 @@ something thegn shows you for a companion to open; neither is a link handler.
   reports the path and the timespan it covers. It is honestly a tail — only what
   the `[replay]` budget still holds — and fails with a clear message when replay
   is disabled or the pane has nothing recorded.
+- In the native graphical client, **export-cast** asks before saving a separate
+  copy of the replay or the selected pane's history. Cancel leaves the recordings directory untouched;
+  confirming after the shown replay has changed or closed reports a failure
+  without writing.
 
 [[copy-and-select]] covers all of this properly, including scrollback,
 registers, and what happens over ssh.
@@ -300,7 +307,8 @@ automatically.
 ## Layouts
 
 Named layouts snapshot a tab's pane tree: save, apply, export, and import
-them from the [[command-palette]].
+them from the [[command-palette]]. Export and import paths accept `~/...` for
+files under your home directory.
 
 ## Leaving
 

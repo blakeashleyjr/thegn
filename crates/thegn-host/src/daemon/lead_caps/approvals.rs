@@ -83,8 +83,9 @@ pub(crate) async fn list(svc: &DaemonService, req: serde_json::Value) -> JsonRes
 /// Answer `approvals.request`: record (once) an `agent_attention` row asking a
 /// human to approve. Idempotent while the request is unanswered.
 pub(crate) async fn request(svc: &DaemonService, req: serde_json::Value) -> JsonResult {
-    let request: ApprovalRequest = decode(req)?;
+    let mut request: ApprovalRequest = decode(req)?;
     approval_request::validate_request(&request).map_err(ControlError::InvalidArgument)?;
+    request.commit_sha = canonical_sha(&request.commit_sha);
     if matches!(
         thegn_core::approval_digest::effect_kind(&request.issue_id, &request.stage),
         thegn_core::approval_digest::EffectKind::Lane
@@ -145,17 +146,26 @@ async fn require_current_lane_head(
                     .map(|s| s.trim().to_owned())
                     .map_err(|_| ())
             })
-            .collect::<Result<Vec<String>, ()>>()
+            .collect::<Vec<Result<String, ()>>>()
     })
     .await
-    .map_err(|_| refuse())?
     .map_err(|_| refuse())?;
-    let want = request.commit_sha.trim();
-    if heads.iter().any(|h| h.eq_ignore_ascii_case(want)) {
+    if any_head_matches(&heads, &request.commit_sha) {
         Ok(())
     } else {
         Err(refuse())
     }
+}
+
+/// Does any readable lane head equal `want` exactly (case-insensitive hex)?
+/// An unreadable head (an older dispatch row whose worktree is gone) only
+/// fails to match: it must not refuse a request a live lane's head satisfies.
+fn any_head_matches(heads: &[Result<String, ()>], want: &str) -> bool {
+    let want = want.trim();
+    heads
+        .iter()
+        .flatten()
+        .any(|head| head.eq_ignore_ascii_case(want))
 }
 
 /// Raise an approval from inside the daemon (the stage executor's land ask,
@@ -165,9 +175,10 @@ async fn require_current_lane_head(
 #[allow(dead_code, reason = "called by b155 lanes 2, 3 and 4")]
 pub(crate) async fn raise(
     svc: &DaemonService,
-    req: ApprovalRequest,
+    mut req: ApprovalRequest,
 ) -> anyhow::Result<(bool, i64)> {
     approval_request::validate_request(&req).map_err(anyhow::Error::msg)?;
+    req.commit_sha = canonical_sha(&req.commit_sha);
     let stored = req.clone();
     let (inserted, id) = svc
         .with_db(move |db| request_in(db, &stored))
@@ -280,8 +291,9 @@ pub(crate) async fn after_request(svc: &DaemonService, req: &ApprovalRequest, in
 
 /// Answer `approvals.resolve` (Admin; HTTP and CLI only, never MCP).
 pub(crate) async fn resolve(svc: &DaemonService, req: serde_json::Value) -> JsonResult {
-    let request: ApprovalResolve = decode(req)?;
+    let mut request: ApprovalResolve = decode(req)?;
     approval_request::validate_resolve(&request).map_err(ControlError::InvalidArgument)?;
+    request.commit_sha = canonical_sha(&request.commit_sha);
     let stored = request.clone();
     svc.with_db(move |db| resolve_in(db, &stored, thegn_core::util::now_ms()))
         .await?;
@@ -289,6 +301,19 @@ pub(crate) async fn resolve(svc: &DaemonService, req: serde_json::Value) -> Json
     // the request path.
     crate::daemon::approval_effects::spawn_on_resolved(request);
     encode(&json!({ "resolved": true }))
+}
+
+/// The one form every approval key (source ref, grant, phone nonce) is built
+/// from: `validate_ids` accepts either hex case, so lower-case it before any
+/// key is made or matched.
+fn canonical_sha(sha: &str) -> String {
+    sha.to_ascii_lowercase()
+}
+
+/// True for a well-formed approval-request row; `notifications.ack` skips it.
+pub(super) fn is_request_row(n: &Notification) -> bool {
+    n.kind == NotificationKind::AgentAttention
+        && approval_request::parse_source_ref(&n.source_ref).is_some()
 }
 
 /// The unread approval-request rows, newest first.
@@ -307,15 +332,19 @@ fn unread_requests(db: &Db) -> anyhow::Result<Vec<Notification>> {
 /// exists. Returns `(inserted, row id)`. A request answered earlier (its row
 /// read) re-arms with a fresh row.
 fn request_in(db: &Db, request: &ApprovalRequest) -> anyhow::Result<(bool, i64)> {
-    let source =
-        approval_request::source_ref(&request.issue_id, &request.stage, &request.commit_sha);
-    if let Some(existing) = unread_requests(db)?
-        .into_iter()
-        .find(|n| n.source_ref == source)
-    {
+    let sha = canonical_sha(&request.commit_sha);
+    let source = approval_request::source_ref(&request.issue_id, &request.stage, &sha);
+    if let Some(existing) = unread_requests(db)?.into_iter().find(|n| {
+        approval_request::parse_source_ref(&n.source_ref).is_some_and(|(issue, stage, commit)| {
+            issue == request.issue_id && stage == request.stage && commit.eq_ignore_ascii_case(&sha)
+        })
+    }) {
         return Ok((false, existing.id));
     }
-    let message = approval_request::request_message(request);
+    let message = approval_request::request_message(&ApprovalRequest {
+        commit_sha: sha,
+        ..request.clone()
+    });
     let worktree = request.worktree.as_deref().unwrap_or("");
     let id = db.put_notification(KIND, &source, &message, worktree)?;
     Ok((true, id))
@@ -323,11 +352,12 @@ fn request_in(db: &Db, request: &ApprovalRequest) -> anyhow::Result<(bool, i64)>
 
 /// Apply a human decision and retire every unread request row for it.
 pub(super) fn resolve_in(db: &Db, request: &ApprovalResolve, now_ms: i64) -> anyhow::Result<()> {
+    let sha = canonical_sha(&request.commit_sha);
     match request.decision {
         Decision::Approve => db.grant_approval(&Approval {
             issue_id: request.issue_id.clone(),
             stage: request.stage.clone(),
-            commit_sha: request.commit_sha.clone(),
+            commit_sha: sha.clone(),
             approver: request.approver.clone(),
             note: None,
             granted_at_ms: now_ms,
@@ -339,34 +369,19 @@ pub(super) fn resolve_in(db: &Db, request: &ApprovalResolve, now_ms: i64) -> any
         }
     }
     // A decision made anywhere kills every outstanding phone nonce for it.
-    db.void_push_nonces(
-        &request.issue_id,
-        &request.stage,
-        &request.commit_sha,
-        now_ms,
-    )?;
-    let source =
-        approval_request::source_ref(&request.issue_id, &request.stage, &request.commit_sha);
+    db.void_push_nonces(&request.issue_id, &request.stage, &sha, now_ms)?;
     // By id rather than `mark_notification_read_by_source`: that one also
-    // keys on the worktree, which the resolver does not know.
-    for row in unread_requests(db)?
-        .into_iter()
-        .filter(|n| n.source_ref == source)
-    {
+    // keys on the worktree, which the resolver does not know. The sha is
+    // compared without case so a row stored before refs were canonical
+    // still retires.
+    for row in unread_requests(db)?.into_iter().filter(|n| {
+        approval_request::parse_source_ref(&n.source_ref).is_some_and(|(i, s, c)| {
+            i == request.issue_id && s == request.stage && c.eq_ignore_ascii_case(&sha)
+        })
+    }) {
         db.mark_notification_read(row.id)?;
     }
     Ok(())
-}
-
-/// The outstanding approval requests, newest first, for the overview, under
-/// the DEFAULT approval TTL. Callers holding the config should prefer
-/// [`pending_with_ttl`] with `cfg.pipeline.supervisor.approval_ttl_secs`.
-#[allow(dead_code, reason = "the overview (b152 lane 3) calls this")]
-pub(crate) fn pending(db: &Db, now_ms: i64, limit: usize) -> anyhow::Result<Vec<PendingApproval>> {
-    let ttl = thegn_core::config::Pipeline::default()
-        .supervisor
-        .approval_ttl_secs;
-    pending_with_ttl(db, now_ms, ttl, limit)
 }
 
 /// The outstanding approval requests, newest first, at most `limit`: unread
@@ -389,11 +404,13 @@ pub(crate) fn pending_with_ttl(
         else {
             continue;
         };
-        // Rows are newest first: a duplicate source is an older copy.
-        if out
-            .iter()
-            .any(|p| p.issue_id == issue_id && p.stage == stage && p.commit_sha == commit_sha)
-        {
+        // Rows are newest first: a duplicate source is an older copy. Legacy
+        // rows may have stored upper-case hex before request refs were canonical.
+        if out.iter().any(|p| {
+            p.issue_id == issue_id
+                && p.stage == stage
+                && p.commit_sha.eq_ignore_ascii_case(&commit_sha)
+        }) {
             continue;
         }
         let latest = db.latest_approval(&issue_id, &stage)?;
@@ -429,6 +446,18 @@ mod tests {
         assert!(full_commit_id(&"a1".repeat(32)));
     }
 
+    #[test]
+    fn an_unreadable_stale_lane_does_not_refuse_a_matching_live_head() {
+        // Newest dispatch first: a stale row whose worktree is gone, then the
+        // live lane at the requested head.
+        let heads = vec![Err(()), Ok(SHA.to_uppercase())];
+        assert!(any_head_matches(&heads, SHA));
+        assert!(any_head_matches(&heads, &format!(" {SHA} ")));
+        assert!(!any_head_matches(&heads, OTHER));
+        assert!(!any_head_matches(&[Err(())], SHA));
+        assert!(!any_head_matches(&[], SHA));
+    }
+
     fn ask(db: &Db, sha: &str) -> (bool, i64) {
         request_in(
             db,
@@ -460,6 +489,57 @@ mod tests {
 
     fn pending_now(db: &Db) -> Vec<PendingApproval> {
         pending_with_ttl(db, thegn_core::util::now_ms(), 0, 50).unwrap()
+    }
+
+    #[test]
+    fn rule_arm_case_equivalent_request_and_nonce_are_retired_together() {
+        let db = Db::open_memory().unwrap();
+        let issue = "rule:lead:start";
+        let stage = "arm";
+        let upper = SHA.to_ascii_uppercase();
+        let (_, notification_id) = request_in(
+            &db,
+            &ApprovalRequest {
+                issue_id: issue.into(),
+                stage: stage.into(),
+                commit_sha: upper.clone(),
+                worktree: None,
+                reason: None,
+            },
+        )
+        .unwrap();
+        db.put_push_nonce("phone", issue, stage, &upper, 100, 10_000)
+            .unwrap();
+
+        // Different hex spelling denotes the same rule/body approval.
+        let (inserted, same_id) = request_in(
+            &db,
+            &ApprovalRequest {
+                issue_id: issue.into(),
+                stage: stage.into(),
+                commit_sha: SHA.into(),
+                worktree: None,
+                reason: None,
+            },
+        )
+        .unwrap();
+        assert!(!inserted);
+        assert_eq!(same_id, notification_id);
+
+        resolve_in(
+            &db,
+            &ApprovalResolve {
+                issue_id: issue.into(),
+                stage: stage.into(),
+                commit_sha: SHA.into(),
+                decision: Decision::Reject,
+                approver: "owner".into(),
+            },
+            150,
+        )
+        .unwrap();
+        assert!(db.get_unread_notifications().unwrap().is_empty());
+        assert_eq!(db.consume_push_nonce("phone", 160).unwrap(), None);
     }
 
     #[test]
@@ -532,6 +612,116 @@ mod tests {
         let (requested, _) = ask(&db, SHA);
         assert!(requested);
         assert_eq!(pending_now(&db).len(), 1);
+    }
+
+    #[test]
+    fn resolve_matches_a_request_raised_with_an_upper_case_sha() {
+        // THE-3421: an upper-case request resolved with the lower-case sha
+        // (and the reverse) must retire the row and void the phone nonce.
+        let db = Db::open_memory().unwrap();
+        let upper = SHA.to_ascii_uppercase();
+        let (_, id) = ask(&db, &upper);
+        let now = thegn_core::util::now_ms();
+        db.put_push_nonce("h1", "linear:THE-1", "code", SHA, now, now + 60_000)
+            .unwrap();
+        decide(&db, SHA, Decision::Approve);
+        assert!(
+            db.get_unread_notifications()
+                .unwrap()
+                .iter()
+                .all(|n| n.id != id),
+            "the request row stays unread"
+        );
+        assert!(db.consume_push_nonce("h1", now + 1).unwrap().is_none());
+
+        let (_, other_id) = ask(&db, OTHER);
+        db.put_push_nonce("h2", "linear:THE-1", "code", OTHER, now, now + 60_000)
+            .unwrap();
+        decide(&db, &OTHER.to_ascii_uppercase(), Decision::Reject);
+        assert!(
+            db.get_unread_notifications()
+                .unwrap()
+                .iter()
+                .all(|n| n.id != other_id)
+        );
+        assert!(db.consume_push_nonce("h2", now + 1).unwrap().is_none());
+    }
+
+    #[test]
+    fn resolve_retires_a_row_stored_with_an_upper_case_sha() {
+        // A row written before refs were canonical still retires.
+        let db = Db::open_memory().unwrap();
+        let now = thegn_core::util::now_ms();
+        let legacy =
+            approval_request::source_ref("linear:THE-1", "code", &SHA.to_ascii_uppercase());
+        let id = db.put_notification(KIND, &legacy, "old", "/wt").unwrap();
+        db.put_push_nonce(
+            "legacy-mixed-case",
+            "linear:THE-1",
+            "code",
+            &SHA.to_ascii_uppercase(),
+            now,
+            now + 60_000,
+        )
+        .unwrap();
+        decide(&db, SHA, Decision::Reject);
+        assert!(
+            db.get_unread_notifications()
+                .unwrap()
+                .iter()
+                .all(|n| n.id != id)
+        );
+        assert!(
+            db.consume_push_nonce("legacy-mixed-case", now + 1)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn requests_differing_only_in_sha_case_are_one_request() {
+        let db = Db::open_memory().unwrap();
+        let (first, id) = ask(&db, &SHA.to_ascii_uppercase());
+        let (second, again) = ask(&db, SHA);
+        assert!(first);
+        assert!(!second);
+        assert_eq!(id, again);
+        assert_eq!(pending_now(&db)[0].commit_sha, SHA);
+    }
+
+    #[test]
+    fn retry_reuses_a_legacy_request_with_an_upper_case_sha() {
+        let db = Db::open_memory().unwrap();
+        let legacy =
+            approval_request::source_ref("linear:THE-1", "code", &SHA.to_ascii_uppercase());
+        let id = db
+            .put_notification(KIND, &legacy, "legacy request", "/wt")
+            .unwrap();
+
+        let (inserted, retried_id) = ask(&db, SHA);
+
+        assert!(!inserted);
+        assert_eq!(retried_id, id);
+        assert_eq!(pending_now(&db).len(), 1);
+        assert_eq!(db.get_unread_notifications().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn pending_deduplicates_legacy_and_canonical_sha_rows() {
+        let db = Db::open_memory().unwrap();
+        let legacy =
+            approval_request::source_ref("linear:THE-1", "code", &SHA.to_ascii_uppercase());
+        db.put_notification(KIND, &legacy, "legacy request", "/old")
+            .unwrap();
+        let canonical = approval_request::source_ref("linear:THE-1", "code", SHA);
+        let newest = db
+            .put_notification(KIND, &canonical, "canonical request", "/new")
+            .unwrap();
+
+        let pending = pending_now(&db);
+
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].notification_id, newest);
     }
 
     #[test]

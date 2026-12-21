@@ -364,3 +364,26 @@ fn the_scan_reaches_exactly_as_far_as_the_longest_supported_lead() {
     let huge = ev("huge", 9, 0, &[MAX_LEAD_MINS + 1]);
     assert_eq!(max_lead_mins(&[week, huge], &ten), 7 * 24 * 60);
 }
+
+#[test]
+fn starts_in_rounds_up_while_pending_and_goes_negative_once_begun() {
+    // Ticks land after the trigger, never on it. A 10-minute reminder seen
+    // one second late is still "in 10m", not "in 9m".
+    let events = [ev("standup", 9, 30, &[10])];
+    let trigger = at(2026, 8, 21, 9, 20);
+    let hit = due(&events, UTC, &[], trigger - 1_000, trigger + 1_000);
+    assert_eq!(hit.len(), 1);
+    assert_eq!(hit[0].starts_in_mins, 10);
+
+    // A zero-lead reminder seen 30s after the start has begun: negative, as
+    // the field documents, rather than truncated to 0.
+    let events = [ev("standup", 9, 30, &[0])];
+    let start = at(2026, 8, 21, 9, 30);
+    let hit = due(&events, UTC, &[], start - 1_000, start + 30_000);
+    assert_eq!(hit.len(), 1);
+    assert_eq!(hit[0].starts_in_mins, -1);
+
+    // Exactly at the start is zero.
+    let hit = due(&events, UTC, &[], start - 1_000, start);
+    assert_eq!(hit[0].starts_in_mins, 0);
+}

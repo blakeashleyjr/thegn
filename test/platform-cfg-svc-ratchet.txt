@@ -37,7 +37,11 @@
 # spawn `sh` with a backgrounded child and probe it with `libc::kill(pid, 0)`;
 # `libc` is a unix-only dependency here, so ungated they break the Windows
 # test-target build (CI run 45091904082). No production logic is cfg'd.
+# forward/tests.rs: only `#[cfg(unix)]` on tests that create executable fake
+# bridge tools and invoke `/bin/sh`; these fixture semantics have no Windows
+# equivalent. No production forwarding logic is cfg'd.
 bridge/mod.rs
+forward/tests.rs
 calendar/command_tests.rs
 calendar/tests.rs
 control/client.rs
@@ -61,3 +65,58 @@ snapshot/fs_tests.rs
 # asserts the live backend there is sandbox-exec; the shared live isolation tests
 # run on every platform. Production backend selection is in plugin/sandbox.rs.
 plugin/sandbox_tests.rs
+
+# TEST-ONLY cfg, not per-OS production code (cint-4 integration): unix-only process/path fixtures (THE-3432, THE-3435)
+git/patch.rs
+host/mod.rs
+# plugin/proc_tests.rs: two TEST-ONLY `#[cfg(unix)]` runner fault tests (THE-3341)
+# that run `sh`; no production cfg.
+plugin/proc_tests.rs
+# sessions.rs: one TEST-ONLY `#[cfg(unix)]` symlinked-transcript test (THE-3347);
+# no production cfg.
+sessions.rs
+# TEST-ONLY cfg (dint-2 integration, THE-787-S1): typed branch-ref fixture.
+git/mod.rs
+# snapshot/fs.rs (dint-2 integration, THE-442): private-directory and single-link file
+# checks read Unix mode bits; move behind thegn_core::fsperm.
+snapshot/fs.rs
+# TEST-ONLY cfg (fint-2 integration, THE-439-S3/THE-439-S1-S1): unix registry-file
+# mode fixtures; no production cfg.
+vps/registry.rs
+
+# fint-1 integration pins for new lane code:
+# lsp/mod.rs: per-OS language-server process handling added by THE-338.
+# Debt: move behind the ipc/platform seam.
+lsp/mod.rs
+# share/mod.rs: Unix owner-only share state directory permissions added by the
+# share lifecycle lanes (THE-327/330/331/341). Debt: move behind fsperm.
+share/mod.rs
+
+# TEST-ONLY cfgs (fint-3 integration): git/plumbing.rs has one `#[cfg(unix)]`
+# fake-gpg showSignature test (HUNT-svc-19); lsp/registry.rs has one
+# `#[cfg(unix)]` backslash-is-a-filename-char assertion (HUNT-svc-32).
+git/plumbing.rs
+lsp/registry.rs
+
+# vps/controller.rs (fint-5 lane): the legacy-root trust check rejects a
+# group/world-writable directory via Unix mode bits (non-Unix refuses); move
+# behind a thegn_core::fsperm helper.
+vps/controller.rs
+# host/deliver.rs: TEST-ONLY `#[cfg(unix)]` (THE-3323-S2) — the OCI staging
+# lock must refuse a symlink planted at its path, and only std::os::unix::fs::symlink
+# can build that fixture. Production staging stays platform-free.
+host/deliver.rs
+# ssh_job/exec.rs, ssh_job/stage.rs, ssh_job/tests.rs: TEST-ONLY cfgs
+# (THE-2761, THE-2762, THE-2967; fint-11). exec.rs and stage.rs gate their
+# `#[cfg(all(test, unix))] mod tests` (they spawn `sh` and write executable
+# fake git scripts); tests.rs gates one block that checks owner-only mode bits
+# with PermissionsExt. No production SSH runner logic is cfg'd.
+ssh_job/exec.rs
+ssh_job/stage.rs
+ssh_job/tests.rs
+# TEST-ONLY cfg (THE-375, fint-12): proving a dangling .gitmodules symlink is
+# an error needs std::os::unix::fs::symlink; production code is platform-free.
+git/submodule.rs
+# TEST-ONLY cfg (fint-12 lane merge): the wedged-master hygiene regression
+# fakes ssh with an executable /bin/sh script; production code is platform-free.
+host/retry.rs

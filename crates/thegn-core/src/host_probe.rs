@@ -95,7 +95,10 @@ pub fn parse_headroom(out: &str) -> Result<Headroom, String> {
         }
     }
     let num = |k: &str| -> Option<u64> { kv.get(k).and_then(|v| v.parse().ok()) };
-    let cpus = num("NPROC").ok_or("headroom: missing NPROC")? as u32;
+    // Counts are u32: an out-of-range value must not wrap to a small one.
+    let count = |k: &str| num(k).map(|v| u32::try_from(v).unwrap_or(u32::MAX));
+    let cpus = num("NPROC").ok_or("headroom: missing NPROC")?;
+    let cpus = u32::try_from(cpus).map_err(|_| format!("headroom: NPROC={cpus} out of range"))?;
     if cpus == 0 {
         return Err("headroom: NPROC=0".into());
     }
@@ -108,10 +111,10 @@ pub fn parse_headroom(out: &str) -> Result<Headroom, String> {
         cpus,
         mem_total_kb,
         mem_available_kb,
-        load1_milli: num("LOAD1_MILLI").unwrap_or(0) as u32,
+        load1_milli: count("LOAD1_MILLI").unwrap_or(0),
         load1_available: num("LOAD1_MILLI").is_some(),
         disk_free_bytes: num("DISK_FREE").unwrap_or(0),
-        containers_running: num("CONTAINERS").unwrap_or(0) as u32,
+        containers_running: count("CONTAINERS").unwrap_or(0),
     })
 }
 
@@ -274,6 +277,23 @@ mod tests {
         }
     }
 
+    #[test]
+    fn out_of_range_counts_do_not_wrap() {
+        // 2^32 + 1 must not wrap to 1 CPU, and 2^32 must not read as NPROC=0.
+        for nproc in ["4294967297", "4294967296"] {
+            let out = format!("NPROC={nproc}\nMEM_TOTAL_KB=1\nMEM_AVAIL_KB=1\n");
+            let err = parse_headroom(&out).unwrap_err();
+            assert!(err.contains("NPROC"), "{err}");
+            assert!(!err.contains("NPROC=0"), "{err}");
+        }
+        // Optional counters saturate instead of wrapping to a small value.
+        let h = parse_headroom(
+            "NPROC=4\nMEM_TOTAL_KB=1\nMEM_AVAIL_KB=1\nLOAD1_MILLI=4294967297\nCONTAINERS=4294967297\n",
+        )
+        .unwrap();
+        assert_eq!((h.load1_milli, h.containers_running), (u32::MAX, u32::MAX));
+    }
+
     fn spec(cpu: u32, mem: u64) -> HostSpec {
         HostSpec {
             cpu_milli: cpu,
@@ -343,6 +363,19 @@ mod tests {
         let ceiling = independent_effective_ceiling(None, Some(&probed), 100, 1600, 85)
             .expect("probe supplies capacity");
         assert_eq!(ceiling.mem_mb, expected);
+    }
+
+    #[test]
+    fn ceiling_mem_math_saturates_instead_of_overflowing() {
+        // A huge declared mem_mb times overcommit must not panic (debug) or
+        // wrap to a tiny ceiling (release); the exact u128 product is kept.
+        let huge = spec(1000, u64::MAX / 100 + 1);
+        let c = independent_effective_ceiling(Some(huge), None, 100, 200, 100).unwrap();
+        assert_eq!(c.mem_mb, (u64::MAX / 100 + 1) * 2);
+        assert!(c.mem_mb >= u64::MAX / 200, "no wrap to a tiny ceiling");
+        let c = independent_effective_ceiling(Some(spec(1000, 1 << 40)), None, 100, u32::MAX, 100)
+            .unwrap();
+        assert!(c.mem_mb >= 1 << 40, "large overcommit saturates upward");
     }
 
     #[test]

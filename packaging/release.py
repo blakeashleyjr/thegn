@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
-"""Validate release assets and render deterministic package-manager metadata.
+"""Validate release assets, render package metadata, and manage release state.
 
-This module deliberately uses only the Python standard library. It performs no
-network access, invokes no package manager or project binary, and reads no
-credentials.
+Most operations are local and credential-free. Publication-ledger commands use
+Git to read and update a remote repository ref; callers supply its credentials.
+The trusted consumer command also invokes GitHub CLI and Git to authenticate
+release provenance.
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
+import binascii
 import fnmatch
 import hashlib
 import json
@@ -21,6 +24,7 @@ import sys
 import tarfile
 import tempfile
 import tomllib
+import urllib.parse
 import zipfile
 import zlib
 from dataclasses import dataclass
@@ -38,6 +42,8 @@ SHA256_RE = re.compile(r"[0-9a-f]{64}")
 TRUSTED_NAME_RE = re.compile(r"(?:thegn[A-Za-z0-9._+-]*|SHA256SUMS)")
 # Static x86_64-linux-musl resident bridge shipped beside the host binary.
 BRIDGE_NAME = "thegn-musl"
+RELEASE_IDENTITY_NAME = "thegn-release-identity.json"
+RELEASE_WORKFLOW_PATH = ".github/workflows/release.yml"
 TARGET_RE = re.compile(r"[a-z0-9_]+(?:-[a-z0-9_]+){2,}")
 PLACEHOLDER_RE = re.compile(r"@@([A-Z][A-Z0-9_]*)@@")
 RELEASE_TAG_RE = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.]+)?")
@@ -45,6 +51,8 @@ FORBIDDEN_OUTPUT = ("REPLACE_WITH_", "thegn-dev", ".SRCINFO")
 WINDOWS_ERROR = "Windows release lane is not enabled"
 MAX_ARCHIVE_BYTES = 512 * 1024 * 1024
 MAX_TRUSTED_DIGESTS_BYTES = 64 * 1024
+PUBLICATION_LEDGER_REF_PREFIX = "refs/heads/release-publication-ledger/"
+PUBLICATION_LEDGER_TARGETS = ("homebrew", "aur")
 # Bound all assets selected by one release download. The current three enabled
 # target archives total about 150 MiB in v0.1.0-alpha.103; twice the existing
 # per-archive ceiling leaves headroom for package growth while bounding a full
@@ -607,6 +615,79 @@ def stage_archive(
             os.close(parent_fd)
 
 
+def stage_verified_binary(
+    manifest: Mapping[str, Any],
+    tag: str,
+    assets_dir: Path,
+    target: str,
+    output_dir: Path,
+    metadata_path: Path,
+    verification_path: Path,
+    *,
+    repository: str,
+    server_url: str,
+    source_digest: str,
+    run_id: str,
+) -> dict[str, Any]:
+    """Stage a release binary only after its archive attestation is verified."""
+    archive_name, _ = _asset_names(manifest, tag, target)
+    archive_path = assets_dir / archive_name
+    check_attestation_verification(
+        load_attestation_verification(verification_path),
+        archive_sha256=_sha256(archive_path),
+        repository=repository,
+        server_url=server_url,
+        source_digest=source_digest,
+        run_id=run_id,
+    )
+    if os.path.lexists(metadata_path):
+        raise ReleaseError(f"release metadata output already exists: {metadata_path}")
+    archive_digest = _sha256(archive_path)
+    staged = stage_archive(
+        manifest,
+        tag,
+        assets_dir,
+        target,
+        output_dir,
+        {archive_name: archive_digest},
+    )
+    binary_name = manifest["project"]["binary"]
+    metadata = {
+        "schema_version": 1,
+        "tag": tag,
+        "target": target,
+        "source_digest": source_digest,
+        "repository": repository,
+        "run_id": run_id,
+        "archive": archive_name,
+        "archive_sha256": archive_digest,
+        "binary": binary_name,
+        "binary_sha256": staged[binary_name],
+    }
+    metadata_created = False
+    try:
+        descriptor = os.open(
+            metadata_path,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o600,
+        )
+        metadata_created = True
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            json.dump(metadata, handle, sort_keys=True, indent=2)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+    except (OSError, ValueError) as error:
+        shutil.rmtree(output_dir, ignore_errors=True)
+        if metadata_created:
+            try:
+                metadata_path.unlink()
+            except OSError:
+                pass
+        raise ReleaseError(f"cannot write release metadata {metadata_path}: {error}") from error
+    return metadata
+
+
 def verify_package_payload(staged: Mapping[str, str], payload_root: Path, label: str) -> None:
     expected = {
         "usr/bin/thegn": ("thegn", "file"),
@@ -711,7 +792,7 @@ def load_staged_digests(path: Path) -> dict[str, str]:
     return value
 
 
-def load_release_manifest_record(path: Path, tag: str) -> dict[str, Any]:
+def _read_release_manifest_snapshot(path: Path) -> bytes:
     descriptor: int | None = None
     try:
         path_metadata = path.lstat()
@@ -730,6 +811,29 @@ def load_release_manifest_record(path: Path, tag: str) -> dict[str, Any]:
         os.close(descriptor)
         raise ReleaseError(f"release manifest {path} exceeds {MAX_TRUSTED_DIGESTS_BYTES} bytes")
 
+    try:
+        with os.fdopen(descriptor, "rb") as handle:
+            descriptor = None
+            raw = handle.read(MAX_TRUSTED_DIGESTS_BYTES + 1)
+            if len(raw) > MAX_TRUSTED_DIGESTS_BYTES:
+                raise ReleaseError(f"release manifest {path} exceeds {MAX_TRUSTED_DIGESTS_BYTES} bytes")
+            return raw
+    except OSError as error:
+        raise ReleaseError(f"cannot read release manifest {path}: {error}") from error
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+
+
+def load_release_manifest_record(
+    path: Path, tag: str, *, snapshot: bytes | None = None
+) -> dict[str, Any]:
+    raw = _read_release_manifest_snapshot(path) if snapshot is None else snapshot
+    if not isinstance(raw, bytes) or len(raw) > MAX_TRUSTED_DIGESTS_BYTES:
+        raise ReleaseError(
+            f"release manifest {path} snapshot exceeds {MAX_TRUSTED_DIGESTS_BYTES} bytes"
+        )
+
     def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         value: dict[str, Any] = {}
         for name, item in pairs:
@@ -739,17 +843,9 @@ def load_release_manifest_record(path: Path, tag: str) -> dict[str, Any]:
         return value
 
     try:
-        with os.fdopen(descriptor, "rb") as handle:
-            descriptor = None
-            raw = handle.read(MAX_TRUSTED_DIGESTS_BYTES + 1)
-            if len(raw) > MAX_TRUSTED_DIGESTS_BYTES:
-                raise ReleaseError(f"release manifest {path} exceeds {MAX_TRUSTED_DIGESTS_BYTES} bytes")
-            value = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object)
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError) as error:
+        value = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object)
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as error:
         raise ReleaseError(f"cannot read release manifest {path}: {error}") from error
-    finally:
-        if descriptor is not None:
-            os.close(descriptor)
 
     value = _object(value, f"release manifest {path}")
     required = {"schema_version", "tag", "commit", "tag_object", "workflow_sha", "run_id", "assets"}
@@ -758,7 +854,9 @@ def load_release_manifest_record(path: Path, tag: str) -> dict[str, Any]:
     if type(value["schema_version"]) is not int or value["schema_version"] != 1:
         raise ReleaseError(f"release manifest {path} schema_version must be integer 1")
     if value["tag"] != tag:
-        raise ReleaseError(f"release manifest {path} tag {value['tag']!r} does not match requested tag {tag!r}")
+        raise ReleaseError(
+            f"release manifest {path} tag {value['tag']!r} does not match requested tag {tag!r}"
+        )
     for field_name in ("commit", "tag_object", "workflow_sha", "run_id"):
         _string(value[field_name], f"release manifest {path} {field_name}")
     assets = value["assets"]
@@ -768,16 +866,22 @@ def load_release_manifest_record(path: Path, tag: str) -> dict[str, Any]:
     for item in assets:
         asset = _object(item, f"release manifest asset in {path}")
         if set(asset) != {"name", "sha256", "size"}:
-            raise ReleaseError(f"release manifest asset in {path} must contain exactly name, sha256, and size")
+            raise ReleaseError(
+                f"release manifest asset in {path} must contain exactly name, sha256, and size"
+            )
         name = _string(asset["name"], f"release manifest asset name in {path}")
         if name in (".", "..") or TRUSTED_NAME_RE.fullmatch(name) is None:
             raise ReleaseError(f"release manifest asset name in {path} is invalid: {name!r}")
         digest = asset["sha256"]
         if not isinstance(digest, str) or SHA256_RE.fullmatch(digest) is None:
-            raise ReleaseError(f"release manifest asset {name} sha256 in {path} must be lowercase 64-hex SHA-256")
+            raise ReleaseError(
+                f"release manifest asset {name} sha256 in {path} must be lowercase 64-hex SHA-256"
+            )
         size = asset["size"]
         if isinstance(size, bool) or not isinstance(size, int) or size < 0:
-            raise ReleaseError(f"release manifest asset {name} size in {path} must be a non-negative integer")
+            raise ReleaseError(
+                f"release manifest asset {name} size in {path} must be a non-negative integer"
+            )
         if name in entries:
             raise ReleaseError(f"release manifest {path} has duplicate asset name {name}")
         entries[name] = (digest, size)
@@ -1931,6 +2035,101 @@ def _copy_verified_input(
             os.close(descriptor)
 
 
+def _trusted_consumer_inputs(
+    *,
+    manifest_path: Path,
+    manifest_snapshot: bytes,
+    tag: str,
+    repository: str,
+    server_url: str,
+) -> tuple[Any, Any, str, str]:
+    """Obtain attestation, run metadata, and current tag identity from trusted services."""
+    record = load_release_manifest_record(manifest_path, tag, snapshot=manifest_snapshot)
+    repo_url = f"{server_url}/{repository}"
+    try:
+        run_result = subprocess.run(
+            ["gh", "api", f"repos/{repository}/actions/runs/{record['run_id']}"],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+    except OSError as error:
+        raise ReleaseError(f"cannot run GitHub CLI to verify release identity: {error}") from error
+    if run_result.returncode != 0:
+        raise ReleaseError("cannot retrieve the signed release workflow run from GitHub")
+    try:
+        workflow_run = json.loads(run_result.stdout)
+    except (json.JSONDecodeError, RecursionError) as error:
+        raise ReleaseError("GitHub returned malformed release workflow run metadata") from error
+
+    try:
+        remote = subprocess.run(
+            [
+                "git",
+                "ls-remote",
+                f"{repo_url}.git",
+                f"refs/tags/{tag}",
+                f"refs/tags/{tag}^{{}}",
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+    except OSError as error:
+        raise ReleaseError(f"cannot run Git to verify the current release tag: {error}") from error
+    if remote.returncode != 0:
+        raise ReleaseError("cannot retrieve the current release tag identity")
+    tag_object = ""
+    peeled_commit = ""
+    for line in remote.stdout.splitlines():
+        fields = line.split()
+        if len(fields) == 2 and fields[1] == f"refs/tags/{tag}":
+            tag_object = fields[0]
+        elif len(fields) == 2 and fields[1] == f"refs/tags/{tag}^{{}}":
+            peeled_commit = fields[0]
+    if not tag_object or not peeled_commit:
+        raise ReleaseError("release tag is missing or no longer annotated")
+
+    with tempfile.TemporaryDirectory(prefix=".release-verify-") as temporary:
+        snapshot_path = Path(temporary) / manifest_path.name
+        snapshot_path.write_bytes(manifest_snapshot)
+        run_head = workflow_run.get("head_sha") if isinstance(workflow_run, dict) else None
+        if not isinstance(run_head, str):
+            raise ReleaseError("release workflow run has no source commit")
+        try:
+            verified = subprocess.run(
+                [
+                    "gh",
+                    "attestation",
+                    "verify",
+                    str(snapshot_path),
+                    "--repo",
+                    repository,
+                    "--signer-workflow",
+                    f"{repository}/{RELEASE_WORKFLOW_PATH}",
+                    "--source-digest",
+                    run_head,
+                    "--deny-self-hosted-runners",
+                    "--format",
+                    "json",
+                ],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+        except OSError as error:
+            raise ReleaseError(
+                f"cannot run GitHub CLI attestation verification: {error}"
+            ) from error
+    if verified.returncode != 0:
+        raise ReleaseError("release manifest attestation verification failed")
+    try:
+        verification = json.loads(verified.stdout)
+    except (json.JSONDecodeError, RecursionError) as error:
+        raise ReleaseError("GitHub returned malformed attestation verification output") from error
+    return verification, workflow_run, tag_object, peeled_commit
+
+
 def check_publication_identity(
     *,
     manifest_path: Path,
@@ -1943,10 +2142,11 @@ def check_publication_identity(
     server_url: str,
     manifest_record: Mapping[str, Any] | None = None,
     manifest_sha256: str | None = None,
+    manifest_snapshot: bytes | None = None,
 ) -> str:
     """Bind a published manifest to its successful release run and current tag."""
     record = (
-        load_release_manifest_record(manifest_path, tag)
+        load_release_manifest_record(manifest_path, tag, snapshot=manifest_snapshot)
         if manifest_record is None
         else manifest_record
     )
@@ -1970,7 +2170,7 @@ def check_publication_identity(
     if (
         workflow_run.get("status") != "completed"
         or workflow_run.get("conclusion") != "success"
-        or workflow_run.get("path") != ".github/workflows/release.yml"
+        or workflow_run.get("path") != RELEASE_WORKFLOW_PATH
     ):
         raise ReleaseError("manifest run is not a successful release workflow run")
     head_repository = workflow_run.get("head_repository")
@@ -1983,7 +2183,13 @@ def check_publication_identity(
     check_attestation_verification(
         verification,
         archive_sha256=(
-            _sha256(manifest_path) if manifest_sha256 is None else manifest_sha256
+            manifest_sha256
+            if manifest_sha256 is not None
+            else hashlib.sha256(
+                manifest_snapshot
+                if manifest_snapshot is not None
+                else _read_release_manifest_snapshot(manifest_path)
+            ).hexdigest()
         ),
         repository=repository,
         server_url=server_url,
@@ -1992,6 +2198,162 @@ def check_publication_identity(
         run_attempt=run_attempt,
     )
     return run_id
+
+
+def stage_manifest_binary(
+    *,
+    manifest: Mapping[str, Any],
+    release_manifest_path: Path,
+    verification: Any,
+    workflow_run: Any,
+    tag: str,
+    tag_object: str,
+    commit: str,
+    repository: str,
+    server_url: str,
+    source_digest: str,
+    target: str,
+    assets_dir: Path,
+    output_dir: Path,
+    manifest_snapshot: bytes,
+) -> dict[str, Any]:
+    """Verify a signed release and atomically expose its target binary and identity."""
+    project_repository = manifest["project"]["repository"].rstrip("/")
+    if project_repository != f"{server_url}/{repository}":
+        raise ReleaseError("requested repository does not match the pinned release repository")
+    if not isinstance(source_digest, str) or re.fullmatch(
+        r"[0-9a-f]{40}|[0-9a-f]{64}", source_digest
+    ) is None:
+        raise ReleaseError("invalid requested source commit")
+    target_config = manifest["targets"].get(target)
+    if (
+        target_config is None
+        or target_config.get("platform") != "unix"
+        or not target_config.get("enabled")
+    ):
+        raise ReleaseError(f"verified binary staging supports enabled unix targets only: {target}")
+
+    release_record = load_release_manifest_record(
+        release_manifest_path, tag, snapshot=manifest_snapshot
+    )
+    if release_record["commit"] != source_digest:
+        raise ReleaseError("release manifest source commit does not match requested source")
+    if not isinstance(workflow_run, dict) or not isinstance(workflow_run.get("head_sha"), str):
+        raise ReleaseError("malformed workflow run source commit")
+    run_head_commit = workflow_run["head_sha"]
+    if run_head_commit != source_digest:
+        raise ReleaseError("release workflow source commit does not match requested source")
+    run_id = check_publication_identity(
+        manifest_path=release_manifest_path,
+        verification=verification,
+        workflow_run=workflow_run,
+        tag=tag,
+        tag_object=tag_object,
+        commit=commit,
+        repository=repository,
+        server_url=server_url,
+        manifest_snapshot=manifest_snapshot,
+    )
+    archive_name, _ = _asset_names(manifest, tag, target)
+    archive_path = assets_dir / archive_name
+    entries = {
+        item["name"]: (item["sha256"], item["size"])
+        for item in release_record["assets"]
+    }
+    if archive_name not in entries:
+        raise ReleaseError(f"{archive_name} is not in the signed release manifest")
+
+    parent = output_dir.parent
+    try:
+        parent_metadata = parent.lstat()
+    except OSError as error:
+        raise ReleaseError(
+            f"cannot inspect verified binary output parent {parent}: {error}"
+        ) from error
+    if not stat.S_ISDIR(parent_metadata.st_mode):
+        raise ReleaseError(f"verified binary output parent is not a real directory: {parent}")
+    if os.path.lexists(output_dir):
+        raise ReleaseError(f"verified binary output already exists: {output_dir}")
+
+    binary_name = target_config.get("binary", manifest["project"]["binary"])
+    with tempfile.TemporaryDirectory(prefix=".verified-", dir=parent) as temporary:
+        private_assets = Path(temporary) / "assets"
+        private_assets.mkdir(mode=0o700)
+        private_archive = private_assets / archive_name
+        try:
+            source_metadata = archive_path.lstat()
+            if (
+                not stat.S_ISREG(source_metadata.st_mode)
+                or source_metadata.st_size > MAX_ARCHIVE_BYTES
+            ):
+                raise ReleaseError(f"release archive is not a bounded regular file: {archive_path}")
+            source_fd = os.open(archive_path, os.O_RDONLY | os.O_NOFOLLOW)
+            opened_metadata = os.fstat(source_fd)
+            if not stat.S_ISREG(opened_metadata.st_mode):
+                os.close(source_fd)
+                raise ReleaseError(f"release archive is not a regular file: {archive_path}")
+            with os.fdopen(source_fd, "rb") as source, private_archive.open("xb") as destination:
+                copied = 0
+                while block := source.read(1024 * 1024):
+                    copied += len(block)
+                    if copied > MAX_ARCHIVE_BYTES:
+                        raise ReleaseError(
+                            f"release archive {archive_path} exceeds {MAX_ARCHIVE_BYTES} bytes"
+                        )
+                    destination.write(block)
+                destination.flush()
+                os.fsync(destination.fileno())
+        except OSError as error:
+            raise ReleaseError(
+                f"cannot snapshot release archive {archive_path}: {error}"
+            ) from error
+        archive_digest = verify_release_asset_files(entries, [private_archive])[archive_name]
+        staged_dir = Path(temporary) / "payload"
+        staged = stage_archive(
+            manifest,
+            tag,
+            private_assets,
+            target,
+            staged_dir,
+            {archive_name: archive_digest},
+        )
+        identity = {
+            "schema_version": 1,
+            "repository": repository,
+            "workflow": RELEASE_WORKFLOW_PATH,
+            "tag": tag,
+            "source_commit": source_digest,
+            "run_head_commit": run_head_commit,
+            "release_commit": release_record["commit"],
+            "tag_object": release_record["tag_object"],
+            "workflow_sha": release_record["workflow_sha"],
+            "target": target,
+            "binary": binary_name,
+            "release_run_id": run_id,
+            "archive_sha256": archive_digest,
+            "binary_sha256": staged[binary_name],
+        }
+        identity_path = staged_dir / RELEASE_IDENTITY_NAME
+        try:
+            descriptor = os.open(
+                identity_path,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                0o600,
+            )
+            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+                json.dump(identity, handle, sort_keys=True, indent=2)
+                handle.write("\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+        except (OSError, ValueError) as error:
+            raise ReleaseError(
+                f"cannot write verified release identity {identity_path}: {error}"
+            ) from error
+        try:
+            os.rename(staged_dir, output_dir)
+        except OSError as error:
+            raise ReleaseError(f"cannot expose verified binary at {output_dir}: {error}") from error
+    return identity
 
 
 def _aur_metadata_digests(files_dir: Path) -> dict[str, str]:
@@ -2662,6 +3024,625 @@ def write_publication_saga_ledger(
         raise ReleaseError(f"cannot write publication saga ledger: {error}") from error
 
 
+def _publication_ledger_ref(tag: str) -> str:
+    if RELEASE_TAG_RE.fullmatch(tag) is None:
+        raise ReleaseError(f"invalid release tag {tag!r}")
+    return PUBLICATION_LEDGER_REF_PREFIX + hashlib.sha256(tag.encode("utf-8")).hexdigest()
+
+
+def _ledger_git(*arguments: str, cwd: Path) -> str:
+    try:
+        result = subprocess.run(
+            ["git", *arguments],
+            cwd=cwd,
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+    except (OSError, subprocess.CalledProcessError) as error:
+        detail = (
+            error.stderr.strip()
+            if isinstance(error, subprocess.CalledProcessError)
+            else str(error)
+        )
+        raise ReleaseError(f"publication ledger git operation failed: {detail}") from error
+    return result.stdout.strip()
+
+
+def _publication_ledger_load(path: Path, *, tag: str) -> dict[str, Any]:
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError) as error:
+        raise ReleaseError(f"cannot read publication ledger: {error}") from error
+    if not isinstance(value, dict) or value.get("schema_version") != 2 or value.get("tag") != tag:
+        raise ReleaseError("publication ledger has an invalid schema or release tag")
+    if not isinstance(value.get("targets"), dict) or set(value["targets"]) != set(
+        PUBLICATION_LEDGER_TARGETS
+    ):
+        raise ReleaseError("publication ledger does not contain exactly both publication targets")
+    generation = value.get("generation")
+    identity = value.get("identity")
+    if generation is not None and (
+        not isinstance(generation, str) or SHA256_RE.fullmatch(generation) is None
+    ):
+        raise ReleaseError("publication ledger has an invalid generation")
+    if (generation is None) != (identity is None):
+        raise ReleaseError("publication ledger generation and identity must be present together")
+    if identity is not None and (
+        not isinstance(identity, dict)
+        or set(identity)
+        != {
+            "tag",
+            "tag_object",
+            "source_commit",
+            "workflow_sha",
+            "release_run_id",
+            "release_run_attempt",
+            "repository",
+        }
+        or identity.get("tag") != tag
+    ):
+        raise ReleaseError("publication ledger has an invalid release identity")
+    for target, intent in value["targets"].items():
+        if intent is None:
+            continue
+        if generation is None:
+            raise ReleaseError("publication ledger target intent has no generation")
+        intent_fields = {
+            "old_oid", "candidate_oid", "target_repository", "target_ref",
+            "candidate_bundle", "approved_blobs", "outcome", "observed_oid", "observations"
+        }
+        legacy_intent_fields = intent_fields - {"approved_blobs"}
+        if not isinstance(intent, dict) or set(intent) not in (
+            intent_fields,
+            legacy_intent_fields,
+        ):
+            raise ReleaseError(f"publication ledger has an invalid {target} intent")
+        if not isinstance(intent["candidate_oid"], str) or re.fullmatch(
+            r"[0-9a-f]{40}|[0-9a-f]{64}", intent["candidate_oid"]
+        ) is None:
+            raise ReleaseError(f"publication ledger has an invalid {target} candidate tip")
+        if intent["old_oid"] is not None and (
+            not isinstance(intent["old_oid"], str)
+            or re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", intent["old_oid"]) is None
+        ):
+            raise ReleaseError(f"publication ledger has an invalid {target} old tip")
+        if intent["outcome"] not in {
+            None, "committed", "unchanged", "old", "missing", "conflict", "unknown"
+        }:
+            raise ReleaseError(f"publication ledger has an invalid {target} outcome")
+        if not isinstance(intent["target_repository"], str) or re.fullmatch(
+            r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", intent["target_repository"]
+        ) is None or not isinstance(intent["target_ref"], str) or re.fullmatch(
+            r"refs/heads/(?!.*(?:\.\.|//|/\.|/\.lock$))[A-Za-z0-9._/-]+",
+            intent["target_ref"],
+        ) is None:
+            raise ReleaseError(f"publication ledger has an invalid {target} destination")
+        if not isinstance(intent["candidate_bundle"], str) or not isinstance(
+            intent["observations"], list
+        ):
+            raise ReleaseError(f"publication ledger has invalid {target} recovery data")
+        if "approved_blobs" in intent:
+            expected_blobs = (
+                {"Formula/thegn.rb"}
+                if target == "homebrew"
+                else {"PKGBUILD", ".SRCINFO"}
+            )
+            approved_blobs = intent["approved_blobs"]
+            if (
+                not isinstance(approved_blobs, dict)
+                or set(approved_blobs) != expected_blobs
+                or any(
+                    not isinstance(digest, str) or SHA256_RE.fullmatch(digest) is None
+                    for digest in approved_blobs.values()
+                )
+            ):
+                raise ReleaseError(f"publication ledger has invalid {target} approved metadata digests")
+        try:
+            if not base64.b64decode(intent["candidate_bundle"], validate=True):
+                raise ValueError("empty bundle")
+        except (ValueError, binascii.Error) as error:
+            raise ReleaseError(f"publication ledger has invalid {target} candidate bundle") from error
+        observed = intent["observed_oid"]
+        if observed is not None and observed != "unknown" and (
+            not isinstance(observed, str)
+            or re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", observed) is None
+        ):
+            raise ReleaseError(f"publication ledger has an invalid {target} observed tip")
+    return value
+
+
+def _publication_ledger_cas(
+    remote: str,
+    *,
+    tag: str,
+    update: Any,
+) -> dict[str, Any]:
+    ref = _publication_ledger_ref(tag)
+    for _attempt in range(20):
+        with tempfile.TemporaryDirectory(prefix="thegn-publication-ledger-") as temporary:
+            repository = Path(temporary)
+            _ledger_git("init", "--quiet", cwd=repository)
+            _ledger_git("remote", "add", "origin", remote, cwd=repository)
+            listed = _ledger_git("ls-remote", "origin", ref, cwd=repository)
+            old_oid = listed.split()[0] if listed else ""
+            if old_oid:
+                _ledger_git("fetch", "--quiet", "origin", ref, cwd=repository)
+                _ledger_git(
+                    "checkout", "--quiet", "-B", "ledger", "FETCH_HEAD", cwd=repository
+                )
+                ledger = _publication_ledger_load(repository / "ledger.json", tag=tag)
+            else:
+                _ledger_git("checkout", "--quiet", "--orphan", "ledger", cwd=repository)
+                ledger = {
+                    "schema_version": 2,
+                    "tag": tag,
+                    "generation": None,
+                    "identity": None,
+                    "targets": {target: None for target in PUBLICATION_LEDGER_TARGETS},
+                }
+            changed = update(ledger)
+            if not changed:
+                return ledger
+            (repository / "ledger.json").write_text(
+                json.dumps(ledger, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+            )
+            _ledger_git("add", "ledger.json", cwd=repository)
+            _ledger_git(
+                "-c",
+                "user.name=thegn release ledger",
+                "-c",
+                "user.email=actions@users.noreply.github.com",
+                "commit",
+                "--quiet",
+                "-m",
+                f"Record publication state for {tag}",
+                cwd=repository,
+            )
+            try:
+                _ledger_git(
+                    "push",
+                    "--quiet",
+                    f"--force-with-lease={ref}:{old_oid}",
+                    "origin",
+                    f"HEAD:{ref}",
+                    cwd=repository,
+                )
+                return ledger
+            except ReleaseError as error:
+                # Lost CAS races are retried from a fresh read: a stale lease,
+                # a concurrent update, or a concurrent first creation of the ref
+                # (the server reports "reference already exists" when the ref
+                # appeared between advertisement and update).
+                if not any(
+                    reason in str(error)
+                    for reason in (
+                        "stale info",
+                        "failed to update ref",
+                        "reference already exists",
+                    )
+                ):
+                    raise
+    raise ReleaseError("publication ledger compare-and-swap did not converge after 20 attempts")
+
+
+def publication_ledger_intent(
+    remote: str,
+    *,
+    tag: str,
+    manifest_sha256: str,
+    identity: Mapping[str, Any],
+    target: str,
+    old_oid: str,
+    candidate_oid: str,
+    target_repository: str,
+    target_ref: str,
+    candidate_bundle: Path,
+    approved_blobs: Mapping[str, str],
+) -> dict[str, Any]:
+    if SHA256_RE.fullmatch(manifest_sha256) is None:
+        raise ReleaseError("invalid publication ledger manifest SHA-256")
+    if target not in PUBLICATION_LEDGER_TARGETS:
+        raise ReleaseError(f"invalid publication ledger target: {target!r}")
+    oid_pattern = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
+    if old_oid and oid_pattern.fullmatch(old_oid) is None:
+        raise ReleaseError("invalid publication ledger old target tip")
+    if oid_pattern.fullmatch(candidate_oid) is None:
+        raise ReleaseError("invalid publication ledger candidate target tip")
+    if re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", target_repository) is None:
+        raise ReleaseError("invalid publication ledger target repository")
+    if re.fullmatch(
+        r"refs/heads/(?!.*(?:\.\.|//|/\.|/\.lock$))[A-Za-z0-9._/-]+", target_ref
+    ) is None:
+        raise ReleaseError("invalid publication ledger target ref")
+    expected_blobs = (
+        {"Formula/thegn.rb"}
+        if target == "homebrew"
+        else {"PKGBUILD", ".SRCINFO"}
+    )
+    if set(approved_blobs) != expected_blobs or any(
+        not isinstance(digest, str) or SHA256_RE.fullmatch(digest) is None
+        for digest in approved_blobs.values()
+    ):
+        raise ReleaseError(f"invalid approved {target} metadata digests")
+    try:
+        bundle_data = base64.b64encode(candidate_bundle.read_bytes()).decode("ascii")
+    except OSError as error:
+        raise ReleaseError(f"cannot read publication candidate bundle: {error}") from error
+    required_identity = {
+        "tag",
+        "tag_object",
+        "source_commit",
+        "workflow_sha",
+        "release_run_id",
+        "release_run_attempt",
+        "repository",
+    }
+    if set(identity) != required_identity or identity.get("tag") != tag:
+        raise ReleaseError("publication ledger identity has an invalid shape")
+    oid_pattern = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+    for field in ("tag_object", "source_commit", "workflow_sha"):
+        if not isinstance(identity[field], str) or oid_pattern.fullmatch(identity[field]) is None:
+            raise ReleaseError(f"publication ledger identity has an invalid {field}")
+    if re.fullmatch(r"[0-9]{1,20}", identity["release_run_id"]) is None:
+        raise ReleaseError("publication ledger identity has an invalid release run id")
+    attempt = identity["release_run_attempt"]
+    if isinstance(attempt, bool) or not isinstance(attempt, int) or attempt < 1:
+        raise ReleaseError("publication ledger identity has an invalid release run attempt")
+    if not isinstance(identity["repository"], str) or re.fullmatch(
+        r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", identity["repository"]
+    ) is None:
+        raise ReleaseError("publication ledger identity has an invalid repository")
+    generation = manifest_sha256
+    intent = {
+        "old_oid": old_oid or None,
+        "candidate_oid": candidate_oid,
+        "target_repository": target_repository,
+        "target_ref": target_ref,
+        "candidate_bundle": bundle_data,
+        "approved_blobs": dict(approved_blobs),
+        "outcome": None,
+        "observed_oid": None,
+        "observations": [],
+    }
+
+    def update(ledger: dict[str, Any]) -> bool:
+        if ledger["generation"] is not None and (
+            ledger["generation"] != generation or ledger["identity"] != dict(identity)
+        ):
+            raise ReleaseError(
+                "a different verified manifest identity is already approved for this tag"
+            )
+        current = ledger["targets"][target]
+        if current is not None:
+            if (
+                current.get("candidate_oid") == (old_oid or None)
+                and current.get("candidate_oid") == candidate_oid
+                and current.get("target_repository") == target_repository
+                and current.get("target_ref") == target_ref
+            ):
+                return False
+            if any(current.get(field) != intent[field] for field in (
+                "old_oid", "candidate_oid", "target_repository", "target_ref",
+                "candidate_bundle", "approved_blobs"
+            )):
+                raise ReleaseError(
+                    f"publication intent for {target} is already fixed and cannot be replaced"
+                )
+            return False
+        ledger["generation"] = generation
+        ledger["identity"] = dict(identity)
+        if current is None:
+            ledger["targets"][target] = intent
+            return True
+        return False
+
+    return _publication_ledger_cas(remote, tag=tag, update=update)
+
+
+def publication_ledger_outcome(
+    remote: str,
+    *,
+    tag: str,
+    manifest_sha256: str,
+    target: str,
+    outcome: str,
+    observed_oid: str,
+) -> dict[str, Any]:
+    if SHA256_RE.fullmatch(manifest_sha256) is None:
+        raise ReleaseError("invalid publication ledger manifest SHA-256")
+    if target not in PUBLICATION_LEDGER_TARGETS or outcome not in {
+        "committed", "unchanged", "old", "missing", "conflict", "unknown"
+    }:
+        raise ReleaseError("invalid publication ledger outcome")
+    if observed_oid != "unknown" and observed_oid and re.fullmatch(
+        r"[0-9a-f]{40}|[0-9a-f]{64}", observed_oid
+    ) is None:
+        raise ReleaseError("invalid publication ledger observed target tip")
+
+    def update(ledger: dict[str, Any]) -> bool:
+        if ledger["generation"] != manifest_sha256:
+            raise ReleaseError("publication outcome does not match the approved manifest generation")
+        current = ledger["targets"][target]
+        if not isinstance(current, dict):
+            raise ReleaseError(f"publication intent for {target} has not been approved")
+        expected = current["candidate_oid"] if outcome == "committed" else current["old_oid"]
+        if outcome in {"committed", "unchanged"} and expected != observed_oid:
+            raise ReleaseError("observed publication tip does not match its approved intent")
+        observation = {"outcome": outcome, "observed_oid": observed_oid or None}
+        if observation in current["observations"]:
+            return False
+        current["observations"].append(observation)
+        current["outcome"] = outcome
+        current["observed_oid"] = observed_oid or None
+        return True
+
+    return _publication_ledger_cas(remote, tag=tag, update=update)
+
+
+def read_publication_ledger(remote: str, *, tag: str) -> dict[str, Any]:
+    ref = _publication_ledger_ref(tag)
+    with tempfile.TemporaryDirectory(prefix="thegn-publication-ledger-read-") as temporary:
+        repository = Path(temporary)
+        _ledger_git("init", "--quiet", cwd=repository)
+        _ledger_git("remote", "add", "origin", remote, cwd=repository)
+        listed = _ledger_git("ls-remote", "origin", ref, cwd=repository)
+        if not listed:
+            raise ReleaseError(f"publication ledger does not exist for {tag}")
+        _ledger_git("fetch", "--quiet", "origin", ref, cwd=repository)
+        _ledger_git("checkout", "--quiet", "-B", "ledger", "FETCH_HEAD", cwd=repository)
+        return _publication_ledger_load(repository / "ledger.json", tag=tag)
+
+
+def _publication_candidate_blobs(
+    bundle: str, *, candidate_oid: str, target: str, tag: str
+) -> dict[str, bytes]:
+    paths = (
+        ("Formula/thegn.rb",)
+        if target == "homebrew"
+        else ("PKGBUILD", ".SRCINFO")
+    )
+    with tempfile.TemporaryDirectory(prefix="thegn-publication-candidate-") as temporary:
+        repository = Path(temporary)
+        _ledger_git("init", "--quiet", cwd=repository)
+        bundle_path = repository / "candidate.bundle"
+        try:
+            bundle_path.write_bytes(base64.b64decode(bundle, validate=True))
+        except (OSError, ValueError, binascii.Error) as error:
+            raise ReleaseError(f"cannot read approved {target} publication bundle: {error}") from error
+        _ledger_git("fetch", "--quiet", str(bundle_path), candidate_oid, cwd=repository)
+        blobs: dict[str, bytes] = {}
+        for path in paths:
+            try:
+                blobs[path] = subprocess.run(
+                    ["git", "show", f"{candidate_oid}:{path}"],
+                    cwd=repository,
+                    check=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                ).stdout
+            except (OSError, subprocess.CalledProcessError) as error:
+                raise ReleaseError(f"approved {target} candidate is missing {path}") from error
+    try:
+        decoded = {path: value.decode("utf-8") for path, value in blobs.items()}
+    except UnicodeDecodeError as error:
+        raise ReleaseError(f"approved {target} metadata is not UTF-8") from error
+    version = tag.removeprefix("v")
+    if target == "homebrew":
+        formula = decoded["Formula/thegn.rb"]
+        if (
+            f'version "{version}"' not in formula
+            or f"/releases/download/{tag}/" not in formula
+        ):
+            raise ReleaseError("approved Homebrew formula does not match the release tag")
+    else:
+        package_version = arch_pkgver(version)
+        if (
+            f"pkgver={package_version}" not in decoded["PKGBUILD"]
+            or f"pkgver = {package_version}" not in decoded[".SRCINFO"]
+        ):
+            raise ReleaseError("approved AUR metadata does not match the release tag")
+        if f"/releases/download/{tag}/" not in decoded["PKGBUILD"]:
+            raise ReleaseError("approved AUR source URL does not match the release tag")
+    return blobs
+
+
+def _publication_remote_repository(remote: str, target: str) -> str | None:
+    scp_match = re.fullmatch(r"(?:[^@/:]+@)?([^:/]+):(.+)", remote)
+    if scp_match is not None and "://" not in remote:
+        hostname, path = scp_match.groups()
+    else:
+        parsed = urllib.parse.urlsplit(remote)
+        hostname, path = parsed.hostname, parsed.path
+    if hostname is not None:
+        path = path.rstrip("/")
+        if path.endswith(".git"):
+            path = path[:-4]
+        parts = [part for part in path.split("/") if part]
+        if hostname == "aur.archlinux.org" and len(parts) == 1:
+            return f"archlinux/{parts[0]}"
+        trusted_github_hosts = {"github.com", "www.github.com"}
+        server_url = os.environ.get("GITHUB_SERVER_URL", "")
+        configured_host = urllib.parse.urlsplit(server_url).hostname
+        if configured_host:
+            trusted_github_hosts.add(configured_host)
+        if target == "homebrew" and hostname in trusted_github_hosts and len(parts) == 2:
+            return "/".join(parts)
+        return None
+    # Local paths are used by the bare-remote regression fixtures. Requiring
+    # the same owner/repository suffix keeps their identity check equivalent.
+    path = Path(remote)
+    if path.name.endswith(".git"):
+        path = path.with_name(path.name[:-4])
+    parts = path.parts
+    if target == "aur" and path.name == "thegn-bin":
+        return "archlinux/thegn-bin"
+    return "/".join(parts[-2:]) if len(parts) >= 2 else None
+
+
+def _listed_ref_oid(listing: str, expected_ref: str) -> str | None:
+    matches = []
+    for line in listing.splitlines():
+        fields = line.split("\t", 1)
+        if len(fields) == 2 and fields[1] == expected_ref:
+            matches.append(fields[0])
+    if len(matches) > 1:
+        raise ReleaseError("registry returned the approved ref more than once")
+    return matches[0] if matches else None
+
+
+def publication_reconcile(
+    ledger_remote: str,
+    *,
+    tag: str,
+    homebrew_remote: str,
+    aur_remote: str,
+) -> dict[str, Any]:
+    """Read configured registry tips and recover only verified candidate receipts."""
+    ledger = read_publication_ledger(ledger_remote, tag=tag)
+    generation = ledger["generation"]
+    if generation is None:
+        raise ReleaseError("publication ledger has no approved release generation")
+    remotes = {"homebrew": homebrew_remote, "aur": aur_remote}
+    states: dict[str, dict[str, Any]] = {}
+    for target in PUBLICATION_LEDGER_TARGETS:
+        intent = ledger["targets"][target]
+        if not isinstance(intent, dict):
+            states[target] = {"state": "unconfigured"}
+            continue
+        remote = remotes[target]
+        states[target] = {"state": "unreadable"}
+        try:
+            remote_repository = _publication_remote_repository(remote, target)
+            if remote_repository != intent["target_repository"]:
+                states[target] = {
+                    "state": "unreadable",
+                    "reason": "registry remote does not identify the approved repository",
+                }
+                continue
+            with tempfile.TemporaryDirectory(prefix="thegn-publication-tip-") as temporary:
+                repository = Path(temporary)
+                _ledger_git("init", "--quiet", cwd=repository)
+                _ledger_git("remote", "add", "origin", remote, cwd=repository)
+                listed = _ledger_git(
+                    "ls-remote", "origin", intent["target_ref"], cwd=repository
+                )
+                observed_oid = _listed_ref_oid(listed, intent["target_ref"])
+                if observed_oid is None and intent["old_oid"]:
+                    # The approved ref existed when the intent was recorded;
+                    # its deletion is a divergence, not a publication to wait for.
+                    states[target] = {"state": "divergent", "observed_oid": None}
+                    continue
+                if observed_oid is None or (
+                    observed_oid == intent["old_oid"]
+                    and observed_oid != intent["candidate_oid"]
+                ):
+                    states[target] = {"state": "pending", "observed_oid": observed_oid}
+                    continue
+                if observed_oid != intent["candidate_oid"]:
+                    states[target] = {"state": "divergent", "observed_oid": observed_oid}
+                    continue
+
+                try:
+                    if not isinstance(intent.get("approved_blobs"), dict):
+                        raise ReleaseError(
+                            f"approved {target} metadata digests are unavailable for this intent"
+                        )
+                    candidate_blobs = _publication_candidate_blobs(
+                        intent["candidate_bundle"],
+                        candidate_oid=intent["candidate_oid"],
+                        target=target,
+                        tag=tag,
+                    )
+                    actual_digests = {
+                        path: hashlib.sha256(content).hexdigest()
+                        for path, content in candidate_blobs.items()
+                    }
+                    if actual_digests != intent["approved_blobs"]:
+                        raise ReleaseError(
+                            f"approved {target} metadata does not match signed metadata digests"
+                        )
+                except (ReleaseError, OSError, subprocess.CalledProcessError) as error:
+                    states[target] = {
+                        "state": "metadata_mismatch",
+                        "reason": str(error),
+                        "observed_oid": observed_oid,
+                    }
+                    continue
+                try:
+                    _ledger_git(
+                        "fetch",
+                        "--quiet",
+                        "--no-tags",
+                        "origin",
+                        intent["target_ref"],
+                        cwd=repository,
+                    )
+                    fetched_oid = _ledger_git("rev-parse", "FETCH_HEAD", cwd=repository)
+                    if fetched_oid != observed_oid:
+                        raise ReleaseError("registry tip changed while it was being read")
+                except (ReleaseError, OSError, subprocess.CalledProcessError) as error:
+                    states[target] = {
+                        "state": "unreadable",
+                        "reason": str(error),
+                        "observed_oid": observed_oid,
+                    }
+                    continue
+                try:
+                    for path, expected_digest in intent["approved_blobs"].items():
+                        actual = subprocess.run(
+                            ["git", "show", f"FETCH_HEAD:{path}"],
+                            cwd=repository,
+                            check=True,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE,
+                        ).stdout
+                        if hashlib.sha256(actual).hexdigest() != expected_digest:
+                            raise ReleaseError(f"published {target} metadata differs at {path}")
+                except (ReleaseError, OSError, subprocess.CalledProcessError) as error:
+                    states[target] = {
+                        "state": "metadata_mismatch",
+                        "reason": str(error),
+                        "observed_oid": observed_oid,
+                    }
+                    continue
+                outcome = "unchanged" if observed_oid == intent["old_oid"] else "committed"
+                try:
+                    publication_ledger_outcome(
+                        ledger_remote,
+                        tag=tag,
+                        manifest_sha256=generation,
+                        target=target,
+                        outcome=outcome,
+                        observed_oid=observed_oid,
+                    )
+                except (ReleaseError, OSError, subprocess.CalledProcessError) as error:
+                    states[target] = {
+                        "state": "receipt_persistence_failed",
+                        "reason": str(error),
+                        "observed_oid": observed_oid,
+                    }
+                    continue
+                states[target] = {
+                    "state": "verified",
+                    "outcome": outcome,
+                    "observed_oid": observed_oid,
+                }
+        except (ReleaseError, OSError, subprocess.CalledProcessError) as error:
+            states[target] = {"state": "unreadable", "reason": str(error)}
+    complete = all(
+        states[target].get("state") == "verified"
+        for target in PUBLICATION_LEDGER_TARGETS
+    )
+    return {
+        "tag": tag,
+        "generation": generation,
+        "state": "complete" if complete else "partial",
+        "targets": states,
+    }
+
+
 def check_release_asset_sizes(document: Any, patterns: Sequence[str]) -> list[str]:
     if not isinstance(document, dict) or not isinstance(document.get("assets"), list):
         raise ReleaseError("malformed release asset listing: expected an assets list")
@@ -2800,7 +3781,7 @@ def plan_release_asset_uploads(document: Any, assets: Sequence[Path]) -> list[Pa
     return upload
 
 
-def _run(args: argparse.Namespace) -> None:
+def _run(args: argparse.Namespace) -> int | None:
     if args.command == "require-draft":
         require_draft(args.is_draft)
         return
@@ -2867,6 +3848,48 @@ def _run(args: argparse.Namespace) -> None:
             server_url=args.server_url,
         )
         print(f"{args.tag}: signed release manifest is bound to run {run_id} and current tag")
+        return
+    if args.command == "stage-manifest-binary":
+        if RELEASE_TAG_RE.fullmatch(args.tag) is None:
+            raise ReleaseError(f"invalid release tag {args.tag!r}")
+        manifest_snapshot = _read_release_manifest_snapshot(args.release_manifest)
+        package_manifest = load_manifest(args.manifest)
+        if package_manifest["project"]["repository"].rstrip("/") != (
+            f"{args.server_url}/{args.repository}"
+        ):
+            raise ReleaseError("requested repository does not match the pinned release repository")
+        target_config = package_manifest["targets"].get(args.target)
+        if target_config is None or not target_config.get("enabled"):
+            raise ReleaseError(f"release target is absent or disabled: {args.target}")
+        record = load_release_manifest_record(
+            args.release_manifest, args.tag, snapshot=manifest_snapshot
+        )
+        if record["commit"] != args.source:
+            raise ReleaseError("release manifest source commit does not match requested source")
+        verification, workflow_run, tag_object, peeled_commit = _trusted_consumer_inputs(
+            manifest_path=args.release_manifest,
+            manifest_snapshot=manifest_snapshot,
+            tag=args.tag,
+            repository=args.repository,
+            server_url=args.server_url,
+        )
+        identity = stage_manifest_binary(
+            manifest=package_manifest,
+            release_manifest_path=args.release_manifest,
+            verification=verification,
+            workflow_run=workflow_run,
+            tag=args.tag,
+            tag_object=tag_object,
+            commit=peeled_commit,
+            repository=args.repository,
+            server_url=args.server_url,
+            source_digest=args.source,
+            target=args.target,
+            assets_dir=args.assets_dir,
+            output_dir=args.output_dir,
+            manifest_snapshot=manifest_snapshot,
+        )
+        print(f"{args.target}: staged verified {args.tag} binary ({identity['binary_sha256']})")
         return
     if args.command == "write-aur-metadata-digests":
         write_aur_metadata_digest_sidecar(
@@ -2985,6 +4008,72 @@ def _run(args: argparse.Namespace) -> None:
         )
         print(f"{args.tag}: publication saga state {ledger['state']}")
         return
+    if args.command == "publication-ledger-intent":
+        approved_blobs: dict[str, str] = {}
+        for item in args.approved_blob:
+            if "=" not in item:
+                raise ReleaseError("approved blob must use PATH=SHA256 syntax")
+            path, digest = item.split("=", 1)
+            if path in approved_blobs:
+                raise ReleaseError(f"duplicate approved blob path {path!r}")
+            approved_blobs[path] = digest
+        identity = {
+            "tag": args.tag,
+            "tag_object": args.tag_object,
+            "source_commit": args.source_commit,
+            "workflow_sha": args.workflow_sha,
+            "release_run_id": args.release_run_id,
+            "release_run_attempt": args.release_run_attempt,
+            "repository": args.repository,
+        }
+        ledger = publication_ledger_intent(
+            args.remote,
+            tag=args.tag,
+            manifest_sha256=args.manifest_sha256,
+            identity=identity,
+            target=args.target,
+            old_oid=args.old_oid,
+            candidate_oid=args.candidate_oid,
+            target_repository=args.target_repository,
+            target_ref=args.target_ref,
+            candidate_bundle=args.candidate_bundle,
+            approved_blobs=approved_blobs,
+        )
+        print(json.dumps(ledger, sort_keys=True))
+        return
+    if args.command == "publication-ledger-outcome":
+        ledger = publication_ledger_outcome(
+            args.remote,
+            tag=args.tag,
+            manifest_sha256=args.manifest_sha256,
+            target=args.target,
+            outcome=args.outcome,
+            observed_oid=args.observed_oid,
+        )
+        print(json.dumps(ledger, sort_keys=True))
+        return
+    if args.command == "publication-ledger-read":
+        ledger = read_publication_ledger(args.remote, tag=args.tag)
+        print(json.dumps(ledger, sort_keys=True))
+        return
+    if args.command == "publication-reconcile":
+        result = publication_reconcile(
+            args.remote,
+            tag=args.tag,
+            homebrew_remote=args.homebrew_remote,
+            aur_remote=args.aur_remote,
+        )
+        print(json.dumps(result, sort_keys=True))
+        return 0 if result["state"] == "complete" else 1
+    if args.command == "publication-ledger-ready":
+        ledger = read_publication_ledger(args.remote, tag=args.tag)
+        required_targets = args.require_target or list(PUBLICATION_LEDGER_TARGETS)
+        ready = ledger["generation"] == args.manifest_sha256 and all(
+            isinstance(ledger["targets"][target], dict)
+            for target in required_targets
+        )
+        print("true" if ready else "false")
+        return
     if args.command == "check-asset-sizes":
         selected = check_release_asset_sizes(
             load_release_asset_listing(args.assets_json), args.pattern or []
@@ -3051,6 +4140,23 @@ def _run(args: argparse.Namespace) -> None:
             raise ReleaseError(message) from error
         for name in sorted(staged):
             print(f"{name}: {staged[name]}")
+        return
+    if args.command == "stage-verified-binary":
+        metadata = stage_verified_binary(
+            manifest,
+            args.tag,
+            args.assets_dir,
+            args.target,
+            args.output_dir,
+            args.metadata_out,
+            args.verification,
+            repository=args.repository,
+            server_url=args.server_url,
+            source_digest=args.source_digest,
+            run_id=args.run_id,
+        )
+        print(f"{metadata['binary']}: {metadata['binary_sha256']}")
+        print(f"release metadata: {args.metadata_out}")
         return
     if args.command == "verify-payload":
         staged = load_staged_digests(args.staged_digests)
@@ -3138,6 +4244,22 @@ def build_parser() -> argparse.ArgumentParser:
     stage_parser.add_argument("--digests-out", required=True, type=Path)
     stage_parser.add_argument("--manifest", type=Path, default=MANIFEST_PATH)
     stage_parser.add_argument("--repo-root", type=Path, default=REPOSITORY_ROOT)
+    verified_stage_parser = subparsers.add_parser(
+        "stage-verified-binary",
+        help="verify a release archive attestation and stage its binary with metadata",
+    )
+    verified_stage_parser.add_argument("--tag", required=True)
+    verified_stage_parser.add_argument("--assets-dir", required=True, type=Path)
+    verified_stage_parser.add_argument("--target", required=True)
+    verified_stage_parser.add_argument("--verification", required=True, type=Path)
+    verified_stage_parser.add_argument("--repository", required=True)
+    verified_stage_parser.add_argument("--server-url", required=True)
+    verified_stage_parser.add_argument("--source-digest", required=True)
+    verified_stage_parser.add_argument("--run-id", required=True)
+    verified_stage_parser.add_argument("--output-dir", required=True, type=Path)
+    verified_stage_parser.add_argument("--metadata-out", required=True, type=Path)
+    verified_stage_parser.add_argument("--manifest", type=Path, default=MANIFEST_PATH)
+    verified_stage_parser.add_argument("--repo-root", type=Path, default=REPOSITORY_ROOT)
     payload_parser = subparsers.add_parser("verify-payload")
     payload_parser.add_argument("--tag", required=True, help="release tag, exactly v<workspace version>")
     payload_parser.add_argument("--staged-digests", required=True, type=Path)
@@ -3184,6 +4306,19 @@ def build_parser() -> argparse.ArgumentParser:
     publication_identity_parser.add_argument("--commit", required=True)
     publication_identity_parser.add_argument("--repository", required=True)
     publication_identity_parser.add_argument("--server-url", required=True)
+    verified_binary_parser = subparsers.add_parser(
+        "stage-manifest-binary",
+        help="verify release identity and stage the exact target binary with its digest metadata",
+    )
+    verified_binary_parser.add_argument("--release-manifest", required=True, type=Path)
+    verified_binary_parser.add_argument("--tag", required=True)
+    verified_binary_parser.add_argument("--repository", required=True)
+    verified_binary_parser.add_argument("--server-url", required=True)
+    verified_binary_parser.add_argument("--source", required=True)
+    verified_binary_parser.add_argument("--target", required=True)
+    verified_binary_parser.add_argument("--assets-dir", required=True, type=Path)
+    verified_binary_parser.add_argument("--output-dir", required=True, type=Path)
+    verified_binary_parser.add_argument("--manifest", type=Path, default=MANIFEST_PATH)
     aur_metadata_write_parser = subparsers.add_parser(
         "write-aur-metadata-digests", help="write a run-bound sidecar for generated AUR metadata"
     )
@@ -3252,6 +4387,57 @@ def build_parser() -> argparse.ArgumentParser:
         publication_saga_parser.add_argument(f"--{target}-receipt", required=True, type=Path)
     publication_saga_parser.add_argument("--output", required=True, type=Path)
     publication_saga_parser.add_argument("--summary", required=True, type=Path)
+    ledger_intent_parser = subparsers.add_parser(
+        "publication-ledger-intent",
+        help="CAS an immutable target intent into the protected ledger ref",
+    )
+    ledger_intent_parser.add_argument("--remote", required=True)
+    ledger_intent_parser.add_argument("--tag", required=True)
+    ledger_intent_parser.add_argument("--manifest-sha256", required=True)
+    ledger_intent_parser.add_argument("--tag-object", required=True)
+    ledger_intent_parser.add_argument("--source-commit", required=True)
+    ledger_intent_parser.add_argument("--workflow-sha", required=True)
+    ledger_intent_parser.add_argument("--release-run-id", required=True)
+    ledger_intent_parser.add_argument("--release-run-attempt", required=True, type=int)
+    ledger_intent_parser.add_argument("--repository", required=True)
+    ledger_intent_parser.add_argument(
+        "--target", required=True, choices=PUBLICATION_LEDGER_TARGETS
+    )
+    ledger_intent_parser.add_argument("--old-oid", default="")
+    ledger_intent_parser.add_argument("--candidate-oid", required=True)
+    ledger_intent_parser.add_argument("--target-repository", required=True)
+    ledger_intent_parser.add_argument("--target-ref", required=True)
+    ledger_intent_parser.add_argument("--candidate-bundle", required=True, type=Path)
+    ledger_intent_parser.add_argument("--approved-blob", required=True, action="append")
+    for command_name in ("publication-ledger-outcome", "publication-ledger-ready"):
+        ledger_command = subparsers.add_parser(command_name)
+        ledger_command.add_argument("--remote", required=True)
+        ledger_command.add_argument("--tag", required=True)
+        ledger_command.add_argument("--manifest-sha256", required=True)
+        if command_name == "publication-ledger-outcome":
+            ledger_command.add_argument(
+                "--target", required=True, choices=PUBLICATION_LEDGER_TARGETS
+            )
+            ledger_command.add_argument(
+                "--outcome", required=True,
+                choices=("committed", "unchanged", "old", "missing", "conflict", "unknown")
+            )
+            ledger_command.add_argument("--observed-oid", required=True)
+        else:
+            ledger_command.add_argument(
+                "--require-target", choices=PUBLICATION_LEDGER_TARGETS, action="append"
+            )
+    ledger_read_parser = subparsers.add_parser("publication-ledger-read")
+    ledger_read_parser.add_argument("--remote", required=True)
+    ledger_read_parser.add_argument("--tag", required=True)
+    reconcile_parser = subparsers.add_parser(
+        "publication-reconcile",
+        help="read registry tips and recover verified publication receipts",
+    )
+    reconcile_parser.add_argument("--remote", required=True, help="publication ledger remote")
+    reconcile_parser.add_argument("--tag", required=True)
+    reconcile_parser.add_argument("--homebrew-remote", required=True)
+    reconcile_parser.add_argument("--aur-remote", required=True)
     check_sizes_parser = subparsers.add_parser("check-asset-sizes")
     check_sizes_parser.add_argument("--assets-json", required=True, type=Path)
     check_sizes_parser.add_argument("--pattern", action="append")
@@ -3267,10 +4453,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
-        _run(args)
+        status = _run(args)
     except ReleaseError as error:
         parser.error(str(error))
-    return 0
+    return 0 if status is None else status
 
 
 if __name__ == "__main__":

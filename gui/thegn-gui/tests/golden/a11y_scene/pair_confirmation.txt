@@ -1,0 +1,4 @@
+window "thegn"
+  dialog "Pair with this daemon?" [modal] -- "http://203.0.113.7:8080. plaintext http: the token and your keystrokes cross the network unencrypted. unusual port 8080 Your keystrokes will go to this server. Only continue if you started this pairing."
+    button "Cancel, default answer" [focused, default] (actionable)
+    button "Pair with this daemon" (actionable)

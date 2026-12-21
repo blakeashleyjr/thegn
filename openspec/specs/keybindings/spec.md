@@ -5,7 +5,8 @@
 Every thegn action is reachable through a rebindable keymap registry that
 supports modal keymaps, a leader/prefix layer, and chorded sequences. Bindings
 layer from presets through user, profile, and workspace overrides; conflicts are
-detected at load; and pending sequences surface which-key hints.
+detected at load; and pending sequences surface which-key hints. Repo overlays
+are the highest layer but are constrained as untrusted input.
 
 ## Requirements
 
@@ -34,25 +35,57 @@ The keymap SHALL detect binding conflicts when configuration is loaded.
 
 ### Requirement: Bindings layer from presets through workspace overrides
 
-Bindings SHALL layer in order — preset (IDE/vim/emacs) → user `[keybinds]` → per-profile → per-workspace — so that more specific layers win, and a first-launch picker MAY choose a preset that persists.
+Bindings SHALL layer in order — preset (IDE/vim/emacs) → profile → user
+`[keybinds]` → per-workspace → repo-root overlay — so that more specific
+layers win, and a first-launch picker MAY choose a preset that persists. Repo
+overlays MUST NOT bind sensitive actions and MUST use a modifier or leader for
+other actions.
 
 #### Scenario: Per-workspace override wins
 
 - **WHEN** a workspace defines a keybind that differs from the user default
 - **THEN** the workspace binding takes effect in that workspace
 
-#### Scenario: IDE presets map file keys to palette modes
+#### Scenario: Inspection surfaces see the same layers as the host
+
+- **WHEN** the active profile's `[profiles.<name>.keybinds]` rebinds an action
+- **THEN** the hint strip, cheatsheet, `thegn keys list` and `thegn keys validate` show that chord and report the conflicts it creates, applying the layers in the same order as the host keymap
+- **AND** `leader` and `space` are one key in both, so `Ctrl leader` collides with `Ctrl Space`
+
+#### Scenario: Host-only actions show every default chord
+
+- **WHEN** a host-only action declares multiple default chords and has no configured override
+- **THEN** `thegn keys list` and the generated keybindings help page show every default chord
+- **AND** a configured override replaces the defaults with its effective chord
+
+#### Scenario: IDE presets map palette and search shortcuts
 
 - **WHEN** the `vscode` keymap preset is active
 - **THEN** `Ctrl-p` opens the command palette in file-path mode and `Ctrl-Shift-f` opens it in file-contents mode
 
 - **WHEN** the `jetbrains` keymap preset is active
-- **THEN** `Ctrl-Shift-f` opens the command palette in file-contents mode and `Ctrl-e` opens it showing recent files
+- **THEN** `Ctrl-Shift-f` opens Search & Replace and `Ctrl-e` opens the command palette, which shows recent files when available
 
 #### Scenario: Which-key hint for a pending sequence
 
 - **WHEN** a partial sequence has been typed
 - **THEN** the possible continuations are surfaced as which-key hints
+
+### Requirement: A mismatching key is retried as fresh input
+
+When a key does not continue a pending sequence, the keymap MUST retry that
+key as fresh input after abandoning the pending sequence. A valid continuation
+of the pending sequence MUST still take precedence. The fresh input MAY fire a
+binding or begin another sequence; when it has no fresh match, it MUST fall
+through to the focused pane.
+
+#### Scenario: A mismatch invokes a fresh binding or prefix
+
+- **WHEN** a pending sequence receives a key that does not continue it
+- **THEN** the pending sequence is abandoned and the key is matched from the
+  start of the keymap
+- **AND** a fresh binding fires or a fresh prefix becomes pending
+- **AND** the key falls through to the focused pane if it has no fresh match
 
 ### Requirement: The action registry is complete
 
@@ -83,3 +116,17 @@ modifier bits, and match outcomes without changing dispatched or forwarded input
 
 - **WHEN** an input event resolves to an action carrying a custom payload
 - **THEN** the log reports a match without serializing the action payload
+
+### Requirement: Custom action dispatch
+
+Configured `[[actions]]` shell actions SHALL run as detached commands with
+stdin, stdout and stderr disconnected from the terminal UI. They SHALL NOT
+expose pane placement or close-on-exit options.
+
+#### Scenario: A custom shell action runs
+
+- **WHEN** a configured `[[actions]]` shell action is invoked
+- **THEN** the host runs it as a detached command with stdin, stdout and stderr
+  disconnected from the terminal UI
+- **AND** the action configuration does not expose pane placement or
+  close-on-exit options

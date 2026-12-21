@@ -121,6 +121,12 @@ impl Breaker {
                     self.opened_at = now_ms;
                 }
             }
+            BreakerState::Open if self.cooled_down(now_ms) => {
+                // The cooldown has elapsed, so this breaker already reports
+                // `HalfOpen` — a failure now (e.g. a health probe that never
+                // went through `allow`) is a failed probe: restart the clock.
+                self.opened_at = now_ms;
+            }
             BreakerState::Open => {
                 // Already open (a call that slipped through before cooldown, or
                 // a bookkeeping failure) — keep it open, don't reset the clock.
@@ -262,6 +268,22 @@ mod tests {
             b.allow(1_000),
             "cooldown still measured from the original open"
         );
+    }
+
+    #[test]
+    fn failure_after_cooldown_reopens_even_without_allow() {
+        let mut b = breaker();
+        for _ in 0..3 {
+            b.on_failure(0);
+        }
+        // Cooldown elapsed: the breaker reports half-open...
+        assert_eq!(b.state(1_500), BreakerState::HalfOpen);
+        // ...and a failed probe recorded without `allow` (a health check)
+        // must re-open it with a fresh cooldown, like a half-open failure.
+        b.on_failure(1_500);
+        assert_eq!(b.state(1_600), BreakerState::Open);
+        assert!(!b.allow(2_000), "cooldown restarts from 1_500");
+        assert!(b.allow(2_500));
     }
 
     #[test]

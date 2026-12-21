@@ -117,29 +117,40 @@ impl StderrCapture {
     }
 }
 
+/// Render one captured stderr line for the host debug log. Control characters
+/// (C0, DEL, C1: ANSI/OSC escape introducers and the like) are escaped so a
+/// plugin cannot inject terminal sequences into a log viewer, and the byte
+/// budget applies to the rendered text, after lossy decoding and escaping.
 fn framed_stderr_line(bytes: &[u8], truncated: bool) -> String {
-    let content = if truncated {
-        let content_limit = MAX_STDERR_LINE_BYTES - STDERR_TRUNCATION_MARKER.len();
-        let raw_prefix = &bytes[..bytes.len().min(content_limit)];
-        let mut line = String::from_utf8_lossy(raw_prefix).into_owned();
-        if line.len() > content_limit {
-            let boundary = (0..=content_limit)
-                .rev()
-                .find(|&index| line.is_char_boundary(index))
-                .unwrap_or(0);
-            line.truncate(boundary);
+    let marked_limit = MAX_STDERR_LINE_BYTES - STDERR_TRUNCATION_MARKER.len();
+    let mut line = String::with_capacity(MAX_STDERR_LINE_BYTES);
+    let mut marked_cut = None;
+    let mut piece = String::new();
+    for ch in String::from_utf8_lossy(bytes).chars() {
+        piece.clear();
+        if ch.is_control() {
+            piece.extend(ch.escape_default());
+        } else {
+            piece.push(ch);
         }
-        line
-    } else {
-        String::from_utf8_lossy(bytes).into_owned()
-    };
-    if truncated {
-        let mut line = content;
-        line.push_str(STDERR_TRUNCATION_MARKER);
-        line
-    } else {
-        content
+        let end = line.len() + piece.len();
+        if end > marked_limit && marked_cut.is_none() {
+            marked_cut = Some(line.len());
+        }
+        if end > MAX_STDERR_LINE_BYTES {
+            line.truncate(marked_cut.unwrap_or(line.len()));
+            line.push_str(STDERR_TRUNCATION_MARKER);
+            return line;
+        }
+        line.push_str(&piece);
     }
+    if truncated {
+        if let Some(cut) = marked_cut {
+            line.truncate(cut);
+        }
+        line.push_str(STDERR_TRUNCATION_MARKER);
+    }
+    line
 }
 
 pub(super) struct HeldProcess {
@@ -248,6 +259,14 @@ async fn write(
     std::future::pending().await
 }
 
+async fn descendant_refresh_tick(timer: &mut Option<tokio::time::Interval>) {
+    if let Some(timer) = timer {
+        timer.tick().await;
+    } else {
+        std::future::pending::<()>().await;
+    }
+}
+
 async fn running(
     process: &mut Process,
     shared: &Shared,
@@ -263,6 +282,7 @@ async fn running(
     let mut stderr_live = true;
     let mut active: Option<(Vec<u8>, usize, Instant)> = None;
     let mut stdin_closed = false;
+    let mut escapee_refresh = super::super::platform::resident_refresh_timer();
     loop {
         // Register before inspecting the latch/queue to avoid losing a close or
         // first frame between inspecting state and going to sleep.
@@ -306,6 +326,9 @@ async fn running(
             biased;
             _ = &mut wake => {}
             _ = expired => return CloseReason::WriteTimeout,
+            _ = descendant_refresh_tick(&mut escapee_refresh) => {
+                super::super::platform::refresh_descendants(&mut process.leader);
+            }
             ready = process.leader.wait_ready() => {
                 if let Err(error) = ready { process.errors.push(format!("leader observation: {error}")); }
                 return CloseReason::ProcessExit;
@@ -333,7 +356,7 @@ async fn running(
             },
         }
         // Sustained output must not monopolize an executor worker. This is
-        // useful-work yielding; resident idle has no timer.
+        // useful-work yielding; only Linux adds periodic descendant refreshes.
         tokio::task::yield_now().await;
     }
 }
@@ -369,13 +392,25 @@ async fn cleanup(
         true
     } else {
         match process.leader.terminate() {
-            Ok(()) => true,
+            Ok(terminated) => {
+                // The leader was signalled even if its group was not; it must
+                // still be waited for and reaped below.
+                if let Some(error) = terminated.group_error {
+                    process.errors.push(format!("group termination: {error}"));
+                }
+                true
+            }
             Err(error) => {
                 process.errors.push(format!("termination: {error}"));
                 false
             }
         }
     };
+    if !super::super::platform::cleanup_descendants(&mut process.leader, deadline).await {
+        process
+            .errors
+            .push("tracked descendant termination deadline elapsed".into());
+    }
     // Drain already written output after leader exit (without losing the final
     // response), but bound inherited-pipe drainage independently of reaping.
     let drain_until = (Instant::now() + Duration::from_millis(100)).min(deadline);
@@ -448,6 +483,20 @@ async fn cleanup(
         stderr_dropped_lines,
         stderr_truncated_lines,
     }
+}
+
+#[cfg(test)]
+pub(crate) async fn cleanup_for_test(process: &mut Process) -> SessionOutcome {
+    let shared = Shared::new();
+    cleanup(
+        process,
+        &shared,
+        &mut Lines::new(),
+        &mut StderrCapture::new(),
+        &|_| {},
+        CloseReason::Shutdown,
+    )
+    .await
 }
 
 /// Constructed before handing the future to Tokio. Even an abort before first
@@ -651,5 +700,55 @@ mod stderr_tests {
         assert_eq!(capture.lines, 2);
         assert_eq!(capture.truncated_lines, 1);
         assert_eq!(capture.partial, b"");
+    }
+
+    #[test]
+    fn control_characters_are_escaped_before_logging() {
+        let rendered = framed_stderr_line(
+            b"red\x1b[31m\x1b]0;title\x07 tab\tcr\r del\x7f c1\xc2\x9b",
+            false,
+        );
+        assert!(
+            !rendered.chars().any(char::is_control),
+            "rendered line keeps raw control characters: {rendered:?}"
+        );
+        assert_eq!(
+            rendered,
+            "red\\u{1b}[31m\\u{1b}]0;title\\u{7} tab\\tcr\\r del\\u{7f} c1\\u{9b}"
+        );
+    }
+
+    #[test]
+    fn invalid_utf8_line_is_bounded_after_lossy_decoding() {
+        let mut capture = StderrCapture::new();
+        capture.feed(&vec![0xff; MAX_STDERR_LINE_BYTES]);
+        assert!(!capture.truncating);
+        let rendered = framed_stderr_line(&capture.partial, capture.truncating);
+        assert!(
+            rendered.len() <= MAX_STDERR_LINE_BYTES,
+            "rendered {} bytes",
+            rendered.len()
+        );
+        assert!(rendered.ends_with("...[truncated]"));
+    }
+
+    #[test]
+    fn escaped_controls_count_against_the_line_budget() {
+        let rendered = framed_stderr_line(&vec![0x1b; MAX_STDERR_LINE_BYTES], false);
+        assert!(rendered.len() <= MAX_STDERR_LINE_BYTES);
+        assert!(rendered.ends_with("...[truncated]"));
+        let body = rendered.trim_end_matches("...[truncated]");
+        assert!(
+            body.split("\\u{1b}").all(str::is_empty),
+            "split escape: {body:?}"
+        );
+    }
+
+    #[test]
+    fn short_valid_line_is_rendered_unchanged() {
+        assert_eq!(
+            framed_stderr_line("plain ünïcode".as_bytes(), false),
+            "plain ünïcode"
+        );
     }
 }

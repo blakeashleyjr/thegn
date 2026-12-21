@@ -12,6 +12,51 @@ remote sessions warm across disconnects.
 
 ## Requirements
 
+### Requirement: Voice worker startup failures reach the parent as failures
+
+The native voice worker SHALL emit a bounded `Failed` protocol event when its
+startup request is missing, malformed, or disables voice. Startup diagnostics
+SHALL NOT include request values, which may contain credentials. The parent
+SHALL surface the failure reason through its existing voice session failure
+path rather than reporting that the worker exited without a final transcript.
+
+#### Scenario: The voice worker receives an invalid startup request
+
+- **WHEN** the worker cannot decode its request or the request disables voice
+- **THEN** it emits a credential-free `Failed` event and the parent reports the
+  failure through the voice session status
+
+### Requirement: Zone assignment picker reports every omitted zone
+
+The zone assignment picker SHALL show the true number of zones omitted by its
+visible row cap, including zones beyond any hydration display limit. The count
+SHALL include only eligible zones after excluding the reserved `-` name used
+to unassign a workspace.
+
+#### Scenario: The zone catalog contains more than sixty-four zones
+
+- **WHEN** the picker displays its capped zone list
+- **THEN** the `+N more` row counts every zone that is not displayed
+
+### Requirement: HTTP session IDs stay within one URL path segment
+
+The typed HTTP control client SHALL percent-encode a session ID as one path
+segment for session-scoped requests. It SHALL refuse an empty ID and the exact
+dot-segment IDs `.` and `..` locally, because HTTP stacks may normalize those
+segments even when percent-encoded.
+
+#### Scenario: A session ID contains path or query delimiters
+
+- **WHEN** a session-scoped HTTP request uses an ID containing `/`, `?`, `#`,
+  or `%`
+- **THEN** the client sends that ID as one encoded path segment and preserves
+  the verb's intended endpoint
+
+#### Scenario: A session ID is empty or an exact dot segment
+
+- **WHEN** a session-scoped HTTP request uses an empty ID, `.` or `..`
+- **THEN** the client refuses locally without sending a request
+
 ### Requirement: Client-side surface placement is explicit and pure
 
 The client configuration SHALL declare an optional `host_label` string,
@@ -89,6 +134,25 @@ or absolute filesystem paths.
 - **THEN** the reply preserves its internal-error status and code while hiding
   those details and gives a recovery step available to the caller
 
+#### Scenario: Agent launch resolution fails internally
+
+- **WHEN** an agent launch cannot open or resolve its state database, or its
+  blocking resolution worker fails
+- **THEN** HTTP and gRPC return the internal-error status and code with a
+  recovery hint, without exposing database paths or the underlying error chain
+
+#### Scenario: A configured tool name is used as an agent
+
+- **WHEN** an agent launch names a configured `[[tools]]` entry
+- **THEN** the daemon returns a typed bad-request error explaining that the
+  name is a tool and does not report an internal failure
+
+#### Scenario: A control request fails internally
+
+- **WHEN** an HTTP or gRPC control request returns an internal error
+- **THEN** the daemon logs the cause with a request ID and includes that ID in
+  the response so the caller can show it to the user
+
 ### Requirement: Expired daemon registry rows are swept in bounded batches
 
 Daemon startup SHALL purge up to 256 rows per state-scope alias whose heartbeat
@@ -125,6 +189,13 @@ Daemon routing SHALL be the default for local center-tree panes (`[daemon] enabl
 
 - **WHEN** the user closes a daemon-backed pane or its tab in the compositor
 - **THEN** the daemon session and its child process are killed, and no relay lease is opened
+
+#### Scenario: Cold restore cleans up pruned daemon sessions only after acceptance
+
+- **WHEN** a cold workspace restore prunes a daemon-backed group and the host accepts the prepared result
+- **THEN** the pruned group's daemon sessions are stopped after the workspace layout is installed
+- **WHEN** the host discards the prepared result because another workspace was selected or the target is already open
+- **THEN** the pruned group's daemon sessions remain running
 
 #### Scenario: Quit detaches center-tree panes
 
@@ -167,6 +238,11 @@ When an initial reattach fails because the session is gone (expired, reaped, or 
 - **WHEN** a pane delta arrives from the daemon with no chrome/geometry change
 - **THEN** the render plan resolves to `Panes` and does not recompose chrome
 
+#### Scenario: A lagging attach still receives the session exit
+
+- **WHEN** a session exits while an attached client's frame channel is full because the client has fallen behind
+- **THEN** the daemon preserves the terminal `SessionExit` frame until the client drains room for it, regardless of how long the client remains paused, before closing that client's stream, so the client can tell an exit from a lost connection
+
 #### Scenario: Expired session degrades gracefully
 
 - **WHEN** the compositor reattaches a persisted daemon session that no longer exists
@@ -177,13 +253,28 @@ When an initial reattach fails because the session is gone (expired, reaped, or 
 - **WHEN** session state is persisted while daemon-backed panes are running
 - **THEN** their cwd, foreground command, and scrollback tail are captured just like in-process panes
 
+#### Scenario: Foreground argv capture is bounded and best effort
+
+- **WHEN** a foreground command is captured from Linux `/proc/<pid>/cmdline`
+- **THEN** interior empty argv entries are retained, trailing empty entries may
+  be trimmed with NUL padding, and shell replay through `PaneCmd::display` may
+  still lose empty entries because it joins argv without shell quoting
+
+On macOS, capture SHALL return only complete NUL-terminated strings and no more
+than `argc`; an unterminated final fragment is ignored. Empty `argv[0]` remains
+ambiguous with the kernel's padding after the executable path and is not
+reliably captured.
+
 ### Requirement: Attach streams begin with a protocol greeting
 
 A WebSocket attach stream SHALL expose a `Hello` frame as its first
 client-visible frame. The client MUST validate its protocol version before
-accepting pane frames, and the attach pump MUST NOT publish a snapshot or delta
-ahead of the greeting. After `Hello`, a warm attach SHALL provide its initial
-`PaneSnapshot` before live `PaneDelta` frames.
+accepting pane frames. The `Hello` scope list MUST be an array of strings;
+unknown scope names MUST be ignored so a newer server can greet an older client
+without making the stream undecodable. A malformed scope list MUST be rejected.
+The attach pump MUST NOT publish a snapshot or delta ahead of the greeting.
+After `Hello`, a warm attach SHALL provide its initial `PaneSnapshot` before
+live `PaneDelta` frames.
 
 #### Scenario: Greeting precedes an immediately available snapshot
 
@@ -191,6 +282,33 @@ ahead of the greeting. After `Hello`, a warm attach SHALL provide its initial
   client finishes validating `Hello`
 - **THEN** the client-visible stream still yields `Hello` first, followed by
   the snapshot
+
+### Requirement: Receiving binary event frames are bounded
+
+The receiving binary event decoder SHALL reject any frame whose payload
+exceeds 1 MiB. A truncated, malformed, or oversized binary event message
+SHALL fail that stream without panicking or attempting to resynchronize at an
+attacker-chosen byte offset. This contract applies to binary event messages
+received by control clients, not to HTTP request bodies. HTTP endpoints enforce
+their separate body-size limit.
+
+#### Scenario: Oversized binary event message is rejected
+
+- **WHEN** a control client receives a binary event message declaring a
+  payload larger than 1 MiB
+- **THEN** the receiving decoder returns a typed protocol error and the
+  stream is discarded
+
+#### Scenario: Nonempty truncated binary event message is rejected
+
+- **WHEN** a complete-message decoder receives a nonempty binary message with
+  fewer bytes than the frame header or declared payload requires
+- **THEN** it returns a typed truncated-frame error
+
+#### Scenario: Empty binary event message is rejected
+
+- **WHEN** a complete-message decoder receives an empty binary message
+- **THEN** it returns the typed empty-message error
 
 ### Requirement: Control API drives a running instance
 
@@ -239,19 +357,107 @@ remain discoverable through the catalog or generated schemas.
 
 `thegn serve` SHALL advertise a pairing URL that desktop, web, or mobile thin clients use to pair and attach over the control API, where each pairing issues a scoped token stored hashed in the `pairings` table, and the pairing/approval prompt MUST render as a chrome overlay (resolving to a `Full` frame) without adding any polling timeout to the event loop.
 
-#### Scenario: Thin client pairs and attaches
+`thegn doctor` SHALL include host-neutral headless posture findings for
+Sprites environments with omitted `model_credentials`, live approved
+admin-scoped remote pairings, and a configured non-loopback `[serve].bind`.
+The pairing check SHALL ignore codes, pending, revoked, and expired rows.
+Its human-readable and JSON reports SHALL include affected environment names,
+pairing labels, and bind addresses. Missing or uninspectable credential files
+and unavailable pairing data SHALL remain unknown and make the overall posture
+incomplete unless a known finding already determines the result. An absent
+state database SHALL report an empty pairing set.
+
+#### Scenario: Headless Sprites credentials are implicit
+
+- **WHEN** doctor inspects a Sprites provider env whose `model_credentials` was
+  omitted
+- **THEN** the posture report names that env
+
+#### Scenario: Remote admin pairing remains live
+
+- **WHEN** doctor inspects an approved, unrevoked, unexpired admin-scoped token
+- **THEN** the posture report flags its label without exposing its token hash
+
+#### Scenario: TCP listener is exposed beyond loopback
+
+- **WHEN** the configured TCP bind address is not loopback
+- **THEN** the posture report shows the bind address as a finding
+
+#### Scenario: Ordinary pairing code redeems and attaches
 
 - **WHEN** a thin client redeems a valid, unexpired pairing URL
 - **THEN** it receives a scoped token and attaches to the session over the control API
+
+Phone pairing codes SHALL be redeemed only when the caller has an authenticated
+Iroh endpoint identity. A successful phone redemption SHALL copy the code's
+device kind and policy to its token, bind that token to the redeeming endpoint,
+and leave the token pending approval regardless of `[serve] require_approval`.
+TCP and Unix submissions SHALL be refused with HTTP 401 and SHALL leave the
+phone code unredeemed. A successful phone redemption returns the existing
+`/v1/pair` response fields with `approved: false`, `device_kind`, and a
+`device_policy` summary containing the inherited `capability_ids` and
+`worktree_count`. The listener SHALL publish the `PairingState::Requested`
+frame. Ordinary pairing codes retain their configured approval behavior on
+each listener and do not require an Iroh identity; their replies omit the
+device-specific fields.
+
+#### Scenario: Phone code without an authenticated peer remains usable
+
+- **WHEN** a phone pairing code is redeemed without an authenticated Iroh endpoint identity
+- **THEN** redemption is refused and the code remains usable
+
+#### Scenario: Phone code redeemed by an authenticated peer waits for approval
+
+- **WHEN** a phone pairing code is redeemed by an authenticated Iroh endpoint
+- **THEN** the resulting token carries the stored device policy, is bound to that endpoint, and remains pending approval
 
 #### Scenario: Revoked pairing is refused
 
 - **WHEN** a client attempts to pair with a revoked or expired pairing token
 - **THEN** the attach is refused and no session access is granted
 
+An authenticated stream remains authorized only while its pairing is approved,
+unrevoked, and unexpired. The server SHALL recheck expiry while streams are
+idle and refuse attach input immediately after revocation. WebSocket streams
+close with the policy close code; SSE terminates its response body; gRPC Attach
+and Events terminate with `PERMISSION_DENIED`.
+
+#### Scenario: Revocation closes established streams
+
+- **WHEN** an operator revokes a pairing with an event or attach stream open
+- **THEN** the WebSocket event and attach streams close with a policy code
+  within five seconds, SSE streams terminate, gRPC Attach and Events terminate
+  with `PERMISSION_DENIED`, and attach input is refused
+
+#### Scenario: Pairing expires during a stream
+
+- **WHEN** a pairing expires while a stream is open
+- **THEN** the stream terminates using its transport's authorization behavior
+  within five seconds
+
+#### Scenario: A redeemer cannot claim a host-reserved label
+
+- **WHEN** a client redeems a pairing code with a device label the host
+  reserves for credentials it mints itself (`lead`, `lead:…`,
+  `route-to-host:…`), or with a label over 128 bytes or carrying a control
+  character
+- **THEN** the redeem is refused as a bad request before the code is
+  consumed, and the rejected redemption mints no token
+
+#### Scenario: Approving or revoking an unmatched pairing is refused
+
+- **WHEN** `POST /v1/pairings/{id}/approve` names a pairing that does not exist, or one that is not a live parked token (already approved, revoked, expired, or a pairing code), or `DELETE /v1/pairings/{id}` names a missing or already-revoked pairing
+- **THEN** the control API answers 404 for a missing id and 409 for an existing one in the wrong state, stamps nothing, and publishes no pairing lifecycle frame
+
 ### Requirement: Persistent relay keeps remote sessions alive across disconnect
 
 When the last client detaches, the daemon SHALL open a lease (recorded in `session_leases`) that keeps the PTY and emulator state warm instead of tearing it down; a client reconnecting within the lease MUST resume the same session state. The default lease policy SHALL be never-reap (`lease_grace_secs = 0` means an infinite lease), so a detached session lives until explicitly killed or the machine restarts; a non-zero `lease_grace_secs` restores the grace-period behavior where expiry reaps the PTY. All lease bookkeeping happens off-loop and MUST NOT add a polling timeout to the event loop.
+
+A daemon started in server mode SHALL remain available without attached clients,
+must not idle-exit, and SHALL NOT run relay lease expiry. Its persisted lease
+rows SHALL be untimed even when `lease_grace_secs` is non-zero. Provider
+reapers and measurement scans SHALL continue on the daemon process without
+requiring UI hydration; in-process mode retains compositor-owned scheduling.
 
 #### Scenario: Reconnect resumes warm
 
@@ -263,20 +469,30 @@ When the last client detaches, the daemon SHALL open a lease (recorded in `sessi
 - **WHEN** all clients detach from a session under the default configuration
 - **THEN** the session stays warm indefinitely and is listed by `thegn session list` until explicitly killed or reattached
 
-#### Scenario: Configured lease expiry reaps the session
+#### Scenario: Configured local lease expiry reaps the session
 
-- **WHEN** `lease_grace_secs` is set to a non-zero value and no client reconnects before it elapses
+- **WHEN** a local pane daemon has non-zero `lease_grace_secs` and no client reconnects before it elapses
 - **THEN** the daemon reaps the PTY and releases the lease
 
-#### Scenario: Reconnect within the grace period resumes warm
+#### Scenario: Server mode ignores configured relay grace
 
-- **WHEN** `lease_grace_secs` is non-zero and a remote client reconnects before its session lease expires
+- **WHEN** `lease_grace_secs` is non-zero and a server session detaches
+- **THEN** its persisted lease has no expiry and the server keeps the session warm
+
+#### Scenario: Local reconnect within the grace period resumes warm
+
+- **WHEN** a local pane daemon has non-zero `lease_grace_secs` and a client reconnects before the session lease expires
 - **THEN** it resumes the same warm emulator state without restarting the process
 
-#### Scenario: Lease expiry reaps the session
+#### Scenario: Local lease expiry reaps the session
 
-- **WHEN** `lease_grace_secs` is non-zero and no client reconnects before the lease expires
+- **WHEN** a local pane daemon has non-zero `lease_grace_secs` and no client reconnects before the lease expires
 - **THEN** the daemon reaps the PTY and releases the lease
+
+#### Scenario: Empty server remains available and schedules headless maintenance
+
+- **WHEN** a server has no attached clients and no panes
+- **THEN** it remains available and continues provider reaping, measurement, and due-reminder evaluation
 
 ### Requirement: Paired read-mostly clients can monitor and lightly control an instance
 
@@ -349,15 +565,28 @@ explicit environment selection. A successful create or dispatch MUST leave
 the selected environment pinned to the worktree.
 
 MCP SHALL expose `git.stage` and `git.commit` with the same `git` scope and
-control-route authorization used by the control socket. It SHALL expose
-`calendar.ingest` under `write` scope, with a required account id and an array
-of calendar event objects. The MCP schema and router MUST reject malformed
-argument shapes before forwarding them to the daemon.
+control-route authorization used by the control socket. The MCP schema and
+router MUST reject malformed argument shapes before forwarding them to the
+daemon.
 
 MCP SHALL leave `sessions.detach` and `merge.clear` unexposed while their
 capabilities remain cataloged: MCP does not own a session client id to detach,
 and clearing a repository's entire merge queue is an operator recovery action.
 Each retained gap MUST have a one-line reason in the surface-gap ratchet.
+
+HTTP and gRPC `merge.clear` SHALL resolve its target to a registered local
+worktree before invoking host Git or changing queue rows. An exact registered
+remote worktree identifier MUST be refused because it is opaque to host Git,
+including when the identifier happens to name a local checkout. An
+unregistered target MUST return the control plane's not-found outcome and leave
+all merge queue rows unchanged.
+
+#### Scenario: Merge clear refuses remote and unregistered targets
+
+- **WHEN** an HTTP or gRPC client requests `merge.clear` for an exact remote
+  worktree identifier or an unregistered target
+- **THEN** the control plane returns not found and does not invoke local Git or
+  alter any merge queue row
 
 #### Scenario: A scope-excluded tool is refused
 
@@ -371,13 +600,6 @@ Each retained gap MUST have a one-line reason in the surface-gap ratchet.
 - **WHEN** an MCP client calls `git.stage` or `git.commit` with `--scopes git`
 - **THEN** the request uses the matching control route and is authorized by the
   control socket's Git scope check
-
-#### Scenario: Calendar ingestion uses the write control grant
-
-- **WHEN** an MCP client calls `calendar.ingest` with a valid account and event
-  array under `--scopes write`
-- **THEN** the request uses the matching control route and is authorized by the
-  control socket's write scope check
 
 #### Scenario: Malformed arguments are rejected before the daemon is called
 
@@ -415,6 +637,33 @@ Each retained gap MUST have a one-line reason in the surface-gap ratchet.
   the daemon inventory or the read-only DB cache with its source label
 - **AND** a write-scoped tool is refused
 
+#### Scenario: Read-only state cannot safely join a residual WAL
+
+- **WHEN** a read-scope MCP state lookup encounters a non-empty WAL without
+  its shared-memory index in a read-only sandbox
+- **THEN** MCP returns a valid JSON-RPC error that identifies the sandbox
+  restriction without exposing the database path
+- **AND** the message directs the caller to retry through the allowed host or
+  daemon path
+
+#### Scenario: A sandbox cannot reach the notification endpoint
+
+- **WHEN** a notification write cannot reach the daemon control endpoint from
+  a sandbox
+- **THEN** MCP returns a valid JSON-RPC unavailable error that identifies the
+  sandbox restriction and directs the caller to retry through the allowed
+  host path or start the daemon
+- **AND** the error does not expose the private endpoint address
+- **AND** authorization and storage failures retain their own error messages
+
+#### Scenario: CLI notification transport fails in a sandbox
+
+- **WHEN** `thegn notify push` cannot reach its daemon notification endpoint
+  from a sandbox
+- **THEN** the CLI identifies the sandbox restriction and directs the caller
+  to retry through the allowed host path or start the daemon
+- **AND** authorization and storage failures retain their own diagnostics
+
 ### Requirement: The catalog is callable generically
 
 `thegn api list` SHALL print the capability catalog (id, surfaces, required scope); `thegn api schema` SHALL emit the control wire schema; `thegn api call <cap>` SHALL resolve the capability's HTTP route from the route table and perform it over the control socket with JSON parameters and output — with no per-verb client code, so a newly routed verb is immediately callable.
@@ -423,6 +672,15 @@ Each retained gap MUST have a one-line reason in the surface-gap ratchet.
 
 - **WHEN** a verb gains a route in the `ROUTES` table
 - **THEN** `thegn api call <its id>` performs it without any `thegn api` code change
+
+Generic JSON parameters SHALL fill path placeholders from strings, numbers, or
+booleans; null, array, and object path values SHALL be rejected. Remaining
+parameters SHALL be percent-encoded query values on `GET` and `DELETE` calls,
+and declared query parameters SHALL be encoded on every method. Recognized
+query fields with JSON `null` SHALL be omitted where the route treats them as
+absent; unsupported fields on strict query routes SHALL be retained for handler
+validation, including when their value is null. Other `POST` parameters SHALL
+remain in the JSON body.
 
 ### Requirement: The control wire schema is pinned
 
@@ -451,6 +709,13 @@ by catalog surface declarations rather than excuses.
   `POST /v1/merge/add`, and an under-scoped call is rejected with
   `PermissionDenied` before any action
 
+#### Scenario: Split resolves and inherits the same live target on every transport
+
+- **WHEN** a client splits a missing or exited session over HTTP or gRPC
+- **THEN** the request returns `NotFound` and does not open a session; when
+  the target is live, the sibling inherits its worktree, cwd and geometry for
+  every field the request leaves unset
+
 #### Scenario: An unimplemented intended gRPC method is visible debt
 
 - **WHEN** an intended catalog capability has no gRPC method
@@ -462,14 +727,23 @@ The control API SHALL expose `POST /v1/daemon/shutdown` (capability
 `daemon.shutdown`, admin scope) performing a graceful daemon shutdown, and
 `thegn daemon stop` SHALL drive it over the control socket, degrading with a
 clear message when no daemon is running. Local owner-protected unix-socket
-requests reach it through listener-level implicit admin (`[serve]
-local_admin`); v1 does not independently verify Unix peer credentials. TCP
-callers MUST present an admin-scoped token.
+requests reach it through implicit admin (`[serve] local_admin`) only when the
+listener's verified Unix peer effective UID matches the daemon's effective UID.
+TCP callers MUST present an admin-scoped token.
 
 #### Scenario: An operator stops the daemon from the CLI
 
 - **WHEN** `thegn daemon stop` runs against a live daemon
 - **THEN** the daemon shuts down gracefully and the command reports it
+
+#### Scenario: A signal stops the daemon while event streams are open
+
+- **WHEN** the daemon receives SIGTERM or SIGINT while SSE or gRPC Events
+  streams are open
+- **THEN** those streams terminate so graceful serving can finish and daemon
+  teardown stops all owned sessions
+- **AND** the daemon proceeds to session teardown after a bounded connection
+  drain even if a peer stops reading before the stream can observe cancellation
 
 #### Scenario: An operator stops a daemon while an upgrade is waiting on its schema lease
 
@@ -504,6 +778,20 @@ unauthenticated-route list grows to exactly `/health`, `/pair`, `/v1/pair`.
 - **THEN** the redeem is refused with a clear message and no pairing state
   changes
 
+#### Scenario: A redeemer cannot choose a host-reserved label
+
+- **WHEN** `POST /v1/pair` asks for a Lead label (`lead`, `lead:…`) or a
+  `route-to-host:` label
+- **THEN** the redeem is refused like a bad code, the code is not consumed,
+  and no token carrying that label is minted
+
+#### Scenario: Previously redeemed host-reserved labels lose authority
+
+- **WHEN** an approved token redeemed from a pairing code carries a Lead or
+  `route-to-host:` label
+- **THEN** authentication refuses it, while a host-minted token with that
+  label remains valid
+
 ### Requirement: Browser-hosted clients are ordinary paired thin clients
 
 A web client SHALL authenticate exactly like every thin client — redeem a
@@ -518,6 +806,18 @@ a wildcard origin MUST be rejected at config validation.
   a `/v1` request
 - **THEN** the response carries no CORS allowance and the browser blocks the
   call, while non-browser clients are unaffected
+
+#### Scenario: The bearer scheme is matched case-insensitively
+
+- **WHEN** a client sends `authorization: bearer <token>` (any letter case of
+  the scheme) over HTTP or gRPC
+- **THEN** the token is verified exactly as for `Authorization: Bearer <token>`
+
+#### Scenario: gRPC applies Lead listener confinement and expiry refresh
+
+- **WHEN** a caller authenticates with a bearer token over gRPC
+- **THEN** the listener's Lead confinement is applied and an active Lead token
+  slides its expiry using the configured Lead token TTL, as over HTTP
 
 #### Scenario: An allowed origin drives the API with its token
 
@@ -569,6 +869,22 @@ when no tracing subscriber is installed.
 - **WHEN** a client whose token lacks `write` calls `sessions.input`
 - **THEN** the call is rejected and one audit record is captured with outcome
   `no_scope`, containing no secret material
+
+#### Scenario: A body-addressed mutation names its resource on every transport
+
+- **WHEN** a client calls `sessions.record` or `dispatches.set_status` over
+  HTTP or gRPC, or calls `worktrees.create` with a repo, `folders.assign` with
+  a worktree, `zones.assign` with a repo, or `tools.run` with a worktree over
+  HTTP
+- **THEN** the audit record's resource is the session id, dispatch id,
+  worktree or repository the request acts on, not empty
+
+#### Scenario: Agent-hook notifications carry their worktree in audit
+
+- **WHEN** a client pushes a notification with source
+  `agent-hook:<agent>@<worktree>` over HTTP
+- **THEN** the audit record's resource is the worktree; an ordinary push with
+  no agent-hook source keeps an empty resource
 
 ### Requirement: Sessions record server-side as asciicast
 
@@ -630,6 +946,12 @@ The compositor SHALL surface the persistent lifecycle: a statusbar chip MUST ind
 
 - **WHEN** the user invokes "Quit and kill sessions"
 - **THEN** all daemon-backed sessions belonging to the UI session are killed best-effort and the compositor exits
+
+#### Scenario: A different quit kind gets its own confirmation
+
+- **WHEN** quit confirmation is enabled, a detach confirmation is open, and the confirmation
+  handler receives a quit-and-kill request
+- **THEN** the kill confirmation is shown before any sessions are killed
 
 #### Scenario: Exit reports kept sessions
 
@@ -697,7 +1019,10 @@ SHALL remain projections of that same taxonomy.
 `thegn events tail` SHALL stream the observer feed with kind and session
 filters, use the CLI's standard emitter for human or NDJSON output, and fail
 clearly when no daemon is reachable. It MUST wait on stream readiness rather
-than poll.
+than poll. Human frame strings MUST neutralize terminal controls and bidi or
+invisible formatting characters, including opaque activity and notice payloads.
+NDJSON MUST escape terminal-sensitive characters while decoding to the same
+frame values received from the daemon.
 
 #### Scenario: Tail activity as NDJSON
 
@@ -720,6 +1045,32 @@ fired. An idle wait MUST NOT fire on a just-spawned session that has never been
 busy, an output-match wait MUST consider retained scrollback at registration
 time, and no state transition may be lost between a waiter's registration and
 its first level probe.
+
+The gRPC `Wait` method SHALL treat an empty `condition_kind` as `exited` and
+reject any other unrecognized value with `INVALID_ARGUMENT`. The gRPC `Split`
+method SHALL accept only `right` or `down` for `dir` (empty means `right`),
+require a live target session, and inherit the target's worktree, cwd, rows,
+and columns when the request leaves those fields empty or zero.
+
+#### Scenario: gRPC wait defaults and rejects unknown kinds
+
+- **WHEN** a caller sends an empty `condition_kind` to gRPC `Wait`
+- **THEN** the request waits for `exited`, while an unrecognized kind returns
+  `INVALID_ARGUMENT`
+
+#### Scenario: gRPC split validates and inherits its live target
+
+- **WHEN** a caller splits a live session with an empty direction, cwd, and
+  zero rows and columns
+- **THEN** the split uses `right` and inherits the target's worktree, cwd, and
+  geometry, while an invalid direction or non-live target is rejected
+
+#### Scenario: A split stays in a remote worktree
+
+- **WHEN** a caller splits a session whose worktree resolves to an SSH or
+  provider placement
+- **THEN** the sibling shell uses that placement's remote transport and
+  workdir instead of opening a shell on the daemon host
 
 #### Scenario: Waiting for a worker to finish
 
@@ -760,6 +1111,41 @@ receive the exit code the tombstone holds.
 - **THEN** the wait resolves with the session's exit code, whichever condition
   was being waited on
 
+### Requirement: The status modal shows only live sessions and preserves probe age
+
+The daemon status modal SHALL omit exited-session tombstones from its session
+table and live, attached, and warm counts. When a cached session roster is at
+least 15 seconds old, its summary SHALL be amber and include its age even when
+the roster has no live rows. Attached-client totals SHALL display the full sum
+of the roster's individual counts without 32-bit overflow. Non-zero lease-grace
+and idle-exit policies below one minute SHALL display seconds rather than `0m`.
+
+#### Scenario: A stale roster containing only tombstones has no session table
+
+- **WHEN** the modal reopens with a cached roster containing only exited
+  sessions and its probe is still pending after 15 seconds
+- **THEN** the sessions summary says `none · as of N ago` in amber and no
+  session table is shown
+
+#### Scenario: Large attachment totals remain accurate
+
+- **WHEN** two live sessions each report `u32::MAX` attached clients
+- **THEN** the modal displays their combined total without wrapping
+
+#### Scenario: Sub-minute daemon policies remain visible
+
+- **WHEN** lease grace and idle exit are configured to distinct non-zero
+  durations below one minute
+- **THEN** both policy cells show their respective duration in seconds
+
+#### Scenario: A lagged waiter recovers a still-current state or a death
+
+- **WHEN** a waiter's event-feed receiver lags and the skipped frames include
+  its session's exit or an awaited activity transition
+- **THEN** the waiter re-checks the session before receiving again and
+  resolves with the tombstone's exit code, or with the awaited state when the
+  actor's current state still satisfies that wait
+
 ### Requirement: Issue and dispatch orchestration are catalog capabilities
 
 thegn SHALL expose orchestration operations as capability-catalog rows
@@ -779,11 +1165,22 @@ operations are plain tracker, git, and roster reads/writes).
 - **THEN** both return machine-readable rows from the tracker router and the
   durable roster, without spawning anything
 
+Issue branch hints MUST pass local branch-creation name validation. Invalid
+hints, including `HEAD`, MUST fall back to the slugified issue number. If that
+fallback is also unusable, the operation MUST refuse before creating a branch.
+
 #### Scenario: Creating a worktree from an issue
 
 - **WHEN** a caller with git scope creates a worktree naming an issue id
 - **THEN** the branch derives from the tracker's branch hint (with the naming
   fallback), the worktree is registered, and the issue is linked to it
+
+#### Scenario: An unusable issue branch hint
+
+- **WHEN** a tracker returns a branch hint that cannot be created as a local
+  branch, including the reserved name `HEAD`
+- **THEN** the slugified issue number is used when it is a valid branch name,
+  and the operation is refused when no usable seed exists
 
 #### Scenario: A write without write scope is refused
 
@@ -818,16 +1215,26 @@ request and authenticated caller identity for the lifetime of its in-memory laun
 registry. A repeated id with an identical request and caller MAY replay the original
 session; reuse with any changed request field or caller SHALL be refused. The
 registry SHALL retain only a digest of the request, not its prompt or environment
-contents. After the dispatch row has published a session id, a retry after daemon
-restart SHALL resolve through that row's current run generation, stage issuer,
-worktree, and session id, and SHALL refuse to spawn another session when the
-published identity cannot be verified. This recovery does not cover a daemon crash
-between process creation and dispatch-row publication.
+contents. When its bounded registry has no slot for a new launch, the daemon SHALL
+refuse admission without evicting an unexpired replay record. An automatic stage
+advance SHALL reserve registry capacity before creating its child dispatch row; when
+capacity is unavailable, the parent remains eligible for a later advance retry. After
+the dispatch row has published a session id, a retry after daemon restart SHALL
+resolve through that row's current run generation, stage issuer, worktree, and
+session id, and SHALL refuse to spawn another session when the published identity
+cannot be verified. This recovery does not cover a daemon crash between process
+creation and dispatch-row publication.
 
 #### Scenario: A retry repeats the same stage open
 
 - **WHEN** a stage open is retried with the same launch id, request, and caller
 - **THEN** the daemon replays the original session without opening a second one
+
+#### Scenario: A full launch registry leaves an automatic advance retryable
+
+- **WHEN** the launch registry has no slot for the next stage
+- **THEN** the executor leaves the parent without a reserved child row, and a later
+  retry after capacity becomes available may advance that same parent once
 
 #### Scenario: A launch id is reused for a changed stage open
 
@@ -853,7 +1260,9 @@ either is a startup configuration error). The daemon subscribes to the
 configured command topic; each message is a versioned JSON envelope
 (`v, id, ts, cap, params, mac`) and SHALL be executed only when ALL hold: the
 HMAC over the canonical envelope verifies against `inbox_secret`; `ts` is
-within the freshness window and `id` has not been seen (replay protection);
+within the freshness window and `id` has not been seen (replay protection;
+a still-fresh id MUST NOT be forgotten to make room, so when the bounded
+replay cache is full of fresh ids a new message is refused, failing closed);
 `cap` is in the `allow` list; `required_scope(cap)` is within the configured
 `scopes` ceiling; and the capability is not admin-scoped (admin capabilities
 are refused unconditionally, regardless of config). Execution MUST route
@@ -894,6 +1303,39 @@ topic MUST be truncated to a fixed size cap.
 - **THEN** startup surfaces a configuration error naming the missing key, and
   the inbox does not start
 
+#### Scenario: A secret ref that names nothing is a configuration error
+
+- **WHEN** the inbox is enabled with `inbox_secret = "env:"` or `"file:"` (a
+  ref prefix with an empty or whitespace-only operand)
+- **THEN** `thegn config validate` reports an `inbox_secret` shape error, the
+  same as for a raw token, rather than passing and failing later to resolve
+
+### Requirement: Configured-agent opens retain only their effective native identity
+
+For a fresh headless `agent:` open, the daemon SHALL mint a UUID and pass it to
+the selected harness only when that harness supports assigned session ids.
+Caller-supplied `native_session_id` values MUST NOT become the identity of a
+fresh conversation on such a harness. The retained live-session recipe SHALL
+record the id passed to the launched harness; if an assignable harness receives
+no id, the recipe SHALL leave the native id absent. For harnesses the daemon
+cannot assign an id to, a valid caller-supplied native id remains available to
+the recipe. Backend selection SHALL be applied before identity assignment and
+recipe retention, so the recorded harness and native identity describe the
+backend that actually launches.
+
+#### Scenario: Fresh Claude identity is daemon-assigned
+
+- **WHEN** a fresh headless Claude launch includes a caller-supplied native id
+- **THEN** the daemon supplies a newly minted UUID when entropy is available,
+  and the live recipe records that UUID; if entropy is unavailable, the
+  harness receives no assigned id and the recipe records no native id
+
+#### Scenario: Backend selection controls native identity
+
+- **WHEN** an agent role selects a named backend with a different harness
+- **THEN** the daemon assigns identity according to that selected harness and
+  retains that harness in the live recipe
+
 ### Requirement: A live session forks into a new sibling session
 
 The daemon SHALL fork a live session — capability `sessions.fork`
@@ -912,6 +1354,9 @@ forked PTY SHALL inherit the source's current rows and columns. When `harness`
 is supplied, `session` is a native id from `agent.sessions`; the selected
 harness's `FORK` operation is authoritative. If an `agent` is supplied, its
 configured provider MUST match that harness, otherwise the request is refused.
+When a live configured-agent recipe has no native session id, a live fork MUST
+fail before spawning with an error that identifies the source harness and says
+its native session id is unavailable.
 
 #### Scenario: Fork re-runs the recipe
 
@@ -990,11 +1435,15 @@ intent — a running compositor grafts it as a split beside the source pane, or
 a new tab on request; with no compositor attached the fork simply exists in
 the daemon. A worktree fork SHALL first create a new worktree branched from
 the source session's worktree via the existing worktree-creation path, then
-fork the session with cwd and worktree remapped into it (relative cwd
-preserved); a worktree-creation failure MUST leave the source session and
+fork the session with an absolute cwd inside the source worktree remapped
+into it; a worktree-creation failure MUST leave the source session and
 layout untouched, and a fork failure after worktree creation MUST report the
 surviving worktree rather than deleting it. With the daemon disabled, fork
-MUST degrade with a clear message that it requires the daemon.
+MUST degrade with a clear message that it requires the daemon. The CLI MUST
+refuse a relative `--cwd` before contacting the daemon (the daemon, possibly
+remote, would resolve it against its own working directory), and MUST refuse
+`--fork-worktree` combined with an explicit `--worktree` rather than silently
+dropping one.
 
 #### Scenario: Fork lands beside its source
 
@@ -1003,12 +1452,31 @@ MUST degrade with a clear message that it requires the daemon.
 - **THEN** the forked session is grafted as a sibling split beside the source
   pane
 
+#### Scenario: A failed UI fork is reported
+
+- **WHEN** a UI fork request cannot reach the daemon or the daemon refuses it
+- **THEN** the compositor shows an alert toast with the failure reason
+
 #### Scenario: Fork into a fresh worktree
 
 - **WHEN** the user forks with worktree fork from a session whose cwd is
   `src/api` inside worktree `feat-x`
 - **THEN** a new worktree is branched from `feat-x`, and the fork starts in
   the new worktree's `src/api`
+
+#### Scenario: Relative cwd is refused before daemon contact
+
+- **WHEN** the user runs `thegn session fork s1 --cwd src` or
+  `thegn session fork s1 --fork-worktree --cwd src`
+- **THEN** the command names `--cwd` in its refusal before contacting the
+  daemon, and creates or spawns nothing
+
+#### Scenario: Explicit worktree conflicts with worktree fork
+
+- **WHEN** the user runs
+  `thegn session fork s1 --fork-worktree --worktree /x`
+- **THEN** the command is refused with a message naming the offending option,
+  and nothing is created or spawned
 
 #### Scenario: No daemon, clear answer
 
@@ -1057,11 +1525,17 @@ named pipes SHALL use a protected DACL restricted to the daemon user and SYSTEM,
 and SHALL reject remote clients. Mismatched or unavailable credentials SHALL
 require an otherwise valid scoped token or be rejected; they MUST NOT be
 silently upgraded. When `local_admin = false`, all peers SHALL use ordinary
-token policy regardless of local identity.
+token policy regardless of local identity. Credential selection SHALL precede
+local peer evaluation: HTTP SHALL select a presented bearer or `x-api-key`
+credential, and gRPC SHALL select presented bearer metadata, before considering
+implicit Admin. The private local pairing revoke route SHALL reject any
+presented credential, even when the peer matches the daemon identity. These
+precedence rules apply to ordinary credentials as well as device credentials.
 
 #### Scenario: Same UID succeeds implicitly
 
-- **WHEN** local Admin is enabled and the verified peer/daemon UIDs match
+- **WHEN** local Admin is enabled, no credential is presented, and the verified
+  peer/daemon UIDs match
 - **THEN** the local request receives implicit Admin
 
 #### Scenario: Unknown UID fails closed
@@ -1071,8 +1545,8 @@ token policy regardless of local identity.
 
 #### Scenario: Same Windows SID succeeds implicitly
 
-- **WHEN** local Admin is enabled and the verified named-pipe client SID equals
-  the daemon process user SID
+- **WHEN** local Admin is enabled, no credential is presented, and the verified
+  named-pipe client SID equals the daemon process user SID
 - **THEN** the local request receives implicit Admin
 
 #### Scenario: Unknown or mismatched Windows SID fails closed
@@ -1085,6 +1559,94 @@ token policy regardless of local identity.
 
 - **WHEN** a same-UID peer connects with `local_admin = false`
 - **THEN** it must present the ordinary scoped token
+
+### Requirement: Device credentials are verified and policy-checked over HTTP
+
+After a control token's secret is verified, a row with a device kind SHALL
+carry a parseable stored device policy and its stored bound peer into the
+authorization context. Missing or invalid policy SHALL reject the credential
+as unauthorized, including when the request also has a same-UID Unix peer.
+Device credentials SHALL take precedence over implicit local Admin when
+presented, SHALL never receive implicit local Admin, and SHALL never be Lead-
+confined by their label or listener. `AuthCtx::local_admin()` and ordinary
+token rows SHALL have no device context. At the HTTP authorization gate, the
+required scope SHALL be checked first, followed by the stored device policy.
+A policy refusal SHALL return HTTP 403 with the policy refusal text and emit
+an audit record with outcome `device_policy` before any handler action. A
+missing scope SHALL retain the existing `no_scope` outcome. Device policy
+checks the routed verb and the decoded request shape; PTY input length SHALL
+include the appended Enter byte. The gRPC adapter SHALL refuse every call that
+presents a device credential with `UNAUTHENTICATED` and the text
+`invalid or revoked token`, exactly as for an unknown bearer so gRPC does not
+reveal which bearers are valid device tokens, emitting one audit record with
+outcome `device_policy` before scope is checked, implicit Admin is granted, or
+any handler action runs. Ordinary and Lead tokens are unaffected. Session and
+worktree target restrictions are specified by M-POL-6. `actions.invoke`, which
+authorizes outside the shared gate, SHALL apply the same device policy check
+and refusal, both directly and in the durable idempotency middleware before a
+key is claimed. A device credential SHALL NOT mint a WebSocket ticket (a
+ticket carries no peer to bind). Device `git.*` verbs SHALL be limited to the
+worktrees in the device policy, and the cross-worktree `views.*` and `events`
+feeds SHALL be refused to device credentials.
+
+#### Scenario: Device policy permits an in-scope HTTP verb
+
+- **WHEN** a device bearer has a valid secret, a parseable stored policy, the
+  required scope, and the policy allows the routed verb
+- **THEN** HTTP allows the request and authentication loads the policy and
+  bound peer into the authorization context
+
+#### Scenario: A policy refusal is returned and audited before dispatch
+
+- **WHEN** a scoped device bearer requests a verb that its policy refuses
+- **THEN** HTTP returns 403 with the refusal text, emits one
+  `thegn::control::audit` record with outcome `device_policy`, and does not
+  invoke the handler action
+
+#### Scenario: Scope remains required for policy-allowed verbs
+
+- **WHEN** a device policy allows a verb but its bearer lacks the required
+  scope
+- **THEN** HTTP rejects the request with the existing `no_scope` audit
+  outcome before checking device policy
+
+#### Scenario: The default phone policy allows identity and session listing
+
+- **WHEN** a phone bearer with read scope requests `me` or `sessions.list`
+- **THEN** HTTP allows both requests under the default phone policy
+
+#### Scenario: The default phone policy refuses session opening, killing and pairing
+
+- **WHEN** a phone bearer with admin scope requests `sessions.open`,
+  `sessions.kill`, or pairing issuance
+- **THEN** HTTP refuses each request under device policy and dispatches no
+  handler action
+
+#### Scenario: Device input limits include Enter
+
+- **WHEN** a phone sends decoded PTY input whose size equals the stored cap
+  after Enter is appended
+- **THEN** HTTP allows the request, while input one byte above the cap is
+  refused before dispatch
+
+#### Scenario: Device policy is missing or corrupt
+
+- **WHEN** a device bearer has no policy or its policy cannot be parsed
+- **THEN** HTTP authentication returns the existing unauthorized response,
+  even for a same-UID Unix peer
+
+#### Scenario: Device credentials are presented on a local or gRPC transport
+
+- **WHEN** a device bearer is presented with a matching local peer or to gRPC
+- **THEN** the bearer is evaluated as a credential, never as implicit Admin,
+  and gRPC refuses it with `UNAUTHENTICATED` and a `device_policy` audit
+  record before granting scope
+
+#### Scenario: Tokenless same-UID local access remains available
+
+- **WHEN** a same-UID Unix peer sends no bearer credential
+- **THEN** existing implicit local Admin and local-only management behavior
+  remain available
 
 ### Requirement: Local Admin requires secure socket ownership and modes
 
@@ -1262,6 +1824,42 @@ transport and existing SSH/dumbpipe host behavior.
 - **THEN** connection fails with a direct-connect error; the client does not
   query an address lookup service or fall back to a relay
 
+### Requirement: Direct Iroh control connections multiplex bounded streams
+
+The direct Iroh control listener SHALL accept multiple bidirectional streams
+on each authenticated connection and expose each stream as an independent
+Axum IO with the connection's authenticated peer identity. It SHALL limit each
+endpoint to 32 concurrent connections and each connection to 64 concurrent
+bidi streams. The endpoint SHALL advertise the per-connection bidi limit to
+QUIC peers, and the listener SHALL enforce the same limit before handing a
+stream to Axum. Streams beyond the limit SHALL be refused without delaying the
+acceptance of other streams or consuming capacity on another connection.
+Closing an Axum IO SHALL close only its QUIC stream and SHALL NOT close sibling
+streams on the same connection.
+The listener SHALL close a connection after 30 seconds with no active bidi
+streams, measuring the idle interval from the transition to zero active
+streams without extending it for refused streams, while retaining the existing
+five-second deadline for its first stream.
+
+#### Scenario: Concurrent requests share one connection
+
+- **WHEN** a client opens multiple HTTP or WebSocket streams on one direct Iroh
+  connection, including while another stream is stalled
+- **THEN** the listener accepts each stream independently and preserves the
+  same authenticated peer identity on each Axum IO
+
+#### Scenario: One connection exhausts its bidi stream capacity
+
+- **WHEN** 64 bidi streams are active and a peer opens another bidi stream
+- **THEN** QUIC refuses additional stream admission on that connection while
+  streams on another connection remain admissible
+
+#### Scenario: An unused control connection is closed
+
+- **WHEN** an authenticated connection has no active bidi streams for 30
+  seconds, or opens no first stream within five seconds
+- **THEN** the listener closes the connection and releases its connection slot
+
 ### Requirement: Unsafe or incomplete topology is diagnosable
 
 Config validation, startup, and `thegn doctor` SHALL distinguish safe loopback,
@@ -1284,6 +1882,8 @@ kind filters against one canonical set containing only frames the observer
 broadcast can emit. Pane-attach-only `snapshot` and `delta` kinds MUST NOT be
 accepted by generic observer filters. Rejection SHALL use the stable bad-request
 taxonomy and identify the supported observer kinds.
+The binary WebSocket observer SHALL skip an event that exceeds the wire payload
+limit and continue delivering later events on the same subscription.
 
 #### Scenario: Attach frame requested from observer feed
 
@@ -1317,12 +1917,37 @@ unless one is implemented with defined consistency semantics.
 The authenticated session-attach path SHALL continue to deliver an initial pane
 snapshot followed by live pane deltas using its attach-specific vocabulary;
 clarifying the generic observer contract MUST NOT remove or rename those frames.
+Each authenticated transport SHALL call `admit_layout` before attaching and
+release that admission after detaching, including when the stream ends or
+attachment fails.
+Daemon-created session ids SHALL be limited to 256 bytes so pane headers fit the
+binary wire protocol. An attach stream SHALL send a successfully encoded and
+sent `Hello` before its initial snapshot; if the greeting cannot be sent, the
+daemon SHALL close the stream and release its attachment and layout admission.
+
+When a subscriber's bounded frame queue fills and later drains below the
+recovery threshold, the daemon SHALL send it a fresh screen snapshot without
+waiting for another output chunk.
 
 #### Scenario: Session reattach
 
 - **WHEN** a client attaches to a live daemon-owned session
 - **THEN** it receives the current emulator snapshot and then pane deltas on the
   attach path, independent of generic observer filters
+
+#### Scenario: gRPC attach honors layout admission
+
+- **WHEN** a gRPC client attaches to a live session
+- **THEN** the API admits its layout before attaching and releases the admission
+  after the attachment is detached
+
+#### Scenario: A lagged subscriber recovers after output stops
+
+- **WHEN** a subscriber's bounded frame queue fills and it later drains below
+  the recovery threshold
+- **AND** the session produces no further output
+- **THEN** the daemon sends that subscriber a fresh screen snapshot without
+  waiting for another output chunk
 
 #### Scenario: Sustained sequence gaps end the pane
 
@@ -1339,10 +1964,20 @@ Daemon-backed panes SHALL query the authoritative roster of the daemon used for
 the failed attach before opening a fresh replacement. Query errors MUST NOT
 authorize replacement, and checking absence MUST NOT start another daemon.
 
-#### Scenario: A persisted session was reaped
+#### Scenario: A persisted session was reaped with a deferred fallback
 
-- **WHEN** attachment fails and the same daemon's successful roster omits the session
-- **THEN** restoration opens one fresh session and emits the existing fallback event
+- **WHEN** attachment fails, a deferred fallback is supplied, and the same daemon's successful roster omits the session
+- **THEN** restoration resolves the deferred fresh launch configuration once, opens one fresh session, and emits the existing fallback event
+
+#### Scenario: A live session is restored with a deferred fallback
+
+- **WHEN** attachment succeeds, replays the live session snapshot, and a deferred fallback is supplied
+- **THEN** restoration does not resolve the deferred fallback or open a replacement launch
+
+#### Scenario: Replacement resolution is cancelled or fails
+
+- **WHEN** the pane closes during deferred replacement resolution, or resolution fails
+- **THEN** restoration discards the unresolved replacement and opens no fresh session
 
 #### Scenario: The daemon cannot answer
 
@@ -1368,13 +2003,28 @@ respect backpressure, and stop when the pane is closed or detached.
 ### Requirement: Shared layouts bind to live authenticated sessions
 
 The daemon SHALL resolve a shared layout against a live registered workspace,
-the live pane roster, and the authenticated pairing that admitted the client
-before serving a layout read or write. Seed paths SHALL equal the registered
-workspace path and every seed pane SHALL identify a live pane in that workspace;
-client-supplied ids or paths SHALL not create authority. Layout snapshots and
-updates SHALL carry the session identity, a daemon epoch, and a monotonic
-sequence. A changed registration, missing owner admission, unknown pane, or
-stale epoch/sequence SHALL be rejected without changing the layout.
+the authenticated pairing that admitted the client, and the binding owner
+before serving a layout read or write. Reads SHALL validate the existing
+snapshot's binding and pane-id shape without requiring every stored pane to
+remain in the live pane roster. Seed paths SHALL equal the registered workspace
+path and every seed pane SHALL identify a live pane in that workspace. Submitted
+update panes SHALL also identify live panes in that workspace; client-supplied
+ids or paths SHALL not create authority. Layout snapshots and updates SHALL
+carry the session identity, a daemon epoch, and a monotonic sequence. A changed
+registration, missing owner admission, unknown pane in a seed or submitted
+update, or stale epoch/sequence SHALL be rejected without changing the layout.
+HTTP and gRPC attach attempts SHALL acquire layout admission before attaching.
+Each admission SHALL have an attempt identity, and cleanup SHALL release only
+the identity acquired by that attempt so a stale reconnect cannot remove its
+replacement's authority. Cancelling gRPC attach setup after admission SHALL
+release that attempt's authority.
+
+#### Scenario: A stored layout remains editable after one pane exits
+
+- **WHEN** a pane listed in a live session's stored layout exits
+- **THEN** the layout remains readable while its binding is live, and the owner
+  can submit an update that removes the exited pane; newly submitted pane ids
+  MUST still belong to the bound workspace's live roster
 
 #### Scenario: stale peer update
 
@@ -1399,3 +2049,14 @@ in the route before the daemon API is called.
 - **WHEN** a client without write scope submits a layout update, or the update
   names a different session than the route
 - **THEN** the request is rejected before the daemon layout API is called
+
+## Findings
+
+### Snapshot replies still omit a known process exit code (medium)
+
+The tombstone and teardown paths now restore the final screen for a snapshot
+that races session exit, but the `PaneSnapshot` wire frame carries no exit-code
+field. A caller snapshotting a session that exited with a known code therefore
+gets the final screen without the complete screen-and-exit-code contract. Add a
+wire-compatible way to deliver the exit code in a separate change and update
+the late-poller scenario to verify both values.

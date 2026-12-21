@@ -42,6 +42,8 @@ enum EditorView {
 
 #[derive(Debug, Clone)]
 pub(crate) struct CatalogItem {
+    /// ID for user themes; the preset name for built-ins.
+    pub selection: String,
     pub name: String,
     pub theme: UserTheme,
     pub builtin: bool,
@@ -85,6 +87,7 @@ pub(crate) struct ThemeBuilder {
     input: Option<(InputMode, String)>,
     status: Option<String>,
     pending: bool,
+    selection_ambiguous: bool,
     requires_save: bool,
     edited: Vec<ColorRole>,
     view: EditorView,
@@ -105,16 +108,37 @@ pub(crate) struct ThemeBuilder {
 impl ThemeBuilder {
     pub(crate) fn open(cfg: &thegn_core::config::Config, user_themes: &[UserTheme]) -> Self {
         let catalog = catalog(cfg, user_themes);
-        let selected = catalog
+        let resolved_user = thegn_core::theme_identity::ThemeCatalog::new(user_themes)
+            .resolve_user(&cfg.theme.preset);
+        let selection_ambiguous =
+            resolved_user == Err(thegn_core::theme_identity::ThemeSelectionError::Ambiguous);
+        let selected = thegn_core::theme::PRESETS
             .iter()
-            .position(|item| thegn_core::theme_identity::matches(&item.name, &cfg.theme.preset))
+            .find(|name| thegn_core::theme_identity::matches(name, &cfg.theme.preset))
+            .and_then(|name| {
+                catalog
+                    .iter()
+                    .position(|item| item.builtin && item.name == *name)
+            })
+            .or_else(|| {
+                resolved_user.ok().flatten().and_then(|theme| {
+                    catalog
+                        .iter()
+                        .position(|item| item.selection == theme.id().to_string())
+                })
+            })
             .unwrap_or(0);
         let candidate = cfg.palette_with_user_themes(&cfg.theme.preset, user_themes);
-        let draft = UserTheme::from_palette(&cfg.theme.preset, &candidate);
+        let active_selection = if selection_ambiguous {
+            cfg.theme.preset.clone()
+        } else {
+            catalog[selected].selection.clone()
+        };
+        let draft = draft_for_item(&catalog[selected], &candidate);
         Self {
             config: cfg.clone(),
             users: user_themes.to_vec(),
-            active_name: cfg.theme.preset.clone(),
+            active_name: active_selection,
             snapshot: cfg.palette_with_user_themes(&cfg.theme.preset, user_themes),
             candidate,
             draft,
@@ -125,6 +149,7 @@ impl ThemeBuilder {
             input: None,
             status: None,
             pending: false,
+            selection_ambiguous,
             requires_save: false,
             edited: Vec::new(),
             view: EditorView::Tokens,
@@ -152,11 +177,30 @@ impl ThemeBuilder {
         if let Some(index) = self
             .catalog
             .iter()
-            .position(|item| thegn_core::theme_identity::matches(&item.name, &self.active_name))
+            .position(|item| item.selection == self.active_name)
         {
             self.selected = index;
         }
         self.refresh_candidate();
+    }
+
+    pub(crate) fn catalog_warnings(&mut self, selection: &str, warnings: &[String]) {
+        let identity = thegn_core::theme_identity::identity(selection);
+        let ambiguous = if thegn_core::theme_identity::ThemeId::parse(selection).is_some() {
+            warnings.iter().any(|warning| {
+                warning.contains("ambiguous user theme ID") && warning.contains(selection)
+            })
+        } else {
+            warnings.iter().any(|warning| {
+                warning.starts_with("ambiguous")
+                    && (warning.contains(selection) || warning.contains(&identity))
+            })
+        };
+        if ambiguous {
+            self.selection_ambiguous = true;
+            self.active_name = selection.to_owned();
+            self.status = Some(format!("theme selection `{selection}` is ambiguous"));
+        }
     }
 
     pub(crate) fn config_reloaded(&mut self, cfg: &thegn_core::config::Config) {
@@ -194,8 +238,11 @@ impl ThemeBuilder {
             self.status = Some("Waiting for theme store…".into());
             return BuilderEvent::None;
         }
+        if self.input.is_some() {
+            return BuilderEvent::None;
+        }
         if !outer.contains(mx, my) {
-            if press && dismiss_outside && !self.is_dirty() && self.input.is_none() {
+            if press && dismiss_outside && !self.is_dirty() {
                 return BuilderEvent::Close;
             }
             return BuilderEvent::None;
@@ -534,7 +581,13 @@ impl ThemeBuilder {
                     } else {
                         match mode {
                             InputMode::SaveName => {
+                                let same_theme = self.draft.meta.name == value;
                                 self.draft.meta.name = value;
+                                if !same_theme {
+                                    self.draft.meta.id =
+                                        Some(thegn_core::theme_identity::ThemeId::new());
+                                }
+                                self.draft.ensure_identity();
                                 self.candidate = self
                                     .draft
                                     .palette()
@@ -673,6 +726,13 @@ impl ThemeBuilder {
             self.status = Some("Save the imported theme before applying it".into());
             return BuilderEvent::None;
         }
+        if self.selection_ambiguous {
+            self.status = Some(format!(
+                "theme selection `{}` is ambiguous",
+                self.active_name
+            ));
+            return BuilderEvent::None;
+        }
         if let Err(error) = self.draft.validate() {
             self.status = Some(error.to_string());
             return BuilderEvent::None;
@@ -691,11 +751,12 @@ impl ThemeBuilder {
         };
         self.selected = index;
         self.catalog_scroll = None;
-        self.active_name = item.name.clone();
+        self.active_name = item.selection.clone();
+        self.selection_ambiguous = false;
         let palette = self
             .config
             .palette_with_user_themes(&self.active_name, &self.users);
-        self.draft = UserTheme::from_palette(&self.active_name, &palette);
+        self.draft = draft_for_item(item, &palette);
         self.requires_save = false;
         self.edited.clear();
         self.refresh_candidate();
@@ -704,9 +765,12 @@ impl ThemeBuilder {
 
     fn refresh_candidate(&mut self) {
         let mut users = self.users.clone();
-        if !users
-            .iter()
-            .any(|theme| thegn_core::theme_identity::matches(&theme.meta.name, &self.active_name))
+        if self.requires_save
+            && thegn_core::theme_identity::ThemeCatalog::new(&users)
+                .resolve_user(&self.active_name)
+                .ok()
+                .flatten()
+                .is_none()
             && !thegn_core::theme_identity::is_builtin(&self.active_name)
         {
             users.push(self.draft.clone());
@@ -803,7 +867,7 @@ impl ThemeBuilder {
         match result {
             Ok(theme) => {
                 self.draft = theme;
-                self.active_name = self.draft.meta.name.clone();
+                self.active_name = self.draft.id().to_string();
                 self.requires_save = false;
                 self.edited.clear();
                 self.refresh_candidate();
@@ -820,7 +884,15 @@ impl ThemeBuilder {
             // config watcher reconciles the in-memory Config. Re-resolving
             // here would use the stale pre-write overrides and visibly undo a
             // successful token edit just as the popup closes.
-            Ok(_) => self.status = None,
+            Ok(theme) => {
+                if !thegn_core::theme_identity::is_builtin(&self.active_name) {
+                    self.users.retain(|user| user.id() != theme.id());
+                    self.users.push(theme.clone());
+                    self.draft = theme;
+                    self.refresh_candidate();
+                }
+                self.status = None;
+            }
             Err(error) => self.status = Some(error),
         }
     }
@@ -830,7 +902,7 @@ impl ThemeBuilder {
         match result {
             Ok(theme) => {
                 self.draft = theme;
-                self.active_name = self.draft.meta.name.clone();
+                self.active_name = self.draft.id().to_string();
                 self.requires_save = true;
                 self.edited.clear();
                 self.refresh_candidate();
@@ -844,10 +916,12 @@ impl ThemeBuilder {
         match result {
             Ok(theme) => {
                 self.store_completed(Ok(theme.clone()));
-                self.active_name = theme.meta.name.clone();
-                if let Some(index) = self.catalog.iter().position(|item| {
-                    thegn_core::theme_identity::matches(&item.name, &theme.meta.name)
-                }) {
+                self.active_name = theme.id().to_string();
+                if let Some(index) = self
+                    .catalog
+                    .iter()
+                    .position(|item| item.selection == self.active_name)
+                {
                     if !self.catalog[index].builtin {
                         self.catalog[index].palette = thegn_core::theme_user::to_palette(&theme);
                         self.catalog[index].theme = theme;
@@ -855,6 +929,7 @@ impl ThemeBuilder {
                     }
                 } else {
                     self.catalog.push(CatalogItem {
+                        selection: theme.id().to_string(),
                         name: theme.meta.name.clone(),
                         palette: thegn_core::theme_user::to_palette(&theme),
                         theme,
@@ -881,12 +956,23 @@ impl ThemeBuilder {
     }
 }
 
+fn draft_for_item(item: &CatalogItem, palette: &Palette) -> UserTheme {
+    let mut draft = UserTheme::from_palette(&item.name, palette);
+    if !item.builtin {
+        draft.meta.id = Some(item.theme.id());
+        draft.meta.variant = item.theme.meta.variant.clone();
+        draft.meta.origin = item.theme.meta.origin.clone();
+    }
+    draft
+}
+
 fn catalog(cfg: &thegn_core::config::Config, users: &[UserTheme]) -> Vec<CatalogItem> {
     let mut out = thegn_core::theme::PRESETS
         .iter()
         .map(|name| {
             let palette = cfg.palette_with_user_themes(name, users);
             CatalogItem {
+                selection: (*name).into(),
                 name: (*name).into(),
                 theme: UserTheme::from_palette(*name, &palette),
                 builtin: true,
@@ -898,10 +984,17 @@ fn catalog(cfg: &thegn_core::config::Config, users: &[UserTheme]) -> Vec<Catalog
         .iter()
         .map(|item| thegn_core::theme_identity::identity(&item.name))
         .collect::<std::collections::HashSet<_>>();
+    let shared_catalog = thegn_core::theme_identity::ThemeCatalog::new(users);
     for user in users {
         let identity = thegn_core::theme_identity::identity(&user.meta.name);
-        if !identity.is_empty() && identities.insert(identity) {
+        if !identity.is_empty()
+            && identities.insert(identity)
+            && shared_catalog
+                .resolve_user(user.id().as_str())
+                .is_ok_and(|resolved| resolved.is_some())
+        {
             out.push(CatalogItem {
+                selection: user.id().to_string(),
                 name: user.meta.name.clone(),
                 theme: user.clone(),
                 builtin: false,
@@ -919,7 +1012,7 @@ pub(crate) fn cycle_catalog(
     catalog(cfg, users)
         .into_iter()
         .map(|item| {
-            let palette = cfg.palette_with_user_themes(&item.name, users);
+            let palette = cfg.palette_with_user_themes(&item.selection, users);
             (item.name, palette)
         })
         .collect()
@@ -1939,6 +2032,64 @@ mod tests {
     }
 
     #[test]
+    fn id_selected_renamed_theme_keeps_its_identity_and_effective_override_in_the_draft() {
+        let mut cfg = thegn_core::config::Config::default();
+        let mut renamed = UserTheme::from_palette("Before", &cfg.palette());
+        renamed.meta.name = "After".into();
+        cfg.theme.preset = renamed.id().to_string();
+        cfg.theme.colors.bg0 = Some("#010203".into());
+
+        let mut builder = ThemeBuilder::open(&cfg, std::slice::from_ref(&renamed));
+        assert_eq!(builder.draft.meta.id, renamed.meta.id);
+        assert_eq!(builder.draft.meta.name, "After");
+        assert_eq!(builder.draft.colors.bg0, "#010203");
+        assert_eq!(builder.candidate().bg0, "1;2;3");
+
+        builder.handle_key(&KeyCode::Char('s'), Modifiers::CTRL);
+        let event = builder.handle_key(&KeyCode::Enter, Modifiers::NONE);
+        let BuilderEvent::Save(saved) = event else {
+            panic!("expected Save event");
+        };
+        assert_eq!(saved.id(), renamed.id());
+    }
+
+    #[test]
+    fn ambiguous_configured_id_stays_visible_and_cannot_apply_a_fallback_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let palette = thegn_core::theme::Palette::default();
+        let first = UserTheme::from_palette("First", &palette);
+        let mut second = UserTheme::from_palette("Second", &palette);
+        second.meta.id = first.meta.id.clone();
+        std::fs::write(dir.path().join("first.toml"), first.to_toml().unwrap()).unwrap();
+        std::fs::write(dir.path().join("second.toml"), second.to_toml().unwrap()).unwrap();
+        let (users, warnings) = crate::theme_store::scan_dir(dir.path(), None);
+
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.theme.preset = first.id().to_string();
+        let mut builder = ThemeBuilder::open(&cfg, &users);
+        builder.catalog_warnings(&cfg.theme.preset, &warnings);
+
+        assert_eq!(builder.active_name, cfg.theme.preset);
+        assert!(
+            builder
+                .status()
+                .is_some_and(|status| status.contains("ambiguous"))
+        );
+        assert_eq!(builder.apply_event(), BuilderEvent::None);
+        assert_eq!(builder.candidate(), &cfg.palette());
+    }
+
+    #[test]
+    fn normalized_builtin_selection_opens_its_builtin_row() {
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.theme.preset = "STORM".into();
+        let builder = ThemeBuilder::open(&cfg, &[]);
+        assert!(builder.catalog[builder.selected].builtin);
+        assert_eq!(builder.catalog[builder.selected].name, "storm");
+        assert_eq!(builder.candidate(), &cfg.palette_with_preset("storm"));
+    }
+
+    #[test]
     fn catalog_keeps_builtins_ahead_of_users_and_builtin_names_win() {
         let cfg = thegn_core::config::Config::default();
         let user = UserTheme::from_palette(
@@ -2305,6 +2456,13 @@ mod tests {
             ["Aurora Borealis".to_string()],
             "unexpected non-built-in catalog names for quarantined fixture names {fixture_names:?}: {catalog_names:?}"
         );
+        let local_item = items.iter().find(|item| !item.builtin).unwrap();
+        assert_eq!(local_item.selection, local_item.theme.id().to_string());
+        assert_eq!(
+            cfg.palette_with_user_themes(&local_item.selection, &users)
+                .bg0,
+            local_item.palette.bg0
+        );
         assert!(
             fixture_names
                 .iter()
@@ -2615,6 +2773,48 @@ mod tests {
             clean.handle_mouse(&press(ox, oy), ox, oy, screen, false, &mut left_down),
             BuilderEvent::None
         );
+    }
+
+    #[test]
+    fn mouse_clicks_are_ignored_while_save_or_import_input_is_open() {
+        let screen = Rect::full(106, 30);
+        let (_, layout) = layout_at(screen);
+        for mode in [InputMode::SaveName, InputMode::ImportPath] {
+            let mut b = builder();
+            b.input = Some((mode, "typed value".into()));
+            let selected = b.selected;
+            let mut left_down = false;
+
+            let (catalog_x, catalog_y) = (layout.catalog.x, layout.catalog.y + 1);
+            assert_eq!(
+                b.handle_mouse(
+                    &press(catalog_x, catalog_y),
+                    catalog_x,
+                    catalog_y,
+                    screen,
+                    true,
+                    &mut left_down
+                ),
+                BuilderEvent::None
+            );
+            assert_eq!(b.selected, selected);
+            assert_eq!(b.input_value_for_test(), Some("typed value"));
+
+            left_down = false;
+            let (apply_x, apply_y) = (layout.apply.x, layout.apply.y);
+            assert_eq!(
+                b.handle_mouse(
+                    &press(apply_x, apply_y),
+                    apply_x,
+                    apply_y,
+                    screen,
+                    true,
+                    &mut left_down
+                ),
+                BuilderEvent::None
+            );
+            assert_eq!(b.input_value_for_test(), Some("typed value"));
+        }
     }
 
     #[test]

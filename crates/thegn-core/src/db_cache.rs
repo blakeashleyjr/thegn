@@ -143,8 +143,7 @@ impl CacheStore for Db {
         self.conn().execute(
             r#"INSERT INTO ci_runs_cache(worktree,branch,json,fetched_at)
                VALUES(?1,?2,?3,?4)
-               ON CONFLICT(worktree) DO UPDATE SET branch=?2, json=?3, fetched_at=?4
-               WHERE ci_runs_cache.branch IS NOT excluded.branch OR ci_runs_cache.json IS NOT excluded.json"#,
+               ON CONFLICT(worktree) DO UPDATE SET branch=?2, json=?3, fetched_at=?4"#,
             params![worktree, branch, json, util::now()],
         )?;
         Ok(())
@@ -159,6 +158,16 @@ impl CacheStore for Db {
         self.get_ci_log_entry(worktree, run_id, job_id)
     }
 
+    fn get_ci_log_for_attempt(
+        &self,
+        worktree: &str,
+        run_id: &str,
+        job_id: &str,
+        attempt: Option<u64>,
+    ) -> Result<Option<crate::ci_log::CiLogEntry>> {
+        self.get_ci_log_entry_for_attempt(worktree, run_id, job_id, attempt)
+    }
+
     fn list_ci_logs(&self, worktree: &str) -> Result<Vec<crate::ci_log::CiLogEntry>> {
         self.list_ci_log_entries(worktree)
     }
@@ -169,6 +178,20 @@ impl CacheStore for Db {
 
     fn retain_ci_logs(&self, worktree: &str, run_ids: &[String]) -> Result<usize> {
         self.retain_ci_log_runs(worktree, run_ids)
+    }
+
+    fn record_ci_run_failed_job(
+        &self,
+        worktree: &str,
+        run_id: &str,
+        job_id: &str,
+        job_name: &str,
+    ) -> Result<()> {
+        Db::record_ci_run_failed_job(self, worktree, run_id, job_id, job_name)
+    }
+
+    fn list_ci_run_failed_jobs(&self, worktree: &str, run_id: &str) -> Result<Vec<String>> {
+        Db::list_ci_run_failed_jobs(self, worktree, run_id)
     }
 
     fn claim_ci_autofix(&self, candidate: &crate::ci_log::CiLogCandidate) -> Result<bool> {
@@ -265,6 +288,23 @@ impl CacheStore for Db {
             .prepare("SELECT provider, json FROM issue_cache WHERE repo_root=?1")?;
         let rows = stmt.query_map(params![repo_root], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    fn get_all_issue_cache_with_accounts(
+        &self,
+        repo_root: &str,
+    ) -> Result<Vec<(String, String, String)>> {
+        let mut stmt = self
+            .conn()
+            .prepare("SELECT provider, account, json FROM issue_cache WHERE repo_root=?1")?;
+        let rows = stmt.query_map(params![repo_root], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
         })?;
         Ok(rows.filter_map(|r| r.ok()).collect())
     }
@@ -406,6 +446,7 @@ impl CacheStore for Db {
         else {
             return Ok(None);
         };
+        snapshot.diff.clear_malformed_hunk_anchors();
         if snapshot.worktree_key != worktree
             || snapshot.branch != branch
             || u64::try_from(pr_number).ok() != Some(snapshot.pr_number)
@@ -512,6 +553,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn identical_ci_run_revalidation_advances_fetched_at() {
+        use crate::store::CacheStore;
+
+        let db = Db::open_memory().unwrap();
+        let payload = "{\"runs\":[{\"id\":\"run-1\"}]}";
+        db.put_ci_cache("/wt/ci", "main", payload).unwrap();
+        let ttl_secs = 3600;
+        let expired_at = util::now() - ttl_secs as i64;
+        db.conn()
+            .execute(
+                "UPDATE ci_runs_cache SET fetched_at=?1 WHERE worktree=?2",
+                params![expired_at, "/wt/ci"],
+            )
+            .unwrap();
+
+        db.put_ci_cache("/wt/ci", "main", payload).unwrap();
+
+        let (_, fetched_at) = db.get_ci_cache("/wt/ci").unwrap().unwrap();
+        assert!(fetched_at > expired_at);
+        assert!(crate::time_policy::is_fresh(
+            util::now(),
+            Some(fetched_at),
+            ttl_secs
+        ));
+    }
+
+    #[test]
     fn review_cache_round_trips_as_one_identity_bearing_snapshot() {
         let db = Db::open_memory().unwrap();
         let snapshot = crate::review::PrReviewSnapshot {
@@ -531,6 +599,64 @@ mod tests {
         assert_eq!(got.pr_number, snapshot.pr_number);
         assert_eq!(got.head_oid, snapshot.head_oid);
         assert!(got.fetched_at > 0);
+    }
+
+    #[test]
+    fn review_cache_clears_legacy_anchors_for_malformed_hunk_headers() {
+        use crate::forge::model::{DiffFile, DiffHunk, DiffLine, DiffLineKind};
+
+        let db = Db::open_memory().unwrap();
+        let snapshot = crate::review::PrReviewSnapshot {
+            worktree_key: "/wt/review".into(),
+            branch: "feature".into(),
+            pr_number: 27,
+            head_oid: "abc".into(),
+            diff: crate::forge::model::PrDiff {
+                files: vec![DiffFile {
+                    path: "src/lib.rs".into(),
+                    old_path: None,
+                    is_submodule: false,
+                    hunks: vec![
+                        DiffHunk {
+                            header: "@@ -10,1 +10,1 @@".into(),
+                            lines: vec![DiffLine {
+                                kind: DiffLineKind::Add,
+                                text: "valid".into(),
+                                new_lineno: Some(10),
+                                old_lineno: None,
+                            }],
+                        },
+                        DiffHunk {
+                            header: "@@ garbage @@".into(),
+                            lines: vec![DiffLine {
+                                kind: DiffLineKind::Add,
+                                text: "legacy".into(),
+                                new_lineno: Some(11),
+                                old_lineno: Some(10),
+                            }],
+                        },
+                    ],
+                }],
+            },
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&snapshot).unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO pr_review_cache(worktree,branch,pr_number,head_oid,json,fetched_at)
+                 VALUES(?1,?2,?3,?4,?5,?6)",
+                params!["/wt/review", "feature", 27_i64, "abc", json, 123_i64],
+            )
+            .unwrap();
+
+        let loaded = db.get_pr_review_cache("/wt/review").unwrap().unwrap();
+        let hunks = &loaded.diff.files[0].hunks;
+        assert_eq!(hunks[0].lines[0].new_lineno, Some(10));
+        assert_eq!(hunks[1].header, "@@ garbage @@");
+        assert_eq!(hunks[1].lines[0].old_lineno, None);
+        assert_eq!(hunks[1].lines[0].new_lineno, None);
+        assert_eq!(hunks[1].lines[0].text, "legacy");
+        assert_eq!(loaded.fetched_at, 123);
     }
 
     #[test]
@@ -791,7 +917,8 @@ mod tests {
         let db = Db::open_memory().unwrap();
         let cases: &[(&str, &str, &str)] = &[
             ("pr_cache", "worktree", "/wt/pr"),
-            ("ci_runs_cache", "worktree", "/wt/ci"),
+            // ci_runs_cache is excluded: THE-3095 advances its stamp on an
+            // identical revalidation (identical_ci_run_revalidation_advances_fetched_at).
             ("pr_branch_cache", "repo_root", "/repo/pr"),
             ("issue_cache", "repo_root", "/repo/issues"),
             ("my_work_cache", "scope", "scope-a"),

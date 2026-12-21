@@ -208,6 +208,7 @@ fn successful_provisioning_keeps_the_new_sandbox() {
 #[test]
 fn nix_provisioning_under_vercel_deny_names_egress_keys_and_hosts() {
     let pc = EnvProviderConfig {
+        api_version: None,
         provider: "vercel".into(),
         ..EnvProviderConfig::default()
     };
@@ -235,6 +236,7 @@ fn nix_provisioning_under_vercel_deny_names_egress_keys_and_hosts() {
 #[test]
 fn nix_provisioning_egress_hint_respects_allow_all_and_non_nix_plans() {
     let mut pc = EnvProviderConfig {
+        api_version: None,
         provider: "vercel".into(),
         egress: SandboxEgress::AllowAll,
         ..EnvProviderConfig::default()
@@ -262,6 +264,36 @@ fn nix_provisioning_egress_hint_respects_allow_all_and_non_nix_plans() {
         kind: StepKind::Exec(String::new()),
     }];
     assert!(nix_egress_hint(EnvProviderKind::Vercel, &pc, &non_nix_plan).is_none());
+}
+
+#[test]
+fn nix_egress_hint_matches_vercel_wildcard_semantics() {
+    // `vercel::egress` sends `*.x` for strict subdomains only and adds the apex
+    // explicitly for a bare `x`, so `*.nixos.org` alone leaves `nixos.org`
+    // blocked (the hint is right), while bare `nixos.org` covers the subdomains.
+    let plan = [ProvisionStep {
+        id: "nix".into(),
+        label: "Install Nix".into(),
+        kind: StepKind::Exec(String::new()),
+    }];
+    let mut pc = EnvProviderConfig {
+        api_version: None,
+        provider: "vercel".into(),
+        egress: SandboxEgress::Deny,
+        egress_allow: vec!["*.nixos.org".into(), "github.com".into()],
+        ..EnvProviderConfig::default()
+    };
+    assert!(nix_egress_hint(EnvProviderKind::Vercel, &pc, &plan).is_some());
+
+    pc.egress_allow = vec!["nixos.org".into(), "github.com".into()];
+    assert!(nix_egress_hint(EnvProviderKind::Vercel, &pc, &plan).is_none());
+
+    pc.egress_allow = vec![
+        "*.nixos.org".into(),
+        "=nixos.org".into(),
+        "github.com".into(),
+    ];
+    assert!(nix_egress_hint(EnvProviderKind::Vercel, &pc, &plan).is_none());
 }
 
 #[test]

@@ -28,7 +28,11 @@ dotfiles, atuin or home-closure steps. The create body MUST NOT carry secrets.
 
 thegn SHALL extend a Vercel session timeout only from a live `vercel-exec`
 bridge process, capped by the lifetime ceiling, and MUST NOT run any timer or
-wake source otherwise. A 4xx on extend SHALL stop extending with one warning.
+wake source otherwise. A plan-ceiling refusal SHALL suppress further extension
+attempts for that session and SHALL warn once for that session. A replacement
+session SHALL be eligible for extension again. If extend reports the session
+gone (HTTP 404 or 410), a running exec SHALL end with that error. Other 4xx
+responses SHALL stop extending with one warning.
 
 #### Scenario: Idle sandbox stops
 
@@ -45,11 +49,39 @@ Capture-mode exec MUST NOT resume a stopped sandbox; it SHALL exit 75 with
 - **WHEN** a git or fs read runs against a stopped sandbox
 - **THEN** it exits 75 and no compute is started
 
+### Requirement: Lost detached stream logs trigger best-effort cleanup
+
+When a detached stream command's log reader is lost before a command exit is
+confirmed, thegn SHALL attempt to kill the command. During Close handling, if
+the log stream is lost or ends before a command exit is confirmed after
+SIGTERM, thegn SHALL attempt SIGKILL.
+
+#### Scenario: Close races with log loss
+
+- **WHEN** Close sends SIGTERM and the log reader then reports an error or
+  closes without an exit frame
+- **THEN** thegn attempts SIGKILL for the detached command
+
 ### Requirement: Caps and lifetime stop-then-delete
 
-`max_instances` SHALL default to 2 and `max_lifetime_secs` to 24 hours. At the
-ceiling the reaper MUST stop the session and mark it expired, and SHALL delete
-the sandbox only after the 7 day grace period or when its worktree is gone.
+`max_instances` SHALL default to 2 and `max_lifetime_secs` to 24 hours. When
+configured Vercel environments have one unambiguous team/project scope, the
+reaper MUST stop the session at the lifetime ceiling and mark it expired, and
+SHALL delete the sandbox only after the 7 day grace period or when its worktree
+is gone. If environments sharing credentials and lifetime settings differ by
+team or project, the automatic reaper MUST refuse the pass before provider
+access or ledger changes; the lifetime ceiling is unenforced until the scope is
+unambiguous.
+
+#### Scenario: Lifetime reaper refuses mixed Vercel scopes
+
+- **WHEN** configured Vercel envs share credentials and lifetime settings but
+  differ by team or project
+- **THEN** the automatic reaper quarantines the provider kind before provider
+  access or ledger changes, and does not apply the lifetime ceiling
+  If `createdAt` is absent or nonpositive, age is unknown: terminal resume is
+  allowed, and the reaper skips lifetime enforcement because it cannot establish
+  that the ceiling has been reached.
 
 #### Scenario: Expired sandbox keeps its work
 

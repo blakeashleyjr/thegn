@@ -377,6 +377,10 @@ pub fn switch_env_vars_to_clear<I: IntoIterator<Item = String>>(names: I) -> Vec
             "KUBECONFIG",
             "SSH_AUTH_SOCK",
             "SSH_AGENT_PID",
+            // A profile switch is a new workspace authority as well as a new
+            // credential root. Do not let the source session override the
+            // target profile's own active-workspace pointer.
+            "THEGN_SESSION",
         ]
         .into_iter()
         .map(str::to_string),
@@ -449,19 +453,49 @@ fn reroot_with_provisioning(cli_profile: Option<&str>, provision: bool) -> Resul
     // the default profile's state and credentials.
     let env_profile = std::env::var("THEGN_PROFILE").ok();
     let selector = resolve_selector(cli_profile, env_profile.as_deref())?;
+    // `--profile default` from inside a named profile's pane: the inherited
+    // environment still points THEGN_DIR, XDG_STATE_HOME and the credential
+    // vars at that profile. Undo the reroot so storage matches the selection.
+    let restore = default_restore_env(
+        &selector.name,
+        env_profile.as_deref(),
+        &util::thegn_dir(),
+        &|var| std::env::var_os(var),
+    );
+    for (var, value) in restore {
+        unsafe {
+            match value {
+                Some(value) => std::env::set_var(var, value),
+                None => std::env::remove_var(var),
+            }
+        }
+    }
     // A child process (the pane daemon the UI spawns, a pane shell) inherits an
     // environment this function already rewrote. Re-rooting that would nest
     // `profiles/<name>/profiles/<name>` and register a different state scope,
     // so recognise the inherited root and recover the original base instead.
     let current_dir = util::thegn_dir();
-    let inherited = inherited_base(&current_dir, &selector.name);
-    let default_state_home = match (&inherited, std::env::var_os(DEFAULT_STATE_HOME_ENV)) {
-        (Some(_), Some(prior)) if !prior.is_empty() => PathBuf::from(prior),
-        _ => util::xdg_state_home(),
+    let saved_default_state_home = std::env::var_os(DEFAULT_STATE_HOME_ENV)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    let current_state_home = util::xdg_state_home();
+    let inherited = inherited_reroot_base(
+        &current_dir,
+        &selector.name,
+        env_profile.as_deref(),
+        saved_default_state_home.is_some(),
+        &current_state_home,
+    );
+    // The rerooted root this process inherited (same or another profile), used
+    // to distinguish an inherited cross-profile switch from a fresh launch.
+    let inherited_root = inherited.as_ref().map(|_| current_dir.clone());
+    let default_state_home = match (&inherited, saved_default_state_home) {
+        (Some(_), Some(prior)) => prior,
+        _ => current_state_home,
     };
     // Bound the name for a profile being created here; an existing one keeps
     // whatever it was created as (see `on_disk_name`).
-    let base = inherited.unwrap_or(current_dir);
+    let base = inherited.unwrap_or_else(|| current_dir.clone());
     let name = on_disk_name(&base, &selector.name);
 
     let paths = match profile_root(&base, &name) {
@@ -481,6 +515,17 @@ fn reroot_with_provisioning(cli_profile: Option<&str>, provision: bool) -> Resul
                 std::env::set_var("THEGN_PROFILE", &name);
                 std::env::set_var(DEFAULT_STATE_HOME_ENV, &default_state_home);
             }
+            // `credential_env` only pins GIT_SSH_COMMAND when this profile has
+            // a key, so clear any inherited source-profile command on a
+            // confirmed switch when this target has no key.
+            let switched_from_inherited_profile = inherited_root.is_some()
+                && inherited_base(&current_dir, &selector.name).is_none()
+                && env_profile.as_deref().is_some_and(|source| source != name);
+            if ssh_key.is_none() && switched_from_inherited_profile {
+                unsafe {
+                    std::env::remove_var("GIT_SSH_COMMAND");
+                }
+            }
             apply_credential_env(&root, ssh_key.as_deref());
             ProfilePaths { name, root }
         }
@@ -499,6 +544,48 @@ fn reroot_with_provisioning(cli_profile: Option<&str>, provision: bool) -> Resul
 /// [`reroot`] keeps [`default_state_home`] pointing at the legacy default root.
 const DEFAULT_STATE_HOME_ENV: &str = "THEGN_DEFAULT_STATE_HOME";
 
+/// The environment edits that undo an inherited named-profile reroot when the
+/// default profile is selected: `(VAR, Some(value))` to set, `(VAR, None)` to
+/// unset. Empty unless `selected` is `default` and `current_dir` is the root of
+/// the named profile advertised by the `THEGN_PROFILE` marker.
+///
+/// `THEGN_DIR` returns to the un-rerooted base, `XDG_STATE_HOME` to the
+/// pre-reroot state home carried in `THEGN_DEFAULT_STATE_HOME` (unset when that
+/// is missing, so the platform default applies), the profile markers are
+/// removed, and each credential var still pinned to the inherited root is
+/// unset. A credential var the user pointed elsewhere is left alone.
+fn default_restore_env(
+    selected: &str,
+    marker: Option<&str>,
+    current_dir: &std::path::Path,
+    env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+) -> Vec<(&'static str, Option<std::ffi::OsString>)> {
+    if selected != "default" {
+        return Vec::new();
+    }
+    let Some(marker) = marker.filter(|m| !m.is_empty() && *m != "default") else {
+        return Vec::new();
+    };
+    let Some(base) = inherited_base(current_dir, marker) else {
+        return Vec::new();
+    };
+    let state_home = env(DEFAULT_STATE_HOME_ENV).filter(|prior| !prior.is_empty());
+    let mut out = vec![
+        ("THEGN_DIR", Some(base.into_os_string())),
+        ("XDG_STATE_HOME", state_home),
+        ("THEGN_PROFILE", None),
+        (DEFAULT_STATE_HOME_ENV, None),
+    ];
+    let key = current_dir.join("ssh/id");
+    for (var, pinned) in credential_env(current_dir, Some(&key)) {
+        let Some(pinned) = pinned else { continue };
+        if env(var).is_some_and(|value| value == std::ffi::OsStr::new(&pinned)) {
+            out.push((var, None));
+        }
+    }
+    out
+}
+
 /// When `dir` is already `<base>/profiles/<name>` for the requested profile
 /// (an inherited, already-rerooted `THEGN_DIR`), the un-rerooted `<base>`.
 fn inherited_base(dir: &std::path::Path, name: &str) -> Option<PathBuf> {
@@ -512,6 +599,34 @@ fn inherited_base(dir: &std::path::Path, name: &str) -> Option<PathBuf> {
         return None;
     }
     profiles.parent().map(PathBuf::from)
+}
+
+/// The un-rerooted base for [`reroot`], recognising an inherited root both for
+/// the requested profile and — for a *different* named profile — for the one
+/// advertised by the inherited `THEGN_PROFILE` marker that [`reroot`] set
+/// alongside `THEGN_DIR`. Without the second case `thegn --profile personal`
+/// run from a `work` pane nests `profiles/work/profiles/personal`, an empty
+/// world instead of the real `personal` profile.
+fn inherited_reroot_base(
+    dir: &std::path::Path,
+    requested: &str,
+    env_marker: Option<&str>,
+    has_saved_default_state_home: bool,
+    current_state_home: &std::path::Path,
+) -> Option<PathBuf> {
+    inherited_base(dir, requested).or_else(|| {
+        if requested == "default" {
+            return None;
+        }
+        if !has_saved_default_state_home || current_state_home != dir.join("state") {
+            return None;
+        }
+        let source = env_marker?;
+        if source == requested {
+            return None;
+        }
+        inherited_base(dir, source)
+    })
 }
 
 /// The profile-scoped credential environment for a named profile's `root`:
@@ -1049,16 +1164,62 @@ pub mod order {
     }
 
     /// Write `order` to `path`, creating the parent dir.
+    ///
+    /// Atomic replace: the JSON goes to a unique temporary in the same
+    /// directory and is renamed over `path`, so a concurrent reader (or a
+    /// second process saving at the same time) sees either the old or the new
+    /// complete file, never a truncated one that `load_from` would read as
+    /// empty and the next save would then overwrite with the fallback order.
     fn save_to(path: &std::path::Path, order: &[String]) -> std::io::Result<()> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+
+        let dir = match path.parent() {
+            Some(dir) if !dir.as_os_str().is_empty() => dir,
+            _ => std::path::Path::new("."),
+        };
+        std::fs::create_dir_all(dir)?;
         let doc = OrderFile {
             order: order.to_vec(),
         };
         let json =
             serde_json::to_string_pretty(&doc).unwrap_or_else(|_| "{\"order\":[]}".to_string());
-        std::fs::write(path, json)
+        save_atomic(path, json.as_bytes(), || {
+            dir.join(format!(
+                ".profiles-order.json.{}.{}.tmp",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ))
+        })
+    }
+
+    fn save_atomic(
+        path: &std::path::Path,
+        bytes: &[u8],
+        mut next_temp: impl FnMut() -> PathBuf,
+    ) -> std::io::Result<()> {
+        use std::io::Write as _;
+
+        loop {
+            let tmp = next_temp();
+            let mut file = match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)
+            {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            };
+            let written = file
+                .write_all(bytes)
+                .and_then(|()| std::fs::rename(&tmp, path));
+            if written.is_err() {
+                // This path is ours: create_new succeeded above.
+                std::fs::remove_file(&tmp).ok();
+            }
+            return written;
+        }
     }
 
     /// The persisted profile order from the shared config sidecar (empty when
@@ -1146,6 +1307,66 @@ pub mod order {
             assert!(load_from(&path).is_empty(), "missing file ⇒ empty");
             save_to(&path, &v(&["school", "default", "personal"])).unwrap();
             assert_eq!(load_from(&path), v(&["school", "default", "personal"]));
+            std::fs::remove_dir_all(&dir).ok(); // best-effort: test cleanup: scratch removal must never fail the test
+        }
+
+        #[test]
+        fn save_retries_existing_temp_without_removing_it() {
+            let dir = std::env::temp_dir().join(format!(
+                "tg-order-collision-{}-{}",
+                std::process::id(),
+                crate::util::now()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("profiles-order.json");
+            let collided = dir.join(".profiles-order.json.shared.0.tmp");
+            let retry = dir.join(".profiles-order.json.shared.1.tmp");
+            std::fs::write(&collided, b"owned by another writer").unwrap();
+            let mut candidates = [collided.clone(), retry].into_iter();
+            save_atomic(&path, br#"{"order":["work"]}"#, || {
+                candidates.next().expect("two temp names")
+            })
+            .unwrap();
+            assert_eq!(
+                std::fs::read(&collided).unwrap(),
+                b"owned by another writer"
+            );
+            assert_eq!(load_from(&path), v(&["work"]));
+            std::fs::remove_dir_all(&dir).ok(); // best-effort: test cleanup: scratch removal must never fail the test
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn save_replaces_by_rename_never_truncating_in_place() {
+            let dir = std::env::temp_dir().join(format!(
+                "tg-order-atomic-{}-{}",
+                std::process::id(),
+                crate::util::now()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("profiles-order.json");
+            save_to(&path, &v(&["work", "default"])).unwrap();
+            // A second name for the original inode: an in-place truncate+write
+            // would change what it reads, an atomic rename leaves it intact.
+            let witness = dir.join("witness.json");
+            std::fs::hard_link(&path, &witness).unwrap();
+            save_to(&path, &v(&["default", "work", "school"])).unwrap();
+            assert_eq!(load_from(&path), v(&["default", "work", "school"]));
+            assert_eq!(
+                load_from(&witness),
+                v(&["work", "default"]),
+                "the previous file must be replaced, not rewritten in place"
+            );
+            let mut names: Vec<String> = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            assert_eq!(
+                names,
+                v(&["profiles-order.json", "witness.json"]),
+                "no temp left"
+            );
             std::fs::remove_dir_all(&dir).ok(); // best-effort: test cleanup: scratch removal must never fail the test
         }
 
@@ -1278,6 +1499,270 @@ mod tests {
     }
 
     #[test]
+    fn default_from_named_pane_restores_base_storage_and_drops_pinned_credentials() {
+        let base = std::path::Path::new("/home/x/.thegn");
+        let root = profile_root(base, "work").unwrap();
+        let mut env: std::collections::HashMap<&str, std::ffi::OsString> =
+            std::collections::HashMap::new();
+        env.insert(DEFAULT_STATE_HOME_ENV, "/home/x/.local/state".into());
+        let key = root.join("ssh/id");
+        for (var, value) in credential_env(&root, Some(&key)) {
+            if let Some(value) = value {
+                env.insert(var, value.into());
+            }
+        }
+        // A user-chosen gh dir that is not the profile's must survive.
+        env.insert("GH_CONFIG_DIR", "/elsewhere/gh".into());
+        let lookup = |var: &str| env.get(var).cloned();
+
+        let edits = default_restore_env("default", Some("work"), &root, &lookup);
+        let get = |var: &str| {
+            edits
+                .iter()
+                .find(|(v, _)| *v == var)
+                .map(|(_, x)| x.clone())
+        };
+        assert_eq!(get("THEGN_DIR"), Some(Some(base.as_os_str().to_owned())));
+        assert_eq!(
+            get("XDG_STATE_HOME"),
+            Some(Some("/home/x/.local/state".into()))
+        );
+        assert_eq!(get("THEGN_PROFILE"), Some(None));
+        assert_eq!(get(DEFAULT_STATE_HOME_ENV), Some(None));
+        assert_eq!(get("GIT_CONFIG_GLOBAL"), Some(None));
+        assert_eq!(get("GNUPGHOME"), Some(None));
+        assert_eq!(get("GIT_SSH_COMMAND"), Some(None));
+        assert_eq!(get("GH_CONFIG_DIR"), None, "a non-profile value is kept");
+
+        // Missing pre-reroot state home ⇒ unset, so the platform default applies.
+        let bare = |_: &str| None;
+        let edits = default_restore_env("default", Some("work"), &root, &bare);
+        assert!(edits.contains(&("XDG_STATE_HOME", None)));
+    }
+
+    #[test]
+    fn reroot_default_from_named_pane_applies_restoration_in_fresh_process() {
+        const CHILD: &str = "THEGN_PROFILE_REROOT_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            reroot(Some("default")).unwrap();
+            let base = PathBuf::from(std::env::var_os("THEGN_PROFILE_REROOT_TEST_BASE").unwrap());
+            assert_eq!(active().root, base);
+            assert_eq!(default_state_home(), PathBuf::from("/test/default-state"));
+            assert_eq!(std::env::var_os("THEGN_DIR"), Some(base.into_os_string()));
+            assert_eq!(
+                std::env::var_os("XDG_STATE_HOME"),
+                Some(PathBuf::from("/test/default-state").into_os_string())
+            );
+            assert_eq!(std::env::var_os("THEGN_PROFILE"), None);
+            assert_eq!(std::env::var_os(DEFAULT_STATE_HOME_ENV), None);
+            for var in [
+                "GIT_CONFIG_GLOBAL",
+                "GH_CONFIG_DIR",
+                "GNUPGHOME",
+                "GIT_SSH_COMMAND",
+            ] {
+                assert_eq!(std::env::var_os(var), None, "{var} remains pinned");
+            }
+            return;
+        }
+
+        let base = std::env::temp_dir().join(format!(
+            "thegn-reroot-default-{}-{}",
+            std::process::id(),
+            util::now()
+        ));
+        let root = profile_root(&base, "work").unwrap();
+        let key = root.join("ssh/id");
+        let executable = std::env::current_exe().unwrap();
+        let mut child = std::process::Command::new(executable);
+        child
+            .arg("--exact")
+            .arg("profile::tests::reroot_default_from_named_pane_applies_restoration_in_fresh_process")
+            .arg("--nocapture")
+            .env_clear()
+            .env(CHILD, "1")
+            .env("THEGN_PROFILE_REROOT_TEST_BASE", &base)
+            .env("THEGN_DIR", &root)
+            .env("XDG_STATE_HOME", root.join("state"))
+            .env("THEGN_DEFAULT_STATE_HOME", "/test/default-state")
+            .env("THEGN_PROFILE", "work");
+        for (var, value) in credential_env(&root, Some(&key)) {
+            if let Some(value) = value {
+                child.env(var, value);
+            }
+        }
+        let status = child.status().unwrap();
+        assert!(status.success(), "fresh-process reroot assertion failed");
+        let _ = std::fs::remove_dir_all(&base); // best-effort: test cleanup: scratch removal must never fail the test
+    }
+
+    #[test]
+    fn default_restore_is_a_noop_outside_an_inherited_named_root() {
+        let base = std::path::Path::new("/home/x/.thegn");
+        let root = profile_root(base, "work").unwrap();
+        let env = |_: &str| Some(std::ffi::OsString::from("x"));
+        // Plain default launch, a named selection, or a marker that does not
+        // match the current root leave the environment alone.
+        assert!(default_restore_env("default", None, base, &env).is_empty());
+        assert!(default_restore_env("default", Some("default"), base, &env).is_empty());
+        assert!(default_restore_env("work", Some("work"), &root, &env).is_empty());
+        assert!(default_restore_env("default", Some("other"), &root, &env).is_empty());
+        assert!(default_restore_env("default", Some("work"), base, &env).is_empty());
+    }
+
+    #[test]
+
+    fn switching_profile_from_an_inherited_root_recovers_the_shared_base() {
+        // Regression: `thegn --profile personal` from a `work` pane (which
+        // inherits THEGN_DIR=<base>/profiles/work and THEGN_PROFILE=work)
+        // used the work root as the base, nesting a fresh empty profile at
+        // <base>/profiles/work/profiles/personal.
+        let base = std::path::Path::new("/home/x/.thegn");
+        let work = profile_root(base, "work").unwrap();
+        let recovered =
+            inherited_reroot_base(&work, "personal", Some("work"), true, &work.join("state"));
+        assert_eq!(recovered.as_deref(), Some(base));
+        assert_eq!(
+            profile_root(recovered.as_deref().unwrap(), "personal").unwrap(),
+            base.join("profiles/personal")
+        );
+        // A capped on-disk name advertised by the marker is recognised too.
+        let capped = cap_name("client-acme-frontend-migration-squad-two", 32);
+        let capped_root = profile_root(base, &capped).unwrap();
+        assert_eq!(
+            inherited_reroot_base(
+                &capped_root,
+                "client-acme-frontend-migration-squad-two",
+                Some(&capped),
+                true,
+                &capped_root.join("state"),
+            )
+            .as_deref(),
+            Some(base)
+        );
+        // Same-profile inheritance is unchanged; an unrelated THEGN_DIR whose
+        // last components do not match the marker is never stripped.
+        assert_eq!(
+            inherited_reroot_base(&work, "work", None, false, base).as_deref(),
+            Some(base)
+        );
+        assert_eq!(
+            inherited_reroot_base(&work, "personal", Some("other"), true, &work.join("state")),
+            None
+        );
+        assert_eq!(
+            inherited_reroot_base(&work, "personal", None, true, &work.join("state")),
+            None
+        );
+        assert_eq!(
+            inherited_reroot_base(&work, "personal", Some("work"), false, &work.join("state")),
+            None
+        );
+        assert_eq!(
+            inherited_reroot_base(&work, "personal", Some("work"), true, base),
+            None
+        );
+        assert_eq!(
+            inherited_reroot_base(base, "personal", Some("work"), true, base),
+            None
+        );
+        // The default target keeps its existing (non-reroot) path.
+        assert_eq!(
+            inherited_reroot_base(&work, "default", Some("work"), true, &work.join("state")),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn profile_switch_startup_recovers_only_confirmed_inherited_roots_and_clears_ssh() {
+        const CHILD_FLAG: &str = "THEGN_PROFILE_REROOT_CHILD";
+        const SOURCE_COMMAND: &str = "ssh -i /fixture/work/configured-key -o IdentitiesOnly=yes";
+
+        if let Ok(mode) = std::env::var(CHILD_FLAG) {
+            let expected_root = PathBuf::from(std::env::var_os("THEGN_EXPECTED_ROOT").unwrap());
+            let expected_default_state =
+                PathBuf::from(std::env::var_os("THEGN_EXPECTED_DEFAULT_STATE").unwrap());
+            reroot(Some("personal")).unwrap();
+            assert_eq!(util::thegn_dir(), expected_root);
+            assert_eq!(
+                std::env::var_os("XDG_STATE_HOME"),
+                Some(expected_root.join("state").into())
+            );
+            assert_eq!(
+                std::env::var_os(DEFAULT_STATE_HOME_ENV),
+                Some(expected_default_state.into())
+            );
+            if mode == "inherited" {
+                assert!(std::env::var_os("GIT_SSH_COMMAND").is_none());
+            } else {
+                assert_eq!(std::env::var("GIT_SSH_COMMAND").unwrap(), SOURCE_COMMAND);
+            }
+            return;
+        }
+
+        let scratch = std::env::temp_dir().join(format!(
+            "thegn-profile-startup-{}-{}",
+            std::process::id(),
+            util::now()
+        ));
+        let base = scratch.join("app");
+        let source_root = base.join("profiles/work");
+        let default_state = scratch.join("default-state");
+        let executable = std::env::current_exe().unwrap();
+        for source_command in [
+            credential_env(&source_root, Some(&source_root.join("ssh/id")))
+                .into_iter()
+                .find_map(|(name, value)| (name == "GIT_SSH_COMMAND").then_some(value).flatten())
+                .unwrap(),
+            SOURCE_COMMAND.to_owned(),
+        ] {
+            let status = std::process::Command::new(&executable)
+                .args([
+                    "--exact",
+                    "profile::tests::profile_switch_startup_recovers_only_confirmed_inherited_roots_and_clears_ssh",
+                    "--nocapture",
+                ])
+                .env_clear()
+                .env(CHILD_FLAG, "inherited")
+                .env("THEGN_DIR", &source_root)
+                .env("THEGN_PROFILE", "work")
+                .env("XDG_STATE_HOME", source_root.join("state"))
+                .env(DEFAULT_STATE_HOME_ENV, &default_state)
+                .env("THEGN_EXPECTED_ROOT", base.join("profiles/personal"))
+                .env("THEGN_EXPECTED_DEFAULT_STATE", &default_state)
+                .env("GIT_SSH_COMMAND", source_command)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+
+        // An independently configured app base can look like a profile root.
+        // Without both startup markers, preserve it as the base and nest target.
+        let configured_base = scratch.join("configured/profiles/work");
+        let expected_nested_root = configured_base.join("profiles/personal");
+        let status = std::process::Command::new(executable)
+            .args([
+                "--exact",
+                "profile::tests::profile_switch_startup_recovers_only_confirmed_inherited_roots_and_clears_ssh",
+                "--nocapture",
+            ])
+            .env_clear()
+            .env(CHILD_FLAG, "independent")
+            .env("THEGN_DIR", &configured_base)
+            .env("THEGN_PROFILE", "work")
+            .env("XDG_STATE_HOME", scratch.join("configured-state"))
+            .env("THEGN_EXPECTED_ROOT", &expected_nested_root)
+            .env("THEGN_EXPECTED_DEFAULT_STATE", scratch.join("configured-state"))
+            .env("GIT_SSH_COMMAND", SOURCE_COMMAND)
+            .env_remove(DEFAULT_STATE_HOME_ENV)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let _ = std::fs::remove_dir_all(scratch);
+    }
+
+    #[test]
     fn profile_root_none_for_default_named_under_base() {
         let base = std::path::Path::new("/home/x/.thegn");
         assert_eq!(profile_root(base, "default"), None);
@@ -1337,6 +1822,7 @@ mod tests {
                 "KUBECONFIG",
                 "SSH_AUTH_SOCK",
                 "SSH_AGENT_PID",
+                "THEGN_SESSION",
                 "GIT_CONFIG_KEY_0",
                 "GIT_CONFIG_VALUE_0",
             ]
@@ -1366,6 +1852,7 @@ mod tests {
             "KUBECONFIG",
             "SSH_AUTH_SOCK",
             "SSH_AGENT_PID",
+            "THEGN_SESSION",
             "GIT_CONFIG_KEY_0",
             "GIT_CONFIG_VALUE_0",
         ] {

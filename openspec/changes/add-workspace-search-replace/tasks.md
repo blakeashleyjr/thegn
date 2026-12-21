@@ -80,7 +80,12 @@
 
 ## 9. Validation
 
-- [ ] 9.1 e2e spec for the overlay (record baselines). OPEN (THE-135 archives after this) — DEFERRED — the e2e
-      baselines are stale repo-wide (see CLAUDE.md); not re-recorded here.
+- [ ] 9.1 Live TUI/e2e coverage for THE-135 drag release and Files-preview
+      fixture routes. Unit coverage now exercises release routing plus DOCX,
+      archive, and unknown-binary Files-preview routes. Still needs execution
+      on the interactive Linux runner; this lane forbids builds/tests and its
+      local runner configuration is unavailable. Archive/corrupt-archive and
+      bounded-extraction fallbacks remain covered by the existing preview-pane
+      tests below the TUI.
 - [x] 9.2 Scoped tests green (`cargo nextest run -p thegn-core` /
       `-p thegn-host`). `/opsx:sync` + full `just ci` remain a pre-PR step.

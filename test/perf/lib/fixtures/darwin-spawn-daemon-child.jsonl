@@ -1,0 +1,5 @@
+{"kind":"collector","status":"started","observed_at":98.0}
+{"observed_at":99.0,"global_seq_num":1,"actor":[20,1],"parent":[20,1],"child":[21,2]}
+{"observed_at":150.0,"global_seq_num":2,"actor":[20,1],"parent":[20,1],"child":[22,3]}
+{"observed_at":401.0,"global_seq_num":3,"actor":[20,1],"parent":[20,1],"child":[23,4]}
+{"kind":"collector","status":"stopped","observed_at":402.0}

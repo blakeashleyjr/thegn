@@ -141,6 +141,7 @@ mod unix {
 
     #[test]
     fn capability_hung_helper_returns_with_bounded_capture() {
+        let _lane = crate::bounded_git_probe::capability_lane_test_lock();
         static COUNTER: AtomicUsize = AtomicUsize::new(0);
         let dir = tempfile::tempdir().unwrap();
         let mut command = private_shell(dir.path(), "exec \"$1\" 5");
@@ -160,9 +161,64 @@ mod unix {
         assert_eq!(COUNTER.load(Ordering::Acquire), 0);
     }
 
+    #[test]
+    fn capability_probes_allow_overlapping_bounded_lookups() {
+        let sleep = fixture_tool("sleep");
+        let workers = (0..4)
+            .map(|_| {
+                let sleep = sleep.clone();
+                std::thread::spawn(move || {
+                    let mut command = std::process::Command::new(sleep);
+                    command.arg("0.1");
+                    crate::bounded_git_probe::capture_capability(
+                        command,
+                        Duration::from_secs(1),
+                        1024 * 1024,
+                    )
+                    .unwrap()
+                    .status
+                    .success()
+                })
+            })
+            .collect::<Vec<_>>();
+        assert!(workers.into_iter().all(|worker| worker.join().unwrap()));
+    }
+
+    #[test]
+    fn nix_signing_generation_and_conversion_enforce_the_child_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let deadline = Duration::from_millis(100);
+        let sleep = format!("'{}' 10", fixture_tool("sleep").display());
+        let generate = private_shell(dir.path(), &sleep);
+        let error = crate::nix_signing::generate_key_with_deadline(generate, deadline).unwrap_err();
+        assert_eq!(
+            error
+                .downcast_ref::<crate::bounded_git_probe::ProbeError>()
+                .unwrap()
+                .kind(),
+            crate::bounded_git_probe::ProbeErrorKind::Timeout
+        );
+
+        let convert = private_shell(dir.path(), &sleep);
+        let error = crate::nix_signing::convert_secret_to_public_with_deadline(
+            convert,
+            "thegn-test-1:c2VjcmV0",
+            deadline,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error
+                .downcast_ref::<crate::bounded_git_probe::ProbeError>()
+                .unwrap()
+                .kind(),
+            crate::bounded_git_probe::ProbeErrorKind::Timeout
+        );
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn timed_out_capability_child_is_killed_and_reaped() {
+        let _lane = crate::bounded_git_probe::capability_lane_test_lock();
         let dir = tempfile::tempdir().unwrap();
         let pid_file = dir.path().join("child.pid");
         let mut command = private_shell(
@@ -222,6 +278,29 @@ mod unix {
             !proc_entry.exists(),
             "timed-out SSH child {pid} was not reaped"
         );
+    }
+
+    #[test]
+    fn ssh_probe_record_survives_long_profile_output_before_and_after_it() {
+        const MARKER: &str = "THEGN_SSH_PROBE DTACH=1 MOSH=0";
+        let banner = "x".repeat(5000);
+        let trailing = "y".repeat(5000);
+        for script in [
+            format!("printf '%s\\n' '{banner}'; printf '%s\\n' '{MARKER}'"),
+            format!("printf '%s\\n' '{MARKER}'; printf '%s' '{trailing}'"),
+        ] {
+            let (result, stdout) = crate::ssh_probe::run_probe(
+                &[
+                    fixture_tool("sh").to_string_lossy().into_owned(),
+                    "-c".into(),
+                    script,
+                ],
+                Duration::from_secs(10),
+            )
+            .expect("shell argv");
+            assert_eq!(result, crate::ssh_probe::SshProbeResult::Reachable);
+            assert!(stdout.contains(MARKER), "{stdout:?}");
+        }
     }
 
     #[test]

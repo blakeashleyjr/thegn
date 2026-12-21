@@ -80,7 +80,7 @@ fn http_client_with_proxy(
 ) -> Result<reqwest::Client, VoiceError> {
     let url = url::Url::parse(endpoint)
         .map_err(|_| VoiceError::InvalidInput("invalid HTTP endpoint URL".into()))?;
-    let mut builder = reqwest::Client::builder()
+    let mut builder = crate::reqwest_client_builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10));
     if let Some(proxy) = proxy {

@@ -8,9 +8,11 @@ import io
 import json
 import os
 import stat
+import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import tomllib
 import unittest
 import zipfile
@@ -411,6 +413,17 @@ class ReleaseRendererTests(unittest.TestCase):
                 self.assertNotRegex(text, r"[0-9a-f]{64}")
                 self.assertNotIn("secret", text.lower())
 
+    def test_release_batteries_entry_binds_metadata_and_preserves_development_flake(self) -> None:
+        release_entry = (ROOT / "nix/batteries-release.nix").read_text(encoding="utf-8")
+        batteries = (ROOT / "nix/batteries.nix").read_text(encoding="utf-8")
+        flake = (ROOT / "flake.nix").read_text(encoding="utf-8")
+        self.assertIn('sha256sum ${verifiedBinary}', release_entry)
+        self.assertIn('test "$actual_digest" = "${metadata.binary_sha256}"', release_entry)
+        self.assertIn('release-metadata.json', release_entry)
+        self.assertIn("THEGN_BATTERIES_RELEASE_METADATA", batteries)
+        self.assertIn("batteries = import ./nix/batteries.nix", flake)
+        self.assertIn("inherit pkgs thegn;", flake)
+
 
 class ReleaseManifestTests(unittest.TestCase):
     make_asset = ReleaseRendererTests.make_asset
@@ -798,6 +811,28 @@ class StagedPayloadTests(unittest.TestCase):
 
     target = "x86_64-unknown-linux-gnu"
 
+    def verified_attestation(self, archive: Path) -> Path:
+        archive_digest = release._sha256(archive)
+        verification = self.temp / "attestation.json"
+        verification.write_text(
+            json.dumps([{
+                "verificationResult": {
+                    "signature": {
+                        "certificate": {
+                            "sourceRepositoryURI": "https://github.com/blakeashleyjr/thegn",
+                            "buildSignerURI": "https://github.com/blakeashleyjr/thegn/.github/workflows/release.yml@refs/tags/" + self.tag,
+                            "sourceRepositoryDigest": "a" * 40,
+                            "runnerEnvironment": "github-hosted",
+                            "runInvocationURI": "https://github.com/blakeashleyjr/thegn/actions/runs/12345/attempts/1",
+                        }
+                    },
+                    "statement": {"subject": [{"digest": {"sha256": archive_digest}}]},
+                }
+            }]),
+            encoding="utf-8",
+        )
+        return verification
+
     def archive_and_trusted(self) -> tuple[Path, str, dict[str, str]]:
         archive, _ = self.make_asset(self.target)
         archive_name, _ = release._asset_names(self.manifest, self.tag, self.target)
@@ -937,6 +972,71 @@ class StagedPayloadTests(unittest.TestCase):
                 parent / "stage",
                 {},
             )
+
+    def test_stage_verified_binary_emits_attested_release_metadata(self) -> None:
+        archive, _, _ = self.archive_and_trusted()
+        verification = self.verified_attestation(archive)
+        parent = self.temp / "verified"
+        parent.mkdir()
+        output = parent / "stage"
+        metadata_path = parent / "release-metadata.json"
+        metadata = release.stage_verified_binary(
+            self.manifest,
+            self.tag,
+            self.assets,
+            self.target,
+            output,
+            metadata_path,
+            verification,
+            repository="blakeashleyjr/thegn",
+            server_url="https://github.com",
+            source_digest="a" * 40,
+            run_id="12345",
+        )
+        self.assertEqual(release._sha256(output / "thegn"), metadata["binary_sha256"])
+        self.assertEqual(metadata, json.loads(metadata_path.read_text(encoding="utf-8")))
+
+    def test_stage_verified_binary_refuses_missing_attestation_before_staging(self) -> None:
+        self.archive_and_trusted()
+        parent = self.temp / "verified"
+        parent.mkdir()
+        with self.assertRaisesRegex(release.ReleaseError, "cannot inspect attestation"):
+            release.stage_verified_binary(
+                self.manifest,
+                self.tag,
+                self.assets,
+                self.target,
+                parent / "stage",
+                parent / "release-metadata.json",
+                parent / "missing-attestation.json",
+                repository="blakeashleyjr/thegn",
+                server_url="https://github.com",
+                source_digest="a" * 40,
+                run_id="12345",
+            )
+        self.assertEqual([], list(parent.iterdir()))
+
+    def test_stage_verified_binary_refuses_tampered_archive(self) -> None:
+        archive, _, _ = self.archive_and_trusted()
+        verification = self.verified_attestation(archive)
+        archive.write_bytes(archive.read_bytes() + b"tampered")
+        parent = self.temp / "verified"
+        parent.mkdir()
+        with self.assertRaisesRegex(release.ReleaseError, "attestation subject digest"):
+            release.stage_verified_binary(
+                self.manifest,
+                self.tag,
+                self.assets,
+                self.target,
+                parent / "stage",
+                parent / "release-metadata.json",
+                verification,
+                repository="blakeashleyjr/thegn",
+                server_url="https://github.com",
+                source_digest="a" * 40,
+                run_id="12345",
+            )
+        self.assertEqual([], list(parent.iterdir()))
 
     def make_payload(self) -> Path:
         payload = self.temp / "payload"
@@ -2110,6 +2210,557 @@ class PublicationSagaTests(unittest.TestCase):
         )
         self.assertEqual("inconsistent", ledger["state"])
         self.assertTrue(ledger["reconcile_required"])
+
+
+class PublicationLedgerTests(unittest.TestCase):
+    TAG = "v1.2.3"
+    MANIFEST_SHA = "b" * 64
+
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.remote = Path(self.temporary.name) / "ledger.git"
+        self.bundle = Path(self.temporary.name) / "candidate.bundle"
+        self.bundle.write_bytes(b"recoverable candidate fixture")
+        subprocess.run(["git", "init", "--bare", str(self.remote)], check=True, capture_output=True)
+        self.identity = {
+            "tag": self.TAG,
+            "tag_object": "c" * 40,
+            "source_commit": "d" * 40,
+            "workflow_sha": "e" * 40,
+            "release_run_id": "12345",
+            "release_run_attempt": 1,
+            "repository": "owner/thegn",
+        }
+
+    def intent(self, target: str) -> dict[str, object]:
+        return release.publication_ledger_intent(
+            str(self.remote),
+            tag=self.TAG,
+            manifest_sha256=self.MANIFEST_SHA,
+            identity=self.identity,
+            target=target,
+            old_oid="a" * 40,
+            candidate_oid=("1" if target == "homebrew" else "2") * 40,
+            target_repository=("owner/homebrew-thegn" if target == "homebrew" else "archlinux/thegn-bin"),
+            target_ref=("refs/heads/main" if target == "homebrew" else "refs/heads/master"),
+            candidate_bundle=self.bundle,
+            approved_blobs=(
+                {"Formula/thegn.rb": "3" * 64}
+                if target == "homebrew"
+                else {"PKGBUILD": "4" * 64, ".SRCINFO": "5" * 64}
+            ),
+        )
+
+    def test_concurrent_target_intents_are_both_retained(self) -> None:
+        barrier = threading.Barrier(2)
+        failures: list[BaseException] = []
+
+        def write_intent(target: str) -> None:
+            try:
+                barrier.wait()
+                self.intent(target)
+            except BaseException as error:
+                failures.append(error)
+
+        writers = [threading.Thread(target=write_intent, args=(target,)) for target in ("homebrew", "aur")]
+        for writer in writers:
+            writer.start()
+        for writer in writers:
+            writer.join()
+        self.assertEqual([], failures)
+        ledger = release.read_publication_ledger(str(self.remote), tag=self.TAG)
+        self.assertEqual("1" * 40, ledger["targets"]["homebrew"]["candidate_oid"])
+        self.assertEqual("2" * 40, ledger["targets"]["aur"]["candidate_oid"])
+        self.assertTrue(ledger["targets"]["homebrew"]["candidate_bundle"])
+
+    def test_lost_ledger_creation_race_is_retried(self) -> None:
+        # The other broker creates the ledger ref between this push's ref
+        # advertisement and its server-side update; the server then rejects
+        # the create with "reference already exists" rather than a stale lease.
+        real_git = release._ledger_git
+        raced = []
+
+        def racing_git(*arguments: str, cwd: Path) -> str:
+            if "push" in arguments and not raced:
+                raced.append(True)
+                with mock.patch.object(release, "_ledger_git", real_git):
+                    self.intent("aur")
+                raise release.ReleaseError(
+                    "publication ledger git operation failed: remote: error: cannot lock ref "
+                    "'refs/heads/release-publication-ledger/x': reference already exists\n"
+                    " ! [remote rejected] HEAD -> release-publication-ledger/x "
+                    "(reference already exists)"
+                )
+            return real_git(*arguments, cwd=cwd)
+
+        with mock.patch.object(release, "_ledger_git", racing_git):
+            self.intent("homebrew")
+        self.assertEqual([True], raced)
+        ledger = release.read_publication_ledger(str(self.remote), tag=self.TAG)
+        self.assertEqual("1" * 40, ledger["targets"]["homebrew"]["candidate_oid"])
+        self.assertEqual("2" * 40, ledger["targets"]["aur"]["candidate_oid"])
+
+    def test_intent_survives_crash_before_first_external_push(self) -> None:
+        self.intent("homebrew")
+        self.intent("aur")
+        self.bundle.unlink()
+        ledger = release.read_publication_ledger(str(self.remote), tag=self.TAG)
+        target = ledger["targets"]["homebrew"]
+        self.assertEqual("1" * 40, target["candidate_oid"])
+        self.assertIn("cmVjb3ZlcmFibGUgY2FuZGlkYXRlIGZpeHR1cmU=", target["candidate_bundle"])
+        self.assertIsNone(target["outcome"])
+        self.assertEqual("2" * 40, ledger["targets"]["aur"]["candidate_oid"])
+
+    def test_conflicting_manifest_or_intent_cannot_replace_approved_state(self) -> None:
+        self.intent("homebrew")
+        with self.assertRaisesRegex(release.ReleaseError, "different verified manifest"):
+            release.publication_ledger_intent(
+                str(self.remote),
+                tag=self.TAG,
+                manifest_sha256="f" * 64,
+                identity={**self.identity, "source_commit": "9" * 40},
+                target="aur",
+                old_oid="a" * 40,
+                candidate_oid="2" * 40,
+                target_repository="archlinux/thegn-bin",
+                target_ref="refs/heads/master",
+                candidate_bundle=self.bundle,
+                approved_blobs={"PKGBUILD": "4" * 64, ".SRCINFO": "5" * 64},
+            )
+        with self.assertRaisesRegex(release.ReleaseError, "already fixed"):
+            release.publication_ledger_intent(
+                str(self.remote),
+                tag=self.TAG,
+                manifest_sha256=self.MANIFEST_SHA,
+                identity=self.identity,
+                target="homebrew",
+                old_oid="a" * 40,
+                candidate_oid="9" * 40,
+                target_repository="owner/homebrew-thegn",
+                target_ref="refs/heads/main",
+                candidate_bundle=self.bundle,
+                approved_blobs={"Formula/thegn.rb": "3" * 64},
+            )
+
+    def test_fresh_workflow_reads_durable_outcomes_from_remote_ref(self) -> None:
+        for target in ("homebrew", "aur"):
+            self.intent(target)
+        release.publication_ledger_outcome(
+            str(self.remote),
+            tag=self.TAG,
+            manifest_sha256=self.MANIFEST_SHA,
+            target="homebrew",
+            outcome="committed",
+            observed_oid="1" * 40,
+        )
+        ledger = release.read_publication_ledger(str(self.remote), tag=self.TAG)
+        self.assertEqual("committed", ledger["targets"]["homebrew"]["outcome"])
+        self.assertIsNone(ledger["targets"]["aur"]["outcome"])
+
+    def test_unknown_observation_can_be_followed_by_verified_candidate(self) -> None:
+        self.intent("homebrew")
+        for outcome, observed in (("unknown", "unknown"), ("committed", "1" * 40)):
+            release.publication_ledger_outcome(
+                str(self.remote),
+                tag=self.TAG,
+                manifest_sha256=self.MANIFEST_SHA,
+                target="homebrew",
+                outcome=outcome,
+                observed_oid=observed,
+            )
+        ledger = release.read_publication_ledger(str(self.remote), tag=self.TAG)
+        target = ledger["targets"]["homebrew"]
+        self.assertEqual("committed", target["outcome"])
+        self.assertEqual(2, len(target["observations"]))
+
+
+class PublicationReconcileTests(unittest.TestCase):
+    TAG = "v1.2.3"
+    MANIFEST_SHA = "b" * 64
+
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.ledger_remote = self.root / "ledger.git"
+        self.registry_remote = self.root / "owner" / "homebrew-thegn.git"
+        self.aur_remote = self.root / "archlinux" / "thegn-bin.git"
+        self.repo = self.root / "repo"
+        self.aur_repo = self.root / "aur-repo"
+        self.bundle = self.root / "candidate.bundle"
+        self.registry_remote.parent.mkdir(parents=True)
+        self.aur_remote.parent.mkdir(parents=True)
+        for remote in (self.ledger_remote, self.registry_remote, self.aur_remote):
+            subprocess.run(
+                ["git", "init", "--bare", str(remote)], check=True, capture_output=True
+            )
+        subprocess.run(
+            ["git", "init", str(self.repo)], check=True, capture_output=True
+        )
+        subprocess.run(["git", "-C", str(self.repo), "config", "user.name", "Fixture"], check=True)
+        subprocess.run(
+            ["git", "-C", str(self.repo), "config", "user.email", "fixture@example.invalid"],
+            check=True,
+        )
+        self.write_formula(
+            'version "1.2.3"\n'
+            'url "https://example.invalid/releases/download/v1.2.3/thegn.tar.gz"\n'
+        )
+        self.git("add", "Formula/thegn.rb")
+        self.git("commit", "-m", "old")
+        self.old_oid = self.git("rev-parse", "HEAD")
+        self.git("push", str(self.registry_remote), "HEAD:refs/heads/main")
+        self.write_formula(
+            'version "1.2.3"\n'
+            'url "https://example.invalid/releases/download/v1.2.3/thegn.tar.gz"\n'
+            "# candidate\n"
+        )
+        self.git("commit", "-am", "candidate")
+        self.candidate_oid = self.git("rev-parse", "HEAD")
+        self.git("bundle", "create", str(self.bundle), "HEAD")
+        self._setup_aur_candidate()
+
+    def _setup_aur_candidate(self) -> None:
+        subprocess.run(["git", "init", str(self.aur_repo)], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(self.aur_repo), "config", "user.name", "Fixture"], check=True)
+        subprocess.run(
+            ["git", "-C", str(self.aur_repo), "config", "user.email", "fixture@example.invalid"],
+            check=True,
+        )
+        (self.aur_repo / "PKGBUILD").write_text(
+            "pkgname=thegn-bin\npkgver=1.2.3\n"
+            "source=(https://example.invalid/releases/download/v1.2.3/thegn.tar.gz)\n",
+            encoding="utf-8",
+        )
+        (self.aur_repo / ".SRCINFO").write_text(
+            "pkgbase = thegn-bin\npkgver = 1.2.3\n", encoding="utf-8"
+        )
+        self._aur_git("add", "PKGBUILD", ".SRCINFO")
+        self._aur_git("commit", "-m", "candidate")
+        self.aur_candidate_oid = self._aur_git("rev-parse", "HEAD")
+        self._aur_git("bundle", "create", str(self.root / "aur-candidate.bundle"), "HEAD")
+
+    def _aur_git(self, *args: str) -> str:
+        result = subprocess.run(
+            ["git", "-C", str(self.aur_repo), *args], check=True,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        return result.stdout.strip()
+
+    def approve_aur(self, approved_blobs: dict[str, str] | None = None) -> None:
+        release.publication_ledger_intent(
+            str(self.ledger_remote),
+            tag=self.TAG,
+            manifest_sha256=self.MANIFEST_SHA,
+            identity={
+                "tag": self.TAG, "tag_object": "c" * 40, "source_commit": "d" * 40,
+                "workflow_sha": "e" * 40, "release_run_id": "12345",
+                "release_run_attempt": 1, "repository": "owner/thegn",
+            },
+            target="aur",
+            old_oid="",
+            candidate_oid=self.aur_candidate_oid,
+            target_repository="archlinux/thegn-bin",
+            target_ref="refs/heads/master",
+            candidate_bundle=self.root / "aur-candidate.bundle",
+            approved_blobs=approved_blobs or {
+                name: hashlib.sha256((self.aur_repo / name).read_bytes()).hexdigest()
+                for name in ("PKGBUILD", ".SRCINFO")
+            },
+        )
+
+    def git(self, *args: str) -> str:
+        result = subprocess.run(
+            ["git", "-C", str(self.repo), *args],
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        return result.stdout.strip()
+
+    def write_formula(self, content: str) -> None:
+        formula = self.repo / "Formula" / "thegn.rb"
+        formula.parent.mkdir(exist_ok=True)
+        formula.write_text(content, encoding="utf-8")
+
+    def approve(self, approved_blobs: dict[str, str] | None = None) -> None:
+        release.publication_ledger_intent(
+            str(self.ledger_remote),
+            tag=self.TAG,
+            manifest_sha256=self.MANIFEST_SHA,
+            identity={
+                "tag": self.TAG,
+                "tag_object": "c" * 40,
+                "source_commit": "d" * 40,
+                "workflow_sha": "e" * 40,
+                "release_run_id": "12345",
+                "release_run_attempt": 1,
+                "repository": "owner/thegn",
+            },
+            target="homebrew",
+            old_oid=self.old_oid,
+            candidate_oid=self.candidate_oid,
+            target_repository="owner/homebrew-thegn",
+            target_ref="refs/heads/main",
+            candidate_bundle=self.bundle,
+            approved_blobs=approved_blobs or {
+                "Formula/thegn.rb": hashlib.sha256(
+                    (self.repo / "Formula" / "thegn.rb").read_bytes()
+                ).hexdigest()
+            },
+        )
+
+    def reconcile(self, registry_remote: Path | None = None) -> dict[str, object]:
+        return release.publication_reconcile(
+            str(self.ledger_remote),
+            tag=self.TAG,
+            homebrew_remote=str(registry_remote or self.registry_remote),
+            aur_remote=str(self.aur_remote),
+        )
+
+    def test_recovers_candidate_tip_when_receipt_was_lost(self) -> None:
+        self.approve()
+        self.git("push", str(self.registry_remote), "HEAD:refs/heads/main")
+
+        result = self.reconcile()
+
+        self.assertEqual("verified", result["targets"]["homebrew"]["state"])
+        ledger = release.read_publication_ledger(str(self.ledger_remote), tag=self.TAG)
+        self.assertEqual("committed", ledger["targets"]["homebrew"]["outcome"])
+
+    def test_candidate_with_mismatched_metadata_is_not_recovered(self) -> None:
+        self.write_formula('version "9.9.9"\nurl "https://example.invalid/old.tar.gz"\n')
+        self.git("commit", "-am", "bad candidate metadata")
+        self.candidate_oid = self.git("rev-parse", "HEAD")
+        self.bundle.unlink()
+        self.git("bundle", "create", str(self.bundle), "HEAD")
+        self.approve()
+        self.git("push", str(self.registry_remote), "HEAD:refs/heads/main")
+
+        result = self.reconcile()
+
+        self.assertEqual("metadata_mismatch", result["targets"]["homebrew"]["state"])
+        ledger = release.read_publication_ledger(str(self.ledger_remote), tag=self.TAG)
+        self.assertIsNone(ledger["targets"]["homebrew"]["outcome"])
+
+    def test_approved_old_tip_is_pending(self) -> None:
+        self.approve()
+
+        result = self.reconcile()
+
+        self.assertEqual("pending", result["targets"]["homebrew"]["state"])
+
+    def test_old_tip_is_classified_before_malformed_candidate_bundle(self) -> None:
+        self.bundle.write_bytes(b"not a git bundle")
+        self.approve()
+
+        result = self.reconcile()
+
+        self.assertEqual("pending", result["targets"]["homebrew"]["state"])
+        self.assertEqual(self.old_oid, result["targets"]["homebrew"]["observed_oid"])
+
+    def test_wrong_repository_with_same_ref_withholds_receipt(self) -> None:
+        self.approve()
+        wrong_remote = self.root / "fork" / "homebrew-thegn.git"
+        wrong_remote.parent.mkdir()
+        subprocess.run(["git", "init", "--bare", str(wrong_remote)], check=True, capture_output=True)
+        self.git("push", str(wrong_remote), "HEAD:refs/heads/main")
+
+        result = self.reconcile(wrong_remote)
+
+        self.assertEqual("unreadable", result["targets"]["homebrew"]["state"])
+        ledger = release.read_publication_ledger(str(self.ledger_remote), tag=self.TAG)
+        self.assertIsNone(ledger["targets"]["homebrew"]["outcome"])
+
+    def test_full_ref_matching_ignores_suffix_matching_ref(self) -> None:
+        self.approve()
+        self.git("push", str(self.registry_remote), "HEAD:refs/heads/other/refs/heads/main")
+
+        result = self.reconcile()
+
+        # Only the exact approved ref counts: it still holds the old tip, not
+        # the candidate pushed under the suffix-matching ref.
+        self.assertEqual("pending", result["targets"]["homebrew"]["state"])
+        self.assertEqual(self.old_oid, result["targets"]["homebrew"]["observed_oid"])
+
+    def test_deleted_approved_ref_with_suffix_match_is_divergent(self) -> None:
+        self.approve()
+        self.git("push", str(self.registry_remote), "HEAD:refs/heads/other/refs/heads/main")
+        self.git("push", str(self.registry_remote), ":refs/heads/main")
+
+        result = self.reconcile()
+
+        self.assertEqual("divergent", result["targets"]["homebrew"]["state"])
+        self.assertIsNone(result["targets"]["homebrew"]["observed_oid"])
+
+    def test_divergent_maintainer_tip_is_reported_without_receipt(self) -> None:
+        self.approve()
+        self.write_formula('version "1.2.3"\n# maintainer update\n')
+        self.git("commit", "-am", "maintainer update")
+        self.git("push", str(self.registry_remote), "HEAD:refs/heads/main")
+
+        result = self.reconcile()
+
+        self.assertEqual("divergent", result["targets"]["homebrew"]["state"])
+        ledger = release.read_publication_ledger(str(self.ledger_remote), tag=self.TAG)
+        self.assertIsNone(ledger["targets"]["homebrew"]["outcome"])
+
+    def test_unreadable_remote_is_reported_distinctly(self) -> None:
+        self.approve()
+
+        result = self.reconcile(
+            self.root / "missing" / "owner" / "homebrew-thegn.git"
+        )
+
+        self.assertEqual("unreadable", result["targets"]["homebrew"]["state"])
+
+    def test_repeated_recovery_from_fresh_invocations_is_idempotent(self) -> None:
+        self.approve()
+        self.approve_aur()
+        self.git("push", str(self.registry_remote), "HEAD:refs/heads/main")
+        self._aur_git("push", str(self.aur_remote), "HEAD:refs/heads/master")
+        before = {
+            "homebrew": subprocess.run(
+                ["git", "ls-remote", str(self.registry_remote), "refs/heads/main"],
+                check=True, capture_output=True, text=True,
+            ).stdout,
+            "aur": subprocess.run(
+                ["git", "ls-remote", str(self.aur_remote), "refs/heads/master"],
+                check=True, capture_output=True, text=True,
+            ).stdout,
+        }
+
+        command = [
+            sys.executable,
+            str(RELEASE_PATH),
+            "publication-reconcile",
+            "--remote",
+            str(self.ledger_remote),
+            "--tag",
+            self.TAG,
+            "--homebrew-remote",
+            str(self.registry_remote),
+            "--aur-remote",
+            str(self.aur_remote),
+        ]
+        first_process = subprocess.run(
+            command, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+        )
+        second_process = subprocess.run(
+            command, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+        )
+        first = json.loads(first_process.stdout)
+        second = json.loads(second_process.stdout)
+
+        self.assertEqual(first, second)
+        self.assertEqual("complete", first["state"])
+        ledger = release.read_publication_ledger(str(self.ledger_remote), tag=self.TAG)
+        self.assertEqual(1, len(ledger["targets"]["homebrew"]["observations"]))
+        self.assertEqual(1, len(ledger["targets"]["aur"]["observations"]))
+        after = {
+            "homebrew": subprocess.run(
+                ["git", "ls-remote", str(self.registry_remote), "refs/heads/main"],
+                check=True, capture_output=True, text=True,
+            ).stdout,
+            "aur": subprocess.run(
+                ["git", "ls-remote", str(self.aur_remote), "refs/heads/master"],
+                check=True, capture_output=True, text=True,
+            ).stdout,
+        }
+        self.assertEqual(before, after)
+
+    def test_simultaneous_targets_report_independent_outcomes(self) -> None:
+        self.approve()
+        self.approve_aur()
+        self._aur_git("push", str(self.aur_remote), "HEAD:refs/heads/master")
+
+        result = self.reconcile()
+
+        self.assertEqual("pending", result["targets"]["homebrew"]["state"])
+        self.assertEqual("verified", result["targets"]["aur"]["state"])
+        self.assertEqual("partial", result["state"])
+
+    def test_aur_srcinfo_digest_disagreement_is_not_recovered(self) -> None:
+        self.approve_aur({
+            "PKGBUILD": hashlib.sha256((self.aur_repo / "PKGBUILD").read_bytes()).hexdigest(),
+            ".SRCINFO": "0" * 64,
+        })
+        self._aur_git("push", str(self.aur_remote), "HEAD:refs/heads/master")
+
+        result = self.reconcile()
+
+        self.assertEqual("metadata_mismatch", result["targets"]["aur"]["state"])
+        self.assertEqual(
+            self.aur_candidate_oid,
+            result["targets"]["aur"]["observed_oid"],
+        )
+        ledger = release.read_publication_ledger(str(self.ledger_remote), tag=self.TAG)
+        self.assertIsNone(ledger["targets"]["aur"]["outcome"])
+
+    def test_approved_absent_aur_ref_is_pending(self) -> None:
+        self.approve_aur()
+
+        result = self.reconcile()
+
+        self.assertEqual("pending", result["targets"]["aur"]["state"])
+        self.assertIsNone(result["targets"]["aur"]["observed_oid"])
+
+    def test_candidate_missing_srcinfo_is_metadata_mismatch(self) -> None:
+        self._aur_git("rm", ".SRCINFO")
+        self._aur_git("commit", "-m", "remove metadata")
+        self.aur_candidate_oid = self._aur_git("rev-parse", "HEAD")
+        bundle = self.root / "aur-candidate.bundle"
+        bundle.unlink()
+        self._aur_git("bundle", "create", str(bundle), "HEAD")
+        self.approve_aur({"PKGBUILD": "4" * 64, ".SRCINFO": "5" * 64})
+        self._aur_git("push", str(self.aur_remote), "HEAD:refs/heads/master")
+
+        result = self.reconcile()
+
+        self.assertEqual("metadata_mismatch", result["targets"]["aur"]["state"])
+        self.assertEqual(self.aur_candidate_oid, result["targets"]["aur"]["observed_oid"])
+
+    def test_receipt_persistence_failure_does_not_suppress_other_target(self) -> None:
+        self.approve()
+        self.approve_aur()
+        self.git("push", str(self.registry_remote), "HEAD:refs/heads/main")
+        self._aur_git("push", str(self.aur_remote), "HEAD:refs/heads/master")
+        real_outcome = release.publication_ledger_outcome
+
+        def reject_homebrew(remote: str, **arguments: object) -> dict[str, object]:
+            if arguments["target"] == "homebrew":
+                raise release.ReleaseError("ledger CAS rejected")
+            return real_outcome(remote, **arguments)
+
+        with mock.patch.object(release, "publication_ledger_outcome", reject_homebrew):
+            result = self.reconcile()
+
+        self.assertEqual(
+            "receipt_persistence_failed", result["targets"]["homebrew"]["state"]
+        )
+        self.assertEqual("verified", result["targets"]["aur"]["state"])
+        self.assertEqual(
+            self.candidate_oid,
+            result["targets"]["homebrew"]["observed_oid"],
+        )
+
+    def test_unreadable_transport_name_with_metadata_is_not_misclassified(self) -> None:
+        self.approve()
+        missing = self.root / "missing-metadata" / "owner" / "homebrew-thegn.git"
+
+        result = self.reconcile(missing)
+
+        self.assertEqual("unreadable", result["targets"]["homebrew"]["state"])
+
+    def test_same_tag_candidate_with_wrong_manifest_digest_is_rejected(self) -> None:
+        self.approve({"Formula/thegn.rb": "0" * 64})
+        self.git("push", str(self.registry_remote), "HEAD:refs/heads/main")
+
+        result = self.reconcile()
+
+        self.assertEqual("metadata_mismatch", result["targets"]["homebrew"]["state"])
 
 
 class ReleaseAssetSizePrecheckTests(unittest.TestCase):

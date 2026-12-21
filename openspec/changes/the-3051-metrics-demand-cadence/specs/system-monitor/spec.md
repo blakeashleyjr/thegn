@@ -3,8 +3,8 @@
 ## Requirement: Host metrics sampling follows active consumer demand
 
 The host stats ticker SHALL construct and sample the base metrics sampler only
-while a metric widget or monitor surface is visible, a resource alert rule is
-armed, or the Observe feed is enabled. With none of those consumers active, it
+while a metric widget or monitor surface is visible or a resource alert rule
+is armed. With none of those consumers active, it
 SHALL publish no stats tick and perform no base stats collection. A newly active
 consumer SHALL resume sampling at its applicable configured or fast cadence.
 When only targeted process readings are demanded, the sampler SHALL skip its
@@ -24,8 +24,8 @@ stats sample arrives, without enabling the full process sampler.
 
 #### Scenario: No base metrics consumers
 
-- **WHEN** all metric widgets and monitor surfaces are hidden, alerts are
-  disarmed, and Observe is disabled
+- **WHEN** all metric widgets and monitor surfaces are hidden and alerts are
+  disarmed
 - **THEN** the ticker constructs no stats sampler, publishes no stats wake,
   and performs no base metrics sample
 

@@ -1,0 +1,7 @@
+window "thegn"
+  dialog "Command palette" [modal]
+    combobox "Search commands" [focused, expanded] (actionable) = "detach"
+    listbox "Commands"
+      listboxoption "Close pane (detach)" (actionable) -- "shortcut Ctrl+Shift+W · Alt+W"
+      listboxoption "Close tab (detach)" (actionable) -- "shortcut Ctrl+Shift+Space X"
+      listboxoption "Detach — quit, keep panes running" [selected] (actionable)

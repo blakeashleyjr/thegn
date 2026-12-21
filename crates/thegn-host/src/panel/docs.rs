@@ -10,7 +10,7 @@ pub struct GitDocs {
     /// Weekly commit totals over the same window, oldest first.
     pub weekly: Vec<u32>,
     pub log: Vec<thegn_svc::git::LogRow>,
-    /// Commits in the window (the VELOCITY headline).
+    /// Commits in the fetched window (the VELOCITY headline labels its span).
     pub total: u32,
     /// A git history fetch failure, safe for one-line terminal display.
     pub error: Option<String>,
@@ -45,9 +45,13 @@ pub fn git_docs_from(
             .collect()
     });
 
+    // `git log --since N.weeks` reaches back further than the calendar's
+    // Monday-aligned first week. It can also return clock-skewed commits from
+    // next Monday onward; those commits are outside the current calendar.
+    let weekly = thegn_core::gitviz::weekly_counts(&epochs, now, weeks);
     GitDocs {
-        weekly: thegn_core::gitviz::weekly_counts(&epochs, now, weeks),
-        total: epochs.len() as u32,
+        total: weekly.iter().sum(),
+        weekly,
         log,
         error,
     }
@@ -87,12 +91,11 @@ pub struct PanelDocs {
     /// refreshed off-loop on the ticker. Feeds the far-right status chip + its
     /// modal.
     pub daemon: crate::chrome::DaemonStatus,
-    /// The daemon's live session list, fetched over the control socket when the
-    /// user opens the status modal (never on a timer — see
-    /// `handlers::status::probe_sessions`).
+    /// The daemon's live session list, updated from the shared sessions view
+    /// stream and shown in the status modal.
     pub daemon_sessions: crate::detail::DaemonSessions,
-    /// When the session list last landed (`None` until a probe answers) — the
-    /// modal's "as of N ago" staleness marker.
+    /// When the session list last landed (`None` until the first view body) —
+    /// the modal's "as of N ago" staleness marker.
     pub daemon_sessions_at: Option<std::time::Instant>,
     /// Cheatsheet groups from the effective keymap, refreshed on config
     /// reload (the keys section's content).
@@ -185,6 +188,22 @@ mod tests {
         assert!(!reason.contains('\n'));
         assert!(!reason.contains('\u{1b}'));
         assert!(reason.chars().count() <= 120);
+    }
+
+    #[test]
+    fn total_counts_only_commits_inside_the_weekly_window() {
+        // 2026-06-08 (a Monday) 00:00 UTC, plus an hour.
+        let now = 1_780_876_800 + 3600;
+        let week = 7 * 86_400;
+        let epochs = vec![
+            now - 60,           // this week
+            now - 2 * week,     // inside a 4-week window
+            now - 4 * week + 1, // `--since 4.weeks` returns it; before the first bar
+            now + 30 * 86_400,  // clock-skewed future commit
+        ];
+        let docs = git_docs_from(Ok(epochs), Ok(Vec::new()), now, 4);
+        assert_eq!(docs.total, docs.weekly.iter().sum::<u32>());
+        assert_eq!(docs.total, 2);
     }
 
     #[test]

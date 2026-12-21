@@ -246,7 +246,7 @@ fn request(model: &str, prompt: &str, stream: bool) -> Value {
 }
 
 async fn post_openai(base: &str, body: Value) -> reqwest::Response {
-    reqwest::Client::new()
+    thegn_svc::reqwest_client()
         .post(format!("{base}/v1/chat/completions"))
         .bearer_auth(signed_key())
         .json(&body)
@@ -515,7 +515,7 @@ async fn e2e_anthropic_stream_is_translated_from_openai_sse() {
     )];
     cfg.routes = vec![route("standard", vec![backend("openai", "claude-e2e")])];
     let (proxy, _, _proxy_task) = start_proxy(cfg).await;
-    let response = reqwest::Client::new()
+    let response = thegn_svc::reqwest_client()
         .post(format!("{proxy}/v1/messages"))
         .header("x-api-key", signed_key())
         .json(&json!({"model":"standard", "max_tokens":32, "messages":[{"role":"user","content":"hello"}], "stream":true}))
@@ -573,7 +573,7 @@ async fn e2e_budget_refusal_never_reaches_the_upstream() {
         now_ms(),
     );
     for path in ["/v1/chat/completions", "/v1/messages"] {
-        let response = reqwest::Client::new()
+        let response = thegn_svc::reqwest_client()
             .post(format!("{limited_proxy}{path}"))
             .bearer_auth(signed_key())
             .json(&json!({"model":"standard", "max_tokens":10, "messages":[{"role":"user","content":"hello"}]}))
@@ -839,7 +839,7 @@ fn captured_logs() -> &'static Arc<Mutex<Vec<u8>>> {
 }
 
 fn direct_client() -> reqwest::Client {
-    reqwest::Client::builder()
+    thegn_svc::reqwest_client_builder()
         .no_proxy()
         .build()
         .expect("direct e2e client builds")
@@ -886,7 +886,10 @@ async fn e2e_logs_never_contain_prompts_responses_or_keys() {
             .env_remove("no_proxy")
             .status()
             .unwrap();
-        assert!(status.success(), "e2e child failed with ambient proxies set");
+        assert!(
+            status.success(),
+            "e2e child failed with ambient proxies set"
+        );
         return;
     }
 
@@ -1021,11 +1024,7 @@ async fn e2e_logs_never_contain_prompts_responses_or_keys() {
     let mut failed_cfg = base_config();
     failed_cfg.providers = vec![
         provider("a", &failed, key_file(dir.path(), "failed-a-key")),
-        provider(
-            "b",
-            &second_failed,
-            key_file(dir.path(), "failed-b-key"),
-        ),
+        provider("b", &second_failed, key_file(dir.path(), "failed-b-key")),
     ];
     failed_cfg.routes = vec![route(
         "standard",

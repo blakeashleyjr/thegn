@@ -19,15 +19,17 @@
 //! qualifies. OCI containers are refused because their mounts are fixed before
 //! the throwaway gate checkout exists. Remote placement runs the gate on another
 //! host, and a bound socket (the Nix daemon, a `[sandbox] mounts` socket or
-//! device, or a mounted `/run`, `/var/run` or `/dev` tree) reaches a host service
-//! that the network boundary does not block.
+//! device, a mounted directory holding a socket, or a mounted `/run`,
+//! `/var/run`, `/dev`, `/tmp/.X11-unix`, `/tmp/.ICE-unix` or `/tmp/ssh-*` tree)
+//! reaches a host service that the network boundary does not block.
 //!
 //! The guarded entry masks the daemon socket, state run dir, runtime dir and
 //! Lead control dir; the sealed floor hides `$HOME`. The sealed command
-//! inherits only an allowlisted env ([`scrub_sealed_env`]).
+//! inherits only an allowlisted env (`scrub_sealed_env`).
 
 use std::path::{Path, PathBuf};
 
+use crate::platform::{SocketScan, scan_for_socket};
 use thegn_core::config::{Config, GateSandbox, MergeQueueConfig, Network};
 use thegn_core::sandbox::{Mount, SandboxSpec, SecretEnvFile};
 
@@ -84,15 +86,9 @@ fn sealed_spec(full: &Config, repo_root: &Path) -> Result<GateExec, String> {
     );
     match gate {
         AgentDispatch::Run(Some(spec)) if host_validation_isolated(&spec) => {
-            match spec.mounts.iter().find(|m| {
-                m.host != "/dev/null"
-                    && (reaches_host_services(&m.host)
-                        || std::fs::metadata(&m.host).is_ok_and(|md| !md.is_dir() && !md.is_file()))
-            }) {
-                Some(m) => Err(format!(
-                    "the sealed merge gate refuses mount '{}': it is, or contains, a host socket or device, which reaches a host service",
-                    m.dest
-                )),
+            let common_git = thegn_core::util::git_common_dir(repo_root);
+            match refused_mount(&spec, &common_git) {
+                Some(reason) => Err(reason),
                 None => Ok(GateExec::Sealed(Box::new(spec))),
             }
         }
@@ -101,6 +97,39 @@ fn sealed_spec(full: &Config, repo_root: &Path) -> Result<GateExec, String> {
             Err(with_runtime_remedy(reason))
         }
     }
+}
+
+/// Refuse a mount only when it survives the same checkout/common-git filter
+/// used by `gate_spec`, since discarded mounts never reach the child sandbox.
+pub(crate) fn refused_mount(spec: &SandboxSpec, common_git: &Path) -> Option<String> {
+    let original = spellings(&spec.worktree);
+    let common_spellings = spellings(common_git);
+    spec.mounts
+        .iter()
+        .filter(|mount| mount.host != "/dev/null")
+        .filter(|mount| !mount_is_removed_by_gate(mount, &original, &common_spellings))
+        .find_map(|mount| {
+            let refusal = if reaches_host_services(&mount.host)
+                || std::fs::metadata(&mount.host)
+                    .is_ok_and(|metadata| !metadata.is_dir() && !metadata.is_file())
+            {
+                Some("it is, or reaches, a host socket or device")
+            } else if std::fs::metadata(&mount.host).is_ok_and(|metadata| metadata.is_dir()) {
+                match scan_for_socket(Path::new(&mount.host)) {
+                    SocketScan::Clear => None,
+                    SocketScan::Found => Some("it contains a host socket"),
+                    SocketScan::Incomplete => Some("its host socket scan was incomplete"),
+                }
+            } else {
+                None
+            };
+            refusal.map(|reason| {
+                format!(
+                    "the sealed merge gate refuses mount '{}': {reason}; this is an infrastructure hold",
+                    mount.dest
+                )
+            })
+        })
 }
 
 /// Add the user actions that resolve a missing or unusable gate runtime.
@@ -117,7 +146,15 @@ fn with_runtime_remedy(reason: String) -> String {
 /// canonical spelling (`/var/run` -> `/run`). `/run/current-system` (a
 /// store symlink) is exempt.
 fn reaches_host_services(host: &str) -> bool {
-    const SERVICE_TREES: &[&str] = &["/run", "/var/run", "/dev"];
+    // `/tmp/.X11-unix`, `/tmp/.ICE-unix` and `/tmp/ssh-*/agent.*` hold
+    // display and ssh-agent sockets, so a `/tmp` (or `/`) mount reaches them.
+    const SERVICE_TREES: &[&str] = &[
+        "/run",
+        "/var/run",
+        "/dev",
+        "/tmp/.X11-unix",
+        "/tmp/.ICE-unix",
+    ];
     let raw = Path::new(host);
     if raw.starts_with("/run/current-system") {
         return false;
@@ -128,7 +165,16 @@ fn reaches_host_services(host: &str) -> bool {
             .iter()
             .map(Path::new)
             .any(|tree| p.starts_with(tree) || tree.starts_with(p))
+            || is_under_ssh_agent_dir(p)
     })
+}
+
+/// Whether `path` is or lies under an ssh-agent socket dir (`/tmp/ssh-*`).
+fn is_under_ssh_agent_dir(path: &Path) -> bool {
+    path.strip_prefix("/tmp")
+        .ok()
+        .and_then(|rest| rest.components().next())
+        .is_some_and(|first| first.as_os_str().to_string_lossy().starts_with("ssh-"))
 }
 
 /// Why `spec` cannot carry the sealed gate, or `None`. Bwrap receives the
@@ -185,7 +231,7 @@ pub(crate) fn resolve_for_gate(
     resolve_mode(repo_root, mq.gate_sandbox)
 }
 
-/// [`resolve_for_gate`] from the mode alone (the fold's `regenerate_command`
+/// `resolve_for_gate` from the mode alone (the fold's `regenerate_command`
 /// carries only the mode, not the whole `[merge_queue]`).
 pub(crate) fn resolve_mode(repo_root: &Path, mode: GateSandbox) -> Result<GateExec, String> {
     resolve_for_gate_with(
@@ -296,6 +342,7 @@ const SEALED_ENV_DENY: &[&str] = &[
     "NIX_DAEMON_SOCKET_PATH",
     "NIX_SSHOPTS",
     "CARGO_BUILD_RUSTC_WRAPPER",
+    "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
     "CARGO_HTTP_PROXY",
     "THEGN_CONTROL_SOCKET",
 ];
@@ -326,7 +373,7 @@ pub(crate) fn scrub_sealed_env(command: &mut std::process::Command, keep: &[(Str
     }
 }
 
-/// [`resolve_for_gate`] with the config loader and sealed resolver injected
+/// `resolve_for_gate` with the config loader and sealed resolver injected
 /// (tests prove `off` never loads config). `mode` is authoritative: a
 /// `sealed` gate stays sealed even if the reloaded config reads `off`.
 /// `require_sealed` (an unattended land approved as isolated) refuses `off`.
@@ -374,6 +421,19 @@ fn under_any(a: &[PathBuf], b: &[PathBuf]) -> bool {
     a.iter().any(|a| b.iter().any(|b| under(a, b)))
 }
 
+fn mount_is_removed_by_gate(mount: &Mount, original: &[PathBuf], common: &[PathBuf]) -> bool {
+    let (host, dest) = (
+        spellings(Path::new(&mount.host)),
+        spellings(Path::new(&mount.dest)),
+    );
+    under_any(&host, original)
+        || under_any(&dest, original)
+        || under_any(original, &host)
+        || under_any(original, &dest)
+        || under_any(&host, common)
+        || under_any(&dest, common)
+}
+
 /// The sealed spec for one gate command: `spec` re-rooted at `checkout`.
 /// The repo's own mounts (its main checkout, anything above it, its `.git`
 /// carve-outs) are dropped, every remaining profile mount becomes read-only,
@@ -392,15 +452,8 @@ pub(crate) fn gate_spec(
     let original = spellings(&spec.worktree);
     let common_spellings = spellings(common_git);
     let mut spec = spec.clone();
-    spec.mounts.retain(|m| {
-        let (h, d) = (spellings(Path::new(&m.host)), spellings(Path::new(&m.dest)));
-        !(under_any(&h, &original)
-            || under_any(&d, &original)
-            || under_any(&original, &h)
-            || under_any(&original, &d)
-            || under_any(&h, &common_spellings)
-            || under_any(&d, &common_spellings))
-    });
+    spec.mounts
+        .retain(|mount| !mount_is_removed_by_gate(mount, &original, &common_spellings));
     for m in &mut spec.mounts {
         m.ro = true;
     }
@@ -438,7 +491,7 @@ pub(crate) fn gate_spec(
     spec
 }
 
-/// The full argv for one sealed gate command: [`gate_spec`] through the
+/// The full argv for one sealed gate command: `gate_spec` through the
 /// guarded sandbox entry (control-dir masks, secret env-file) and the
 /// `thegn.slice` cap tagged as a gate scope. The returned env-file guard must
 /// stay alive until the child is reaped.
@@ -483,6 +536,10 @@ mod tests {
             "/dev",
             "/var",
             "/",
+            "/tmp",
+            "/tmp/.X11-unix",
+            "/tmp/ssh-XXXXabcd",
+            "/tmp/ssh-XXXXabcd/agent.123",
         ] {
             assert!(reaches_host_services(host), "{host} refused");
         }
@@ -493,6 +550,13 @@ mod tests {
             "/etc/static",
             "/home/u/.cargo/registry",
         ] {
+            assert!(!reaches_host_services(host), "{host} allowed");
+        }
+    }
+
+    #[test]
+    fn tmp_lookalikes_that_hold_no_socket_tree_are_allowed() {
+        for host in ["/tmpfoo", "/tmp/build-cache", "/tmp/sshx"] {
             assert!(!reaches_host_services(host), "{host} allowed");
         }
     }
@@ -889,6 +953,7 @@ mod tests {
     fn the_sealed_env_scrub_drops_explicit_and_listed_credentials() {
         let mut command = std::process::Command::new("true");
         command
+            .env("FOO_API_TOKEN", "sentinel")
             .env("FOO_API_KEY", "x")
             .env("AWS_ACCESS_KEY_ID", "AKIA")
             .env("GIT_SSH_COMMAND", "ssh -i k")
@@ -917,6 +982,7 @@ mod tests {
                 .and_then(|(_, v)| v.clone())
         };
         for key in [
+            "FOO_API_TOKEN",
             "FOO_API_KEY",
             "AWS_ACCESS_KEY_ID",
             "GIT_SSH_COMMAND",
@@ -952,6 +1018,10 @@ mod tests {
             "NIX_CONFIG",
             "RUSTC_WRAPPER",
             "CARGO_REGISTRIES_X_TOKEN",
+            "CARGO_BUILD_RUSTC_WRAPPER",
+            // The workspace wrapper is the same rustc-wrapper hook (sccache and
+            // friends) under another name; the CARGO_ prefix must not admit it.
+            "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
             "SSH_AUTH_SOCK",
             "DBUS_SESSION_BUS_ADDRESS",
             "XDG_RUNTIME_DIR",

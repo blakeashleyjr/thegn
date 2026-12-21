@@ -25,7 +25,11 @@ run without a sandbox, set `[sandbox] enabled = false` or select
 `[sandbox] backend = "none"`. See [[sandboxing]] and [[getting-started]].
 
 - **macOS (Apple silicon):** `brew install blakeashleyjr/thegn/thegn`.
-  Homebrew installs `thegn` and the `tg` alias.
+  Homebrew installs `thegn`, `thegn-musl`, and `tg` (a symlink to `thegn`) in
+  its `bin` directory. `thegn-musl` is the executable Linux x86_64 musl
+  resident bridge helper for supported remote sandboxes such as Sprites; it
+  cannot run on macOS itself. Vercel uses `vercel-exec` instead of a resident
+  bridge.
 - **Linux x86_64 release archive:** download the GNU or musl archive, verify it,
   and put `thegn` and `thegn-musl` together on your `PATH`. The commands are
   under **Release archive** below. Use the musl archive on older
@@ -73,7 +77,8 @@ listeners.
 Native Windows support is under development. On Linux and macOS, config is under
 `$XDG_CONFIG_HOME/thegn` (usually `~/.config/thegn`); run `thegn config path`
 to print the config file path. State is under `$XDG_STATE_HOME/thegn` (usually
-`~/.local/state/thegn`) and includes `thegn.db`, logs, and crash reports.
+`~/.local/state/thegn`) and includes `thegn.db`, `client-prefs.json` (your
+sidebar, panel, keymap, palette-usage and yank-register choices), logs, and crash reports.
 Worktrees are under the configured `worktrees_dir`, which defaults to
 `~/.thegn/worktrees`. Upgrading or removing the binary does not remove your
 repositories or worktrees.
@@ -144,9 +149,10 @@ On macOS, use `TARGET=aarch64-apple-darwin` and verify with
 `shasum -a 256 -c "$CHECKSUM"`. Keep the installed binaries together.
 
 The archive also contains `README.md` and licence files. Keep `thegn-musl`
-beside `thegn`; the host looks for that sibling when starting the remote
-bridge used by Sprites and Vercel environments. The commands above keep a copy
-of the previous binaries when they exist. Optionally, verify build provenance
+beside `thegn`; the host looks for that sibling when starting the resident
+bridge in supported remote Linux sandboxes such as Sprites. Vercel uses
+`vercel-exec` instead of a resident bridge. The commands above keep a copy of
+the previous binaries when they exist. Optionally, verify build provenance
 with `gh attestation verify` (requires GitHub CLI authentication).
 
 ### Nix
@@ -241,8 +247,9 @@ The database can contain live bearer credentials. Keep its backup private.
 Before the first forward migration of an existing database, thegn writes a
 verified copy next to it, named
 `thegn.db.pre-migrate-<UTC timestamp>-v<old schema>.bak` (for example
-`thegn.db.pre-migrate-20261130T120000Z-v82.bak`), mode 0600. The newest three
-are kept. If the copy fails, thegn logs a warning and migrates anyway.
+`thegn.db.pre-migrate-20261130T120000Z-v82.bak`), mode 0600. Automatic rotation
+keeps the just-published copy plus the two newest remaining copies by stamp.
+If the copy fails, thegn logs a warning and migrates anyway.
 
 To roll back to one: quit thegn, run `thegn daemon stop`, delete `thegn.db-wal`
 and `thegn.db-shm`, copy the chosen `.bak` over `thegn.db`, then start the
@@ -298,7 +305,8 @@ There is no install manifest for a release archive. Delete the `thegn` and
 
 ### Homebrew
 
-Run `brew uninstall thegn`. It removes the binary and the `tg` alias only.
+Run `brew uninstall thegn` to remove `thegn`, `thegn-musl`, and the `tg` alias.
+To remove the tap as well, run `brew untap blakeashleyjr/thegn`.
 
 ### Nix
 

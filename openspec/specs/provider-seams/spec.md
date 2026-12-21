@@ -6,6 +6,53 @@ Every substitutable backend in thegn — forge, CI, issue tracker, calendar, med
 
 ## Requirements
 
+### Requirement: Sprites API generation is selected per environment
+
+An environment using the Sprites provider SHALL accept `api_version = 1` or
+`api_version = 2`. An omitted value SHALL select version 1. Version 2 requests
+SHALL carry `Sprites-Api-Version: 2026-12-01`; version 1 requests SHALL retain
+their existing headers and behavior.
+
+#### Scenario: Existing Sprites configuration defaults to version 1
+
+- **WHEN** an environment omits `api_version`
+- **THEN** its provider uses the Sprites 1 API
+
+#### Scenario: Sprites 2 requests select the versioned API
+
+- **WHEN** an environment sets `api_version = 2`
+- **THEN** its provider sends `Sprites-Api-Version: 2026-12-01`
+
+#### Scenario: Sprites 2 lifecycle uses the documented core contract
+
+- **WHEN** an environment creates, lists, or destroys a Sprites 2 sprite
+- **THEN** create explicitly starts the sprite, confirms `backend = "sprites_2"`, list parses the paged `sprites` envelope, and delete confirms absence after an accepted response
+
+#### Scenario: Sprites 2 one-shot exec has a bounded server timeout
+
+- **WHEN** the provider runs a one-shot command on Sprites 2
+- **THEN** it sends `argv`, `dir`, `env`, and a `timeout_ms` no greater than 600000, bounds streamed output, and returns the final exit status
+
+#### Scenario: Sprites 2 rate limits preserve the advertised delay
+
+- **WHEN** a Sprites 2 operation receives HTTP 429 with `Retry-After`
+- **THEN** it does not retry before that delay and returns a typed rate-limit error carrying the delay when the caller owns retry or the wait exceeds its budget
+
+#### Scenario: Sprites 2 file reads and listings use bounded exec
+
+- **WHEN** a caller reads or lists files through a Sprites 2 provider
+- **THEN** the provider runs bounded, deadline-limited exec commands, transports file bytes through base64, and reports missing files, nonzero exits, oversized output, and file-size changes as errors
+
+#### Scenario: Sprites 2 unavailable operations fail before HTTP
+
+- **WHEN** an operation requires `fs/delete`, `/proxy`, or the unsupported memory policy
+- **THEN** the provider returns a typed error naming the operation as unavailable on Sprites 2 yet and sends no request to that endpoint
+
+#### Scenario: Doctor reports selected API reachability
+
+- **WHEN** `thegn doctor` reports a Sprites environment
+- **THEN** text and JSON include its selected API generation and a bounded read-only reachability result that distinguishes unresolved credentials, rejected credentials or version, and network failure without revealing the token
+
 ### Requirement: Provider seams share one vocabulary
 
 `thegn-core` SHALL provide a pure `seam` module (no tokio/termwiz dependency) defining the vocabulary every provider seam uses: a `BoxFuture` alias, an `ErrorClass` classification (`Unsupported`, `NotInstalled`, `NotConfigured`, `Auth`, `Transient`, `NotFound`, `RateLimited`, `Other`), a `SeamError` trait exposing `class()` and a constructor `unsupported(op)`, an `Availability` state (`Ready`, `Degraded`, `Unavailable`), a `ProbeReport` record, a `Probe` trait, and a `Kind` trait (`ALL`, `as_str`, `is_reserved`). Every seam trait SHALL be object-safe: a seam is **sync** (plain `&self` methods) when every implementation is process-bound or wraps its own async client and its callers run on blocking threads (git, forge, sandbox, editor); it is **async** (`BoxFuture` methods) only when a native async client is the primary path and callers are async (control API, issues, calendar, media, remote providers). No seam trait or impl SHALL carry `#[allow(async_fn_in_trait)]`, and provider dispatch SHALL go through trait objects (`Box<dyn T>` / `&dyn T` accessors), never a hand-written per-method delegation enum.
@@ -51,7 +98,7 @@ Every substitutable backend in thegn — forge, CI, issue tracker, calendar, med
 
 ### Requirement: A config kind is implemented or reserved
 
-Every provider `kind` declared with `config_enum!` SHALL mark each value that is accepted but not implemented in this build as `reserved`. The macro MUST emit `Kind::ALL`, `Kind::is_reserved`, and list reserved values in the schema's `x-thegn-enum` extension. `thegn config validate --strict` MUST reject a reserved value with a message that names it as reserved; lenient config load MUST keep today's warn-and-default behaviour. A reserved kind MUST NOT carry a dedicated config sub-table.
+Every provider `kind` declared with `config_enum!` SHALL mark each value that is accepted but not implemented in this build as `reserved`. The macro MUST emit `Kind::ALL`, `Kind::is_reserved`, and list reserved values in the schema's `x-thegn-enum` extension. `thegn config validate --strict` MUST reject a reserved value with a message that names it as reserved; lenient config load MUST warn and keep the reserved value (so runtime `is_reserved()` guards can diagnose or skip it), and MUST fall back to the default only for an unknown value. A reserved kind MUST NOT carry a dedicated config sub-table.
 
 #### Scenario: Strict validation rejects a reserved kind
 
@@ -61,6 +108,11 @@ Every provider `kind` declared with `config_enum!` SHALL mark each value that is
 #### Scenario: Lenient load tolerates a reserved kind
 
 - **WHEN** the same config is loaded by the compositor
+- **THEN** load succeeds with a warning and the field keeps the reserved value, which the provider factory then declines (no provider is built for it)
+
+#### Scenario: Lenient load defaults an unknown kind
+
+- **WHEN** a config sets `[ci] provider = "no-such-ci"` and is loaded by the compositor
 - **THEN** load succeeds with a warning and the field takes its default value
 
 #### Scenario: Factory and reserved marker agree
@@ -132,6 +184,23 @@ The probe registry's output SHALL satisfy machine-checked shape invariants (`the
 - **WHEN** a CLI-backed provider's binary is absent from `PATH`
 - **THEN** its availability is `Unavailable` with a reason containing the binary name
 
+### Requirement: Initial provider create and seed are replayable
+
+Before creating a provider sandbox for initial provisioning, the host SHALL persist a versioned intent keyed by the resolved sandbox identity and tied to the provider kind and value-free custody account. A pre-existing listed sandbox SHALL remain ordinary reuse and SHALL NOT be claimed by a new attempt. After create is confirmed, the host SHALL persist the exact provider object identity before seeding. Replay SHALL reject an attempt whose worktree, environment, provider kind, account, or stored key differs from the request. An ambiguous create MAY be adopted only when the provider's custody evidence proves that the listed object belongs to the interrupted create; otherwise replay SHALL fail closed without seeding or destroying it. A created checkpoint SHALL be matched against the provider listing before seed replay. This initial attempt record SHALL remain separate from the deferred setup journal.
+
+#### Scenario: Create completed before the host checkpoint
+
+- **WHEN** the provider created the named sandbox and the host stopped before recording the create result
+- **THEN** replay adopts it only when provider custody proves the interrupted create, then checkpoints the exact listed object before seeding
+- **AND** an unrelated same-name object is neither seeded nor destroyed
+
+#### Scenario: Repository seed stopped partway through
+
+- **WHEN** an initial attempt has recorded its created sandbox and the repository seed stopped partway through
+- **THEN** replay verifies that the same provider object is still listed and reruns the idempotent seed against it
+- **AND** an interrupted checkout is completed instead of being accepted by a repository-exists guard
+- **AND** repeated replay does not create another sandbox
+
 ### Requirement: Authenticated tracker operations share bounded HTTP resources
 
 Linear, Jira, and Kaneo adapters SHALL share one process-wide capacity budget of
@@ -152,6 +221,100 @@ second capacity permit.
 
 - **WHEN** an operation future is dropped while waiting for capacity or streaming a response
 - **THEN** its resources are released so another operation can proceed
+
+### Requirement: Jira mutations and ADF text preserve verified outcomes
+
+The Jira issue adapter SHALL verify title and status mutations against the
+final fetched issue. When no transition matches, it SHALL skip the transition
+POST; a valid refresh showing another status category SHALL report status as
+unapplied, while an already-matching category SHALL count as successful. A
+failed refresh SHALL preserve its typed error, and a successful title PUT
+followed by an inconclusive refresh SHALL report title as applied and status
+as unverified. A valid refresh SHALL report each requested field independently,
+including an unapplied status and an unverified title when both disagree.
+
+ADF plain-text extraction SHALL concatenate inline text runs without adding
+spaces, render hard breaks as newlines, and preserve this behavior when inline
+media nodes appear in a paragraph. It SHALL render mention and status text,
+emoji short names, and date timestamps from their ADF attributes; numeric date
+timestamps are Unix milliseconds and SHALL render as calendar dates. Jira issue
+creation SHALL use the configured issue type (default `Task`), omit priority
+when the requested priority is unset so the project default applies, and omit
+an empty description rather than sending an invalid empty ADF text node.
+
+Jira SHALL support REST API v3 for Jira Cloud and REST API v2 for Jira
+Server/Data Center, selected by `api_version` (default `"3"`); only `"2"` and
+`"3"` SHALL validate. Version 2 descriptions SHALL be plain strings. Jira
+Cloud SHALL use Basic auth with email and API token. Server/Data Center SHALL
+use Basic auth with username and password when `email` is set, and Bearer auth
+with a personal access token when `email` is empty. Jira Cloud listing and search SHALL use
+`/search/jql` and follow `nextPageToken`/`isLast` without depending on `total`;
+an empty page with a valid nonterminal token SHALL continue to the next page.
+The existing page cap, deduplication and partial-list behavior SHALL remain.
+JQL text literals SHALL escape Lucene reserved characters as well as JQL
+quotes, backslashes and line breaks.
+
+#### Scenario: Jira status already matches without a transition
+
+- **WHEN** a status patch has no matching transition and the refreshed issue is already in the target category
+- **THEN** the patch succeeds without posting a transition
+
+#### Scenario: Jira refresh cannot verify a missing transition
+
+- **WHEN** no transition matches and the final issue refresh fails
+- **THEN** the refresh error retains its error class and a preceding successful title PUT is reported as applied
+
+#### Scenario: Jira mutation refresh reports independent field outcomes
+
+- **WHEN** a valid refreshed issue has both the old title and a status category different from the requested target after no transition matched
+- **THEN** status is reported as unapplied and title as unverified
+
+#### Scenario: ADF inline runs include media and a hard break
+
+- **WHEN** a paragraph contains adjacent marked text runs, a hard break, and inline media
+- **THEN** the extracted text concatenates adjacent runs and renders the break as a newline
+
+#### Scenario: Jira creation leaves unset priority to the project
+
+- **WHEN** an issue is created with no requested priority
+- **THEN** the request omits the priority field and an empty description
+
+#### Scenario: Jira Cloud search follows token pagination
+
+- **WHEN** a Cloud listing or search returns a `nextPageToken` without a `total`
+- **THEN** the next request uses `/rest/api/3/search/jql` with that token and
+  collection stops when `isLast` is true
+
+#### Scenario: Jira Server/Data Center uses REST v2
+
+- **WHEN** a Jira account configures `api_version = "2"`
+- **THEN** its requests use `/rest/api/2` and created descriptions are plain strings
+
+#### Scenario: Jira Server/Data Center uses a PAT
+
+- **WHEN** a v2 Jira account has an empty `email` and a configured PAT
+- **THEN** its requests send that PAT as a Bearer credential under the configured base path
+
+#### Scenario: Jira Cloud continues after an empty page
+
+- **WHEN** a Cloud search page has no issues, `isLast` is false, and a next-page token is present
+- **THEN** the next request uses that token and rows from later pages are returned
+
+#### Scenario: Jira creation uses a configured issue type
+
+- **WHEN** a Jira account configures `issue_type = "Story"`
+- **THEN** the create request sends that issue type name
+
+#### Scenario: Jira text search escapes Lucene operators
+
+- **WHEN** a text query contains Lucene reserved characters
+- **THEN** each reserved character is escaped inside the JQL string literal
+
+#### Scenario: ADF inline attributes appear in plain text
+
+- **WHEN** an ADF paragraph contains mention, emoji, date and status nodes
+- **THEN** extraction includes their `attrs.text`, `attrs.shortName` and
+  formatted `attrs.timestamp` values in sequence
 
 ### Requirement: Tracker HTTP requests retain their admitted account origin
 
@@ -203,6 +366,35 @@ MUST NOT silently fall back to a bare identifier.
 - **WHEN** a plugin returns a bounded Unicode key containing a delimiter
 - **THEN** the bridge accepts it in the plugin namespace and applies no
   built-in path-segment grammar to the business key
+
+### Requirement: Kaneo device authorization honors the server polling policy
+
+The Kaneo device-token poller SHALL honor the server-provided minimum polling
+interval and add five seconds to that interval after each `slow_down` response.
+The authorization expiry SHALL bound each complete token poll, including
+request transmission and response-body reading, and no poll SHALL begin when
+its required wait reaches the expiry. Unexpected token responses SHALL report
+the HTTP status and a fixed diagnostic without echoing response content.
+
+#### Scenario: A slow token response exceeds authorization expiry
+
+- **WHEN** a token response body stalls after headers until the device
+  authorization expires
+- **THEN** login times out and does not accept a token received after expiry
+
+#### Scenario: A server requests a long polling interval
+
+- **WHEN** the device-code response sets an interval longer than the local
+  polling default
+- **THEN** the next poll waits at least that interval, and `slow_down` adds
+  five seconds without overflowing the interval arithmetic
+
+#### Scenario: An unexpected response contains credential-like text
+
+- **WHEN** a token endpoint returns an unexpected status or OAuth error with
+  credential-like response content
+- **THEN** the diagnostic names the HTTP status and does not include that
+  content
 
 ### Requirement: Control identities use one path encoding
 

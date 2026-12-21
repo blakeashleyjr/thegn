@@ -6,6 +6,7 @@
 //! The socket path is a Unix domain socket; on non-Unix targets the backend
 //! compiles but is inert (mpv on Windows uses a named pipe — not wired yet).
 
+use std::sync::RwLock;
 use std::time::Duration;
 
 use futures::future::BoxFuture;
@@ -23,13 +24,82 @@ pub struct MpvIpc {
     socket: String,
 }
 
+tokio::task_local! {
+    static MUTATION_FENCE: Box<dyn Fn() -> bool + Send + Sync>;
+}
+
+static MUTATION_DISPATCH: RwLock<()> = RwLock::new(());
+
+/// Carry a host generation check through asynchronous work to mpv's IPC write.
+pub async fn with_mutation_fence<F: std::future::Future>(
+    still_current: impl Fn() -> bool + Send + Sync + 'static,
+    future: F,
+) -> F::Output {
+    MUTATION_FENCE.scope(Box::new(still_current), future).await
+}
+
+/// Check the host generation at a provider dispatch boundary. Outside a host
+/// mutation scope, provider calls remain available to standalone callers.
+pub(crate) fn mutation_is_current() -> bool {
+    MUTATION_FENCE.try_with(|check| check()).unwrap_or(true)
+}
+
+/// Serialize host generation invalidation with a provider's final dispatch
+/// poll. The lock is held only while the provider polls its write future.
+pub fn synchronize_mutation_invalidation<T>(invalidate: impl FnOnce() -> T) -> T {
+    let _dispatch = MUTATION_DISPATCH
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    invalidate()
+}
+
+pub(crate) fn dispatch_mutation<T>(dispatch: impl FnOnce() -> T) -> Result<T, MediaError> {
+    let _dispatch = MUTATION_DISPATCH
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if mutation_is_current() {
+        Ok(dispatch())
+    } else {
+        Err(MediaError::Stale("media mutation generation".into()))
+    }
+}
+
 /// Longest player-supplied reason kept in an error message.
 #[cfg_attr(not(unix), allow(dead_code))]
 const MAX_REASON: usize = 120;
 
+/// mpv's IPC socket must be a socket owned by this user: a predictable/symlinked
+/// path in a shared directory must not let another local user impersonate mpv.
+#[cfg(unix)]
+fn verify_socket_path(path: &std::path::Path) -> Result<(), MediaError> {
+    use std::os::unix::fs::FileTypeExt;
+
+    let metadata = std::fs::symlink_metadata(path)
+        .map_err(|error| MediaError::Unavailable(format!("mpv socket: {error}")))?;
+    if metadata.file_type().is_symlink() {
+        return Err(MediaError::Unavailable(
+            "mpv socket path is a symlink".into(),
+        ));
+    }
+    if !metadata.file_type().is_socket() {
+        return Err(MediaError::Unavailable(
+            "mpv socket path is not a socket".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn peer_uid_allowed(peer_uid: u32, expected_uid: u32) -> bool {
+    peer_uid == expected_uid
+}
+
 /// Per-request ceiling: a wedged mpv must not hang the poller.
 #[cfg(unix)]
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
+/// Keep the second loop write inside the host's five-second operation budget,
+/// even when the first write takes its full per-request timeout, with 500 ms left.
+const LOOP_SECOND_WRITE_TIMEOUT: Duration = Duration::from_millis(1_500);
 
 /// One playlist reply can be large, but a single line must remain bounded.
 #[allow(dead_code)]
@@ -116,13 +186,13 @@ fn decode_loop(file: Option<&Value>, playlist: Option<&Value>) -> Option<LoopMod
     }
 }
 
-/// Opaque queue id: `<index>:<mpv entry id>` (or just `<index>` when mpv does
-/// not report entry ids), so a later play can detect a stale index.
-fn queue_id(idx: usize, entry: &Value) -> String {
-    match entry.get("id").and_then(Value::as_i64) {
-        Some(eid) => format!("{idx}:{eid}"),
-        None => idx.to_string(),
-    }
+/// Opaque queue id: `<index>:<mpv entry id>`, so a later play can detect a
+/// stale index. Entries without stable ids are display-only and omitted.
+fn queue_id(idx: usize, entry: &Value) -> Option<String> {
+    entry
+        .get("id")
+        .and_then(Value::as_i64)
+        .map(|eid| format!("{idx}:{eid}"))
 }
 
 fn clip_field(value: &str) -> String {
@@ -136,6 +206,9 @@ fn clip_field(value: &str) -> String {
 fn queue_rows(entries: &[Value], limit: usize) -> Vec<QueueItem> {
     let mut rows = Vec::with_capacity(limit.min(entries.len()));
     for (i, entry) in entries.iter().enumerate().take(limit) {
+        let Some(id) = queue_id(i, entry) else {
+            continue;
+        };
         let title = entry
             .get("title")
             .and_then(Value::as_str)
@@ -153,7 +226,7 @@ fn queue_rows(entries: &[Value], limit: usize) -> Vec<QueueItem> {
             .and_then(Value::as_bool)
             .unwrap_or(false);
         rows.push(QueueItem {
-            id: queue_id(i, entry),
+            id,
             title,
             artist: String::new(),
             duration: None,
@@ -186,30 +259,56 @@ impl MpvIpc {
     /// connections are cheap. Transport, EOF, timeout, and malformed-reply
     /// failures are `Err`; a player rejection is `Ok(Reply::Rejected)`.
     #[cfg(unix)]
-    async fn exchange(&self, command: Value) -> Result<Reply, MediaError> {
-        match tokio::time::timeout(REQUEST_TIMEOUT, self.exchange_inner(command)).await {
+    async fn exchange(&self, command: Value, mutation: bool) -> Result<Reply, MediaError> {
+        match tokio::time::timeout(REQUEST_TIMEOUT, self.exchange_inner(command, mutation)).await {
             Ok(r) => r,
             Err(_) => Err(MediaError::Backend("mpv request timed out".into())),
         }
     }
 
     #[cfg(unix)]
-    async fn exchange_inner(&self, command: Value) -> Result<Reply, MediaError> {
+    async fn exchange_inner(&self, command: Value, mutation: bool) -> Result<Reply, MediaError> {
         use crate::mpd::read_bounded_line;
+        use std::future::{Future, poll_fn};
+        use std::task::Poll;
         use tokio::io::{AsyncWriteExt, BufReader};
         use tokio::net::UnixStream;
 
-        let stream = UnixStream::connect(&self.socket)
+        let socket_path = std::path::Path::new(&self.socket);
+        verify_socket_path(socket_path)?;
+        let stream = UnixStream::connect(socket_path)
             .await
             .map_err(|e| MediaError::Unavailable(format!("mpv socket: {e}")))?;
+        let peer_uid = stream
+            .peer_cred()
+            .map_err(|e| MediaError::Unavailable(format!("mpv socket peer: {e}")))?
+            .uid();
+        let expected_uid = crate::platform::effective_uid();
+        if !peer_uid_allowed(peer_uid, expected_uid) {
+            return Err(MediaError::Unavailable(format!(
+                "mpv socket peer uid {peer_uid} does not match current uid {expected_uid}"
+            )));
+        }
         let (rd, mut wr) = stream.into_split();
         let req = json!({ "command": command, "request_id": 1 });
         let mut line =
             serde_json::to_string(&req).map_err(|e| MediaError::Backend(e.to_string()))?;
         line.push('\n');
-        wr.write_all(line.as_bytes())
-            .await
-            .map_err(|e| MediaError::Backend(e.to_string()))?;
+        {
+            let mut write = std::pin::pin!(wr.write_all(line.as_bytes()));
+            poll_fn(|cx| {
+                let poll = if mutation {
+                    match dispatch_mutation(|| write.as_mut().poll(cx)) {
+                        Ok(poll) => poll,
+                        Err(error) => return Poll::Ready(Err(error)),
+                    }
+                } else {
+                    write.as_mut().poll(cx)
+                };
+                poll.map_err(|e| MediaError::Backend(e.to_string()))
+            })
+            .await?;
+        }
 
         let mut reader = BufReader::new(rd);
         let mut total_bytes = 0usize;
@@ -241,7 +340,7 @@ impl MpvIpc {
     }
 
     #[cfg(not(unix))]
-    async fn exchange(&self, _command: Value) -> Result<Reply, MediaError> {
+    async fn exchange(&self, _command: Value, _mutation: bool) -> Result<Reply, MediaError> {
         Err(MediaError::Unavailable(
             "mpv IPC requires a Unix socket".into(),
         ))
@@ -250,7 +349,7 @@ impl MpvIpc {
     /// Run a mutation: success (with or without data) is `Ok`, a rejection is
     /// a typed `Err` carrying mpv's reason.
     async fn command(&self, command: Value) -> Result<(), MediaError> {
-        match self.exchange(command).await? {
+        match self.exchange(command, true).await? {
             Reply::Data(_) | Reply::NoData => Ok(()),
             Reply::Rejected(reason) => Err(MediaError::Backend(format!("mpv rejected: {reason}"))),
         }
@@ -260,7 +359,7 @@ impl MpvIpc {
     /// an empty success become `Ok(None)`; transport, EOF, and every other
     /// rejection are `Err`.
     async fn get(&self, prop: &str) -> Result<Option<Value>, MediaError> {
-        match self.exchange(json!(["get_property", prop])).await? {
+        match self.exchange(json!(["get_property", prop]), false).await? {
             Reply::Data(v) => Ok(Some(v)),
             Reply::NoData => Ok(None),
             Reply::Rejected(r) if is_absent_error(&r) => Ok(None),
@@ -337,7 +436,9 @@ impl MediaBackend for MpvIpc {
             let count = self.get("playlist-count").await?.and_then(|v| v.as_i64());
             let wraps = loop_playlist.as_ref().and_then(loop_on) == Some(true);
             let (can_go_next, can_go_previous) = match (pos, count) {
-                (Some(p), Some(c)) if p >= 0 && c > 0 => (wraps || p + 1 < c, wraps || p > 0),
+                (Some(p), Some(c)) if p >= 0 && c > 0 && p < c => {
+                    (wraps || p < c - 1, wraps || p > 0)
+                }
                 _ => (false, false),
             };
 
@@ -388,8 +489,22 @@ impl MediaBackend for MpvIpc {
             };
             self.command(json!(["set_property", "loop-file", file]))
                 .await?;
-            self.command(json!(["set_property", "loop-playlist", playlist]))
-                .await
+            match tokio::time::timeout(
+                LOOP_SECOND_WRITE_TIMEOUT,
+                self.command(json!(["set_property", "loop-playlist", playlist])),
+            )
+            .await
+            {
+                Ok(result) => result.map_err(|error| {
+                    MediaError::Backend(format!(
+                        "mpv loop mode partially applied; second write outcome may be unknown: {error}"
+                    ))
+                }),
+                Err(_) => Err(MediaError::Backend(
+                    "mpv loop mode partially applied; second write outcome is unknown because it timed out"
+                        .into(),
+                )),
+            }
         })
     }
     fn volume_step(&self, delta: f64) -> BoxFuture<'_, Result<(), MediaError>> {
@@ -548,11 +663,9 @@ fn meta_field(meta: Option<&Value>, keys: &[&str]) -> Option<String> {
 /// mpv reports durations as float seconds.
 fn secs(v: Value) -> Option<Duration> {
     let s = v.as_f64()?;
-    if s.is_finite() && s >= 0.0 {
-        Some(Duration::from_secs_f64(s))
-    } else {
-        None
-    }
+    // `try_from_secs_f64` rejects negatives, NaN and values past `Duration::MAX`
+    // (e.g. `1e300`), where `from_secs_f64` would panic.
+    Duration::try_from_secs_f64(s).ok()
 }
 
 #[cfg(test)]
@@ -580,6 +693,9 @@ mod tests {
         assert_eq!(secs(json!(248.5)), Some(Duration::from_secs_f64(248.5)));
         assert_eq!(secs(json!(-1.0)), None);
         assert_eq!(secs(json!("nope")), None);
+        // A hostile or buggy player must not be able to panic the poller.
+        assert_eq!(secs(json!(1e300)), None);
+        assert_eq!(secs(json!(f64::MAX)), None);
     }
 
     #[test]
@@ -626,12 +742,27 @@ mod tests {
         let expected = "a".repeat(MAX_FIELD_BYTES - 1);
         let title = format!("{expected}éb");
         let filename = format!("/m/{title}");
-        let entries = vec![json!({"title": title}), json!({"filename": filename})];
+        let entries = vec![
+            json!({"title": title, "id": 1}),
+            json!({"filename": filename, "id": 2}),
+        ];
         let rows = queue_rows(&entries, entries.len());
         assert!(rows[0].title.len() <= MAX_FIELD_BYTES);
         assert_eq!(rows[0].title, expected);
         assert!(rows[1].title.len() <= MAX_FIELD_BYTES);
         assert_eq!(rows[1].title, expected);
+    }
+
+    #[test]
+    fn queue_rows_require_a_stable_entry_id_to_be_actionable() {
+        let entries = vec![
+            json!({"title": "unstable", "filename": "/m/a.mp3"}),
+            json!({"title": "stable", "id": 9}),
+        ];
+        let rows = queue_rows(&entries, entries.len());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "1:9");
+        assert_eq!(rows[0].title, "stable");
     }
 
     #[cfg(unix)]
@@ -707,6 +838,47 @@ pub(super) mod socket_tests {
         (dir, mpv, seen)
     }
 
+    pub(super) fn serve_delayed<F>(handler: F) -> (tempfile::TempDir, MpvIpc, Seen)
+    where
+        F: Fn(&Value) -> Option<(Duration, Vec<String>)> + Send + Sync + 'static,
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mpv.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let seen: Seen = Arc::default();
+        let seen2 = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let (rd, mut wr) = stream.into_split();
+                let mut line = String::new();
+                if BufReader::new(rd).read_line(&mut line).await.unwrap_or(0) == 0 {
+                    continue;
+                }
+                let Ok(req) = serde_json::from_str::<Value>(line.trim()) else {
+                    continue;
+                };
+                let cmd = req["command"].clone();
+                seen2.lock().unwrap().push(cmd.clone());
+                if let Some((delay, lines)) = handler(&cmd) {
+                    tokio::time::sleep(delay).await;
+                    if lines.is_empty() {
+                        std::future::pending::<()>().await;
+                    }
+                    for reply in lines {
+                        if wr.write_all(format!("{reply}\n").as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        let mpv = MpvIpc::new(path.to_string_lossy().into_owned());
+        (dir, mpv, seen)
+    }
+
     pub(super) fn ok(data: Value) -> String {
         json!({"request_id": 1, "error": "success", "data": data}).to_string()
     }
@@ -718,10 +890,73 @@ pub(super) mod socket_tests {
     }
 
     #[tokio::test]
+    async fn symlinked_socket_path_is_rejected() {
+        use std::os::unix::fs::symlink;
+
+        let (_real_dir, real, seen) = serve(|_| Some(vec![ok_nodata()]));
+        let link_dir = tempfile::tempdir().unwrap();
+        let link = link_dir.path().join("mpv.sock");
+        symlink(&real.socket, &link).unwrap();
+        let mpv = MpvIpc::new(link.to_string_lossy().into_owned());
+
+        assert!(matches!(
+            mpv.play_pause().await,
+            Err(MediaError::Unavailable(_))
+        ));
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn socket_peer_uid_must_match_this_user() {
+        let uid = crate::platform::effective_uid();
+        assert!(peer_uid_allowed(uid, uid));
+        assert!(!peer_uid_allowed(uid.wrapping_add(1), uid));
+    }
+
+    #[tokio::test]
     async fn success_without_data_is_ok() {
         let (_d, mpv, seen) = serve(|_| Some(vec![ok_nodata()]));
         mpv.play_pause().await.unwrap();
         assert_eq!(seen.lock().unwrap()[0], json!(["cycle", "pause"]));
+    }
+
+    #[tokio::test]
+    async fn stale_generation_suppresses_queue_write_after_provider_preflight() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let generation = Arc::new(AtomicU64::new(0));
+        let provider_generation = generation.clone();
+        let (_dir, mpv, seen) = serve(move |command| {
+            if command == &json!(["get_property", "playlist"]) {
+                provider_generation.store(1, Ordering::Release);
+                return Some(vec![ok(json!([{"id": 42}]))]);
+            }
+            Some(vec![ok_nodata()])
+        });
+
+        let stale_generation = generation.clone();
+        let stale = super::with_mutation_fence(
+            move || stale_generation.load(Ordering::Acquire) == 0,
+            mpv.play_queue_item("0:42"),
+        )
+        .await;
+        assert!(matches!(stale, Err(MediaError::Stale(_))), "{stale:?}");
+        assert_eq!(*seen.lock().unwrap(), [json!(["get_property", "playlist"])]);
+
+        super::with_mutation_fence(
+            move || generation.load(Ordering::Acquire) == 1,
+            mpv.play_queue_item("0:42"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                json!(["get_property", "playlist"]),
+                json!(["get_property", "playlist"]),
+                json!(["set_property", "playlist-pos", 0]),
+            ]
+        );
     }
 
     #[tokio::test]
@@ -875,6 +1110,24 @@ pub(super) mod socket_tests {
     }
 
     #[tokio::test]
+    async fn snapshot_disables_transport_for_out_of_range_playlist_position() {
+        let (_d, mpv, _s) = serve(|cmd| {
+            let prop = cmd[1].as_str().unwrap_or("");
+            Some(vec![match prop {
+                "pause" | "idle-active" => ok(json!(false)),
+                "loop-file" | "loop-playlist" => ok(json!("no")),
+                "playlist-pos" => ok(json!(i64::MAX)),
+                "playlist-count" => ok(json!(2)),
+                _ => err("property unavailable"),
+            }])
+        });
+
+        let state = mpv.snapshot().await.unwrap().unwrap();
+        assert!(!state.can_go_next);
+        assert!(!state.can_go_previous);
+    }
+
+    #[tokio::test]
     async fn snapshot_hard_rejection_is_error() {
         let (_d, mpv, _s) = serve(|cmd| {
             if cmd[1] == "pause" {
@@ -888,17 +1141,83 @@ pub(super) mod socket_tests {
 
     #[tokio::test]
     async fn set_loop_writes_both_properties() {
-        let (_d, mpv, seen) = serve(|_| Some(vec![ok_nodata()]));
+        let (_d, mpv, seen) = serve(|cmd| {
+            if cmd[0] == "set_property" {
+                Some(vec![ok_nodata()])
+            } else {
+                Some(vec![err("unsupported command")])
+            }
+        });
         mpv.set_loop(LoopMode::Track).await.unwrap();
         mpv.set_loop(LoopMode::Playlist).await.unwrap();
         mpv.set_loop(LoopMode::None).await.unwrap();
-        let s = seen.lock().unwrap().clone();
+        let s = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|cmd| cmd[0] == "set_property")
+            .cloned()
+            .collect::<Vec<_>>();
         assert_eq!(s[0], json!(["set_property", "loop-file", "inf"]));
         assert_eq!(s[1], json!(["set_property", "loop-playlist", "no"]));
         assert_eq!(s[2], json!(["set_property", "loop-file", "no"]));
         assert_eq!(s[3], json!(["set_property", "loop-playlist", "inf"]));
         assert_eq!(s[4], json!(["set_property", "loop-file", "no"]));
         assert_eq!(s[5], json!(["set_property", "loop-playlist", "no"]));
+    }
+
+    #[tokio::test]
+    async fn set_loop_reports_partial_failure_when_second_write_fails() {
+        let (_d, mpv, seen) = serve(|cmd| {
+            if cmd[1] == "loop-playlist" {
+                Some(vec![err("write failed")])
+            } else {
+                Some(vec![ok_nodata()])
+            }
+        });
+
+        assert!(matches!(
+            mpv.set_loop(LoopMode::Track).await,
+            Err(MediaError::Backend(message))
+                if message.contains("partially applied") && message.contains("write failed")
+        ));
+        let commands = seen.lock().unwrap().clone();
+        assert_eq!(
+            commands,
+            vec![
+                json!(["set_property", "loop-file", "inf"]),
+                json!(["set_property", "loop-playlist", "no"]),
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn set_loop_reports_stalled_second_write_within_operation_budget() {
+        let (_dir, mpv, seen) = serve_delayed(|cmd| {
+            if cmd[1] == "loop-file" {
+                Some((Duration::from_millis(2_500), vec![ok_nodata()]))
+            } else {
+                Some((Duration::ZERO, Vec::new()))
+            }
+        });
+        let start = tokio::time::Instant::now();
+        let result = mpv.set_loop(LoopMode::Track).await;
+        let elapsed = start.elapsed();
+
+        assert!(matches!(
+            result,
+            Err(MediaError::Backend(message))
+                if message.contains("partially applied") && message.contains("outcome is unknown")
+        ));
+        assert!(elapsed < crate::MEDIA_OP_BUDGET);
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            &[
+                json!(["set_property", "loop-file", "inf"]),
+                json!(["set_property", "loop-playlist", "no"]),
+            ]
+        );
     }
 
     #[tokio::test]

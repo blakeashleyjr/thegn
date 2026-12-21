@@ -165,6 +165,12 @@ pub trait WorkspaceStore {
 
     fn del_worktree(&self, wt: &str) -> Result<()>;
 
+    /// Remove only the registry row when it still exactly matches the
+    /// observation used by a confirmed-gone check. Does not touch notifications,
+    /// worktree caches, merge-queue rows, or audit events.
+    fn forget_worktree_record_if_unchanged(&self, row: &crate::models::WorktreeRow)
+    -> Result<bool>;
+
     /// Forget every registry worktree row owned by a repo (no disk side
     /// effects). Pairs with [`Self::del_workspace`] so a removed workspace's
     /// cross-workspace rows neither re-render nor resurrect on the next launch.
@@ -212,6 +218,10 @@ pub trait WorkspaceStore {
     /// All recorded worktrees (metadata only; git supplies live status).
     fn worktrees(&self) -> Result<Vec<WorktreeRow>>;
 
+    /// Every recorded worktree path. Unlike `worktrees`, this strict read
+    /// returns an error if SQLite fails while stepping through any row.
+    fn worktree_paths(&self) -> Result<Vec<String>>;
+
     /// Exact registry observation for destructive admission. A missing row is
     /// None; malformed fields and query failures are errors, never absence.
     fn worktree_record(&self, worktree: &str) -> Result<Option<WorktreeRow>>;
@@ -246,6 +256,10 @@ pub trait WorkspaceStore {
 
     fn rename_folder(&self, folder_id: i64, new_name: &str) -> Result<()>;
 
+    /// Rename a folder only if no sibling in its workspace already has the
+    /// requested name (case-insensitive, trimmed). Returns false on conflict.
+    fn rename_folder_if_available(&self, folder_id: i64, new_name: &str) -> Result<bool>;
+
     /// Persist the folder order within a workspace: `position = index` over
     /// `order` (folder ids, top to bottom as the sidebar shows them). Folder
     /// contents follow their header, so reordering folders never touches
@@ -266,6 +280,15 @@ pub trait WorkspaceStore {
         workspace_name: &str,
         workspace_kind: &str,
     ) -> Result<i64>;
+
+    /// Find or create a folder and report whether this call created it.
+    fn ensure_folder_with_outcome(
+        &self,
+        repo_path: &str,
+        name: &str,
+        workspace_name: &str,
+        workspace_kind: &str,
+    ) -> Result<(i64, bool)>;
 
     /// File (or unfile, with `None`) a single worktree into a folder.
     fn set_worktree_folder(&self, worktree: &str, folder_id: Option<i64>) -> Result<()>;
@@ -385,6 +408,9 @@ pub trait WorkspaceStore {
     /// Record which worktree group is active (for restoring focus on resurrect).
     fn set_active_tab(&self, session: &str, tab: &str, now: i64) -> Result<()>;
 
+    /// Clear only the active worktree group pointer, preserving other session state.
+    fn clear_active_tab(&self, session: &str) -> Result<()>;
+
     /// Record the workspace (repo path) that was focused at the last switch.
     /// Stored as a global `ui_state` pointer ("" scope) so startup can reopen
     /// the workspace the user was actually in — independent of the
@@ -406,6 +432,10 @@ pub trait WorkspaceStore {
 
     /// Delete a persisted UI-state value (e.g. unpinning). No-op if absent.
     fn del_ui_state(&self, scope: &str, key: &str) -> Result<()>;
+
+    /// Delete persisted UI state only when its current value still matches the
+    /// caller's snapshot. The comparison and delete happen in one operation.
+    fn del_ui_state_if(&self, scope: &str, key: &str, expected: &str) -> Result<bool>;
 
     /// Delete every persisted UI-state key in `scope` starting with `prefix` —
     /// the orphan-pruning hook for entity removal (a deleted workspace/worktree/

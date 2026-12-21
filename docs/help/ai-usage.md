@@ -27,12 +27,12 @@ gauge is amber in the overlay and the panel too:
   the peaking account when several accounts are visible. Click it, or select it
   and press Enter, to open the overlay.
 - **`Alt-u`** (or the palette's _AI account usage_, action `open-usage`) opens
-  the overlay: accounts grouped in `[usage] providers` order, with each
-  provider's accounts sorted by highest usage first. Every reported window has
-  a 24-cell bar, percent, reset countdown, and identity facts. Stale rows are
-  dimmed and marked with their last successful fetch age. When every Claude
-  account is consent-off, the group collapses to one banner explaining how to
-  enable live fetch.
+  the overlay. Its overview uses one row per account, sorted globally by the
+  peak window's usage; loading and unavailable accounts follow reporting
+  accounts. Each row shows the account, provider, plan/state, peak window,
+  compact gauge, percentage, and reset. Stale rows are dimmed and include
+  their last successful fetch age. When every Claude account is consent-off,
+  a banner explains how to enable live fetch.
 - **System ▸ Usage** in the panel is the docked version. It widens: at the
   resting width one row per account showing its worst limit, at half width
   every limit, and at full width the account's identity as a single facts line
@@ -40,9 +40,8 @@ gauge is amber in the overlay and the panel too:
   `7-day window`, `5-hour window` — rather than provider shorthand. `r`
   re-gathers now instead of waiting out the poll interval.
 
-Accounts stay grouped in provider order, while the accounts within each group
-sort by usage and state; a hotter account moves to the top of its group.
-Press `t` in the overlay to show or hide accounts listed in `[usage] hidden`
+The System ▸ Usage panel retains configured provider grouping. Press `t` in the
+overlay to show or hide accounts listed in `[usage] hidden`
 for this session. Entries can be account labels or credential-home paths; the
 list is not changed by the toggle. When live fetch is off, press `n` in the
 overlay to review and confirm the one-time consent. Choosing `y` saves
@@ -106,12 +105,16 @@ it excludes one home, it doesn't say where the harness lives.
 
 ## Where the numbers come from
 
-**Codex** usage comes from the documented `account/rateLimits/read` RPC of the
-local `codex app-server`. thegn selects the app-server account with that
-account's configured `CODEX_HOME`; it does not inspect Codex credentials or
-contact OpenAI itself. Signed-out, missing, or unavailable app-server data is
-shown as unknown. OpenAI documents app-server authentication for local and
-open-source apps, not commercial or hosted services.
+**Codex** usage first comes from the latest local `token_count` rate-limit
+event in each admitted home under `CODEX_HOME`. The parser uses only quota
+windows and cumulative token counters; it does not put prompts, responses, or
+other session contents into the usage view. A window without `used_percent` is
+unknown, never zero. When local rollout data has no usable quota window,
+`[usage] allow_network = true` permits the documented `account/rateLimits/read`
+RPC through the local `codex app-server`. thegn does not inspect Codex
+credentials or contact OpenAI directly. OpenAI documents app-server
+authentication for local and open-source apps, not commercial or hosted
+services.
 
 **Claude** usage comes from the documented Claude Code status-line JSON. A
 status-line command receives the session JSON on stdin. Configure that command
@@ -150,7 +153,10 @@ The findings behind these choices are recorded in the
 [usage source review](https://github.com/blakeashleyjr/thegn/blob/main/docs/usage-source-review.md).
 
 `[usage] hidden` is a list of account labels or credential-home paths excluded
-from the overlay and statusbar badge. It defaults to `[]`. Press `t` in the
+from the overlay and statusbar badge. It defaults to `[]`. Path entries may
+start with `~`; existing paths are resolved through symlinks before comparison,
+and paths that cannot be resolved are compared after dropping trailing slashes
+and `.`/`..` segments. Press `t` in the
 overlay to reveal or hide those accounts for the current session without
 changing the saved list.
 
@@ -174,9 +180,14 @@ one entry per account, window, alert level and reset period; repeats update its
 message in place without changing its read state. Dismissing or deleting a row
 stays in effect until the window resets or usage retreats below the clear line,
 which re-arms the alert even when clear notifications are disabled. A one-poll
-gap in reset metadata preserves the last known period. `repeat_secs` controls
-in-app toast reminders; inbox repeats still update the existing row. The other
-knobs are the same ones `[stats.alerts]` uses and mean the same things:
+gap or correction in reset metadata preserves the active alert until the normal
+clear margin and sustain rules are met. A reset immediately clears the alert
+only when the previous reset deadline has elapsed and the provider reports a
+later period below every alert threshold; that clear re-arms claims for the
+ended period while preserving claims already recorded for the new period.
+`repeat_secs` controls in-app toast reminders; inbox repeats still update the
+existing row. The other knobs are the same ones `[stats.alerts]` uses and mean
+the same things:
 
 - `sustain_secs` — how long a crossing must persist before it fires.
 - `repeat_secs` — how often a standing alert reminds you. `0` never repeats.
@@ -186,7 +197,10 @@ knobs are the same ones `[stats.alerts]` uses and mean the same things:
 
 Leave `used` at zero and the alert lines inherit `warn_percent` / `crit_percent`,
 so the thresholds you are warned at and the colours you are looking at cannot
-drift apart.
+drift apart. When both alert levels are enabled, a critical line set below the
+warn line is treated as the warn line, for the alerts exactly as for the gauges.
+A standalone critical level keeps its own threshold, and a disabled critical
+level stays disabled.
 
 ## Token counts are host-wide
 
@@ -209,8 +223,8 @@ locally available usage sources and does not send saved credentials to
 provider endpoints. Providers whose usage is only available from a live
 endpoint are reported as unavailable.
 
-`--tokens` appends the host-wide token totals, with `(floor: N transcripts
-skipped)` when the transcript cap was hit and the totals are a lower bound.
+`--tokens` appends the host-wide token totals, with `(floor: N incomplete
+transcripts)` when transcript data was omitted and the totals are a lower bound.
 `--json` emits one document with `generated_ms`, `enabled`, `accounts[]`
 (`provider`, `account`, `plan`, `state`, `note`, `email`, `org`, `home`,
 `windows[]` of `label` / `used_pct` / `resets_at`) and `tokens`. With
@@ -219,6 +233,8 @@ skipped)` when the transcript cap was hit and the totals are a lower bound.
 empty `accounts`) and exits 0. JSON includes account identifiers (`email`,
 `org`) and the credential-home path (`home`); treat it as private machine and
 account metadata. It does not include credentials or transcript contents.
+The CLI gathers local sources when invoked; it is not the cached-only
+`usage.snapshot` control capability.
 
 ## Model-proxy spend
 
@@ -230,14 +246,17 @@ A non-executable `tgproxy` beside `thegn` is skipped in favour of `PATH`, and
 doctor names the skipped sibling. `thegn doctor --json` reports it as
 `model_proxy.tgproxy_skipped` (null when none is skipped).
 
-When the opt-in model proxy is enabled (`[model_proxy] enabled = true`), the
-**System ▸ Usage** section and the `Alt-u` overlay grow a **model-proxy spend**
-block beside the per-account quota windows: cost and token totals for the
-trailing week, with a breakdown by route at full width. It is hydrated off the
-event loop from the proxy's audit tables on the same refresh cadence as the
-quota gauge, so it never blocks a frame, and it is **absent entirely when the
-proxy is disabled**. The numbers are the same rollup `thegn proxy stats` prints
-and the daemon's `/stats` endpoint serves — one calculation, three surfaces.
+When the opt-in model proxy is enabled (`[model_proxy] enabled = true`) and
+usage tracking is enabled (`[usage] enabled = true`), the **System ▸ Usage**
+section and the `Alt-u` overlay grow a **model-proxy spend** block beside the
+per-account quota windows. It shows aggregate cost, request, input-token, and
+output-token totals for the trailing seven days at every panel width. The
+overlay shows cost for up to three routes, and the panel shows route costs at
+full width. The block is absent when either setting is disabled. It is hydrated
+off the event loop from the proxy's audit tables on the same refresh cadence as
+the quota gauge, so it never blocks a frame. The numbers are the same rollup
+`thegn proxy stats` prints and the daemon's `/stats` endpoint serves — one
+calculation, three surfaces.
 
 While thegn's UI runs, it supervises the proxy. Editing `[model_proxy]` applies
 on config reload: `enabled = false` stops the proxy it is supervising, enabling
@@ -259,6 +278,14 @@ budget]`) produce one deduplicated `UsageLimit` notification for each breached
 scope, rolling-window anchor, and token/cost dimension. These configured spend
 caps are separate from the provider quota windows and `[usage.alerts]` warnings
 described above; no new usage-budget key is involved.
+
+Completed tool proposals can also raise a review flag when the tool category or
+argument text looks risky, or when arguments are incomplete or unknown. These
+flags are advisory: they never run a tool or change sandbox permissions. The
+supervised proxy writes permitted flags to the notification panel and
+`thegn notify list`; entries contain only the worktree, route, category, and
+suppressed-event count. A process-wide limit allows 20 flags per minute, and
+the next delivered flag reports how many were suppressed.
 
 Upstream calls have a 10-second connection limit. Buffered calls must receive
 headers within `[model_proxy] first_byte_timeout_secs` (45 seconds by default),
@@ -345,6 +372,10 @@ reply carries:
 - `partial`: one `"section: reason"` string per source that failed or is
   approximate. A failing source never fails the call.
 
+With `workspace` set, every worktree-bound section keeps only that workspace's
+worktrees: `notifications` counts only their unread notifications, and queue
+rows bound to no worktree are left out. `calendar_today` is always global.
+
 The view is read from the database and caches only. Live state that exists
 only in the UI, such as which pane an agent has focused, is not visible, so
 activity is approximate and `partial` always says `activity: daemon-only view`.
@@ -411,6 +442,12 @@ fallback. `--profile` is also refused outright inside a pipeline stage
 token, so it cannot get the profile's secrets through thegn. The daemon logs
 the profile name only, never a value.
 
+The daemon checks each request against the config as it is now, not as it was
+when the daemon started. After you change `[lead] mcp_profile`,
+`[mcp_proxy.profiles]` or `[mcp_servers]`, the next request uses the new
+values; no daemon restart is needed. If the config no longer loads, the daemon
+refuses the request instead of answering from the old values.
+
 The Lead's token expires. `[lead] token_ttl_secs` (default 43200, 12 hours;
 300 to 604800) sets its lifetime from the moment the tab starts. While the
 Lead keeps using it, the expiry slides: when less than half the TTL is left,
@@ -452,6 +489,6 @@ A Lead token is confined whatever its scopes. In short:
 The full list is in [[sandboxing]].
 
 To debug the wiring, `thegn mcp wire --lead` writes `mcp.json` and prints its
-path without starting anything. Because it mints a new token, a Lead that is
-already running must be reopened. `thegn mcp wire --lead --remove` deletes the
-file and revokes every Lead token.
+path without starting anything. It rotates only the bare `lead` pairing;
+already-running tab Leads keep working. `thegn mcp wire --lead --remove` deletes
+the file and revokes every Lead token.

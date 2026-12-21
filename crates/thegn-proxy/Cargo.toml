@@ -16,6 +16,7 @@ path = "src/main.rs"
 
 [dependencies]
 thegn-core = { workspace = true }
+thegn-svc = { workspace = true }
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -33,3 +34,4 @@ futures.workspace = true
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 tempfile = { workspace = true }
+rusqlite.workspace = true

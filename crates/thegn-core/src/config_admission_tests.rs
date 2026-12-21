@@ -86,8 +86,243 @@ fn trusted_deny_ref_admits_wildcard_after_terminal_dot_component() {
     );
 }
 
+#[test]
+fn trusted_deny_ref_rejects_invalid_glob() {
+    let env = TestEnv::default();
+    let host_snapshot = hosts();
+    let result = admit(AdmissionInputs {
+        defaults: Config::default(),
+        base: SourceInput::bytes(
+            "base",
+            false,
+            b"[sandbox.git]\ndeny_refs = [\"heads/main\"]\n",
+        ),
+        profile: None,
+        env: &env,
+        overrides: &[],
+        hosts: &host_snapshot,
+        paths: &path_context(),
+    });
+    assert!(matches!(result, Err(ConfigAdmissionError::SchemaInvalid)));
+}
+
+#[test]
+fn metrics_aliases_compose_across_base_and_profile_layers() {
+    let env = TestEnv::default();
+    let admitted = super::admit_layers(super::LayerInputs {
+        defaults: Config::default(),
+        base: super::SourceInput::bytes(
+            "base",
+            false,
+            b"[metrics]\ninterval-secs = 7.5\nmax-body-bytes = 4096\n",
+        ),
+        profile: Some(super::SourceInput::bytes(
+            "profile",
+            false,
+            b"[metrics]\ntimeout-ms = 250\n",
+        )),
+        env: &env,
+        overrides: &[],
+        paths: &path_context(),
+    })
+    .expect("declared metrics aliases are admitted");
+    assert_eq!(admitted.config().metrics.interval_secs, 7.5);
+    assert_eq!(admitted.config().metrics.timeout_ms, 250);
+    assert_eq!(admitted.config().metrics.max_body_bytes, 4096);
+}
+
+#[test]
+fn duplicate_metrics_aliases_in_one_source_are_still_refused() {
+    let env = TestEnv::default();
+    let result = super::admit_layers(super::LayerInputs {
+        defaults: Config::default(),
+        base: super::SourceInput::bytes(
+            "base",
+            false,
+            b"[metrics]\ninterval_secs = 7.5\ninterval-secs = 8.0\n",
+        ),
+        profile: None,
+        env: &env,
+        overrides: &[],
+        paths: &path_context(),
+    });
+    assert!(matches!(result, Err(ConfigAdmissionError::SchemaInvalid)));
+}
+
+#[test]
+fn non_finite_display_floats_are_warned_and_kept_in_admitted_layers() {
+    let env = TestEnv::default();
+    let admitted = super::admit_layers(super::LayerInputs {
+        defaults: Config::default(),
+        base: super::SourceInput::bytes(
+            "base",
+            false,
+            b"[media]\nvolume_step = nan\n[stats]\nrefresh_rates = [1.0, inf]\n",
+        ),
+        profile: Some(super::SourceInput::bytes(
+            "profile",
+            false,
+            b"[stats]\nrefresh_rates = [inf]\n",
+        )),
+        env: &env,
+        overrides: &[],
+        paths: &path_context(),
+    })
+    .expect("non-finite display values are retained with warnings");
+    assert!(admitted.config().media.volume_step.is_nan());
+    assert_eq!(admitted.config().stats.refresh_rates.len(), 1);
+    assert!(admitted.config().stats.refresh_rates[0].is_infinite());
+    let admitted = admitted
+        .with_hosts(&hosts())
+        .expect("empty host composition");
+    let warnings: Vec<_> = admitted
+        .trace()
+        .diagnostics()
+        .iter()
+        .map(|diagnostic| diagnostic.message.as_str())
+        .collect();
+    assert!(
+        warnings
+            .iter()
+            .any(|message| message.contains("media.volume_step"))
+    );
+    assert!(
+        warnings
+            .iter()
+            .any(|message| message.contains("stats.refresh_rates[0]"))
+    );
+}
+
 fn path_context() -> PathExpansionContext {
     PathExpansionContext::from_home(std::path::PathBuf::from("/captured/home"))
+}
+
+#[test]
+fn ordinary_base_and_profile_workflow_layers_are_admitted() {
+    let env = TestEnv::default();
+    let base = SourceInput::bytes("base", false, b"[workflow]\npaused = true\n");
+    let profile = SourceInput::bytes(
+        "profile",
+        false,
+        b"[workflow]\ndefault = \"profile-chart\"\n[workflows.profile-chart]\n[[workflows.profile-chart.steps]]\nname = \"finish\"\nkind = \"land\"\n",
+    );
+    let admitted = admit_layers(LayerInputs {
+        defaults: Config::default(),
+        base,
+        profile: Some(profile),
+        env: &env,
+        overrides: &[],
+        paths: &path_context(),
+    })
+    .expect("ordinary base and profile workflow configuration should admit");
+    assert!(admitted.config().workflow.paused);
+    assert_eq!(
+        admitted.config().workflow.default.as_deref(),
+        Some("profile-chart")
+    );
+    assert!(admitted.config().workflows.contains_key("profile-chart"));
+}
+
+#[test]
+fn named_agent_workflow_is_admitted() {
+    let env = TestEnv::default();
+    let base = SourceInput::bytes(
+        "base",
+        false,
+        b"[workflows.custom]\n[[workflows.custom.steps]]\nname = \"implement\"\nkind = \"agent\"\nagent = \"coder\"\nprompt = \"Make the change.\"\nverdicts = [\"pass\", \"fail\"]\n",
+    );
+    let admitted = admit_layers(LayerInputs {
+        defaults: Config::default(),
+        base,
+        profile: None,
+        env: &env,
+        overrides: &[],
+        paths: &path_context(),
+    })
+    .expect("a named agent chart should admit without prescribed review steps");
+    assert_eq!(
+        admitted.config().workflows["custom"].steps[0]
+            .agent
+            .as_deref(),
+        Some("coder")
+    );
+}
+
+#[test]
+fn valid_legacy_chart_trims_next_target_during_admission() {
+    let env = TestEnv::default();
+    let base = SourceInput::bytes(
+        "base",
+        false,
+        b"[[pipeline.stages]]\nname = \"implement\"\nagent = \"claude\"\nprompt = \"Implement.\"\nnext = \" review \"\n[[pipeline.stages]]\nname = \"review\"\nagent = \"claude\"\nprompt = \"Review.\"\n",
+    );
+    let admitted = admit_layers(LayerInputs {
+        defaults: Config::default(),
+        base,
+        profile: None,
+        env: &env,
+        overrides: &[],
+        paths: &path_context(),
+    })
+    .expect("legacy stage target whitespace is trimmed before semantic validation");
+    assert_eq!(
+        admitted.config().workflows["pipeline"].steps[0].next,
+        Some(crate::config_workflow::Next::Step("review".to_string()))
+    );
+}
+
+#[test]
+fn reserved_pipeline_chart_is_rejected_in_each_file_layer() {
+    let env = TestEnv::default();
+    let reserved =
+        b"[workflows.pipeline]\n[[workflows.pipeline.steps]]\nname = \"finish\"\nkind = \"land\"\n";
+    let base_result = admit_layers(LayerInputs {
+        defaults: Config::default(),
+        base: SourceInput::bytes("base", false, reserved),
+        profile: None,
+        env: &env,
+        overrides: &[],
+        paths: &path_context(),
+    });
+    assert!(matches!(
+        base_result,
+        Err(ConfigAdmissionError::SchemaInvalid)
+    ));
+
+    let profile_result = admit_layers(LayerInputs {
+        defaults: Config::default(),
+        base: SourceInput::bytes("base", false, b""),
+        profile: Some(SourceInput::bytes("profile", false, reserved)),
+        env: &env,
+        overrides: &[],
+        paths: &path_context(),
+    });
+    assert!(matches!(
+        profile_result,
+        Err(ConfigAdmissionError::ProfileInvalid)
+    ));
+}
+
+#[test]
+fn reserved_pipeline_chart_is_rejected_in_cli_assignments_before_replacement() {
+    let env = TestEnv::default();
+    for overrides in [
+        vec![
+            "workflows.pipeline={}".to_string(),
+            "workflows={}".to_string(),
+        ],
+        vec!["workflows={pipeline={}}".to_string()],
+    ] {
+        let result = admit_layers(LayerInputs {
+            defaults: Config::default(),
+            base: SourceInput::bytes("base", false, b""),
+            profile: None,
+            env: &env,
+            overrides: &overrides,
+            paths: &path_context(),
+        });
+        assert!(matches!(result, Err(ConfigAdmissionError::CliInvalid)));
+    }
 }
 
 #[test]
@@ -576,6 +811,28 @@ fn blank_default_folder_override_is_semantically_invalid() {
 }
 
 #[test]
+fn reserved_custom_command_hotkey_does_not_refuse_runtime_config() {
+    let env = TestEnv::default();
+    let host_snapshot = hosts();
+    let admitted = admit(AdmissionInputs {
+        defaults: Config::default(),
+        base: SourceInput::bytes(
+            "base",
+            false,
+            b"[[git_commands]]\nkey = 'j'\ncommand = 'echo safe'\n",
+        ),
+        profile: None,
+        env: &env,
+        overrides: &[],
+        hosts: &host_snapshot,
+        paths: &path_context(),
+    })
+    .expect("a reserved menu hotkey is advisory and must not refuse admission");
+    assert_eq!(admitted.config().git_commands.len(), 1);
+    assert_eq!(admitted.config().git_commands[0].command, "echo safe");
+}
+
+#[test]
 fn cli_schema_is_checked_before_lenient_override_deserialization() {
     let env = TestEnv::default();
     let host_snapshot = hosts();
@@ -586,9 +843,8 @@ fn cli_schema_is_checked_before_lenient_override_deserialization() {
         // `typed_semantic_errors` runs ahead of the schema walk in
         // `config_validate`, so now that `AppsConfig::validate` knows the tab
         // registry it rejects an unknown id before the schema enum is reached.
-        // That is the better of the two errors: it can say the id is unknown (or
-        // that `observe` is disabled) where a schema mismatch only says the value
-        // is not in an enum.
+        // That is the better of the two errors: it can say the id is unknown
+        // where a schema mismatch only says the value is not in an enum.
         //
         // The ordering this test is NAMED for is still pinned by the
         // `picker="not-a-picker"` case above, which no semantic check claims.
@@ -630,7 +886,7 @@ fn cli_schema_is_checked_before_lenient_override_deserialization() {
         Some(&"ctrl-x".to_string())
     );
 
-    let overrides = vec!["apps.tab_order=[\"work\",\"observe\"]".to_string()];
+    let overrides = vec!["apps.tab_order=[\"work\",\"plugin:a:b\"]".to_string()];
     let admitted = admit(AdmissionInputs {
         defaults: Config::default(),
         base: SourceInput::bytes("base", false, b"branch_prefix = \"safe/\"\n"),
@@ -643,7 +899,7 @@ fn cli_schema_is_checked_before_lenient_override_deserialization() {
     .expect("valid array override");
     assert_eq!(
         admitted.config().apps.tab_order,
-        vec!["work".to_string(), "observe".to_string()]
+        vec!["work".to_string(), "plugin:a:b".to_string()]
     );
 }
 
@@ -1239,6 +1495,50 @@ fn rejection_detail_names_source_and_key_without_values() {
 }
 
 #[test]
+fn unknown_grant_kind_refusal_names_field_and_line_without_value() {
+    let body = br#"[mcp_servers.git]
+command = ["npx"]
+grants = [{ kind = "npm-install", scope = "**" }]
+"#;
+    let detail = rejection_detail(&LayerInputs {
+        defaults: Config::default(),
+        base: SourceInput::bytes("base", false, body),
+        profile: None,
+        env: &TestEnv::default(),
+        overrides: &[],
+        paths: &path_context(),
+    })
+    .expect("unknown grant kind refusal detail");
+
+    assert!(
+        detail.contains("mcp_servers.git.grants[0].kind"),
+        "{detail}"
+    );
+    assert!(detail.contains("line 3"), "{detail}");
+    assert!(!detail.contains("npm-install"), "{detail}");
+}
+
+#[test]
+
+fn rejection_detail_preserves_quoted_separator_keys_and_location() {
+    let env = TestEnv::default();
+    let detail = rejection_detail(&LayerInputs {
+        defaults: Config::default(),
+        base: SourceInput::bytes("base", false, b"[env.\"x: y\"]\nhots = \"secret-value\"\n"),
+        profile: None,
+        env: &env,
+        overrides: &[],
+        paths: &path_context(),
+    })
+    .expect("invalid environment key detail");
+    // The key is printed with `char::escape_default`, so its quotes stay
+    // escaped in the admission detail.
+    assert!(detail.contains(r#"env.\"x: y\".hots"#), "{detail}");
+    assert!(detail.contains("(line 2, column 8)"), "{detail}");
+    assert!(!detail.contains("secret-value"), "{detail}");
+}
+
+#[test]
 fn rejection_detail_names_semantically_invalid_client_scope_override() {
     let clean = TestEnv::default();
     let overrides = ["client.scope.media=both".to_string()];
@@ -1253,6 +1553,128 @@ fn rejection_detail_names_semantically_invalid_client_scope_override() {
     .expect("invalid client scope override detail");
     assert!(detail.contains("client.scope.media"), "{detail}");
     assert!(!detail.contains("=both"), "{detail}");
+}
+
+#[test]
+fn rejection_detail_checks_semantics_after_all_cli_overrides() {
+    let env = TestEnv::default();
+    let overrides = [
+        "client.scope.media=both".to_string(),
+        "client.scope.media=server".to_string(),
+        "picker=sideways".to_string(),
+    ];
+    let paths = path_context();
+    let inputs = || LayerInputs {
+        defaults: Config::default(),
+        base: SourceInput::bytes("base", false, b""),
+        profile: None,
+        env: &env,
+        overrides: &overrides,
+        paths: &paths,
+    };
+
+    assert!(matches!(
+        admit_layers(inputs()),
+        Err(ConfigAdmissionError::CliInvalid)
+    ));
+    let detail = rejection_detail(&inputs()).expect("invalid picker override detail");
+    assert!(detail.contains("picker"), "{detail}");
+    assert!(!detail.contains("client.scope.media"), "{detail}");
+}
+
+/// THE-3340: a `--set` into a map entry declared by config.toml (or the
+/// profile overlay), e.g. `[env.dev.sandbox]`, is valid — `admit_layers` checks it against the composed
+/// candidate — so `rejection_detail` must not blame it just because the bare
+/// defaults lack that map key.
+#[test]
+fn rejection_detail_checks_set_against_composed_file_layers() {
+    let clean = TestEnv::default();
+    let overrides = ["env.dev.sandbox.backend=docker".to_string()];
+    let detail = |base: &'static [u8], profile: Option<&'static [u8]>| {
+        rejection_detail(&LayerInputs {
+            defaults: Config::default(),
+            base: SourceInput::bytes("base", false, base),
+            profile: profile.map(|body| SourceInput::bytes("profile", false, body)),
+            env: &clean,
+            overrides: &overrides,
+            paths: &path_context(),
+        })
+    };
+    // The override really is admissible against the composed candidate.
+    admit_layers(LayerInputs {
+        defaults: Config::default(),
+        base: SourceInput::bytes("base", false, b"[env.dev.sandbox]\nbackend = \"podman\"\n"),
+        profile: None,
+        env: &clean,
+        overrides: &overrides,
+        paths: &path_context(),
+    })
+    .expect("--set into a declared env entry admits");
+    assert_eq!(
+        detail(b"[env.dev.sandbox]\nbackend = \"podman\"\n", None),
+        None
+    );
+    assert_eq!(
+        detail(b"", Some(b"[env.dev.sandbox]\nbackend = \"podman\"\n")),
+        None
+    );
+    // Without the declaration the key is still unresolvable and named.
+    let unresolved = detail(b"", None).expect("undeclared env entry detail");
+    assert!(
+        unresolved.starts_with("--set env.dev.sandbox.backend"),
+        "{unresolved}"
+    );
+}
+
+/// THE-3340: an oversized `THEGN_*` value makes `admit_layers` refuse with
+/// `Oversized`; the detail must name the environment, not return None.
+#[test]
+fn rejection_detail_names_environment_budget_refusal() {
+    let mut env = TestEnv::default();
+    env.0.insert(
+        "THEGN_SANDBOX_ENABLED".into(),
+        "x".repeat(crate::config_budget::MAX_ENV_VALUE_BYTES + 1),
+    );
+    let paths = path_context();
+    let inputs = || LayerInputs {
+        defaults: Config::default(),
+        base: SourceInput::bytes("base", false, b""),
+        profile: None,
+        env: &env,
+        overrides: &[],
+        paths: &paths,
+    };
+    assert!(matches!(
+        admit_layers(inputs()),
+        Err(ConfigAdmissionError::Oversized)
+    ));
+    let detail = rejection_detail(&inputs()).expect("environment budget detail");
+    assert!(detail.starts_with("environment:"), "{detail}");
+    assert!(detail.contains("size limit"), "{detail}");
+    assert!(!detail.contains("xxxx"), "{detail}");
+}
+
+/// THE-3340: a transient read failure on the profile overlay stays a
+/// retryable `TransientIo`, not a permanent `ProfileInvalid`.
+#[test]
+fn profile_transient_io_is_not_reported_as_profile_invalid() {
+    let env = TestEnv::default();
+    let result = admit_layers(LayerInputs {
+        defaults: Config::default(),
+        base: SourceInput::bytes("base", false, b""),
+        profile: Some(SourceInput {
+            identity: "profile",
+            explicit: false,
+            content: SourceContent::Failure(SourceFailure::TransientIo),
+        }),
+        env: &env,
+        overrides: &[],
+        paths: &path_context(),
+    });
+    assert!(
+        matches!(result, Err(ConfigAdmissionError::TransientIo)),
+        "{result:?}"
+    );
 }
 
 /// One shared config.toml is read by builds of different ages. An unknown key
@@ -1446,4 +1868,33 @@ fn a_typoed_security_table_refuses_but_a_new_table_warns() {
             .iter()
             .any(|diagnostic| diagnostic.kind == DiagnosticKind::UnknownKey)
     );
+}
+
+/// HUNT-core-14: admission validates `--set` with the same type-guided
+/// coercion as the apply step, so a float field and a numeric-looking string
+/// field are both admissible.
+#[test]
+fn cli_overrides_admit_float_and_numeric_looking_string_values() {
+    let env = TestEnv::default();
+    let overrides = vec![
+        "metrics.interval_secs=2.5".to_string(),
+        "base_branch=2024".to_string(),
+        "default_folder=1.5".to_string(),
+        "limits.test_nice=-5".to_string(),
+    ];
+    let host_snapshot = hosts();
+    let admitted = admit(AdmissionInputs {
+        defaults: Config::default(),
+        base: SourceInput::bytes("base", false, b""),
+        profile: None,
+        env: &env,
+        overrides: &overrides,
+        hosts: &host_snapshot,
+        paths: &path_context(),
+    })
+    .expect("typed overrides are admissible");
+    assert_eq!(admitted.config().metrics.interval_secs, 2.5);
+    assert_eq!(admitted.config().base_branch, "2024");
+    assert_eq!(admitted.config().default_folder.as_deref(), Some("1.5"));
+    assert_eq!(admitted.config().limits.test_nice, -5);
 }

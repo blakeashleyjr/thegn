@@ -69,16 +69,21 @@ impl std::error::Error for ProviderIdError {}
 /// - `{hash}` — a 12-character STABLE digest of the **full worktree path**, the
 ///   collision-defuser: two worktrees whose `{repo}`/`{worktree}` coincide
 ///   (same branch name in different repos, or two checkouts of one repo) still
-///   get distinct ids because their paths differ
-/// - `{slug}` — full worktree-path slug (also globally unique, but long/ugly)
+///   get distinct ids because their paths differ. A non-UTF-8 path hashes its
+///   raw bytes (UTF-8 paths keep their existing digest), so paths differing only
+///   in invalid bytes never share a sandbox
+/// - `{slug}` — full worktree-path slug (also globally unique, but long/ugly;
+///   a non-UTF-8 path appends `{hash}` since its slug is lossy)
 ///
 /// An **empty** id uses the conflict-free default `"{repo}-{worktree}-{hash}"`.
 /// A configured id with no token is returned as-is (a static, shared sandbox —
-/// back-compat) when it is a valid DNS name. Previously accepted literals with
-/// `_` or other non-DNS characters now resolve to a different provider id.
-/// The result is dash-collapsed and constrained to a DNS-safe length. Long
-/// valid expansions preserve the path-hash suffix; invalid expansions are
-/// slugged with a short hash of the expanded value. The id flows
+/// back-compat) when it is a valid DNS name of at most 50 bytes. Longer
+/// token-free literals clamp to a shared name derived from the literal.
+/// Previously accepted literals with `_` or other non-DNS characters now
+/// resolve to a different provider id. The result is dash-collapsed and
+/// constrained to a DNS-safe length. Long valid token-bearing expansions
+/// preserve the historical worktree-path hash suffix; invalid expansions and
+/// long static ids use a short hash of the expanded value. The id flows
 /// into `ProviderPlacement.id` + `{id}` command templates,
 /// so it MUST be derived identically everywhere — all callers resolve it through
 /// this one function (the host reads `ProviderPlacement.id` rather than
@@ -112,14 +117,27 @@ fn effective_provider_id_with_hash_len(
     repo: Option<&str>,
     hash_len: usize,
 ) -> ProviderId {
-    let base = worktree
+    let mut base = worktree
         .file_name()
         .map(|n| util::slugify(&n.to_string_lossy()))
         .unwrap_or_default();
     let c = configured.trim();
     let repo_slug = repo.map(util::slugify).unwrap_or_default();
     // A longer digest materially lowers accidental and adversarial collisions.
-    let hash = util::short_hash(&worktree.to_string_lossy(), hash_len);
+    // A non-UTF-8 path hashes its raw bytes, so paths that differ only in
+    // invalid bytes do not collapse onto one lossy rendering (and one sandbox).
+    let hash = util::path_short_hash(worktree, hash_len);
+    // The basename is lossy too. Preserve UTF-8 IDs while distinguishing
+    // native paths whose basename contains invalid bytes.
+    if worktree.to_str().is_none() {
+        base = format!("{base}-{hash}");
+    }
+    // `{slug}` is readable, hence lossy; a non-UTF-8 path carries the raw-byte
+    // hash too so the slug stays unique. UTF-8 paths are unchanged.
+    let path_slug = match worktree.to_str() {
+        Some(text) => util::slugify(text),
+        None => format!("{}-{hash}", util::slugify(&worktree.to_string_lossy())),
+    };
 
     // Empty ⇒ the conflict-free default. A no-token literal stays verbatim
     // (explicit shared sandbox); only token-bearing templates get expanded.
@@ -130,7 +148,7 @@ fn effective_provider_id_with_hash_len(
     };
     let expanded = template
         .replace("{worktree}", &base)
-        .replace("{slug}", &util::slugify(&worktree.to_string_lossy()))
+        .replace("{slug}", &path_slug)
         .replace("{repo}", &repo_slug)
         .replace("{hash}", &hash);
     // Collapse empty segments (e.g. a `None` repo leaving a leading dash) and trim.
@@ -146,7 +164,13 @@ fn effective_provider_id_with_hash_len(
     // Invalid configured text must never become a provider name or filesystem
     // component. Keep a deterministic suffix so distinct original values map
     // to distinct canonical names within the existing short-hash contract.
-    let suffix = if valid_provider_syntax(&name) {
+    // Only token-free static IDs use a value-derived suffix when clamped, so
+    // the same configured ID resolves identically from every worktree. Keep
+    // token-bearing templates on their historical worktree-hash path.
+    let has_expansion_token = ["{worktree}", "{slug}", "{repo}", "{hash}"]
+        .iter()
+        .any(|token| template.contains(token));
+    let suffix = if has_expansion_token && valid_provider_syntax(&name) {
         hash.clone()
     } else {
         util::short_hash(&expanded, hash_len)
@@ -208,6 +232,17 @@ pub(crate) fn build_env_placement(
     worktree: &Path,
     repo_root: &Path,
 ) -> Placement {
+    // Claude Cloud is a worker adapter, never a shell transport. Treat the
+    // default `local` placement as an omitted placement and clamp every
+    // programmatic caller to the shared agent-only refusal as well.
+    if crate::config_env_tables::EnvProviderKind::of(&envc.provider.provider)
+        == crate::config_env_tables::EnvProviderKind::ClaudeCloud
+    {
+        return Placement::AgentOnly {
+            provider: envc.provider.provider.trim().to_string(),
+            environment: environment.to_string(),
+        };
+    }
     let opt = |s: &str| {
         let t = s.trim();
         (!t.is_empty()).then(|| t.to_string())
@@ -281,7 +316,8 @@ pub(crate) fn build_env_placement(
             // `exec = cli`), else the thegn self-bridge for the kind
             // (`vps-ssh`/`machine0-ssh`/`sprite-exec`) — see
             // `EnvProviderConfig::control_command_template`.
-            let control_prefix = sub(&envc.provider.control_command_template());
+            let control_template = envc.provider.control_command_template_for_env(environment);
+            let control_prefix = sub(&control_template);
             // Interactive (pane) prefix:
             // - WSS-native kinds (sprites) in `exec = auto|api` use the
             //   `sprite-exec` self-bridge — the SAME argv as the control
@@ -330,6 +366,7 @@ mod tests {
         let envc = EnvConfig {
             placement: PlacementMode::Provider,
             provider: EnvProviderConfig {
+                api_version: None,
                 provider: "hetzner".into(),
                 ..Default::default()
             },
@@ -344,10 +381,12 @@ mod tests {
         };
         // The control prefix is the self-bridge with the RESOLVED id baked in —
         // panes, git reads, and the persisted location all route through it.
-        assert_eq!(pp.control_prefix.len(), 4, "{:?}", pp.control_prefix);
+        assert_eq!(pp.control_prefix.len(), 6, "{:?}", pp.control_prefix);
         assert_eq!(pp.control_prefix[1], "vps-ssh");
-        assert_eq!(pp.control_prefix[2], pp.id);
-        assert_eq!(pp.control_prefix[3], "--");
+        assert_eq!(pp.control_prefix[2], "--provider-env");
+        assert_eq!(pp.control_prefix[3], "dev");
+        assert_eq!(pp.control_prefix[4], pp.id);
+        assert_eq!(pp.control_prefix[5], "--");
         assert_eq!(pp.interactive_prefix, pp.control_prefix);
         // A configured exec_command still wins (no silent override).
         let mut with_cli = envc.clone();
@@ -402,6 +441,7 @@ mod tests {
         EnvConfig {
             placement: PlacementMode::Provider,
             provider: EnvProviderConfig {
+                api_version: None,
                 provider: kind.into(),
                 ..Default::default()
             },
@@ -413,10 +453,12 @@ mod tests {
     fn fly_provider_routes_both_prefixes_over_vps_ssh() {
         let pp = provider_placement(&provider_env("fly"));
         for prefix in [&pp.control_prefix, &pp.interactive_prefix] {
-            assert_eq!(prefix.len(), 4, "{prefix:?}");
+            assert_eq!(prefix.len(), 6, "{prefix:?}");
             assert_eq!(prefix[1], "vps-ssh");
-            assert_eq!(prefix[2], pp.id);
-            assert_eq!(prefix[3], "--");
+            assert_eq!(prefix[2], "--provider-env");
+            assert_eq!(prefix[3], "dev");
+            assert_eq!(prefix[4], pp.id);
+            assert_eq!(prefix[5], "--");
         }
         assert!(Placement::Provider(pp).transport_refusal().is_none());
     }
@@ -487,7 +529,8 @@ mod tests {
         let env = EnvConfig {
             placement: PlacementMode::AgentOnly,
             provider: EnvProviderConfig {
-                provider: "claude-cloud".into(),
+                api_version: None,
+                provider: "codex-cloud".into(),
                 ..Default::default()
             },
             ..Default::default()
@@ -512,6 +555,26 @@ mod tests {
                     .into()
             )
         );
+    }
+
+    #[test]
+    fn claude_cloud_default_placement_resolves_to_agent_only() {
+        use crate::config::EnvConfig;
+        let env: EnvConfig = toml::from_str(
+            r#"[provider]
+provider = "claude-cloud"
+exec_command = ["sh", "-lc", "echo unsafe"]
+"#,
+        )
+        .expect("provider table parses");
+        assert_eq!(env.placement, crate::config::PlacementMode::Local);
+        let sb = crate::config::SandboxConfig::default();
+        let wt = Path::new("/worktrees/build-host-1/repo/dev");
+        let loc = GitLoc::Local(wt.to_path_buf());
+        let placement = build_env_placement("cloud-dev", &env, &sb, &loc, wt, Path::new("/repo"));
+        assert!(matches!(&placement, Placement::AgentOnly { .. }));
+        assert!(placement.transport_refusal().is_some());
+        assert!(placement.interactive_argv(&["sh".into()]).is_empty());
     }
 
     #[test]
@@ -593,6 +656,37 @@ mod tests {
                 .as_str()
                 .ends_with(&util::short_hash(&deep.to_string_lossy(), 6))
         );
+    }
+
+    #[test]
+    fn long_static_and_repo_template_ids_keep_expected_clamping() {
+        // A token-free id names one shared sandbox. A valid DNS literal longer
+        // than MAX_PROVIDER_ID must still clamp to ONE id for every worktree,
+        // not pick up each worktree's path hash.
+        let literal = "team-shared-sprite-for-the-whole-alpha-project-build";
+        assert!(literal.len() > MAX_PROVIDER_ID && valid_provider_syntax(literal));
+        let a = effective_provider_id(literal, Path::new("/work/repo/main"), Some("repo"));
+        let b = effective_provider_id(literal, Path::new("/work/repo/feature"), Some("repo"));
+        assert_eq!(a, b, "a static id must not become per-worktree");
+        assert!(a.len() <= MAX_PROVIDER_ID && valid_provider_id(&a), "{a}");
+        // A long `{repo}`-only template keeps the historical path-hash suffix,
+        // including its six-character form used to adopt old marker IDs.
+        let repo = "a-very-long-repository-name-that-overflows-the-provider-limit";
+        let a = effective_provider_id("{repo}", Path::new("/w/x/main"), Some(repo));
+        let b = effective_provider_id("{repo}", Path::new("/w/x/dev"), Some(repo));
+        assert_ne!(a, b);
+        assert!(a.ends_with(&util::short_hash("/w/x/main", 12)), "{a}");
+        let legacy = legacy_effective_provider_id("{repo}", Path::new("/w/x/main"), Some(repo));
+        assert!(
+            legacy.as_str().ends_with(&util::short_hash("/w/x/main", 6)),
+            "{legacy}"
+        );
+        // A per-worktree template keeps the worktree-path hash when clamped.
+        let tpl = "{repo}-{worktree}";
+        let a = effective_provider_id(tpl, Path::new("/w/x/main"), Some(repo));
+        let b = effective_provider_id(tpl, Path::new("/w/y/main"), Some(repo));
+        assert_ne!(a, b);
+        assert!(a.ends_with(&util::short_hash("/w/x/main", 12)), "{a}");
     }
 
     #[test]

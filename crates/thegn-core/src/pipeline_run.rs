@@ -121,6 +121,12 @@ pub struct VerifyFacts {
     pub exists: bool,
     /// The file is committed in `HEAD` and unchanged at this path.
     pub tracked: bool,
+    /// A Git probe needed to determine whether the artifact is committed
+    /// failed, so `tracked == false` is not a confirmed negative.
+    pub artifact_probe_unknown: bool,
+    /// HEAD or artifact bytes changed, or a closing observation could not
+    /// confirm the snapshot collected by this verification.
+    pub artifact_snapshot_moved: bool,
     /// The worktree has uncommitted changes.
     pub dirty: bool,
     /// Typed observation of the complete worktree status probe. `None` means
@@ -627,6 +633,8 @@ impl std::fmt::Display for WaitSelectError {
     }
 }
 
+impl std::error::Error for WaitSelectError {}
+
 /// What a roster row's status plus its recorded exit actually say about it.
 ///
 /// `status` alone cannot answer "is there a worker here?", and that gap is the
@@ -742,7 +750,7 @@ pub fn wait_candidates(
                 return Err(WaitSelectError::NotActive(id, r.status.as_str()));
             }
             let sid = r.session_id.as_deref().unwrap_or_default();
-            if sid.is_empty() {
+            if sid.trim().is_empty() {
                 return Err(WaitSelectError::NoSession(id));
             }
             Ok(vec![target(r)])
@@ -751,7 +759,10 @@ pub fn wait_candidates(
             let got: Vec<WaitTarget> = rows
                 .iter()
                 .filter(|r| {
-                    waitable(r.status) && r.session_id.as_deref().is_some_and(|s| !s.is_empty())
+                    waitable(r.status)
+                        && r.session_id
+                            .as_deref()
+                            .is_some_and(|s| !s.trim().is_empty())
                 })
                 .map(target)
                 .collect();
@@ -915,6 +926,8 @@ mod tests {
             artifact_content: ArtifactContent::NotRead,
             exists,
             tracked,
+            artifact_probe_unknown: false,
+            artifact_snapshot_moved: false,
             dirty,
             worktree_state: artifact.map(|_| {
                 if dirty {
@@ -1689,6 +1702,19 @@ mod tests {
         );
         // …while --any skips it silently (its wake would never fire anyway).
         assert!(wait_candidates(&rows, None).is_err());
+    }
+
+    #[test]
+    fn a_whitespace_only_session_id_counts_as_no_session() {
+        let rows = vec![row(7, "linear:A-1", Some("code"), S::Running, Some(" "))];
+        assert_eq!(
+            wait_candidates(&rows, Some(7)),
+            Err(WaitSelectError::NoSession(7))
+        );
+        assert_eq!(
+            wait_candidates(&rows, None),
+            Err(WaitSelectError::NoneActive)
+        );
     }
 
     #[test]

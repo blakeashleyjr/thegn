@@ -92,7 +92,11 @@ pub(super) fn files(ctx: &SectionCtx) -> Vec<PanelRow> {
     // Hit indices count every visible row (dirs AND files are actionable).
     // Dirs toggle collapse; files open in bat.
     for (fi, (_, e)) in visible.iter().enumerate() {
-        let indent = 2 * e.depth as usize;
+        // Saturated tree depths must not push the actionable label off-screen.
+        // Leave room for the directory chevron and at least one label cell.
+        let indent = (2 * e.depth as usize)
+            .min(16)
+            .min(ctx.cols.saturating_sub(4));
         let line = if e.is_dir {
             let collapsed = ctx.ui.files_collapsed.contains(&e.path);
             let chevron = if collapsed { "▸ " } else { "▾ " };
@@ -482,7 +486,13 @@ fn share_full(ctx: &SectionCtx) -> Vec<PanelRow> {
             }
         }
         None if s.failed => {
-            let err = s.error.as_deref().unwrap_or("failed");
+            // Same fallback as the Normal row: an empty captured error must
+            // still say "failed" rather than leave the detail blank.
+            let err = s
+                .error
+                .as_deref()
+                .filter(|e| !e.is_empty())
+                .unwrap_or("failed");
             for chunk in wrap_text(err, detail_w) {
                 detail.push(vec![seg(hue(Hue::Red), chunk)]);
             }
@@ -706,11 +716,11 @@ pub(super) fn tests(ctx: &SectionCtx) -> Vec<PanelRow> {
             rows.push(PanelRow::plain(Line::segs(bar)));
             if !t.failures.is_empty() {
                 rows.push(PanelRow::blank());
-                for (i, (name, at)) in t.failures.iter().enumerate() {
+                for (i, (name, _, display)) in t.failures.iter().enumerate() {
                     rows.push(
                         PanelRow::plain(Line::split(
                             vec![seg(hue(Hue::Red), "✗ "), seg(d(), name.clone())],
-                            vec![seg(g(), at.clone())],
+                            vec![seg(g(), display.clone())],
                         ))
                         .with_hit(PanelHit::Row(Section::Tests, i)),
                     );
@@ -899,7 +909,11 @@ fn tests_full_tree(ctx: &SectionCtx) -> Vec<PanelRow> {
                         TestState::Unknown => ("·", g2()),
                     };
                     let indent = if node.depth > 0 { 2 } else { 0 };
-                    let name_w = list_w.saturating_sub(indent + glyph.len() + 1);
+                    // Measure the glyph in terminal cells, not UTF-8 bytes:
+                    // `✓` is 3 bytes but 1 cell, so a byte count clipped every
+                    // label two columns early.
+                    let glyph_w = thegn_core::ui_text::text_cells(glyph);
+                    let name_w = list_w.saturating_sub(indent + glyph_w + 1);
                     let label = display_cell(&node.label);
                     let label = crate::seg::clip_end(&label, name_w);
                     let mut segs = Vec::new();
@@ -916,22 +930,14 @@ fn tests_full_tree(ctx: &SectionCtx) -> Vec<PanelRow> {
         .collect();
 
     // Build right column: detail for the cursor's node.
-    let detail_rows: Vec<Vec<crate::seg::Seg>> = if let Some(node) = ts.selected_node() {
+    let selected_idx = visible.get(ts.cursor).copied();
+    let detail_rows: Vec<Vec<crate::seg::Seg>> = if let Some(node_idx) = selected_idx
+        && let Some(node) = ts.nodes.get(node_idx)
+    {
         let mut d_rows: Vec<Vec<crate::seg::Seg>> = Vec::new();
         match node.kind {
             TestNodeKind::Group => {
-                let group_tests: Vec<&crate::testkit::model::TestNode> = ts
-                    .nodes
-                    .iter()
-                    .filter(|n| {
-                        n.kind == TestNodeKind::Test
-                            && crate::testkit::model::test_name_of(&n.id) != n.label
-                            || {
-                                // simple: check group prefix
-                                n.kind != TestNodeKind::Group && n.id.starts_with(&node.label)
-                            }
-                    })
-                    .collect();
+                let group_tests = group_members(&ts.nodes, node_idx);
                 let p = group_tests
                     .iter()
                     .filter(|n| n.state == TestState::Pass)
@@ -1018,6 +1024,23 @@ fn tests_full_tree(ctx: &SectionCtx) -> Vec<PanelRow> {
     rows
 }
 
+/// The tests listed under the group header at `group_idx`: every following
+/// non-group node up to the next group header. This is exactly the set the
+/// tree shows beneath the header, so the group's `✓`/`✗` counts can never
+/// include another group's tests (the old id-prefix/name predicate matched
+/// nearly every test in the suite, and `foo` also matched `foobar::*`).
+fn group_members(
+    nodes: &[crate::testkit::model::TestNode],
+    group_idx: usize,
+) -> Vec<&crate::testkit::model::TestNode> {
+    use crate::testkit::model::TestNodeKind;
+    nodes
+        .iter()
+        .skip(group_idx.saturating_add(1))
+        .take_while(|n| n.kind != TestNodeKind::Group)
+        .collect()
+}
+
 // ---- sandbox ----------------------------------------------------------------
 
 /// Render the unified activity timeline (sandbox audit + LLM-proxy spend) for the
@@ -1072,7 +1095,7 @@ fn timeline_age(ts_ms: i64) -> String {
 }
 
 pub(super) fn sandbox(ctx: &SectionCtx) -> Vec<PanelRow> {
-    let show_all = crate::panel::scope::system_all();
+    let show_all = ctx.model.panel.scope.system_all;
     sandbox_with(ctx, show_all)
 }
 
@@ -1082,12 +1105,7 @@ fn sandbox_with(ctx: &SectionCtx, show_all: bool) -> Vec<PanelRow> {
     }
     let (model, deep) = (ctx.model, ctx.deep());
     let mut rows: Vec<PanelRow> = Vec::new();
-    if let Some(profile) = model.active_sandbox_profile_pin.as_deref() {
-        rows.push(PanelRow::plain(Line::segs(vec![
-            seg(g(), "isolation  "),
-            seg(f(), format!("{profile} (pinned for this worktree)")),
-        ])));
-    }
+    rows.extend(sandbox_state_rows(model));
     // Full remote-placement detail (ssh:host, k8s:ns/pod, sprite:<id>); the
     // tab bar carries only the terse kind chip. Local worktrees show nothing.
     if let Some(placement) = &model.active_placement_label {
@@ -1189,26 +1207,6 @@ fn sandbox_with(ctx: &SectionCtx, show_all: bool) -> Vec<PanelRow> {
             }
         }
     }
-    // Startup orphan GC notice (shown until the next model hydration clears it).
-    if !model.startup_orphans_removed.is_empty() {
-        rows.push(PanelRow::blank());
-        rows.push(PanelRow::plain(Line::segs(vec![
-            seg(hue(Hue::Amber), "⚠"),
-            seg(
-                g(),
-                format!(
-                    " removed {} orphan container(s) at startup",
-                    model.startup_orphans_removed.len()
-                ),
-            ),
-        ])));
-        for name in &model.startup_orphans_removed {
-            rows.push(PanelRow::plain(Line::segs(vec![
-                sp(2),
-                seg(d(), name.clone()),
-            ])));
-        }
-    }
     // Deep views: every container on the machine — but only under the
     // System-tab "all" toggle (`g`). By default the Sandbox section is scoped
     // to this worktree's own sandbox (the health block above), so a sibling
@@ -1277,16 +1275,38 @@ fn sandbox_full_with(ctx: &SectionCtx, show_all: bool) -> Vec<PanelRow> {
     let cols = ctx.cols;
     let mut rows: Vec<PanelRow> = Vec::new();
 
+    let active = model
+        .containers
+        .iter()
+        .find(|c| c.ours && c.name == model.active_container_name);
+    let degraded = active.is_some()
+        && matches!(
+            &model.container_health,
+            crate::chrome::ContainerHealth::Degraded(_)
+        );
+    // Keep enough body space for the selected container and timeline, plus
+    // the trailing action hint, before fitting optional orphan names.
+    let reserved_rows = 2
+        + 1 // trailing action hint
+        + 1 // rule above the list/detail body
+        + if model.active_placement_label.is_some() {
+            1
+        } else {
+            0
+        }
+        + if active.is_some() { 1 } else { 0 }
+        + if degraded { 1 } else { 0 };
+    rows.extend(sandbox_state_rows_with_budget(
+        model,
+        ctx.rows.saturating_sub(reserved_rows),
+    ));
+
     if let Some(placement) = &model.active_placement_label {
         rows.push(PanelRow::plain(Line::segs(vec![
             seg(g(), "host "),
             seg(f(), placement.clone()),
         ])));
     }
-    let active = model
-        .containers
-        .iter()
-        .find(|c| c.ours && c.name == model.active_container_name);
     if let Some(c) = active {
         let (bullet, degraded) = match &model.container_health {
             crate::chrome::ContainerHealth::Degraded(reason) => {
@@ -1414,6 +1434,49 @@ fn sandbox_full_with(ctx: &SectionCtx, show_all: bool) -> Vec<PanelRow> {
     rows
 }
 
+/// Sandbox state that must remain visible at every panel width.
+fn sandbox_state_rows(model: &crate::chrome::FrameModel) -> Vec<PanelRow> {
+    sandbox_state_rows_with_budget(model, usize::MAX)
+}
+
+fn sandbox_state_rows_with_budget(
+    model: &crate::chrome::FrameModel,
+    max_rows: usize,
+) -> Vec<PanelRow> {
+    let mut rows = Vec::new();
+    if let Some(profile) = model.active_sandbox_profile_pin.as_deref() {
+        rows.push(PanelRow::plain(Line::segs(vec![
+            seg(g(), "isolation  "),
+            seg(f(), format!("{profile} (pinned for this worktree)")),
+        ])));
+    }
+    // Startup orphan cleanup state is hydrated from the startup removal record.
+    if !model.startup_orphans_removed.is_empty() {
+        let optional_rows = max_rows.saturating_sub(rows.len() + 1);
+        let names = model.startup_orphans_removed.len().min(optional_rows);
+        if optional_rows > names {
+            rows.push(PanelRow::blank());
+        }
+        rows.push(PanelRow::plain(Line::segs(vec![
+            seg(hue(Hue::Amber), "⚠"),
+            seg(
+                g(),
+                format!(
+                    " removed {} orphan container(s) at startup",
+                    model.startup_orphans_removed.len()
+                ),
+            ),
+        ])));
+        for name in model.startup_orphans_removed.iter().take(names) {
+            rows.push(PanelRow::plain(Line::segs(vec![
+                sp(2),
+                seg(d(), name.clone()),
+            ])));
+        }
+    }
+    rows
+}
+
 fn sandbox_hint(ctx: &SectionCtx, show_all: bool) -> Option<PanelRow> {
     let model = ctx.model;
     let target = crate::handlers::sandbox_panel::target(
@@ -1535,6 +1598,7 @@ mod tests {
             ..PanelUi::default()
         };
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 200,
@@ -1553,12 +1617,81 @@ mod tests {
             ..PanelUi::default()
         };
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 100,
             rows: 30,
         };
         assert!(!text(&sandbox_full_with(&ctx, false)).contains("postgres-dev"));
+    }
+
+    #[test]
+    fn full_view_keeps_pinned_profile_and_startup_orphan_notice() {
+        let model = FrameModel {
+            active_sandbox_profile_pin: Some("sealed".into()),
+            startup_orphans_removed: vec!["thegn-stale".into()],
+            ..model_with_containers()
+        };
+        let ui = PanelUi {
+            open: Section::Sandbox,
+            width: PanelWidth::Full,
+            ..PanelUi::default()
+        };
+        let ctx = SectionCtx {
+            pipeline_lane: None,
+            model: &model,
+            ui: &ui,
+            cols: 100,
+            rows: 30,
+        };
+
+        let rendered = text(&sandbox_full_with(&ctx, false));
+
+        assert!(
+            rendered.contains("sealed (pinned for this worktree)"),
+            "full sandbox view omitted profile pin: {rendered}"
+        );
+        assert!(
+            rendered.contains("removed 1 orphan container(s) at startup"),
+            "full sandbox view omitted orphan notice: {rendered}"
+        );
+        assert!(rendered.contains("thegn-stale"), "orphan name: {rendered}");
+    }
+
+    #[test]
+    fn short_full_view_keeps_state_selected_container_and_timeline() {
+        let model = FrameModel {
+            active_sandbox_profile_pin: Some("sealed".into()),
+            startup_orphans_removed: vec!["thegn-stale".into()],
+            timeline: vec![timeline_event(7_200)],
+            containers: vec![container("thegn-repo-home", true)],
+            ..model_with_containers()
+        };
+        let ui = PanelUi {
+            open: Section::Sandbox,
+            width: PanelWidth::Full,
+            ..PanelUi::default()
+        };
+        let ctx = SectionCtx {
+            pipeline_lane: None,
+            model: &model,
+            ui: &ui,
+            cols: 100,
+            rows: 7,
+        };
+
+        let rows = sandbox_with(&ctx, false);
+        let rendered = text(&rows);
+        assert!(rendered.contains("sealed (pinned for this worktree)"));
+        assert!(rendered.contains("removed 1 orphan container(s) at startup"));
+        assert!(!rendered.contains("thegn-stale"));
+        assert!(rendered.contains("3f8a1c"), "timeline missing: {rendered}");
+        assert!(
+            rows.iter()
+                .any(|row| matches!(row.hit, Some(PanelHit::Row(Section::Sandbox, 0)))),
+            "selected container hit missing: {rendered}"
+        );
     }
 
     #[test]
@@ -1571,6 +1704,7 @@ mod tests {
             ..PanelUi::default()
         };
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 60,
@@ -1596,6 +1730,7 @@ mod tests {
             ..PanelUi::default()
         };
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 40,
@@ -1618,6 +1753,7 @@ mod tests {
             ..PanelUi::default()
         };
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 40,
@@ -1637,6 +1773,7 @@ mod tests {
             ..PanelUi::default()
         };
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 100,
@@ -1783,6 +1920,98 @@ mod tests {
         assert!(!rendered.chars().any(char::is_control));
     }
 
+    #[test]
+    fn share_full_failed_with_empty_error_still_says_failed() {
+        let rendered = render_share(
+            PanelWidth::Full,
+            crate::share::ShareView {
+                port: 3000,
+                failed: true,
+                error: Some(String::new()),
+                ..Default::default()
+            },
+        );
+        assert!(rendered.contains("failed"), "{rendered}");
+    }
+
+    fn test_node(
+        id: &str,
+        kind: crate::testkit::model::TestNodeKind,
+        state: crate::testkit::model::TestState,
+    ) -> crate::testkit::model::TestNode {
+        crate::testkit::model::TestNode {
+            id: id.into(),
+            label: id.into(),
+            depth: usize::from(kind != crate::testkit::model::TestNodeKind::Group),
+            kind,
+            state,
+            location: None,
+            message: None,
+            placeholder: false,
+        }
+    }
+
+    fn render_tests_full(ui: &PanelUi, cols: usize) -> String {
+        let model = FrameModel::default();
+        let ctx = SectionCtx {
+            pipeline_lane: None,
+            model: &model,
+            ui,
+            cols,
+            rows: 40,
+        };
+        text(&tests_full_tree(&ctx))
+    }
+
+    #[test]
+    fn tests_full_group_detail_counts_only_its_own_members() {
+        use crate::testkit::model::{TestNodeKind as K, TestState as S};
+        let mut ui = PanelUi {
+            open: Section::Tests,
+            width: PanelWidth::Full,
+            ..PanelUi::default()
+        };
+        ui.tests.nodes = vec![
+            test_node("foo", K::Group, S::Unknown),
+            test_node("foo::a", K::Test, S::Pass),
+            test_node("foobar", K::Group, S::Unknown),
+            test_node("foobar::b", K::Test, S::Fail),
+            test_node("foobar::c", K::Test, S::Fail),
+            test_node("zeta", K::Group, S::Unknown),
+            test_node("zeta::d", K::Test, S::Pass),
+            test_node("zeta::e", K::Test, S::Pass),
+        ];
+        ui.tests.cursor = 0;
+        let rendered = render_tests_full(&ui, 120);
+        assert!(rendered.contains("✓ 1"), "{rendered}");
+        assert!(rendered.contains("✗ 0"), "{rendered}");
+
+        ui.tests.cursor = 2;
+        let rendered = render_tests_full(&ui, 120);
+        assert!(rendered.contains("✓ 0"), "{rendered}");
+        assert!(rendered.contains("✗ 2"), "{rendered}");
+    }
+
+    #[test]
+    fn tests_full_label_clip_measures_the_glyph_in_cells() {
+        use crate::testkit::model::{TestNodeKind as K, TestState as S};
+        let mut ui = PanelUi {
+            open: Section::Tests,
+            width: PanelWidth::Full,
+            ..PanelUi::default()
+        };
+        // cols 48 ⇒ list column 24; depth-1 indent 2 + `✓` 1 cell + space 1
+        // leaves exactly 20 cells for the label.
+        let label = "abcdefghijklmnopqrst";
+        assert_eq!(label.len(), 20);
+        ui.tests.nodes = vec![
+            test_node("g", K::Group, S::Unknown),
+            test_node(label, K::Test, S::Pass),
+        ];
+        let rendered = render_tests_full(&ui, 48);
+        assert!(rendered.contains(label), "{rendered}");
+    }
+
     fn files_model(load: crate::panel::gitui::DocLoad) -> FrameModel {
         let mut model = FrameModel::default();
         model.panel.files_load = load;
@@ -1804,6 +2033,7 @@ mod tests {
         };
         let ready = files_model(crate::panel::gitui::DocLoad::Ready);
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &ready,
             ui: &ui,
             cols: 100,
@@ -1816,6 +2046,7 @@ mod tests {
             "git ls-files exited 128".into(),
         ));
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &failed,
             ui: &ui,
             cols: 100,
@@ -1834,11 +2065,40 @@ mod tests {
     }
 
     #[test]
+    fn deeply_nested_file_keeps_its_label_visible_in_files_render() {
+        let mut model = files_model(crate::panel::gitui::DocLoad::Ready);
+        model.panel.file_tree = vec![crate::panel::FileEntry {
+            path: format!("{}/leaf.rs", vec!["d"; 256].join("/")),
+            name: "leaf.rs".into(),
+            depth: u8::MAX,
+            is_dir: false,
+        }];
+        let ui = PanelUi {
+            open: Section::Files,
+            ..PanelUi::default()
+        };
+        let ctx = SectionCtx {
+            pipeline_lane: None,
+            model: &model,
+            ui: &ui,
+            cols: 80,
+            rows: 20,
+        };
+
+        let rendered = text(&files(&ctx));
+        assert!(
+            rendered.contains("leaf.rs"),
+            "deep file label was clipped: {rendered}"
+        );
+    }
+
+    #[test]
     fn failed_file_list_without_changes_still_shows_note() {
         let mut model = files_model(crate::panel::gitui::DocLoad::Failed("boom".into()));
         model.panel.changes.clear();
         let ui = PanelUi::default();
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 100,

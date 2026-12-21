@@ -1,4 +1,11 @@
 - [x] Update MPRIS queue errors to preserve unsupported, empty, and failed outcomes.
-- [x] Derive optional interface availability for selected-player capabilities.
-- [x] Add property-map tests for mutation state, missing navigation flags, and capabilities.
+- [x] Derive selected-owner capabilities from validated optional properties and introspected property access.
+- [x] Bind playlist and position identifiers to their selected owner; reject stale queue revisions before `GoTo`.
+- [x] Reject malformed TrackList signatures and metadata IDs; keep valid `NoTrack` distinct from unreadable metadata.
+- [x] Exclude players with missing or malformed `PlaybackStatus` and require explicit control flags for MPRIS transport calls.
+- [x] Preserve aggregate enumeration and watcher failures when no usable result exists; map host mutation errors to typed outcomes.
+- [ ] Add deterministic fake-D-Bus tests for every advertised operation, absent/malformed properties and interfaces, access denial, owner replacement, read/write races, empty versus failed queues, and watcher registration rejection. Current MPRIS tests are pure helpers; there is no fake-service fixture in this crate.
+- [ ] Carry snapshot player identity through host and aggregate dispatch for transport actions, and test same-name owner replacement between preflight and mutation. MPRIS playlist, position and queue identifiers are owner-bound, but the shared snapshot/action contract has no player identity field.
+- [ ] Carry separate `CanPlay` and `CanPause` capabilities into host UI gating. Backend calls reject missing/false flags, but `MediaCaps` does not currently model these action flags.
+- [ ] Preserve typed errors in host queue/source delivery models; current panel deliveries store display strings.
 - [ ] Run remote Rust checks and the media test suite.

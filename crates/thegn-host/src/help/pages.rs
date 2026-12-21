@@ -23,6 +23,7 @@ pub const SOURCES: &[&str] = &[
     include_str!("../../../../docs/help/ai-usage.md"),
     include_str!("../../../../docs/help/calendar.md"),
     include_str!("../../../../docs/help/command-palette.md"),
+    include_str!("../../../../docs/help/cli-ui-inventory.md"),
     include_str!("../../../../docs/help/quick-reference.md"),
     include_str!("../../../../docs/help/search.md"),
     include_str!("../../../../docs/help/search-replace.md"),
@@ -33,6 +34,7 @@ pub const SOURCES: &[&str] = &[
     include_str!("../../../../docs/help/daemon-and-sessions.md"),
     include_str!("../../../../docs/help/privacy.md"),
     include_str!("../../../../docs/help/mobile-access.md"),
+    include_str!("../../../../docs/help/native-client.md"),
     include_str!("../../../../docs/help/release-channels.md"),
     include_str!("../../../../docs/help/two-instances.md"),
     include_str!("../../../../docs/help/debugging.md"),
@@ -41,6 +43,7 @@ pub const SOURCES: &[&str] = &[
     include_str!("../../../../docs/help/cli.md"),
     include_str!("../../../../docs/help/theming.md"),
     include_str!("../../../../docs/help/workflows.md"),
+    include_str!("../../../../docs/help/workflows-engine.md"),
     include_str!("../../../../docs/help/lead.md"),
     include_str!("../../../../docs/help/inbox.md"),
     include_str!("../../../../docs/help/troubleshooting.md"),
@@ -51,13 +54,16 @@ pub const SOURCES: &[&str] = &[
     include_str!("../../../../docs/help/projects.md"),
     include_str!("../../../../docs/help/comparison.md"),
     include_str!("../../../../docs/help/sandboxing.md"),
+    include_str!("../../../../docs/help/atuin.md"),
     include_str!("../../../../docs/help/sandbox-backends.md"),
     include_str!("../../../../docs/help/sandbox-devcontainers.md"),
     include_str!("../../../../docs/help/sandbox-resources.md"),
     include_str!("../../../../docs/help/sandbox-network.md"),
     include_str!("../../../../docs/help/environments.md"),
+    include_str!("../../../../docs/help/builders.md"),
     include_str!("../../../../docs/help/sprites.md"),
     include_str!("../../../../docs/help/remote-offload.md"),
+    include_str!("../../../../docs/help/cloud-workers.md"),
     include_str!("../../../../docs/help/sandbox-profiles.md"),
     include_str!("../../../../docs/help/sandbox-security-model.md"),
     include_str!("../../../../docs/help/vercel-sandbox.md"),
@@ -70,6 +76,7 @@ pub const SOURCES: &[&str] = &[
     include_str!("../../../../docs/help/known-limitations.md"),
     include_str!("../../../../docs/help/automations.md"),
     include_str!("../../../../docs/help/terminal-compatibility.md"),
+    include_str!("../../../../docs/help/stop-owned-work.md"),
     include_str!("../../../../docs/help/best-practices.md"),
     include_str!("../../../../docs/help/acknowledgments.md"),
     include_str!("../../../../docs/help/help.md"),
@@ -88,54 +95,11 @@ pub fn build_registry(cfg: &thegn_core::config::Config) -> (HelpRegistry, Vec<Va
         .map(|s| super::gen_pages::expand_keys_directives(s))
         .collect();
     sources.push(super::gen_pages::keybindings_page(cfg));
-    let config_example = if crate::channel_state::current() == thegn_core::channel::Channel::Stable {
-        stable_config_example()
-    } else {
-        EXAMPLE_CONFIG.to_string()
-    };
-    sources.push(thegn_core::help::config_ref::page(&config_example));
+    sources.push(thegn_core::help::config_ref::page(EXAMPLE_CONFIG));
     let refs: Vec<&str> = sources.iter().map(String::as_str).collect();
     let vocab = super::context::vocabulary();
     let vocab_refs: Vec<&str> = vocab.iter().map(String::as_str).collect();
     HelpRegistry::build(&refs, &vocab_refs)
-}
-
-/// Remove Observe-only instructions from the stable generated config reference.
-/// The shipped example remains complete so dev users retain the full reference.
-fn stable_config_example() -> String {
-    let mut out = String::new();
-    let mut skipping_observe_section = false;
-    for line in EXAMPLE_CONFIG.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') {
-            let is_observe_table = trimmed == "[observe]" || trimmed.starts_with("[observe.");
-            if skipping_observe_section && !is_observe_table {
-                skipping_observe_section = false;
-            }
-        }
-        // The config-reference generator treats the comments directly above a
-        // table header as that section's prose. Drop the Observe preamble as
-        // well as its table bodies, including nested tables.
-        if trimmed.starts_with("# Dev-channel only: the embedded \"Observe\"") {
-            skipping_observe_section = true;
-        }
-        if skipping_observe_section {
-            continue;
-        }
-        if trimmed.starts_with("default_tab = \"work\"") {
-            out.push_str(
-                "default_tab = \"work\" # initial tab (THEGN_APPS_DEFAULT_TAB): \"work\" or \"plugin:<plugin>:<contribution>\"\n",
-            );
-            continue;
-        }
-        if trimmed == "tab_order = [\"work\", \"observe\"]" {
-            out.push_str("tab_order = [\"work\"]\n");
-            continue;
-        }
-        out.push_str(line);
-        out.push('\n');
-    }
-    out
 }
 
 /// `build_registry` with errors logged (debug builds of pages are caught in
@@ -350,6 +314,24 @@ mod tests {
         assert!(with_tables >= 3, "several pages use tables");
     }
 
+    #[test]
+    fn lead_login_help_explains_conditional_claude_json_seeding() {
+        let lead = SOURCES
+            .iter()
+            .find(|page| page.starts_with("---\nid: lead\n"))
+            .expect("embedded Lead help page");
+        let section = lead
+            .split_once("## Log in\n")
+            .map(|(_, section)| section.split("\n## ").next().unwrap_or(section))
+            .expect("Log in section");
+        let normalized = section.split_whitespace().collect::<Vec<_>>().join(" ");
+
+        assert!(
+            normalized.contains("seeds `.claude.json` only when that file is absent there"),
+            "{normalized}"
+        );
+    }
+
     /// The config-reference page is *generated* from `config.toml.example`, so a
     /// malformed comment block above a `[table]` can silently drop that whole
     /// section from the docs while every other gate stays green. Spot-check the
@@ -358,24 +340,30 @@ mod tests {
     fn the_generated_config_reference_covers_the_feature_tables() {
         let (reg, _) = build_registry(&thegn_core::config::Config::default());
         let page = reg.page("config-reference").expect("generated page");
-        let body = format!("{page:?}");
         for table in ["merge_queue", "pr_queue", "sandbox", "theme"] {
             assert!(
-                body.contains(table),
+                page.body.contains(table),
                 "config reference lost the [{table}] section"
             );
         }
-    }
-
-    #[test]
-    fn stable_config_reference_hides_observe_but_dev_reference_keeps_it() {
-        let stable = stable_config_example();
-        let stable_page = thegn_core::help::config_ref::page(&stable);
-        assert!(!stable_page.to_lowercase().contains("observe"));
-
-        let dev_page = thegn_core::help::config_ref::page(EXAMPLE_CONFIG);
-        assert!(dev_page.contains("[observe]"));
-        assert!(dev_page.contains("Alt+2"));
+        let windows_guidance =
+            "Native Windows rejects headless agent handoffs before any queue attempt";
+        for table in ["merge_queue", "pr_queue", "autopilot"] {
+            let heading = format!("\n[{table}]\n");
+            let start = page
+                .body
+                .find(&heading)
+                .unwrap_or_else(|| panic!("config reference lost the [{table}] section"));
+            let preamble = &page.body[..start];
+            let guidance = preamble
+                .rfind(windows_guidance)
+                .unwrap_or_else(|| panic!("config reference [{table}] lost Windows guidance"));
+            let preamble = &page.body[guidance..start];
+            assert!(
+                !preamble[windows_guidance.len()..].contains("\n["),
+                "config reference Windows guidance is under the wrong table before [{table}]"
+            );
+        }
     }
 
     #[test]

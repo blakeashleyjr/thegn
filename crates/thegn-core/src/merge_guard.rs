@@ -301,8 +301,9 @@ fn read_hook(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
 /// Install (or refresh) the merge-guard hook into `hooks_dir`. Idempotent; a
 /// no-op when our hook is current, chains (never clobbers) a foreign hook, and
 /// leaves a pre-commit framework owning the slot it needs. Returns the [`Plan`]
-/// it executed. Errors only on a genuine I/O failure (missing hooks dir,
-/// permissions) — callers should treat that as "skipped".
+/// it executed. Errors on I/O failure or when preserving the displaced hook
+/// would overwrite a different foreign hook already saved at `.thegn-orig` —
+/// callers should treat either as "skipped".
 pub fn install(hooks_dir: &Path) -> std::io::Result<Plan> {
     let hook = hooks_dir.join(HOOK_NAME);
     let legacy = hooks_dir.join(LEGACY_NAME);
@@ -336,6 +337,22 @@ pub fn install(hooks_dir: &Path) -> std::io::Result<Plan> {
         InstallAction::AlreadyCurrent => {}
         InstallAction::Wrote => write_hook(&target)?,
         InstallAction::Chained => {
+            // `.thegn-orig` may already preserve an earlier user hook (e.g. the
+            // user later replaced our hook in the slot with a new one of their
+            // own). Copying over it would silently delete that hook, so refuse
+            // and leave every file as it is; callers treat an error as skipped.
+            if let Some(existing) = read_hook(&chained)?
+                && classify(&existing) == HookKind::Foreign
+                && read_hook(&target)?.as_deref() != Some(existing.as_slice())
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!(
+                        "{} already preserves a different hook; refusing to overwrite it",
+                        chained.display()
+                    ),
+                ));
+            }
             // Preserve the displaced hook (executable) before we take the path,
             // so the allow path can delegate to it.
             std::fs::copy(&target, &chained)?;
@@ -358,6 +375,9 @@ pub enum Fault {
     /// execs it — and a shim invoked outside its own slot fails migration mode.
     /// Every `git merge` in this checkout fails on hook plumbing until it goes.
     ShimChained,
+    /// Both the hook slot and `.thegn-orig` contain different foreign hooks.
+    /// Installation preserves both and skips rather than discarding either.
+    ChainedConflict,
     /// The guard is not anywhere it will be invoked, so a sandbox merge against
     /// the canonical checkout is unguarded.
     NotInstalled,
@@ -370,7 +390,14 @@ impl Fault {
             Fault::ShimChained => {
                 "delete <hooks>/pre-merge-commit.thegn-orig (thegn removes it on next start)"
             }
-            Fault::NotInstalled => "start thegn in this repo, or set [git] merge_guard = true",
+            Fault::ChainedConflict => {
+                "combine both hooks into one executable at <hooks>/pre-merge-commit, preserving \
+                 both hooks' behavior; then move the old .thegn-orig aside and restart thegn"
+            }
+            Fault::NotInstalled => {
+                "write `yes` to <git-common-dir>/thegn-merge-guard (with [git] merge_guard = true), \
+                 then start thegn in this repo"
+            }
         }
     }
 }
@@ -383,6 +410,8 @@ pub struct Audit {
     pub slot: Option<HookKind>,
     pub legacy: Option<HookKind>,
     pub chained: Option<HookKind>,
+    /// Distinct foreign hooks occupy both the slot and `.thegn-orig`.
+    pub chained_conflict: bool,
 }
 
 impl Audit {
@@ -392,6 +421,10 @@ impl Audit {
             slot: slot.map(classify),
             legacy: legacy.map(classify),
             chained: chained.map(classify),
+            chained_conflict: matches!((slot, chained), (Some(slot), Some(chained))
+                if classify(slot) == HookKind::Foreign
+                    && classify(chained) == HookKind::Foreign
+                    && slot != chained),
         }
     }
 
@@ -407,6 +440,9 @@ impl Audit {
     pub fn fault(&self) -> Option<Fault> {
         if self.chained == Some(HookKind::Shim) {
             return Some(Fault::ShimChained);
+        }
+        if !self.guard_runs() && self.chained_conflict {
+            return Some(Fault::ChainedConflict);
         }
         (!self.guard_runs()).then_some(Fault::NotInstalled)
     }
@@ -858,6 +894,55 @@ exec "$INSTALL_PYTHON" -mpre_commit "${ARGS[@]}"
         );
         // best-effort: test cleanup: scratch removal must never fail the test
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn install_never_overwrites_a_different_hook_already_preserved_at_chained() {
+        // Regression: our hook chained USER_HOOK into `.thegn-orig`; the user
+        // then replaced our hook in the slot with a new hook of their own. The
+        // next install saw a Foreign slot, chose Chained, and copied the new
+        // hook over `.thegn-orig`, silently deleting the original user hook.
+        let dir = scratch("chain-twice");
+        let second = "#!/bin/sh\necho a second check\n";
+        std::fs::write(dir.join(HOOK_NAME), second).unwrap();
+        std::fs::write(dir.join(CHAINED_NAME), USER_HOOK).unwrap();
+
+        assert!(install(&dir).is_err(), "must refuse rather than discard");
+        assert_eq!(read(&dir.join(CHAINED_NAME)), USER_HOOK);
+        assert_eq!(read(&dir.join(HOOK_NAME)), second);
+
+        // The same hook in both places is not a loss: chaining proceeds.
+        std::fs::write(dir.join(HOOK_NAME), USER_HOOK).unwrap();
+        assert_eq!(install(&dir).unwrap().action, InstallAction::Chained);
+        assert_eq!(read(&dir.join(HOOK_NAME)), HOOK_SCRIPT);
+        assert_eq!(read(&dir.join(CHAINED_NAME)), USER_HOOK);
+        // best-effort: test cleanup: scratch removal must never fail the test
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn not_installed_remedy_names_the_consent_record() {
+        // Regression: the remedy said "start thegn in this repo, or set
+        // [git] merge_guard = true" — but that key defaults to true and startup
+        // never installs without a recorded `yes`, so following it did nothing.
+        let remedy = Fault::NotInstalled.remedy();
+        assert!(remedy.contains("<git-common-dir>"), "{remedy}");
+        assert!(remedy.contains(CONSENT_FILE), "{remedy}");
+        assert!(remedy.contains("yes"), "{remedy}");
+    }
+
+    #[test]
+    fn audit_reports_a_preserved_hook_collision_and_recovery() {
+        let audit = Audit::of(Some(b("#!/bin/sh\necho slot\n")), None, Some(b(USER_HOOK)));
+        assert_eq!(audit.fault(), Some(Fault::ChainedConflict));
+        let remedy = Fault::ChainedConflict.remedy();
+        assert!(remedy.contains("combine both hooks"), "{remedy}");
+        assert!(
+            remedy.contains("preserving both hooks' behavior"),
+            "{remedy}"
+        );
+        assert!(remedy.contains(".thegn-orig"), "{remedy}");
+        assert!(remedy.contains("restart thegn"), "{remedy}");
     }
 
     #[test]

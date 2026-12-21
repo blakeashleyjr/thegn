@@ -22,8 +22,7 @@
 #               `--panes 64`.
 #
 # Correctness (THE-2662): every mode types a pre-marker plus N echo markers
-# (TG_PERF_MARKERS, default 6) into one QUIET pane mid-flood and, after the
-# run, asserts:
+# (TG_PERF_MARKERS, default 6) into one QUIET pane mid-flood and asserts:
 #   (a) the marker file is byte-exact and in order — each command appends one
 #       line to $HOME/quiet.log, and the marker text is quoted with no spaces
 #       around the redirect, so every realistic dropped-key outcome corrupts
@@ -35,9 +34,9 @@
 #       hole: a lone `>` dropped on the pre-marker itself truncates an empty
 #       file and is invisible.) This is the ordering/no-dropped-keys gate for
 #       typed input under flood.
-#   (b) at least one marker reached the rendered output stream (grep the
-#       typescript) — quiet-pane output still arrives while the flooders
-#       saturate the pty readers.
+#   (b) every marker reached the rendered output stream within its bounded
+#       echo wait — quiet-pane output still arrives while flooders saturate
+#       the pty readers, and later output cannot mask a missing earlier echo.
 # Latency numbers are only reported as passing when both hold; the harness
 # exits 1 otherwise. The cat flood's own byte volume is reported (accounted
 # pty bytes, per-flooder cat bytes) but not gated: its producer is an
@@ -46,19 +45,17 @@
 #
 # p99 reporting: each 2s rollup carries its own windowed percentiles, so a
 # lucky quiet rollup can mask a regression. The harness reports BOTH the
-# worst (max) per-rollup p99 — the old behaviour — and a p99 pooled across
-# all rollups (nearest-rank over the per-rollup values; with few rollups
-# that equals the worst, so the rollup count is printed too). Field matching
+# worst (max) per-rollup p99 and the nearest-rank p99 across rollup p99 values.
+# The latter is conservative when fewer than 100 rollups exist because it is
+# usually the worst interval. Field matching
 # is anchored on the preceding space: a bare `input_p99_us=` would also match
 # inside `writer_input_p99_us=`, silently reporting the writer's completion
 # tail instead of the input→frame latency.
 #
-# Advisory (machine-dependent) — NOT a CI gate. Use it to capture before/after
-# evidence for loop-scheduling changes: the numbers to watch are
-# switch_p99_us (worktree-switch → first frame) and input_p99_us (keystroke →
-# frame) staying under the proposed budgets — input 50 ms, switch 250 ms
-# (docs/performance-benchmark-protocol.md) — while pty_bytes_per_s is high.
-# A breach is "file a perf bug and soften the claim", not a harness failure.
+# Advisory by default (machine-dependent). `--enforce-budget` additionally
+# measures 100 individual quiet-pane key-to-rendered-reply latencies and
+# enforces a 50 ms p99 and zero failed frame writes. It requires four distinct
+# pane shells and one flooder producing output across the sample window.
 #
 # Tab switches (Alt+Right = nav-right, next tab) are fired in a second burst
 # after the worktree burst. Both feed the same switch_* histograms (the rollup
@@ -66,13 +63,13 @@
 #
 # Usage: flood.sh [--bin PATH] [--mode seq|cat-file|many-panes] [--panes N]
 #                 [--worktrees N] [--floods N] [--switches N] [--tab-switches N]
-#                 [--json]
+#                 [--json] [--enforce-budget]
 # TG_PERF_MODE/TG_PERF_SETTLE_MS/TG_PERF_MARKERS/TG_PERF_SPLIT_MS/
 # TG_PERF_CAT_BYTES tune defaults. TG_PERF_SANDBOX=1 opts into measuring
 # sandboxed panes.
 #
-# Exit status: 0 ok (numbers printed, correctness checks passed); 1 harness
-# error or a failed correctness check (budget breaches still exit 0).
+# Exit status: 0 ok (correctness checks pass; budgets also pass with
+# --enforce-budget); 1 harness, correctness, or enforced-budget failure.
 
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -86,6 +83,8 @@ source "$HERE/../lib/pty.sh"
 source "$HERE/lib/marker-ack.sh"
 # shellcheck source=test/perf/lib/wait-for-text.sh disable=SC1091
 source "$HERE/lib/wait-for-text.sh"
+# shellcheck source=test/perf/lib/flood-budget.sh disable=SC1091
+source "$HERE/lib/flood-budget.sh"
 
 BIN="${TG_PERF_BIN:-target/release/thegn}"
 WORKTREES="${TG_PERF_WORKTREES:-8}"
@@ -96,6 +95,7 @@ FLOODS=3        # how many panes/shells run a flood
 SWITCHES=60     # Alt+Down burst size, fired mid-flood
 TAB_SWITCHES=60 # Alt+Right burst size, fired after the worktree burst
 JSON_ONLY=0
+ENFORCE_BUDGET=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -130,6 +130,10 @@ while [ $# -gt 0 ]; do
     ;;
   --json)
     JSON_ONLY=1
+    shift
+    ;;
+  --enforce-budget)
+    ENFORCE_BUDGET=1
     shift
     ;;
   *)
@@ -171,6 +175,14 @@ if [ "$MODE" = many-panes ]; then
   fi
 fi
 
+if [ "$ENFORCE_BUDGET" = 1 ] && {
+  [ "$MODE" != many-panes ] || [ "$PANES" != 4 ] || [ "$FLOODS" != 1 ] ||
+    [ "$SWITCHES" != 0 ] || [ "$TAB_SWITCHES" != 0 ]
+}; then
+  echo "flood: --enforce-budget requires many-panes, 4 panes, 1 flooder, and no switches" >&2
+  exit 1
+fi
+
 BIN_ABS="$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")"
 [ -x "$BIN_ABS" ] || {
   echo "flood: binary not executable: $BIN_ABS" >&2
@@ -185,7 +197,7 @@ GIT_SHA="$(git -C "$HERE" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 
 perf_make_tmp
 perf_sandbox_off_default
-perf_trap_cleanup
+trap 'perf_flood_cleanup "$?"' EXIT
 HOST_TAG="$(perf_host_tag)"
 REPO="$(perf_build_fixture "$WORKTREES" 0)"
 
@@ -205,23 +217,36 @@ BIG_BYTES=0
 if [ "$MODE" != seq ]; then
   BIG="$PERF_TMP/flood-cat.bin"
   BIG_BYTES="${TG_PERF_CAT_BYTES:-4194304}"
+  if [ "$ENFORCE_BUDGET" = 1 ]; then
+    BIG_BYTES=1048576 # sample flood progress in 1 MiB increments
+  fi
   yes '0123456789abcdefghij' | head -c "$BIG_BYTES" >"$BIG" || true
   cat "$BIG" >/dev/null
-  BIG_BYTES="$(wc -c <"$BIG" | tr -d ' ')"
+  if [ "$(wc -c <"$BIG")" -ne "$BIG_BYTES" ] || [ "$BIG_BYTES" -le 0 ]; then
+    echo "flood: failed to generate the $BIG_BYTES-byte flood file" >&2
+    exit 1
+  fi
 fi
 case "$MODE" in
 seq) FLOOD_COMMAND='seq 1 100000000' ;;
-*) FLOOD_COMMAND="while :; do cat '$BIG'; done" ;;
+*) FLOOD_COMMAND="$(perf_flood_file_command "$BIG")" ;;
 esac
 
+FLOOD_PROGRESS="$PERF_TMP/flood-progress"
+if [ "$ENFORCE_BUDGET" = 1 ]; then
+  # Each increment proves another file was consumed by the PTY. It is
+  # written by the producer only after cat succeeds.
+  FLOOD_COMMAND="$(perf_flood_progress_command "$BIG" "$FLOOD_PROGRESS")"
+fi
+
 PIDFILE="$PERF_TMP/thegn.pid"
+STATUSFILE="$PERF_TMP/thegn.exit"
 TSCRIPT="$PERF_TMP/flood-typescript"
-# settle + wizard dismiss + flood/build + markers + burst + rollup tail. The
+# settle + flood/build + markers + burst + rollup tail. The
 # perf interval is forced low so several rollups land inside the window.
 # Big-fixture runs need a longer settle (startup hydration of N worktrees),
 # or the first typed keys land mid-storm and pollute the input percentiles.
 SETTLE_MS="${TG_PERF_SETTLE_MS:-3000}"
-ESC_MS=1100 # Esc + 0.5 + Esc + 0.5: dismiss the first-launch wizard
 MARKERS="${TG_PERF_MARKERS:-6}"
 MARKER_ACK_MS=5000
 SPLIT_MS="${TG_PERF_SPLIT_MS:-600}" # settle after each Alt+p/Alt+t key
@@ -243,7 +268,13 @@ else
   BUILD_MS=0
   FLOOD_PHASE_MS=$((FLOODS * 800))
 fi
-RUN_MS=$((SETTLE_MS + ESC_MS + BUILD_MS + FLOOD_PHASE_MS + (FLOODS + 1) * FLOOD_READY_TIMEOUT_S * 1000 + MARKER_MS + (MARKERS + 1) * MARKER_ACK_MS + (SWITCHES + TAB_SWITCHES) * BURST_GAP_MS + 4000))
+READY_PANES=$((FLOODS + 1))
+PROBE_MS=0
+if [ "$ENFORCE_BUDGET" = 1 ]; then
+  READY_PANES=$PANES
+  PROBE_MS=30000 # quiet probe readiness, sample deadline and last rollup
+fi
+RUN_MS=$((SETTLE_MS + BUILD_MS + FLOOD_PHASE_MS + READY_PANES * FLOOD_READY_TIMEOUT_S * 1000 + MARKER_MS + (MARKERS + 1) * MARKER_ACK_MS * 2 + (SWITCHES + TAB_SWITCHES) * BURST_GAP_MS + PROBE_MS + 4000))
 DEADLINE_S=$(((RUN_MS / 1000) + 15))
 # Precomputed second-valued sleeps: the key loops below fire up to ~64 of them,
 # and a fresh awk per sleep would put harness noise inside the measurement.
@@ -251,9 +282,11 @@ DEADLINE_S=$(((RUN_MS / 1000) + 15))
 SPLIT_S="$(awk "BEGIN{print $SPLIT_MS/1000}")"
 BURST_GAP_S="$(awk "BEGIN{print $BURST_GAP_MS/1000}")"
 
+# The child shell expands its own PID, wait status, and exit status.
+# shellcheck disable=SC2016
 printf -v INNER \
-  'cd %q; stty rows 50 cols 200; env THEGN_BENCH_RUN_MS=%q THEGN_PERF=1 THEGN_PERF_INTERVAL_MS=2000 THEGN_LOG=thegn::perf=debug %q & echo $! > %q; wait' \
-  "$REPO" "$RUN_MS" "$BIN_ABS" "$PIDFILE"
+  'cd %q; stty rows 50 cols 200; env TERM=xterm-256color THEGN_SKIP_ONBOARDING=1 THEGN_BENCH_RUN_MS=%q THEGN_PERF=1 THEGN_PERF_INTERVAL_MS=2000 THEGN_LOG=thegn::perf=debug %q </dev/tty & echo $! > %q; wait "$!"; status=$?; printf "%%s\n" "$status" > %q; exit "$status"' \
+  "$REPO" "$RUN_MS" "$BIN_ABS" "$PIDFILE" "$STATUSFILE"
 # Key injection goes through script(1)'s STDIN (it forwards to the pty
 # MASTER). Writing to thegn's /proc fd/0 would hit the pty *slave* — that's
 # pane output, not input. A held-open FIFO keeps script from seeing EOF.
@@ -266,12 +299,13 @@ TIMEOUT="$(pty_timeout_bin)"
   echo "flood: no timeout(1)/gtimeout(1) — install coreutils" >&2
   exit 1
 }
-# Single quotes are deliberate: $0/$1/$2 are the INNER bash's positionals,
-# bound by the three arguments below, not this shell's. $1=INNER, $2=TSCRIPT.
-# shellcheck disable=SC2016
-"$TIMEOUT" "${DEADLINE_S}s" bash -c 'source "$0"; pty_run_to "$2" "$1"' \
-  "$HERE/../lib/pty.sh" "$INNER" "$TSCRIPT" < <(cat "$FIFO") >/dev/null 2>&1 &
+# Capture script's output directly. Its typescript file may be buffered
+# (notably on BSD); polling that file would time the flush as well as the echo.
+# shellcheck disable=SC2016 # $0 and $1 are the child bash's positionals.
+"$TIMEOUT" "${DEADLINE_S}s" bash -c 'source "$0"; pty_run "$1"' \
+  "$HERE/../lib/pty.sh" "$INNER" < <(cat "$FIFO") >"$TSCRIPT" 2>"$PERF_TMP/launcher.err" &
 LAUNCHER=$!
+perf_track_process_group "$LAUNCHER" "$PIDFILE"
 exec 3>"$FIFO"
 
 for _ in $(seq 1 100); do
@@ -285,19 +319,23 @@ PID="$(cat "$PIDFILE" 2>/dev/null || true)"
 # with a misleading "thegn did not start" rather than skipping.
 if [ -z "$PID" ] || ! kill -0 "$PID" 2>/dev/null; then
   echo "flood: thegn did not start" >&2
-  kill "$LAUNCHER" 2>/dev/null || true
+  cat "$PERF_TMP/launcher.err" >&2
   exit 1
 fi
 
 keys() { # write raw bytes to the outer pty master via script's stdin
-  printf '%b' "$1" >&3 2>/dev/null || true
+  printf '%s' "$1" >&3 2>/dev/null || true
+}
+
+enter() { # send a shell command followed by an actual carriage return
+  keys "$(printf '%s\r' "$1")"
 }
 
 shell_ready() { # pane label, unique readiness filename
   local pane="$1" ready_name="$2" expected="$PERF_TMP/flood-ready.expected"
   printf 'TG-FLOOD-READY-%s' "$ready_name" >"$expected"
   for _ in $(seq 1 "$FLOOD_READY_TIMEOUT_S"); do
-    keys "printf '%s' 'TG-FLOOD-READY-$ready_name' > \"\$HOME/$ready_name\"\r"
+    enter "printf '%s' 'TG-FLOOD-READY-$ready_name' > \"\$HOME/$ready_name\""
     if perf_wait_for_file_match "$HOME/$ready_name" "$expected" 10 0.1; then
       return 0
     fi
@@ -306,23 +344,34 @@ shell_ready() { # pane label, unique readiness filename
   return 1
 }
 
-flood_start() { # pane label, unique readiness filename
-  shell_ready "$1" "$2" || return 1
-  keys "$FLOOD_COMMAND\r"
+distinct_shell_ready() { # pane label, unique readiness filename
+  local pane="$1" ready_name="$2" shell_pid
+  # Identify the shell itself so a missed split cannot reuse a prior pane.
+  for _ in $(seq 1 "$FLOOD_READY_TIMEOUT_S"); do
+    enter "printf '%s' \"\$\$\" > \"\$HOME/$ready_name\""
+    for _ in $(seq 1 10); do
+      if [ -s "$HOME/$ready_name" ]; then
+        shell_pid="$(cat "$HOME/$ready_name")"
+        if perf_record_pane_shell "$shell_pid" "$pane"; then
+          return 0
+        fi
+      fi
+      sleep 0.1
+    done
+  done
+  echo "flood: $pane did not acknowledge a new shell within ${FLOOD_READY_TIMEOUT_S}s" >&2
+  return 1
+}
+
+flood_start() {
+  enter "$FLOOD_COMMAND"
   sleep 0.4
 }
 
 sleep "$(awk "BEGIN{print $SETTLE_MS/1000}")"
 
-# Dismiss the first-launch setup wizard (fresh XDG state every run) so the
-# burst keys reach the compositor's keymap, not a modal. Esc is "later" —
-# Enter would ADVANCE the wizard, whose path inputs then eat the burst.
-# Twice with a gap (t3-workspace-switch.sh's idiom): the first may land
-# before the wizard paints.
-keys '\x1b'
-sleep 0.5
-keys '\x1b'
-sleep 0.5
+# THEGN_SKIP_ONBOARDING is set in the launch environment so no setup modal
+# can consume the first pane-layout or flood commands.
 
 if [ "$MODE" = many-panes ]; then
   # Build the pane sweep in the ACTIVE worktree. Alt+p smart-splits the
@@ -335,18 +384,26 @@ if [ "$MODE" = many-panes ]; then
   # pane, so the run fails its own correctness check loudly.)
   remaining="$PANES"
   built=0
+  if [ "$ENFORCE_BUDGET" = 1 ]; then
+    distinct_shell_ready "initial pane" "pane-initial" || exit 1
+  fi
   while [ "$remaining" -gt 0 ]; do
     if [ "$built" -gt 0 ]; then
-      keys '\x1bt' # Alt+t → new tab in the same worktree, fresh pane focused
+      keys $'\x1bt' # Alt+t → new tab in the same worktree, fresh pane focused
       sleep "$SPLIT_S"
     fi
     count=$((remaining < PANES_PER_TAB ? remaining : PANES_PER_TAB))
     for _ in $(seq 1 $((count - 1))); do
-      keys '\x1bp' # Alt+p → smart split; focus lands on the new pane
+      keys $'\x1bp' # Alt+p → smart split; focus lands on the new pane
       sleep "$SPLIT_S"
       built=$((built + 1))
+      if [ "$ENFORCE_BUDGET" = 1 ]; then
+        distinct_shell_ready "split $built" "pane-$built" || exit 1
+      elif [ "$built" -le "$FLOODS" ]; then
+        shell_ready "split $built" "pane-$built" || exit 1
+      fi
       if [ "$built" -le "$FLOODS" ]; then
-        flood_start "pane $built" "pane-$built" || exit 1
+        flood_start
       fi
     done
     remaining=$((remaining - count))
@@ -357,8 +414,9 @@ else
   # producing in the background after we switch away. The LAST Alt+Down
   # lands on a worktree that never floods — the quiet pane.
   for i in $(seq 1 "$FLOODS"); do
-    flood_start "worktree $i" "worktree-$i" || exit 1
-    keys '\x1b[1;3B' # Alt+Down → nav-down (focus down; next worktree at the edge)
+    shell_ready "worktree $i" "worktree-$i" || exit 1
+    flood_start
+    keys $'\x1b[1;3B' # Alt+Down → nav-down (focus down; next worktree at the edge)
     sleep 0.4
   done
 fi
@@ -382,27 +440,47 @@ if [ "$MODE" = many-panes ]; then
 else
   QUIET_PANE="worktree-$((FLOODS + 1))"
 fi
-shell_ready "$QUIET_PANE" "quiet-pane" || exit 1
+if [ "$ENFORCE_BUDGET" = 0 ]; then
+  shell_ready "$QUIET_PANE" "quiet-pane" || exit 1
+fi
 QUIET_LOG="$HOME/quiet.log"
 QUIET_EXPECTED="$PERF_TMP/quiet.expected"
-: >"$QUIET_EXPECTED"
-printf 'TG-QUIET-0\n' >>"$QUIET_EXPECTED"
+QUIET_PREFIX="$PERF_TMP/quiet.prefix"
+for i in $(seq 0 "$MARKERS"); do
+  printf 'TG-QUIET-%s\n' "$i"
+done >"$QUIET_EXPECTED"
+: >"$QUIET_PREFIX"
 QUIET_DELIVERY_OK=1
+ECHO_OK=1
 FAILED_MARKER=""
-keys "echo \"TG-QUIET-0\">>\"\$HOME/quiet.log\"; echo TG-QUIET-0\r"
-if ! perf_wait_for_file_match "$QUIET_LOG" "$QUIET_EXPECTED" "$((MARKER_ACK_MS / 100))" 0.1; then
-  QUIET_DELIVERY_OK=0
-  FAILED_MARKER=TG-QUIET-0
-fi
-for i in $(seq 1 "$MARKERS"); do
-  [ "$QUIET_DELIVERY_OK" = 1 ] || break
-  printf 'TG-QUIET-%s\n' "$i" >>"$QUIET_EXPECTED"
-  keys "echo \"TG-QUIET-$i\">>\"\$HOME/quiet.log\"; echo TG-QUIET-$i\r"
-  if ! perf_wait_for_file_match "$QUIET_LOG" "$QUIET_EXPECTED" "$((MARKER_ACK_MS / 100))" 0.1; then
+for i in $(seq 0 "$MARKERS"); do
+  printf 'TG-QUIET-%s\n' "$i" >>"$QUIET_PREFIX"
+  keys "$(perf_quiet_marker_command "$i")"
+  if ! perf_wait_for_file_match "$QUIET_LOG" "$QUIET_PREFIX" "$((MARKER_ACK_MS / 100))" 0.1; then
     QUIET_DELIVERY_OK=0
+    ECHO_OK=0
     FAILED_MARKER="TG-QUIET-$i"
+    break
+  elif ! perf_wait_for_text "$TSCRIPT" "TG-RENDER-$i-END" "$((MARKER_ACK_MS / 100))" 0.1; then
+    ECHO_OK=0
+    FAILED_MARKER="rendered-TG-QUIET-$i"
+    break
   fi
 done
+
+ECHO_P99_US=""
+ECHO_SAMPLES=0
+FLOOD_ACTIVE=0
+if [ "$ENFORCE_BUDGET" = 1 ] && [ "$ECHO_OK" = 1 ]; then
+  # Start the echo fixture after the marker history has landed. The transcript
+  # offset prevents older output from satisfying the fixture's ready marker.
+  PROBE_OFFSET="$(wc -c <"$TSCRIPT")"
+  PROBE_COMMAND="$(perf_flood_probe_command "$HERE/lib/flood_echo.py")"
+  enter "$PROBE_COMMAND"
+  if PROBE_RESULT="$(python3 -I "$HERE/lib/flood_echo.py" "$TSCRIPT" "$PROBE_OFFSET" "$FLOOD_PROGRESS")"; then
+    read -r ECHO_P99_US ECHO_SAMPLES FLOOD_ACTIVE <<<"$PROBE_RESULT"
+  fi
+fi
 
 # Mid-flood switch burst: the measurement the harness exists for. With a grid
 # built, Alt+Down resolves pane-neighbours first, so the first presses may
@@ -410,26 +488,44 @@ done
 # are bounded by the grid depth, move focus only (nothing is typed), and the
 # rest of the burst is worktree switches like the other modes.
 for _ in $(seq 1 "$SWITCHES"); do
-  keys '\x1b[1;3B'
+  keys $'\x1b[1;3B'
   sleep "$BURST_GAP_S"
 done
 
 # Mid-flood tab burst: Alt+Right = nav-right (next tab), same gap as above.
 for _ in $(seq 1 "$TAB_SWITCHES"); do
-  keys '\x1b[1;3C'
+  keys $'\x1b[1;3C'
   sleep "$(awk "BEGIN{print $BURST_GAP_MS/1000}")"
 done
 
-# Give the transcript a bounded chance to catch up while the PTY session is
-# still open. Command acknowledgment precedes rendering, especially while the
-# flooders have filled the reader backlog.
-ECHO_OK=0
-if perf_wait_for_text "$TSCRIPT" 'TG-QUIET-' "$((MARKER_ACK_MS / 100))" 0.1; then
-  ECHO_OK=1
+if [ "$ENFORCE_BUDGET" = 1 ]; then
+  # Wait for a non-deferred writer snapshot after sampling. A deferred rollup
+  # retains the writer counters, so its zero fields are not an observation.
+  LOG="$XDG_STATE_HOME/thegn/logs/thegn.log"
+  POST_WINDOW_LOG_LINES="$(wc -l <"$LOG")"
+  FRAME_METRIC_DRAINED=0
+  for _ in $(seq 1 300); do
+    if [ "$(perf_flood_writer_rollup_values "$LOG" writer_failed_frames "$POST_WINDOW_LOG_LINES" | wc -l | tr -d ' ')" -gt 0 ]; then
+      FRAME_METRIC_DRAINED=1
+      break
+    fi
+    sleep 0.1
+  done
+  kill -TERM "$PID"
+  for _ in $(seq 1 100); do
+    [ -s "$STATUSFILE" ] && break
+    sleep 0.05
+  done
 fi
-
-exec 3>&- # close the key channel; thegn exits on its bench window
-wait "$LAUNCHER" 2>/dev/null || true
+exec 3>&-
+if ! wait "$LAUNCHER"; then
+  cat "$PERF_TMP/launcher.err" >&2
+fi
+perf_untrack_process_group "$LAUNCHER"
+if [ "$ENFORCE_BUDGET" = 1 ] && { [ ! -f "$STATUSFILE" ] || [ "$(cat "$STATUSFILE")" != 0 ]; }; then
+  echo "flood: release host did not exit cleanly" >&2
+  exit 1
+fi
 
 LOG="$XDG_STATE_HOME/thegn/logs/thegn.log"
 [ -f "$LOG" ] || {
@@ -437,18 +533,16 @@ LOG="$XDG_STATE_HOME/thegn/logs/thegn.log"
   exit 1
 }
 
-# Pull every rollup's fields. The file sink writes plain `field=value` pairs
-# (log_trace.rs installs Brand { ansi: false } for files); the SGR strip is
-# belt-and-braces in case another styling layer lands. Never fail the
-# pipeline on a missing field (pipefail + set -e). The `(^| )` anchor is
-# load-bearing: `input_p99_us=` unanchored also matches inside
-# `writer_input_p99_us=`, reporting the writer's completion tail instead of
-# the input→frame latency the harness is for.
+# The file sink writes plain field=value pairs. Match whole fields on
+# perf rollups so writer_input_p99_us cannot satisfy input_p99_us.
 extract_all() { # $1 = field name -> every rollup's value, in log order
-  { sed 's/\x1b\[[0-9;]*m//g' "$LOG" | grep -oE "(^| )${1}=[0-9.]+" | cut -d= -f2; } || true
+  perf_flood_rollup_values "$LOG" "$1"
+}
+extract_writer_all() { # $1 = writer field -> values from successful snapshots only
+  perf_flood_writer_rollup_values "$LOG" "$1" 0
 }
 extract() { # $1 = field name -> max value across rollups (the worst interval)
-  extract_all "$1" | sort -rn | head -1
+  extract_all "$1" | sort -rn | sed -n '1p'
 }
 extract_p99() { # $1 = field name -> nearest-rank p99 across all rollups
   extract_all "$1" | sort -n | awk '{ v[NR] = $1 } END { if (NR > 0) printf "%s", v[int((NR * 99 + 99) / 100)] }'
@@ -518,23 +612,27 @@ else:
 PY
   )"
 fi
-# The echo marker must reach the rendered output stream: the quiet pane's
-# bytes still arrive under flood. The marker text is plain cells, so grep the
-# typescript directly — no strip and no `grep -q` (it exits at the first
-# match, the upstream pipe dies of SIGPIPE, and pipefail turns a PASS into
-# a fail).
-if [ "$ECHO_OK" != 1 ] && [ -z "$FAILED_MARKER" ]; then
-  FAILED_MARKER=rendered-echo
-fi
-
-# Proposed budgets (docs/performance-benchmark-protocol.md): advisory gates on
-# the pooled p99, not per-rollup maxima — one noisy window should not fail a
-# good run, and the worst is printed right next to it.
+# Keep the advisory host metrics for existing bench callers. The release
+# gate uses the measured quiet-pane replies and the writer failure counter.
 INPUT_BUDGET_US=50000
 SWITCH_BUDGET_US=250000
+FRAME_DROP_BUDGET=0
+MIN_INPUT_SAMPLES=100
 BUDGET_OK=1
 [ "${INPUT_P99_ALL:-0}" -le "$INPUT_BUDGET_US" ] || BUDGET_OK=0
 [ "${SWITCH_P99_ALL:-0}" -le "$SWITCH_BUDGET_US" ] || BUDGET_OK=0
+FAILED_FRAMES_TOTAL="$(extract_writer_all writer_failed_frames | awk '{ t += $1 } END { printf "%d", t + 0 }')"
+SUCCESSFUL_FRAMES_TOTAL="$(extract_writer_all writer_frames | awk '{ t += $1 } END { printf "%d", t + 0 }')"
+FRAME_METRIC_ROLLUPS="$(extract_writer_all writer_failed_frames | wc -l | tr -d ' ')"
+if [ "$ENFORCE_BUDGET" = 1 ]; then
+  BUDGET_OK=1
+  if [ "$FLOOD_ACTIVE" != 1 ] || [ "${FRAME_METRIC_DRAINED:-0}" != 1 ] ||
+    [ "$FRAME_METRIC_ROLLUPS" -eq 0 ] ||
+    ! perf_flood_budget_ok "$ECHO_P99_US" "$ECHO_SAMPLES" "$INPUT_BUDGET_US" \
+      "$FAILED_FRAMES_TOTAL" "$FRAME_DROP_BUDGET" "$MIN_INPUT_SAMPLES" "$SUCCESSFUL_FRAMES_TOTAL"; then
+    BUDGET_OK=0
+  fi
+fi
 
 PANES_JSON=null
 DESC="mode=$MODE"
@@ -543,7 +641,7 @@ if [ "$MODE" = many-panes ]; then
   DESC="$DESC panes=$PANES"
 fi
 
-RESULT="{\"scenario\":\"flood\",\"mode\":\"$MODE\",\"build\":\"$BUILD\",\"panes\":$PANES_JSON,\"worktrees\":$WORKTREES,\"floods\":$FLOODS,\"switches\":$SWITCHES,\"tab_switches\":$TAB_SWITCHES,\"cat_bytes\":$BIG_BYTES,\"quiet_markers\":$MARKERS,\"switch_p50_us\":${SWITCH_P50:-0},\"switch_p95_us\":${SWITCH_P95:-0},\"switch_p99_us\":${SWITCH_P99:-0},\"switch_p99_all_us\":${SWITCH_P99_ALL:-0},\"switch_samples_total\":${SWITCH_SAMPLES_TOTAL:-0},\"input_p50_us\":${INPUT_P50:-0},\"input_p95_us\":${INPUT_P95:-0},\"input_p99_us\":${INPUT_P99:-0},\"input_p99_all_us\":${INPUT_P99_ALL:-0},\"input_samples_total\":${INPUT_SAMPLES_TOTAL:-0},\"drain_p99_us\":${DRAIN_P99:-0},\"flush_p99_us\":${FLUSH_P99:-0},\"render_p99_us\":${RENDER_P99:-0},\"pty_bytes_per_s\":${PTY_BPS:-0},\"pty_bytes_total\":${PTY_BYTES_TOTAL:-0},\"quiet_ok\":$QUIET_OK,\"echo_ok\":$ECHO_OK,\"budget_ok\":$BUDGET_OK,\"input_budget_us\":$INPUT_BUDGET_US,\"switch_budget_us\":$SWITCH_BUDGET_US,\"rollups\":$ROLLUPS,\"git_sha\":\"$GIT_SHA\",\"host_tag\":\"$HOST_TAG\"}"
+RESULT="{\"scenario\":\"flood\",\"mode\":\"$MODE\",\"build\":\"$BUILD\",\"panes\":$PANES_JSON,\"worktrees\":$WORKTREES,\"floods\":$FLOODS,\"switches\":$SWITCHES,\"tab_switches\":$TAB_SWITCHES,\"cat_bytes\":$BIG_BYTES,\"quiet_markers\":$MARKERS,\"switch_p50_us\":${SWITCH_P50:-0},\"switch_p95_us\":${SWITCH_P95:-0},\"switch_p99_us\":${SWITCH_P99:-0},\"switch_p99_all_us\":${SWITCH_P99_ALL:-0},\"switch_samples_total\":${SWITCH_SAMPLES_TOTAL:-0},\"input_p50_us\":${INPUT_P50:-0},\"input_p95_us\":${INPUT_P95:-0},\"input_p99_us\":${INPUT_P99:-0},\"input_p99_all_us\":${INPUT_P99_ALL:-0},\"input_samples_total\":${INPUT_SAMPLES_TOTAL:-0},\"drain_p99_us\":${DRAIN_P99:-0},\"flush_p99_us\":${FLUSH_P99:-0},\"render_p99_us\":${RENDER_P99:-0},\"echo_p99_us\":${ECHO_P99_US:-null},\"echo_samples\":$ECHO_SAMPLES,\"flood_active\":$FLOOD_ACTIVE,\"dropped_frames\":$FAILED_FRAMES_TOTAL,\"writer_frames\":$SUCCESSFUL_FRAMES_TOTAL,\"frame_drop_budget\":$FRAME_DROP_BUDGET,\"pty_bytes_per_s\":${PTY_BPS:-0},\"pty_bytes_total\":${PTY_BYTES_TOTAL:-0},\"quiet_ok\":$QUIET_OK,\"echo_ok\":$ECHO_OK,\"budget_ok\":$BUDGET_OK,\"input_budget_us\":$INPUT_BUDGET_US,\"switch_budget_us\":$SWITCH_BUDGET_US,\"rollups\":$ROLLUPS,\"git_sha\":\"$GIT_SHA\",\"host_tag\":\"$HOST_TAG\"}"
 
 if [ "$JSON_ONLY" = 1 ]; then
   printf '%s\n' "$RESULT"
@@ -552,7 +650,7 @@ else
   echo "  switch→frame (worktree+tab)  p50=${SWITCH_P50:-–}us  p95=${SWITCH_P95:-–}us  p99=${SWITCH_P99:-–}us (worst rollup)  samples=${SWITCH_SAMPLES_TOTAL:-0}"
   echo "  input→frame   p50=${INPUT_P50:-–}us  p95=${INPUT_P95:-–}us  p99=${INPUT_P99:-–}us (worst rollup)  samples=${INPUT_SAMPLES_TOTAL:-0}"
   echo "  drain p99=${DRAIN_P99:-–}us  flush p99=${FLUSH_P99:-–}us  render p99=${RENDER_P99:-–}us"
-  echo "  pty_bytes_per_s=${PTY_BPS:-0} (worst)  accounted=${PTY_BYTES_TOTAL:-0}B total  cat_bytes/flooder=$BIG_BYTES  rollups=$ROLLUPS"
+  echo "  pty_bytes_per_s=${PTY_BPS:-0} (worst)  dropped_frames=$FAILED_FRAMES_TOTAL  writer_frames=$SUCCESSFUL_FRAMES_TOTAL  accounted=${PTY_BYTES_TOTAL:-0}B total  cat_bytes/flooder=$BIG_BYTES  rollups=$ROLLUPS"
   if [ "$QUIET_OK" = 1 ]; then
     echo "  quiet pane: $QUIET_LINES/$QUIET_TOTAL lines, byte-exact, in order"
   else
@@ -571,16 +669,23 @@ else
   else
     echo "  quiet-pane echo reached the rendered stream: NO"
   fi
+  if [ "$ENFORCE_BUDGET" = 1 ]; then
+    echo "  key→rendered reply p99=${ECHO_P99_US:-–}us (budget ${INPUT_BUDGET_US}us), samples=$ECHO_SAMPLES, flood_active=$FLOOD_ACTIVE"
+  fi
   if [ "$BUDGET_OK" = 1 ]; then
-    echo "  budgets: within proposed input ${INPUT_BUDGET_US}us / switch ${SWITCH_BUDGET_US}us (pooled p99)"
+    echo "  budgets: passed"
   else
-    echo "  budgets: OVER proposed (input ${INPUT_P99_ALL:-0}us > ${INPUT_BUDGET_US} or switch ${SWITCH_P99_ALL:-0}us > ${SWITCH_BUDGET_US}) — file a perf bug and soften the claim"
+    echo "  budgets: failed (failed frames ${FAILED_FRAMES_TOTAL}/${FRAME_DROP_BUDGET}, writer frames ${SUCCESSFUL_FRAMES_TOTAL})"
   fi
 fi
 
-if [ "$QUIET_OK" != 1 ] || [ "$ECHO_OK" != 1 ]; then
+if [ "$QUIET_OK" != 1 ] || [ "$ECHO_OK" != 1 ] || { [ "$ENFORCE_BUDGET" = 1 ] && [ "$BUDGET_OK" != 1 ]; }; then
   {
-    echo "flood: correctness checks FAILED; target=$QUIET_PANE failed=${FAILED_MARKER:-history-mismatch}"
+    if [ "$QUIET_OK" != 1 ] || [ "$ECHO_OK" != 1 ]; then
+      echo "flood: correctness checks FAILED; target=$QUIET_PANE failed=${FAILED_MARKER:-none}"
+    else
+      echo "flood: enforced budget FAILED; echo_p99=${ECHO_P99_US:-missing}/$INPUT_BUDGET_US us samples=$ECHO_SAMPLES/$MIN_INPUT_SAMPLES flood_active=$FLOOD_ACTIVE dropped_frames=$FAILED_FRAMES_TOTAL/$FRAME_DROP_BUDGET frame_metric_rollups=$FRAME_METRIC_ROLLUPS/$ROLLUPS"
+    fi
     if [ -f "$QUIET_LOG" ]; then
       echo "flood: actual marker history:"
       sed -n '1,12p' "$QUIET_LOG" | sed 's/^/  /'

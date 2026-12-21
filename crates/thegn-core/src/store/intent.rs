@@ -24,6 +24,7 @@ pub trait IntentStore {
 
     /// Atomically claim-and-delete every pending intent of `kind`, FIFO by
     /// insertion order. Consumers apply what they need (typically the last
-    /// row wins for focus-style intents) and drop the rest.
+    /// row wins for focus-style intents) and drop the rest. A row that does
+    /// not decode is logged and left in place, not returned or deleted.
     fn take_intents(&self, kind: &str) -> Result<Vec<IntentRow>>;
 }

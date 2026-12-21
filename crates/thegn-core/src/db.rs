@@ -9,7 +9,9 @@
 //! list-sessions` for sessions; this is a cache + history layer. rusqlite is
 //! bundled, so there's no system sqlite dependency.
 
-pub use crate::db_lanes::{LaneRow, NewLane};
+pub use crate::db_lanes::{
+    LaneRow, LaneVerification, NewLane, VerificationClaim, VerificationResult,
+};
 use crate::util;
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension};
@@ -255,7 +257,32 @@ mod db_open_memo;
 /// v122: stores whether the merge-gate result used the sealed runner.
 /// v123: quarantines invalid legacy pipeline lease identities and constrains stored identity bytes.
 /// v124: durable lane queue rows and lane event log (THE-2963).
-pub const SCHEMA_VERSION: i64 = 124;
+/// v125: verified failed-job identities retained independently of CI log eviction.
+/// v126: cloud worker ledger and event log (THE-2877). Purely additive new tables.
+/// v127: bounded sandbox backend hint cache (THE-3109).
+/// v128: durable sandbox backend hint generation fence (THE-3109).
+/// v129: exact-head lane verification reviews, claims and results (THE-2967-S1).
+/// v130: versioned durable warm-spare ownership rows (THE-527-S1-S1).
+/// v131: indexes notification identity lookups used to deduplicate source events.
+/// v132: warm-pool quarantine diagnostics.
+/// v133: durable route-to-host credential publication progress (THE-528).
+/// v134: per-worktree pull-request file viewed state (THE-128).
+/// v135: physical worktree/repository identities for local merge enqueue snapshots (THE-230).
+/// v136: nullable device metadata on pairing rows (THE-3142-S1).
+/// v137: worker budgets, slot leases and daily spend (THE-2879); rebuilds
+/// `cloud_workers` so its state CHECK admits `paused_budget`.
+/// v138: shared sandbox backend recheck epoch (THE-3109).
+/// v139: distinguishes provider snapshot rows from live-pane suspension rows
+/// in `worktree_hibernations`, preserving every pre-existing row as a snapshot
+/// (THE-3074).
+/// v140: CI log rows are keyed by provider run attempt as well as job identity.
+/// v141: immutable client stage-launch intent on the dispatch roster (THE-272).
+/// v142: normalized model-proxy request, attempt, receipt and scope allocation ledger (THE-2257).
+/// v143: tenant-scoped model-proxy idempotency, memberships, holds and adjustments.
+/// v144: value-free credential inventory, leases and audit history (THE-3718).
+/// v145: pairings.allow_topics, the user-level view topics a pairing may read (default none).
+/// v146: control_idempotency, durable exactly-once claims and replay responses for control API mutations.
+pub const SCHEMA_VERSION: i64 = 146;
 
 /// Escape hatch for [`schema_refusal`] — set to `1`/`true` to run a build older
 /// than the on-disk schema anyway (read-only, as before). Deliberately awkward:
@@ -361,10 +388,15 @@ impl std::fmt::Display for MigrationAccessError {
             Self::NewerSchema {
                 observed,
                 supported,
-            } => f.write_str(
-                &schema_refusal(*observed, *supported, false)
-                    .expect("a newer-schema refusal always has observed > supported"),
-            ),
+            } => match schema_refusal(*observed, *supported, false) {
+                Some(message) => f.write_str(&message),
+                // The variant is publicly constructible; formatting one whose
+                // versions are not ordered must not panic.
+                None => write!(
+                    f,
+                    "database schema v{observed} was refused as newer than this build (v{supported})"
+                ),
+            },
             Self::PolicyUninstalled {
                 database,
                 observed,
@@ -1065,9 +1097,47 @@ pub struct Db {
     conn: Connection,
     /// On-disk `user_version` when newer than [`SCHEMA_VERSION`] (a newer build wrote this shared file), else `None`.
     pub(crate) schema_mismatch: Option<i64>,
+    /// Shared-cache URI of a named in-memory database, so [`Db::open_peer`]
+    /// can reach it (SQLite reports an empty filename for memory databases).
+    memory_uri: Option<String>,
+    /// Counts this handle in [`live_db_handles`] until it is dropped.
+    _live: LiveHandle,
     /// Gate slot held for the connection's lifetime when opened via [`Db::open`]; declared
     /// last so it is returned only after `conn` has closed.
     _slot: Option<crate::db_conn_gate::ConnSlot>,
+}
+
+/// Number of `Db` handles currently alive in this process.
+static LIVE_DB_HANDLES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Live `Db` handles in this process: every one holds a SQLite connection and
+/// therefore file descriptors on the state database (a main-file descriptor,
+/// and the WAL and shared-memory files while it is in WAL mode). Long-lived
+/// background loops must not hold one across awaits or other work: the idle
+/// descriptor ceiling (`bench-idle`'s `db_fds`) is only deterministic while
+/// this stays small. One relaxed atomic per open and per drop.
+pub fn live_db_handles() -> usize {
+    LIVE_DB_HANDLES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Counts one live [`Db`]; dropping it uncounts.
+struct LiveHandle(&'static std::sync::atomic::AtomicUsize);
+
+impl LiveHandle {
+    fn new() -> Self {
+        Self::on(&LIVE_DB_HANDLES)
+    }
+
+    fn on(counter: &'static std::sync::atomic::AtomicUsize) -> Self {
+        counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self(counter)
+    }
+}
+
+impl Drop for LiveHandle {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 static BACKGROUND_WORKER_HOOK: OnceLock<fn()> = OnceLock::new();
@@ -1090,6 +1160,7 @@ static SEMANTIC_SWEEP_ENABLED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 static SEMANTIC_SWEEP_PATH: OnceLock<PathBuf> = OnceLock::new();
 static SEMANTIC_SWEEP_STARTED: std::sync::Once = std::sync::Once::new();
+static MEMORY_DB_NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// Opt in long-lived compositor and daemon processes to the semantic-index growth bound.
 /// Short CLI processes must not leave a second SQLite connection open when they exit.
@@ -1139,7 +1210,7 @@ impl CompatibleDb {
 fn spawn_semantic_sweep(path: PathBuf) -> std::io::Result<std::thread::JoinHandle<()>> {
     crate::thread_name::try_spawn_named("thegn-sem-prune", move || {
         enter_background_worker();
-        match Db::open_connection(&path) {
+        match Db::open_connection(&path, std::time::Duration::from_millis(5000)) {
             Ok(conn) => {
                 if let Err(error) = conn.busy_timeout(std::time::Duration::from_millis(5000)) {
                     tracing::warn!(%error, "semantic prune sweep failed");
@@ -1148,7 +1219,9 @@ fn spawn_semantic_sweep(path: PathBuf) -> std::io::Result<std::thread::JoinHandl
                 let sweep_db = Db {
                     conn,
                     schema_mismatch: None,
+                    _live: LiveHandle::new(),
                     _slot: None,
+                    memory_uri: None,
                 };
                 if let Err(error) = sweep_missing_semantic_files(&sweep_db, 512) {
                     tracing::warn!(%error, "semantic prune sweep failed");
@@ -1194,6 +1267,33 @@ impl Db {
         query_user_version(&self.conn)
     }
 
+    /// Open another connection to the same backing store as this handle.
+    /// Named in-memory databases stay alive while the original handle is held,
+    /// which lets daemon workers release the service mutex before resolution.
+    pub fn open_peer(&self) -> Result<Db> {
+        if let Some(uri) = &self.memory_uri {
+            let conn = Connection::open_with_flags(
+                uri,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+                    | rusqlite::OpenFlags::SQLITE_OPEN_CREATE
+                    | rusqlite::OpenFlags::SQLITE_OPEN_URI
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?;
+            let mut peer = Self::init(conn)?;
+            peer.memory_uri = Some(uri.clone());
+            Ok(peer)
+        } else {
+            let path = self
+                .conn
+                .path()
+                .filter(|path| !path.is_empty())
+                .map(PathBuf::from)
+                .ok_or_else(|| anyhow::anyhow!("database connection has no backing path"))?;
+            Self::open_existing_write_at(&path)?
+                .ok_or_else(|| anyhow::anyhow!("database backing file disappeared"))
+        }
+    }
+
     /// Open an existing database for writes without bootstrapping, migrating,
     /// changing journal mode, or running startup pruning. Callers must hold the
     /// shared maintenance lease before using the returned handle.
@@ -1226,6 +1326,8 @@ impl Db {
             conn,
             schema_mismatch: crate::db_migrate::detect_newer_schema(ver, SCHEMA_VERSION),
             _slot: None,
+            memory_uri: None,
+            _live: LiveHandle::new(),
         }))
     }
 
@@ -1311,6 +1413,12 @@ impl Db {
         &self.conn
     }
 
+    /// Raw connection for dependent crates' tests that inject SQL faults.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn conn_for_test(&self) -> &Connection {
+        &self.conn
+    }
+
     /// Mutable connection accessor for tests that install per-connection hooks
     /// (rusqlite 0.41's `busy_handler` takes `&mut self`).
     #[cfg(test)]
@@ -1357,6 +1465,26 @@ pub struct MergeQueueRow {
 }
 
 impl MergeQueueRow {
+    /// The typed headless capability reason encoded in a trusted agent hold, if any.
+    pub fn headless_hold_code(&self) -> Option<crate::agent_task::HeadlessCapabilityCode> {
+        if self.status != "agent_blocked" {
+            return None;
+        }
+        self.error_detail
+            .as_deref()
+            .and_then(crate::agent_task::HeadlessCapabilityCode::from_hold_detail)
+    }
+
+    /// The human-readable portion of a typed headless hold detail, if any.
+    pub fn headless_hold_reason(&self) -> Option<&str> {
+        self.error_detail.as_deref().and_then(|detail| {
+            self.headless_hold_code()?;
+            detail
+                .lines()
+                .find(|line| !line.starts_with("[thegn-headless-hold:v1:"))
+        })
+    }
+
     /// The identity-drift reason encoded in this row's hold detail, if any.
     pub fn identity_drift(&self) -> Option<&str> {
         self.error_detail
@@ -1372,7 +1500,7 @@ impl serde::Serialize for MergeQueueRow {
     ) -> std::result::Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
 
-        let mut state = serializer.serialize_struct("MergeQueueRow", 15)?;
+        let mut state = serializer.serialize_struct("MergeQueueRow", 16)?;
         state.serialize_field("worktree", &self.worktree)?;
         state.serialize_field("branch", &self.branch)?;
         state.serialize_field("target_branch", &self.target_branch)?;
@@ -1396,6 +1524,7 @@ impl serde::Serialize for MergeQueueRow {
             crate::merge_sweep::CleanupHold::from_detail(self.error_detail.as_deref())
                 .map(crate::merge_sweep::CleanupHold::id);
         state.serialize_field("cleanup_hold", &cleanup_hold)?;
+        state.serialize_field("headless_hold_code", &self.headless_hold_code())?;
         state.end()
     }
 }
@@ -1405,7 +1534,7 @@ impl serde::Serialize for MergeQueueRow {
 /// Keyed by repo, provider/project identity and number rather than worktree,
 /// because a queued PR need not have a local checkout. `status` is a
 /// [`crate::pr_queue::PrqStatus`] word and `blocker` a [`crate::pr_queue::Blocker`] word.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrQueueRow {
     /// Repo root plus provider/project identity and PR number; legacy rows may be unbound.
     pub key: String,
@@ -1443,7 +1572,6 @@ pub struct PrQueueRow {
     pub admission_refusal: Option<crate::pr_queue::AgentAdmissionRefusal>,
     /// The head OID `admission_refusal` describes. Internal bookkeeping for the
     /// clear-on-head-change rule, not part of the row's rendered surface.
-    #[serde(skip)]
     pub admission_refusal_head: Option<String>,
     pub queued_at: i64,
     pub updated_at: i64,
@@ -1460,6 +1588,26 @@ pub struct PrRebind {
 }
 
 impl PrQueueRow {
+    /// The typed headless capability reason encoded in a PR-agent hold.
+    pub fn headless_hold_code(&self) -> Option<crate::agent_task::HeadlessCapabilityCode> {
+        if !matches!(self.status.as_str(), "blocked_ci" | "blocked_conflict") {
+            return None;
+        }
+        matches!(
+            self.admission_refusal.as_ref(),
+            Some(crate::pr_queue::AgentAdmissionRefusal::UnsupportedHeadlessPlatform { .. })
+        )
+        .then_some(crate::agent_task::HeadlessCapabilityCode::UnsupportedHeadlessPlatform)
+    }
+
+    /// The human-readable portion of a typed headless capability hold.
+    pub fn headless_hold_reason(&self) -> Option<&str> {
+        self.detail.as_deref().and_then(|detail| {
+            self.headless_hold_code()?;
+            Some(detail)
+        })
+    }
+
     /// The primary key for a repo + provider/project + PR number.
     pub fn make_key(
         repo_root: &str,
@@ -1477,10 +1625,44 @@ impl PrQueueRow {
     }
 }
 
+impl serde::Serialize for PrQueueRow {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+
+        let mut state = serializer.serialize_struct("PrQueueRow", 21)?;
+        state.serialize_field("key", &self.key)?;
+        state.serialize_field("repo_root", &self.repo_root)?;
+        state.serialize_field("number", &self.number)?;
+        state.serialize_field("worktree", &self.worktree)?;
+        state.serialize_field("branch", &self.branch)?;
+        state.serialize_field("base_branch", &self.base_branch)?;
+        state.serialize_field("forge", &self.forge)?;
+        state.serialize_field("pr_url", &self.pr_url)?;
+        state.serialize_field("forge_host", &self.forge_host)?;
+        state.serialize_field("project", &self.project)?;
+        state.serialize_field("checkout_gen", &self.checkout_gen)?;
+        state.serialize_field("status", &self.status)?;
+        state.serialize_field("blocker", &self.blocker)?;
+        state.serialize_field("detail", &self.detail)?;
+        state.serialize_field("agent_attempts", &self.agent_attempts)?;
+        state.serialize_field("ci_rerun_head", &self.ci_rerun_head)?;
+        state.serialize_field("last_head_oid", &self.last_head_oid)?;
+        state.serialize_field("admission_refusal", &self.admission_refusal)?;
+        state.serialize_field("queued_at", &self.queued_at)?;
+        state.serialize_field("updated_at", &self.updated_at)?;
+        state.serialize_field("headless_hold_code", &self.headless_hold_code())?;
+        state.end()
+    }
+}
+
 // Share/forward resurrection rows live in `models` (size-capped file); the
 // `crate::db::{ShareRow, ForwardRow}` paths stay valid via this re-export.
 pub use crate::db_dispatch::DispatchAdmissionDecision;
 pub use crate::db_dispatch::ResumeDispatchConflict;
+pub use crate::db_dispatch::StageLaunchIntent;
 pub use crate::db_dispatch::{DispatchNoteQuotaExceeded, NoteQuotaKind};
 pub use crate::db_dispatch::{DispatchOverride, FORCE_REASON_MAX_CHARS};
 pub use crate::db_dispatch::{
@@ -1506,8 +1688,18 @@ pub struct PoolSpare {
     pub env_name: String,
     /// `"provisioning"` | `"ready"` | `"claiming"` | `"claimed"` | `"quarantined"`.
     pub state: String,
+    /// The recorded cause when `state` is `"quarantined"`.
+    pub quarantine_reason: Option<String>,
     pub checkpoint_id: Option<String>,
     pub lock_hash: Option<String>,
+    /// Canonical `provider:owner:resource` scope. Missing on legacy rows.
+    pub provider_scope: Option<String>,
+    /// Unique provisioning attempt. Missing on legacy rows.
+    pub attempt_id: Option<String>,
+    /// Provider resource generation authorized by this row.
+    pub resource_generation: Option<i64>,
+    /// Optimistic concurrency version; legacy rows have no generation authority.
+    pub row_version: i64,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -1725,9 +1917,11 @@ impl Db {
             // `kaneo_auth` row now holds only a `file:`/`env:` SecretRef.)
             let _ = crate::fsperm::restrict_dir_to_owner(dir); // best-effort: hardening: a failed chmod must never block DB open
         }
-        let conn = Self::open_connection(&path).map_err(|error| add_open_context(error, &path))?;
+        let busy_timeout = std::time::Duration::from_millis(5000);
+        let conn = Self::open_connection(&path, busy_timeout)
+            .map_err(|error| add_open_context(error, &path))?;
         let shared = shared_db_path(&path);
-        let db = Self::init_shared(conn, &shared, &path)
+        let db = Self::init_shared(conn, &shared, &path, busy_timeout)
             .map_err(|error| add_open_context(error, &path))?;
         let _ = crate::fsperm::restrict_to_owner(&path); // best-effort: hardening: a failed chmod must never block DB open
         // The common fast-path init (user_version already current) skips the
@@ -1753,7 +1947,18 @@ impl Db {
 
     /// An isolated in-memory DB (tests): same schema/migration, no file.
     pub fn open_memory() -> Result<Db> {
-        Self::init(Connection::open_in_memory()?)
+        let nonce = MEMORY_DB_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let uri = format!("file:thegn-memory-{nonce}?mode=memory&cache=shared");
+        let conn = Connection::open_with_flags(
+            &uri,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+                | rusqlite::OpenFlags::SQLITE_OPEN_CREATE
+                | rusqlite::OpenFlags::SQLITE_OPEN_URI
+                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        let mut db = Self::init(conn)?;
+        db.memory_uri = Some(uri);
+        Ok(db)
     }
 
     /// Open at an explicit path: exercises the real file-backed `open()` path
@@ -1761,23 +1966,50 @@ impl Db {
     /// process-global `XDG_STATE_HOME`. Used by tests and by host integration
     /// tests across the workspace, hence `pub`.
     pub fn open_at(path: &std::path::Path) -> Result<Db> {
+        Self::open_at_with_busy_timeout(path, std::time::Duration::from_millis(5000))
+    }
+
+    /// Open a file-backed database with a caller-bounded SQLite busy timeout.
+    /// This is used by deadline-sensitive background work such as lease renewal.
+    pub fn open_at_with_busy_timeout(
+        path: &std::path::Path,
+        busy_timeout: std::time::Duration,
+    ) -> Result<Db> {
         refuse_real_state_write(path);
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|error| add_open_context(error.into(), path))?;
             let _ = crate::fsperm::restrict_dir_to_owner(dir);
         }
-        let conn = Self::open_connection(path).map_err(|error| add_open_context(error, path))?;
+        let conn = Self::open_connection(path, busy_timeout)
+            .map_err(|error| add_open_context(error, path))?;
         if let Some(shared) = canonical_shared_database(path) {
-            let db = Self::init_shared(conn, &shared, path)
+            let db = Self::init_shared(conn, &shared, path, busy_timeout)
                 .map_err(|error| add_open_context(error, path))?;
             let _ = crate::fsperm::restrict_to_owner(path); // best-effort: hardening: a failed chmod must never block DB open
             Ok(db)
         } else {
-            let db = Self::init_with(conn, schema_downgrade_allowed(), None, Some(path))
-                .map_err(|error| add_open_context(error, path))?;
+            let db = Self::init_with(
+                conn,
+                schema_downgrade_allowed(),
+                None,
+                Some(path),
+                busy_timeout,
+            )
+            .map_err(|error| add_open_context(error, path))?;
             let _ = crate::fsperm::restrict_to_owner(path); // best-effort: hardening: a failed chmod must never block DB open
             Ok(db)
         }
+    }
+
+    /// SQLite's `data_version` for this connection: it differs between two
+    /// reads exactly when ANOTHER connection (another process, or another
+    /// handle in this one) committed in between. Its own commits never move it.
+    /// A cheap change signal for a reader that must notice other writers
+    /// without scanning tables (the daemon's DB-backed view topics).
+    pub fn data_version(&self) -> Result<i64> {
+        Ok(self
+            .conn()
+            .query_row("PRAGMA data_version", [], |row| row.get(0))?)
     }
 
     /// File path used by the merge drain's lease heartbeat to open its own connection.
@@ -1845,7 +2077,9 @@ impl Db {
             db: Db {
                 conn,
                 schema_mismatch: None,
+                _live: LiveHandle::new(),
                 _slot: None,
+                memory_uri: None,
             },
             operation,
             _schema_lease: lease,
@@ -1875,7 +2109,9 @@ impl Db {
         Ok(Some(Db {
             conn,
             schema_mismatch: crate::db_migrate::detect_newer_schema(ver, SCHEMA_VERSION),
+            _live: LiveHandle::new(),
             _slot: None,
+            memory_uri: None,
         }))
     }
 
@@ -1908,7 +2144,9 @@ impl Db {
         Ok(Some(Db {
             conn,
             schema_mismatch: crate::db_migrate::detect_newer_schema(ver, SCHEMA_VERSION),
+            _live: LiveHandle::new(),
             _slot: None,
+            memory_uri: None,
         }))
     }
 
@@ -1979,8 +2217,12 @@ impl Db {
     /// initial connection is only used to read `user_version`; reopening with
     /// read-only flags prevents callers from mutating columns this build does
     /// not understand after the tolerant open succeeds.
-    fn open_connection(path: &std::path::Path) -> Result<Connection> {
+    fn open_connection(
+        path: &std::path::Path,
+        busy_timeout: std::time::Duration,
+    ) -> Result<Connection> {
         let conn = Connection::open(path)?;
+        conn.busy_timeout(busy_timeout)?;
         let ver = query_user_version(&conn).with_context(|| {
             format!(
                 "cannot read schema version from database at {}",
@@ -2000,11 +2242,28 @@ impl Db {
     /// Apply pragmas, migration, and schema to a fresh connection.
     fn init(conn: Connection) -> Result<Db> {
         let file = conn.path().map(PathBuf::from);
-        Self::init_with(conn, schema_downgrade_allowed(), None, file.as_deref())
+        Self::init_with(
+            conn,
+            schema_downgrade_allowed(),
+            None,
+            file.as_deref(),
+            std::time::Duration::from_millis(5000),
+        )
     }
 
-    fn init_shared(conn: Connection, path: &Path, file: &Path) -> Result<Db> {
-        Self::init_with(conn, schema_downgrade_allowed(), Some(path), Some(file))
+    fn init_shared(
+        conn: Connection,
+        path: &Path,
+        file: &Path,
+        busy_timeout: std::time::Duration,
+    ) -> Result<Db> {
+        Self::init_with(
+            conn,
+            schema_downgrade_allowed(),
+            Some(path),
+            Some(file),
+            busy_timeout,
+        )
     }
 
     /// Open at an explicit path, tolerating a newer on-disk schema (read-only)
@@ -2016,9 +2275,11 @@ impl Db {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|error| add_open_context(error.into(), path))?;
         }
-        let conn = Self::open_connection(path).map_err(|error| add_open_context(error, path))?;
+        let busy_timeout = std::time::Duration::from_millis(5000);
+        let conn = Self::open_connection(path, busy_timeout)
+            .map_err(|error| add_open_context(error, path))?;
         let shared = canonical_shared_database(path);
-        Self::init_with(conn, true, shared.as_deref(), Some(path))
+        Self::init_with(conn, true, shared.as_deref(), Some(path), busy_timeout)
             .map_err(|error| add_open_context(error, path))
     }
 
@@ -2027,8 +2288,9 @@ impl Db {
         allow_downgrade: bool,
         shared_path: Option<&Path>,
         filesystem_path: Option<&Path>,
+        busy_timeout: std::time::Duration,
     ) -> Result<Db> {
-        conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+        conn.busy_timeout(busy_timeout)?;
         let initial_ver = query_user_version(&conn).with_context(|| {
             format!(
                 "cannot read state database schema version at {}",
@@ -2040,7 +2302,11 @@ impl Db {
         // Fast/current opens retain a process-lifetime shared lease instead.
         let schema_access = if let Some(path) = shared_path {
             prepare_schema_access(&conn, path, initial_ver).map_err(|error| {
-                if initial_ver > SCHEMA_VERSION {
+                // Only a refused (non-overridden) newer schema is reported as
+                // `NewerSchema`. Under the downgrade override, a lock or I/O
+                // failure must surface as itself: mapping it to the refusal
+                // would tell the operator to set the override they already set.
+                if schema_refusal(initial_ver, SCHEMA_VERSION, allow_downgrade).is_some() {
                     MigrationAccessError::NewerSchema {
                         observed: initial_ver,
                         supported: SCHEMA_VERSION,
@@ -2065,6 +2331,17 @@ impl Db {
             );
         }
 
+        // Schema verification can be memoized, but `quick_check` must run on
+        // every open: another process can corrupt a data page in place while
+        // leaving the schema stamp readable.
+        let verification_key = shared_path
+            .and_then(|path| db_open_memo::VerificationKey::for_path(path, SCHEMA_VERSION));
+        let schema_verified = open_mode(ver, SCHEMA_VERSION) == OpenMode::Fast
+            && ver == SCHEMA_VERSION
+            && verification_key
+                .as_ref()
+                .is_some_and(db_open_memo::is_verified);
+
         if let Some(file) = filesystem_path.filter(|file| !file.as_os_str().is_empty()) {
             let metadata = std::fs::metadata(file).with_context(|| {
                 format!(
@@ -2073,6 +2350,8 @@ impl Db {
                 )
             })?;
             if metadata.len() > 0 {
+                #[cfg(test)]
+                db_open_memo::count_integrity_check();
                 let verdict: String = conn
                     .query_row("PRAGMA quick_check", [], |row| row.get(0))
                     .with_context(|| {
@@ -2130,21 +2409,16 @@ impl Db {
             return Ok(Db {
                 conn,
                 schema_mismatch: Some(ver),
+                _live: LiveHandle::new(),
                 _slot: None,
+                memory_uri: None,
             });
         }
 
-        let verification_key = shared_path
-            .and_then(|path| db_open_memo::VerificationKey::for_path(path, SCHEMA_VERSION));
-        let verified = open_mode(ver, SCHEMA_VERSION) == OpenMode::Fast
-            && ver == SCHEMA_VERSION
-            && verification_key
-                .as_ref()
-                .is_some_and(db_open_memo::is_verified);
         if ver == 0 {
             conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
         }
-        if !verified {
+        if !schema_verified {
             conn.pragma_update(None, "journal_mode", "WAL")?;
         }
         // WAL + synchronous=NORMAL: commits stop fsyncing the WAL (only
@@ -2222,6 +2496,27 @@ impl Db {
                     crate::db_migrate::verify_v117_schema(&conn)?;
                     crate::db_migrate::verify_v118_schema(&conn)?;
                     crate::db_migrate::verify_v124_schema(&conn)?;
+                    crate::db_migrate::verify_v125_schema(&conn)?;
+                    crate::db_migrate::verify_v126_schema(&conn)?;
+                    crate::db_migrate::verify_v127_schema(&conn)?;
+                    crate::db_migrate::verify_v128_schema(&conn)?;
+                    crate::db_migrate::verify_v129_schema(&conn)?;
+                    crate::db_migrate::verify_v130_schema(&conn)?;
+                    crate::db_migrate::verify_v132_schema(&conn)?;
+                    crate::db_control::verify_v133_schema(&conn)?;
+                    crate::db_migrate::verify_v134_schema(&conn)?;
+                    crate::db_migrate::verify_v135_schema(&conn)?;
+                    crate::db_control::verify_v136_schema(&conn)?;
+                    crate::db_migrate::verify_v137_schema(&conn)?;
+                    crate::db_migrate::verify_v138_schema(&conn)?;
+                    crate::db_migrate::verify_hibernations_v139_schema(&conn)?;
+                    crate::db_migrate::verify_v140_schema(&conn)?;
+                    crate::db_migrate::verify_v141_schema(&conn)?;
+                    crate::db_model_proxy::verify_v142_schema(&conn)?;
+                    crate::db_model_proxy::verify_v143_schema(&conn)?;
+                    crate::db_migrate::verify_v144_schema(&conn)?;
+                    crate::db_control::verify_pairing_allow_topics_schema(&conn)?;
+                    crate::db_control::verify_control_idempotency_schema(&conn)?;
                     Ok(())
                 };
                 if let Some(key) = verification_key {
@@ -2233,21 +2528,18 @@ impl Db {
             return Ok(Db {
                 conn,
                 schema_mismatch: None,
+                _live: LiveHandle::new(),
                 _slot: None,
+                memory_uri: None,
             });
         }
         // Forward migration of an existing database: keep a verified, rotated copy
         // next to it first (the schema is forward-only). A failed backup warns but
         // never blocks startup.
         if ver > 0
-            && let Some(file) = conn.path().filter(|p| !p.is_empty())
+            && let Some(file) = filesystem_path.filter(|path| !path.as_os_str().is_empty())
         {
-            match crate::db_backup::backup_before_migration(
-                &conn,
-                Path::new(file),
-                ver,
-                chrono::Utc::now(),
-            ) {
+            match crate::db_backup::backup_before_migration(&conn, file, ver, chrono::Utc::now()) {
                 Ok(backup) => tracing::info!(
                     target: "thegn::db",
                     from = ver,
@@ -2381,6 +2673,14 @@ impl Db {
             );
             CREATE INDEX IF NOT EXISTS idx_ci_log_cache_worktree
               ON ci_log_cache(worktree, fetched_at);
+            -- Verified failed-job identities outlive the bounded CI log cache.
+            CREATE TABLE IF NOT EXISTS ci_run_failed_jobs (
+              worktree TEXT NOT NULL,
+              run_id   TEXT NOT NULL,
+              job_id   TEXT NOT NULL,
+              job_name TEXT NOT NULL,
+              PRIMARY KEY (worktree, run_id, job_id)
+            );
             -- v62: intent marker for a single `(worktree, run, job, head)`
             -- autofix spend. It is cache-side state, never provider truth.
             CREATE TABLE IF NOT EXISTS ci_autofix_dedupe (
@@ -2972,6 +3272,29 @@ impl Db {
         crate::db_migrate::migrate_v121(&conn)?;
         crate::db_migrate::migrate_v123(&conn)?;
         crate::db_migrate::migrate_v124(&conn)?;
+        crate::db_migrate::migrate_v125(&conn)?;
+        crate::db_migrate::migrate_v126(&conn)?;
+        crate::db_migrate::migrate_v127(&conn)?;
+        crate::db_migrate::migrate_v128(&conn)?;
+        crate::db_migrate::verify_v124_schema(&conn)?;
+        crate::db_migrate::migrate_v129(&conn)?;
+        crate::db_migrate::migrate_v130(&conn)?;
+        crate::db_migrate::migrate_v132(&conn)?;
+        crate::db_control::migrate_v133(&conn)?;
+        crate::db_migrate::migrate_v135(&conn)?;
+        crate::db_control::migrate_v136(&conn)?;
+        crate::db_migrate::migrate_v137(&conn)?;
+        crate::db_migrate::migrate_v138(&conn)?;
+        crate::db_migrate::migrate_v140(&conn)?;
+        crate::db_migrate::migrate_v141(&conn)?;
+        // Gated on the tables, not only on `ver`: a native-client dev build
+        // stamped v143 without them (see `ledger_tables_present`).
+        if ver < 143 || !crate::db_model_proxy::ledger_tables_present(&conn)? {
+            crate::db_model_proxy::migrate_v142(&conn)?;
+            crate::db_model_proxy::migrate_v143(&conn)?;
+        }
+        crate::db_control::migrate_pairing_allow_topics(&conn)?;
+        crate::db_control::migrate_control_idempotency(&conn)?;
         if ver < SCHEMA_VERSION {
             crate::db_migrate::verify_v62_schema(&conn)?;
             crate::db_migrate::verify_v63_schema(&conn)?;
@@ -3029,6 +3352,7 @@ impl Db {
             crate::db_migrate::verify_v118_schema(&conn)?;
             crate::db_migrate::verify_v121_schema(&conn)?;
             crate::db_migrate::verify_v123_schema(&conn)?;
+            crate::db_control::verify_v133_schema(&conn)?;
         }
         // v69 is an authority ledger, not an optional cache. Verify its full
         // shape even on the fast/current-version path so a malformed table can
@@ -3036,6 +3360,9 @@ impl Db {
         crate::db_migrate::verify_v69_schema(&conn)?;
         crate::db_migrate::verify_v121_schema(&conn)?;
         crate::db_migrate::verify_v123_schema(&conn)?;
+        crate::db_migrate::verify_v132_schema(&conn)?;
+        crate::db_migrate::verify_v140_schema(&conn)?;
+        crate::db_migrate::verify_v141_schema(&conn)?;
         // v46: one-time cleanup of the spurious `process_failed` notification
         // pile that accrued while routine shell teardown (and unreapable /
         // relay-lost `None` exits) were mis-classified as failures — see
@@ -3086,6 +3413,27 @@ impl Db {
         // instead of skipping a migration that never completed.
         if ver < SCHEMA_VERSION {
             crate::db_migrate::verify_v124_schema(&conn)?;
+            crate::db_migrate::verify_v125_schema(&conn)?;
+            crate::db_migrate::verify_v126_schema(&conn)?;
+            crate::db_migrate::verify_v127_schema(&conn)?;
+            crate::db_migrate::verify_v128_schema(&conn)?;
+            crate::db_migrate::verify_v129_schema(&conn)?;
+            crate::db_migrate::verify_v130_schema(&conn)?;
+            crate::db_migrate::verify_v132_schema(&conn)?;
+            crate::db_control::verify_v133_schema(&conn)?;
+            crate::db_migrate::verify_v134_schema(&conn)?;
+            crate::db_migrate::verify_v135_schema(&conn)?;
+            crate::db_control::verify_v136_schema(&conn)?;
+            crate::db_migrate::verify_v137_schema(&conn)?;
+            crate::db_migrate::verify_v138_schema(&conn)?;
+            crate::db_migrate::verify_hibernations_v139_schema(&conn)?;
+            crate::db_migrate::verify_v140_schema(&conn)?;
+            crate::db_migrate::verify_v141_schema(&conn)?;
+            crate::db_model_proxy::verify_v142_schema(&conn)?;
+            crate::db_model_proxy::verify_v143_schema(&conn)?;
+            crate::db_migrate::verify_v144_schema(&conn)?;
+            crate::db_control::verify_pairing_allow_topics_schema(&conn)?;
+            crate::db_control::verify_control_idempotency_schema(&conn)?;
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         if let Some(guard) = migration_guard.take() {
@@ -3094,7 +3442,9 @@ impl Db {
         let db = Db {
             conn,
             schema_mismatch,
+            _live: LiveHandle::new(),
             _slot: None,
+            memory_uri: None,
         };
         // Full inits (fresh DB / migration) prune inline; the common fast-path
         // open skips this and relies on the once-per-process prune in `open()`.
@@ -3211,13 +3561,17 @@ impl Db {
         // Push the cap into SQL so a bounded inbox open never materializes +
         // sorts the whole (monotonically-growing) table — the Rust-side
         // `out.len() >= limit` break below stays as a belt-and-suspenders guard.
-        // `usize::MAX` (the unread feed) means "no cap": leave the SQL untouched.
+        // A limit SQLite cannot hold as an integer (`usize::MAX`, the unread
+        // feed, or any value above `i64::MAX`) means "no cap": leave the SQL
+        // untouched. Formatting it would make SQLite parse the literal as a
+        // REAL and fail the whole query with "datatype mismatch".
         let capped;
-        let sql = if limit == usize::MAX {
-            sql
-        } else {
-            capped = format!("{sql} LIMIT {limit}");
-            &capped
+        let sql = match i64::try_from(limit) {
+            Ok(limit) => {
+                capped = format!("{sql} LIMIT {limit}");
+                &capped
+            }
+            Err(_) => sql,
         };
         let mut stmt = self.conn.prepare(sql)?;
         let rows = stmt.query_map([], |r| {
@@ -3232,7 +3586,10 @@ impl Db {
             ))
         })?;
         let mut out = Vec::new();
-        for row in rows.filter_map(|r| r.ok()) {
+        // Propagate decode/step errors: silently skipping a bad row would
+        // return a short inbox with no indication anything was lost.
+        for row in rows {
+            let row = row?;
             if out.len() >= limit {
                 break;
             }
@@ -3276,7 +3633,9 @@ impl Db {
         let rows = stmt.query_map(rusqlite::params_from_iter(kinds.iter()), |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
         })?;
-        for row in rows.filter_map(|r| r.ok()) {
+        // Propagate decode/step errors rather than under-counting the badge.
+        for row in rows {
+            let row = row?;
             counts.insert(row.0, row.1 as usize);
         }
         Ok(counts)

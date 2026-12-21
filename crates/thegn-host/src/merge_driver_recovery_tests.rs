@@ -45,7 +45,12 @@ fn registered_config() -> MergeQueueConfig {
 
 fn ready_actions<A, F, R>(attempt: A, floor: F, runner: R) -> DriveActions<A, F, R>
 where
-    A: FnMut(&str, &thegn_core::remote::GitLoc, bool) -> anyhow::Result<AttemptOutcome>,
+    A: FnMut(
+        &str,
+        &thegn_core::remote::GitLoc,
+        bool,
+        &dyn Fn() -> bool,
+    ) -> anyhow::Result<AttemptOutcome>,
     F: FnMut(&str) -> crate::agent_run::AgentDispatch,
     R: FnMut(
         &str,
@@ -54,6 +59,7 @@ where
         &str,
         &Failure,
         Option<thegn_core::sandbox::SandboxSpec>,
+        &dyn Fn() -> bool,
     ) -> crate::agent_run::AgentRunVerdict,
 {
     DriveActions {
@@ -74,6 +80,7 @@ fn unused_agent_runner(
     _: &str,
     _: &Failure,
     _: Option<thegn_core::sandbox::SandboxSpec>,
+    _: &dyn Fn() -> bool,
 ) -> crate::agent_run::AgentRunVerdict {
     crate::agent_run::AgentRunVerdict::Exited(Some(1))
 }
@@ -143,7 +150,7 @@ fn recovered_folding_row_regates_the_current_tip() {
         vec![item.clone()],
         |_| {},
         ready_actions(
-            move |branch, _, _| {
+            move |branch, _, _, _: &dyn Fn() -> bool| {
                 assert_eq!(branch, "feature");
                 called.fetch_add(1, Ordering::Relaxed);
                 Ok(AttemptOutcome::Ready {
@@ -184,7 +191,7 @@ fn recovered_verifying_row_never_lands_without_an_attempt() {
         vec![item],
         |_| {},
         ready_actions(
-            move |_, _, _| {
+            move |_, _, _, _: &dyn Fn() -> bool| {
                 called.fetch_add(1, Ordering::Relaxed);
                 Ok(AttemptOutcome::Ready {
                     tip: CURRENT_TIP_B.into(),
@@ -216,7 +223,7 @@ fn expired_claim_recovery_advances_the_generation_and_fences_the_old_owner_write
         vec![item.clone()],
         |_| {},
         ready_actions(
-            |_, _, _| {
+            |_, _, _, _: &dyn Fn() -> bool| {
                 Ok(AttemptOutcome::Ready {
                     tip: CURRENT_TIP_B.into(),
                 })

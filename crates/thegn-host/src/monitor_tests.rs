@@ -787,6 +787,10 @@ fn pausing_is_visible_in_the_chrome() {
     ch(&mut ov, ' ');
     let text = render_text(&ov, 120, 40);
     assert!(text.contains("paused"), "no pause indicator: {text}");
+    assert!(
+        !text.contains("paused 0s"),
+        "pause indicator must not show a stale elapsed counter: {text}"
+    );
     assert!(text.contains("resume"), "footer still says pause: {text}");
 }
 
@@ -984,7 +988,7 @@ fn proc(pid: u32, ppid: Option<u32>, name: &str, cpu: f32, rss: u64) -> thegn_me
         pid,
         ppid,
         name: name.into(),
-        cpu_pct: cpu,
+        cpu_pct: Some(cpu),
         rss_bytes: rss,
         run_secs: 0,
         start_time: 100,
@@ -1034,6 +1038,61 @@ fn slash_opens_the_filter_and_esc_clears_it_without_closing() {
     ch(&mut ov, '/');
     assert_eq!(key(&mut ov, KeyCode::Escape), MonitorOutcome::Pending);
     assert!(!ov.filtering && ov.filter.is_empty());
+}
+
+/// The spec's Escape order is "clear a filter, … then close": an APPLIED
+/// filter (input mode left with Enter) is still active state, so Esc clears it
+/// first instead of closing the monitor and discarding it with the overlay.
+#[test]
+fn esc_clears_an_applied_filter_before_closing() {
+    let (mut ov, _m, _h) = open();
+    goto_procs(&mut ov);
+    ch(&mut ov, '/');
+    ch(&mut ov, 'z');
+    key(&mut ov, KeyCode::Enter);
+    assert!(!ov.filtering && ov.filter == "z");
+    assert_eq!(key(&mut ov, KeyCode::Escape), MonitorOutcome::Pending);
+    assert!(ov.filter.is_empty());
+    assert_eq!(key(&mut ov, KeyCode::Escape), MonitorOutcome::Close);
+
+    // On another tab the Processes filter is not on screen, so Esc closes.
+    let (mut ov, _m, _h) = open();
+    goto_procs(&mut ov);
+    ch(&mut ov, '/');
+    ch(&mut ov, 'z');
+    key(&mut ov, KeyCode::Enter);
+    key(&mut ov, KeyCode::Tab);
+    assert_ne!(ov.tab, MonitorTab::Procs);
+    assert_eq!(key(&mut ov, KeyCode::Escape), MonitorOutcome::Close);
+}
+
+#[test]
+fn esc_closes_after_applying_a_whitespace_only_filter() {
+    let (mut ov, _m, _h) = open();
+    goto_procs(&mut ov);
+    ch(&mut ov, '/');
+    ch(&mut ov, ' ');
+    key(&mut ov, KeyCode::Enter);
+    assert!(!ov.filtering && ov.filter == " ");
+    assert_eq!(key(&mut ov, KeyCode::Escape), MonitorOutcome::Close);
+}
+
+/// A zoomed board places a single panel; the footer must still name the
+/// `z unzoom` way back rather than dropping every board hint.
+#[test]
+fn zoomed_board_footer_names_unzoom() {
+    let (mut ov, _m, _h) = open();
+    assert!(
+        ov.placed_panels().len() > 1,
+        "the CPU fixture must place several panels for zoom to mean anything"
+    );
+    assert!(line_text(&ov.footer()).contains("z zoom"));
+    assert_eq!(ch(&mut ov, 'z'), MonitorOutcome::Pending);
+    assert!(ov.board.is_zoomed());
+    assert_eq!(ov.placed_panels().len(), 1);
+    let footer = line_text(&ov.footer());
+    assert!(footer.contains("z unzoom"), "footer: {footer}");
+    assert!(!footer.contains("f panel"), "footer: {footer}");
 }
 
 #[test]
@@ -2058,7 +2117,7 @@ fn passive_process_refresh_follows_identity_after_rank_changes() {
     ov.nav(20);
     ov.sync(&m, &h, screen);
     let identity = (ov.proc_rows[ov.sel].pid, ov.proc_rows[ov.sel].start_time);
-    m.procs.procs[20].cpu_pct = 1000.0;
+    m.procs.procs[20].cpu_pct = Some(1000.0);
     m.process_revision += 1; // emulate the sampler publication boundary
     ov.refresh(&m, &ctx_at(&h, screen));
     assert_eq!(ov.sel, 0);
@@ -2084,7 +2143,7 @@ fn process_refresh_does_not_yank_a_manually_scrolled_viewport() {
     let mut ov = open_tab(MonitorTab::Procs, &m, &h, screen);
     ov.wheel(15);
     let scroll = ov.scroll();
-    m.procs.procs[0].cpu_pct = -1.0;
+    m.procs.procs[0].cpu_pct = Some(-1.0);
     m.process_revision += 1; // emulate the sampler publication boundary
     ov.refresh(&m, &ctx_at(&h, screen));
     assert_eq!(ov.sel, 39);
@@ -2131,7 +2190,7 @@ fn reused_process_does_not_inherit_selection_or_signal_escalation() {
     let mut ov = open_tab(MonitorTab::Procs, &m, &h, screen);
     ov.last_termed = Some((1000, 100));
     m.procs.procs[0].start_time = 200;
-    m.procs.procs[0].cpu_pct = -1.0;
+    m.procs.procs[0].cpu_pct = Some(-1.0);
     m.process_revision += 1; // emulate the sampler publication boundary
     ov.refresh(&m, &ctx_at(&h, screen));
     assert_eq!(
@@ -2182,7 +2241,7 @@ fn paused_process_refresh_does_not_change_the_displayed_snapshot() {
     ov.paused = true;
     let before = ov.proc_rows.clone();
     m.procs.procs.reverse();
-    m.procs.procs[0].cpu_pct = 1000.0;
+    m.procs.procs[0].cpu_pct = Some(1000.0);
     m.process_revision += 1;
     m.fail_processes("sampler stopped while frozen");
     assert!(!ov.refresh(&m, &ctx_at(&h, screen)));
@@ -2196,7 +2255,7 @@ fn process_confirmation_keeps_its_identity_while_ranks_change() {
     let mut m = model_with_n_procs(3);
     let mut ov = open_tab(MonitorTab::Procs, &m, &h, screen);
     ov.begin_signal();
-    m.procs.procs[0].cpu_pct = -1.0;
+    m.procs.procs[0].cpu_pct = Some(-1.0);
     m.process_revision += 1; // emulate the sampler publication boundary
     ov.refresh(&m, &ctx_at(&h, screen));
     assert_eq!(ov.sel, 2);

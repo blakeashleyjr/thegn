@@ -283,9 +283,11 @@ impl SoundConfig {
 }
 
 fn validate_kind_name(field: &str, raw: &str) -> Option<String> {
+    // Exact match: routing compares kind names verbatim (`always_kinds`
+    // membership, `per_kind` lookup), so a padded name never takes effect.
     if NotificationKind::ALL
         .iter()
-        .any(|kind| kind.as_str() == raw.trim())
+        .any(|kind| kind.as_str() == raw)
     {
         return None;
     }
@@ -409,5 +411,27 @@ impl NotificationsOverlay {
         if let Some(value) = self.active_mode {
             base.active_mode = value;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn padded_kind_names_are_rejected_because_routing_matches_exactly() {
+        // `always_kinds` / `per_kind` are matched verbatim at routing time, so
+        // validation must not accept a name that would silently never match.
+        let sound = SoundConfig {
+            always_kinds: vec![" agent_done".into()],
+            per_kind: BTreeMap::from([("agent_failed ".into(), "bell".into())]),
+            ..SoundConfig::default()
+        };
+        let errors = sound.validate();
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert!(errors[0].contains("always_kinds"), "{errors:?}");
+        assert!(errors[0].contains("did you mean agent_done"), "{errors:?}");
+        assert!(errors[1].contains("per_kind"), "{errors:?}");
+        assert!(SoundConfig::default().validate().is_empty());
     }
 }

@@ -13,6 +13,18 @@ use crate::handlers::worktree_delete::DeleteCtx;
 use crate::hydrate::RefreshKind;
 use crate::run::{SidebarState, now_secs};
 
+fn folder_id_is_pending(folder_id: i64) -> bool {
+    folder_id < 0
+}
+
+fn warn_folder_delete_open_error(error: &anyhow::Error) {
+    tracing::warn!(
+        target: "thegn::sidebar",
+        error = %error,
+        "folder delete not persisted: DB unavailable"
+    );
+}
+
 /// Rename folder `folder_id` to `name`, optimistically.
 pub(crate) fn rename_folder(
     session: &crate::session::Session,
@@ -26,6 +38,18 @@ pub(crate) fn rename_folder(
     let name = name.trim();
     if name.is_empty() {
         return "Folder name is empty".into();
+    }
+    // Folder names are unique per workspace (case-insensitive, trimmed —
+    // `ensure_folder`'s rule). A rename onto a sibling's name would make
+    // filing-by-name land in whichever twin the DB lists first.
+    if let Some(repo_path) = model
+        .sidebar_db_folders
+        .iter()
+        .find(|f| f.folder_id == folder_id)
+        .map(|f| f.repo_path.as_str())
+        && folder_name_taken(&model.sidebar_db_folders, repo_path, name, Some(folder_id))
+    {
+        return format!("A folder named \"{name}\" already exists");
     }
     if let Some(f) = model
         .sidebar_db_folders
@@ -46,12 +70,30 @@ pub(crate) fn rename_folder(
         // explanation — log why.
         match thegn_core::db::Db::open() {
             Ok(db) => {
-                if let Err(e) = db.rename_folder(folder_id, &name) {
-                    tracing::warn!(target: "thegn::sidebar", error = %e, "folder rename not persisted");
+                match db.rename_folder_if_available(folder_id, &name) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        tracing::warn!(target: "thegn::sidebar", "folder rename no longer available; another folder claimed the name");
+                        report_folder_persisted(
+                            &refresh_tx,
+                            format!("Folder name \"{name}\" is no longer available"),
+                        );
+                    }
+                    Err(e) => {
+                        tracing::warn!(target: "thegn::sidebar", error = %e, "folder rename not persisted");
+                        report_folder_persisted(
+                            &refresh_tx,
+                            format!("Could not rename folder to \"{name}\""),
+                        );
+                    }
                 }
             }
             Err(e) => {
                 tracing::warn!(target: "thegn::sidebar", error = %e, "folder rename not persisted: DB unavailable");
+                report_folder_persisted(
+                    &refresh_tx,
+                    format!("Could not rename folder to \"{name}\""),
+                );
             }
         }
         if refresh_tx.send(RefreshKind::Model).is_ok() {
@@ -59,6 +101,22 @@ pub(crate) fn rename_folder(
         }
     });
     "Folder renamed".into()
+}
+
+/// Whether a folder in `repo_path` other than `except` already uses `name`
+/// under `ensure_folder`'s case-insensitive, trimmed matching rule.
+fn folder_name_taken(
+    folders: &[thegn_core::models::FolderRow],
+    repo_path: &str,
+    name: &str,
+    except: Option<i64>,
+) -> bool {
+    let name = name.trim();
+    folders.iter().any(|f| {
+        Some(f.folder_id) != except
+            && f.repo_path == repo_path
+            && f.name.trim().eq_ignore_ascii_case(name)
+    })
 }
 
 /// Create an empty folder named `name` in `repo_path`'s workspace,
@@ -77,39 +135,36 @@ pub(crate) fn create_empty_folder(
     if name.is_empty() {
         return "Folder name is empty".into();
     }
-    let exists = model
+    if folder_name_taken(&model.sidebar_db_folders, repo_path, name, None) {
+        return format!("A folder named \"{name}\" already exists");
+    }
+    let sentinel = model
         .sidebar_db_folders
         .iter()
-        .any(|f| f.repo_path == repo_path && f.name.trim().eq_ignore_ascii_case(name));
-    if !exists {
-        let sentinel = model
-            .sidebar_db_folders
-            .iter()
-            .map(|f| f.folder_id)
-            .min()
-            .unwrap_or(0)
-            .min(0)
-            - 1;
-        let position = model
-            .sidebar_db_folders
-            .iter()
-            .filter(|f| f.repo_path == repo_path)
-            .map(|f| f.position)
-            .max()
-            .unwrap_or(-1)
-            + 1;
-        model
-            .sidebar_db_folders
-            .push(thegn_core::models::FolderRow {
-                folder_id: sentinel,
-                repo_path: repo_path.to_string(),
-                name: name.to_string(),
-                position,
-                created_at: now_secs(),
-            });
-        sb.optimistic_db_edit_at = Some(std::time::Instant::now());
-        sb.rebuild(model, session);
-    }
+        .map(|f| f.folder_id)
+        .min()
+        .unwrap_or(0)
+        .min(0)
+        - 1;
+    let position = model
+        .sidebar_db_folders
+        .iter()
+        .filter(|f| f.repo_path == repo_path)
+        .map(|f| f.position)
+        .max()
+        .unwrap_or(-1)
+        + 1;
+    model
+        .sidebar_db_folders
+        .push(thegn_core::models::FolderRow {
+            folder_id: sentinel,
+            repo_path: repo_path.to_string(),
+            name: name.to_string(),
+            position,
+            created_at: now_secs(),
+        });
+    sb.optimistic_db_edit_at = Some(std::time::Instant::now());
+    sb.rebuild(model, session);
 
     let repo_path = repo_path.to_string();
     let name_owned = name.to_string();
@@ -130,21 +185,63 @@ pub(crate) fn create_empty_folder(
                         &repo_path,
                         known_kind.as_deref(),
                     );
-                if let Err(e) =
-                    db.ensure_folder(&repo_path, &name_owned, &workspace_name, workspace_kind)
-                {
-                    tracing::warn!(target: "thegn::sidebar", error = %e, "folder create not persisted");
+                match db.ensure_folder_with_outcome(
+                    &repo_path,
+                    &name_owned,
+                    &workspace_name,
+                    workspace_kind,
+                ) {
+                    Ok((_, true)) => {
+                        report_folder_persisted(
+                            &refresh_tx,
+                            format!("Created folder \"{name_owned}\""),
+                        );
+                    }
+                    Ok((_, false)) => {
+                        report_folder_persisted(
+                            &refresh_tx,
+                            format!("Folder \"{name_owned}\" already exists"),
+                        );
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            target: "thegn::sidebar",
+                            error = %e,
+                            "folder create not persisted"
+                        );
+                        report_folder_persisted(
+                            &refresh_tx,
+                            format!("Could not create folder \"{name_owned}\""),
+                        );
+                    }
                 }
             }
             Err(e) => {
-                tracing::warn!(target: "thegn::sidebar", error = %e, "folder create not persisted: DB unavailable");
+                tracing::warn!(
+                    target: "thegn::sidebar",
+                    error = %e,
+                    "folder create not persisted: DB unavailable"
+                );
+                report_folder_persisted(
+                    &refresh_tx,
+                    format!("Could not create folder \"{name_owned}\""),
+                );
             }
         }
         if refresh_tx.send(RefreshKind::Model).is_ok() {
             let _ = waker.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
         }
     });
-    format!("Created folder \"{name}\"")
+    format!("Creating folder \"{name}\"…")
+}
+
+fn report_folder_persisted(refresh_tx: &UnboundedSender<RefreshKind>, message: String) {
+    if let Err(error) = refresh_tx.send(RefreshKind::Toast {
+        message,
+        priority: thegn_core::notification::Priority::Info,
+    }) {
+        tracing::debug!(target: "thegn::sidebar", error = %error, "folder outcome toast receiver is gone");
+    }
 }
 
 /// Delete the folder in `arg` (a stringified folder id): its filed worktrees
@@ -156,11 +253,14 @@ pub(crate) fn delete_folder(
     model: &mut FrameModel,
     arg: &str,
     refresh_tx: &UnboundedSender<RefreshKind>,
-    waker: &termwiz::terminal::TerminalWaker,
+    waker: Option<&termwiz::terminal::TerminalWaker>,
 ) -> String {
     let Ok(folder_id) = arg.parse::<i64>() else {
         return "Bad folder id".into();
     };
+    if folder_id_is_pending(folder_id) {
+        return "Folder is still being created; try deleting it again shortly".into();
+    }
     // Optimistic: unfile members, drop the folder row, forget its view keys.
     for w in model
         .sidebar_db_worktrees
@@ -192,37 +292,43 @@ pub(crate) fn delete_folder(
     sb.rebuild(model, session);
 
     let refresh_tx = refresh_tx.clone();
-    let waker = waker.clone();
+    let waker = waker.cloned();
+    let dispatch = tracing::dispatcher::get_default(|dispatch| dispatch.clone());
     tokio::task::spawn_blocking(move || {
-        if let Ok(db) = thegn_core::db::Db::open() {
-            // best-effort beyond the warn: a silent failure means the folder
-            // visibly REAPPEARS on the deferred refresh after the toast said
-            // it was deleted — log why. The view-key deletes stay silent
-            // (cache-only cosmetics).
-            if let Err(e) = db.del_folder(folder_id) {
-                tracing::warn!(target: "thegn::sidebar", error = %e, "folder delete not persisted");
+        tracing::dispatcher::with_default(&dispatch, || {
+        // best-effort beyond the warn: a silent failure means the folder
+        // visibly REAPPEARS on the deferred refresh after the toast said
+        // it was deleted — log why. The view-key deletes stay silent
+        // (cache-only cosmetics).
+        match thegn_core::db::Db::open() {
+            Ok(db) => {
+                if let Err(e) = db.del_folder(folder_id) {
+                    tracing::warn!(target: "thegn::sidebar", error = %e, "folder delete not persisted");
+                }
             }
-            if let Some(key) = &key {
-                // Exact-key deletes — NOT a LIKE prefix. The key is
-                // `{slug}/folder:{id}` with no trailing delimiter, so
-                // `folder:1` is a strict prefix of `folder:10`/`:12`/…; a
-                // prefix delete would wipe those sibling folders' persisted
-                // collapse/pin state. toggle_collapse/toggle_pin unpersist
-                // these same keys exactly, so match that.
-                // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
-                let _ = db.del_ui_state(
-                    crate::handlers::sidebar_persist::SIDEBAR_SCOPE,
-                    &format!("collapse:{key}"),
-                );
-                let _ = db.del_ui_state(
-                    crate::handlers::sidebar_persist::SIDEBAR_SCOPE,
-                    &format!("pin:{key}"),
-                ); // best-effort: cache write: pin state unpersist; toggle_pin does the same
+            Err(e) => {
+                warn_folder_delete_open_error(&e);
             }
         }
-        if refresh_tx.send(RefreshKind::Model).is_ok() {
+        if let Some(key) = &key {
+            // Exact-key deletes — NOT a prefix delete. The key is
+            // `{slug}/folder:{id}` with no trailing delimiter, so
+            // `folder:1` is a strict prefix of `folder:10`/`:12`/…; a
+            // prefix delete would wipe those sibling folders' persisted
+            // collapse/pin state. toggle_collapse/toggle_pin unpersist
+            // these same keys exactly, so match that. These are client
+            // preferences: they go whether or not the workspace state opened.
+            crate::client_prefs::update(|prefs| {
+                prefs.sidebar.clear_key(&format!("collapse:{key}"));
+                prefs.sidebar.clear_key(&format!("pin:{key}"));
+            });
+        }
+        if refresh_tx.send(RefreshKind::Model).is_ok()
+            && let Some(waker) = &waker
+        {
             let _ = waker.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
         }
+        });
     });
     if name.is_empty() {
         "Folder deleted (worktrees kept)".into()
@@ -282,4 +388,192 @@ pub(crate) fn close_terminal(
     } else {
         format!("No terminal named \"{name}\"")
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{delete_folder, folder_id_is_pending};
+
+    #[test]
+    fn optimistic_folder_ids_are_not_deletable_yet() {
+        assert!(folder_id_is_pending(-1));
+        assert!(folder_id_is_pending(-2));
+        assert!(!folder_id_is_pending(1));
+        assert!(!folder_id_is_pending(0));
+    }
+
+    #[test]
+    fn deleting_pending_folder_keeps_folder_and_memberships_in_model() {
+        let session = crate::session::Session::default();
+        let mut sidebar = crate::handlers::sidebar_persist::SidebarState::default();
+        let mut model = crate::chrome::FrameModel::default();
+        model.sidebar_db_folders.push(thegn_core::models::FolderRow {
+            folder_id: -1,
+            repo_path: "/repo".into(),
+            name: "New folder".into(),
+            position: 0,
+            created_at: 1,
+        });
+        model.sidebar_db_worktrees.push(crate::sidebar::DbWorktree {
+            slug: "repo".into(),
+            branch: "feature".into(),
+            folder_gone: false,
+            repo_path: "/repo".into(),
+            tab_name: "repo/feature".into(),
+            path: "/repo/feature".into(),
+            folder_id: Some(-1),
+            sandbox_backend: None,
+            env_name: None,
+            sandbox_profile: None,
+            env_degraded: false,
+            external: false,
+        });
+        let (refresh_tx, mut refresh_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let message = delete_folder(
+            &session,
+            &mut sidebar,
+            &mut model,
+            "-1",
+            &refresh_tx,
+            None,
+        );
+
+        assert!(message.contains("try deleting it again shortly"));
+        assert_eq!(model.sidebar_db_folders.len(), 1);
+        assert_eq!(model.sidebar_db_folders[0].folder_id, -1);
+        assert_eq!(model.sidebar_db_worktrees[0].folder_id, Some(-1));
+        assert!(refresh_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn deferred_folder_delete_db_open_failure_is_logged() {
+        use std::io::{self, Write};
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone)]
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+
+        impl Write for Capture {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
+            type Writer = Self;
+
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        let blocked_state = tempfile::tempdir().unwrap();
+        let state_file = blocked_state.path().join("state-is-a-file");
+        std::fs::write(&state_file, b"cannot create state directory beneath this file").unwrap();
+        let _env = crate::testenv::EnvVarGuard::set(&[(
+            "XDG_STATE_HOME",
+            state_file.to_str().unwrap(),
+        )]);
+        let capture = Capture(Arc::new(Mutex::new(Vec::new())));
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .without_time()
+            .with_ansi(false)
+            .with_writer(capture.clone())
+            .finish();
+        let session = crate::session::Session::default();
+        let mut sidebar = crate::handlers::sidebar_persist::SidebarState::default();
+        let mut model = crate::chrome::FrameModel::default();
+        model.sidebar_db_folders.push(thegn_core::models::FolderRow {
+            folder_id: 1,
+            repo_path: "/repo".into(),
+            name: "folder".into(),
+            position: 0,
+            created_at: 1,
+        });
+        let (refresh_tx, mut refresh_rx) = tokio::sync::mpsc::unbounded_channel();
+        tracing::subscriber::with_default(subscriber, || {
+            delete_folder(&session, &mut sidebar, &mut model, "1", &refresh_tx, None)
+        });
+        assert!(refresh_rx.recv().await.is_some());
+
+        let log = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        assert!(log.contains("folder delete not persisted: DB unavailable"));
+        assert!(log.contains("state-is-a-file"));
+    }
+}
+
+#[cfg(test)]
+mod folder_name_tests {
+    use super::*;
+    use thegn_core::models::FolderRow;
+
+    fn folder(id: i64, repo: &str, name: &str) -> FolderRow {
+        FolderRow {
+            folder_id: id,
+            repo_path: repo.into(),
+            name: name.into(),
+            position: id,
+            created_at: 0,
+        }
+    }
+
+    #[test]
+    fn rename_onto_a_sibling_folder_name_is_refused() {
+        if !crate::platform::sound_process::test_support::UNIX {
+            return;
+        }
+        let (waker, _fixture) = crate::platform::sound_process::test_support::test_waker();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut model = FrameModel {
+            sidebar_db_folders: vec![folder(1, "/repo", "Ready"), folder(2, "/repo", "Done")],
+            ..FrameModel::default()
+        };
+        let mut sb = SidebarState::default();
+        let session = crate::session::Session::default();
+
+        let status = rename_folder(&session, &mut sb, &mut model, 2, " ready ", &tx, &waker);
+
+        assert_eq!(status, "A folder named \"ready\" already exists");
+        assert_eq!(model.sidebar_db_folders[1].name, "Done");
+        assert!(sb.optimistic_db_edit_at.is_none(), "no optimistic edit");
+    }
+
+    #[test]
+    fn creating_an_existing_folder_does_not_claim_it_was_created() {
+        if !crate::platform::sound_process::test_support::UNIX {
+            return;
+        }
+        let (waker, _fixture) = crate::platform::sound_process::test_support::test_waker();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut model = FrameModel {
+            sidebar_db_folders: vec![folder(1, "/repo", "Ready")],
+            ..FrameModel::default()
+        };
+        let mut sb = SidebarState::default();
+        let session = crate::session::Session::default();
+
+        let status =
+            create_empty_folder(&session, &mut sb, &mut model, "/repo", "READY", &tx, &waker);
+
+        assert_eq!(status, "A folder named \"READY\" already exists");
+        assert_eq!(model.sidebar_db_folders.len(), 1);
+    }
+
+    #[test]
+    fn folder_name_taken_ignores_self_and_other_workspaces() {
+        let folders = vec![folder(1, "/repo", "Ready"), folder(2, "/other", "Done")];
+        // Re-casing a folder's own name is not a collision.
+        assert!(!folder_name_taken(&folders, "/repo", "READY", Some(1)));
+        assert!(folder_name_taken(&folders, "/repo", " ready", Some(2)));
+        assert!(folder_name_taken(&folders, "/repo", "Ready", None));
+        // Same name in a different workspace is fine.
+        assert!(!folder_name_taken(&folders, "/repo", "Done", None));
+    }
 }

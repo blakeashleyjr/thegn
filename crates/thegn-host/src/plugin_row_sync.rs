@@ -29,7 +29,9 @@ pub(crate) fn row_store_keys<'a>(path: &'a str, branch: Option<&'a str>) -> [Opt
 
 /// Resolve every worktree row's plugin values, write them onto
 /// `row.plugin_fields` (clearing stale values on rows with none), and return
-/// the path-keyed map stored as `SidebarStatus::plugin_fields`.
+/// the path-keyed map stored as `SidebarStatus::plugin_fields`. Branch keys
+/// come only from the current scan; absent branches (including detached HEADs)
+/// resolve path-keyed values only.
 ///
 /// A value whose `(plugin, field)` has no declared slot is skipped. Rows with
 /// no worktree path receive nothing. Value order follows the snapshot's
@@ -38,18 +40,15 @@ pub(crate) fn project_plugin_fields(
     rows: &mut [SidebarRow],
     snapshot: &RowFieldSnapshot,
     slots: &FieldSlots,
+    live_branches: &BTreeMap<String, String>,
 ) -> BTreeMap<String, Vec<PluginFieldValue>> {
     let mut projected = BTreeMap::new();
     for row in rows.iter().filter(|row| row.kind.is_worktree()) {
         let Some(path) = row.worktree_path.as_deref() else {
             continue;
         };
-        let branch = row
-            .branch
-            .as_deref()
-            .filter(|branch| !branch.is_empty())
-            .unwrap_or(&row.label);
-        let keys = row_store_keys(path, Some(branch));
+        let branch = live_branches.get(path).map(String::as_str);
+        let keys = row_store_keys(path, branch);
         let mut values = Vec::new();
         for ((plugin, field), worktrees) in snapshot {
             let Some(value) = keys.iter().flatten().find_map(|key| worktrees.get(*key)) else {
@@ -131,7 +130,7 @@ mod tests {
         let mut rows = vec![row(Some("/wt/a"), "feat/a")];
         let snap = snapshot(&[("ci", "status", "/wt/a", "passing")]);
         let slots = slots(&[("ci", "status", RowFieldSlot::Badge)]);
-        let projected = project_plugin_fields(&mut rows, &snap, &slots);
+        let projected = project_plugin_fields(&mut rows, &snap, &slots, &BTreeMap::new());
         assert_eq!(
             projected.keys().map(String::as_str).collect::<Vec<_>>(),
             vec!["/wt/a"]
@@ -154,7 +153,7 @@ mod tests {
         let snap = snapshot(&[("ci", "status", "/wt/a", supplied_text)]);
         let slots = slots(&[("ci", "status", RowFieldSlot::Detail)]);
 
-        let projected = project_plugin_fields(&mut rows, &snap, &slots);
+        let projected = project_plugin_fields(&mut rows, &snap, &slots, &BTreeMap::new());
 
         assert_eq!(texts(&projected["/wt/a"]), [supplied_text]);
         assert_eq!(texts(&rows[0].plugin_fields), [supplied_text]);
@@ -168,7 +167,7 @@ mod tests {
         let snap = snapshot(&[("ci", "status", "/wt/pipeline", "passing")]);
         let slots = slots(&[("ci", "status", RowFieldSlot::Badge)]);
 
-        let projected = project_plugin_fields(&mut rows, &snap, &slots);
+        let projected = project_plugin_fields(&mut rows, &snap, &slots, &BTreeMap::new());
 
         assert_eq!(texts(&rows[0].plugin_fields), ["passing"]);
         assert_eq!(texts(&projected["/wt/pipeline"]), ["passing"]);
@@ -182,7 +181,7 @@ mod tests {
             ("rogue", "field", "/wt/a", "nope"),
         ]);
         let slots = slots(&[("ci", "status", RowFieldSlot::Detail)]);
-        let projected = project_plugin_fields(&mut rows, &snap, &slots);
+        let projected = project_plugin_fields(&mut rows, &snap, &slots, &BTreeMap::new());
         assert_eq!(texts(&projected["/wt/a"]), vec!["passing"]);
         assert_eq!(texts(&rows[0].plugin_fields), vec!["passing"]);
     }
@@ -195,9 +194,59 @@ mod tests {
         let mut rows = vec![row(Some("/wt/a"), "feat/a")];
         let snap = snapshot(&[("ci", "status", "feat/a", "passing")]);
         let slots = slots(&[("ci", "status", RowFieldSlot::Detail)]);
-        let projected = project_plugin_fields(&mut rows, &snap, &slots);
+        let mut branches = BTreeMap::new();
+        branches.insert("/wt/a".to_string(), "feat/a".to_string());
+        let projected = project_plugin_fields(&mut rows, &snap, &slots, &branches);
         assert!(!projected.contains_key("feat/a"));
         assert_eq!(texts(&projected["/wt/a"]), vec!["passing"]);
+    }
+
+    #[test]
+    fn detached_row_does_not_use_its_tab_label_as_a_branch_key() {
+        let mut detached = row(Some("/wt/detached"), "feat/a");
+        detached.label = "feat/a".to_string();
+        detached.branch = None;
+        let live = row(Some("/wt/live"), "stale/live");
+        let mut rows = vec![detached, live];
+        let snap = snapshot(&[("ci", "status", "feat/a", "passing")]);
+        let slots = slots(&[("ci", "status", RowFieldSlot::Badge)]);
+        let branches = BTreeMap::from([("/wt/live".to_string(), "feat/a".to_string())]);
+
+        let projected = project_plugin_fields(&mut rows, &snap, &slots, &branches);
+
+        assert!(rows[0].plugin_fields.is_empty());
+        assert_eq!(texts(&rows[1].plugin_fields), ["passing"]);
+        assert_eq!(texts(&projected["/wt/live"]), ["passing"]);
+        assert!(!projected.contains_key("/wt/detached"));
+    }
+
+    #[test]
+    fn only_git_observed_branches_resolve_branch_values_and_detached_paths_still_resolve() {
+        let detached = row(Some("/wt/detached"), "feat/a");
+        let unavailable = row(Some("/wt/unavailable"), "feat/a");
+        let mut rows = vec![detached, unavailable];
+        let snap = snapshot(&[
+            ("ci", "status", "HEAD", "detached-branch"),
+            ("ci", "status", "feat/a", "stale-fallback"),
+            ("ci", "status", "/wt/detached", "path-value"),
+        ]);
+        let slots = slots(&[("ci", "status", RowFieldSlot::Badge)]);
+        // `branches` is the display map and can contain a detached marker or
+        // registry fallback. Neither is copied into this Git-only input.
+        let display_branches = BTreeMap::from([
+            ("/wt/detached".to_string(), "HEAD".to_string()),
+            ("/wt/unavailable".to_string(), "feat/a".to_string()),
+        ]);
+        let observed_branches = BTreeMap::new();
+        assert_eq!(display_branches["/wt/detached"], "HEAD");
+        assert_eq!(display_branches["/wt/unavailable"], "feat/a");
+
+        let projected = project_plugin_fields(&mut rows, &snap, &slots, &observed_branches);
+
+        assert_eq!(texts(&rows[0].plugin_fields), ["path-value"]);
+        assert!(rows[1].plugin_fields.is_empty());
+        assert_eq!(texts(&projected["/wt/detached"]), ["path-value"]);
+        assert!(!projected.contains_key("/wt/unavailable"));
     }
 
     #[test]
@@ -218,7 +267,9 @@ mod tests {
             ("ci", "status", "/wt/a", "by-path"),
         ]);
         let slots = slots(&[("ci", "status", RowFieldSlot::Detail)]);
-        let projected = project_plugin_fields(&mut rows, &snap, &slots);
+        let mut branches = BTreeMap::new();
+        branches.insert("/wt/a".to_string(), "feat/a".to_string());
+        let projected = project_plugin_fields(&mut rows, &snap, &slots, &branches);
         assert_eq!(texts(&projected["/wt/a"]), vec!["by-path"]);
     }
 
@@ -234,7 +285,7 @@ mod tests {
         }];
         let snap = snapshot(&[("ci", "status", "feat/a", "passing")]);
         let slots = slots(&[("ci", "status", RowFieldSlot::Detail)]);
-        let projected = project_plugin_fields(&mut rows, &snap, &slots);
+        let projected = project_plugin_fields(&mut rows, &snap, &slots, &BTreeMap::new());
         assert!(projected.is_empty());
         assert!(rows[0].plugin_fields.is_empty());
     }
@@ -246,7 +297,7 @@ mod tests {
         let mut rows = vec![workspace];
         let snap = snapshot(&[("ci", "status", "/wt/a", "passing")]);
         let slots = slots(&[("ci", "status", RowFieldSlot::Detail)]);
-        assert!(project_plugin_fields(&mut rows, &snap, &slots).is_empty());
+        assert!(project_plugin_fields(&mut rows, &snap, &slots, &BTreeMap::new()).is_empty());
     }
 
     #[test]
@@ -254,9 +305,14 @@ mod tests {
         let mut rows = vec![row(Some("/wt/a"), "feat/a")];
         let slots = slots(&[("ci", "status", RowFieldSlot::Detail)]);
         let snap = snapshot(&[("ci", "status", "/wt/a", "passing")]);
-        project_plugin_fields(&mut rows, &snap, &slots);
+        project_plugin_fields(&mut rows, &snap, &slots, &BTreeMap::new());
         assert_eq!(rows[0].plugin_fields.len(), 1);
-        let projected = project_plugin_fields(&mut rows, &RowFieldSnapshot::new(), &slots);
+        let projected = project_plugin_fields(
+            &mut rows,
+            &RowFieldSnapshot::new(),
+            &slots,
+            &BTreeMap::new(),
+        );
         assert!(projected.is_empty());
         assert!(rows[0].plugin_fields.is_empty());
     }
@@ -275,8 +331,11 @@ mod tests {
             ("alpha", "a", RowFieldSlot::Badge),
             ("alpha", "b", RowFieldSlot::Detail),
         ]);
-        let first = project_plugin_fields(&mut rows, &snap, &slots);
-        let second = project_plugin_fields(&mut rows, &snap, &slots);
+        let mut branches = BTreeMap::new();
+        branches.insert("/wt/a".to_string(), "feat/a".to_string());
+        branches.insert("/wt/b".to_string(), "feat/b".to_string());
+        let first = project_plugin_fields(&mut rows, &snap, &slots, &branches);
+        let second = project_plugin_fields(&mut rows, &snap, &slots, &branches);
         assert_eq!(first, second);
         assert_eq!(texts(&first["/wt/a"]), vec!["aa", "ab", "z"]);
         assert_eq!(texts(&first["/wt/b"]), vec!["ba"]);

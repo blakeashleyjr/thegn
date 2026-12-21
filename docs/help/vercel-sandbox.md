@@ -93,8 +93,13 @@ stops a billing sandbox so compute drops to zero, then deletes the sandbox and
 its snapshots after a seven-day grace period. Cleanup happens on an eligible
 background pass while a thegn client is active; the reaper does not resume
 sandboxes. A recorded sandbox whose owner is proven gone can be deleted before
-the ceiling. Unknown provider age prevents deletion. Pull work back before
-deletion:
+the ceiling. Unknown provider age prevents deletion.
+
+If configured Vercel environments share credentials and lifetime settings but
+use different team or project scopes, the automatic reaper pauses and warns.
+The lifetime ceiling is unenforced until the scopes are made unambiguous.
+
+Pull work back before deletion:
 
 ```sh
 thegn env pull
@@ -116,6 +121,9 @@ lifetime ceiling both run before terminal resume.
   fails because Vercel has expired its snapshot, thegn leaves the sandbox in
   place at that time; the background reaper can still delete it under its own
   rules.
+- If `createdAt` is absent or nonpositive, the sandbox age is unknown. Terminal
+  resume is allowed, and the lifetime reaper skips enforcement because it
+  cannot establish the sandbox's age.
 - Stopping a session that is already stopped counts as success.
 
 This fetches the bundle into `refs/thegn/pull/<worktree>`; only the lane's own
@@ -136,8 +144,11 @@ branch fast-forwards. See [[sandboxing]].
 - **Exec keep-alive.** While a command runs, the exec checks the session once
   at the start and then every 5 minutes (`EXTEND_CHECK_SECS`) and extends it
   when it is due, so a long command is not cut off by the 30 minute session
-  timeout. The lifetime ceiling still bounds it. A failed check is logged at
-  debug level and never fails the exec.
+  timeout. The lifetime ceiling still bounds it. A failed or timed-out check
+  is logged at debug level and does not fail the exec. If the extend reports
+  the session gone (HTTP 404 or 410), the exec ends with that error, because
+  the command can no longer finish. Other 4xx extend responses stop extending
+  and produce one warning.
 - **Live sentinels.** `test/vercel-live.sh` step `3s` checks that the
   `fleet list --json` response shapes parse, and `7s` does the same for
   `fleet cost --json`. Step `4b` checks the exec exit code. Both sentinels
@@ -193,12 +204,18 @@ there).
   actions. Never in capture mode, the reaper, provisioning, doctor, fleet or
   any read.
 - Before the first byte is written, the sandbox egress policy is narrowed to
-  the model hosts plus the env's own `[sandbox.network]` allow domains (plus
-  `registry.npmjs.org` when agents are installed). If the policy cannot be
-  applied, nothing is uploaded. An allow-all policy is replaced in upload mode.
+  the model hosts plus `[env.<name>.sandbox] network_allow` domains, falling
+  back to `[sandbox] network_allow` (plus
+  `registry.npmjs.org` when agents are installed). Allow entries are read in
+  the [[sandbox-network]] host-pattern grammar (`x.com` is the apex and its
+  subdomains, `=x.com` that host only); `*` and entries with a port suffix are
+  left out. An explicit block covered by a widened allow cannot be represented
+  by Vercel and prevents upload. If the policy cannot be applied, nothing is
+  uploaded. An allow-all policy is replaced in upload mode.
 - The env is resolved from the sandbox's owner worktree and its bound env; if
   that fails and exactly one vercel env exists, that one is used; otherwise
-  upload is skipped with one warning (mode `none` behaviour).
+  `vercel-exec` refuses to open the session and names the configured Vercel
+  envs, so bind the worktree with `thegn env set <name> --worktree <path>`.
 
 ## Network egress
 
@@ -230,7 +247,9 @@ cannot. Changes take effect on the next create or resume.
 
 ### Egress policy
 
-The model-login narrowing below is a separate, tighter step. An allow list from `[sandbox.network]` is sent to Vercel as a custom policy;
+The model-login narrowing below is a separate, tighter step. An allow list from
+`[env.<name>.sandbox] network_allow`, falling back to `[sandbox] network_allow`,
+is sent to Vercel as a custom policy;
 `*` means allow everything. An egress change is applied to the sandbox and to
 its running or starting session, and a failed session update is an error.
 
@@ -286,8 +305,9 @@ unless the owner overrides.
   `vercel.app` is never a default: any Vercel user can deploy there. A refusal
   degrades to the stream mode and never breaks the lane.
 - **OIDC has no refresh.** thegn reads the token's `exp` locally without
-  verifying it. `thegn doctor` shows "OIDC, expires in Xh". With under 5
-  minutes left, requests are refused: use a Vercel access token instead.
+  verifying it. `thegn doctor` shows the remaining time; under one minute is
+  shown as "OIDC, expires in under 1m". With under 5 minutes left, requests
+  are refused: use a Vercel access token instead.
 - **429.** A `Retry-After` of 20 s or less is honoured on retried operations;
   longer waits are refused with "rate limited by Vercel; retry after Ns".
   Create and run-wait are never retried after a 429.
@@ -318,6 +338,11 @@ work before `--apply`.
 When a terminal session ends, thegn writes a marker under
 `$XDG_STATE_HOME/thegn/vercel/unpulled/<name>`. The Environments panel row and `thegn doctor` (a count) show it. Press `p` on the row (or run
 `thegn env pull <worktree>`) to pull; a successful pull clears the marker.
+Confirmed sandbox deletion through `thegn env down`, `thegn wt rm`, or
+`thegn env reap --provider vercel --apply` also clears it.
+
+Only regular files with valid sandbox names count as markers; directories and
+symlinks in that directory are ignored.
 `p` is an explicit key, so it may resume the sandbox. There is no background
 resume and no timer.
 

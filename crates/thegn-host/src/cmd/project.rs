@@ -8,7 +8,7 @@
 //! `project_id`, provider-side issue-tracker data). `thegn program` groups repos.
 //! See [`thegn_core::project`] for the pure feature-branch/plan logic.
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use std::path::PathBuf;
 use thegn_core::config::Config;
 use thegn_core::db::Db;
@@ -90,12 +90,16 @@ pub fn run(_cfg: &Config, action: Action) -> Result<()> {
             }
         }
         Action::Assign { repo, project } => {
-            let root = repo_root_arg(repo);
-            let root_s = root.to_string_lossy().to_string();
             if project.eq_ignore_ascii_case("none") || project == "-" {
+                // Unassigning stays lenient: a repo deleted since it was
+                // assigned is still unassignable by the path it was stored as.
+                let root = unassign_root_arg(repo)?;
+                let root_s = root.to_string_lossy().to_string();
                 db.assign_workspace_project(&root_s, None)?;
                 outln!("unassigned {} from its program", root.display());
             } else {
+                let root = repo_root_arg(repo)?;
+                let root_s = root.to_string_lossy().to_string();
                 let p = find_project(&db, &project)?;
                 // Ensure a workspaces row exists (a repo not yet opened as a
                 // workspace has none, so the assignment would hit 0 rows).
@@ -118,9 +122,83 @@ fn find_project(db: &Db, name: &str) -> Result<i64> {
         })
 }
 
-fn repo_root_arg(path: Option<String>) -> PathBuf {
-    let start = path
-        .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-    repo::main_worktree(&start).unwrap_or(start)
+/// The main checkout of the repo at `path` (default: the current directory).
+/// A path that is not inside a git repository is refused: storing it would
+/// create a bogus `repo` workspace row (possibly a relative or missing path).
+fn repo_root_arg(path: Option<String>) -> Result<PathBuf> {
+    let start = repo_start_arg(path)?;
+    repo::main_worktree(&start).ok_or_else(|| {
+        anyhow::anyhow!(
+            "{} is not inside a git repository; nothing was assigned",
+            start.display()
+        )
+    })
+}
+
+fn unassign_root_arg(path: Option<String>) -> Result<PathBuf> {
+    let start = repo_start_arg(path)?;
+    Ok(repo::main_worktree(&start).unwrap_or(start))
+}
+
+fn repo_start_arg(path: Option<String>) -> Result<PathBuf> {
+    match path {
+        Some(path) if path.is_empty() => bail!("repo path cannot be empty"),
+        Some(path) => Ok(PathBuf::from(path)),
+        None => std::env::current_dir().context("reading the current directory"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{repo_root_arg, unassign_root_arg};
+    use thegn_core::db::Db;
+    use thegn_core::store::{ProjectStore, WorkspaceStore};
+
+    #[test]
+    fn assign_refuses_a_path_outside_any_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("not-a-repo");
+        let error = repo_root_arg(Some(missing.display().to_string())).unwrap_err();
+        assert!(
+            error.to_string().contains("is not inside a git repository"),
+            "{error}"
+        );
+        let error = repo_root_arg(Some(dir.path().display().to_string())).unwrap_err();
+        assert!(
+            error.to_string().contains("nothing was assigned"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn assign_rejects_an_explicit_empty_path_but_defaults_to_current_repo() {
+        assert!(repo_root_arg(None).is_ok());
+        let error = repo_root_arg(Some(String::new())).unwrap_err();
+        assert!(error.to_string().contains("repo path cannot be empty"));
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "creates an isolated git repository fixture"
+    )]
+    fn unassign_uses_the_stored_path_when_checkout_metadata_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut git = thegn_core::util::git_cmd(dir.path());
+        let output = git.args(["init", "-q"]).output().unwrap();
+        assert!(output.status.success());
+
+        let db = Db::open_memory().unwrap();
+        let root = dir.path().to_string_lossy().to_string();
+        db.put_workspace(&root, "repo", "repo").unwrap();
+        let project = db.create_project("sample", 0).unwrap();
+        db.assign_workspace_project(&root, Some(project)).unwrap();
+
+        std::fs::remove_dir_all(dir.path().join(".git")).unwrap();
+        let resolved = unassign_root_arg(Some(root.clone())).unwrap();
+        assert_eq!(resolved, dir.path());
+        db.assign_workspace_project(&resolved.to_string_lossy(), None)
+            .unwrap();
+        assert!(db.project_of_workspace(&root).unwrap().is_none());
+    }
 }

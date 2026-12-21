@@ -461,6 +461,27 @@ fn validation_requires_the_field_each_provider_actually_needs() {
 }
 
 #[test]
+fn validation_rejects_command_account_with_blank_program() {
+    // THE-3349: `command = [""]` used to pass validation and then fail every
+    // sync at spawn time with an opaque OS error.
+    for argv in [vec![""], vec!["  "], vec!["", "--flag"]] {
+        let cfg = CalendarConfig {
+            accounts: vec![CalendarAccount {
+                command: argv.iter().map(|s| (*s).to_string()).collect(),
+                ..account("d", CalendarProviderKind::Command)
+            }],
+            ..CalendarConfig::default()
+        };
+        let errs = validate_calendar(&cfg);
+        assert_eq!(errs.len(), 1, "{argv:?}: {errs:?}");
+        assert!(
+            errs[0].contains("command: required for provider \"command\""),
+            "{argv:?}: {errs:?}"
+        );
+    }
+}
+
+#[test]
 fn validation_rejects_duplicate_and_missing_account_names() {
     // Names are cache keys — two accounts sharing one would clobber each
     // other's rows on every sync.
@@ -502,6 +523,36 @@ fn validation_rejects_a_malformed_capability_grant() {
     let errs = validate_calendar(&cfg);
     assert_eq!(errs.len(), 1);
     assert!(errs[0].contains("kind:target"), "{}", errs[0]);
+}
+
+#[test]
+fn validation_rejects_every_grant_the_command_backend_would_drop() {
+    // The command backend keeps only grants `Capability::parse` accepts and
+    // silently drops the rest, relying on validation to report them.
+    let malformed = ["run:", ":khal", ":", "run:dummy-secret\u{7}"];
+    let cfg = CalendarConfig {
+        accounts: vec![CalendarAccount {
+            command: vec!["p".into()],
+            capabilities: std::iter::once("run:khal")
+                .chain(malformed)
+                .map(String::from)
+                .collect(),
+            ..account("p", CalendarProviderKind::Command)
+        }],
+        ..CalendarConfig::default()
+    };
+    let errs = validate_calendar(&cfg);
+    assert_eq!(errs.len(), malformed.len(), "{errs:?}");
+    assert!(errs.iter().all(|e| e.contains("kind:target")), "{errs:?}");
+    assert!(
+        errs.iter()
+            .all(|e| e.contains("calendar.accounts[0].capabilities")),
+        "{errs:?}"
+    );
+    assert!(
+        errs.iter().all(|e| !e.contains("dummy-secret")),
+        "configured capability values must not be reported: {errs:?}"
+    );
 }
 
 #[test]

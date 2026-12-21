@@ -204,6 +204,9 @@ impl Board {
     }
 
     fn move_focus(&mut self, placed: &[Placed], delta: isize) {
+        if self.zoom.is_some() {
+            return;
+        }
         if placed.len() < 2 {
             self.focus = None;
             return;

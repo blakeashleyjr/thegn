@@ -29,6 +29,50 @@ threads); the loop MUST NOT block on graph work.
   event loop and signal completion by pulsing the `TerminalWaker`, and the loop
   only reads the resulting summary when composing chrome
 
+### Requirement: Entity IDs are unique within a file and stable across toolchains
+
+The semantic graph SHALL identify an entity by repository, file, name, kind,
+and a declaration discriminator so same-named declarations in one file remain
+distinct. The ID hash algorithm MUST be fixed by the implementation rather than
+delegated to Rust's unspecified default hasher. When the ID format changes, the
+stored derived index MUST be invalidated so unchanged source files are rebuilt.
+
+#### Scenario: Same-named methods remain separate entities
+
+- **WHEN** a source file contains two methods with the same name in distinct
+  enclosing types
+- **THEN** each method is stored under a different entity ID with its own span
+  and edges
+
+#### Scenario: An ID format change rebuilds cached rows
+
+- **WHEN** stored rows use an earlier entity ID algorithm and the source is
+  unchanged
+- **THEN** the index refreshes those rows and does not keep old and new IDs
+  mixed in the derived graph
+
+### Requirement: Go test names follow the testing package's suffix rule
+
+The coverage heuristic SHALL recognize Go `Test`, `Benchmark`, and `Example`
+entities when the first suffix rune is not lowercase, while a bare prefix alone
+does not qualify by name. Go name detection applies only to Go files; test paths
+such as `_test.go` still qualify by path.
+
+#### Scenario: Go test names with non-lowercase suffixes mark coverage
+
+- **WHEN** a caller in a Go file is named `Test_login` or `Testʰ`
+- **THEN** its callee is classified as covered
+
+#### Scenario: Go test names do not classify ordinary TypeScript functions
+
+- **WHEN** a caller in an ordinary `.ts` file is named `Test_login`
+- **THEN** its callee is not classified as covered by the Go naming rule
+
+#### Scenario: Bare Go test prefixes do not mark coverage
+
+- **WHEN** a caller is named exactly `Test`, `Benchmark`, or `Example`
+- **THEN** it is not classified as a Go test entity
+
 ### Requirement: The graph is invalidated incrementally on source-hash change
 
 thegn SHALL update the graph incrementally by riding the existing diff
@@ -47,6 +91,19 @@ re-parsed, and entities that vanished from a re-parsed file MUST be removed.
 
 - **WHEN** a re-parse of a file no longer contains a previously-recorded entity
 - **THEN** that entity's row and the edges touching it are removed from the graph
+
+#### Scenario: A caller that drops a call loses its edge
+
+- **WHEN** a re-parsed file's entity no longer names a callee it has an edge to,
+  and that callee's file is not re-queried in the same pass
+- **THEN** that caller → callee edge is removed, while edges from callers that
+  still name the callee are kept
+
+#### Scenario: An oversized diff completes as an empty pass
+
+- **WHEN** the worktree's `git diff HEAD` exceeds the bounded probe's output limit
+- **THEN** the graph pass completes with no edges written and is recorded as
+  done, so later refreshes do not re-run the same oversized diff
 
 ### Requirement: Blast-radius, coverage, and risk are computed by pure tested logic
 
@@ -141,15 +198,24 @@ directory.
 thegn SHALL treat the blast-radius as strictly additive: when `[lsp]` is
 disabled, no server is available for the diff's language, or the language is
 unrecognized, the subsystem MUST write no edges and every surface MUST fall back
-without error — the footer to today's intra-diff summary, the `blast_radius` MCP
-tool to a "graph unavailable" result, and the review signal to absent. The
-AI-free shell MUST NOT hard-depend on the graph or the language server.
+without error. For local worktrees with readable source, the footer falls back
+to today's intra-diff summary, the `blast_radius` MCP tool returns a "graph
+unavailable" result, and the review signal is absent. SSH and managed-provider
+worktrees have no local source tree to read, so their intra-diff summary is
+omitted; the MCP tool still reports the graph as unavailable. The AI-free shell
+MUST NOT hard-depend on the graph or the language server.
 
-#### Scenario: LSP disabled falls back to the intra-diff footer
+#### Scenario: LSP disabled on a local worktree falls back to the intra-diff footer
 
-- **WHEN** `[lsp].enabled` is false and a diff is hydrated
+- **WHEN** `[lsp].enabled` is false and a local diff with readable source is hydrated
 - **THEN** no edges are queried and the footer renders exactly today's
   intra-diff entity summary
+
+#### Scenario: Remote worktree has no local intra-diff summary
+
+- **WHEN** a diff from an SSH or managed-provider worktree is hydrated
+- **THEN** no local source is read for its diff and the intra-diff entity
+  summary is omitted; the `blast_radius` MCP tool reports the graph unavailable
 
 #### Scenario: Unserved language yields no blast-radius
 
@@ -166,8 +232,10 @@ existing fs-watcher and `source_hash` skip. The crawl and every refresh
 MUST run off the event loop, MUST walk the git file listing (never raw
 directory recursion into ignored or out-of-root trees), and MUST be capped
 by configuration so an oversized worktree yields an honestly partial index
-rather than unbounded work. The index MUST NOT require a language server:
-parsing is tree-sitter, and edges remain LSP-sourced and optional.
+rather than unbounded work. Only files with a tree-sitter-supported extension
+count toward the crawl cap; an extensionless git-listed file named `go` or `rs`
+is not a source file. The index MUST NOT require a language server: parsing is
+tree-sitter, and edges remain LSP-sourced and optional.
 
 #### Scenario: First open populates the index off the loop
 
@@ -175,6 +243,14 @@ parsing is tree-sitter, and edges remain LSP-sourced and optional.
   first time with `[semantic] worktree_index` enabled
 - **THEN** a background crawl parses its git-listed files and writes entity
   rows for all of them, without blocking the event loop
+
+#### Scenario: Git file-list paths are parsed without lossy decoding
+
+- **WHEN** `git ls-files -z` returns a bounded, complete listing with paths
+  containing line delimiters
+- **THEN** the crawl treats each NUL-delimited path as one file identity
+- **AND** a malformed listing or a path that the UTF-8 semantic index cannot
+  represent makes the listing unavailable without pruning cached entities
 
 #### Scenario: An oversized worktree degrades to a partial index
 
@@ -187,6 +263,28 @@ parsing is tree-sitter, and edges remain LSP-sourced and optional.
 - **WHEN** the fs-watcher reports changed paths in an indexed worktree
 - **THEN** only files whose `source_hash` differs are re-parsed, and
   entities that vanished from a re-parsed file are removed
+
+#### Scenario: A file with no entities is not re-parsed while unchanged
+
+- **WHEN** a git-listed tree-sitter file parses to zero entities (an empty
+  module, an import-only file) and a later crawl finds it unchanged
+- **THEN** its recorded `source_hash` skips the re-parse and the crawl does
+  not report a change for it
+
+#### Scenario: Sweeps keep files whose existence cannot be determined
+
+- **WHEN** a missing-file sweep cannot stat an indexed file (a permission or
+  I/O error rather than "not found")
+- **THEN** the file's rows are kept; only a positively absent file is pruned,
+  and the unreadable worktree remains protected
+
+#### Scenario: Equivalent worktree roots share semantic index ownership
+
+- **WHEN** a semantic crawl uses a symlinked or trailing-slash spelling of a
+  registered worktree root
+- **THEN** indexed rows under its canonical spelling are selected and stale
+  rows owned by that worktree are pruned
+- **AND** stale rows owned by a nested registered worktree are preserved
 
 ### Requirement: The repo map is rendered by pure ranked logic
 
@@ -226,6 +324,18 @@ the shared machine-readable emitter. When the index is empty and no
 compositor owns the worktree, the verb MUST build a capped index inline;
 when the worktree has no tree-sitter-served files it MUST say so clearly
 rather than printing an empty map.
+
+The map reader SHALL distinguish an unavailable or unsupported tracked-file
+listing from a valid empty listing. CLI JSON and MCP consumers MUST receive an
+explicit diagnostic, and a failed listing MUST NOT prune previously indexed
+rows.
+
+#### Scenario: A native filename cannot be represented by the index
+
+- **WHEN** the tracked-file listing contains a path the UTF-8 semantic index
+  cannot represent or the listing is malformed
+- **THEN** map consumers receive an unavailable result with the reason and
+  previously cached rows remain available without being pruned
 
 #### Scenario: A ranked map for the current worktree
 

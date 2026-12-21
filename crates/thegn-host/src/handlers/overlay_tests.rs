@@ -39,7 +39,7 @@ impl tg_kit::AppTile for TestTile {
 struct Fixture {
     app: AppHost,
     panes: crate::panes::Panes,
-    session: Session,
+    session: crate::session_handle::LocalSession,
     focus: FocusState,
     chrome: crate::layout::ChromeLayout,
     model: FrameModel,
@@ -50,6 +50,7 @@ struct Fixture {
     selection: Option<(u32, crate::copymode::Selection)>,
     dirty: bool,
     capture: bool,
+    forwarded_capture: Option<(u32, Rect)>,
 }
 
 impl Fixture {
@@ -70,10 +71,10 @@ impl Fixture {
         Self {
             app: AppHost::new(vec![slot]),
             panes,
-            session: Session {
+            session: crate::session_handle::LocalSession::new(Session {
                 worktrees: vec![group],
                 ..Session::default()
-            },
+            }),
             focus: FocusState {
                 zone: Zone::Sidebar,
                 locked: false,
@@ -87,6 +88,7 @@ impl Fixture {
             selection: Some((1, crate::copymode::Selection::new((0, 0)))),
             dirty: false,
             capture: false,
+            forwarded_capture: None,
         }
     }
 
@@ -126,6 +128,7 @@ impl Fixture {
             &self.model,
             &mut self.app,
             self.drawer,
+            &mut self.forwarded_capture,
             &mut self.panes,
             &mut self.focus,
             &mut self.session,
@@ -697,6 +700,65 @@ fn tab_drag_capture_owns_pane_release_and_ends_before_the_next_click() {
 }
 
 #[test]
+fn forwarded_pane_capture_keeps_drag_and_release_with_the_pressed_pane() {
+    let first = crate::compositor::Rect {
+        x: 2,
+        y: 3,
+        cols: 8,
+        rows: 5,
+    };
+    let second = crate::compositor::Rect {
+        x: 12,
+        y: 3,
+        cols: 8,
+        rows: 5,
+    };
+    assert_eq!(
+        captured_forwarding_hit(Some((1, first)), true, false, Some((2, second))),
+        Some((1, first))
+    );
+    assert_eq!(
+        captured_forwarding_hit(Some((1, first)), true, true, Some((2, second))),
+        Some((2, second)),
+        "wheel events remain attached to the pane under the pointer"
+    );
+    let mut capture = Some((1, first));
+    assert_eq!(
+        captured_forwarding_hit(capture, true, false, Some((2, second))),
+        capture,
+        "cross-pane drag remains with the press owner"
+    );
+    assert_eq!(
+        captured_forwarding_hit(capture, true, true, Some((2, second))),
+        Some((2, second)),
+        "wheel is routed under the pointer without retiring capture"
+    );
+    assert_eq!(
+        captured_forwarding_hit(capture, true, false, None),
+        capture,
+        "release outside a reporting pane still reaches the press owner"
+    );
+    capture = None;
+    assert_eq!(
+        captured_forwarding_hit(capture, true, false, Some((2, second))),
+        None,
+        "a gesture starting on chrome cannot become an orphan drag"
+    );
+}
+
+#[test]
+fn clicking_drawer_pane_focuses_drawer_zone() {
+    let mut f = Fixture::new();
+    focus_mouse_pane(99, Some(99), &mut f.focus, &mut f.session);
+    assert_eq!(f.focus.zone, Zone::Drawer);
+    assert_eq!(f.session.active_tab().unwrap().focused_pane, 1);
+
+    focus_mouse_pane(2, Some(99), &mut f.focus, &mut f.session);
+    assert_eq!(f.focus.zone, Zone::Center);
+    assert_eq!(f.session.active_tab().unwrap().focused_pane, 2);
+}
+
+#[test]
 fn pre_dispatch_does_not_activate_an_unpaintable_one_column_bar() {
     let mut f = Fixture::new();
     f.chrome.center.cols = 1;
@@ -708,4 +770,86 @@ fn pre_dispatch_does_not_activate_an_unpaintable_one_column_bar() {
 
     f.chrome.center.cols = 2;
     assert!(matches!(f.press_bar(), MousePre::StackBar(2)));
+}
+
+/// Forward a left press at `(x, y)` inside `content` to pane `id`.
+fn forward_press(f: &mut Fixture, id: u32, content: Rect) -> bool {
+    let m = MouseEvent {
+        x: (content.x + 1) as u16,
+        y: (content.y + 1) as u16,
+        mouse_buttons: MouseButtons::LEFT,
+        modifiers: Modifiers::NONE,
+    };
+    forward_pane_mouse(
+        Some((id, content)),
+        &m,
+        content.x,
+        content.y,
+        true,
+        &mut f.panes,
+        &mut f.focus,
+        &mut f.session,
+        &mut f.down,
+        &mut f.selecting,
+        &mut f.selection,
+        &mut f.dirty,
+        false,
+        None,
+        &mut f.forwarded_capture,
+    )
+}
+
+/// A mouse-reporting drawer click keeps keyboard focus in the drawer without
+/// changing the tab's center pane or its focus history.
+#[test]
+fn pre_dispatch_drawer_press_keeps_drawer_focus_and_tab_focus_history() {
+    let mut f = Fixture::new();
+    f.session.active_tab_mut().unwrap().grow = Grow::Tiled;
+    f.panes.insert_test_pane(9);
+    f.panes.table.get_mut(&9).unwrap().feed(b"\x1b[?1000h");
+    let drawer = Rect {
+        x: f.chrome.center.x,
+        y: f.chrome.center.y + f.chrome.center.rows - 8,
+        cols: 100,
+        rows: 8,
+    };
+    f.app = AppHost::new(vec![]);
+    f.drawer = Some(9);
+    f.chrome.drawer = Some(drawer);
+    let history = f.session.active_tab().unwrap().focus_history.clone();
+
+    assert!(matches!(f.press_at(drawer.x, drawer.y), MousePre::Consumed));
+
+    let tab = f.session.active_tab().unwrap();
+    assert_eq!(tab.focused_pane, 1, "the center focus stays on a real pane");
+    assert!(!tab.focus_history.contains(&9));
+    assert_eq!(tab.focus_history, history);
+    assert_eq!(f.focus.zone, Zone::Drawer);
+}
+
+/// A forwarded press on a mouse-reporting pane inside a real stack expands
+/// that member, exactly like a plain content click does.
+#[test]
+fn forwarded_press_on_a_center_app_focuses_and_activates_it() {
+    let mut f = Fixture::new();
+    {
+        let tab = f.session.active_tab_mut().unwrap();
+        tab.grow = Grow::Tiled;
+        tab.center = crate::center::CenterTree::Stack {
+            panes: vec![1, 2],
+            active: 0,
+        };
+    }
+    f.panes.table.get_mut(&2).unwrap().feed(b"\x1b[?1000h");
+    let center = f.chrome.center;
+
+    assert!(forward_press(&mut f, 2, center));
+
+    let tab = f.session.active_tab().unwrap();
+    assert_eq!(f.focus.zone, Zone::Center);
+    assert_eq!(tab.focused_pane, 2);
+    assert!(matches!(
+        tab.center,
+        crate::center::CenterTree::Stack { active: 1, .. }
+    ));
 }

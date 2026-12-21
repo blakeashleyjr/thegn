@@ -110,10 +110,12 @@ pub(super) fn lines(rows: &[PinRow], unread: Option<&str>) -> Vec<String> {
     }
     for row in rows {
         let verdict = if row.differs { "differs" } else { "same" };
+        // Worktree paths and an unparseable stored pin are DB text: never let
+        // them write terminal escapes.
         out.push(format!(
             "  {}: {} (default {}; {verdict})",
-            row.worktree,
-            title(&row.pinned),
+            thegn_core::terminal_text::display_text(&row.worktree),
+            thegn_core::terminal_text::display_text(&title(&row.pinned)),
             title(&row.default),
         ));
     }
@@ -216,6 +218,34 @@ mod tests {
         assert!(
             text.contains("Sealed (default Standard; differs)"),
             "{text}"
+        );
+    }
+
+    #[test]
+    fn lines_neutralise_control_characters_from_the_db() {
+        let out = rows(
+            &[record("/wt/\u{1b}]0;evil\u{7}", Some("x\u{1b}[2J"))],
+            |_| SandboxProfile::Hardened,
+        );
+        let text = lines(&out, None).join("\n");
+        assert!(!text.contains('\u{1b}'), "{text:?}");
+        assert!(!text.contains('\u{7}'), "{text:?}");
+    }
+
+    #[test]
+    fn lines_preserve_suffix_of_long_worktree_paths() {
+        let path = format!("{}tail", "a".repeat(600));
+        let rows = [PinRow {
+            worktree: path,
+            pinned: "sealed".into(),
+            default: "sealed".into(),
+            differs: false,
+            invalid: false,
+        }];
+        let rendered = lines(&rows, None).join("\n");
+        assert!(
+            rendered.contains(&format!("{}tail: Sealed (default", "a".repeat(600))),
+            "{rendered}"
         );
     }
 

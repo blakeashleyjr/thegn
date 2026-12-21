@@ -5,7 +5,8 @@
 //! ledger state, and current time; the result contains either an auditable skip
 //! or a rendered catalog action plus the exact ledger transition to persist.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+use std::sync::{Arc, LazyLock, Mutex};
 
 use serde::{Deserialize, Serialize};
 
@@ -327,9 +328,8 @@ impl AutomationEvent {
             .set("inbox_kind", inbox_field(|facts| facts.kind.as_str()))
     }
 
-    /// Typed PR fixtures must carry the fact their event kind promises. This
-    /// keeps the dry-run surface from advertising matches no live producer can
-    /// construct.
+    /// Typed event fixtures and live intake must carry the facts their event
+    /// kind promises, including tracker identity for `issue_matched` events.
     pub fn validate_required_facts(&self) -> Result<(), &'static str> {
         match self.kind {
             AutomationEventKind::PrChecks if self.pr_checks_passed.is_none() => {
@@ -337,6 +337,14 @@ impl AutomationEvent {
             }
             AutomationEventKind::PrReviewRequested if self.pr_review_requested.is_none() => {
                 Err("pr_review_requested events require pr_review_requested")
+            }
+            AutomationEventKind::IssueMatched
+                if self
+                    .issue
+                    .as_ref()
+                    .is_none_or(|facts| facts.issue_id.is_empty()) =>
+            {
+                Err("issue_matched events require issue facts with an issue_id")
             }
             _ => Ok(()),
         }
@@ -432,6 +440,35 @@ pub struct AutomationPredicate {
     pub inbox_label: Option<String>,
 }
 
+/// Distinct `message_regex` patterns kept compiled; well above any bounded
+/// rule set (`LEAD_RULES_MAX` and the config caps).
+const REGEX_CACHE_MAX: usize = 64;
+
+/// Compiled `message_regex` cache: recompiling a regex for every event that
+/// reaches a rule costs far more than matching one.
+static REGEX_CACHE: LazyLock<Mutex<BTreeMap<String, Option<Arc<regex::Regex>>>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+/// Compile `pattern` once per cache entry; an invalid pattern caches as
+/// `None` and matches nothing, as an uncached compile did.
+fn compiled_regex(pattern: &str) -> Option<Arc<regex::Regex>> {
+    let cached = REGEX_CACHE
+        .lock()
+        .ok()
+        .and_then(|cache| cache.get(pattern).cloned());
+    if let Some(cached) = cached {
+        return cached;
+    }
+    let compiled = regex::Regex::new(pattern).ok().map(Arc::new);
+    if let Ok(mut cache) = REGEX_CACHE.lock() {
+        if cache.len() >= REGEX_CACHE_MAX {
+            cache.clear();
+        }
+        cache.insert(pattern.to_string(), compiled.clone());
+    }
+    compiled
+}
+
 impl AutomationPredicate {
     pub fn matches(&self, event: &AutomationEvent) -> bool {
         glob_field(self.workspace.as_ref(), event.workspace.as_ref())
@@ -453,7 +490,7 @@ impl AutomationPredicate {
             })
             && self.message_regex.as_ref().is_none_or(|pattern| {
                 event.message.as_ref().is_some_and(|message| {
-                    regex::Regex::new(pattern).is_ok_and(|re| re.is_match(message))
+                    compiled_regex(pattern).is_some_and(|re| re.is_match(message))
                 })
             })
             && exact_field(self.session_id.as_ref(), event.session_id.as_ref())
@@ -557,7 +594,9 @@ pub struct RuleState {
     pub last_fired_at: Option<i64>,
     pub recent_fires: Vec<i64>,
     pub action_fires: BTreeMap<String, Vec<i64>>,
-    pub once_keys: BTreeSet<EventKey>,
+    /// Keys already fired by a `once_per_key` rule, oldest first. Bounded at
+    /// 2048; the oldest key is evicted.
+    pub once_keys: Vec<EventKey>,
 }
 
 pub type EvaluationState = BTreeMap<String, RuleState>;
@@ -615,6 +654,15 @@ pub enum EvaluationDecision {
     },
 }
 
+/// Whether `rule` is a candidate for `event` at all: its target (when the
+/// event names one), event kind and predicate all match. Rules that fail this
+/// produce no decision in [`evaluate`].
+pub fn rule_matches_event(rule: &AutomationRule, event: &AutomationEvent) -> bool {
+    event.target_rule.as_ref().is_none_or(|id| id == &rule.id)
+        && rule.event == event.kind
+        && rule.predicate.matches(event)
+}
+
 /// Evaluate matching rules in config order using only injected state and time.
 /// Non-matching rules produce no decision; every policy drop after a match is
 /// explicit so the caller can audit it without re-running policy.
@@ -624,16 +672,20 @@ pub fn evaluate(
     state: &EvaluationState,
     now_secs: i64,
 ) -> Vec<EvaluationDecision> {
+    let matching: Vec<&AutomationRule> = rules
+        .iter()
+        .filter(|rule| rule_matches_event(rule, event))
+        .collect();
+    if matching.is_empty() {
+        return Vec::new();
+    }
     // Apply accepted transitions to a scratch ledger in config order. This is
     // what makes max_action_per_hour action-wide when two rules target the same
     // capability in one event, and mirrors the transactional runtime admission.
+    // Cloning the ledger is deferred until an event actually matches a rule.
     let mut scratch = state.clone();
-    let mut decisions = Vec::new();
-    for rule in rules.iter().filter(|rule| {
-        event.target_rule.as_ref().is_none_or(|id| id == &rule.id)
-            && rule.event == event.kind
-            && rule.predicate.matches(event)
-    }) {
+    let mut decisions = Vec::with_capacity(matching.len());
+    for rule in matching {
         let decision = evaluate_one(rule, event, &scratch, now_secs);
         if let EvaluationDecision::Planned(action) = &decision {
             scratch.insert(
@@ -652,14 +704,17 @@ fn evaluate_one(
     state: &EvaluationState,
     now_secs: i64,
 ) -> EvaluationDecision {
-    let current = state.get(&rule.id).cloned().unwrap_or_default();
+    let current = state.get(&rule.id);
     let skip = |reason| EvaluationDecision::Skipped {
         rule_id: rule.id.clone(),
         event_key: event.key.clone(),
         reason,
     };
 
-    if !current.enabled_override.unwrap_or(rule.enabled) {
+    if !current
+        .and_then(|current| current.enabled_override)
+        .unwrap_or(rule.enabled)
+    {
         return skip(SkipReason::Disabled);
     }
     if event.origin.is_some() {
@@ -668,33 +723,43 @@ fn evaluate_one(
     if !SUPPORTED_ACTION_CAPS.contains(&rule.action.cap.as_str()) {
         return skip(SkipReason::UnsupportedAction);
     }
-    if rule.once_per_key && current.once_keys.contains(&event.key) {
+    if rule.once_per_key
+        && current.is_some_and(|current| current.once_keys.contains(&event.key))
+    {
         return skip(SkipReason::OncePerKey);
     }
-    if current.last_fired_at.is_some_and(|last| {
-        now_secs.saturating_sub(last) < i64::try_from(rule.debounce_secs).unwrap_or(i64::MAX)
-    }) {
+    // A last fire in the future means the wall clock stepped back; treat it
+    // as not debounced rather than holding the rule until the clock catches up.
+    if rule.debounce_secs > 0
+        && current
+            .and_then(|current| current.last_fired_at)
+            .is_some_and(|last| {
+                last <= now_secs
+                    && now_secs.saturating_sub(last)
+                        < i64::try_from(rule.debounce_secs).unwrap_or(i64::MAX)
+            })
+    {
         return skip(SkipReason::Debounced);
     }
 
     let window_start = now_secs.saturating_sub(3_600);
     let recent_fires: Vec<i64> = current
-        .recent_fires
-        .iter()
+        .into_iter()
+        .flat_map(|current| current.recent_fires.iter())
         .copied()
         .filter(|ts| *ts > window_start && *ts <= now_secs)
         .collect();
     if recent_fires.len() >= usize::from(rule.max_per_hour) {
         return skip(SkipReason::RuleRateLimited);
     }
-    let action_recent: Vec<i64> = state
+    let action_recent = state
         .values()
         .filter_map(|ledger| ledger.action_fires.get(&rule.action.cap))
         .flatten()
         .copied()
         .filter(|ts| *ts > window_start && *ts <= now_secs)
-        .collect();
-    if action_recent.len() >= usize::from(rule.max_action_per_hour) {
+        .count();
+    if action_recent >= usize::from(rule.max_action_per_hour) {
         return skip(SkipReason::ActionRateLimited);
     }
 
@@ -707,7 +772,7 @@ fn evaluate_one(
         params.insert(name.clone(), value);
     }
 
-    let mut next = current;
+    let mut next = current.cloned().unwrap_or_default();
     next.last_fired_at = Some(now_secs);
     next.recent_fires = recent_fires;
     next.recent_fires.push(now_secs);
@@ -723,13 +788,10 @@ fn evaluate_one(
         .or_default()
         .push(now_secs);
     if rule.once_per_key {
-        next.once_keys.insert(event.key.clone());
-        while next.once_keys.len() > MAX_ONCE_KEYS {
-            let Some(oldest) = next.once_keys.first().cloned() else {
-                break;
-            };
-            next.once_keys.remove(&oldest);
-        }
+        // The earlier once-per-key check guarantees this key is absent.
+        next.once_keys.push(event.key.clone());
+        let excess = next.once_keys.len().saturating_sub(MAX_ONCE_KEYS);
+        next.once_keys.drain(..excess);
     }
 
     EvaluationDecision::Planned(PlannedAction {
@@ -880,6 +942,19 @@ mod tests {
     }
 
     #[test]
+    fn message_regex_is_cached_and_invalid_patterns_never_match() {
+        let mut r = rule("a");
+        r.predicate.message_regex = Some("review$".into());
+        let state = EvaluationState::new();
+        for _ in 0..2 {
+            let decisions = evaluate(std::slice::from_ref(&r), &event(), &state, 2_000);
+            assert_eq!(planned(&decisions).params["title"], "Agent coder");
+        }
+        r.predicate.message_regex = Some("(".into());
+        assert!(evaluate(std::slice::from_ref(&r), &event(), &state, 2_000).is_empty());
+    }
+
+    #[test]
     fn kind_and_predicate_filter_without_audit_noise() {
         let mut other_kind = event();
         other_kind.kind = AutomationEventKind::DiskLow;
@@ -938,13 +1013,78 @@ mod tests {
     }
 
     #[test]
+    fn debounce_ignores_last_fire_in_the_future_after_clock_step_back() {
+        let mut r = rule("a");
+        r.debounce_secs = 60;
+        let state = BTreeMap::from([(
+            "a".into(),
+            RuleState {
+                last_fired_at: Some(5_000),
+                ..RuleState::default()
+            },
+        )]);
+        // Wall clock stepped back past the last fire: must not stay debounced
+        // until the clock catches up.
+        let decisions = evaluate(&[r], &event(), &state, 1_000);
+        assert_eq!(
+            planned(&decisions).transition.state.last_fired_at,
+            Some(1_000)
+        );
+    }
+
+    #[test]
+    fn once_keys_evict_oldest_not_smallest() {
+        let mut r = rule("a");
+        r.once_per_key = true;
+        let full: Vec<EventKey> = (0..MAX_ONCE_KEYS)
+            .map(|n| EventKey(format!("z-{n:05}")))
+            .collect();
+        let state = BTreeMap::from([(
+            "a".into(),
+            RuleState {
+                once_keys: full.into_iter().collect(),
+                ..RuleState::default()
+            },
+        )]);
+        let mut low = event();
+        low.key = EventKey("a-new".into());
+        let decisions = evaluate(&[r.clone()], &low, &state, 2_000);
+        let next = planned(&decisions).transition.state.clone();
+        assert_eq!(next.once_keys.len(), MAX_ONCE_KEYS);
+        assert!(next.once_keys.contains(&low.key), "newest key evicted");
+        assert!(!next.once_keys.contains(&EventKey("z-00000".into())));
+        let state = BTreeMap::from([("a".into(), next)]);
+        assert_eq!(
+            reason(&evaluate(&[r], &low, &state, 2_001)),
+            &SkipReason::OncePerKey
+        );
+    }
+
+    #[test]
+    fn disabled_debounce_does_not_skip_after_clock_rollback() {
+        let mut r = rule("a");
+        r.debounce_secs = 0;
+        let state = BTreeMap::from([(
+            "a".into(),
+            RuleState {
+                last_fired_at: Some(1_000),
+                ..RuleState::default()
+            },
+        )]);
+        assert!(matches!(
+            evaluate(&[r], &event(), &state, 999)[0],
+            EvaluationDecision::Planned(_)
+        ));
+    }
+
+    #[test]
     fn once_per_key_is_stable() {
         let mut r = rule("a");
         r.once_per_key = true;
         let state = BTreeMap::from([(
             "a".into(),
             RuleState {
-                once_keys: BTreeSet::from([event().key]),
+                once_keys: vec![event().key],
                 ..RuleState::default()
             },
         )]);
@@ -1005,6 +1145,60 @@ mod tests {
             checks.validate_required_facts(),
             Err("pr_checks events require pr_checks_passed")
         );
+    }
+
+    #[test]
+    fn issue_matched_requires_a_non_empty_issue_id() {
+        let mut issue_event = event();
+        issue_event.kind = AutomationEventKind::IssueMatched;
+        let msg = "issue_matched events require issue facts with an issue_id";
+        assert_eq!(issue_event.validate_required_facts(), Err(msg));
+        // A hostile tracker id fails the shape gate and is left empty.
+        let mut hostile = crate::issue::Issue {
+            id: "linear:A-1; rm -rf".into(),
+            number: "1".into(),
+            provider: "linear".into(),
+            title: "t".into(),
+            body: None,
+            status: crate::issue::IssueStatus::Todo,
+            priority: Default::default(),
+            assignees: vec![],
+            labels: vec![],
+            url: String::new(),
+            integration_urls: vec![],
+            branch_hint: None,
+            updated_at_ms: 0,
+            project_ids: vec![],
+            blocked_by: vec![],
+            due_at_ms: None,
+            account: None,
+        };
+        let facts = crate::automation_issue::facts_from_issue(&hostile, "acct", false);
+        let refused = crate::automation_issue::issue_event(facts, "thegn", 1);
+        assert_eq!(refused.validate_required_facts(), Err(msg));
+        hostile.id = "linear:A-1".into();
+        let facts = crate::automation_issue::facts_from_issue(&hostile, "acct", false);
+        let ok = crate::automation_issue::issue_event(facts, "thegn", 1);
+        assert_eq!(ok.validate_required_facts(), Ok(()));
+
+        // Both components fit the service's GitHub identity contract even
+        // though the complete scoped ID is longer than the old 128-byte cap.
+        hostile.provider = "github".into();
+        hostile.number = "1".into();
+        hostile.id = format!("github:{}/{}#1", "o".repeat(32), "r".repeat(96));
+        let facts = crate::automation_issue::facts_from_issue(&hostile, "acct", false);
+        assert_eq!(facts.issue_id, hostile.id);
+        let mut projected = crate::automation_issue::issue_event(facts, "thegn", 1);
+        projected.kind = AutomationEventKind::IssueMatched;
+        assert_eq!(projected.validate_required_facts(), Ok(()));
+
+        let mut title_rule = rule("title-only");
+        title_rule.event = AutomationEventKind::IssueMatched;
+        title_rule.action.params = BTreeMap::from([("title".into(), "{message}".into())]);
+        assert!(matches!(
+            evaluate(&[title_rule], &projected, &EvaluationState::new(), 1)[0],
+            EvaluationDecision::Planned(_)
+        ));
     }
 
     #[test]
@@ -1121,7 +1315,7 @@ mod tests {
 
     #[test]
     fn every_kind_round_trips_and_all_covers_every_name() {
-        let names: BTreeSet<&str> = AutomationEventKind::ALL
+        let names: std::collections::BTreeSet<&str> = AutomationEventKind::ALL
             .into_iter()
             .map(AutomationEventKind::as_str)
             .collect();

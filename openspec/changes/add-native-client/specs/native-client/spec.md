@@ -2,6 +2,31 @@
 
 ## ADDED Requirements
 
+### Requirement: The terminal UI can connect to a scoped remote daemon
+
+The terminal UI SHALL accept `--connect <origin>` and `THEGN_CONNECT` as
+remote daemon origins, with the command-line value taking precedence. It SHALL
+authenticate with `THEGN_CONNECT_TOKEN` or the protected file named by
+`THEGN_CONNECT_TOKEN_FILE`. An explicit remote origin MUST NOT fall back to a
+local daemon or in-process service when authentication or connection fails.
+
+#### Scenario: A scoped token connects the terminal UI
+
+- **WHEN** the user starts the terminal UI with a reachable origin and a token
+  scoped for its requested operations
+- **THEN** the TUI uses that remote daemon through the control API
+
+#### Scenario: Remote authentication fails
+
+- **WHEN** the origin is explicit and its token is missing, invalid or lacks a
+  required scope
+- **THEN** the TUI reports the failure and does not connect to a local service
+
+#### Scenario: No remote origin is selected
+
+- **WHEN** neither `--connect` nor `THEGN_CONNECT` names an origin
+- **THEN** the TUI follows its configured local daemon or in-process route
+
 ### Requirement: The graphical client is a paired thin client
 
 The graphical client SHALL reach a thegn instance only through the control
@@ -40,6 +65,54 @@ laid out by the client in pixels with its own text measurement.
   section
 - **THEN** both list the same rows in the same order, differing only in layout
   and typography
+
+### Requirement: GUI cast export confirms and retains its replay target
+
+The native graphical client SHALL ask for explicit confirmation before writing
+a cast export, with Cancel focused by default. A confirmation opened for a
+replay SHALL retain that replay's identity and write only while the same replay
+is still open when confirmed. A changed or closed replay SHALL fail cleanly
+without writing. With no replay open, confirmation SHALL export the history
+captured from the selected pane when the action was invoked. A successful export SHALL write an owner-only asciicast v2
+copy beside the GUI recordings and report its destination and duration.
+
+#### Scenario: Export a replay that is still open
+
+- **WHEN** the user confirms export while the replay shown in the confirmation
+  is still open
+- **THEN** the native writer saves a valid, replayable copy and reports its path
+
+#### Scenario: The replay changes or closes before confirmation
+
+- **WHEN** the user confirms after the target replay changed or closed
+- **THEN** export fails cleanly and writes no file
+
+#### Scenario: Cancel export
+
+- **WHEN** the user cancels the export confirmation
+- **THEN** the destination remains untouched
+
+### Requirement: Native frontends share key sequence decoding
+
+The native host and graphical client SHALL use the shared sequence decoder
+for keymap prefix advancement, completion and failure reset. Each frontend MAY
+filter bindings according to its context before lookup, but an equivalent
+reserved chord or user rebind SHALL resolve to the same action in both
+frontends. Embedded TUI mode SHALL route key events to the hosted TUI before
+native GUI keymap dispatch, except for its configured leader chord, which
+leaves TUI mode.
+
+#### Scenario: A reserved chord and a replacement rebind resolve alike
+
+- **WHEN** a reserved chord is pressed and then replaced by a user keybind
+- **THEN** both native frontends resolve the reserved action before the rebind
+  and resolve only the replacement action after the rebind
+
+#### Scenario: Embedded TUI keeps its own chords
+
+- **WHEN** embedded TUI mode receives a chord known to the native GUI keymap
+- **THEN** the chord is encoded and forwarded to the hosted TUI
+- **AND** pressing the configured leader leaves TUI mode without forwarding it
 
 ### Requirement: The graphical client is idle when nothing changes
 
@@ -116,9 +189,20 @@ wall-clock benchmarks kept advisory.
 
 The graphical client SHALL translate keyboard, paste and mouse input into the
 byte sequences the attached program expects, honouring the emulator's current
-modes: application cursor keys, the extended keyboard protocol, bracketed paste
-and SGR mouse reporting. Text composed through an input method SHALL be
-delivered as committed text.
+modes: application cursor keys and keypad, modifyOtherKeys, effective kitty
+keyboard flags, bracketed paste, mouse tracking and encoding, focus reporting
+and alternate scroll. Terminal snapshots SHALL carry the exact modifyOtherKeys
+level and the other modes, then replay both enabled and disabled states so a
+reconnect or resync replaces stale input state. Text composed through an input
+method SHALL be delivered as committed text.
+
+#### Scenario: Snapshot restores input modes
+
+- **WHEN** the client applies a first-attach or screen-only terminal snapshot
+- **THEN** it restores the pane's mouse tracking and encoding, focus reporting,
+  application keypad, alternate scroll, effective kitty keyboard flags and
+  exact modifyOtherKeys level, alongside application cursor and bracketed paste
+- **AND** explicit disabled modes clear state left by a prior screen
 
 #### Scenario: Arrow keys in application-cursor mode
 
@@ -129,7 +213,70 @@ delivered as committed text.
 #### Scenario: Paste into a program with bracketed paste
 
 - **WHEN** the user pastes while bracketed paste is enabled
-- **THEN** the client wraps the pasted text in the bracketed-paste markers
+- **THEN** the client sends one paste message and the daemon wraps the text in
+  the bracketed-paste markers
+
+### Requirement: The graphical client supports editor input modes
+
+The graphical client SHALL support Normal, Vim normal, Vim insert and Emacs
+input modes through its desktop keyboard path. Mode selectors and mode-local
+bindings SHALL update the active mode without forwarding their keys to the
+focused PTY. The visible accessibility status SHALL announce the current mode
+as a live status. Escape SHALL cancel a pending mode sequence without
+triggering a standalone mode binding; a standalone Escape in Vim normal SHALL
+switch to Normal, and in Vim insert SHALL switch to Vim normal. Committed IME
+text SHALL continue to reach the focused PTY as text while an editor mode is
+active.
+
+#### Scenario: Switching editor modes from the desktop keyboard
+
+- **WHEN** the user selects Vim normal, Vim insert, Normal or Emacs through a
+  desktop key binding
+- **THEN** the active mode and live accessibility status show the selected
+  mode
+- **AND** the selector key is not sent to the PTY
+
+#### Scenario: Cancelling a Vim normal prefix
+
+- **WHEN** the user presses `g` and then Escape in Vim normal mode
+- **THEN** the pending prefix is cleared, Vim normal remains active and neither
+  key is sent to the PTY
+
+#### Scenario: Committing IME text in an editor mode
+
+- **WHEN** the user commits composed text while an editor mode is active
+- **THEN** the committed text is sent to the focused PTY as text
+
+### Requirement: The GUI selects and persists a local monospace family
+
+The GUI SHALL offer locally discovered monospace families through the
+`switch-font` palette action, apply the selected family to terminal text, and
+persist the selection in that client's configuration. A family change SHALL
+refresh cell and decoration metrics and redraw existing rows while preserving
+pane emulators, scrollback, and selections. The bundled DejaVu Sans Mono face
+SHALL remain selectable and visibly identified as bundled when system
+discovery yields no usable additional family. A saved family that is not
+available on the current host SHALL be rejected and the client SHALL use the
+bundled fallback.
+
+#### Scenario: Select a locally discovered family
+
+- **WHEN** a user opens `switch-font` and selects a discovered family
+- **THEN** the local renderer uses that family, recomputes cell metrics,
+  redraws existing rows, retains pane state, and saves the choice in client
+  configuration
+
+#### Scenario: The saved family is unavailable
+
+- **WHEN** a saved family is absent from the local font database
+- **THEN** the client rejects it, uses DejaVu Sans Mono, and leaves terminal
+  panes usable
+
+#### Scenario: No additional family is available
+
+- **WHEN** the host has no additional usable monospace family
+- **THEN** the picker still offers DejaVu Sans Mono
+- **AND** the picker identifies DejaVu Sans Mono as the bundled option
 
 ### Requirement: The graphical client survives disconnection and skew
 
@@ -137,6 +284,13 @@ The graphical client SHALL treat a lost connection, an expired token, a denied
 scope and a daemon of a different version as ordinary states. On reconnect it
 MUST resynchronize panes from a fresh snapshot and views from fresh topic
 snapshots. It MUST refuse a non-loopback plaintext origin and say why.
+The shared client MUST replay only sequenced typed input whose original age is
+within the input TTL, using the same sequence so the daemon applies it at most
+once. Paste and resize messages MUST remain transient across reconnects.
+Expired typed input MUST be reported as discarded, and input whose application
+cannot be confirmed MUST be reported as ambiguous. Mutations marked `by-key`
+may be retried only when the daemon advertises `idempotency.v1`, using one key
+for that logical operation; unkeyed mutations MUST NOT be retried.
 
 #### Scenario: A phone returns from the background
 
@@ -150,6 +304,29 @@ snapshots. It MUST refuse a non-loopback plaintext origin and say why.
 - **WHEN** a user points the client at a non-loopback plaintext address
 - **THEN** the client refuses to connect and names the supported topologies
 
+#### Scenario: A lost input acknowledgement
+
+- **WHEN** a typed input frame is applied but its acknowledgement is lost
+- **THEN** the client resends the same sequence within the input TTL and the
+  daemon applies the input once
+
+#### Scenario: Input expires before reconnect
+
+- **WHEN** typed input is older than the TTL before the connection returns
+- **THEN** the client discards it and tells the user that typed input was lost
+
+#### Scenario: Paste and resize cross a reconnect
+
+- **WHEN** paste or resize is queued as a connection is lost
+- **THEN** neither queued frame is replayed on the replacement connection
+
+#### Scenario: A keyed mutation loses its response
+
+- **WHEN** the daemon advertises `idempotency.v1` and a `by-key` mutation loses
+  its response
+- **THEN** the client may retry once with the same key, or reports an ambiguous
+  outcome if the replay cannot establish the result
+
 ### Requirement: The graphical client exposes an accessibility tree
 
 On platforms with an accessibility API the graphical client SHALL publish an
@@ -161,6 +338,37 @@ lines as text.
 
 - **WHEN** a screen reader moves focus into the sidebar
 - **THEN** it reads the selected worktree's name and its position in the tree
+
+### Qualification status: THE-2496
+
+The native GUI's Apple-silicon qualification on `ws-mac-1` is unverified. The
+native-host operator must complete task 9.3 in `tasks.md` and record the build
+revision, isolated-daemon setup, screenshots, individual results, failures and
+unresolved cases in the issue handoff before this qualification is considered
+complete.
+
+### Requirement: Connections shows verified tracker account health
+
+The native Connections view SHALL show the result of an explicit, bounded
+owner-side check for the exact configured provider account and worktree. It
+MUST show the client, account, check time and one of healthy, authentication
+failure, permission denial, network failure or unknown; results older than the
+freshness window MUST be marked stale. Reading binding or account inventory
+MUST NOT contact a provider. Credentials MUST remain on the owner, and the
+owner MUST apply the selected worktree's effective account configuration.
+
+#### Scenario: Two Linear accounts have independent outcomes
+
+- **WHEN** the owner checks two configured Linear accounts and one returns HTTP
+  401 while the other returns HTTP 403
+- **THEN** the Connections view identifies the exact checked account and shows
+  authentication failure for the first and permission denial for the second
+
+#### Scenario: Inventory remains passive
+
+- **WHEN** the client reads the Connections account inventory
+- **THEN** no tracker request is made until the user explicitly checks an
+  account
 
 ### Requirement: A worktree file drawer is shared session state
 

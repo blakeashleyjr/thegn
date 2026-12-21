@@ -151,7 +151,9 @@ impl PluginInbox {
                     bump(&mut state.diagnostics, &plugin, |counts| {
                         counts.rejected += 1
                     });
-                    return (PushOutcome::Rejected, false);
+                    // The request is owed a `rate_limited` reply. Wake unless a
+                    // wakeable queued event already guarantees a drain.
+                    return (PushOutcome::Rejected, !has_wakeable);
                 }
                 bump(&mut state.diagnostics, &plugin, |counts| {
                     counts.dropped += 1
@@ -619,6 +621,48 @@ mod tests {
             inbox.push("p".into(), 1, SessionEvent::Exit { code: None }),
             PushOutcome::Queued
         );
+    }
+
+    #[test]
+    fn help_documents_resident_inbox_byte_caps() {
+        const HELP: &str = include_str!("../../../../docs/help/plugins.md");
+        let help = HELP.split_whitespace().collect::<Vec<_>>().join(" ");
+        let mib = 1 << 20;
+        let limits = format!(
+            "{} messages and {} MiB per plugin, and {} messages and {} MiB total.",
+            MAX_QUEUED_EVENTS_PER_PLUGIN,
+            MAX_QUEUED_BYTES_PER_PLUGIN / mib,
+            MAX_QUEUED_EVENTS_TOTAL,
+            MAX_QUEUED_BYTES_TOTAL / mib,
+        );
+
+        assert!(help.contains("Resident plugin messages"));
+        assert!(help.contains(&limits));
+    }
+
+    #[test]
+    fn rejected_request_wakes_when_only_hidden_views_are_queued() {
+        let inbox = PluginInbox::default();
+        inbox.set_active_app("work");
+        let payload = "x".repeat(500_000);
+        for index in 0..8 {
+            assert_eq!(
+                inbox.push_with_wake(
+                    "p".into(),
+                    1,
+                    update(Some(&format!("p/app-{index}")), &payload, None)
+                ),
+                (PushOutcome::Queued, false)
+            );
+        }
+        // The queue is at its byte cap and holds only wake-suppressed hidden
+        // views. The rejected request is owed a `rate_limited` reply, so the
+        // host must be woken to send it.
+        assert_eq!(
+            inbox.push_with_wake("p".into(), 1, update(Some("req"), &payload, Some(5))),
+            (PushOutcome::Rejected, true)
+        );
+        assert_eq!(inbox.pop_rejected().unwrap().id, 5);
     }
 
     #[test]

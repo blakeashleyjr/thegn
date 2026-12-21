@@ -108,7 +108,7 @@ fn tree(model: &FrameModel, sort: SortKey) -> cpu_attrib::AttribTree {
         .map(|p| TopProc {
             pid: p.pid,
             name: p.name.clone(),
-            cpu_pct: p.cpu_pct,
+            cpu_pct: p.cpu_pct.unwrap_or(0.0),
             rss: p.rss_bytes,
             owner: match p.owner {
                 thegn_metrics::ProcOwner::Pane(id) => Owner::Pane(id),
@@ -242,7 +242,13 @@ fn row_ids(rows: &[AttribRow]) -> Vec<String> {
         .map(|r| {
             path.truncate(usize::from(r.depth));
             path.push(&r.label);
-            let id = path.join("\u{1f}");
+            // A workspace's selectable identity is the workspace itself;
+            // its busiest child can change between process snapshots.
+            let id = if r.kind == RowKind::Workspace {
+                format!("Workspace\u{1f}{}", r.label)
+            } else {
+                path.join("\u{1f}")
+            };
             let n = seen.entry(id.clone()).or_insert(0);
             let out = if *n == 0 {
                 id
@@ -366,7 +372,11 @@ fn row_acts(owners: &[PaneOwner], rows: &[AttribRow]) -> Vec<RowActs> {
             _ => Vec::new(),
         };
         out.push(RowActs {
-            id: format!("{:?}|{}|{}", r.kind, path.unwrap_or_default(), r.label),
+            id: if r.kind == RowKind::Workspace {
+                format!("{:?}|{}", r.kind, r.label)
+            } else {
+                format!("{:?}|{}|{}", r.kind, path.unwrap_or_default(), r.label)
+            },
             enter,
             keys,
         });
@@ -514,6 +524,73 @@ mod tests {
         assert_ne!(ids[0], ids[1]);
     }
 
+    #[test]
+    fn workspace_cursor_identity_survives_both_workspace_and_child_rank_changes() {
+        let row = |kind: RowKind, depth: u8, label: &str| AttribRow {
+            depth,
+            kind,
+            label: label.into(),
+            cpu_pct: None,
+            share_of_total: None,
+            rss: None,
+            target: None,
+        };
+        let before = vec![
+            row(RowKind::Workspace, 0, "alpha"),
+            row(RowKind::Worktree, 1, "alpha/main"),
+            row(RowKind::Workspace, 0, "beta"),
+            row(RowKind::Worktree, 1, "beta/main"),
+        ];
+        let after = vec![
+            row(RowKind::Workspace, 0, "beta"),
+            row(RowKind::Worktree, 1, "beta/main"),
+            row(RowKind::Workspace, 0, "alpha"),
+            row(RowKind::Worktree, 1, "alpha/feature"),
+        ];
+        let before_ids = row_ids(&before);
+        let after_ids = row_ids(&after);
+        assert_eq!(before_ids[0], after_ids[2], "workspace row remains stable");
+        assert_ne!(before_ids[1], after_ids[3], "busiest child identity changes");
+
+        let owners = vec![
+            PaneOwner {
+                pane_id: 1,
+                workspace: "alpha".into(),
+                worktree: "alpha/main".into(),
+                worktree_path: Some("/wt/alpha-main".into()),
+                tab: "1".into(),
+                program: None,
+            },
+            PaneOwner {
+                pane_id: 2,
+                workspace: "alpha".into(),
+                worktree: "alpha/feature".into(),
+                worktree_path: Some("/wt/alpha-feature".into()),
+                tab: "1".into(),
+                program: None,
+            },
+            PaneOwner {
+                pane_id: 3,
+                workspace: "beta".into(),
+                worktree: "beta/main".into(),
+                worktree_path: Some("/wt/beta-main".into()),
+                tab: "1".into(),
+                program: None,
+            },
+        ];
+        let before_acts = row_acts(&owners, &before);
+        let after_acts = row_acts(&owners, &after);
+        assert_eq!(before_acts[0].id, after_acts[2].id);
+        assert_eq!(
+            before_acts[0].enter,
+            Some(DetailAction::FocusWorktree("/wt/alpha-main".into()))
+        );
+        assert_eq!(
+            after_acts[2].enter,
+            Some(DetailAction::FocusWorktree("/wt/alpha-feature".into()))
+        );
+    }
+
     fn model() -> FrameModel {
         let owner = |id: u32, ws: &str, wt: &str| PaneOwner {
             pane_id: id,
@@ -542,7 +619,7 @@ mod tests {
                     start_time: 0,
                     start_ticks: None,
                     name: "node".into(),
-                    cpu_pct: 30.0,
+                    cpu_pct: Some(30.0),
                     rss_bytes: 1 << 20,
                     run_secs: 0,
                     owner: thegn_metrics::ProcOwner::Pane(1),

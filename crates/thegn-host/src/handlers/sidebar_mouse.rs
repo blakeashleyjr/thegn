@@ -4,14 +4,14 @@
 //! pinned) to thin dispatch arms.
 //!
 //! The gesture state machine is pure over the model + hit geometry
-//! ([`crate::sidebar_view::hit_rows`], the same `build_sidebar` pass the
+//! (`crate::sidebar_view::hit_rows`, the same `build_sidebar` pass the
 //! renderer painted), so transitions are unit-testable without a terminal.
 //! Drag feedback rides `FrameModel::sidebar_drag`; drops reuse the keyboard
 //! paths (`apply_order_plan` / `apply_folder_order` / `move_workspace_by_slug` —
 //! inheriting the computed-sort→Manual flip and home anchoring — and
 //! `file_worktree_path` / `unfile_worktree_path`).
 //!
-//! Worktree drops resolve through [`crate::sidebar_order`], so a release
+//! Worktree drops resolve through `crate::sidebar_order`, so a release
 //! *between two rows inside a folder* files the worktree into that folder and
 //! positions it there in one write. The drop is a single resolved plan, not the
 //! bounded step-swap loop this used to run — that loop stepped through a flat,
@@ -75,7 +75,7 @@ pub(crate) enum Spot {
     /// deliberately no "at the tail" variant: under displacement the tail is
     /// just the last row's slot, so every reorder names a row. Only the header
     /// affordances mean "land last", and they say so with
-    /// [`crate::sidebar_order::Landing::Tail`].
+    /// `crate::sidebar_order::Landing::Tail`.
     ///
     /// `folder` is the **destination run** for a worktree drag — `None` for the
     /// loose list, `Some(id)` for a folder. Carrying it here is what lets a drop
@@ -90,10 +90,12 @@ pub(crate) enum Spot {
     /// File the worktree into this folder (same workspace only).
     FileInto {
         folder_name: String,
+        folder_pin_key: String,
         viz_index: usize,
     },
     /// Move the worktree out of its folder (drop on its own workspace header).
     Unfile {
+        workspace_pin_key: String,
         viz_index: usize,
     },
     Invalid,
@@ -103,7 +105,7 @@ impl Spot {
     fn viz(&self) -> DragSpotViz {
         match self {
             Spot::Reorder { viz, .. } => viz.clone(),
-            Spot::FileInto { viz_index, .. } | Spot::Unfile { viz_index } => {
+            Spot::FileInto { viz_index, .. } | Spot::Unfile { viz_index, .. } => {
                 DragSpotViz::Target(*viz_index)
             }
             Spot::Invalid => DragSpotViz::Invalid,
@@ -138,6 +140,10 @@ pub(crate) struct MouseUi {
     last_click: Option<(String, Instant)>,
     /// Row heights as the pressed frame painted them, held for the gesture.
     lock: Option<crate::sidebar_view::SidebarLayoutLock>,
+    /// Screen row of the latest drag sample, so the spot can be re-resolved
+    /// when the rows move under a pointer that is held still (mode 1002 sends
+    /// nothing until the cell changes).
+    last_y: Option<usize>,
 }
 
 impl MouseUi {
@@ -184,6 +190,12 @@ pub(crate) enum PressOut {
     },
     /// The hinted action of an EmptyHint row (Enter-equivalent).
     Outcome(SidebarOutcome),
+    /// Cycle the sidebar mode full → rail → hidden, exactly like
+    /// `Action::ToggleSidebar` (the header mode chip and the rail's top
+    /// glyph). A variant of its own rather than a `Synthetic` outcome: the
+    /// mouse arm handles only a few synthesized actions and silently dropped
+    /// this one, so the documented click did nothing.
+    CycleMode,
 }
 
 /// Left press over the sidebar: set the cursor, resolve caret clicks and
@@ -215,12 +227,9 @@ pub(crate) fn on_left_press(
             return PressOut::Outcome(SidebarOutcome::SortMenu);
         }
         // The mode chip cycles the sidebar full → rail → hidden, exactly
-        // like the `ToggleSidebar` binding (the same synthesis as the
-        // EmptyHint's `NewTerminal` below).
+        // like the `ToggleSidebar` binding (see `PressOut::CycleMode`).
         if over(chips.mode.as_ref()) {
-            return PressOut::Outcome(SidebarOutcome::Synthetic(
-                crate::keymap::Action::ToggleSidebar,
-            ));
+            return PressOut::CycleMode;
         }
         if over(chips.layout.as_ref()) {
             return match sb.toggle_flat(model, session) {
@@ -233,15 +242,20 @@ pub(crate) fn on_left_press(
     // start below it, so `row_at` never resolves it. A click there cycles the
     // mode like the full sidebar's header chip.
     if model.sidebar_rail && my == rect.y {
-        return PressOut::Outcome(SidebarOutcome::Synthetic(
-            crate::keymap::Action::ToggleSidebar,
-        ));
+        return PressOut::CycleMode;
     }
     let hits = hit_rows(model, rect);
     let Some(hit) = row_at(&hits, my).cloned() else {
         return PressOut::Consumed;
     };
     sb.cursor = hit.visible_index;
+    // A press focuses the sidebar (the caller moves the focus zone, and the
+    // loop mirrors it into `sb.focused` before the next paint). Mark it here,
+    // after the hit test, so a toggle below that rebuilds the rows re-anchors
+    // the cursor on the clicked row; an unfocused rebuild would snap it back
+    // to the active worktree. `model.sidebar_focused` (the painted geometry)
+    // is untouched until the next `sync`.
+    sb.focused = true;
 
     // The "show more" / "show fewer" row is a button: any click flips it
     // (it carries no caret, mark, drag or activation of its own).
@@ -302,7 +316,10 @@ pub(crate) fn on_left_press(
     let double = ui.last_click.as_ref().is_some_and(|(k, at)| {
         *k == hit.pin_key && now.duration_since(*at).as_millis() <= DOUBLE_CLICK_MS
     });
-    ui.last_click = Some((hit.pin_key.clone(), now));
+    // A completed double-click consumes the pair: the next press starts a new
+    // count, so a third quick click is a single click again rather than a
+    // second double that folds the header straight back open.
+    ui.last_click = (!double).then(|| (hit.pin_key.clone(), now));
 
     // Arm a potential drag on draggable rows (live non-home worktrees and
     // DB-backed workspaces). The press still activates below — a drag that
@@ -329,6 +346,24 @@ pub(crate) fn on_left_press(
     // the same `tab_target` the primary row carries, which is the whole of what
     // a mirror may do (no pin, mark, rename, close or delete reaches it).
     if hit.kind.is_collapsible() {
+        if hit.kind == RowKind::Workspace
+            && model
+                .sidebar_rows
+                .iter()
+                .filter(|row| row.visible)
+                .nth(hit.visible_index)
+                .is_some_and(|row| {
+                    row.child_count > 0
+                        && row.collapsed
+                        && model.sidebar_display.inactive_workspaces
+                            == thegn_core::config::InactiveWorkspaces::Main
+                })
+        {
+            return match sb.toggle_collapse(model, session) {
+                SidebarOutcome::Redraw => PressOut::Consumed,
+                out => PressOut::Outcome(out),
+            };
+        }
         // The derived "Other" group has nothing to select FOR (no rename,
         // file, pin or drag), so a single click folds it.
         if double || hit.kind == RowKind::OtherGroup || hit.kind == RowKind::BatchGroup {
@@ -404,8 +439,7 @@ pub(crate) fn on_menu_mouse(
     if !press {
         return None;
     }
-    if my >= mrect.y && my < mrect.y + mrect.rows {
-        let i = my - mrect.y;
+    if let Some(i) = crate::sidebar_view::menu_entry_at(&menu, mrect, my) {
         if let Some(entry) = menu.entries.get(i).filter(|e| !e.is_separator()) {
             let id = entry.id.clone();
             sb.menu = None;
@@ -417,7 +451,7 @@ pub(crate) fn on_menu_mouse(
                 .sidebar_rows
                 .iter()
                 .filter(|r| r.visible)
-                .position(|r| r.pin_key == menu.target_pin_key)
+                .position(|r| menu.targets(r))
             else {
                 model.status = "That row is gone — menu closed".into();
                 sb.sync(model);
@@ -445,6 +479,7 @@ pub(crate) fn on_drag_move(
     rect: crate::compositor::Rect,
     my: usize,
 ) -> bool {
+    ui.last_y = Some(my);
     match std::mem::take(&mut ui.drag) {
         DragPhase::Idle => {
             ui.drag = DragPhase::Idle;
@@ -496,6 +531,28 @@ pub(crate) fn on_drag_move(
     }
 }
 
+/// Re-resolve a live drag against the model about to be painted, and report
+/// whether the feedback changed (the caller then repaints the sidebar).
+///
+/// A hydration replaces the whole `FrameModel`, which drops `sidebar_drag`
+/// (the rule blinked out until the pointer next changed cell) and can re-sort
+/// or prune rows while the pointer is held still, leaving the stored spot
+/// naming a row the user is no longer over. Recomputing from the last sample
+/// keeps the painted rule and the eventual drop in agreement.
+pub(crate) fn restamp_drag(
+    ui: &mut MouseUi,
+    model: &mut FrameModel,
+    rect: crate::compositor::Rect,
+) -> bool {
+    let (DragPhase::Dragging { src, spot }, Some(my)) = (&mut ui.drag, ui.last_y) else {
+        return false;
+    };
+    let before = model.sidebar_drag.clone();
+    *spot = spot_at(model, rect, src, my);
+    apply_viz(model, rect, src, spot);
+    model.sidebar_drag != before
+}
+
 /// How far to walk the cursor for a drag sample at screen row `my` — 0 inside
 /// the list, and otherwise **proportional to the overshoot** past the edge
 /// (capped, mirroring the pane-selection drag in `run.rs`).
@@ -523,7 +580,7 @@ pub(crate) fn autoscroll_step(my: usize, rect: crate::compositor::Rect) -> isize
 }
 
 /// What a button release resolved to. Pure: the caller executes any drop via
-/// [`perform_drop`] (which owns the persistence side effects), keeping this
+/// `perform_drop` (which owns the persistence side effects), keeping this
 /// state machine testable without a terminal.
 #[derive(Debug, PartialEq)]
 pub(crate) enum ReleaseOut {
@@ -611,23 +668,23 @@ fn drag_src_for(
 }
 
 /// Resolve the pointer's drop spot for `src` — the thin geometry adapter over
-/// [`spot_for_hover`], which owns the actual rule.
+/// `spot_for_hover`, which owns the actual rule.
 ///
 /// **The drag path clamps; the click path does not.** Inside the sidebar's rect
-/// a sample resolves to the NEAREST painted row ([`row_at_clamped`]), so the
+/// a sample resolves to the NEAREST painted row (`row_at_clamped`), so the
 /// blank tail below the last row — and the gap above the first — are not dead
 /// drop zones: they are inside the surface the gesture owns and they look like
-/// part of the list, but a strict [`row_at`] resolved them to `Invalid` and a
+/// part of the list, but a strict `row_at` resolved them to `Invalid` and a
 /// release there silently did nothing. `on_left_press` / `on_right_press` keep
-/// the strict [`row_at`], because clicking blank space below the list must not
+/// the strict `row_at`, because clicking blank space below the list must not
 /// select the last row.
 ///
-/// Outside the rect stays [`Spot::Invalid`]: the surface keeps a boundary, so a
+/// Outside the rect stays `Spot::Invalid`: the surface keeps a boundary, so a
 /// drag that wanders onto the masthead or the panel still resolves to nothing
 /// and releases harmlessly.
 ///
-/// Safe by construction — the clamp only CHOOSES a row; [`spot_for_hover`]
-/// still validates it and returns [`Spot::Invalid`] for a cross-workspace row,
+/// Safe by construction — the clamp only CHOOSES a row; `spot_for_hover`
+/// still validates it and returns `Spot::Invalid` for a cross-workspace row,
 /// for home's anchored slot, and for the source row itself. So this turns
 /// "nothing happens" into "the nearest row", never into a wrong drop.
 fn spot_at(model: &FrameModel, rect: crate::compositor::Rect, src: &DragSrc, my: usize) -> Spot {
@@ -648,7 +705,7 @@ fn spot_at(model: &FrameModel, rect: crate::compositor::Rect, src: &DragSrc, my:
 /// cell tall, so there is no sub-row resolution to base a "top half / bottom
 /// half" on: the hovered row's SLOT is the destination, and the row it displaces
 /// shifts one step toward where the source came from (see
-/// [`crate::sidebar_order::place_at`]).
+/// `crate::sidebar_order::place_at`).
 ///
 /// The previous rule split each row at `hit.height.div_ceil(2)`, which for a
 /// 1-cell row is always the top half — so every drop meant "insert before the
@@ -674,9 +731,13 @@ pub(crate) fn spot_for_hover(
             match row.kind {
                 RowKind::Folder => Spot::FileInto {
                     folder_name: row.label.clone(),
+                    folder_pin_key: row.pin_key.clone(),
                     viz_index: hovered,
                 },
-                RowKind::Workspace => Spot::Unfile { viz_index: hovered },
+                RowKind::Workspace => Spot::Unfile {
+                    workspace_pin_key: row.pin_key.clone(),
+                    viz_index: hovered,
+                },
                 RowKind::Worktree => {
                     let Some(anchor) = row.worktree_path.as_deref() else {
                         return Spot::Invalid;
@@ -689,7 +750,7 @@ pub(crate) fn spot_for_hover(
                     };
                     // Home is anchored at the head of the loose run: its slot is
                     // not a destination, whatever part of the row you are over.
-                    if h == 0 && runs[dest_ri].members[0].home {
+                    if runs[dest_ri].members[h].home {
                         return Spot::Invalid;
                     }
                     // The hovered row's own run is the destination — this is what
@@ -738,7 +799,10 @@ pub(crate) fn spot_for_hover(
                         RowKind::Folder => r.folder_id,
                         // The "Other" group's and a batch row's rows belong
                         // to no folder.
-                        RowKind::OtherGroup | RowKind::BatchGroup => None,
+                        // The derived Pipelines group (at the workspace's
+                        // tail, after the last folder) and its lanes/leaves
+                        // belong to no folder either.
+                        RowKind::OtherGroup | RowKind::BatchGroup | RowKind::PipelineGroup => None,
                         RowKind::Worktree if r.depth < 2 => None,
                         _ => acc,
                     })
@@ -803,7 +867,7 @@ pub(crate) fn spot_for_hover(
 
 /// A drop resolved to the new order it implies, before anything is applied.
 ///
-/// Split out of [`perform_drop`] so the ordering half of a drop is testable:
+/// Split out of `perform_drop` so the ordering half of a drop is testable:
 /// the `Spot::Reorder` arms need neither a `TerminalWaker` nor a refresh
 /// channel (`apply_order_plan` / `apply_folder_order` take only
 /// `(model, session)`), but `TerminalWaker` has a private field and no public
@@ -821,6 +885,13 @@ pub(crate) enum Resolved {
 /// What `spot` would do to the order, or `None` when the drop is a no-op or
 /// its anchor vanished mid-drag. Pure: reads the model, changes nothing.
 pub(crate) fn resolve_reorder(model: &FrameModel, src: &DragSrc, spot: &Spot) -> Option<Resolved> {
+    if !model
+        .sidebar_rows
+        .iter()
+        .any(|row| row.visible && row.pin_key == src.pin_key())
+    {
+        return None;
+    }
     let Spot::Reorder {
         slot_pin_key,
         folder,
@@ -862,7 +933,7 @@ pub(crate) fn resolve_reorder(model: &FrameModel, src: &DragSrc, spot: &Spot) ->
     }
 }
 
-/// Apply a resolved reorder drop. The waker-free half of [`perform_drop`].
+/// Apply a resolved reorder drop. The waker-free half of `perform_drop`.
 pub(crate) fn apply_reorder_drop(
     sb: &mut SidebarState,
     model: &mut FrameModel,
@@ -888,12 +959,56 @@ pub(crate) fn apply_reorder_drop(
     }
 }
 
+/// Validate cached drag identities against the model that will receive the
+/// drop. A fold can invalidate both the source and a header target before the
+/// next frame has had a chance to restamp the pointer.
+fn drop_targets_visible(model: &FrameModel, src: &DragSrc, spot: &Spot) -> bool {
+    let source_visible = model
+        .sidebar_rows
+        .iter()
+        .any(|row| row.visible && row.pin_key == src.pin_key());
+    if !source_visible {
+        return false;
+    }
+    match spot {
+        Spot::FileInto {
+            folder_name,
+            folder_pin_key,
+            viz_index,
+        } => model
+            .sidebar_rows
+            .iter()
+            .filter(|row| row.visible)
+            .nth(*viz_index)
+            .is_some_and(|row| {
+                row.kind == RowKind::Folder
+                    && row.label == *folder_name
+                    && row.pin_key == *folder_pin_key
+                    && matches!(src, DragSrc::Worktree { slug, .. } if row.workspace_slug == *slug)
+            }),
+        Spot::Unfile {
+            workspace_pin_key,
+            viz_index,
+        } => model
+            .sidebar_rows
+            .iter()
+            .filter(|row| row.visible)
+            .nth(*viz_index)
+            .is_some_and(|row| {
+                row.kind == RowKind::Workspace
+                    && row.pin_key == *workspace_pin_key
+                    && matches!(src, DragSrc::Worktree { slug, .. } if row.workspace_slug == *slug)
+            }),
+        _ => true,
+    }
+}
+
 /// The workspace slug behind a workspace header row's `pin_key`.
 fn slug_of_pin_key(model: &FrameModel, key: &str) -> Option<String> {
     model
         .sidebar_rows
         .iter()
-        .find(|r| r.kind == RowKind::Workspace && r.pin_key == key)
+        .find(|r| r.visible && r.kind == RowKind::Workspace && r.pin_key == key)
         .map(|r| r.workspace_slug.clone())
 }
 
@@ -908,6 +1023,9 @@ pub(crate) fn perform_drop(
     src: &DragSrc,
     spot: &Spot,
 ) {
+    if !drop_targets_visible(model, src, spot) {
+        return;
+    }
     match (src, spot) {
         (_, Spot::Invalid) => {}
         (DragSrc::Worktree { path, slug, .. }, Spot::FileInto { folder_name, .. }) => {
@@ -994,7 +1112,7 @@ fn path_of_pin_key(model: &FrameModel, key: &str) -> Option<String> {
     model
         .sidebar_rows
         .iter()
-        .find(|r| r.kind.is_worktree() && r.pin_key == key)
+        .find(|r| r.visible && r.kind.is_worktree() && r.pin_key == key)
         .and_then(|r| r.worktree_path.clone())
 }
 
@@ -1003,7 +1121,7 @@ fn folder_id_of_pin_key(model: &FrameModel, key: &str) -> Option<i64> {
     model
         .sidebar_rows
         .iter()
-        .find(|r| r.kind == RowKind::Folder && r.pin_key == key)
+        .find(|r| r.visible && r.kind == RowKind::Folder && r.pin_key == key)
         .and_then(|r| r.folder_id)
 }
 
@@ -1091,6 +1209,62 @@ mod tests {
         (model, rect)
     }
 
+    #[test]
+    fn short_menu_wheel_reveals_and_clicks_the_displayed_action() {
+        let (mut model, mut rect) = fixture();
+        rect.rows = 6;
+        let entries = (0..7)
+            .map(|index| {
+                if index == 6 {
+                    crate::sidebar_view::RowMenuEntry::new("toggle-flat", "Flat mode", None)
+                } else {
+                    crate::sidebar_view::RowMenuEntry::new(
+                        &format!("action-{index}"),
+                        &format!("Action {index}"),
+                        None,
+                    )
+                }
+            })
+            .collect();
+        let mut sb = SidebarState {
+            menu: Some(crate::sidebar_view::RowMenu {
+                anchor: 0,
+                target_pin_key: "app".into(),
+                target_slug: "app".into(),
+                entries,
+                cursor: 0,
+            }),
+            ..SidebarState::default()
+        };
+        sb.sync(&mut model);
+        let session = crate::session::Session::default();
+
+        for _ in 0..6 {
+            assert!(
+                on_menu_mouse(&mut sb, &mut model, &session, rect, 0, false, Some(false)).is_none()
+            );
+        }
+        let menu = sb.menu.as_ref().expect("menu remains open after wheel");
+        assert_eq!(menu.cursor, 6);
+        let frame = crate::sidebar_view::build_sidebar(&model, rect, model.sidebar_scroll);
+        let mrect = menu_rect(rect, &frame, menu);
+        let mut surface = termwiz::surface::Surface::new(rect.cols, rect.rows);
+        crate::sidebar_view::draw_sidebar(&mut surface, rect, &model);
+        assert!(surface.screen_chars_to_string().contains("Flat mode"));
+
+        let outcome = on_menu_mouse(
+            &mut sb,
+            &mut model,
+            &session,
+            rect,
+            mrect.y + mrect.rows - 1,
+            true,
+            None,
+        );
+        assert!(matches!(outcome, Some(SidebarOutcome::Redraw)));
+        assert!(sb.view.flat, "the action displayed on the clicked row ran");
+    }
+
     fn y_of(model: &crate::chrome::FrameModel, rect: crate::compositor::Rect, pin: &str) -> usize {
         let hits = hit_rows(model, rect);
         let visible: Vec<&SidebarRow> = model.sidebar_rows.iter().filter(|r| r.visible).collect();
@@ -1135,6 +1309,39 @@ mod tests {
             Spot::Invalid,
             "nothing may displace home"
         );
+    }
+
+    #[test]
+    fn spot_worktree_rejects_home_even_when_pins_precede_it() {
+        let (mut model, rect) = fixture();
+        model.sidebar_rows.insert(
+            1,
+            SidebarRow {
+                pin_key: "app/pinned".into(),
+                ..wt_row("app", "pinned", 4)
+            },
+        );
+
+        assert_eq!(
+            spot_on(&model, rect, &src_feat(), "app/home"),
+            Spot::Invalid,
+            "hovering home must never show a drop target even when it is not first in the run"
+        );
+    }
+
+    #[test]
+    fn spot_for_hover_rejects_home_below_a_pinned_worktree() {
+        let (mut model, _) = fixture();
+        model
+            .sidebar_rows
+            .insert(1, wt_row("app", "pinned-above-home", 4));
+        let src = DragSrc::Worktree {
+            pin_key: "app/feat".into(),
+            slug: "app".into(),
+            path: "/wt/feat".into(),
+        };
+
+        assert_eq!(spot_for_hover(&model.sidebar_rows, 2, &src), Spot::Invalid);
     }
 
     #[test]
@@ -1312,7 +1519,10 @@ mod tests {
         // Idle release is not a sidebar gesture.
         assert_eq!(on_release(&mut ui, &mut model), ReleaseOut::NotOurs);
         // A drag hands back the drop for the caller to execute.
-        let spot = Spot::Unfile { viz_index: 1 };
+        let spot = Spot::Unfile {
+            workspace_pin_key: "app".into(),
+            viz_index: 1,
+        };
         ui.drag = DragPhase::Dragging {
             src: src_feat(),
             spot: spot.clone(),
@@ -1446,7 +1656,10 @@ mod tests {
         let mut ui = MouseUi {
             drag: DragPhase::Dragging {
                 src,
-                spot: Spot::Unfile { viz_index: 0 },
+                spot: Spot::Unfile {
+                    workspace_pin_key: "app".into(),
+                    viz_index: 0,
+                },
             },
             ..Default::default()
         };
@@ -1460,6 +1673,117 @@ mod tests {
         ));
         assert!(sb.scroll > 0, "the viewport advanced");
         assert_eq!(sb.cursor, 3, "the selection stayed put");
+    }
+
+    /// Twelve workspaces of three rows each — far more than the 8-row list
+    /// window `long_rect` leaves (header + blank above it).
+    fn long_fixture() -> (crate::chrome::FrameModel, crate::compositor::Rect) {
+        let mut rows = Vec::new();
+        for w in 0..12 {
+            let slug = format!("ws{w}");
+            rows.push(ws_row(&slug));
+            rows.push(wt_row(&slug, &format!("{slug}-a"), 2 * w));
+            rows.push(wt_row(&slug, &format!("{slug}-b"), 2 * w + 1));
+        }
+        let model = crate::chrome::FrameModel {
+            sidebar_rows: rows,
+            ..Default::default()
+        };
+        let rect = crate::compositor::Rect {
+            x: 0,
+            y: 0,
+            cols: 30,
+            rows: 10,
+        };
+        (model, rect)
+    }
+
+    #[test]
+    fn a_focused_sidebar_does_not_undo_drag_autoscroll() {
+        // The owner's report: dragging a workspace up a long list is jerky and
+        // lands in the wrong place. Pressing a header focuses the sidebar and
+        // parks the cursor on it; the loop then settles the window every drag
+        // frame, and a FOCUSED settle reveals the cursor — snapping back every
+        // autoscroll step while the spot had been resolved against the
+        // scrolled (never painted) window.
+        let (mut model, rect) = long_fixture();
+        let src_index = 33; // ws11's header, the last workspace
+        let mut sb = SidebarState {
+            focused: true,
+            cursor: src_index,
+            ..Default::default()
+        };
+        sb.settle_scroll(&mut model, rect, true);
+        let start = sb.scroll;
+        assert!(start > 0, "the dragged header starts scrolled into view");
+        let mut ui = MouseUi {
+            drag: DragPhase::Dragging {
+                src: DragSrc::Workspace {
+                    pin_key: "ws11".into(),
+                    slug: "ws11".into(),
+                },
+                spot: Spot::Invalid,
+            },
+            ..Default::default()
+        };
+        // Hold the pointer in the top pull band, one loop iteration per sample.
+        for _ in 0..6 {
+            assert!(on_drag_move(&mut ui, &mut sb, &mut model, rect, rect.y));
+            sb.settle_scroll(&mut model, rect, !ui.drag_active());
+        }
+        assert!(
+            sb.scroll < start,
+            "autoscroll made progress up the list ({start} -> {})",
+            sb.scroll
+        );
+        let DragPhase::Dragging { src, spot } = &ui.drag else {
+            panic!("still dragging");
+        };
+        assert_eq!(
+            *spot,
+            spot_at(&model, rect, src, rect.y),
+            "the stored spot matches the window that will be painted"
+        );
+    }
+
+    #[test]
+    fn restamp_restores_drag_feedback_after_a_model_swap() {
+        // A hydration replaces the FrameModel mid-gesture: `sidebar_drag` is
+        // dropped (the rule blinked out until the pointer next changed cell)
+        // and the rows may have moved under the held pointer.
+        let (mut model, rect) = fixture();
+        let mut sb = SidebarState::default();
+        let mut ui = MouseUi {
+            drag: DragPhase::Pressed {
+                src: DragSrc::Workspace {
+                    pin_key: "lib".into(),
+                    slug: "lib".into(),
+                },
+            },
+            ..Default::default()
+        };
+        let y = y_of(&model, rect, "app/feat");
+        assert!(on_drag_move(&mut ui, &mut sb, &mut model, rect, y));
+        assert!(model.sidebar_drag.is_some());
+        assert!(
+            !restamp_drag(&mut ui, &mut model, rect),
+            "an unchanged model needs no repaint"
+        );
+
+        // The swap: feedback gone, and app's rows pruned under the pointer.
+        model.sidebar_drag = None;
+        model
+            .sidebar_rows
+            .retain(|r| r.workspace_slug != "app" || r.kind == RowKind::Workspace);
+        assert!(
+            restamp_drag(&mut ui, &mut model, rect),
+            "feedback is repainted"
+        );
+        assert!(model.sidebar_drag.is_some());
+        let DragPhase::Dragging { src, spot } = &ui.drag else {
+            panic!("still dragging");
+        };
+        assert_eq!(*spot, spot_at(&model, rect, src, y));
     }
 
     // --- folder-aware drop resolution ------------------------------------
@@ -2357,8 +2681,81 @@ mod tests {
         );
     }
 
+    /// A completed double-click consumes the click pair: a third quick press
+    /// on a header is a single click again, so the header the double folded
+    /// stays folded instead of being toggled straight back open.
+    #[test]
+    fn a_triple_click_does_not_fold_a_header_twice() {
+        let (model, rect) = fixture();
+        let _state = crate::testenv::IsolatedState::new();
+        let session = crate::session::Session::default();
+        let mut ui = MouseUi::default();
+        let mut sb = SidebarState::default();
+        let y = y_of(&model, rect, "app/folder:1");
+        // Off the caret cell, so only the double-click rule can fold.
+        let mx = rect.cols - 1;
+        let t0 = Instant::now();
+        let press = |ui: &mut MouseUi, sb: &mut SidebarState, at: Instant| {
+            // A fresh copy of the rows each time: the fold rebuilds the model
+            // from data carriers this fixture does not have.
+            let mut m = model.clone();
+            on_left_press(ui, sb, &mut m, &session, rect, mx, y, false, at);
+        };
+        press(&mut ui, &mut sb, t0);
+        assert!(
+            !sb.view.collapsed.contains("app/folder:1"),
+            "single click selects"
+        );
+        press(&mut ui, &mut sb, t0 + std::time::Duration::from_millis(100));
+        assert!(
+            sb.view.collapsed.contains("app/folder:1"),
+            "double-click folds"
+        );
+        press(&mut ui, &mut sb, t0 + std::time::Duration::from_millis(200));
+        assert!(
+            sb.view.collapsed.contains("app/folder:1"),
+            "the third click starts a new count and must not unfold"
+        );
+    }
+
+    /// Folders reorder among folders only: the derived Pipelines group sits
+    /// after the last folder but inside no folder, so hovering it (or its
+    /// rows) is not a drop spot — it used to resolve to the last folder.
+    #[test]
+    fn folder_drag_over_the_pipelines_group_is_invalid() {
+        let mut pipelines = SidebarRow {
+            folder_gone: false,
+            pin_key: "pipeline/group:app".into(),
+            ..SidebarRow::base(RowKind::PipelineGroup, 1, "Pipelines", "app")
+        };
+        pipelines.child_count = 1;
+        let rows = vec![
+            ws_row("app"),
+            folder_row("app", 1, "Backend"),
+            folder_row("app", 2, "Frontend"),
+            SidebarRow {
+                depth: 2,
+                ..wt_row("app", "ui", 1)
+            },
+            pipelines,
+            pipeline_wt_row("app", "lane", 2),
+        ];
+        let src = DragSrc::Folder {
+            pin_key: "app/folder:1".into(),
+            slug: "app".into(),
+            folder_id: 1,
+        };
+        // Sanity: a row filed in Frontend still resolves to Frontend.
+        assert!(matches!(
+            spot_for_hover(&rows, 3, &src),
+            Spot::Reorder { ref slot_pin_key, .. } if slot_pin_key == "app/folder:2"
+        ));
+        assert_eq!(spot_for_hover(&rows, 4, &src), Spot::Invalid);
+        assert_eq!(spot_for_hover(&rows, 5, &src), Spot::Invalid);
+    }
+
     /// The header's mode chip cycles the sidebar mode: a click on any of its
-    /// painted cells synthesizes `ToggleSidebar` (full → rail → hidden), from
+    /// painted cells returns `PressOut::CycleMode` (full → rail → hidden), from
     /// the same `header_chips` geometry the painter uses.
     #[test]
     fn clicking_the_header_mode_chip_toggles_the_sidebar() {
@@ -2402,12 +2799,7 @@ mod tests {
                 Instant::now(),
             );
             assert!(
-                matches!(
-                    out,
-                    PressOut::Outcome(SidebarOutcome::Synthetic(
-                        crate::keymap::Action::ToggleSidebar
-                    ))
-                ),
+                matches!(out, PressOut::CycleMode),
                 "column {x} is on the mode chip"
             );
         }
@@ -2443,12 +2835,7 @@ mod tests {
             false,
             Instant::now(),
         );
-        assert!(matches!(
-            out,
-            PressOut::Outcome(SidebarOutcome::Synthetic(
-                crate::keymap::Action::ToggleSidebar
-            ))
-        ));
+        assert!(matches!(out, PressOut::CycleMode));
 
         sb.cursor = 3;
         let out = on_left_press(
@@ -2462,13 +2849,79 @@ mod tests {
             false,
             Instant::now(),
         );
-        assert!(!matches!(
-            out,
-            PressOut::Outcome(SidebarOutcome::Synthetic(
-                crate::keymap::Action::ToggleSidebar
-            ))
-        ));
+        assert!(!matches!(out, PressOut::CycleMode));
         assert_eq!(sb.cursor, 0, "row 1 is the first rail entry (app)");
+    }
+
+    /// Visible mode controls reach the same production mode dispatcher as the
+    /// keyboard toggle, and preserve focus outside the sidebar across both
+    /// full → rail and rail → hidden.
+    #[test]
+    fn visible_mode_controls_dispatch_all_mouse_transitions_with_focus_parity() {
+        let _state = crate::testenv::IsolatedState::new();
+        let (mut model, base_rect) = fixture();
+        let rect = crate::compositor::Rect {
+            cols: 60,
+            ..base_rect
+        };
+        let session = crate::session::Session::default();
+        let mut ui = MouseUi::default();
+        let mut sb = SidebarState::default();
+        let mut focus = crate::focus::FocusState {
+            zone: crate::focus::Zone::Center,
+            locked: false,
+        };
+
+        let (_, x, _) = crate::sidebar_view::header_chips(&model, rect)
+            .mode
+            .expect("full sidebar mode chip");
+        let focus_before_click = focus.zone;
+        focus.zone = crate::focus::Zone::Sidebar;
+        let out = on_left_press(
+            &mut ui,
+            &mut sb,
+            &mut model,
+            &session,
+            rect,
+            x,
+            rect.y,
+            false,
+            Instant::now(),
+        );
+        assert!(matches!(out, PressOut::CycleMode));
+        let (visible, _) =
+            crate::run::cycle_sidebar_mode(&mut sb, &mut focus, focus_before_click, 80);
+        sb.sync(&mut model);
+        assert!(visible);
+        assert_eq!(sb.mode, crate::layout::SidebarMode::Rail);
+        assert_eq!(focus.zone, crate::focus::Zone::Center);
+        assert!(model.sidebar_rail);
+
+        focus.zone = crate::focus::Zone::Panel;
+        let focus_before_click = focus.zone;
+        focus.zone = crate::focus::Zone::Sidebar;
+        let out = on_left_press(
+            &mut ui,
+            &mut sb,
+            &mut model,
+            &session,
+            crate::compositor::Rect {
+                cols: crate::layout::RAIL_COLS,
+                ..rect
+            },
+            1,
+            rect.y,
+            false,
+            Instant::now(),
+        );
+        assert!(matches!(out, PressOut::CycleMode));
+        let (visible, _) =
+            crate::run::cycle_sidebar_mode(&mut sb, &mut focus, focus_before_click, 80);
+        sb.sync(&mut model);
+        assert!(!visible);
+        assert_eq!(sb.mode, crate::layout::SidebarMode::Hidden);
+        assert_eq!(focus.zone, crate::focus::Zone::Panel);
+        assert!(!model.sidebar_rail);
     }
 
     /// A click on the "show more" row flips its group's expansion (and
@@ -2537,6 +2990,77 @@ mod tests {
         assert!(sb.view.batch_open.contains("batch:app/b158"));
     }
 
+    /// Clicking a batch row while the center pane has focus opens the batch
+    /// AND leaves the cursor on it; the toggle's rebuild must not snap the
+    /// cursor back to the active worktree as an unfocused rebuild does.
+    #[test]
+    fn a_click_on_an_unfocused_sidebar_keeps_the_cursor_on_the_batch() {
+        use crate::session::{GroupKind, Session, WorktreeGroup};
+        let _state = crate::testenv::IsolatedState::new();
+        let mut worktrees = vec![WorktreeGroup::new(
+            "app/main".to_string(),
+            GroupKind::Home,
+            "/tmp/app-main".to_string(),
+        )];
+        for n in ["a", "b"] {
+            worktrees.push(WorktreeGroup::new(
+                format!("app/b158-{n}"),
+                GroupKind::Branch,
+                format!("/tmp/app-b158-{n}"),
+            ));
+        }
+        let session = Session {
+            id: "s1".into(),
+            worktrees,
+            active: 0,
+        };
+        let mut model = crate::hydrate::build_initial_model(&session, None);
+        model.sidebar_workspaces = vec![("app".into(), "app".into(), "repo".into(), String::new())];
+        let mut sb = SidebarState::default();
+        sb.view.display.batch_group_min = 2;
+        sb.rebuild(&mut model, &session);
+        let batch_idx = |model: &crate::chrome::FrameModel| {
+            model
+                .sidebar_rows
+                .iter()
+                .filter(|r| r.visible)
+                .position(|r| r.kind == RowKind::BatchGroup)
+                .expect("a visible batch row")
+        };
+        let active = crate::run::visible_index_of_active(&model);
+        assert_ne!(sb.cursor, batch_idx(&model));
+        assert_eq!(sb.cursor, active, "unfocused cursor tracks the active row");
+
+        let rect = crate::compositor::Rect {
+            x: 0,
+            y: 0,
+            cols: 30,
+            rows: 20,
+        };
+        let pin = model
+            .sidebar_rows
+            .iter()
+            .find(|r| r.kind == RowKind::BatchGroup)
+            .map(|r| r.pin_key.clone())
+            .unwrap();
+        let y = y_of(&model, rect, &pin);
+        let out = on_left_press(
+            &mut MouseUi::default(),
+            &mut sb,
+            &mut model,
+            &session,
+            rect,
+            8,
+            y,
+            false,
+            Instant::now(),
+        );
+        assert!(matches!(out, PressOut::Consumed));
+        assert!(sb.view.batch_open.contains(&pin));
+        assert_eq!(sb.cursor, batch_idx(&model), "cursor stays on the batch");
+        assert_eq!(model.sidebar_selected, sb.cursor);
+    }
+
     #[test]
     fn a_batch_row_is_not_draggable() {
         let (mut model, rect) = fixture();
@@ -2555,5 +3079,209 @@ mod tests {
         let sb = SidebarState::default();
         let session = crate::session::Session::default();
         assert!(drag_src_for(&sb, &model, &session, hit).is_none());
+    }
+}
+
+#[cfg(test)]
+mod inactive_workspace_click_tests {
+    use super::*;
+    use crate::session::{GroupKind, Session, WorktreeGroup};
+
+    #[test]
+    fn a_single_click_on_the_folded_header_expands_its_hidden_count() {
+        let _state = crate::testenv::IsolatedState::new();
+        let session = Session {
+            id: "/repos/alpha".into(),
+            worktrees: vec![
+                WorktreeGroup::new("alpha/home", GroupKind::Home, "/repos/alpha"),
+                WorktreeGroup::new("alpha/topic", GroupKind::Branch, "/wt/alpha-topic"),
+                WorktreeGroup::new("beta/home", GroupKind::Home, "/repos/beta"),
+                WorktreeGroup::new("beta/topic", GroupKind::Branch, "/wt/beta-topic"),
+            ],
+            active: 0,
+        };
+        let mut model = crate::hydrate::build_initial_model(&session, None);
+        model.sidebar_workspaces = ["alpha", "beta"]
+            .into_iter()
+            .map(|slug| {
+                (
+                    slug.into(),
+                    slug.into(),
+                    "repo".into(),
+                    format!("/repos/{slug}"),
+                )
+            })
+            .collect();
+        let mut sb = SidebarState::default();
+        sb.view.display.inactive_workspaces = thegn_core::config::InactiveWorkspaces::Main;
+        sb.rebuild(&mut model, &session);
+        let rect = crate::compositor::Rect {
+            x: 0,
+            y: 0,
+            cols: 48,
+            rows: 12,
+        };
+        let hit = hit_rows(&model, rect)
+            .into_iter()
+            .find(|hit| {
+                hit.kind == RowKind::Workspace
+                    && model
+                        .sidebar_rows
+                        .iter()
+                        .filter(|row| row.visible)
+                        .nth(hit.visible_index)
+                        .is_some_and(|row| row.workspace_slug == "beta")
+            })
+            .expect("folded workspace header is hit-testable");
+        let x = hit
+            .caret_x
+            .expect("workspace headers expose their caret cell");
+        let mut ui = MouseUi::default();
+        let outcome = on_left_press(
+            &mut ui,
+            &mut sb,
+            &mut model,
+            &session,
+            rect,
+            x,
+            hit.y,
+            false,
+            Instant::now(),
+        );
+        assert!(matches!(outcome, PressOut::Consumed));
+        assert!(
+            model
+                .sidebar_rows
+                .iter()
+                .any(|row| { row.visible && row.workspace_slug == "beta" && row.label == "topic" })
+        );
+        assert!(
+            sb.view
+                .inactive_workspace_open
+                .contains(&("alpha".into(), "beta".into()))
+        );
+    }
+}
+
+#[cfg(test)]
+mod inactive_workspace_drop_tests {
+    use super::*;
+    use crate::sidebar::SidebarRow;
+
+    #[test]
+    fn cached_reorder_spots_cannot_resolve_hidden_worktree_or_folder_anchors() {
+        let source = SidebarRow {
+            folder_gone: false,
+            worktree_path: Some("/wt/source".into()),
+            pin_key: "inactive/source".into(),
+            ..SidebarRow::base(RowKind::Worktree, 1, "source", "inactive")
+        };
+        let hidden = SidebarRow {
+            folder_gone: false,
+            visible: false,
+            worktree_path: Some("/wt/hidden".into()),
+            pin_key: "inactive/hidden".into(),
+            ..SidebarRow::base(RowKind::Worktree, 1, "hidden", "inactive")
+        };
+        let model = FrameModel {
+            sidebar_rows: vec![
+                SidebarRow::base(RowKind::Workspace, 0, "inactive", "inactive"),
+                source.clone(),
+                hidden.clone(),
+            ],
+            ..FrameModel::default()
+        };
+        let src = DragSrc::Worktree {
+            pin_key: source.pin_key.clone(),
+            slug: "inactive".into(),
+            path: "/wt/source".into(),
+        };
+        let stale_worktree_spot = Spot::Reorder {
+            slot_pin_key: hidden.pin_key.clone(),
+            folder: None,
+            viz: DragSpotViz::InsertBefore(2),
+        };
+        assert_eq!(resolve_reorder(&model, &src, &stale_worktree_spot), None);
+        assert_eq!(
+            crate::sidebar_order::place_at(
+                &model.sidebar_rows,
+                "inactive",
+                "/wt/source",
+                None,
+                crate::sidebar_order::Landing::Slot("/wt/hidden"),
+            ),
+            None,
+            "the ordering layer independently rejects a hidden anchor"
+        );
+        assert!(!drop_targets_visible(
+            &model,
+            &src,
+            &Spot::FileInto {
+                folder_name: "hidden-folder".into(),
+                folder_pin_key: "inactive/folder:2".into(),
+                viz_index: 2,
+            }
+        ));
+        assert!(!drop_targets_visible(
+            &model,
+            &src,
+            &Spot::Unfile {
+                workspace_pin_key: "inactive".into(),
+                viz_index: 1,
+            }
+        ));
+
+        let source_folder = SidebarRow {
+            folder_id: Some(1),
+            pin_key: "inactive/folder:1".into(),
+            ..SidebarRow::base(RowKind::Folder, 1, "source-folder", "inactive")
+        };
+        let hidden_folder = SidebarRow {
+            visible: false,
+            folder_id: Some(2),
+            pin_key: "inactive/folder:2".into(),
+            ..SidebarRow::base(RowKind::Folder, 1, "hidden-folder", "inactive")
+        };
+        let folders = FrameModel {
+            sidebar_rows: vec![source_folder.clone(), hidden_folder.clone()],
+            ..FrameModel::default()
+        };
+        let folder_src = DragSrc::Folder {
+            pin_key: source_folder.pin_key.clone(),
+            slug: "inactive".into(),
+            folder_id: 1,
+        };
+        let stale_folder_spot = Spot::Reorder {
+            slot_pin_key: hidden_folder.pin_key.clone(),
+            folder: None,
+            viz: DragSpotViz::InsertBefore(1),
+        };
+        assert_eq!(
+            resolve_reorder(&folders, &folder_src, &stale_folder_spot),
+            None
+        );
+        assert_eq!(
+            crate::sidebar_order::displace_folder(&folders.sidebar_rows, "inactive", 1, 2),
+            None,
+            "the folder ordering layer independently rejects a hidden anchor"
+        );
+    }
+
+    #[test]
+    fn hover_resolution_uses_only_the_compact_visible_block() {
+        let rows = vec![
+            SidebarRow::base(RowKind::Workspace, 0, "inactive", "inactive"),
+            SidebarRow::base(RowKind::Worktree, 1, "home", "inactive"),
+            SidebarRow {
+                visible: false,
+                ..SidebarRow::base(RowKind::Worktree, 1, "hidden", "inactive")
+            },
+        ];
+        let src = DragSrc::Worktree {
+            pin_key: "active/topic".into(),
+            slug: "active".into(),
+            path: "/wt/topic".into(),
+        };
+        assert_eq!(spot_for_hover(&rows, 2, &src), Spot::Invalid);
     }
 }

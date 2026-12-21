@@ -1,5 +1,7 @@
+import json
 import os
 from pathlib import Path
+import shutil
 import stat
 import subprocess
 import tarfile
@@ -139,6 +141,270 @@ class ReleaseArtifactsRecipeTests(unittest.TestCase):
         for recipe_name in ("release-artifacts", "release-verify"):
             with self.subTest(recipe=recipe_name):
                 self.assertNotIn('"target/$target/release', extract_recipe_body(recipe_name))
+
+
+class ReleaseSmokeRecipeTests(unittest.TestCase):
+    def _write_executable(self, path, contents):
+        path.write_text(contents)
+        path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+    def _run_recipe(self, system, *, fail_command=None, candidate_exists=True):
+        with tempfile.TemporaryDirectory() as temp_root:
+            root = Path(temp_root)
+            cwd = root / "checkout"
+            stub_dir = root / "stubs"
+            (cwd / "scripts").mkdir(parents=True)
+            stub_dir.mkdir()
+            log = root / "commands.log"
+            candidate = cwd / "release-candidate"
+            if candidate_exists:
+                candidate.write_bytes(b"candidate")
+                candidate.chmod(0o755)
+
+            self._write_executable(
+                stub_dir / "uname",
+                f"#!/bin/sh\nprintf '%s\\n' '{system}'\n",
+            )
+            self._write_executable(
+                cwd / "scripts" / "check-glibc-floor.sh",
+                "#!/bin/sh\nprintf 'floor %s\\n' \"$*\" >> \"$COMMAND_LOG\"\n",
+            )
+            self._write_executable(
+                stub_dir / "docker",
+                "#!/bin/sh\n"
+                "printf 'docker %s\\n' \"$*\" >> \"$COMMAND_LOG\"\n"
+                "[ \"${FAIL_COMMAND:-}\" != docker ]\n",
+            )
+            self._write_executable(
+                stub_dir / "sudo",
+                "#!/bin/sh\n"
+                "printf 'sudo %s\\n' \"$*\" >> \"$COMMAND_LOG\"\n"
+                "[ \"${FAIL_COMMAND:-}\" != sudo ]\n",
+            )
+            env = os.environ.copy()
+            env.update(
+                {
+                    "COMMAND_LOG": str(log),
+                    "FAIL_COMMAND": fail_command or "",
+                    "PATH": f"{stub_dir}{os.pathsep}{env.get('PATH', '')}",
+                }
+            )
+            body = extract_recipe_body("release-smoke").replace(
+                "{{binary}}", str(candidate)
+            )
+            result = subprocess.run(
+                ["bash", "-c", body, "release-smoke", str(candidate)],
+                cwd=cwd,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            return result, log.read_text().splitlines() if log.exists() else []
+
+    def test_linux_release_smoke_checks_floor_and_runs_both_container_checks(self):
+        result, commands = self._run_recipe("Linux")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(any(line.startswith("floor ") and "2.28" in line for line in commands))
+        docker_commands = [line for line in commands if line.startswith("docker ")]
+        self.assertEqual(len(docker_commands), 3)
+        self.assertTrue(any("release-candidate" in line for line in docker_commands))
+        self.assertTrue(
+            any("test/first-run-smoke-test.sh" in line for line in docker_commands)
+        )
+
+    def test_darwin_release_smoke_runs_both_checks_as_nobody(self):
+        result, commands = self._run_recipe("Darwin")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(sum(line.startswith("sudo ") for line in commands), 2)
+        self.assertTrue(all("-u nobody" in line for line in commands))
+        self.assertIn("release-candidate", commands[0])
+        self.assertIn("test/first-run-smoke-test.sh", commands[1])
+
+    def test_missing_candidate_blocks_release_smoke(self):
+        result, commands = self._run_recipe("Linux", candidate_exists=False)
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(commands, [])
+
+    def test_failed_release_smoke_check_stops_the_recipe(self):
+        result, commands = self._run_recipe("Darwin", fail_command="sudo")
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(len(commands), 1)
+
+
+@unittest.skipUnless(shutil.which("just"), "just is required to exercise recipe arguments")
+class ReleaseGateInvocationTests(unittest.TestCase):
+    def _write_executable(self, path, contents):
+        path.write_text(contents)
+        path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+    def _run_gate(self, entrypoint, *, fail=None, candidate=None):
+        with tempfile.TemporaryDirectory() as temp_root:
+            root = Path(temp_root)
+            checkout = root / "checkout"
+            stubs = root / "stubs"
+            checkout.mkdir()
+            stubs.mkdir()
+            (checkout / "scripts").mkdir()
+            (checkout / "test").mkdir()
+            (checkout / "justfile").symlink_to(REPO_ROOT / "justfile")
+            log = root / "commands.jsonl"
+            real_just = shutil.which("just")
+
+            subprocess.run(["git", "init", "-q"], cwd=checkout, check=True)
+            subprocess.run(["git", "config", "user.email", "test@example.invalid"], cwd=checkout, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=checkout, check=True)
+            (checkout / "tracked").write_text("fixture\n")
+            subprocess.run(["git", "add", "tracked"], cwd=checkout, check=True)
+            subprocess.run(["git", "commit", "-qm", "fixture"], cwd=checkout, check=True)
+            tip = subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=checkout, check=True, capture_output=True, text=True
+            ).stdout.strip()
+
+            self._write_executable(
+                stubs / "cargo",
+                "#!/usr/bin/env python3\n"
+                "import json, os, pathlib, sys\n"
+                "args = sys.argv[1:]\n"
+                "with open(os.environ['COMMAND_LOG'], 'a') as log: log.write(json.dumps(['cargo', *args]) + '\\n')\n"
+                "if args[:2] == ['build', '--release']:\n"
+                "    binary = pathlib.Path(os.environ.get('CARGO_TARGET_DIR', 'target')) / 'release' / 'thegn'\n"
+                "    binary.parent.mkdir(parents=True, exist_ok=True)\n"
+                "    binary.write_text('candidate')\n"
+                "    binary.chmod(0o755)\n"
+                "if os.environ.get('FAIL_AT') == 'clippy' and args[:1] == ['clippy']: raise SystemExit(1)\n"
+                "if os.environ.get('FAIL_AT') == 'nextest' and args[:2] == ['nextest', 'run']: raise SystemExit(1)\n",
+            )
+            self._write_executable(
+                stubs / "just",
+                "#!/usr/bin/env python3\n"
+                "import json, os, pathlib, subprocess, sys\n"
+                "args = sys.argv[1:]\n"
+                "with open(os.environ['COMMAND_LOG'], 'a') as log: log.write(json.dumps(['just', *args]) + '\\n')\n"
+                "if args and args[0] in ('_test-shell', 'smoke'):\n"
+                "    raise SystemExit(1 if os.environ.get('FAIL_AT') == args[0] else 0)\n"
+                "raise SystemExit(subprocess.call([os.environ['REAL_JUST'], '--justfile', 'justfile', *args]))\n",
+            )
+            self._write_executable(stubs / "uname", "#!/bin/sh\nprintf 'Linux\\n'\n")
+            self._write_executable(
+                stubs / "docker",
+                "#!/usr/bin/env python3\n"
+                "import json, os, sys\n"
+                "with open(os.environ['COMMAND_LOG'], 'a') as log: log.write(json.dumps(['docker', *sys.argv[1:]]) + '\\n')\n"
+                "raise SystemExit(1 if os.environ.get('FAIL_AT') == 'docker' else 0)\n",
+            )
+            self._write_executable(
+                checkout / "scripts" / "check-glibc-floor.sh",
+                "#!/usr/bin/env python3\n"
+                "import json, os, sys\n"
+                "with open(os.environ['COMMAND_LOG'], 'a') as log: log.write(json.dumps(['glibc', *sys.argv[1:]]) + '\\n')\n",
+            )
+            (checkout / "test" / "first-run-smoke-test.sh").write_text("#!/bin/sh\nexit 0\n")
+            env = os.environ.copy()
+            env.update(
+                {
+                    "COMMAND_LOG": str(log),
+                    "FAIL_AT": fail or "",
+                    "CARGO_TARGET_DIR": str(root / "external-cargo-target"),
+                    "PATH": f"{stubs}{os.pathsep}{env.get('PATH', '')}",
+                    "REAL_JUST": real_just,
+                }
+            )
+            if entrypoint == "integration-check":
+                args = ["integration-check", "thegn-host", "all()", tip, tip]
+            else:
+                candidate_path = checkout / "target" / "release" / (candidate or "candidate")
+                candidate_path.parent.mkdir(parents=True, exist_ok=True)
+                candidate_path.write_text("pre-tag candidate")
+                candidate_path.chmod(0o755)
+                args = ["release-gate", str(candidate_path.relative_to(checkout))]
+            result = subprocess.run(
+                [real_just, "--justfile", "justfile", *args],
+                cwd=checkout,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            commands = (
+                [json.loads(line) for line in log.read_text().splitlines()]
+                if log.exists()
+                else []
+            )
+            return result, commands
+
+    def test_batch_entrypoint_builds_candidate_and_runs_the_complete_release_gate(self):
+        result, commands = self._run_gate("integration-check")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        cargo = [row[1:] for row in commands if row[0] == "cargo"]
+        self.assertIn(
+            [
+                "build",
+                "--release",
+                "--locked",
+                "-p",
+                "thegn-host",
+                "--bin",
+                "thegn",
+                "--features",
+                "iroh",
+            ],
+            cargo,
+        )
+        release_clippy = [
+            row for row in cargo if row[:1] == ["clippy"] and "--locked" in row
+        ]
+        self.assertEqual(len(release_clippy), 3)
+
+        def release_options(row):
+            return row[row.index("-p") + 2 : row.index("--all-targets")]
+
+        self.assertIn(
+            ["--no-default-features", "--features", "iroh"],
+            map(release_options, release_clippy),
+        )
+        self.assertIn(["--features", "iroh"], map(release_options, release_clippy))
+        self.assertIn(["--no-default-features"], map(release_options, release_clippy))
+        self.assertIn(["just", "_test-shell"], commands)
+        self.assertIn(["just", "smoke"], commands)
+        self.assertIn(["just", "release-gate"], commands)
+        docker_runs = [row for row in commands if row[:2] == ["docker", "run"]]
+        self.assertEqual(len(docker_runs), 2)
+        self.assertTrue(any("target/release/thegn" in row for row in docker_runs))
+        self.assertTrue(any("test/first-run-smoke-test.sh" in row for row in docker_runs))
+        self.assertTrue(any(row == ["glibc", "target/release/thegn", "2.28"] for row in commands))
+
+    def test_pre_tag_entrypoint_preserves_candidate_as_one_positional_path(self):
+        candidate = "candidate ; touch SHOULD_NOT_EXIST"
+        result, commands = self._run_gate("release-gate", candidate=candidate)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        docker_runs = [row for row in commands if row[:2] == ["docker", "run"]]
+        self.assertEqual(len(docker_runs), 2)
+        self.assertTrue(any(f"target/release/{candidate}" in row for row in docker_runs))
+        self.assertTrue(any("test/first-run-smoke-test.sh" in row for row in docker_runs))
+        self.assertIn(["just", "_test-shell"], commands)
+        self.assertIn(["just", "smoke"], commands)
+        workflow = (REPO_ROOT / ".github/workflows/ci.yml").read_text()
+        self.assertIn(
+            "just release-gate target/x86_64-unknown-linux-gnu/release/thegn", workflow
+        )
+        self.assertIn(
+            "just release-gate target/aarch64-apple-darwin/release/thegn", workflow
+        )
+        self.assertNotIn("just release-gate binary=", workflow)
+
+    def test_failures_in_each_release_leg_block_both_entrypoints(self):
+        for entrypoint in ("integration-check", "release-gate"):
+            for failing_leg in ("clippy", "_test-shell", "smoke", "docker"):
+                with self.subTest(entrypoint=entrypoint, failing_leg=failing_leg):
+                    result, _ = self._run_gate(entrypoint, fail=failing_leg)
+                    self.assertNotEqual(result.returncode, 0, result.stderr)
 
 
 if __name__ == "__main__":

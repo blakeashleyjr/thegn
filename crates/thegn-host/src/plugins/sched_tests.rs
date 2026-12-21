@@ -414,3 +414,69 @@ fn uneven_one_shot_durations_never_starve_over_two_hundred_passes() {
         "slow plugin must continue receiving turns near the end: {slow:?}"
     );
 }
+
+#[test]
+fn scheduler_sleeps_until_the_earliest_deadline_so_each_cadence_holds() {
+    // Regression: the scheduler slept the smallest interval (10s) between
+    // passes, so an 11s plugin was first due at 11s but only checked at 20s,
+    // firing every 20s instead of every 11s.
+    let base = Instant::now();
+    let loaded = [
+        loaded_state("fast", PluginMode::OneShot, 10_000),
+        loaded_state("slow", PluginMode::OneShot, 11_000),
+    ];
+    let mut schedule = build_schedule(&loaded, base);
+    let (disabled, sessions) = empty_runtime_state();
+    let gate = OneShotGate::default();
+    let mut fires: BTreeMap<String, Vec<Duration>> = BTreeMap::new();
+    let mut now = base;
+    while now <= base + Duration::from_secs(110) {
+        run_due(
+            &mut schedule,
+            now,
+            &disabled,
+            &sessions,
+            &gate,
+            &mut |ticket, entry| {
+                fires
+                    .entry(entry.plugin.clone())
+                    .or_default()
+                    .push(now - base);
+                drop(ticket);
+            },
+        );
+        now += scheduler_wait(&schedule, now, &disabled, false);
+    }
+
+    let secs = |plugin: &str| -> Vec<u64> { fires[plugin].iter().map(Duration::as_secs).collect() };
+    assert_eq!(secs("fast"), (0..=110).step_by(10).collect::<Vec<_>>());
+    assert_eq!(secs("slow"), (0..=110).step_by(11).collect::<Vec<_>>());
+}
+
+#[test]
+fn scheduler_wait_ignores_disabled_entries_and_retries_pending_runs() {
+    let base = Instant::now();
+    let loaded = [
+        loaded_state("off", PluginMode::OneShot, 1_000),
+        loaded_state("on", PluginMode::OneShot, 30_000),
+    ];
+    let mut schedule = build_schedule(&loaded, base);
+    // "off" never fires again, so its deadline stays in the past.
+    schedule[1].next = base + Duration::from_secs(30);
+    let disabled: Disabled = Arc::new(Mutex::new(BTreeSet::from(["off".to_string()])));
+    let now = base + Duration::from_secs(5);
+
+    assert_eq!(
+        scheduler_wait(&schedule, now, &disabled, false),
+        Duration::from_secs(25)
+    );
+    assert_eq!(
+        scheduler_wait(&schedule, now, &disabled, true),
+        SCHED_PENDING_WAIT
+    );
+    lock(&disabled).insert("on".to_string());
+    assert_eq!(
+        scheduler_wait(&schedule, now, &disabled, false),
+        SCHED_IDLE_WAIT
+    );
+}

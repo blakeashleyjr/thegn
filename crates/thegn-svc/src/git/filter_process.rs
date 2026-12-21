@@ -74,6 +74,10 @@ impl FilterProcess {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        // Own group: a shell-wrapped driver (`foo | tee log` runs under
+        // `sh -c`) has descendants that hold the pipes; a kill must reach
+        // them, not just the shell (THE-3430).
+        crate::plugin::proc::set_process_group(&mut command);
         let mut child = command.spawn().map_err(FilterProcessError::Spawn)?;
         let stdin = match child.stdin.take() {
             Some(stdin) => stdin,
@@ -224,8 +228,16 @@ fn clone_reap(reap: &Reap) -> Reap {
     }
 }
 
+/// SIGKILL the child's whole process group, then the leader itself. Only
+/// call while the leader is unreaped: its zombie pins the pgid, so the group
+/// signal cannot reach a recycled, unrelated group.
+fn kill_tree(child: &mut Child) -> io::Result<()> {
+    crate::plugin::proc::kill_group(child.id());
+    child.kill()
+}
+
 fn terminate_child(child: &mut Child) -> Reap {
-    match child.kill() {
+    match kill_tree(child) {
         Ok(()) => match child.wait() {
             Ok(status) => Reap::Killed(status),
             Err(error) => Reap::Failed(error),
@@ -259,7 +271,7 @@ fn reap_child(child: &mut Child) -> Reap {
         }
         let elapsed = start.elapsed();
         if elapsed >= EXIT_GRACE {
-            return match child.kill() {
+            return match kill_tree(child) {
                 Ok(()) => match child.wait() {
                     Ok(status) => Reap::Killed(status),
                     Err(error) => Reap::Failed(error),

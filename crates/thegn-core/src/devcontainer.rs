@@ -481,11 +481,18 @@ fn substitute_with_id_report(
     let mut report = SubstitutionReport::default();
     let bytes = input.as_bytes();
     let mut i = 0;
+    // Once a search for `}` fails, no later `${` can close either; skipping
+    // further searches keeps expansion linear for inputs like `${${${…`.
+    let mut closing_brace_exhausted = false;
     while i < bytes.len() {
         if bytes[i] == b'$'
             && i + 1 < bytes.len()
             && bytes[i + 1] == b'{'
-            && let Some(end) = input[i + 2..].find('}')
+            && !closing_brace_exhausted
+            && let Some(end) = input[i + 2..].find('}').or_else(|| {
+                closing_brace_exhausted = true;
+                None
+            })
         {
             let name = &input[i + 2..i + 2 + end];
             let next = i + 2 + end + 1;
@@ -551,15 +558,24 @@ impl SubstCtx<'_> {
                 .map(str::to_string)
                 .unwrap_or_else(|| "${devcontainerId}".into()),
             _ => {
-                if let Some(var) = name.strip_prefix("localEnv:") {
-                    if local_env_allowed(var) {
-                        (self.local_env)(var).unwrap_or_default()
+                // `${localEnv:VAR:default}` / `${containerEnv:VAR:default}`:
+                // the default (everything after the first `:` following the
+                // name) replaces an unset or blocked variable.
+                let split = |rest: &'_ str| match rest.split_once(':') {
+                    Some((var, default)) => (var.to_string(), default.to_string()),
+                    None => (rest.to_string(), String::new()),
+                };
+                if let Some(rest) = name.strip_prefix("localEnv:") {
+                    let (var, default) = split(rest);
+                    if local_env_allowed(&var) {
+                        (self.local_env)(&var).unwrap_or(default)
                     } else {
-                        report.blocked_local_env.insert(var.to_string());
-                        String::new()
+                        report.blocked_local_env.insert(var);
+                        default
                     }
-                } else if let Some(var) = name.strip_prefix("containerEnv:") {
-                    (self.container_env)(var).unwrap_or_default()
+                } else if let Some(rest) = name.strip_prefix("containerEnv:") {
+                    let (var, default) = split(rest);
+                    (self.container_env)(&var).unwrap_or(default)
                 } else {
                     // Unknown variable: preserve it literally.
                     format!("${{{name}}}")
@@ -740,7 +756,12 @@ fn parse_mount_shorthand(s: &str) -> Option<Mount> {
             "source" | "src" => source = Some(val.trim().to_string()),
             "target" | "destination" | "dst" => target = Some(val.trim().to_string()),
             "type" => kind = mount_kind(val.trim()),
-            "readonly" | "ro" => readonly = true,
+            // Docker `--mount` syntax: a bare flag or `=true`/`=1` is
+            // read-only, `=false`/`=0` is writable. Anything else stays
+            // read-only (the conservative reading).
+            "readonly" | "ro" => {
+                readonly = !matches!(val.trim().to_ascii_lowercase().as_str(), "false" | "0")
+            }
             _ => {}
         }
     }
@@ -1039,6 +1060,20 @@ mod tests {
     }
 
     #[test]
+    fn mount_shorthand_readonly_honors_explicit_value() {
+        let d = dc(r#"{ "mounts": [
+            "source=/a,target=/a,type=bind,readonly=false",
+            "source=/b,target=/b,type=bind,ro=0",
+            "source=/c,target=/c,type=bind,readonly=true",
+            "source=/d,target=/d,type=bind,readonly",
+            "source=/e,target=/e,type=bind,ro=1",
+            "source=/f,target=/f,type=bind"
+        ] }"#);
+        let ro: Vec<bool> = d.mounts.iter().map(|m| m.readonly).collect();
+        assert_eq!(ro, vec![false, false, true, true, true, false]);
+    }
+
+    #[test]
     fn env_users_runargs_and_features() {
         let text = r#"{
             "image": "x",
@@ -1104,6 +1139,36 @@ mod tests {
         assert_eq!(substitute("m=${localEnv:MISSING}", &ctx), "m=");
         // Unknown variables are preserved literally.
         assert_eq!(substitute("${weird}", &ctx), "${weird}");
+    }
+
+    #[test]
+    fn env_substitution_honors_default_after_variable_name() {
+        let ctx = SubstCtx {
+            local_workspace_folder: "/work/repo".into(),
+            container_workspace_folder: "/workspaces/repo".into(),
+            local_env: &|name| match name {
+                "SAFE" => Some("ok".into()),
+                "EMPTY" => Some(String::new()),
+                _ => None,
+            },
+            container_env: &|name| (name == "PATH").then(|| "/bin".into()),
+        };
+        let (value, report) = substitute_with_report(
+            "${localEnv:SAFE:d1}|${localEnv:UNSET:d2}|${localEnv:SECRET:d3}|\
+             ${localEnv:EMPTY:d4}|${localEnv:UNSET:http://x:1}|\
+             ${containerEnv:PATH:d5}|${containerEnv:NOPE:d6}",
+            &ctx,
+            &|name| name != "SECRET",
+        );
+        // Set wins; unset or blocked falls back to the default; a set-but-empty
+        // value stays empty (reference CLI semantics); the default keeps any
+        // further colons.
+        assert_eq!(value, "ok|d2|d3||http://x:1|/bin|d6");
+        // The allowlist and report see the bare name, not `NAME:default`.
+        assert_eq!(
+            report.blocked_local_env.iter().collect::<Vec<_>>(),
+            [&"SECRET".to_string()]
+        );
     }
 
     #[test]
@@ -1221,6 +1286,30 @@ mod tests {
         let (output, report) = substitute_with_report(&input, &ctx, &|_| true);
         assert!(report.output_limit_exceeded);
         assert!(output.len() <= MAX_SUBSTITUTION_OUTPUT_BYTES + input.len());
+    }
+
+    #[test]
+    fn substitution_of_unclosed_openers_is_linear() {
+        let ctx = SubstCtx {
+            local_workspace_folder: "/w".into(),
+            container_workspace_folder: String::new(),
+            local_env: &|_| None,
+            container_env: &|_| None,
+        };
+        // Each unclosed `${` used to rescan the whole remaining input for a
+        // `}`: quadratic, many seconds for a config-sized value.
+        let input = "${".repeat(400_000);
+        let started = std::time::Instant::now();
+        let (output, report) = substitute_with_report(&input, &ctx, &|_| true);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(3),
+            "took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(output, input);
+        assert!(!report.output_limit_exceeded);
+        // A closed variable before the unclosed tail still expands.
+        assert_eq!(substitute("${localWorkspaceFolder}${x${", &ctx), "/w${x${");
     }
 
     #[test]

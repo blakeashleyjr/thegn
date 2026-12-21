@@ -19,7 +19,16 @@ as today), runs a pipeline:
    agent's initial context (via the pane env / initial prompt path).
 
 `auto_create_worktree` gates whether the action creates a worktree or just binds
-to an existing one; `auto_launch_agent` gates step 3.
+to an existing one; `auto_launch_agent` gates step 3. The three knobs live in
+the `[issues.start]` sub-table (defaults: `true`, `false`,
+`"{identifier}-{slug}"`).
+
+Before step 1, an issue that already has a linked worktree (from the link
+store, or the Mine row's `worktree_path`) that is open or registered is
+focused through the same activation door as a sidebar `↵`; no second
+worktree is created. Collisions are handled by the worker: the template
+output is a `[a-z0-9-]` tail of at most 48 characters, prefixed with
+`branch_prefix` and suffixed `-1`, `-2`, … against the live branch set.
 
 ## Mechanism (host wiring)
 

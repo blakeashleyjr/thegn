@@ -7,21 +7,22 @@
 //! bg) is painted in the line's pad background — so a tinted row colors its
 //! whole width with one call.
 //!
-//! Cell math is **display width** (`unicode-width`): a wide glyph (CJK, many
-//! emoji) advances two cells, so a line that measures `w` paints exactly `w`
-//! columns and truncation never splits a wide glyph across the right edge. The
-//! viz primitives (blocks, braille, box drawing) are width-1.
+//! Segment fitting uses `Seg::width`'s display-cell count, and partial segments
+//! are clipped on grapheme boundaries by `take_cols`. `seg()` sanitizes
+//! terminal controls before either calculation. Padding uses saturating
+//! subtraction as a safeguard if a width difference still occurs. The viz
+//! primitives (blocks, braille, box drawing) are width-1.
 #![allow(dead_code)] // the full mockup style vocabulary (italic/strike/Rgb/underline) — kept whole even where chrome hasn't adopted a token yet
 
 use finl_unicode::grapheme_clusters::Graphemes;
-use termwiz::cell::{CellAttributes, Intensity, Underline};
+use termwiz::cell::{Cell, CellAttributes, Intensity, Underline};
 use termwiz::color::{ColorAttribute, SrgbaTuple};
 use termwiz::surface::{Change, Position, Surface};
-use unicode_width::UnicodeWidthChar;
 use unicode_width::UnicodeWidthStr;
 
 use crate::chrome::{self, S};
 use crate::compositor::Rect;
+use thegn_core::termcaps::ColorDepth;
 use thegn_core::theme::{self, OwnerRole, Palette, RampId, SeriesRole, StateRole, StyleToken};
 
 /// Whether the outer terminal renders curly underlines; when false, [`Under::Curly`]
@@ -61,30 +62,41 @@ pub enum Tok {
 }
 
 impl Tok {
+    /// Resolve palette-backed tokens to portable sRGB bytes.
+    ///
+    /// Semantic palette colors stay in sRGB at every depth. Ramp tokens use
+    /// the palette's depth policy, including the three ANSI16 bands. The
+    /// terminal adapter below converts the result to a termwiz color; wire
+    /// quantization remains in `wire`.
+    pub fn resolve_rgb(&self, p: &Palette, depth: ColorDepth) -> Option<(u8, u8, u8)> {
+        let shared = match *self {
+            Tok::Attr(_) => return None,
+            Tok::Rgb(r, g, b) => return Some((r, g, b)),
+            Tok::Slot(slot) => StyleToken::Slot(slot),
+            Tok::Hue(hue) => StyleToken::Hue(hue),
+            Tok::Heat(level) => StyleToken::Heat(level),
+            Tok::SelAccent => StyleToken::SelAccent,
+            Tok::Sel(hue, percent) => StyleToken::Sel(hue, percent),
+            Tok::Ramp(id, level) => StyleToken::Ramp(id, level),
+            Tok::Series(role) => StyleToken::Series(role),
+            Tok::State(role) => StyleToken::State(role),
+            Tok::Owner(role) => StyleToken::Owner(role),
+        };
+        p.resolve_style(shared, depth)
+    }
+
     /// Resolve against a borrowed palette (callers hold the lock once).
     pub fn resolve(&self, p: &Palette) -> ColorAttribute {
         match self {
             Tok::Attr(c) => *c,
-            Tok::Rgb(r, g, b) => rgb_color(*r, *g, *b),
             token => {
-                let shared = match *token {
-                    Tok::Slot(slot) => StyleToken::Slot(slot),
-                    Tok::Hue(hue) => StyleToken::Hue(hue),
-                    Tok::Heat(level) => StyleToken::Heat(level),
-                    Tok::SelAccent => StyleToken::SelAccent,
-                    Tok::Sel(hue, percent) => StyleToken::Sel(hue, percent),
-                    Tok::Ramp(id, level) => StyleToken::Ramp(id, level),
-                    Tok::Series(role) => StyleToken::Series(role),
-                    Tok::State(role) => StyleToken::State(role),
-                    Tok::Owner(role) => StyleToken::Owner(role),
-                    Tok::Rgb(..) | Tok::Attr(_) => unreachable!(),
-                };
-                let depth = if matches!(shared, StyleToken::Ramp(..)) {
+                let depth = if matches!(token, Tok::Ramp(..)) {
                     crate::caps::color_depth()
                 } else {
-                    thegn_core::termcaps::ColorDepth::Truecolor
+                    ColorDepth::Truecolor
                 };
-                p.resolve_style(shared, depth)
+                token
+                    .resolve_rgb(p, depth)
                     .map(|(r, g, b)| rgb_color(r, g, b))
                     .unwrap_or(ColorAttribute::Default)
             }
@@ -180,7 +192,7 @@ pub struct Seg {
     pub strike: bool,
     pub under: Under,
     /// This seg is a text field's caret: painting it also tells
-    /// [`crate::caret`] to park the real hardware cursor on the cell it lands
+    /// `crate::caret` to park the real hardware cursor on the cell it lands
     /// on. Set by [`caret()`] or [`Seg::into_caret`]; see [`caret()`] for why.
     pub caret: bool,
 }
@@ -202,6 +214,13 @@ pub fn seg(fg: Tok, text: impl Into<String>) -> Seg {
         under: Under::None,
         caret: false,
     }
+}
+
+/// Width termwiz assigns to a sanitized fill character when it paints it as a
+/// grapheme cell.
+pub(crate) fn fill_char_width(ch: char) -> usize {
+    let sanitized = seg(Tok::Slot(S::Text), ch.to_string());
+    Cell::new_grapheme(&sanitized.text, CellAttributes::default(), None).width()
 }
 
 /// The caret for a focused text field — the `▏` bar, plus a claim on the real
@@ -315,7 +334,7 @@ pub enum Line {
         r: Vec<Seg>,
         min_l: usize,
     },
-    /// A horizontal rule: `ch` repeated across the width.
+    /// A horizontal rule: `ch` repeated to fill the width in display cells.
     Fill { ch: char, fg: Tok },
 }
 
@@ -356,19 +375,11 @@ pub(crate) fn clip_end(s: &str, max: usize) -> String {
     if max < 2 {
         return String::new();
     }
-    // Reserve one cell for the ellipsis, then take whole chars until the next
-    // would exceed the budget.
-    let budget = max - 1;
-    let mut out = String::new();
-    let mut used = 0usize;
-    for c in s.chars() {
-        let w = UnicodeWidthChar::width(c).unwrap_or(0);
-        if used + w > budget {
-            break;
-        }
-        out.push(c);
-        used += w;
-    }
+    // Reserve one cell for the ellipsis, then take whole grapheme clusters,
+    // measured the way `cells` measures them, until the next would exceed the
+    // budget. Per-`char` widths count a control character as 0 (so the result
+    // could exceed `max`) and split a ZWJ emoji mid-cluster.
+    let mut out = take_cols(s, max - 1).to_string();
     out.push('…');
     out
 }
@@ -420,7 +431,9 @@ pub(crate) fn cut(segs: &[Seg], max: usize) -> Vec<Seg> {
 /// rather than the leading gutter. Breaks on ASCII spaces where a word fits; a
 /// single token wider than the line body is hard-split on a display-width
 /// boundary (never mid-wide-glyph) via [`take_cols`]. Each seg's fg/bg/style is
-/// preserved across splits. Always returns at least one line.
+/// preserved across splits. A grapheme wider than the entire line body is
+/// skipped so wrapping can continue without exceeding the requested width.
+/// Always returns at least one line.
 pub(crate) fn wrap(segs: &[Seg], width: usize, cont_indent: usize) -> Vec<Vec<Seg>> {
     if width == 0 {
         return vec![Vec::new()];
@@ -487,6 +500,18 @@ pub(crate) fn wrap(segs: &[Seg], width: usize, cont_indent: usize) -> Vec<Vec<Se
                 let room = width.saturating_sub(cur_w);
                 let chunk = take_cols(rest, room);
                 if chunk.is_empty() {
+                    if cur_w <= line_indent {
+                        // Even a fresh line's body cannot seat this grapheme
+                        // (a 2-wide glyph into a 1-cell body). Skip it and
+                        // continue with the next grapheme; breaking again would
+                        // loop forever, growing `lines` without bound.
+                        let skip = Graphemes::new(rest).next().map_or(rest.len(), str::len);
+                        rest = &rest[skip..];
+                        if rest.is_empty() {
+                            break;
+                        }
+                        continue;
+                    }
                     // No room for even one cell (a 2-wide glyph with 1 left);
                     // break to a fresh line and retry.
                     break_line!();
@@ -601,17 +626,11 @@ fn emit(surface: &mut Surface, x: usize, y: usize, segs: &[Seg], p: &Palette, pa
 /// Render one line spec into exactly `w` cells at `(x, y)`. Padding and
 /// bg-less segs are painted in `pad_bg`.
 ///
-/// **The pad computations saturate.** [`cut`] fits by summing
-/// `UnicodeWidthChar::width`, where a control character is `None` ⇒ 0, while
-/// [`seg_width`] measures the result with `UnicodeWidthStr::width`, which
-/// counts that same character as 1 (termwiz agrees: it nerfs it to a space and
-/// gives it a cell). So a run carrying control characters measures *wider*
-/// after truncation than the budget `cut` fitted it to, and a plain `w - used`
-/// underflows — a panic in the render path in debug, a `" ".repeat(usize::MAX)`
-/// in release. Text from a network source can reach here, so this must clip
-/// rather than abort; the width models should still be reconciled (the
-/// `\r`-in-a-weather-`place` case that found it is filtered at its decode seam,
-/// but ICS event titles carry the same shape).
+/// **The pad computations saturate.** `cut` measures segments through
+/// `Seg::width` and clips a partial segment with `take_cols`, which counts
+/// grapheme clusters using `UnicodeWidthStr`. `seg()` sanitizes terminal
+/// controls before layout. Saturating padding remains a safeguard against any
+/// difference between the layout and rendering width models.
 pub fn draw_line(surface: &mut Surface, x: usize, y: usize, w: usize, line: &Line, pad_bg: Tok) {
     if w == 0 {
         return;
@@ -621,7 +640,15 @@ pub fn draw_line(surface: &mut Surface, x: usize, y: usize, w: usize, line: &Lin
         let fitted: Vec<Seg> = match line {
             Line::Blank => vec![pad(w)],
             Line::Fill { ch, fg } => {
-                vec![seg(*fg, ch.to_string().repeat(w))]
+                let ch_width = fill_char_width(*ch);
+                match w.checked_div(ch_width) {
+                    None => vec![pad(w)],
+                    Some(count) => {
+                        let mut text = ch.to_string().repeat(count);
+                        text.push_str(&" ".repeat(w % ch_width));
+                        vec![seg(*fg, text)]
+                    }
+                }
             }
             Line::Segs(l) => {
                 let l = cut(l, w);
@@ -793,15 +820,9 @@ mod tests {
         assert_eq!(clip_end(s, 10), s);
     }
 
-    /// An over-wide run carrying control characters clips instead of aborting.
-    ///
-    /// `cut` fits by `UnicodeWidthChar::width` (control ⇒ `None` ⇒ 0) while
-    /// `seg_width` measures by `UnicodeWidthStr::width` (control ⇒ 1), so the
-    /// truncated run measures wider than the budget it was cut to. The pads
-    /// saturate for exactly this reason: text from a network source reaches
-    /// these draw sites, and a panic here takes the whole compositor down.
+    /// A long run containing controls is sanitized and clips without aborting.
     #[test]
-    fn a_control_char_run_wider_than_the_line_clips_rather_than_panicking() {
+    fn a_sanitized_control_char_run_clips_without_panicking() {
         let mut s = Surface::new(20, 3);
         let text = format!("{}\u{1b}\u{7}\r\n{}", "x".repeat(40), "y".repeat(40));
         draw_line(
@@ -930,6 +951,79 @@ mod tests {
         }
     }
 
+    /// A body narrower than one wide glyph used to break lines forever
+    /// (`take_cols` returned empty on every fresh line), hanging the render
+    /// thread and growing memory without bound. The subprocess bounds that
+    /// failure mode and is killed and reaped if wrapping stops making progress.
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test-only: waits on a short-lived test child, never on the event loop"
+    )]
+    fn wrap_terminates_when_a_wide_glyph_cannot_fit_the_body() {
+        const CHILD: &str = "THEGN_WRAP_TERMINATION_CHILD";
+        let t = Tok::Slot(S::Text);
+        if std::env::var_os(CHILD).is_some() {
+            let narrow = wrap(&[seg(t, "a\u{4f60}b")], 1, 0);
+            let indented = wrap(&[seg(t, "abc \u{4f60}x")], 3, 2);
+            for line in &narrow {
+                assert!(seg_width(line) <= 1, "{:?}", line_text(line));
+            }
+            for line in &indented {
+                assert!(seg_width(line) <= 3, "{:?}", line_text(line));
+            }
+            let joined: String = narrow.iter().map(|line| line_text(line)).collect();
+            assert_eq!(joined, "ab");
+            let resumed: String = indented.iter().map(|line| line_text(line)).collect();
+            assert_eq!(resumed, "abc  x");
+            return;
+        }
+
+        let exe = std::env::current_exe().expect("test executable path");
+        let mut child = std::process::Command::new(exe)
+            .arg("--exact")
+            .arg("seg::tests::wrap_terminates_when_a_wide_glyph_cannot_fit_the_body")
+            .arg("--nocapture")
+            .env(CHILD, "1")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn bounded wrap regression subprocess");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if let Some(status) = child.try_wait().expect("poll wrap subprocess") {
+                assert!(status.success(), "wrap regression subprocess failed");
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                if let Err(error) = child.kill() {
+                    assert_eq!(
+                        error.kind(),
+                        std::io::ErrorKind::InvalidInput,
+                        "kill stuck wrap subprocess: {error}"
+                    );
+                }
+                child.wait().expect("reap stuck wrap subprocess");
+                panic!("wrap must terminate within five seconds");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// `clip_end` measures what it keeps the same way it measured the
+    /// input: control characters count, and a ZWJ cluster stays whole.
+    #[test]
+    fn clip_end_counts_controls_and_keeps_clusters_whole() {
+        let controls = clip_end("\u{1}\u{1}\u{1}abcdef", 4);
+        assert!(
+            cells(&controls) <= 4,
+            "{controls:?} is {} cells",
+            cells(&controls)
+        );
+        let emoji = "\u{1F469}\u{200D}\u{1F4BB}\u{1F469}\u{200D}\u{1F4BB}abc";
+        assert_eq!(clip_end(emoji, 4), "\u{1F469}\u{200D}\u{1F4BB}…");
+    }
+
     #[test]
     fn wrap_preserves_style_across_splits() {
         let lines = wrap(&[seg(Tok::Slot(S::Accent), "alpha bravo").bold()], 6, 0);
@@ -980,6 +1074,47 @@ mod tests {
         };
         draw_line(&mut s, 0, 0, 6, &line, PAD);
         assert_eq!(row_text(&mut s, 0), "──────");
+    }
+
+    #[test]
+    fn fill_line_wide_char_stays_within_width_and_pads_remainder() {
+        let mut s = Surface::new(7, 1);
+        let line = Line::Fill {
+            ch: '\u{754c}',
+            fg: Tok::Slot(S::Ghost3),
+        };
+
+        draw_line(&mut s, 0, 0, 5, &line, PAD);
+
+        let cells = s.screen_cells();
+        assert_eq!(cells[0][0].str(), "界");
+        assert_eq!(cells[0][2].str(), "界");
+        assert_eq!(cells[0][4].str(), " ", "odd remainder is padded");
+        assert_eq!(cells[0][5].str(), " ", "fill does not overrun its width");
+        assert_eq!(cells[0][6].str(), " ", "the following column is untouched");
+    }
+
+    #[test]
+    fn fill_line_emoji_presentation_does_not_overwrite_adjacent_cell() {
+        let mut s = Surface::new(4, 1);
+        draw_line(
+            &mut s,
+            1,
+            0,
+            1,
+            &Line::segs(vec![seg(Tok::Slot(S::Text), "x")]),
+            PAD,
+        );
+        let line = Line::Fill {
+            ch: '\u{1F1E6}',
+            fg: Tok::Slot(S::Ghost3),
+        };
+
+        draw_line(&mut s, 0, 0, 1, &line, PAD);
+
+        let cells = s.screen_cells();
+        assert_eq!(cells[0][0].str(), " ", "the two-cell fill cannot fit");
+        assert_eq!(cells[0][1].str(), "x", "the adjacent column survives");
     }
 
     #[test]
@@ -1145,6 +1280,28 @@ mod tests {
                 assert_ne!(tok.resolve(p), ColorAttribute::Default, "{tok:?}");
             }
         });
+    }
+
+    #[test]
+    fn token_rgb_resolution_uses_palette_and_ansi16_ramp_bands() {
+        let palette = Palette {
+            accent: "12;34;56".into(),
+            ..Palette::default()
+        };
+        assert_eq!(
+            Tok::Slot(S::Accent).resolve_rgb(&palette, ColorDepth::Truecolor),
+            Some((12, 34, 56))
+        );
+
+        // Level 3 sits in the Normal band, whose ANSI16 color differs from the
+        // ramp step (the top step and the Crit band share a color).
+        let truecolor = Tok::Ramp(RampId::Util, 3).resolve_rgb(&palette, ColorDepth::Truecolor);
+        let ansi16 = Tok::Ramp(RampId::Util, 3).resolve_rgb(&palette, ColorDepth::Ansi16);
+        assert_eq!(
+            ansi16,
+            palette.resolve_ramp_level(RampId::Util, 3, ColorDepth::Ansi16)
+        );
+        assert_ne!(truecolor, ansi16);
     }
 
     #[test]

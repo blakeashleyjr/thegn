@@ -25,8 +25,12 @@ terminal dimensions. `--no-prompt` prints manual directions and continues
 without waiting for Enter.
 
 The driver creates a throwaway repository and isolated HOME, XDG directories,
-git configuration, runtime directory, and private muse socket. The fixture's
-initial commit has a fixed author and committer date.
+git configuration, runtime directory, and private muse socket. The shell,
+agent shim, and Git identity are committed under `.hero-fixtures` in the
+synthetic repository so a worktree scoped sandbox can see them.
+The `just demo-hero` launcher passes only `PATH`, `HOME`, and an optional
+`THEGN_BIN` into the capture shell; clone, daemon, Muse, and cleanup commands
+then use their own private allowlist.
 
 ## What you get
 
@@ -78,8 +82,9 @@ while the session is available. The driver prints the isolated
 `XDG_RUNTIME_DIR`; use that same directory when
 running `thegn daemon stop` to clear a stale daemon.
 
-A private muse daemon may remain running after a run; identify it by its
-private socket path and terminate that process if needed.
+The driver traces before closing the session, then stops the private Muse
+daemon and thegn daemon before removing their runtime directory. Normal and
+signal cleanup use the same private environment and socket.
 
 ## Hermetic check
 
@@ -109,5 +114,55 @@ row is `zoom<TAB>factor<TAB>pan-x<TAB>pan-y`. Use `--font-file` when the
 capture must use a specific installed font. `--dry-run` prints the exact
 external commands without requiring either binary.
 
-This slice intentionally keeps camera movement global to the clip. Timed zoom
-cuts, narration/audio mixing, and VHS import remain follow-ups.
+This recipe keeps camera movement global to the clip; the hero renderer below
+adds timed, eased camera moves. Narration/audio mixing and VHS import remain
+follow-ups.
+
+## Hero clip
+
+The 15-20 s hero clip shows the core loop in six beats: open a repo, a
+worktree as a tab, split panes, launch a sandboxed agent, review its diff, and
+merge through the local queue. The steps accept the default shell picker row,
+filter for `demo-agent`, enqueue its changed worktree, use Integrate, and check
+that `main` contains the agent's README change before saving the merge shot.
+The throwaway repo uses `gate_sandbox = "off"` with its no-op gate, so capture
+does not require the default Linux bwrap gate on the documented Mac host.
+
+Three checked-in files drive the capture and render:
+
+- `hero-capture.sh` is the clean-room capture driver. It clones a popular OSS
+  repository at a pinned tag (`--repo`, `--rev`; default ripgrep 14.1.1) into a
+  throwaway HOME with private XDG, git, runtime and muse directories, a neutral
+  `$ ` prompt, and an allowlisted environment for clone, daemon, session and
+  cleanup commands. The tracked shell and offline `demo-agent` fixtures live
+  inside the checkout, where the default worktree sandbox can mount them. The
+  agent commits one documentation edit before the review beat.
+  `--sandbox-backend NAME` pins the sandbox backend; otherwise thegn's default
+  applies.
+- `hero-steps.tsv` is the shot list. It uses the same step kinds as
+  `steps.tsv`; its `cleanup` step saves the cast before it closes the session.
+- `hero-timeline.tsv` is the overlay timeline in output seconds: one `length`
+  row, one `caption` per beat, `key` press overlays, eased `camera` zoom/pan
+  keyframes, `highlight` boxes and `cursor` emphasis halos. Coordinates are
+  fractions of the frame.
+
+Capture, then render:
+
+```sh
+just demo-hero --out ./hero-out
+just demo-hero-render --input hero-out/trace/output.cast --out-dir hero-out
+```
+
+The renderer writes `thegn-hero.mp4`, `thegn-hero.webm` and a 960-pixel-wide
+`thegn-hero.gif`, then checks each with `ffprobe` for the 15-20 s length and the
+requested size. A take runs longer than the clip: use `--start` and `--speed`
+(passed to `agg`) to fit the take to the timeline, and adjust the camera,
+highlight and cursor rows to the UI positions in that take. `--dry-run` prints
+the `agg` and `ffmpeg` commands. Review every exported frame for personal data
+before publishing.
+
+`just demo-script-check` runs `hero.py --selftest`: it validates the files,
+checks the shell wrapper with `-c` and `-lc`, runs the agent in a throwaway Git
+worktree and verifies its commit, and drives the capture driver against stub
+`muse` and `thegn` binaries. The stub check verifies trace-before-close, private
+Muse shutdown, inherited-environment isolation, and clean-room removal.

@@ -51,6 +51,31 @@ preserves those results: `thegn env pull --worktree <path>` or
 - **WHEN** Doctor reports Vercel lifecycle verification status
 - **THEN** it SHALL state the verification limitation without calling Vercel experimental
 
+### Requirement: Doctor marks unavailable UDisks temperatures
+
+When Doctor reports Linux disk health from UDisks2, a drive with no valid
+temperature reading SHALL display `n/a` for temperature.
+
+#### Scenario: UDisks has no valid temperature reading
+
+- **WHEN** all UDisks temperature properties are unavailable or report an
+  unknown value
+- **THEN** Doctor SHALL display `n/a` for that drive's temperature
+
+### Requirement: Vercel unpulled results count only marker files
+
+Doctor SHALL count only regular files with valid sandbox names in the Vercel
+unpulled marker directory. The Environments panel SHALL treat a sandbox as
+marked only when its entry is a regular file; directories and symlinks are not
+markers.
+
+#### Scenario: The marker directory contains stray entries
+
+- **WHEN** the marker directory contains a validly named directory, a symlink,
+  or an invalidly named file alongside a valid marker file
+- **THEN** Doctor SHALL count only the valid marker file and the Environments
+  panel SHALL show only that sandbox as unpulled
+
 ### Requirement: Doctor flags path settings with control characters
 
 Doctor SHALL flag configured filesystem path settings containing control
@@ -84,6 +109,89 @@ of the outer layer color default or ambient NO_COLOR environment variable.
 - **WHEN** a JSON event is emitted through a color-capable outer layer
 - **THEN** it SHALL remain valid JSON without formatter-generated field styling
 
+### Requirement: Text log records cannot forge or lose rows
+
+The plain text log sink SHALL write each event as exactly one physical line,
+escaping embedded carriage returns and newlines (after redaction) so a message
+or field value cannot inject a Brand-shaped row. The log parser SHALL take a
+level from a text line only when the line is Brand-shaped (a leading
+timestamp); any other text line SHALL read as Info. The size-capped file sink
+SHALL NOT rotate while its active file is empty, so a single event larger than
+the cap never displaces a rotated generation.
+The file sink SHALL open only regular files without following a leaf symlink.
+Writers targeting the same active path SHALL coordinate rotation and reopen
+the active path before appending. A rotation failure SHALL preserve a usable
+writer and accurate size accounting while reporting an actionable diagnostic.
+
+#### Scenario: Embedded newline cannot replace a worktree-scoped error row
+
+- **WHEN** a worktree-scoped ERROR event's message contains a newline followed by a Brand-shaped ERROR line tagged with another worktree
+- **THEN** the text sink SHALL write one line with the newline escaped, and reading it back SHALL retain one ERROR row with its original worktree and no injected row attributed to the other worktree
+
+#### Scenario: Continuation line mentions an error
+
+- **WHEN** a non-timestamped text line such as "the error was retried" is parsed
+- **THEN** its level SHALL be Info
+
+#### Scenario: Oversized event into an empty log file
+
+- **WHEN** the active log file is empty and a single event exceeds the rotation cap
+- **THEN** the event SHALL be appended without rotating, leaving the existing `.1` generation intact
+
+#### Scenario: Two writers share one active log
+
+- **WHEN** two processes write to the same configured log path while one rotates it
+- **THEN** both SHALL append to the active generation after coordinating through the shared path lock
+
+#### Scenario: Configured log path is not a regular file
+
+- **WHEN** the active log path is a symlink or FIFO
+- **THEN** the file sink SHALL reject it without following the link or blocking while opening the FIFO
+
+### Requirement: Persisted log files are owner-only
+
+On Unix, the default log directory SHALL be created with mode `0700`, and
+stderr, tracing, and audit log files SHALL be created with mode `0600`. Before
+reusing an existing owned regular log file, each sink SHALL restrict the opened
+file to mode `0600`. Replacement tracing logs and files reopened after startup
+rotation SHALL use mode `0600`. Startup rotation SHALL restrict an existing
+owned regular stderr or audit log through its opened handle before moving it to
+the `.1` generation. A configured log destination SHALL retain its path and
+the mode of its parent directory.
+
+#### Scenario: Existing loose log is reopened
+
+- **WHEN** tracing or audit appends to an existing owned regular file with
+  group or other permissions
+- **THEN** the sink SHALL retain existing records and restrict the opened file
+  to mode `0600`
+
+#### Scenario: Loose stderr or audit log rotates at startup
+
+- **WHEN** an oversized owned stderr or audit log has loose permissions at
+  startup
+- **THEN** the rotated `.1` generation SHALL be mode `0600`, and the next
+  active file SHALL be created with mode `0600`
+
+#### Scenario: A configured log directory is shared
+
+- **WHEN** stderr is written under a configured directory with shared mode bits
+- **THEN** the log file SHALL be mode `0600` while the directory retains its
+  configured mode and the destination path remains unchanged
+
+#### Scenario: Audit log is write-only in a shared state directory
+
+- **WHEN** `audit.log` is an owned, write-only regular file beneath a writable
+  state directory
+- **THEN** audit SHALL append without changing the directory mode, retain prior
+  records, and restrict the opened file to mode `0600`
+
+#### Scenario: Startup rotation opens logs without read access
+
+- **WHEN** an oversized owned stderr or audit log is write-only or read-only
+- **THEN** startup SHALL rotate the opened regular file without blocking on a
+  special file and retain its bytes in the `.1` generation
+
 ### Requirement: Persisted diagnostics redact secret-bearing text
 
 Before writing tracing events or audit records to logs, the diagnostic pipeline
@@ -91,7 +199,12 @@ SHALL redact secret-shaped assignments, authorization headers, URL userinfo,
 and PEM private-key blocks. Crash reports and support bundles SHALL apply the
 same redaction to captured and retained text, including multi-line values.
 Merge gate error details persisted in the state DB SHALL apply the same
-redaction before they are written.
+redaction before they are written. The support bundle's redacted config SHALL
+mask values under sensitive key names, values at the canonical
+credential-bearing config paths (calendar account URLs, usernames, `env`
+values and command arguments after `argv[0]`), every value of an `env` map,
+and the userinfo and query/fragment of any URL; the bundle archive SHALL be
+created owner-only.
 
 #### Scenario: A log event contains secret-shaped values
 
@@ -100,9 +213,129 @@ redaction before they are written.
 - **THEN** persisted logs, crash reports, and support-bundle copies SHALL omit
   each sentinel secret while retaining surrounding safe text
 
+#### Scenario: A support bundle config contains a private calendar feed
+
+- **WHEN** the effective config has a `[[calendar.accounts]]` entry whose URL,
+  username, `env` values and command arguments carry sentinel secrets, or an
+  `env` map holds `DATABASE_URL = "postgres://user:pass@host/db"`
+- **THEN** `thegn doctor bundle` SHALL write an owner-only archive whose
+  `config.redacted.toml` omits each sentinel while keeping the account name,
+  the program name and the env variable names
+
+#### Scenario: A support bundle is written
+
+- **WHEN** `thegn doctor bundle` writes its archive
+- **THEN** the archive SHALL be owner-only (mode 0600 on Unix) and SHALL never
+  exist at a wider mode while it holds content
+- **AND** each log tail SHALL read at most the final 1 MiB of its sink and SHALL
+  replace invalid UTF-8 rather than omitting the tail
+- **AND** a byte-truncated tail SHALL redact conservatively from an unknown
+  initial PEM state through the first private-key end marker
+
 #### Scenario: A persisted merge diagnostic contains a secret-bearing value
 
 - **WHEN** a merge gate error detail contains a secret-shaped assignment, bearer
   header, URL userinfo, or PEM private key
 - **THEN** the state DB SHALL omit each sentinel secret while retaining
   surrounding safe text
+
+### Requirement: Log tailing keeps a working directory watch
+
+The log tailer SHALL keep its log-directory watch when registering the optional
+grandparent watch fails. A failed primary log-directory watch SHALL remain an
+error so the tailer can retry, and a successfully registered grandparent watch
+SHALL continue to detect log-directory resets.
+
+#### Scenario: The grandparent watch cannot be registered
+
+- **WHEN** the log directory watch succeeds and the optional grandparent watch
+  fails
+- **THEN** the primary watch SHALL remain active and continue to nudge the
+  tailer on log-file changes
+
+#### Scenario: The primary watch cannot be registered
+
+- **WHEN** registration of the log directory watch fails
+- **THEN** watcher setup SHALL fail so the tailer can retry
+
+### Requirement: Doctor reports execution cgroup placement
+
+`thegn doctor` and `thegn doctor --json` SHALL report the current process's
+execution placement. On Linux the report SHALL parse the unified entry in
+`/proc/self/cgroup` and report the cgroup path, v2 CPU delegation, `cpu.max`,
+`cpu.weight`, and throttling counters when readable. A v1-only hierarchy SHALL
+be reported without claiming v2 delegation. On macOS the report SHALL show the
+process nice level.
+
+#### Scenario: Linux process uses delegated cgroup v2
+
+- **WHEN** the unified cgroup path has the `cpu` controller
+- **THEN** doctor reports that path, the CPU settings, and throttling counters
+
+#### Scenario: Linux process uses a v1-only hierarchy
+
+- **WHEN** `/proc/self/cgroup` has no unified entry
+- **THEN** doctor does not claim delegated v2 CPU control
+
+#### Scenario: Doctor runs on macOS
+
+- **WHEN** doctor runs on macOS
+- **THEN** it reports the current process nice level without cgroup values
+
+### Requirement: Doctor reports observable workload cgroups
+
+On Linux, Doctor SHALL report observable cgroup placement for the current
+process and the fleet, verifier, and pane workload cgroups, together with their
+governing `thegn.slice`. It SHALL resolve controller paths through the cgroup
+mount root and identify unavailable observations as unavailable.
+
+#### Scenario: Workload cgroup has a governing slice
+
+- **WHEN** the mounted cgroup v2 hierarchy exposes a workload leaf beneath
+  `thegn.slice`
+- **THEN** Doctor reports the leaf and parent slice with available CPU limits
+  and throttling counters
+
+### Requirement: Captured stderr follows the admitted log configuration
+
+At startup, the compositor SHALL rotate `thegn-stderr.log` in the admitted
+`[log] dir` when it exceeds `[log] stderr_cap_mb`, then redirect stderr to that
+same destination. The stderr destination SHALL be opened without following a
+leaf link or waiting on a special file, and capture SHALL proceed only when the
+opened handle names a regular file.
+
+#### Scenario: TOML config sets the stderr directory and cap
+
+- **WHEN** the TOML `[log]` table sets `dir` and `stderr_cap_mb` without
+  environment overrides
+- **THEN** startup SHALL rotate an oversized stderr log in that configured
+  directory using that configured cap, then capture stderr there
+
+#### Scenario: The configured stderr destination is not a regular file
+
+- **WHEN** `thegn-stderr.log` is a symbolic link or a FIFO
+- **THEN** startup SHALL refuse stderr redirection without following the link
+  or blocking while opening the FIFO
+
+### Requirement: The interactive host honors its admitted log settings
+
+The interactive host SHALL initialize its file sink from the admitted layered
+`[log]` configuration, including the configured directory and rotation limits.
+An explicit `THEGN_LOG` filter SHALL continue to force file output because the
+interactive host does not write tracing logs to stderr.
+
+Doctor SHALL report a file sink as stale when its modification time predates
+the recorded start of its live writer. If the writer start time is unavailable,
+doctor SHALL report that state without claiming the sink is stale. The text and
+JSON identification reports SHALL expose the stale state.
+
+#### Scenario: File logging is enabled in configuration
+
+- **WHEN** an admitted config sets `[log] file = true` without `THEGN_LOG`
+- **THEN** the interactive host SHALL write to the configured log file using
+  that config's directory and rotation limits
+
+#### Scenario: A tracing filter requests host logs
+
+- **WHEN** `THEGN_LOG` is set and `[log] file = false`
+- **THEN** the interactive host SHALL enable its file sink

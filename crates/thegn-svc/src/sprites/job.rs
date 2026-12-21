@@ -146,6 +146,10 @@ const RECORD_LIMIT: u64 = 256 * 1024;
 
 const BINDING_FILE: &str = "binding.json";
 const RESERVE_LOCK: &str = ".reserve.lock";
+/// How long a plain ledger write waits for the ledger lock.
+const LEDGER_LOCK_WAIT: Duration = Duration::from_secs(5);
+/// How often a waiting ledger write retries the lock.
+const LEDGER_LOCK_POLL: Duration = Duration::from_millis(5);
 /// Directory beside the per-project ledgers holding one claim per sprite.
 const SPRITE_REGISTRY: &str = ".sprite-bindings";
 
@@ -178,6 +182,10 @@ fn denied_path(rel: &str) -> bool {
 /// portable REAPI entry name per component, and not one of the credential
 /// trees. Every transferred path goes through here.
 pub(crate) fn checked_rel_path(path: &str) -> Result<()> {
+    checked_rel_path_inner(path, false)
+}
+
+fn checked_rel_path_inner(path: &str, exact_commit: bool) -> Result<()> {
     ensure!(!path.is_empty(), "path must not be empty");
     ensure!(path.len() <= 1024, "path is longer than 1024 bytes");
     ensure!(!path.starts_with('/'), "path must be relative: {path}");
@@ -198,7 +206,8 @@ pub(crate) fn checked_rel_path(path: &str) -> Result<()> {
         );
     }
     ensure!(
-        !denied_path(path),
+        !denied_path(path)
+            || (exact_commit && thegn_core::builder_tree::is_exact_project_file(path)),
         "credentials and version-control state are never part of a job snapshot: {path}"
     );
     Ok(())
@@ -324,7 +333,26 @@ impl SnapshotContent {
     /// a directory, and anything over the file, count or byte caps, so a caller
     /// cannot widen the snapshot by accident.
     pub fn insert_file(&mut self, path: &str, bytes: Vec<u8>, executable: bool) -> Result<()> {
-        checked_rel_path(path)?;
+        self.insert_file_inner(path, bytes, executable, false)
+    }
+
+    pub(crate) fn insert_exact_commit_file(
+        &mut self,
+        path: &str,
+        bytes: Vec<u8>,
+        executable: bool,
+    ) -> Result<()> {
+        self.insert_file_inner(path, bytes, executable, true)
+    }
+
+    fn insert_file_inner(
+        &mut self,
+        path: &str,
+        bytes: Vec<u8>,
+        executable: bool,
+        exact_commit: bool,
+    ) -> Result<()> {
+        checked_rel_path_inner(path, exact_commit)?;
         ensure!(
             bytes.len() as u64 <= SNAPSHOT_MAX_FILE_BYTES,
             "snapshot file {path} is larger than {SNAPSHOT_MAX_FILE_BYTES} bytes"
@@ -469,8 +497,17 @@ impl SnapshotSource for DirSnapshot {
             let Some(file_type) = entry.file_type() else {
                 continue;
             };
-            let Some(rel) = rel_of(&self.root, entry.path()) else {
+            if entry.depth() == 0 {
                 continue;
+            }
+            // A name that is not UTF-8 cannot be a job path; skipping it would
+            // silently drop a file (or a whole directory) from the snapshot.
+            let Some(rel) = rel_of(&self.root, entry.path()) else {
+                bail!(
+                    "snapshot refuses the non-UTF-8 path {}: it cannot be transferred \
+                     faithfully, so a tree that contains one is not a supported job input",
+                    entry.path().display()
+                );
             };
             if file_type.is_symlink() {
                 bail!(
@@ -495,11 +532,9 @@ impl SnapshotSource for DirSnapshot {
             );
             let bytes = std::fs::read(entry.path())
                 .with_context(|| format!("cannot read snapshot file {rel}"))?;
-            content.insert_file(
-                &rel,
-                bytes,
-                crate::plugin::platform::is_executable_file(&metadata),
-            )?;
+            let executable =
+                crate::plugin::platform::snapshot_file_is_executable(&metadata, &bytes);
+            content.insert_file(&rel, bytes, executable)?;
         }
         Ok(content)
     }
@@ -1116,11 +1151,22 @@ impl AttemptStore {
             .saturating_add(1))
     }
 
-    /// Publish a record atomically (tmp + fsync + rename).
+    /// Publish a record atomically (tmp + fsync + rename), under the ledger
+    /// lock. The lock is waited for, briefly and boundedly
+    /// (`LEDGER_LOCK_WAIT`), rather than tried once: the owning run's writes
+    /// must serialize with a recovery's compare-and-swap
+    /// ([`mark_if_unchanged`](Self::mark_if_unchanged)), and a moment of
+    /// contention must not turn into a lost write.
     pub fn mark(&self, record: &AttemptRecord) -> Result<()> {
         let root = self
             .open(true)?
             .context("sprites job ledger: the ledger root vanished")?;
+        let _lock = lock_ledger_waiting(&root, LEDGER_LOCK_WAIT)?;
+        self.write_record(&root, record)
+    }
+
+    /// The atomic publish itself. The caller holds the ledger lock.
+    fn write_record(&self, root: &PrivateDir, record: &AttemptRecord) -> Result<()> {
         let bytes = serde_json::to_vec_pretty(record).context("sprites job ledger: encode")?;
         root.write_owner_only_atomic(&attempt_file(record.attempt), &bytes)
             .with_context(|| {
@@ -1158,7 +1204,7 @@ impl AttemptStore {
         }
         let refreshed = lease.refreshed(now_ms);
         current.lease = Some(refreshed.clone());
-        self.mark(&current)?;
+        self.write_record(&root, &current)?;
         record.lease = Some(refreshed);
         Ok(true)
     }
@@ -1180,16 +1226,20 @@ impl AttemptStore {
         if current.as_ref() != Some(expected) {
             return Ok(false);
         }
-        self.mark(record)?;
+        self.write_record(&root, record)?;
         Ok(true)
     }
 
     /// Confirm the owned command tree of a cancelled or indeterminate attempt is
-    /// gone. Idempotent; a record that is not pending is left alone.
+    /// gone. Idempotent; a record that is not pending is left alone. The read
+    /// and the write happen under the ledger lock, so a concurrent writer's
+    /// fields (a settle's `checkout_removed`) are never overwritten with a stale
+    /// copy.
     pub fn mark_cleaned(&self, attempt: u64) -> Result<bool> {
         let Some(root) = self.open(false)? else {
             return Ok(false);
         };
+        let _lock = lock_ledger_waiting(&root, LEDGER_LOCK_WAIT)?;
         let Some(mut record) = self.read_record::<AttemptRecord>(&root, &attempt_file(attempt))?
         else {
             return Ok(false);
@@ -1198,7 +1248,7 @@ impl AttemptStore {
             return Ok(false);
         }
         record.cleanup = Cleanup::Done;
-        self.mark(&record)?;
+        self.write_record(&root, &record)?;
         Ok(true)
     }
 
@@ -1355,7 +1405,7 @@ impl AttemptStore {
             error: None,
             lease: None,
         };
-        store_error(self.mark(&record))?;
+        store_error(self.write_record(&root, &record))?;
         Ok(record)
     }
 
@@ -1448,6 +1498,34 @@ fn lock_ledger(root: &PrivateDir) -> Result<std::fs::File> {
         }
         Err(std::fs::TryLockError::Error(error)) => {
             Err(error).context("sprites job ledger: cannot take the ledger lock")
+        }
+    }
+}
+
+/// Take the ledger lock, waiting up to `wait` for a holder to finish. Every
+/// holder does a few small file reads and one atomic write, so a short wait
+/// covers honest contention; a holder that never lets go is still an error,
+/// never an unbounded block. Runs only on blocking threads.
+fn lock_ledger_waiting(root: &PrivateDir, wait: Duration) -> Result<std::fs::File> {
+    let file = root
+        .open_or_create_regular_nofollow(RESERVE_LOCK)
+        .context("sprites job ledger: cannot open the ledger lock")?;
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                if std::time::Instant::now() >= deadline {
+                    bail!(
+                        "sprites job ledger: the ledger lock stayed busy for {}ms",
+                        wait.as_millis()
+                    );
+                }
+                std::thread::sleep(LEDGER_LOCK_POLL);
+            }
+            Err(std::fs::TryLockError::Error(error)) => {
+                return Err(error).context("sprites job ledger: cannot take the ledger lock");
+            }
         }
     }
 }
@@ -1550,7 +1628,12 @@ pub struct AttemptReceipt {
     pub cleanup: Cleanup,
     pub checkout_removed: bool,
     pub outputs: BTreeMap<String, String>,
+    /// Declared outputs the provider answered 404 for: the build did not
+    /// produce them.
     pub outputs_missing: Vec<String>,
+    /// Declared outputs that could not be read for any other reason (a 5xx, a
+    /// timeout), keyed by path with the read error. Their presence is unknown.
+    pub outputs_unreadable: BTreeMap<String, String>,
     pub outputs_fenced: bool,
     pub files_transferred: usize,
     pub bytes_transferred: u64,
@@ -1563,6 +1646,24 @@ pub struct AttemptReceipt {
     pub elapsed_ms: u64,
     pub cost_micros: Option<u64>,
     pub cost_basis: String,
+}
+
+/// The declared outputs after a proven exit, split by what the reads showed.
+#[derive(Debug, Default)]
+struct HashedOutputs {
+    outputs: BTreeMap<String, String>,
+    missing: Vec<String>,
+    unreadable: BTreeMap<String, String>,
+}
+
+/// True when the provider retained an HTTP 404 for the failed fs read or
+/// write. Only the typed status counts: a `404` elsewhere in the message (a
+/// checkout root, a sprite name or a URL) must never read as "absent", or the
+/// owner-marker check would fail open and overwrite another project's marker.
+fn is_not_found(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<crate::provider::ProviderHttpStatusError>()
+        .is_some_and(|status| status.status == reqwest::StatusCode::NOT_FOUND)
 }
 
 /// A bounded byte tail: the last `cap` bytes of a stream plus the total seen.
@@ -2026,7 +2127,8 @@ impl SpritesSelectedRunner {
     }
 
     /// Publish a record on a blocking thread (the ledger does synchronous file
-    /// I/O with fsync and rename).
+    /// I/O with fsync and rename). [`AttemptStore::mark`] takes the ledger lock,
+    /// so the owner's writes serialize with a recovery's compare-and-swap.
     async fn persist(&self, record: &AttemptRecord) -> Result<()> {
         let store = self.store.clone();
         let record = record.clone();
@@ -2220,15 +2322,25 @@ impl SpritesSelectedRunner {
             return Err(self.reject(record, error, false).await);
         }
 
-        let transferred = tokio::time::timeout(
-            self.options.transfer_budget,
-            self.materialize(&record.checkout, content),
-        )
-        .await;
+        // A cancel during the transfer stops it at once: nothing was dispatched
+        // yet, so the attempt closes as rejected instead of waiting out the
+        // whole transfer budget.
+        let transferred = tokio::select! {
+            biased;
+            () = cancel.cancelled() => None,
+            transferred = tokio::time::timeout(
+                self.options.transfer_budget,
+                self.materialize(&record.checkout, content),
+            ) => Some(transferred),
+        };
         let transfer = match transferred {
-            Ok(Ok(transfer)) => transfer,
-            Ok(Err(error)) => return Err(self.reject(record, error, true).await),
-            Err(_) => {
+            None => {
+                let error = anyhow!("cancelled before dispatch");
+                return Err(self.reject_transfer_cancel(record, error).await);
+            }
+            Some(Ok(Ok(transfer))) => transfer,
+            Some(Ok(Err(error))) => return Err(self.reject(record, error, true).await),
+            Some(Err(_)) => {
                 let error = anyhow!(
                     "the transfer exceeded its {}s budget",
                     self.options.transfer_budget.as_secs()
@@ -2532,6 +2644,33 @@ impl SpritesSelectedRunner {
         self.unavailable(error)
     }
 
+    /// A cancelled transfer may have PUTs accepted by the Sprite that are
+    /// still committing after their client futures are dropped. Keep the
+    /// checkout fenced for reconciliation instead of reporting it removed.
+    async fn reject_transfer_cancel(
+        &self,
+        mut record: AttemptRecord,
+        error: anyhow::Error,
+    ) -> RunnerRefusal {
+        record.state = AttemptState::Rejected;
+        record.cleanup = Cleanup::Pending;
+        record.checkout_removed = false;
+        record.spent_micros = Some(0);
+        record.outputs_fenced = true;
+        record.finished_ms = Some(thegn_core::util::now_ms());
+        record.lease = None;
+        record.error = Some(format!("{error:#}"));
+        if let Err(write_error) = self.persist(&record).await {
+            tracing::warn!(
+                target: "thegn::sprites::job",
+                %write_error,
+                attempt = record.attempt,
+                "cannot record the rejected transfer"
+            );
+        }
+        self.unavailable(error)
+    }
+
     /// Verify (or establish) on the sprite that it serves only this project.
     /// Fails closed: anything but a clean "absent" or a matching marker refuses.
     async fn claim_remote(&self) -> Result<()> {
@@ -2545,20 +2684,24 @@ impl SpritesSelectedRunner {
                 );
                 Ok(())
             }
-            Err(error) if format!("{error:#}").contains("404") => {
+            Err(error) if is_not_found(&error) => {
                 // A 404 is a missing file or a missing sprite; only the sprite
                 // lookup tells them apart. Say so plainly for the second.
                 if matches!(self.provider.inspect(sprite).await, Ok(None)) {
                     bail!("sprite {sprite} does not exist; run `thegn env up` or create it");
                 }
                 let project = self.binding.project().as_bytes();
+                // This is an unconditional write. Separate local registries
+                // can both observe the missing marker and replace each other's
+                // claims; a provider-side create-if-absent operation is needed
+                // to close that first-claim race.
                 let first = self.provider.write(sprite, &marker, project).await;
                 match first {
                     Ok(()) => Ok(()),
                     // The fs write API may not create parent directories, and a
                     // sprite that was never prepared has no checkout root: make
                     // it, then write the marker once more.
-                    Err(error) if format!("{error:#}").contains("404") => {
+                    Err(error) if is_not_found(&error) => {
                         self.make_marker_parent(&marker).await?;
                         self.provider
                             .write(sprite, &marker, project)
@@ -2683,9 +2826,11 @@ impl SpritesSelectedRunner {
 
     /// Read and hash the declared outputs. Only ever called for an attempt that
     /// proved a terminal exit: a late writer must not be mistaken for a build.
-    async fn hash_outputs(&self, checkout: &str) -> (BTreeMap<String, String>, Vec<String>) {
-        let mut outputs = BTreeMap::new();
-        let mut missing = Vec::new();
+    /// Only a provider 404 counts as missing; any other read failure is retried
+    /// once and then reported as unreadable, with its error, so a transient
+    /// provider fault is never mistaken for a build that produced nothing.
+    async fn hash_outputs(&self, checkout: &str) -> HashedOutputs {
+        let mut hashed = HashedOutputs::default();
         let cache = self.binding.cache(&self.options.checkout_root);
         for path in &self.options.outputs {
             // `CARGO_TARGET_DIR` is the project cache's `target`, so a declared
@@ -2695,14 +2840,29 @@ impl SpritesSelectedRunner {
             } else {
                 join_remote(checkout, path)
             };
-            match self.provider.read(self.binding.sprite(), &remote).await {
+            let mut read = self.provider.read(self.binding.sprite(), &remote).await;
+            if matches!(&read, Err(error) if !is_not_found(error)) {
+                read = self.provider.read(self.binding.sprite(), &remote).await;
+            }
+            match read {
                 Ok(bytes) => {
-                    outputs.insert(path.clone(), hex(Sha256::digest(&bytes)));
+                    hashed
+                        .outputs
+                        .insert(path.clone(), hex(Sha256::digest(&bytes)));
                 }
-                Err(_) => missing.push(path.clone()),
+                Err(error) if is_not_found(&error) => hashed.missing.push(path.clone()),
+                Err(error) => {
+                    tracing::warn!(
+                        target: "thegn::sprites::job",
+                        error = %format!("{error:#}"),
+                        output = %path,
+                        "cannot read a declared output"
+                    );
+                    hashed.unreadable.insert(path.clone(), format!("{error:#}"));
+                }
             }
         }
-        (outputs, missing)
+        hashed
     }
 
     /// Kill the attempt's owned process group and release its keep-awake hold,
@@ -2827,8 +2987,12 @@ impl SpritesSelectedRunner {
         record.lease = None;
         record.spent_micros = cost_micros;
         record.outputs_fenced = !matches!(completion, SelectedCompletion::Exited(_));
-        let (outputs, outputs_missing) = if record.outputs_fenced {
-            (BTreeMap::new(), Vec::new())
+        let HashedOutputs {
+            outputs,
+            missing: outputs_missing,
+            unreadable: outputs_unreadable,
+        } = if record.outputs_fenced {
+            HashedOutputs::default()
         } else {
             self.hash_outputs(&record.checkout).await
         };
@@ -2880,6 +3044,7 @@ impl SpritesSelectedRunner {
             checkout_removed: record.checkout_removed,
             outputs,
             outputs_missing,
+            outputs_unreadable,
             outputs_fenced: record.outputs_fenced,
             files_transferred: transfer.transferred,
             bytes_transferred: transfer.bytes,
@@ -2938,7 +3103,7 @@ impl SpritesSelectedRunner {
                 if record.cleanup != Cleanup::Pending {
                     continue;
                 }
-                self.settle_pending(record).await
+                self.settle_pending(record, now_ms).await
             } else {
                 if record.state == AttemptState::Reserved || !self.is_stale(&record, now_ms) {
                     continue;
@@ -2951,10 +3116,28 @@ impl SpritesSelectedRunner {
     }
 
     /// Kill again and finish the cleanup of a terminal attempt.
-    async fn settle_pending(&self, mut record: AttemptRecord) -> ReconcileOutcome {
+    async fn settle_pending(&self, mut record: AttemptRecord, now_ms: i64) -> ReconcileOutcome {
         let expected = record.clone();
         if !self.unchanged(&expected).await {
             return ReconcileOutcome::Superseded;
+        }
+        // A cancelled PUT can outlive its dropped client future. Give accepted
+        // writes time to settle before a later DELETE is allowed to complete
+        // this rejected attempt's cleanup.
+        let write_fence_ms = millis_i64(crate::provider::CONTROL_TIMEOUT);
+        if record.state == AttemptState::Rejected
+            && record
+                .finished_ms
+                .is_some_and(|finished| now_ms < finished.saturating_add(write_fence_ms))
+        {
+            return ReconcileOutcome::StillPending;
+        }
+        if record
+            .lease
+            .as_ref()
+            .is_some_and(|lease| lease.is_live(thegn_core::util::now_ms()))
+        {
+            return ReconcileOutcome::StillPending;
         }
         let (confirmed, removed) = if record.state == AttemptState::Rejected {
             let removed = self.remove_attempt_dirs(&record).await;
@@ -3105,7 +3288,7 @@ impl SpritesSelectedRunner {
             Resume::StaleEpoch => bail!("attempt {attempt} predates the current binding epoch"),
             Resume::Terminal(completion) => {
                 let cleanup = if record.cleanup == Cleanup::Pending {
-                    match self.settle_pending(record.clone()).await {
+                    match self.settle_pending(record.clone(), now).await {
                         ReconcileOutcome::Cleaned => Cleanup::Done,
                         ReconcileOutcome::StillPending | ReconcileOutcome::Superseded => {
                             Cleanup::Pending
@@ -3356,6 +3539,7 @@ impl SelectedRunner for SpritesSelectedRunner {
             return Err(RunnerRefusal::WrongRunner);
         }
         let cancelled = |this: &Self| SelectedJobResult {
+            attempt_id: None,
             runner: this.alias.clone(),
             recipe,
             source: source.clone(),
@@ -3388,6 +3572,7 @@ impl SelectedRunner for SpritesSelectedRunner {
             Err(refusal) => return Err(refusal),
         };
         Ok(SelectedJobResult {
+            attempt_id: None,
             runner: self.alias.clone(),
             recipe,
             source: source.clone(),
@@ -3546,6 +3731,23 @@ mod tests {
         assert!(!denied_path(".cargo/config.toml"));
         checked_rel_path("src/main.rs").unwrap();
         checked_rel_path("a/b/c.txt").unwrap();
+        let mut exact = SnapshotContent::new();
+        exact
+            .insert_exact_commit_file(".claude/settings.json", b"project".to_vec(), false)
+            .unwrap();
+        exact
+            .insert_exact_commit_file(".envrc", b"use flake".to_vec(), false)
+            .unwrap();
+        assert!(
+            exact
+                .insert_exact_commit_file(".ssh/id_ed25519", b"credential".to_vec(), false)
+                .is_err()
+        );
+        assert!(
+            exact
+                .insert_exact_commit_file(".env.local", b"credential".to_vec(), false)
+                .is_err()
+        );
         assert!(checked_rel_path("../escape").is_err());
         assert!(checked_rel_path("/abs").is_err());
         assert!(checked_rel_path("a//b").is_err());
@@ -3569,6 +3771,35 @@ mod tests {
         let files: Vec<_> = snapshot.files().map(|(path, _)| path).collect();
 
         assert_eq!(files, ["src/main.rs"]);
+    }
+
+    #[test]
+    fn captured_snapshot_marks_only_runnable_files_executable() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("bin")).unwrap();
+        let script = root.path().join("bin/run.sh");
+        let text = root.path().join("README.md");
+        std::fs::write(&script, "#!/bin/sh\necho hi\n").unwrap();
+        std::fs::write(&text, "plain text\n").unwrap();
+        // Unix keeps the real mode bits; Windows has none, so its content
+        // heuristic must not mark the plain file +x for the Linux sprite.
+        crate::plugin::platform::set_mode_for_test(&script, 0o755).unwrap();
+        crate::plugin::platform::set_mode_for_test(&text, 0o644).unwrap();
+
+        let snapshot = DirSnapshot::new(root.path()).capture().unwrap();
+
+        assert!(snapshot.is_executable("bin/run.sh"));
+        assert!(!snapshot.is_executable("README.md"));
+    }
+
+    #[test]
+    fn snapshot_content_heuristic_recognises_scripts_and_elf_only() {
+        use crate::plugin::platform::content_looks_executable;
+        assert!(content_looks_executable(b"#!/usr/bin/env python3\n"));
+        assert!(content_looks_executable(b"\x7fELF\x02\x01\x01"));
+        assert!(!content_looks_executable(b"fn main() {}\n"));
+        assert!(!content_looks_executable(b"MZ\x90\x00"));
+        assert!(!content_looks_executable(b""));
     }
 
     #[test]
@@ -3740,6 +3971,158 @@ mod tests {
             ..AttemptOptions::default()
         };
         assert_eq!(pinned.effective_hold_ceiling_secs(deadline), 900);
+    }
+
+    fn ledger_row(attempt: u64) -> AttemptRecord {
+        AttemptRecord {
+            provider: PROVIDER.to_owned(),
+            project: "p".to_owned(),
+            account: "a".to_owned(),
+            sprite: "s".to_owned(),
+            attempt,
+            epoch: 1,
+            key: "1-1-aaaa".to_owned(),
+            recipe: Recipe::CargoBuild,
+            source: Digest::of(b"x"),
+            checkout: "/c".to_owned(),
+            state: AttemptState::Running,
+            session: None,
+            hold: None,
+            reserved_micros: 0,
+            spent_micros: None,
+            created_ms: 0,
+            deadline_ms: 0,
+            finished_ms: None,
+            exit: None,
+            signal: None,
+            cleanup: Cleanup::NotNeeded,
+            materialized: None,
+            outputs: BTreeMap::new(),
+            outputs_fenced: false,
+            checkout_removed: false,
+            error: None,
+            lease: None,
+        }
+    }
+
+    fn ledger_root(store: &AttemptStore) -> PrivateDir {
+        store.open(true).unwrap().unwrap()
+    }
+
+    #[test]
+    fn an_owner_write_waits_for_a_recovery_holding_the_ledger_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = AttemptStore::at(dir.path().join("ledger"));
+        let read = ledger_row(1);
+        store.mark(&read).unwrap();
+        // A recovery is inside its compare-and-swap: it holds the lock and has
+        // read the row it expects.
+        let root = ledger_root(&store);
+        let lock = lock_ledger(&root).unwrap();
+        let mut owner = read.clone();
+        owner.state = AttemptState::Finished;
+        owner.exit = Some(0);
+        let writer = {
+            let store = store.clone();
+            let owner = owner.clone();
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            let (result_tx, result_rx) = std::sync::mpsc::channel();
+            let writer = std::thread::spawn(move || {
+                started_tx.send(()).unwrap();
+                let result = store.mark(&owner);
+                result_tx.send(result).unwrap();
+            });
+            started_rx.recv().unwrap();
+            assert!(
+                result_rx.recv_timeout(Duration::from_millis(50)).is_err(),
+                "the owner writer must remain blocked while recovery holds the lock"
+            );
+            (writer, result_rx)
+        };
+        assert_eq!(
+            store.read(1).unwrap().as_ref(),
+            Some(&read),
+            "the owner's write must not land inside a recovery's compare-and-swap"
+        );
+        let mut recovered = read.clone();
+        recovered.state = AttemptState::Indeterminate;
+        store.write_record(&root, &recovered).unwrap();
+        drop(lock);
+        let (writer, result_rx) = writer;
+        writer.join().unwrap();
+        result_rx.recv().unwrap().unwrap();
+        // Serialized: the owner's write lands after the recovery's, never
+        // between its check and its write.
+        assert_eq!(store.read(1).unwrap(), Some(owner));
+    }
+
+    #[test]
+    fn a_ledger_lock_that_stays_busy_is_a_bounded_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = AttemptStore::at(dir.path().join("ledger"));
+        let root = ledger_root(&store);
+        let _held = lock_ledger(&root).unwrap();
+        let begun = std::time::Instant::now();
+        let error = lock_ledger_waiting(&root, Duration::from_millis(50)).unwrap_err();
+        assert!(format!("{error:#}").contains("stayed busy"), "{error:#}");
+        assert!(begun.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn mark_cleaned_keeps_a_concurrent_settles_checkout_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = AttemptStore::at(dir.path().join("ledger"));
+        let mut pending = ledger_row(1);
+        pending.state = AttemptState::Indeterminate;
+        pending.cleanup = Cleanup::Pending;
+        store.mark(&pending).unwrap();
+        // A settle holds the lock while it records the removed checkout.
+        let root = ledger_root(&store);
+        let lock = lock_ledger(&root).unwrap();
+        let cleaner = {
+            let store = store.clone();
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            let (result_tx, result_rx) = std::sync::mpsc::channel();
+            let cleaner = std::thread::spawn(move || {
+                started_tx.send(()).unwrap();
+                let result = store.mark_cleaned(1);
+                result_tx.send(result).unwrap();
+            });
+            started_rx.recv().unwrap();
+            assert!(
+                result_rx.recv_timeout(Duration::from_millis(50)).is_err(),
+                "the cleaner must wait while settle holds the lock"
+            );
+            (cleaner, result_rx)
+        };
+        let mut settled = pending.clone();
+        settled.cleanup = Cleanup::Done;
+        settled.checkout_removed = true;
+        store.write_record(&root, &settled).unwrap();
+        drop(lock);
+        let (cleaner, result_rx) = cleaner;
+        cleaner.join().unwrap();
+        assert!(!result_rx.recv().unwrap().unwrap());
+        let stored = store.read(1).unwrap().unwrap();
+        assert_eq!(stored.cleanup, Cleanup::Done);
+        assert!(stored.checkout_removed, "the settled row must be preserved");
+    }
+
+    #[test]
+    fn only_a_provider_404_reads_as_not_found() {
+        let missing: anyhow::Error = crate::provider::ProviderHttpStatusError::new(
+            "sprites read /co/target/debug/app failed".to_owned(),
+            reqwest::StatusCode::NOT_FOUND,
+        )
+        .into();
+        assert!(is_not_found(&missing));
+        let misleading: anyhow::Error = crate::provider::ProviderHttpStatusError::new(
+            "sprites read /co/target/debug/app (404 Not Found) failed".to_owned(),
+            reqwest::StatusCode::SERVICE_UNAVAILABLE,
+        )
+        .into();
+        assert!(!is_not_found(&misleading));
+        assert!(!is_not_found(&anyhow!("sprites: GET /fs/read: timed out")));
     }
 
     #[test]

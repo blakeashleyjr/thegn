@@ -1,6 +1,7 @@
 use super::*;
 use crate::store::{
-    MergeCandidate, MergeClaimRequest, MergeEnqueueIdentity, MergeFinalOutcome, MergeFinalStatus,
+    MergeCandidate, MergeClaimRequest, MergeEnqueueIdentity, MergeEnqueueRegistry,
+    MergeFinalOutcome, MergeFinalStatus,
 };
 use crate::store::{WorkspaceStore, WorktreeAuxStore};
 
@@ -20,7 +21,10 @@ fn candidate(oid: &str) -> MergeCandidate {
 fn enqueue_identity() -> MergeEnqueueIdentity {
     MergeEnqueueIdentity {
         common_dir: "/private/repo/.git".into(),
+        common_dir_identity: "repo-inode".into(),
         admin_dir: "/private/repo/.git/worktrees/feature".into(),
+        admin_dir_identity: "admin-inode".into(),
+        worktree_root_identity: "root-inode".into(),
     }
 }
 
@@ -45,7 +49,10 @@ fn enqueue_identity_round_trips_and_reenqueue_replaces_it() {
 
     let replacement = MergeEnqueueIdentity {
         common_dir: "/private/other/.git".into(),
+        common_dir_identity: "other-repo-inode".into(),
         admin_dir: "/private/other/.git/worktrees/feature".into(),
+        admin_dir_identity: "other-admin-inode".into(),
+        worktree_root_identity: "other-root-inode".into(),
     };
     db.enqueue_merge_candidate_with_identity(
         WORKTREE,
@@ -59,6 +66,78 @@ fn enqueue_identity_round_trips_and_reenqueue_replaces_it() {
         db.merge_enqueue_identity(WORKTREE).unwrap(),
         Some(replacement)
     );
+}
+
+#[test]
+fn queue_snapshot_keeps_held_row_with_identity_when_same_key_is_replaced() {
+    let db = Db::open_memory().unwrap();
+    let repo_b = MergeEnqueueIdentity {
+        common_dir: "/private/repo-b/.git".into(),
+        common_dir_identity: "repo-b-inode".into(),
+        admin_dir: "/private/repo-b/.git/worktrees/feature".into(),
+        admin_dir_identity: "repo-b-admin-inode".into(),
+        worktree_root_identity: "repo-b-root-inode".into(),
+    };
+    db.enqueue_merge_candidate_with_identity(
+        WORKTREE,
+        "repo_b_branch",
+        "main",
+        &MergeCandidate {
+            branch_ref: "refs/heads/repo_b_branch".into(),
+            candidate_oid: OID_A.into(),
+        },
+        &repo_b,
+    )
+    .unwrap();
+    db.conn()
+        .execute(
+            "UPDATE merge_queue SET status='landed', error_detail=?1 WHERE worktree=?2",
+            rusqlite::params![
+                crate::merge_sweep::CleanupHold::BranchRetained.marker(),
+                WORKTREE
+            ],
+        )
+        .unwrap();
+
+    let snapshot = db
+        .list_merge_queue_with_enqueue_identity()
+        .unwrap()
+        .remove(0);
+    let repo_a = MergeEnqueueIdentity {
+        common_dir: "/private/repo-a/.git".into(),
+        common_dir_identity: "repo-a-inode".into(),
+        admin_dir: "/private/repo-a/.git/worktrees/feature".into(),
+        admin_dir_identity: "repo-a-admin-inode".into(),
+        worktree_root_identity: "repo-a-root-inode".into(),
+    };
+    db.enqueue_merge_candidate_with_identity(
+        WORKTREE,
+        "repo_a_branch",
+        "main",
+        &MergeCandidate {
+            branch_ref: "refs/heads/repo_a_branch".into(),
+            candidate_oid: OID_B.into(),
+        },
+        &repo_a,
+    )
+    .unwrap();
+
+    assert_eq!(snapshot.0.branch, "repo_b_branch");
+    assert_eq!(
+        snapshot.0.error_detail,
+        Some(
+            crate::merge_sweep::CleanupHold::BranchRetained
+                .marker()
+                .into()
+        )
+    );
+    assert_eq!(snapshot.1, Some(repo_b));
+    let replacement = db
+        .list_merge_queue_with_enqueue_identity()
+        .unwrap()
+        .remove(0);
+    assert_eq!(replacement.0.branch, "repo_a_branch");
+    assert_eq!(replacement.1, Some(repo_a));
 }
 
 #[test]
@@ -216,7 +295,10 @@ fn enqueue_identity_claimed_row_is_refused() {
             &candidate(OID_B),
             &MergeEnqueueIdentity {
                 common_dir: "/private/other/.git".into(),
+                common_dir_identity: "other-repo-inode".into(),
                 admin_dir: "/private/other/.git/worktrees/feature".into(),
+                admin_dir_identity: "other-admin-inode".into(),
+                worktree_root_identity: "other-root-inode".into(),
             },
         )
         .unwrap_err();
@@ -287,6 +369,121 @@ fn reenqueue_adopts_the_new_oid() {
 }
 
 #[test]
+fn held_reenqueue_adopts_new_identity_and_resets_attempt_budget() {
+    let db = Db::open_memory().unwrap();
+    let original = enqueue_identity();
+    db.enqueue_merge_candidate_with_identity(
+        WORKTREE,
+        "feature",
+        "main",
+        &candidate(OID_A),
+        &original,
+    )
+    .unwrap();
+    db.replace_merge_status(
+        WORKTREE,
+        "needs_human",
+        &crate::store::MergeStatusFields::default(),
+    )
+    .unwrap();
+    db.set_merge_agent_attempts(WORKTREE, 4).unwrap();
+    let refreshed = MergeEnqueueIdentity {
+        worktree_root_identity: "recreated-root".into(),
+        ..original.clone()
+    };
+    db.enqueue_merge_candidate_with_identity(
+        WORKTREE,
+        "feature",
+        "main",
+        &candidate(OID_B),
+        &refreshed,
+    )
+    .unwrap();
+    let mut rows = db.list_merge_queue().unwrap();
+    let row = rows.remove(0);
+    assert_eq!(row.status, "queued");
+    assert_eq!(row.agent_attempts, 0);
+    assert_eq!(
+        db.merge_enqueue_identity(WORKTREE).unwrap(),
+        Some(refreshed)
+    );
+    assert_eq!(
+        db.merge_candidate(WORKTREE).unwrap(),
+        Some(candidate(OID_B))
+    );
+}
+
+#[test]
+fn same_paths_and_candidate_do_not_hide_recreated_checkout_identity() {
+    let db = Db::open_memory().unwrap();
+    let original = enqueue_identity();
+    db.enqueue_merge_candidate_with_identity(
+        WORKTREE,
+        "feature",
+        "main",
+        &candidate(OID_A),
+        &original,
+    )
+    .unwrap();
+    let recreated = MergeEnqueueIdentity {
+        worktree_root_identity: "new-root-inode".into(),
+        common_dir_identity: "new-repository-inode".into(),
+        admin_dir_identity: "new-admin-inode".into(),
+        ..original.clone()
+    };
+    db.enqueue_merge_candidate_with_identity(
+        WORKTREE,
+        "feature",
+        "main",
+        &candidate(OID_A),
+        &recreated,
+    )
+    .unwrap();
+    assert_eq!(
+        db.merge_candidate(WORKTREE).unwrap(),
+        Some(candidate(OID_A))
+    );
+    assert_eq!(
+        db.merge_enqueue_identity(WORKTREE).unwrap(),
+        Some(recreated)
+    );
+}
+
+#[test]
+fn enqueue_with_registry_refuses_registry_replacement_before_write() {
+    let db = Db::open_memory().unwrap();
+    db.conn()
+        .execute(
+            "INSERT INTO worktrees(worktree,branch,repo_path,location) VALUES(?1,'feature',?2,'local')",
+            rusqlite::params![WORKTREE, REPO],
+        )
+        .unwrap();
+    let observed = MergeEnqueueRegistry {
+        branch: Some("feature".into()),
+        repo_path: Some(REPO.into()),
+        location: Some("local".into()),
+    };
+    db.conn()
+        .execute(
+            "UPDATE worktrees SET repo_path='/private/replaced' WHERE worktree=?1",
+            [WORKTREE],
+        )
+        .unwrap();
+    let error = db
+        .enqueue_merge_candidate_with_registry(
+            WORKTREE,
+            "feature",
+            "main",
+            &candidate(OID_A),
+            &enqueue_identity(),
+            &observed,
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("registry changed"));
+    assert!(db.list_merge_queue().unwrap().is_empty());
+}
+
+#[test]
 fn held_candidate_adoption_is_compare_and_swap_and_requires_folding() {
     let db = Db::open_memory().unwrap();
     bound(&db, OID_A);
@@ -345,6 +542,85 @@ fn malformed_candidate_is_refused_and_writes_nothing() {
         assert!(db.list_merge_queue().unwrap().is_empty());
         assert_eq!(db.merge_candidate(WORKTREE).unwrap(), None);
     }
+}
+
+#[test]
+fn claimed_candidate_write_compares_claim_generation_and_old_candidate() {
+    let db = Db::open_memory().unwrap();
+    db.put_worktree("feature", REPO, WORKTREE, "feature", None, None)
+        .unwrap();
+    bound(&db, OID_A);
+    let request = || MergeClaimRequest {
+        worktree: WORKTREE.into(),
+        branch: "feature".into(),
+        repo_root: REPO.into(),
+        target_branch: "main".into(),
+        location: String::new(),
+        expected_status: "queued".into(),
+        lease_until_ms: crate::util::now_ms() + 60_000,
+        owner_hint: Some("candidate-write-test".into()),
+    };
+    let stale = db.admit_merge_claim(&request()).unwrap().unwrap();
+    let settled = db.settle_merge_claim_no_child(&stale).unwrap();
+    db.release_merge_claim(&settled).unwrap();
+    bound(&db, OID_B);
+    let current = db.admit_merge_claim(&request()).unwrap().unwrap();
+    let current = db
+        .replace_merge_status_claimed(
+            &current,
+            "agent_running",
+            &crate::store::MergeStatusFields::default(),
+        )
+        .unwrap();
+
+    assert!(
+        !db.record_merge_candidate_claimed(&stale, &candidate(OID_B), OID_B)
+            .unwrap()
+    );
+    assert!(
+        !db.record_merge_candidate_claimed(&current, &candidate(OID_A), OID_A)
+            .unwrap()
+    );
+    assert!(
+        db.record_merge_candidate_claimed(&current, &candidate(OID_B), OID_A)
+            .unwrap()
+    );
+    assert_eq!(
+        db.merge_candidate(WORKTREE).unwrap(),
+        Some(candidate(OID_A))
+    );
+
+    // A late drain from the old generation cannot overwrite a re-enqueued pin.
+    let current = db
+        .replace_merge_status_claimed(
+            &current,
+            "agent_blocked",
+            &crate::store::MergeStatusFields::default(),
+        )
+        .unwrap();
+    let settled = db.settle_merge_claim_no_child(&current).unwrap();
+    db.release_merge_claim(&settled).unwrap();
+    db.retry_held_merge_entry(WORKTREE).unwrap();
+    db.remove_merge_entry(WORKTREE).unwrap();
+    bound(&db, OID_B);
+    let replacement = db.admit_merge_claim(&request()).unwrap().unwrap();
+    let replacement = db
+        .replace_merge_status_claimed(
+            &replacement,
+            "agent_running",
+            &crate::store::MergeStatusFields::default(),
+        )
+        .unwrap();
+    assert!(
+        !db.record_merge_candidate_claimed(&current, &candidate(OID_A), OID_B)
+            .unwrap()
+    );
+    assert_eq!(
+        db.merge_candidate(WORKTREE).unwrap(),
+        Some(candidate(OID_B))
+    );
+    let settled = db.settle_merge_claim_no_child(&replacement).unwrap();
+    db.release_merge_claim(&settled).unwrap();
 }
 
 #[test]

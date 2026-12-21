@@ -329,6 +329,19 @@ fn cache_key_is_stable_and_case_insensitive() {
 }
 
 #[test]
+fn cache_key_trims_whitespace_exposed_by_dropped_control_chars() {
+    // A control character at the edge must not shield the whitespace beside
+    // it from the trim: the key has to match the clean spelling's row.
+    let clean = cache_key("wttr_in", "Berlin", Units::Metric);
+    assert_eq!(cache_key("wttr_in", " \u{7} Berlin", Units::Metric), clean);
+    assert_eq!(cache_key("wttr_in", "Berlin \u{1b} ", Units::Metric), clean);
+    assert_eq!(
+        cache_key("wttr_in", "\u{7} \u{7}", Units::Metric),
+        "wttr_in||metric"
+    );
+}
+
+#[test]
 fn formatters_read_naturally() {
     assert_eq!(fmt_temp(18.0, Units::Metric), "18\u{00b0}C");
     assert_eq!(fmt_temp(17.6, Units::Metric), "18\u{00b0}C");
@@ -373,4 +386,60 @@ fn every_sky_class_has_a_glyph_in_both_sets() {
     // The class list is exhaustive: every variant is in `ALL`.
     assert_eq!(Sky::ALL.len(), 9);
     assert_eq!(Sky::default(), Sky::Unknown);
+}
+
+// --- the wire form -----------------------------------------------------------
+
+fn wire_sample(sky: Sky, units: Units) -> WeatherSnapshot {
+    WeatherSnapshot {
+        provider: "wttr_in".into(),
+        place: "Reykjavík".into(),
+        sky,
+        description: "Partly cloudy".into(),
+        temp: 7.5,
+        feels_like: 3.0,
+        hi: 9.0,
+        lo: 2.0,
+        humidity_pct: 81,
+        wind: 24.0,
+        units,
+        fetched_at: 1_760_000_000,
+        forecast: vec![ForecastDay {
+            date: chrono::NaiveDate::from_ymd_opt(2026, 1, 2).expect("valid date"),
+            hi: 8.0,
+            lo: 1.0,
+            sky: Sky::Rain,
+        }],
+    }
+}
+
+#[test]
+fn every_sky_class_and_unit_survives_the_wire_form() {
+    for sky in Sky::ALL {
+        for units in [Units::Metric, Units::Imperial] {
+            let snap = wire_sample(*sky, units);
+            assert_eq!(from_reading(&to_reading(&snap)), snap, "{sky:?} {units:?}");
+        }
+    }
+}
+
+#[test]
+fn the_wire_form_is_the_cached_json_shape() {
+    // The service caches `WeatherSnapshot` JSON and publishes the reading; the
+    // two must stay the same shape so an old cache row and a new client agree.
+    let snap = wire_sample(Sky::Storm, Units::Imperial);
+    let reading = serde_json::to_value(to_reading(&snap)).expect("reading serializes");
+    assert_eq!(
+        reading,
+        serde_json::to_value(&snap).expect("snapshot serializes")
+    );
+}
+
+#[test]
+fn an_unreadable_forecast_date_drops_the_day_not_the_reading() {
+    let mut reading = to_reading(&wire_sample(Sky::Clear, Units::Metric));
+    reading.forecast[0].date = "next tuesday".into();
+    let snap = from_reading(&reading);
+    assert!(snap.forecast.is_empty());
+    assert_eq!(snap.temp, 7.5);
 }

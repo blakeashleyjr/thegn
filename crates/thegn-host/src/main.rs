@@ -20,6 +20,7 @@ mod agent_teardown;
 mod alerts;
 mod apps;
 mod attention_status;
+mod atuin_history;
 mod automation_arming;
 mod automation_budget;
 mod automation_events;
@@ -44,13 +45,15 @@ mod caps;
 mod caret;
 #[cfg(test)]
 mod caret_ratchet_tests;
-mod center;
+use thegn_ui_core::center;
 mod channel_state;
 mod chrome;
 mod chrome_text;
 mod ci_flight;
 mod ci_refresh;
 mod cli_help;
+mod client_caps;
+mod client_prefs;
 mod clipboard;
 mod close_teardown;
 mod cmd;
@@ -72,6 +75,7 @@ mod config_capture;
 mod config_source;
 mod config_startup;
 mod connectivity_gate;
+mod control_handle;
 mod copymode;
 mod cpu_attrib_index;
 mod daemon;
@@ -90,7 +94,8 @@ mod drawer_state;
 mod e2e_freeze;
 mod egress_admit;
 mod element;
-mod emulator;
+// Moved to `thegn-term`; the import keeps every `crate::emulator::…` path.
+use thegn_term::emulator;
 mod env_halt;
 mod env_ui;
 mod env_wizard;
@@ -132,12 +137,11 @@ mod hydrate_semantic;
 mod hydrate_terminal;
 mod hydrate_tracker;
 mod hydrate_tuning;
-mod hydrate_weather;
 mod i18n_surface;
 mod ide_handoff;
-mod idle_poll;
 #[allow(dead_code)] // Consumed by the comparison preview integration follow-up.
 mod image_baseline;
+use thegn_ui_core::idle_poll;
 mod ingress_budget;
 mod input;
 mod integrate;
@@ -249,6 +253,8 @@ mod preview_pane;
 mod preview_render;
 mod preview_retry;
 mod preview_watch;
+#[allow(dead_code)] // Consumed by the private-workspace importer integration follow-up.
+mod private_workspace_candidate;
 mod probe;
 mod proc_worker;
 #[cfg(test)]
@@ -279,7 +285,7 @@ mod remote_poll;
 mod remote_session_reaper;
 mod remote_sync;
 mod remote_term;
-mod render_plan;
+use thegn_ui_core::render_plan;
 mod replay;
 mod replay_overlay;
 mod repo_index;
@@ -305,11 +311,13 @@ mod search_overlay;
 mod search_sources;
 mod search_worker;
 mod secret;
+mod secret_seal;
 mod sections;
 mod seg;
 mod selected_runner;
 mod sequence;
 mod session;
+mod session_handle;
 mod share;
 mod shell_snippet;
 mod sidebar;
@@ -337,6 +345,8 @@ mod stage_worker_hold;
 mod stale_daemon;
 mod startup_heal;
 mod state_gc;
+#[cfg(target_os = "linux")]
+mod systemd_secret_exec;
 mod tab_titles;
 mod worktree_discovery;
 // THE-603 is an unwired capture primitive; THE-592 owns future startup admission.
@@ -362,11 +372,13 @@ mod theme_store;
 mod toast;
 mod toolchain_ui;
 mod update_notice;
+mod ui_waker;
 mod usage_budget;
 mod vercel_bridge;
 mod vercel_login;
 mod vercel_pull_marker;
 mod vercel_reaper;
+mod view_feed;
 mod voice;
 mod voice_worker;
 mod vps_bridge;
@@ -376,6 +388,9 @@ mod welcome;
 mod wire;
 mod wizard;
 mod worker_failure;
+mod worker_reaper;
+#[allow(dead_code)] // Consumed by the cloud-worker sidebar/fleet/inbox wiring follow-up (THE-2880).
+mod worker_ui;
 mod workspace_create;
 mod workspace_identity;
 mod workspace_picker;
@@ -416,6 +431,10 @@ pub struct Cli {
     #[arg(long, global = true, value_name = "NAME")]
     pub profile: Option<String>,
 
+    /// Connect the interactive TUI to a remote daemon at this origin.
+    #[arg(long, global = true, value_name = "ORIGIN")]
+    pub connect: Option<String>,
+
     /// A non-interactive subcommand. With none, launch the compositor.
     #[command(subcommand)]
     pub command: Option<Command>,
@@ -445,6 +464,13 @@ pub enum Command {
         #[command(subcommand)]
         action: cmd::lead::Action,
     },
+    /// Drive cloud workers: agents on a provider thegn cannot shell into.
+    Worker {
+        // Boxed: `worker spawn` carries a dozen flags, and an unboxed payload
+        // grows every `Command` value parser tests keep on the stack.
+        #[command(subcommand)]
+        action: Box<cmd::worker::Action>,
+    },
     /// The native inbox (mail, Todoist, any command)
     Inbox {
         #[command(subcommand)]
@@ -471,6 +497,11 @@ pub enum Command {
         #[command(subcommand)]
         action: cmd::dispatch::Action,
     },
+    /// Plan a stop for work owned by a registered project or worktree.
+    Stop {
+        #[command(flatten)]
+        args: cmd::stop::Args,
+    },
     /// Pipeline supervisor: the mechanical half of a `[[pipeline.stages]]` chart
     /// — what it would validate, advance or land, and why. Read-only.
     Supervise {
@@ -490,6 +521,8 @@ pub enum Command {
     /// Workspace-wide search & replace (textual + structural; `--replace`
     /// prints a plan, `--apply` writes through the guarded path).
     Search(cmd::search::Args),
+    /// Check or rewrite private strings in worktree files.
+    Scrub(cmd::scrub::ScrubArgs),
     /// Theme interactive switcher.
     Theme {
         #[command(subcommand)]
@@ -621,7 +654,8 @@ pub enum Command {
     /// Hidden legacy spelling of `repo recent` (kept working forever).
     #[command(hide = true)]
     Recent {
-        count: Option<i64>,
+        /// How many repos to list (default 20).
+        count: Option<u32>,
         /// Emit one JSON array of paths instead of plain lines.
         #[arg(long)]
         json: bool,
@@ -643,10 +677,15 @@ pub enum Command {
         #[command(subcommand)]
         action: cmd::config::Action,
     },
-    /// Credential broker: store/remove/list/migrate/audit secrets, rotate SSH keys.
+    /// Credential broker: store/remove/list/migrate/seal/audit secrets, rotate SSH keys.
     Secret {
         #[command(subcommand)]
         action: cmd::secret::Action,
+    },
+    /// Inventory configured credential sources and inspect their audit history.
+    Creds {
+        #[command(subcommand)]
+        action: Option<cmd::creds::Action>,
     },
     /// Model proxy: status/stats (read), start/stop (admin) — tier routing,
     /// failover, cost accounting. Opt-in via `[model_proxy]`.
@@ -682,8 +721,8 @@ pub enum Command {
         #[command(subcommand)]
         action: cmd::fleet::Action,
     },
-    /// Run a typed build/test recipe on the project's explicitly selected
-    /// Sprites or Vercel runner (`[jobs] runner`) and exit with its exit code.
+    /// Run a typed build/test/lint recipe on the project's selected runner
+    /// (`[jobs] runner`) and exit with its exit code.
     Job {
         #[command(subcommand)]
         action: cmd::job::Action,
@@ -698,6 +737,11 @@ pub enum Command {
         #[command(subcommand)]
         action: cmd::host::Action,
     },
+    /// Inspect configured SSH builders and decide whether they can take work.
+    Builder {
+        #[command(subcommand)]
+        action: cmd::builder::Action,
+    },
     /// BugStalker debugger: list adapters, install/pin `bs`, inspect its path,
     /// or start a session (`debug run <program>` / `debug attach <pid>`).
     Debug {
@@ -709,6 +753,11 @@ pub enum Command {
     Mcp {
         #[command(subcommand)]
         action: cmd::mcp::Action,
+    },
+    /// Install the pinned native agent-browser CLI; Chrome remains explicit.
+    Browser {
+        #[command(subcommand)]
+        action: cmd::browser::Action,
     },
     /// Coding-agent introspection: `sessions` lists the sessions each configured
     /// harness recorded locally (the `agent.sessions` capability).
@@ -771,6 +820,9 @@ pub enum Command {
         /// Exit nonzero when a launch-claim precondition is false.
         #[arg(long)]
         strict: bool,
+        /// Remove registry rows proven stale after showing the dry-run plan by default.
+        #[arg(long)]
+        fix: bool,
         /// Print the tailnet name and control URL verbatim. Doctor redacts them
         /// by default (`***redacted***`) because its output gets pasted into
         /// issues; this flag (alias `--unredacted`) opts into identifying detail.
@@ -826,6 +878,10 @@ pub enum Command {
         #[cfg(feature = "iroh")]
         #[arg(long)]
         iroh_direct: bool,
+        /// Enable the Iroh control listener with the `[serve.iroh]` relay policy (dev channel).
+        #[cfg(feature = "iroh")]
+        #[arg(long, conflicts_with = "iroh_direct")]
+        iroh_relay: bool,
     },
     /// Drive a running pane daemon: list sessions, send input, dump
     /// snapshots, stream output, inspect relay leases.
@@ -837,6 +893,12 @@ pub enum Command {
     Events {
         #[command(subcommand)]
         action: cmd::events::Action,
+    },
+    /// Follow the daemon's view topics: sessions, worktrees, panels, status
+    /// (`views tail`).
+    Views {
+        #[command(subcommand)]
+        action: cmd::views::Action,
     },
     /// Attach to a running local session over the pane daemon's unix socket —
     /// the local thin client. With no argument, lists live sessions to pick
@@ -891,6 +953,10 @@ pub enum Command {
         /// Total lifetime deadline in seconds; 0 disables it.
         #[arg(long)]
         lifetime_secs: Option<u64>,
+        /// Per-run connection cap (`forward.reverse_max_connections`); 0
+        /// rejects every connection. Defaults to 256.
+        #[arg(long)]
+        max_connections: Option<usize>,
     },
     /// Hidden: ssh `ProxyCommand` for a provider env with `connect = "ssh"`. Opens
     /// the provider's TCP-over-WebSocket proxy to the in-sandbox `sshd`
@@ -911,12 +977,15 @@ pub enum Command {
         #[arg(long, hide = true)]
         expected_instance: Option<String>,
     },
-    /// Hidden: the VPS exec bridge (`vps-ssh <name> -- cmd…`) — the CLI prefix a
-    /// VPS provider env's panes and control-plane reads run through. Resolves
+    /// Hidden: the VPS exec bridge (`vps-ssh [--provider-env <env>] <name> -- cmd…`) —
+    /// the CLI prefix a VPS provider env's panes and control-plane reads run through. Resolves
     /// the instance IP (registry, then API) and execs `ssh` with the managed
     /// key + per-instance known_hosts.
     #[command(hide = true)]
     VpsSsh {
+        /// Configured provider environment that owns this instance.
+        #[arg(long, hide = true)]
+        provider_env: Option<String>,
         /// The managed instance name (the resolved sandbox id).
         name: String,
         /// Command to run (empty ⇒ a login shell).
@@ -1010,7 +1079,6 @@ async fn sprite_proxy_relay(
     provider: thegn_svc::provider::Provider,
     id: String,
 ) -> anyhow::Result<()> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     // Ensure the in-sandbox sshd is listening (idempotent; survives restarts).
     let _ = provider // best-effort: warm-up: open_proxy below reports the real failure
         .run_exec(
@@ -1024,27 +1092,51 @@ async fn sprite_proxy_relay(
             &[],
         )
         .await;
-    let thegn_svc::provider::ProxyStream { mut rx, tx, end } = provider
+    let stream = provider
         .open_proxy(&id, "127.0.0.1", agent::SPRITE_SSHD_PORT)
         .await?;
-    let mut stdin = tokio::io::stdin();
-    let mut stdout = tokio::io::stdout();
+    pump_proxy(tokio::io::stdin(), tokio::io::stdout(), stream).await
+}
+
+/// Pump `input` → proxy and proxy → `output` until either side closes. When the
+/// proxy ends (its server→client channel closes, or it stops accepting
+/// client→server bytes) the driver's terminal state decides the result, so a
+/// dropped or rejected stream exits nonzero.
+async fn pump_proxy<R, W>(
+    mut input: R,
+    mut output: W,
+    stream: thegn_svc::provider::ProxyStream,
+) -> anyhow::Result<()>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let thegn_svc::provider::ProxyStream { mut rx, tx, end } = stream;
+    let mut tx = Some(tx);
     let mut buf = vec![0u8; 32 * 1024];
     let mut server_ended = false;
     loop {
         tokio::select! {
-            n = stdin.read(&mut buf) => match n {
+            n = input.read(&mut buf), if tx.is_some() => match n {
                 Ok(0) | Err(_) => break, // client EOF / error
                 Ok(n) => {
-                    if tx.send(buf[..n].to_vec()).await.is_err() {
-                        break; // relay closed
+                    let sent = match &tx {
+                        Some(sender) => sender.send(buf[..n].to_vec()).await.is_ok(),
+                        None => false,
+                    };
+                    if !sent {
+                        // The driver stopped taking client bytes: stop reading,
+                        // drain what the server already sent, then report the
+                        // driver's terminal state instead of exiting 0.
+                        tx = None;
                     }
                 }
             },
             msg = rx.recv() => match msg {
                 Some(b) => {
-                    stdout.write_all(&b).await?;
-                    stdout.flush().await?;
+                    output.write_all(&b).await?;
+                    output.flush().await?;
                 }
                 None => {
                     server_ended = true;
@@ -1060,6 +1152,45 @@ async fn sprite_proxy_relay(
         end.into_result()
     } else {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod sprite_proxy_relay_tests {
+    use thegn_svc::provider::{ProxyEnd, ProxyStream};
+
+    #[tokio::test]
+    async fn a_relay_closed_by_the_driver_reports_its_terminal_state() {
+        let (client_tx, client_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(1);
+        let (server_tx, server_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(1);
+        let (end_tx, end_rx) = tokio::sync::oneshot::channel();
+        // The driver has stopped accepting client bytes (transport gone) but
+        // has not yet closed its server→client side.
+        drop(client_rx);
+        let stream = ProxyStream {
+            rx: server_rx,
+            tx: client_tx,
+            end: end_rx,
+        };
+        let driver = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            server_tx.send(b"tail".to_vec()).await.unwrap();
+            drop(server_tx);
+            end_tx.send(ProxyEnd::TransportDropped).unwrap();
+        });
+        let (mut client, input) = tokio::io::duplex(64);
+        tokio::io::AsyncWriteExt::write_all(&mut client, b"ssh bytes")
+            .await
+            .unwrap();
+        let mut output = Vec::new();
+        let result = super::pump_proxy(input, &mut output, stream).await;
+        driver.await.unwrap();
+        assert!(
+            result.is_err(),
+            "a dropped proxy must not exit 0: {result:?}"
+        );
+        assert_eq!(output, b"tail", "server bytes are drained before exit");
+        drop(client);
     }
 }
 
@@ -1118,14 +1249,12 @@ struct CliProfileEnv<'a> {
 impl thegn_core::config::EnvSource for CliProfileEnv<'_> {
     fn get(&self, key: &str) -> Option<String> {
         if key == "THEGN_PROFILE" {
-            self.cli_profile
-                .map(str::to_owned)
-                .or_else(|| {
-                    <thegn_core::config::ProcessEnv as thegn_core::config::EnvSource>::get(
-                        &thegn_core::config::ProcessEnv,
-                        key,
-                    )
-                })
+            self.cli_profile.map(str::to_owned).or_else(|| {
+                <thegn_core::config::ProcessEnv as thegn_core::config::EnvSource>::get(
+                    &thegn_core::config::ProcessEnv,
+                    key,
+                )
+            })
         } else {
             <thegn_core::config::ProcessEnv as thegn_core::config::EnvSource>::get(
                 &thegn_core::config::ProcessEnv,
@@ -1139,6 +1268,12 @@ impl thegn_core::config::EnvSource for CliProfileEnv<'_> {
 /// torn-down tty, or a broken pipe). That is the user closing the terminal
 /// that hosts thegn, not a failure to report.
 fn is_terminal_hangup(error: &anyhow::Error) -> bool {
+    if error
+        .downcast_ref::<cmd::session_fork::ForkControlRequest>()
+        .is_some()
+    {
+        return false;
+    }
     error.chain().any(|cause| {
         cause
             .downcast_ref::<std::io::Error>()
@@ -1167,11 +1302,56 @@ pub(crate) fn public_refusal(message: impl Into<String>) -> anyhow::Error {
 /// Keep implementation details from an error chain out of the terminal while
 /// preserving only refusals identified by fixed contexts or typed causes.
 fn user_error_message(error: &anyhow::Error) -> String {
+    if let Some(message) = sandbox_state_error_message(error) {
+        return message;
+    }
     if let Some(refusal) = error.downcast_ref::<PublicRefusal>() {
         return refusal.to_string();
     }
     if crate::cmd::session::is_public_request_error(error) {
         return error.to_string();
+    }
+    if is_control_endpoint_unavailable(error) {
+        return notification_endpoint_message(std::env::var_os("THEGN_SANDBOX").is_some());
+    }
+    if let Some(request) = error.downcast_ref::<thegn_svc::control::client::ControlRequestError>() {
+        if let Some(message) = crate::cmd::session::configured_tool_refusal(request) {
+            return message;
+        }
+        match request.code() {
+            Some(thegn_svc::control::ControlErrorCode::NoScope) => {
+                return "The daemon refused this request because the client lacks the required authorization scope.".to_string();
+            }
+            Some(thegn_svc::control::ControlErrorCode::Unauthorized) => {
+                return "The daemon rejected this request's credentials; reconnect with an authorized client.".to_string();
+            }
+            _ => {}
+        }
+        if request.code() == Some(thegn_svc::control::ControlErrorCode::Internal) {
+            let request_id = request
+                .request_id()
+                .filter(|id| crate::cmd::session::valid_control_request_id(id));
+            return match request_id {
+                Some(id) => format!(
+                    "The daemon could not complete the request. Check daemon health with thegn doctor and retry. [request id: {id}]"
+                ),
+                None => {
+                    "The daemon could not complete the request. Check daemon health with thegn doctor and retry.".to_string()
+                }
+            };
+        }
+    }
+    if error
+        .chain()
+        .any(|cause| cause.is::<crate::merge_ops::InvalidTargetLocation>())
+    {
+        return "The target repository has an invalid location descriptor; repair its registered location and retry.".to_string();
+    }
+    if let Some(diagnostic) = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<crate::ssh_seed::SshHomeDiagnostic>())
+    {
+        return format!("SSH setup failed: {diagnostic}");
     }
     let chain = error.chain().map(ToString::to_string).collect::<Vec<_>>();
     if chain
@@ -1191,6 +1371,17 @@ fn user_error_message(error: &anyhow::Error) -> String {
         return concat!(
             "serve.browser_bundle_dir must name an existing directory; check the ",
             "configured browser bundle directory and retry."
+        )
+        .to_string();
+    }
+    if chain
+        .iter()
+        .any(|cause| cause == "thegn-refusal:iroh-relay-off")
+    {
+        return concat!(
+            "thegn serve --iroh-relay needs a relay policy, but `serve.iroh.relay` is \"off\"; ",
+            "set `serve.iroh.relay` to \"custom\" (with `serve.iroh.relay_urls`) or \"n0\", ",
+            "or use `--iroh-direct` for direct-only"
         )
         .to_string();
     }
@@ -1218,12 +1409,232 @@ fn user_error_message(error: &anyhow::Error) -> String {
     {
         return "The merge queue kept rows claimed by an active drain. Clear again after the drain finishes.".to_string();
     }
-    "The command could not complete. Check the command options and current daemon state, then retry."
-        .to_string()
+    if let Some(partial) = error.downcast_ref::<crate::merge_ops::ClearPartialFailure>() {
+        let kept = partial
+            .kept
+            .iter()
+            .take(3)
+            .map(|worktree| crate::merge_sweep::safe_display(worktree))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut message = format!(
+            "Queue clear removed {} row(s) before a later queue operation failed",
+            partial.removed
+        );
+        if !partial.kept.is_empty() {
+            message.push_str(&format!(
+                "; kept {} claimed row(s): {kept}",
+                partial.kept.len()
+            ));
+            if partial.kept.len() > 3 {
+                message.push_str(&format!(" (+{} more)", partial.kept.len() - 3));
+            }
+        }
+        message.push_str(". Retry after checking the merge queue database.");
+        return message;
+    }
+    if let Some(error) = error.downcast_ref::<crate::cmd::agent_spawn::SshAgentExecutableMissing>()
+    {
+        return error.to_string();
+    }
+    GENERIC_USER_ERROR.to_string()
+}
+
+/// Safe diagnostics for state and handoff failures caused by sandbox mounts.
+/// Paths and lower-level storage details are deliberately omitted.
+pub(crate) fn sandbox_state_error_message(error: &anyhow::Error) -> Option<String> {
+    let read_only_state_failure = error
+        .downcast_ref::<thegn_core::db::ReadOnlyOpenError>()
+        .is_some()
+        || error.downcast_ref::<ReadOnlyStateUnavailable>().is_some();
+    if read_only_state_failure {
+        return Some(if std::env::var_os("THEGN_SANDBOX").is_some() {
+            "The state database has a read-only failure; the sandbox cannot recover it. Retry through the allowed host or daemon path.".to_string()
+        } else {
+            "The state database has a read-only failure; check host state directory access or retry through the configured host or daemon path.".to_string()
+        });
+    }
+    if error
+        .downcast_ref::<crate::cmd::issue::HandoffUnavailable>()
+        .is_some()
+    {
+        return Some(if std::env::var_os("THEGN_SANDBOX").is_some() {
+            "The issue handoff path is unavailable inside this sandbox. Retry through the allowed host path or restore the writable handoff mount.".to_string()
+        } else {
+            "The issue handoff path is unavailable; check the configured handoff state directory and retry through the host.".to_string()
+        });
+    }
+    None
+}
+
+#[derive(Debug)]
+pub(crate) struct ReadOnlyStateUnavailable;
+
+impl std::fmt::Display for ReadOnlyStateUnavailable {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("read-only state database access failed")
+    }
+}
+
+impl std::error::Error for ReadOnlyStateUnavailable {}
+
+pub(crate) fn classify_read_only_state_error(error: anyhow::Error) -> anyhow::Error {
+    if error.chain().any(|cause| {
+        cause
+            .downcast_ref::<rusqlite::Error>()
+            .is_some_and(|error| {
+                matches!(error, rusqlite::Error::SqliteFailure(code, _)
+                if code.code == rusqlite::ErrorCode::ReadOnly)
+            })
+    }) {
+        error.context(ReadOnlyStateUnavailable)
+    } else {
+        error
+    }
+}
+
+fn is_control_endpoint_unavailable(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<thegn_svc::control::client::ControlTransportError>()
+        .is_some()
+        || error
+            .downcast_ref::<thegn_svc::control::client::ControlBoundError>()
+            .is_some_and(|bound| {
+                matches!(
+                    bound,
+                    thegn_svc::control::client::ControlBoundError::ConnectTimeout
+                        | thegn_svc::control::client::ControlBoundError::RequestTimeout
+                )
+            })
+}
+
+fn notification_endpoint_message(in_sandbox: bool) -> String {
+    if in_sandbox {
+        "The sandbox cannot reach the daemon notification endpoint; retry through the allowed host path or start `thegn daemon`.".to_string()
+    } else {
+        "The daemon notification endpoint is unavailable; check daemon health and retry, or start `thegn daemon`.".to_string()
+    }
+}
+
+const GENERIC_USER_ERROR: &str = "The command could not complete. Check the command options and current daemon state, then retry.";
+
+fn open_startup_log_dir(
+    parent: &std::path::Path,
+) -> std::io::Result<crate::platform::open_beneath::DirBeneath> {
+    #[cfg(unix)]
+    {
+        let relative = match parent.strip_prefix(std::path::Path::new("/")) {
+            Ok(relative) => relative,
+            Err(error) => {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, error));
+            }
+        };
+        crate::platform::open_beneath::open_dir_beneath(std::path::Path::new("/"), relative)
+    }
+    #[cfg(not(unix))]
+    {
+        crate::platform::open_beneath::open_dir_beneath(parent, std::path::Path::new(""))
+    }
+}
+
+fn redacted_error_chain(error: &anyhow::Error) -> String {
+    error
+        .chain()
+        .map(|cause| thegn_core::log_redact::redact_text(&cause.to_string()))
+        .collect::<Vec<_>>()
+        .join(": ")
+}
+
+fn write_startup_error_log(error: &anyhow::Error, path: &std::path::Path) -> bool {
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    // A failed command must not create state it would not otherwise touch:
+    // record only into a log directory that already exists.
+    if !parent.is_dir() {
+        return false;
+    }
+    let cap =
+        thegn_core::config::log_config_from_env(&thegn_core::config::ProcessEnv).stderr_cap_mb;
+    thegn_core::log_trace::rotate_if_over(path, cap);
+    if thegn_core::log_trace::over_cap(
+        std::fs::metadata(path)
+            .map(|metadata| metadata.len())
+            .unwrap_or(0),
+        cap,
+    ) {
+        return false;
+    }
+    let Some(name) = path.file_name() else {
+        return false;
+    };
+    let Ok(dir) = open_startup_log_dir(parent) else {
+        return false;
+    };
+    let Ok(mut file) = dir.open_append_private(name) else {
+        return false;
+    };
+    use std::io::Write;
+    file.write_all(format!("startup error:\n{}\n", redacted_error_chain(error)).as_bytes())
+        .is_ok()
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct StartupErrorPolicy {
+    record: bool,
+    allow_chain_stderr: bool,
+    stdio_bridge: bool,
+}
+
+fn startup_error_policy(
+    is_stdio_bridge: bool,
+    read_only_state_command: bool,
+) -> StartupErrorPolicy {
+    let reportable = !is_stdio_bridge && !read_only_state_command;
+    StartupErrorPolicy {
+        record: reportable,
+        allow_chain_stderr: reportable,
+        stdio_bridge: is_stdio_bridge,
+    }
+}
+
+fn report_startup_error<W, F>(
+    error: &anyhow::Error,
+    path: &std::path::Path,
+    policy: StartupErrorPolicy,
+    tracing_enabled: bool,
+    stderr: &mut W,
+    write_log: F,
+) where
+    W: std::io::Write + ?Sized,
+    F: FnOnce() -> bool,
+{
+    let message = GENERIC_USER_ERROR.to_string();
+    if policy.allow_chain_stderr && tracing_enabled {
+        let chain = redacted_error_chain(error);
+        let detail =
+            thegn_core::msg::terminal_safe(&format!("thegn startup error details:\n{chain}"))
+                .into_owned();
+        let _ = thegn_core::msg::write_line_to(stderr, &detail);
+    }
+    let notice = if write_log() {
+        format!("{message} Diagnostic details: {:?}", path)
+    } else {
+        format!("{message} Diagnostic details could not be saved.")
+    };
+    let safe = thegn_core::msg::terminal_safe(&notice);
+    let _ = thegn_core::msg::write_line_to(stderr, &safe);
 }
 
 fn main() -> std::process::ExitCode {
-    match run_main() {
+    thegn_svc::install_ring_crypto_provider();
+    install_credential_audit_sink();
+    let mut error_policy = StartupErrorPolicy {
+        record: true,
+        allow_chain_stderr: true,
+        stdio_bridge: false,
+    };
+    match run_main(&mut error_policy) {
         Ok(()) => std::process::ExitCode::from(cmd::EXIT_OK as u8),
         Err(error) => {
             let code = if error.downcast_ref::<cmd::NotFound>().is_some() {
@@ -1246,15 +1657,60 @@ fn main() -> std::process::ExitCode {
                 // crash to report: exit cleanly.
                 return std::process::ExitCode::from(cmd::EXIT_OK as u8);
             }
-            thegn_core::msg::error(&user_error_message(&error));
+            let message = user_error_message(&error);
+            if message == GENERIC_USER_ERROR && error_policy.record {
+                let log_path =
+                    thegn_core::util::xdg_state_home().join("thegn/logs/thegn-stderr.log");
+                let mut stderr = std::io::stderr().lock();
+                report_startup_error(
+                    &error,
+                    &log_path,
+                    error_policy,
+                    std::env::var_os("THEGN_LOG").is_some(),
+                    &mut stderr,
+                    || write_startup_error_log(&error, &log_path),
+                );
+            } else if message == GENERIC_USER_ERROR {
+                if !error_policy.stdio_bridge {
+                    thegn_core::msg::write_stderr_line(&thegn_core::msg::terminal_safe(&message));
+                }
+            } else if !error_policy.stdio_bridge {
+                thegn_core::msg::error(&message);
+            }
             std::process::ExitCode::from(code as u8)
         }
     }
 }
 
+fn install_credential_audit_sink() {
+    let (sender, receiver) = std::sync::mpsc::sync_channel(512);
+    if !thegn_core::secret_audit::install_persistence_sink(sender) {
+        return;
+    }
+    let result = std::thread::Builder::new()
+        .name("credential-audit-writer".into())
+        .spawn(move || {
+            let db = match thegn_core::db::Db::open() {
+                Ok(db) => db,
+                Err(error) => {
+                    tracing::debug!(%error, "credential audit DB unavailable");
+                    return;
+                }
+            };
+            while let Ok(row) = receiver.recv() {
+                if let Err(error) = db.record_credential_audit(&row) {
+                    tracing::warn!(%error, "could not persist credential audit row");
+                }
+            }
+        });
+    if let Err(error) = result {
+        tracing::warn!(%error, "could not start credential audit writer");
+    }
+}
+
 #[cfg(test)]
 mod user_error_tests {
-    use super::user_error_message;
+    use super::{GENERIC_USER_ERROR, is_terminal_hangup, user_error_message};
 
     #[test]
     fn command_error_hides_internal_error_details() {
@@ -1268,6 +1724,188 @@ mod user_error_tests {
         assert!(!message.contains("rusqlite"));
         assert!(!message.contains("SENTINEL_TOKEN"));
         assert!(!message.contains("/home/foreign-user"));
+    }
+
+    #[test]
+    fn queue_preparation_refusal_hides_database_cause_from_public_text() {
+        let error = anyhow::anyhow!("SQLITE_SENTINEL: /private/state.db is corrupt").context(
+            crate::PublicRefusal(
+                "Merge queue database could not be read during preparation; integration held."
+                    .into(),
+            ),
+        );
+
+        let message = user_error_message(&error);
+        assert_eq!(
+            message,
+            "Merge queue database could not be read during preparation; integration held."
+        );
+        assert!(!message.contains("SQLITE_SENTINEL"));
+        assert!(!message.contains("/private/state.db"));
+        assert!(format!("{error:#}").contains("SQLITE_SENTINEL"));
+    }
+
+    #[cfg(feature = "iroh")]
+    #[test]
+    fn iroh_relay_off_refusal_names_the_config_key() {
+        let error =
+            anyhow::anyhow!("serve.iroh.relay is off").context("thegn-refusal:iroh-relay-off");
+        let message = user_error_message(&error);
+        assert!(message.contains("serve.iroh.relay"), "{message}");
+        assert!(message.contains("--iroh-direct"), "{message}");
+        assert!(!message.contains("thegn-refusal:"), "{message}");
+    }
+
+    #[test]
+    fn unclassified_error_chain_is_redacted_and_written_to_stderr_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("logs/thegn-stderr.log");
+        let error = anyhow::anyhow!("request failed: TOKEN=live-secret\ncaused by: disk is full");
+
+        assert!(!super::write_startup_error_log(&error, &path));
+        assert!(!dir.path().join("logs").exists());
+        std::fs::create_dir(dir.path().join("logs")).unwrap();
+        assert!(super::write_startup_error_log(&error, &path));
+
+        let contents = std::fs::read_to_string(path).unwrap();
+        assert!(contents.contains("request failed"));
+        assert!(contents.contains("disk is full"));
+        assert!(!contents.contains("live-secret"));
+    }
+
+    #[test]
+    fn multiline_private_key_inner_cause_is_redacted_before_chain_formatting() {
+        let error = anyhow::anyhow!(
+            "-----BEGIN PRIVATE KEY-----\nprivate-material\n-----END PRIVATE KEY-----\n"
+        )
+        .context("outer startup context");
+        let chain = super::redacted_error_chain(&error);
+        assert!(chain.contains("outer startup context"));
+        assert!(chain.contains("***redacted***"));
+        assert!(!chain.contains("private-material"));
+    }
+
+    #[test]
+    fn startup_error_writer_rejects_symlink_without_changing_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.log");
+        let link = dir.path().join("thegn-stderr.log");
+        std::fs::write(&target, "preserve me").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        #[cfg(windows)]
+        return;
+        let error = anyhow::anyhow!("symlink should be rejected");
+        assert!(!super::write_startup_error_log(&error, &link));
+        assert_eq!(std::fs::read_to_string(target).unwrap(), "preserve me");
+    }
+
+    #[test]
+    fn startup_error_report_hides_default_chain_and_reports_successful_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("thegn-stderr.log");
+        std::fs::write(&path, "prior entry\n").unwrap();
+        let error = anyhow::anyhow!("inner cause: TOKEN=secret-value").context("outer cause");
+        let mut stderr = Vec::new();
+        super::report_startup_error(
+            &error,
+            &path,
+            super::StartupErrorPolicy {
+                record: true,
+                allow_chain_stderr: true,
+                stdio_bridge: false,
+            },
+            false,
+            &mut stderr,
+            || super::write_startup_error_log(&error, &path),
+        );
+        let stderr = String::from_utf8(stderr).unwrap();
+        assert!(stderr.contains("Diagnostic details:"));
+        assert!(!stderr.contains("inner cause"));
+        let contents = std::fs::read_to_string(path).unwrap();
+        assert!(contents.contains("prior entry"));
+        assert!(contents.contains("outer cause"));
+        assert!(contents.contains("inner cause"));
+        assert!(!contents.contains("secret-value"));
+    }
+
+    #[test]
+    fn startup_error_report_exposes_redacted_chain_when_logging_is_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("thegn-stderr.log");
+        let error =
+            anyhow::anyhow!("-----BEGIN PRIVATE KEY-----\nsecret-key\n-----END PRIVATE KEY-----")
+                .context("outer context");
+        let mut stderr = Vec::new();
+        super::report_startup_error(
+            &error,
+            &path,
+            super::StartupErrorPolicy {
+                record: true,
+                allow_chain_stderr: true,
+                stdio_bridge: false,
+            },
+            true,
+            &mut stderr,
+            || super::write_startup_error_log(&error, &path),
+        );
+        let stderr = String::from_utf8(stderr).unwrap();
+        assert!(stderr.contains("outer context"));
+        assert!(stderr.contains("***redacted***"));
+        assert!(!stderr.contains("secret-key"));
+    }
+
+    #[test]
+    fn startup_error_report_notices_when_destination_is_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("not-a-directory");
+        std::fs::write(&parent, "blocked").unwrap();
+        let unavailable = parent.join("thegn-stderr.log");
+        let error = anyhow::anyhow!("cause remains available to opt-in output");
+        let mut stderr = Vec::new();
+        super::report_startup_error(
+            &error,
+            &unavailable,
+            super::StartupErrorPolicy {
+                record: true,
+                allow_chain_stderr: true,
+                stdio_bridge: false,
+            },
+            true,
+            &mut stderr,
+            || super::write_startup_error_log(&error, &unavailable),
+        );
+        let stderr = String::from_utf8(stderr).unwrap();
+        assert!(stderr.contains("could not be saved"));
+        assert!(stderr.contains("cause remains available"));
+    }
+
+    #[test]
+    fn read_only_startup_policy_disables_diagnostic_logging() {
+        let policy = super::startup_error_policy(false, true);
+        assert!(!policy.record);
+        assert!(!policy.allow_chain_stderr);
+        assert!(!policy.stdio_bridge);
+    }
+
+    #[test]
+    fn stdio_bridge_startup_policy_disables_diagnostic_stderr() {
+        let policy = super::startup_error_policy(true, false);
+        assert!(!policy.record);
+        assert!(!policy.allow_chain_stderr);
+        assert!(policy.stdio_bridge);
+    }
+
+    #[test]
+    fn early_startup_error_rotates_an_oversized_stderr_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("thegn-stderr.log");
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(6 * 1024 * 1024).unwrap();
+        let error = anyhow::anyhow!("early failure");
+        assert!(super::write_startup_error_log(&error, &path));
+        assert!(dir.path().join("thegn-stderr.log.1").exists());
+        assert!(std::fs::metadata(&path).unwrap().len() < 1024);
     }
 
     #[test]
@@ -1320,12 +1958,165 @@ mod user_error_tests {
     }
 
     #[test]
+    fn sandbox_wal_failure_gets_a_safe_recovery_message() {
+        let _env = crate::testenv::EnvVarGuard::set(&[("THEGN_SANDBOX", "1")]);
+        let error = anyhow::Error::new(thegn_core::db::ReadOnlyOpenError::WalWithoutIndex {
+            path: std::path::PathBuf::from("/private/state/thegn.db"),
+        });
+        let message = user_error_message(&error);
+        assert!(message.contains("sandbox cannot recover it"));
+        assert!(message.contains("allowed host or daemon path"));
+        assert!(!message.contains("/private/state"));
+    }
+
+    #[test]
+    fn missing_handoff_path_gets_a_safe_recovery_message() {
+        let _env = crate::testenv::EnvVarGuard::set(&[("THEGN_SANDBOX", "1")]);
+        let error = anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::NotFound))
+            .context(crate::cmd::issue::HandoffUnavailable);
+        let message = user_error_message(&error);
+        assert!(message.contains("issue handoff path is unavailable"));
+        assert!(message.contains("writable handoff mount"));
+    }
+
+    #[test]
+    fn unrelated_storage_error_keeps_the_generic_cli_diagnostic() {
+        let error = anyhow::anyhow!("database table is malformed");
+        assert_eq!(user_error_message(&error), GENERIC_USER_ERROR);
+    }
+
+    #[test]
+    fn read_only_io_without_a_sandbox_marker_is_not_labeled_as_sandbox_state() {
+        let _env = crate::testenv::EnvVarGuard::set_and_unset(&[], &["THEGN_SANDBOX"]);
+        let error =
+            anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::ReadOnlyFilesystem));
+        assert_eq!(user_error_message(&error), GENERIC_USER_ERROR);
+
+        let state_error = anyhow::Error::new(thegn_core::db::ReadOnlyOpenError::WalWithoutIndex {
+            path: std::path::PathBuf::from("/private/state/thegn.db"),
+        });
+        let message = user_error_message(&state_error);
+        assert!(message.contains("check host state directory access"));
+        assert!(!message.contains("sandbox"));
+        assert!(!message.contains("/private/state"));
+    }
+
+    #[test]
+    fn notification_transport_and_authorization_keep_distinct_cli_diagnostics() {
+        let _env = crate::testenv::EnvVarGuard::set(&[("THEGN_SANDBOX", "1")]);
+        let transport = anyhow::Error::new(thegn_svc::control::client::ControlTransportError);
+        let message = user_error_message(&transport);
+        assert!(message.contains("sandbox cannot reach the daemon notification endpoint"));
+        assert!(message.contains("allowed host path") && message.contains("thegn daemon"));
+
+        let authorization = thegn_svc::control::client::ControlRequestError::with_code(
+            403,
+            "private auth detail",
+            Some(thegn_svc::control::ControlErrorCode::NoScope),
+        );
+        let message = user_error_message(&anyhow::Error::new(authorization));
+        assert!(message.contains("lacks the required authorization scope"));
+        assert!(!message.contains("sandbox cannot reach"));
+        assert!(!message.contains("private auth detail"));
+    }
+
+    #[test]
+    fn partial_clear_progress_is_shown_with_a_safe_cause_summary() {
+        let error = anyhow::Error::new(crate::merge_ops::ClearPartialFailure {
+            removed: 2,
+            kept: vec!["/repo/claimed".to_string()],
+            cause: anyhow::anyhow!("SQL detail /private/state.db"),
+        });
+        let message = user_error_message(&error);
+        assert!(message.contains("removed 2 row(s)"));
+        assert!(message.contains("kept 1 claimed row(s)"));
+        assert!(message.contains("later queue operation failed"));
+        assert!(!message.contains("SQL detail"));
+        assert!(!message.contains("/private"));
+    }
+
+    #[test]
+    fn malformed_target_location_has_a_safe_cli_diagnostic() {
+        let error = anyhow::Error::new(crate::merge_ops::InvalidTargetLocation);
+        let message = user_error_message(&error);
+        assert!(message.contains("invalid location descriptor"));
+        assert!(message.contains("repair its registered location"));
+        assert!(!message.contains("/repo"));
+    }
+
+    #[test]
+    fn typed_not_found_is_displayed_at_the_cli_boundary() {
+        let message = "no notification with id 999999";
+        let error =
+            super::public_refusal(message).context(crate::cmd::NotFound(message.to_string()));
+        assert_eq!(user_error_message(&error), "no notification with id 999999");
+        assert_eq!(
+            error
+                .downcast_ref::<crate::cmd::NotFound>()
+                .map(|_| crate::cmd::EXIT_NOT_FOUND),
+            Some(3)
+        );
+    }
+
+    #[test]
+    fn unrelated_not_found_details_remain_generic() {
+        let error = anyhow::Error::new(crate::cmd::NotFound(
+            "internal path /private/worktree".to_string(),
+        ));
+        let message = user_error_message(&error);
+        assert!(message.contains("Check the command options"));
+        assert!(!message.contains("/private/worktree"));
+    }
+
+    #[test]
     fn missing_open_worktree_keeps_its_typed_safe_cli_wording() {
         let error = crate::cmd::session::missing_open_worktree_error();
         assert_eq!(
             user_error_message(&error),
             "session open requires --worktree"
         );
+    }
+
+    #[test]
+    fn configured_tool_control_refusal_is_rendered_safely() {
+        let error = thegn_svc::control::client::ControlRequestError::with_code(
+            400,
+            "invalid argument: `lazygit` is configured as a tool; `--agent` accepts configured agents or provider ids",
+            Some(thegn_svc::control::ControlErrorCode::BadRequest),
+        );
+        assert_eq!(
+            user_error_message(&anyhow::Error::new(error)),
+            "`lazygit` is configured as a tool; `--agent` accepts configured agents or provider ids"
+        );
+        let untrusted = thegn_svc::control::client::ControlRequestError::with_code(
+            400,
+            "remote panic /private/SENTINEL",
+            Some(thegn_svc::control::ControlErrorCode::BadRequest),
+        );
+        let rendered = user_error_message(&anyhow::Error::new(untrusted));
+        assert!(!rendered.contains("SENTINEL"));
+    }
+
+    #[test]
+    fn internal_control_error_shows_only_a_validated_request_id() {
+        let error = thegn_svc::control::client::ControlRequestError::with_code_and_request_id(
+            500,
+            "remote panic /private/SENTINEL",
+            Some(thegn_svc::control::ControlErrorCode::Internal),
+            Some("19b2-1".into()),
+        );
+        let rendered = user_error_message(&anyhow::Error::new(error));
+        assert!(rendered.contains("[request id: 19b2-1]"));
+        assert!(!rendered.contains("SENTINEL"));
+        let malformed = thegn_svc::control::client::ControlRequestError::with_code_and_request_id(
+            500,
+            "remote panic /private/SENTINEL",
+            Some(thegn_svc::control::ControlErrorCode::Internal),
+            Some("bad\nid".into()),
+        );
+        let rendered = user_error_message(&anyhow::Error::new(malformed));
+        assert!(!rendered.contains("bad"));
+        assert!(!rendered.contains("SENTINEL"));
     }
 
     #[test]
@@ -1350,9 +2141,70 @@ mod user_error_tests {
         let error = super::dispatch_lead_netbridge(&[]).unwrap_err();
         assert!(error.to_string().contains("needs -- before its command"));
     }
+
+    #[test]
+    fn broken_pipe_from_fork_control_is_not_a_clean_terminal_hangup() {
+        let error = anyhow::anyhow!(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+            .context(crate::cmd::session_fork::ForkControlRequest)
+            .context(crate::PublicRefusal(
+                "session fork failed; fork worktree survives at /wt/fork-s1".into(),
+            ));
+        assert!(!is_terminal_hangup(&error));
+        assert!(user_error_message(&error).contains("/wt/fork-s1"));
+    }
+
+    #[test]
+    fn broken_pipe_from_terminal_output_remains_a_clean_hangup() {
+        let error = anyhow::anyhow!(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
+        assert!(is_terminal_hangup(&error));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ssh_seed_home_probe_stderr_survives_cli_error_rendering() {
+        use std::os::unix::fs::PermissionsExt;
+        let ssh_dir = tempfile::tempdir().unwrap();
+        let fake_ssh = ssh_dir.path().join("ssh");
+        std::fs::write(
+            &fake_ssh,
+            "#!/bin/sh\nprintf '%s\\n' 'proxyjump connection refused' >&2\nexit 255\n",
+        )
+        .unwrap();
+        let mut permissions = std::fs::metadata(&fake_ssh).unwrap().permissions();
+        permissions.set_mode(0o700);
+        std::fs::set_permissions(&fake_ssh, permissions).unwrap();
+        let path = ssh_dir.path().to_string_lossy().into_owned();
+        let _env = crate::testenv::EnvVarGuard::set(&[("PATH", &path)]);
+        let mut target =
+            thegn_core::remote::SshTarget::plain("user@build-host-1".into(), 22, false);
+        target.jump_host = Some("user@mac".into());
+        let error = crate::ssh_seed::remote_home_for_seed(&target).unwrap_err();
+        let message = user_error_message(&error);
+        assert!(
+            message.contains("proxyjump connection refused"),
+            "{message}"
+        );
+        assert!(message.contains("build-host-1"), "{message}");
+    }
+
+    #[test]
+    fn missing_ssh_agent_executable_keeps_its_sanitized_text_diagnostic() {
+        let error = crate::cmd::agent_spawn::SshAgentExecutableMissing {
+            program: "codex".into(),
+            env: "devvm-arm".into(),
+        };
+        let message = user_error_message(&anyhow::Error::new(error));
+        assert!(message.contains("codex not found on SSH environment devvm-arm"));
+        assert!(message.contains("install it on the remote host"));
+    }
 }
 
-fn run_main() -> anyhow::Result<()> {
+fn run_main(error_policy: &mut StartupErrorPolicy) -> anyhow::Result<()> {
+    #[cfg(target_os = "linux")]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("__systemd-secret-exec"))
+    {
+        return systemd_secret_exec::run(std::env::args_os().skip(2));
+    }
     run::mark_process_start();
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("__lead-netbridge")) {
@@ -1450,6 +2302,14 @@ fn run_main() -> anyhow::Result<()> {
     );
     // Resolve MCP's scope ceiling before migration and profile rerooting so
     // only an effective read grant takes the read-only startup path.
+    let startup_secret_config = thegn_core::config::Config::load_layered(
+        &CliProfileEnv {
+            cli_profile: cli.profile.as_deref(),
+        },
+        &cli.overrides,
+        cli.config.clone(),
+    );
+    secret_seal::install(startup_secret_config.secrets.key_source.as_deref());
     let startup_mcp_config = matches!(
         cli.command.as_ref(),
         Some(Command::Mcp {
@@ -1475,11 +2335,10 @@ fn run_main() -> anyhow::Result<()> {
         .unwrap_or_default();
     let profile_name = thegn_core::profile::normalize_name(&selected_profile);
     let read_only_state_command = match startup_mcp_config.as_ref() {
-        Some(cfg) => {
-            command_intent::classify_with_config(cli.command.as_ref(), cfg, &profile_name)
-        }
+        Some(cfg) => command_intent::classify_with_config(cli.command.as_ref(), cfg, &profile_name),
         None => command_intent::classify(cli.command.as_ref()),
     } == command_intent::CommandIntent::StateReadOnly;
+    *error_policy = startup_error_policy(is_stdio_bridge, read_only_state_command);
     if !is_stdio_bridge && !read_only_state_command {
         report_migration(&thegn_core::migrate_brand::run_startup_migration());
     }
@@ -1637,6 +2496,11 @@ fn run_main() -> anyhow::Result<()> {
     // Drain queued best-effort DB writes (yank registers, panel ui_state) before
     // exit. The writer is its own std thread, so it outlives the runtime and this
     // catches every quit path with one call.
+    // Client preferences (sidebar/monitor/keymap layout) are written by their
+    // own debounced writer; force any change still inside its window to disk.
+    if !client_prefs::flush(std::time::Duration::from_secs(2)) {
+        tracing::warn!("client preferences did not flush at shutdown");
+    }
     let db_flush = db_task::shutdown_flush(std::time::Duration::from_secs(2));
     if let Some(notice) = db_task::shutdown_notice(&db_flush) {
         tracing::warn!(%notice, "database writes did not all flush at shutdown");
@@ -1711,19 +2575,24 @@ fn experimental_command(command: &Command) -> Option<(&'static str, thegn_core::
     Some(match command {
         Command::Host { .. } => ("host", Feature::Providers),
         Command::Lead { .. } => ("lead", Feature::Lead),
+        Command::Worker { .. } => ("worker", Feature::CloudWorkers),
         Command::Placement { .. } => ("placement", Feature::Placement),
         // Plain `serve`, `attach`, `pair` and `session` (client/server over the
-        // TCP/unix control API) are stable. Only the separate direct-iroh
-        // listener and its pairing stay behind `Feature::Remote` below.
+        // TCP/unix control API) are stable. Iroh commands keep their Remote
+        // intent tag; relay mode has an additional dev-only channel check.
         // `thegn fleet list|cost|inspect` is stable for Sprites and Vercel envs
         // only: the verb is not gated here, `fleet_read::fleet_provider_allowed`
         // scopes what it reads to the stable providers.
-        // `thegn job` is stable: its selected runners are Sprites and Vercel
-        // only (`selected_runner::build_from`), which graduated to stable.
+        // `thegn job` is stable: selected runners include stable providers and
+        // plain SSH placements.
         #[cfg(feature = "iroh")]
         Command::Serve {
             iroh_direct: true, ..
         } => ("serve --iroh-direct", Feature::Remote),
+        #[cfg(feature = "iroh")]
+        Command::Serve {
+            iroh_relay: true, ..
+        } => ("serve --iroh-relay", Feature::Remote),
         #[cfg(feature = "iroh")]
         Command::Pair {
             action: cmd::pair::PairAction::Direct { .. },
@@ -1732,11 +2601,36 @@ fn experimental_command(command: &Command) -> Option<(&'static str, thegn_core::
     })
 }
 
+fn command_channel_refusal(
+    command: &Command,
+    channel: thegn_core::channel::Channel,
+) -> Option<String> {
+    // Remote graduated for stable as a whole (THE-2633), but relay exposure
+    // remains opt-in until M-POL-15 graduates this specific mode.
+    #[cfg(feature = "iroh")]
+    if matches!(
+        command,
+        Command::Serve {
+            iroh_relay: true,
+            ..
+        }
+    ) && !relay_mode_allowed_in(channel)
+    {
+        return Some(stable_refusal_message("serve --iroh-relay", "remote"));
+    }
+    if let Some((verb, feat)) = experimental_command(command)
+        && !feat.allowed_in(channel)
+    {
+        return Some(stable_refusal_message(verb, feat.id()));
+    }
+    None
+}
+
 /// The stable-channel refusal for a dev-only verb, naming the stable
 /// alternative where one exists (direct iroh -> plain `serve`/`pair new`).
 fn stable_refusal_message(verb: &str, feature_id: &str) -> String {
     let alt = match verb {
-        "serve --iroh-direct" | "pair direct" => {
+        "serve --iroh-direct" | "serve --iroh-relay" | "pair direct" => {
             " On stable, use client/server instead: `thegn serve` to listen and `thegn pair new` to pair a client (then `thegn attach`)."
         }
         _ => "",
@@ -1765,6 +2659,21 @@ fn verb_manages_own_logging(command: &Command) -> bool {
     )
 }
 
+async fn run_bridge_revtunnel<S>(
+    stream: S,
+    listener: tokio::net::TcpListener,
+    max_connections: Option<usize>,
+    deadlines: thegn_svc::revtunnel::TunnelDeadlines,
+) -> std::io::Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let max_connections = max_connections
+        .unwrap_or(thegn_core::config::ForwardConfig::default().reverse_max_connections);
+    thegn_svc::revtunnel::run_sandbox_with_limits(stream, listener, max_connections, deadlines)
+        .await
+}
+
 /// Dispatch a non-interactive verb. Loads the layered config (the verbs that
 /// need it) and routes to the ported `cmd` module.
 fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
@@ -1772,19 +2681,26 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
     // consistent view. Experimental verbs are refused in the stable build with
     // a clear pointer to the dev channel rather than silently no-op'ing.
     let channel = crate::channel_state::resolve_and_install();
-    if let Some((verb, feat)) = experimental_command(&command)
-        && !feat.allowed_in(channel)
-    {
-        return Err(crate::public_refusal(stable_refusal_message(
-            verb,
-            feat.id(),
-        )));
+    if let Some(message) = command_channel_refusal(&command, channel) {
+        return Err(crate::public_refusal(message));
     }
     // Tidy owns its own no-init DB admission: preview must not enter configured
     // startup (which opens and prunes the writable state store) before choosing
     // whether it is read-only or taking the maintenance lease.
     if let Command::Db {
         action: cmd::db::Action::Tidy { .. },
+    } = &command
+    {
+        return cmd::db::run(match &command {
+            Command::Db { action } => action.clone(),
+            _ => unreachable!(),
+        });
+    }
+    // Vacuum previews are read-only by contract. Writable configuration
+    // admission opens the state DB and prunes expired notifications, so route
+    // the preview before that startup path just like tidy's preview.
+    if let Command::Db {
+        action: cmd::db::Action::Vacuum { dry_run: true, .. },
     } = &command
     {
         return cmd::db::run(match &command {
@@ -1821,11 +2737,9 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
         )
     });
     let intent = match mcp_scope_config.as_ref() {
-        Some(cfg) => command_intent::classify_with_config(
-            Some(&command),
-            cfg,
-            &thegn_core::profile::name(),
-        ),
+        Some(cfg) => {
+            command_intent::classify_with_config(Some(&command), cfg, &thegn_core::profile::name())
+        }
         None => command_intent::classify(Some(&command)),
     };
     let read_only_state = matches!(&intent, command_intent::CommandIntent::StateReadOnly);
@@ -1885,7 +2799,28 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
         );
     }
     if read_only_state {
-        let db = match thegn_core::db::Db::open_read_only_current()? {
+        if matches!(
+            &command,
+            Command::Mcp {
+                action: cmd::mcp::Action::Serve { .. }
+            }
+        ) {
+            let config_path = cli
+                .config
+                .clone()
+                .unwrap_or_else(thegn_core::config::Config::path);
+            return cmd::mcp::run(
+                &cfg,
+                match command {
+                    Command::Mcp { action } => action,
+                    _ => unreachable!(),
+                },
+                config_path,
+            );
+        }
+        let db = match thegn_core::db::Db::open_read_only_current()
+            .map_err(classify_read_only_state_error)?
+        {
             Some(db) => db,
             None => thegn_core::db::Db::open_memory()?,
         };
@@ -2021,15 +2956,18 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
         Command::Voice { action } => cmd::voice::run(&cfg, action, config_path),
         Command::Automations { action } => cmd::automations::run(&cfg, action),
         Command::Lead { action } => cmd::lead::run(&cfg, action),
+        Command::Worker { action } => cmd::worker::run(&cfg, *action),
         Command::Inbox { action } => cmd::inbox::run(&cfg, action),
         Command::Pr { action } => cmd::pr::run(&cfg, action),
         Command::Issue { action } => cmd::issue::run(&cfg, action, &config_path),
         Command::Kaneo { action } => cmd::kaneo::run(&cfg, action),
         Command::Dispatch { action } => cmd::dispatch::run(&cfg, action),
+        Command::Stop { args } => cmd::stop::run(&cfg, args),
         Command::Supervise { action } => cmd::supervise::run(&cfg, action),
         Command::Autopilot { action } => cmd::autopilot::run(&cfg, action),
         Command::Ci { action } => cmd::ci::run(&cfg, action),
         Command::Search(args) => cmd::search::run(&cfg, args),
+        Command::Scrub(args) => cmd::scrub::run(&cfg, args),
         Command::Theme { action } => {
             let p = thegn_core::config::Config::path();
             cmd::theme::run(&cfg, action, p)
@@ -2074,6 +3012,7 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
             cmd::config::run(&cfg, action, config_path, repo_context.clone())
         }
         Command::Secret { action } => cmd::secret::run(&cfg, action, config_path),
+        Command::Creds { action } => cmd::creds::run(&cfg, action.unwrap_or_default()),
         Command::Proxy { action } => cmd::proxy::run(&cfg, action),
         Command::Env { action } => cmd::env::run(&cfg, action),
         Command::Zone { action } => cmd::zone::run(&cfg, action),
@@ -2085,36 +3024,57 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
         Command::Usage(args) => cmd::usage::run(&cfg, args),
         Command::Info(args) => cmd::info::run(&cfg, args, config_path.clone()),
         Command::Host { action } => cmd::host::run(&cfg, action),
+        Command::Builder { action } => cmd::builder::run(&cfg, action),
         Command::Sandbox { action } => cmd::sandbox::run(&cfg, action),
         Command::Debug { action } => cmd::debug::run(&cfg, action),
         Command::Mcp { action } => cmd::mcp::run(&cfg, action, config_path),
+        Command::Browser { action } => cmd::browser::run(&cfg, action),
         Command::Plugin { action } => cmd::plugin::run(&cfg, action, &config_path),
         Command::Agent { action } => cmd::agent::run(&cfg, action),
         Command::Skills { action } => cmd::skills::run(&cfg, action),
         Command::Api { action } => cmd::api::run(&cfg, action),
         Command::Notify { action } => cmd::notify::run(action),
         Command::Logs { action } => cmd::logs::run(&cfg, action),
-        Command::Keys { action } => cmd::keys::run(&cfg, &action),
+        Command::Keys { action } => {
+            let repo_root = repo_context.as_deref().and_then(thegn_core::repo::toplevel);
+            let root = repo_root.as_deref();
+            let slug = root.and_then(|path| {
+                let db = thegn_core::db::Db::open_read_only_current()
+                    .ok()
+                    .flatten()?;
+                thegn_core::store::WorkspaceStore::repo_slug_lookup(&db, &path.to_string_lossy())
+                    .ok()
+                    .flatten()
+            });
+            cmd::keys::run_with_context(&cfg, &action, root, slug.as_deref())
+        }
         Command::Db { action } => cmd::db::run(action),
         Command::Doctor {
             json,
             strict,
+            fix,
             full,
             action,
-        } => match action {
-            Some(DoctorAction::Bundle { args }) => {
-                cmd::bundle::run(&cfg, args, config_path, repo_context.clone())
+        } => {
+            if fix && action.is_some() {
+                anyhow::bail!("--fix cannot be combined with a doctor subcommand");
             }
-            None => cmd::doctor::run(
-                &cfg,
-                json,
-                strict,
-                full,
-                config_path,
-                repo_context,
-                &cli.overrides,
-            ),
-        },
+            match action {
+                Some(DoctorAction::Bundle { args }) => {
+                    cmd::bundle::run(&cfg, args, config_path, repo_context.clone())
+                }
+                None => cmd::doctor::run(
+                    &cfg,
+                    json,
+                    strict,
+                    fix,
+                    full,
+                    config_path,
+                    repo_context,
+                    &cli.overrides,
+                ),
+            }
+        }
         // Dispatched before run_subcommand (it falls through to the TUI);
         // unreachable here, kept for match exhaustiveness.
         Command::Setup => Ok(()),
@@ -2127,6 +3087,8 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
             advertise_port,
             #[cfg(feature = "iroh")]
             iroh_direct,
+            #[cfg(feature = "iroh")]
+            iroh_relay,
         } => daemon::serve_blocking(
             &cfg,
             daemon::ServeOpts {
@@ -2136,11 +3098,12 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
                 advertise_host,
                 advertise_port,
                 #[cfg(feature = "iroh")]
-                iroh_direct,
+                iroh_listen: daemon::IrohListen::from_flags(iroh_direct, iroh_relay),
             },
         ),
         Command::Session { action } => cmd::session::run(&cfg, action),
         Command::Events { action } => cmd::events::run(&cfg, action),
+        Command::Views { action } => cmd::views::run(&cfg, action),
         Command::Attach { session } => cmd::attach::run(&cfg, session),
         Command::Pair { action } => cmd::pair::run(&cfg, action),
         Command::Daemon { socket, action } => match action {
@@ -2160,6 +3123,7 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
             write_stall_secs,
             idle_secs,
             lifetime_secs,
+            max_connections,
         } => {
             // Reverse-tunnel sandbox endpoint: listen on loopback and mux every
             // accepted connection back to the host over stdin/stdout.
@@ -2167,9 +3131,10 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
             rt.block_on(async move {
                 let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
                 let stream = tokio::io::join(tokio::io::stdin(), tokio::io::stdout());
-                thegn_svc::revtunnel::run_sandbox_with_deadlines(
+                run_bridge_revtunnel(
                     stream,
                     listener,
+                    max_connections,
                     thegn_svc::revtunnel::TunnelDeadlines::from_secs(
                         write_stall_secs,
                         idle_secs,
@@ -2216,7 +3181,11 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(sprite_proxy_relay(provider, id))
         }
-        Command::VpsSsh { name, cmd } => vps_bridge::run(&cfg, &name, &cmd),
+        Command::VpsSsh {
+            name,
+            provider_env,
+            cmd,
+        } => vps_bridge::run(&cfg, &name, &cmd, provider_env.as_deref()),
         Command::Machine0Ssh { name, cmd } => machine0_bridge::run(&cfg, &name, &cmd),
         Command::SpriteExec {
             id,
@@ -2280,6 +3249,8 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod stable_refusal_tests {
+    #[cfg(feature = "iroh")]
+    use super::command_channel_refusal;
     use super::stable_refusal_message;
 
     #[test]
@@ -2293,6 +3264,71 @@ mod stable_refusal_tests {
         assert!(m.contains("thegn pair new"), "{m}");
         assert!(!stable_refusal_message("host", "providers").contains("pair new"));
     }
+
+    #[cfg(feature = "iroh")]
+    #[test]
+    fn iroh_relay_is_dev_channel_gated() {
+        use super::{Cli, Command, experimental_command, relay_mode_allowed_in};
+        use clap::Parser;
+        use thegn_core::channel::{Channel, Feature};
+
+        let cli = Cli::try_parse_from(["thegn", "serve", "--iroh-relay", "--no-pair-url"])
+            .expect("relay serve arguments parse");
+        let command = cli.command.as_ref().expect("parsed command");
+        assert!(matches!(
+            command,
+            Command::Serve {
+                iroh_relay: true,
+                iroh_direct: false,
+                ..
+            }
+        ));
+        assert_eq!(
+            experimental_command(command),
+            Some(("serve --iroh-relay", Feature::Remote))
+        );
+        assert!(!relay_mode_allowed_in(Channel::Stable));
+        assert!(relay_mode_allowed_in(Channel::Dev));
+        assert!(command_channel_refusal(command, Channel::Stable).is_some());
+        assert!(command_channel_refusal(command, Channel::Dev).is_none());
+
+        let direct = Cli::try_parse_from(["thegn", "serve", "--iroh-direct", "--no-pair-url"])
+            .expect("direct serve arguments parse");
+        assert!(
+            command_channel_refusal(
+                direct.command.as_ref().expect("parsed direct command"),
+                Channel::Stable,
+            )
+            .is_none()
+        );
+    }
+
+    #[cfg(feature = "iroh")]
+    #[test]
+    fn iroh_relay_refusal_names_the_stable_alternative() {
+        let message = stable_refusal_message("serve --iroh-relay", "remote");
+        assert!(message.contains("`thegn serve` to listen"), "{message}");
+        assert!(message.contains("thegn pair new"), "{message}");
+        assert!(message.contains("THEGN_CHANNEL=dev"), "{message}");
+    }
+
+    #[cfg(feature = "iroh")]
+    #[test]
+    fn iroh_relay_and_direct_conflict() {
+        use clap::Parser;
+
+        let error =
+            match super::Cli::try_parse_from(["thegn", "serve", "--iroh-relay", "--iroh-direct"]) {
+                Err(error) => error,
+                Ok(_) => panic!("relay and direct modes conflict"),
+            };
+        assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
+}
+
+#[cfg(feature = "iroh")]
+fn relay_mode_allowed_in(channel: thegn_core::channel::Channel) -> bool {
+    matches!(channel, thegn_core::channel::Channel::Dev)
 }
 
 /// The interactive client is mostly I/O-bound; keep its async scheduler small
@@ -2311,4 +3347,187 @@ mod runtime_sizing_tests {
     }
 }
 
+#[cfg(test)]
+mod bridge_revtunnel_tests {
+    use super::run_bridge_revtunnel;
+    use std::time::Duration;
+    use thegn_core::revtunnel::{Frame, FrameDecoder, SYNC_MAGIC};
+    use thegn_svc::revtunnel::TunnelDeadlines;
+    use tokio::io::AsyncReadExt;
+
+    async fn next_frame<R>(reader: &mut R, decoder: &mut FrameDecoder) -> Frame
+    where
+        R: tokio::io::AsyncRead + Unpin,
+    {
+        loop {
+            if let Some(frame) = decoder.next_frame().unwrap() {
+                return frame;
+            }
+            let mut bytes = [0; 1024];
+            let count = reader.read(&mut bytes).await.unwrap();
+            assert_ne!(count, 0, "bridge stream ended before the expected frame");
+            decoder.push(&bytes[..count]);
+        }
+    }
+
+    #[tokio::test]
+    async fn bridge_revtunnel_enforces_configured_low_connection_cap() {
+        let (sandbox, mut peer) = tokio::io::duplex(4096);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let bridge = tokio::spawn(run_bridge_revtunnel(
+            sandbox,
+            listener,
+            Some(1),
+            TunnelDeadlines::default(),
+        ));
+
+        let mut sync = vec![0; SYNC_MAGIC.len()];
+        tokio::time::timeout(Duration::from_secs(2), peer.read_exact(&mut sync))
+            .await
+            .expect("bridge sync marker timed out")
+            .unwrap();
+        assert_eq!(sync, SYNC_MAGIC);
+
+        let first = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut decoder = FrameDecoder::new();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), next_frame(&mut peer, &mut decoder))
+                .await
+                .expect("first sandbox connection did not open"),
+            Frame::Open(1)
+        );
+
+        let mut excess = tokio::net::TcpStream::connect(addr).await.unwrap();
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(100),
+                next_frame(&mut peer, &mut decoder)
+            )
+            .await
+            .is_err(),
+            "bridge sent a second Open despite the configured cap of one"
+        );
+        let mut byte = [0; 1];
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), excess.read(&mut byte))
+                .await
+                .expect("bridge kept the excess socket open")
+                .unwrap(),
+            0,
+            "bridge should drop the excess sandbox socket"
+        );
+
+        drop(first);
+        drop(excess);
+        drop(peer);
+        bridge.abort();
+    }
+}
+
 const _: () = assert!(CLIENT_RUNTIME_WORKER_THREADS + CLIENT_RUNTIME_MAX_BLOCKING_THREADS <= 12);
+
+#[cfg(test)]
+mod cli_ui_inventory_tests {
+    use clap::CommandFactory;
+
+    // Each visible root command is either connected to an in-app operation or
+    // explicitly retained as a CLI/integration surface. New commands must be
+    // classified here before they can silently miss the UI inventory.
+    const UI_ROUTES: &[&str] = &[
+        "agent",
+        "attach",
+        "ci",
+        "config",
+        "env",
+        "forward",
+        "host",
+        "inbox",
+        "integrate",
+        "issue",
+        "keys",
+        "land",
+        "lead",
+        "merge",
+        "mcp",
+        "notify",
+        "open",
+        "plugin",
+        "pr",
+        "program",
+        "repo",
+        "search",
+        "serve",
+        "setup",
+        "share",
+        "skills",
+        "theme",
+        "usage",
+        "voice",
+        "wt",
+        "zone",
+    ];
+
+    const CLI_OR_INTEGRATION_ONLY: &[&str] = &[
+        "api",
+        "automations",
+        "autopilot",
+        "browser",
+        "builder",
+        "completions",
+        "db",
+        "debug",
+        "dispatch",
+        "doctor",
+        "events",
+        "fleet",
+        "info",
+        "instance",
+        "job",
+        "kaneo",
+        "logs",
+        "map",
+        "pair",
+        "placement",
+        "proxy",
+        "release",
+        "sandbox",
+        "sandbox-argv",
+        "scrub",
+        "secret",
+        "session",
+        "stop",
+        "supervise",
+        "views",
+        "worker",
+    ];
+
+    #[test]
+    fn every_visible_public_command_has_an_inventory_decision() {
+        let mut command = <crate::Cli as CommandFactory>::command();
+        command.build();
+        let visible: std::collections::BTreeSet<&str> = command
+            .get_subcommands()
+            .filter(|subcommand| !subcommand.is_hide_set() && subcommand.get_name() != "help")
+            .map(|subcommand| subcommand.get_name())
+            .collect();
+        let decisions: std::collections::BTreeSet<&str> = UI_ROUTES
+            .iter()
+            .chain(CLI_OR_INTEGRATION_ONLY)
+            .copied()
+            .collect();
+
+        for name in visible.iter().copied() {
+            assert!(
+                decisions.contains(name),
+                "public command {name} lacks a UI or CLI-only decision"
+            );
+        }
+        for name in decisions.iter().copied() {
+            assert!(
+                visible.contains(name),
+                "stale CLI/UI inventory entry {name}"
+            );
+        }
+    }
+}

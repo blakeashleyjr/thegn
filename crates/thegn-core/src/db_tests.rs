@@ -7,6 +7,19 @@ use crate::store::{
 use rusqlite::params;
 
 #[test]
+fn peer_connection_shares_the_in_memory_state_store() {
+    let db = Db::open_memory().unwrap();
+    db.set_ui_state("parity_degraded", "/wt/p", "x").unwrap();
+
+    let peer = db.open_peer().unwrap();
+
+    assert_eq!(
+        peer.get_ui_state("parity_degraded", "/wt/p").unwrap(),
+        Some("x".into())
+    );
+}
+
+#[test]
 fn current_version_open_rejects_lanes_without_attempt_uniqueness() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("missing-lane-key.db");
@@ -32,6 +45,72 @@ fn current_version_open_rejects_lanes_without_attempt_uniqueness() {
         Err(error) => error,
     };
     assert!(error.to_string().contains("UNIQUE(queue, issue, attempt)"));
+}
+
+#[test]
+fn v124_upgrade_rejects_lanes_without_attempt_uniqueness() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("missing-lane-key-v124.db");
+    drop(Db::open_at(&path).unwrap());
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "PRAGMA foreign_keys=OFF;
+         DROP TABLE lanes;
+         CREATE TABLE lanes (
+           id INTEGER PRIMARY KEY AUTOINCREMENT, queue TEXT NOT NULL, issue TEXT NOT NULL,
+           model TEXT, reviewer TEXT, base TEXT, worktree TEXT, branch TEXT,
+           state TEXT NOT NULL CHECK(state IN ('queued','running','done','failed','rejected','interrupted')),
+           dispatch_id INTEGER, pgid INTEGER, started_ms INTEGER, ended_ms INTEGER,
+           attempt INTEGER NOT NULL DEFAULT 0 CHECK(attempt >= 0), brief_path TEXT,
+           priority INTEGER NOT NULL DEFAULT 0, created_ms INTEGER NOT NULL
+         );
+         CREATE INDEX idx_lanes_queue_state_priority ON lanes(queue, state, priority DESC, id ASC);
+         PRAGMA user_version=124;",
+    )
+    .unwrap();
+    drop(conn);
+    let error = match Db::open_at(&path) {
+        Ok(_) => panic!("v124 upgrade without lane attempt key must be refused"),
+        Err(error) => error,
+    };
+    assert!(error.to_string().contains("UNIQUE(queue, issue, attempt)"));
+}
+
+/// A native-client dev build numbered its allow-topics / idempotency
+/// migrations 142 and 143, so its database is stamped v143 with no model-proxy
+/// ledger. The open must create the ledger (and so pass the v142/v143 schema
+/// verification) instead of trusting the stamp.
+#[test]
+fn v143_stamp_without_model_proxy_ledger_gets_the_ledger_on_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("native-client-v143.db");
+    drop(Db::open_at(&path).unwrap());
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "PRAGMA foreign_keys=OFF;
+         DROP TABLE model_proxy_compat_links;
+         DROP TABLE model_proxy_receipt_adjustments;
+         DROP TABLE model_proxy_attempt_holds_v139;
+         DROP TABLE model_proxy_scope_balances_v139;
+         DROP TABLE model_proxy_scope_memberships;
+         DROP TABLE model_proxy_scope_balances;
+         DROP TABLE model_proxy_scope_allocations;
+         DROP TABLE model_proxy_holds;
+         DROP TABLE model_proxy_receipts;
+         DROP TABLE model_proxy_attempts;
+         DROP TABLE model_proxy_ledger_requests;
+         PRAGMA user_version=143;",
+    )
+    .unwrap();
+    assert!(!crate::db_model_proxy::ledger_tables_present(&conn).unwrap());
+    drop(conn);
+
+    drop(Db::open_at(&path).expect("a v143-stamped DB without the ledger opens"));
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    assert!(crate::db_model_proxy::ledger_tables_present(&conn).unwrap());
+    crate::db_model_proxy::verify_v142_schema(&conn).unwrap();
+    crate::db_model_proxy::verify_v143_schema(&conn).unwrap();
+    assert_eq!(stored_user_version(&path), SCHEMA_VERSION);
 }
 
 static BACKGROUND_WORKER_NAMES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
@@ -290,6 +369,60 @@ fn seed_stale_database(path: &std::path::Path) {
     std::fs::rename(staging, path).unwrap();
 }
 
+#[cfg(unix)]
+#[test]
+fn file_backed_migration_backs_up_through_a_non_utf8_path() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let dir = root
+        .path()
+        .join(std::ffi::OsStr::from_bytes(b"state-\xff\xfe"));
+    std::fs::create_dir(&dir).unwrap();
+    assert!(dir.to_str().is_none(), "fixture must be non-UTF-8");
+    let path = dir.join("thegn.db");
+    seed_stale_database(&path);
+    let seed = Connection::open(&path).unwrap();
+    seed.execute_batch(
+        "CREATE TABLE backup_probe(value TEXT);
+         INSERT INTO backup_probe VALUES ('before-migration');",
+    )
+    .unwrap();
+    seed.pragma_update(None, "user_version", SCHEMA_VERSION - 1)
+        .unwrap();
+    seed.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+        .unwrap();
+    drop(seed);
+
+    drop(Db::open_at(&path).unwrap());
+
+    assert_eq!(stored_user_version(&path), SCHEMA_VERSION);
+    let backup = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .find(|candidate| {
+            candidate
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(crate::db_backup::is_backup_name)
+        })
+        .expect("production migration must publish its pre-migration backup");
+    let copy =
+        Connection::open_with_flags(&backup, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    assert_eq!(
+        copy.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+            .unwrap(),
+        SCHEMA_VERSION - 1
+    );
+    assert_eq!(
+        copy.query_row("SELECT value FROM backup_probe", [], |row| row
+            .get::<_, String>(0))
+            .unwrap(),
+        "before-migration"
+    );
+}
+
 fn assert_uninstalled_policy_refusal(path: &std::path::Path) {
     let before = std::fs::read(path).unwrap();
     let error = match Db::open_at(path) {
@@ -331,7 +464,7 @@ fn migration_policy_subprocess_child() {
         return;
     };
     let state_home = std::path::PathBuf::from(std::env::var_os("XDG_STATE_HOME").unwrap());
-    let canonical = state_home.join("thegn/thegn.db");
+    let canonical = db_path();
 
     match case.as_str() {
         "canonical" => {
@@ -367,6 +500,52 @@ fn migration_policy_subprocess_child() {
             assert!(error.downcast_ref::<MigrationAccessError>().is_some());
             assert_eq!(stored_user_version(&canonical), SCHEMA_VERSION - 1);
             assert_eq!(std::fs::read(&canonical).unwrap(), before);
+        }
+        "newer-override-lock-error" => {
+            install_migration_policy(
+                &crate::config::DatabaseConfig::default(),
+                MigrationActor::Controller,
+            )
+            .unwrap();
+            std::fs::create_dir_all(canonical.parent().unwrap()).unwrap();
+            {
+                let conn = Connection::open(&canonical).unwrap();
+                conn.pragma_update(None, "user_version", SCHEMA_VERSION + 5)
+                    .unwrap();
+            }
+            // A directory where the schema lease file belongs makes opening
+            // the lease fail with an I/O error on every platform.
+            let mut lock = canonical.as_os_str().to_os_string();
+            lock.push(".schema.lock");
+            std::fs::create_dir_all(&lock).unwrap();
+
+            let error = match Db::open_at_allowing_older_build(&canonical) {
+                Ok(_) => panic!("an unopenable schema lease must fail the open"),
+                Err(error) => error,
+            };
+            assert!(
+                !matches!(
+                    error.downcast_ref::<MigrationAccessError>(),
+                    Some(MigrationAccessError::NewerSchema { .. })
+                ),
+                "the override must not misreport a lease failure as a newer schema: {error:#}"
+            );
+            let msg = format!("{error:#}");
+            assert!(msg.contains("schema lease"), "{msg}");
+            assert!(!msg.contains(ALLOW_OLD_BUILD_ENV), "{msg}");
+
+            // Without the override the refusal is still the typed NewerSchema.
+            let error = match Db::open_at(&canonical) {
+                Ok(_) => panic!("a newer schema must refuse without the override"),
+                Err(error) => error,
+            };
+            assert!(
+                matches!(
+                    error.downcast_ref::<MigrationAccessError>(),
+                    Some(MigrationAccessError::NewerSchema { .. })
+                ),
+                "{error:#}"
+            );
         }
         "bootstrap" => {
             let db = Db::open().expect("a fresh canonical DB may bootstrap without a controller");
@@ -475,6 +654,7 @@ fn canonical_migration_without_policy_is_file_backed_and_fail_closed() {
         "canonical",
         "lexical-alias",
         "tolerant-api",
+        "newer-override-lock-error",
         "bootstrap",
         "temporary",
         "concurrent-bootstrap",
@@ -499,6 +679,8 @@ fn canonical_migration_without_policy_is_file_backed_and_fail_closed() {
             ])
             .env(MIGRATION_POLICY_CHILD_CASE, case)
             .env("XDG_STATE_HOME", state_home.path())
+            .env("LOCALAPPDATA", state_home.path())
+            .env_remove(ALLOW_OLD_BUILD_ENV)
             .output()
             .unwrap();
         assert!(
@@ -1053,8 +1235,9 @@ fn shares_upsert_list_and_delete() {
     let rows = db.list_shares().unwrap();
     assert_eq!(rows.len(), 2);
 
-    // Upsert updates state + url in place (no duplicate row).
-    db.upsert_share("/wt/a", 8080, 3, "bore", Some("http://bore.pub:2"), "up")
+    // Upsert updates state + url in place (no duplicate row). THE-341: only
+    // the generation that owns the row may write it.
+    db.upsert_share("/wt/a", 8080, 2, "bore", Some("http://bore.pub:2"), "up")
         .unwrap();
     let rows = db.list_shares().unwrap();
     assert_eq!(rows.len(), 2);
@@ -1065,12 +1248,32 @@ fn shares_upsert_list_and_delete() {
     assert_eq!(updated.public_url.as_deref(), Some("http://bore.pub:2"));
     assert_eq!(updated.state, "up");
     assert_eq!(updated.provider, "bore");
-    assert_eq!(updated.generation, 3);
+    assert_eq!(updated.generation, 2);
 
     db.delete_share("/wt/a", 3000).unwrap();
     let rows = db.list_shares().unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].local_port, 8080);
+}
+
+#[test]
+fn share_insert_if_absent_does_not_replace_an_existing_owner() {
+    let db = db();
+    assert!(
+        db.insert_share_if_absent("/wt/a", 3000, 7, "bore", None, "starting")
+            .unwrap()
+    );
+
+    assert!(
+        !db.insert_share_if_absent("/wt/a", 3000, 8, "tailscale", None, "starting")
+            .unwrap()
+    );
+
+    let rows = db.list_shares().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].generation, 7);
+    assert_eq!(rows[0].provider, "bore");
+    assert_eq!(rows[0].state, "starting");
 }
 
 #[test]
@@ -1085,6 +1288,13 @@ fn share_delete_is_fenced_on_generation() {
 
     db.upsert_share("/wt/a", 3000, 7, "bore", None, "up")
         .unwrap();
+    // THE-341: another generation cannot claim a live key until the owner
+    // generation's row is gone.
+    assert!(
+        db.upsert_share("/wt/a", 3000, 9, "tailscale", None, "up")
+            .is_err()
+    );
+    assert!(db.delete_share_generation("/wt/a", 3000, 7).unwrap());
     db.upsert_share("/wt/a", 3000, 9, "tailscale", None, "up")
         .unwrap();
     let maxish = u64::MAX - 3;
@@ -1116,8 +1326,9 @@ fn share_delete_is_fenced_on_generation() {
             [],
         )
         .unwrap();
-    assert!(db.delete_share_generation("/wt/legacy", 3000, 888).unwrap());
+    // THE-341: a stale generation cannot delete the legacy (generation 0) row.
     assert!(!db.delete_share_generation("/wt/legacy", 3000, 888).unwrap());
+    assert!(db.delete_share_generation("/wt/legacy", 3000, 0).unwrap());
 
     assert!(!db.rebind_share_generation("/wt/a", 3000, 7, 11).unwrap());
     assert_eq!(
@@ -1162,6 +1373,12 @@ fn share_owner_is_fenced_on_generation_and_cleared_on_takeover() {
     );
     assert_eq!(db.list_shares().unwrap()[0].owner, None);
     assert!(db.set_share_owner("/wt/owner", 3000, 11, owner).unwrap());
+    // THE-341: a takeover first retires the owning generation's row.
+    assert!(
+        db.upsert_share("/wt/owner", 3000, 12, "frp", None, "starting")
+            .is_err()
+    );
+    assert!(db.delete_share_generation("/wt/owner", 3000, 11).unwrap());
     db.upsert_share("/wt/owner", 3000, 12, "frp", None, "starting")
         .unwrap();
     assert_eq!(db.list_shares().unwrap()[0].owner, None);
@@ -1308,6 +1525,21 @@ fn pr_ci_rerun_reservation_is_atomic_and_head_changes_rearm_it() {
         db.reserve_pr_ci_rerun("/repo#7", Some("head-b"), "head-b")
             .unwrap()
     );
+    db.update_pr_status("/repo#7", "needs_human", None, Some("manual hold"), None)
+        .unwrap();
+    assert!(
+        !db.update_pr_status_if_unsettled("/repo#7", "merging", None, None, Some("head-b"))
+            .unwrap(),
+        "a settled hold must refuse the merge admission write"
+    );
+    assert!(
+        !db.reserve_pr_ci_rerun("/repo#7", Some("head-b"), "head-c")
+            .unwrap(),
+        "a settled hold must refuse a rerun reservation"
+    );
+    let row = db.list_pr_queue().unwrap().remove(0);
+    assert_eq!(row.status, "needs_human");
+    assert_eq!(row.detail.as_deref(), Some("manual hold"));
 }
 
 #[test]
@@ -1718,6 +1950,25 @@ fn accounts_crud_roundtrips() {
 }
 
 #[test]
+fn list_accounts_fails_closed_on_an_undecodable_row() {
+    let db = db();
+    db.put_account("codex", "work", "/creds/work", true, 10)
+        .unwrap();
+    db.put_account("codex", "bad", "/creds/bad", true, 10)
+        .unwrap();
+    // A hand edit stores `dir` as a BLOB: `account_dir` errors on it, and the
+    // list fails closed (THE-509-S2) rather than hiding an unreadable owner.
+    db.conn()
+        .execute(
+            "UPDATE accounts SET dir=X'FF00' WHERE provider='codex' AND name='bad'",
+            [],
+        )
+        .unwrap();
+    assert!(db.account_dir("codex", "bad").is_err());
+    assert!(db.list_accounts("codex").is_err());
+}
+
+#[test]
 fn commit_cache_roundtrips_json_and_timestamp() {
     let db = db();
     assert!(db.get_commit_cache("/wt").unwrap().is_none());
@@ -2027,6 +2278,8 @@ fn repos_recents_order_by_seq() {
     let recents = db.recent_repos(10).unwrap();
     assert_eq!(recents, vec!["/a".to_string(), "/b".to_string()]);
     assert!(db.recent_repos(1).unwrap().len() == 1);
+    // A negative limit is not SQLite's "unlimited" (THE-3308).
+    assert!(db.recent_repos(-1).unwrap().is_empty());
     assert!(db.is_known_repo("/a").unwrap());
     assert!(!db.is_known_repo("/nope").unwrap());
     assert!(db.known_repos().unwrap().contains(&"/b".to_string()));
@@ -2522,6 +2775,31 @@ fn worktree_disk_roundtrip_upsert_bulk_and_delete() {
 }
 
 #[test]
+fn worktree_disk_unchanged_sizes_still_refresh_the_measurement_stamp() {
+    // The disk lane re-stamps a quiet row from cache with the same sizes so the
+    // scheduler treats it as fresh; a no-op write left it due for ever.
+    let db = db();
+    db.put_worktree_disk("/wt/a", 5_000, 4_200).unwrap();
+    db.conn()
+        .execute(
+            "UPDATE worktree_disk SET fetched_at=1 WHERE worktree='/wt/a'",
+            [],
+        )
+        .unwrap();
+    db.put_worktree_disk("/wt/a", 5_000, 4_200).unwrap();
+    let (size, target, at) = db.get_worktree_disk("/wt/a").unwrap().unwrap();
+    assert_eq!((size, target), (5_000, 4_200));
+    assert!(
+        at > 1,
+        "an unchanged re-measure must move fetched_at forward"
+    );
+    assert_eq!(
+        db.all_worktree_disk_stamps().unwrap().get("/wt/a"),
+        Some(&at)
+    );
+}
+
+#[test]
 fn open_pr_counts_by_branch_counts_only_open_prs() {
     let db = db();
     // No cache yet → empty map.
@@ -2588,6 +2866,72 @@ fn undo_marks_record_dedupe_and_cap() {
         db.add_undo_mark("/cap", &format!("sha{i:03}")).unwrap();
     }
     assert_eq!(db.undo_marks("/cap").unwrap().len(), 100);
+}
+
+#[test]
+fn undo_mark_prune_keeps_the_new_mark_when_the_newest_second_is_crowded() {
+    let db = db();
+    let ts = util::now() + 3600;
+    for i in 0..120 {
+        db.conn()
+            .execute(
+                "INSERT INTO undo_marks(worktree,sha,ts) VALUES('/crowd',?1,?2)",
+                params![format!("a{i:03}"), ts],
+            )
+            .unwrap();
+    }
+    // Pin the new mark into the same (crowded) second as the existing ones.
+    db.conn()
+        .execute_batch(&format!(
+            "CREATE TEMP TRIGGER pin_undo_ts AFTER INSERT ON undo_marks \
+             BEGIN UPDATE undo_marks SET ts={ts} WHERE rowid=NEW.rowid; END;"
+        ))
+        .unwrap();
+    db.add_undo_mark("/crowd", "zzz-new").unwrap();
+    let marks = db.undo_marks("/crowd").unwrap();
+    assert_eq!(marks.len(), 100);
+    assert!(
+        marks.contains(&"zzz-new".to_string()),
+        "the mark just recorded must survive its own prune"
+    );
+    assert_eq!(marks[0], "zzz-new", "newest mark reads first");
+}
+
+#[test]
+fn refreshing_an_old_undo_mark_in_a_crowded_second_keeps_it_after_pruning() {
+    let db = db();
+    let ts = util::now() + 3600;
+    db.conn()
+        .execute(
+            "INSERT INTO undo_marks(worktree,sha,ts) VALUES('/refresh-crowd','refresh-me',?1)",
+            [ts - 1],
+        )
+        .unwrap();
+    for i in 0..120 {
+        db.conn()
+            .execute(
+                "INSERT INTO undo_marks(worktree,sha,ts) VALUES('/refresh-crowd',?1,?2)",
+                params![format!("crowd{i:03}"), ts],
+            )
+            .unwrap();
+    }
+    db.conn()
+        .execute_batch(&format!(
+            "CREATE TEMP TRIGGER pin_undo_ts_after_insert AFTER INSERT ON undo_marks \
+             BEGIN UPDATE undo_marks SET ts={ts} WHERE rowid=NEW.rowid; END;
+             CREATE TEMP TRIGGER pin_undo_ts_after_update AFTER UPDATE OF ts ON undo_marks \
+             BEGIN UPDATE undo_marks SET ts={ts} WHERE rowid=NEW.rowid; END;"
+        ))
+        .unwrap();
+
+    db.add_undo_mark("/refresh-crowd", "refresh-me").unwrap();
+
+    let marks = db.undo_marks("/refresh-crowd").unwrap();
+    assert_eq!(marks.len(), 100);
+    assert!(
+        marks.contains(&"refresh-me".to_string()),
+        "refreshing an old mark must give it a fresh rowid before pruning"
+    );
 }
 
 #[test]
@@ -2692,6 +3036,30 @@ fn ensure_folder_creates_then_reuses() {
     // A different name creates a second folder.
     let c = db.ensure_folder("/x/app", "PRing", "app", "repo").unwrap();
     assert_ne!(a, c);
+    assert_eq!(db.folders_for_workspace("/x/app").unwrap().len(), 2);
+}
+
+#[test]
+fn folder_writes_recheck_names_after_sidebar_hydration() {
+    let db = db();
+    let first = db
+        .ensure_folder_with_outcome("/x/app", "Ready", "app", "repo")
+        .unwrap();
+    assert!(first.1, "the first persistence call created the folder");
+
+    // Model a competing write after the sidebar hydrated but before its
+    // deferred create reaches the database.
+    let concurrent = db
+        .ensure_folder_with_outcome("/x/app", " READY ", "app", "repo")
+        .unwrap();
+    assert_eq!(concurrent.0, first.0);
+    assert!(!concurrent.1, "the deferred write reports the existing row");
+
+    let other = db.ensure_folder("/x/app", "Done", "app", "repo").unwrap();
+    assert!(
+        !db.rename_folder_if_available(other, " ready ").unwrap(),
+        "the deferred rename refuses a name claimed after hydration"
+    );
     assert_eq!(db.folders_for_workspace("/x/app").unwrap().len(), 2);
 }
 
@@ -3286,6 +3654,22 @@ fn issue_links_crud() {
 }
 
 #[test]
+fn linked_issues_reports_an_undecodable_row_instead_of_dropping_it() {
+    let db = db();
+    db.link_issue("/wt/a", "linear:A-1").unwrap();
+    db.conn()
+        .execute(
+            "INSERT INTO issue_links(worktree_path,issue_id,linked_at) VALUES('/wt/a',X'FF00',1)",
+            [],
+        )
+        .unwrap();
+    assert!(
+        db.linked_issues("/wt/a").is_err(),
+        "a non-text issue_id must surface as an error, not vanish"
+    );
+}
+
+#[test]
 fn issue_link_ref_records_the_account_and_legacy_links_stay_unbound() {
     use crate::issue::IssueRef;
 
@@ -3572,6 +3956,91 @@ fn notifications_query_pushes_limit_into_sql() {
     assert_eq!(db.get_all_notifications(100).unwrap().len(), 5);
     // The unread feed (usize::MAX) is uncapped.
     assert_eq!(db.get_unread_notifications().unwrap().len(), 5);
+}
+
+/// Regression: a limit above `i64::MAX` (reachable from
+/// `thegn notify list --limit 9223372036854775808`) was formatted into the
+/// SQL as-is; SQLite parses that literal as a REAL and failed the whole list
+/// with "datatype mismatch". It now means "no cap", like `usize::MAX`.
+#[test]
+fn notifications_query_treats_a_limit_above_i64_max_as_uncapped() {
+    let db = db();
+    for i in 0..3 {
+        db.put_notification("status_changed", &format!("id-{i}"), "m", "/wt")
+            .unwrap();
+    }
+    let huge = usize::try_from(i64::MAX).unwrap() + 1;
+    assert_eq!(db.get_all_notifications(huge).unwrap().len(), 3);
+    assert_eq!(db.get_inbox_notifications(huge).unwrap().len(), 3);
+    assert_eq!(
+        db.get_all_notifications(usize::try_from(i64::MAX).unwrap())
+            .unwrap()
+            .len(),
+        3
+    );
+}
+
+/// Regression: `Display` for a `NewerSchema` whose versions are not ordered
+/// (the variant is publicly constructible) panicked on an `expect`.
+#[test]
+fn newer_schema_display_never_panics_on_unordered_versions() {
+    let error = MigrationAccessError::NewerSchema {
+        observed: 3,
+        supported: 7,
+    };
+    let message = error.to_string();
+    assert!(
+        message.contains("v3") && message.contains("v7"),
+        "{message}"
+    );
+    let ordered = MigrationAccessError::NewerSchema {
+        observed: 8,
+        supported: 7,
+    };
+    assert!(ordered.to_string().contains("Refusing to run"));
+}
+
+#[test]
+fn notifications_query_reports_undecodable_rows() {
+    let db = db();
+    db.put_notification("status_changed", "good", "m", "/wt")
+        .unwrap();
+    db.put_notification("status_changed", "bad", "m", "/wt")
+        .unwrap();
+    // INTEGER affinity keeps a non-numeric text value as TEXT, so the `read`
+    // column of this row no longer decodes as i64.
+    db.conn()
+        .execute(
+            "UPDATE notifications SET read='corrupt' WHERE issue_id='bad'",
+            [],
+        )
+        .unwrap();
+    assert!(
+        db.get_all_notifications(100).is_err(),
+        "a row that fails to decode must surface as an error, not a short inbox"
+    );
+}
+
+#[test]
+fn unread_counts_report_undecodable_rows() {
+    let db = db();
+    db.put_notification("status_changed", "good", "m", "/wt")
+        .unwrap();
+    db.put_notification("status_changed", "bad", "m", "/wt")
+        .unwrap();
+    // A BLOB keeps its storage class under TEXT affinity, so this group's
+    // key no longer decodes as a String.
+    db.conn()
+        .execute(
+            "UPDATE notifications SET worktree_path=X'00FF' WHERE issue_id='bad'",
+            [],
+        )
+        .unwrap();
+    assert!(
+        db.get_unread_counts_by_worktree(&["status_changed"])
+            .is_err(),
+        "a group that fails to decode must surface as an error, not a short badge map"
+    );
 }
 
 #[test]
@@ -4123,6 +4592,28 @@ fn get_all_notifications_respects_limit() {
 }
 
 #[test]
+fn get_inbox_item_notifications_is_not_crowded_out_by_newer_kinds() {
+    let db = db();
+    db.put_notification("inbox_item", "work:old", "old inbox", "")
+        .unwrap();
+    for i in 0..20 {
+        db.put_notification("agent_done", &format!("ref:{i}"), "msg", "/wt")
+            .unwrap();
+    }
+    // A cap smaller than the newer non-inbox rows still finds the inbox item.
+    let rows = db.get_inbox_item_notifications(5).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].source_ref, "work:old");
+    assert!(
+        db.get_all_notifications(5)
+            .unwrap()
+            .iter()
+            .all(|n| n.source_ref != "work:old"),
+        "the unfiltered cap is what used to hide it"
+    );
+}
+
+#[test]
 fn update_notification_message_by_source_rearms_only_on_change() {
     let db = db();
     db.put_notification_once("ci_run_failed", "src", "a", "/wt")
@@ -4167,6 +4658,34 @@ fn delete_notification_removes_single_row() {
     let remaining = db.get_all_notifications(10).unwrap();
     assert_eq!(remaining.len(), 1);
     assert_ne!(remaining[0].id, id);
+}
+
+/// THE-3305: `notify read`/`notify dismiss` must be able to tell "acted on"
+/// from "no such id", so the single-row writes report the affected-row count.
+#[test]
+fn single_notification_writes_report_whether_the_id_existed() {
+    let db = db();
+    let id = db
+        .put_notification("agent_done", "linear:A-1", "done", "/wt")
+        .unwrap();
+    assert_eq!(db.mark_notification_read(id).unwrap(), 1);
+    assert_eq!(db.mark_notification_read(id + 999_999).unwrap(), 0);
+    assert_eq!(db.delete_notification(id + 999_999).unwrap(), 0);
+    assert_eq!(db.delete_notification(id).unwrap(), 1);
+    assert_eq!(db.delete_notification(id).unwrap(), 0);
+}
+
+/// THE-3305: `notify dismiss-all` clears the tray in one statement.
+#[test]
+fn delete_all_notifications_clears_every_row_and_counts_them() {
+    let db = db();
+    for n in 0..3 {
+        db.put_notification("agent_done", &format!("linear:A-{n}"), "done", "/wt")
+            .unwrap();
+    }
+    assert_eq!(db.delete_all_notifications().unwrap(), 3);
+    assert!(db.get_all_notifications(10).unwrap().is_empty());
+    assert_eq!(db.delete_all_notifications().unwrap(), 0);
 }
 
 #[test]
@@ -4508,6 +5027,100 @@ fn migrate_v6_skips_extra_kind_rows_with_empty_name() {
     assert_eq!(groups[0].active_tab, 0);
     // best-effort: test cleanup: scratch removal must never fail the test
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn migrate_v6_keeps_legacy_table_when_a_row_fails_to_decode() {
+    // THE-3457: a legacy row whose focused_pane is non-numeric TEXT used to be
+    // silently skipped, after which `DROP TABLE tab_layout` lost it for good.
+    // A decode error must abort the migration and keep the legacy table.
+    let scratch = tempfile::tempdir().unwrap();
+    let path = scratch.path().join("db.sqlite");
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            r#"
+            PRAGMA user_version = 5;
+            CREATE TABLE tab_layout (
+              session_name TEXT, tab_name TEXT, kind TEXT, worktree TEXT,
+              pane_tree TEXT, ordinal INTEGER, focused_pane INTEGER,
+              PRIMARY KEY (session_name, tab_name));
+            CREATE TABLE session_state (
+              session_name TEXT PRIMARY KEY, active_tab TEXT, updated_at INTEGER);
+            INSERT INTO tab_layout VALUES
+              ('/r', 'app/good', 'branch', '/r/good', '{"leaf":0}', 0, 0),
+              ('/r', 'app/bad',  'branch', '/r/bad',  '{"leaf":1}', 1, 'not-a-number');
+            "#,
+        )
+        .unwrap();
+    }
+    let db = Db::open_at(&path).unwrap();
+    drop(db);
+    let conn = Connection::open(&path).unwrap();
+    let legacy: i64 = conn
+        .query_row("SELECT COUNT(*) FROM tab_layout", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(legacy, 2, "legacy tab_layout must survive a decode failure");
+}
+
+#[test]
+fn v82_preserves_legacy_pr_row_when_identity_key_belongs_to_another_checkout() {
+    // THE-3457: the new key can already belong to a different checkout's
+    // legacy PR row, even when that row has no PR URL to disambiguate it.
+    let scratch = tempfile::tempdir().unwrap();
+    let path = scratch.path().join("db.sqlite");
+    drop(Db::open_at(&path).unwrap());
+
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "PRAGMA user_version=81;
+             INSERT INTO pr_queue
+               (key,repo_root,number,branch,forge,status,queued_at,updated_at,
+                pr_url,forge_host,project,checkout_gen)
+             VALUES
+               ('/src/r#github:github.com/acme/repo#7',
+                '/src/r#github:github.com/acme/repo',7,'other','github','watching',1,1,
+                NULL,NULL,NULL,0),
+               ('/src/r#7','/src/r',7,'feature','github','watching',2,2,
+                'https://github.com/acme/repo/pull/7',NULL,NULL,0);",
+        )
+        .unwrap();
+    }
+
+    // Opening from v81 runs the full migration ladder, including v82.
+    let db = Db::open_at(&path).unwrap();
+    let rows: Vec<(String, String, Option<String>, Option<String>)> = {
+        let mut stmt = db
+            .conn()
+            .prepare(
+                "SELECT key,status,detail,pr_url FROM pr_queue WHERE number=7 ORDER BY repo_root",
+            )
+            .unwrap();
+        stmt.query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+    };
+    assert_eq!(rows.len(), 2, "both unrelated PR queue rows must survive");
+    assert_eq!(rows[0].0, "/src/r#7");
+    assert_eq!(rows[0].1, "needs_human");
+    assert!(
+        rows[0]
+            .2
+            .as_deref()
+            .is_some_and(|detail| detail.contains("collides"))
+    );
+    assert_eq!(
+        rows[0].3.as_deref(),
+        Some("https://github.com/acme/repo/pull/7")
+    );
+    assert_eq!(rows[1].0, "/src/r#github:github.com/acme/repo#7");
+    // The occupant has no PR URL either, so v82 holds it for verification.
+    assert_eq!(rows[1].1, "needs_human");
+    assert_eq!(rows[1].3, None);
 }
 
 #[test]
@@ -7046,4 +7659,39 @@ fn is_transient_lock_classifies_busy_and_locked() {
     assert!(!is_transient_lock(&io));
     assert!(!is_transient_lock(&anyhow::anyhow!("disk I/O error")));
     assert!(is_transient_lock(&busy.context("wrapped read")));
+}
+
+#[test]
+fn recent_repos_propagates_row_errors() {
+    // A non-text path (a BLOB) cannot decode as a String: the error surfaces
+    // instead of the row being silently dropped (THE-3308).
+    let db = db();
+    db.touch_repo("/a", "a").unwrap();
+    db.conn()
+        .execute(
+            "INSERT INTO repos(path,name,first_seen,last_opened,open_count,seq) \
+             VALUES(X'FF','bad',0,0,1,99)",
+            [],
+        )
+        .unwrap();
+    assert!(db.recent_repos(10).is_err());
+}
+
+#[test]
+fn live_handles_count_until_dropped() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    // A private counter: the process-wide one is moved by every other test.
+    let counter: &'static AtomicUsize = Box::leak(Box::new(AtomicUsize::new(0)));
+    let first = LiveHandle::on(counter);
+    let second = LiveHandle::on(counter);
+    assert_eq!(counter.load(Ordering::Relaxed), 2);
+    drop(first);
+    assert_eq!(counter.load(Ordering::Relaxed), 1);
+    drop(second);
+    assert_eq!(counter.load(Ordering::Relaxed), 0);
+    // A real handle is counted while it lives (a lower bound only: other
+    // tests' handles share the process-wide counter).
+    let db = Db::open_memory().unwrap();
+    assert!(live_db_handles() >= 1);
+    drop(db);
 }

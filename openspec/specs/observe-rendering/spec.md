@@ -45,3 +45,13 @@ first and last panel.
 - **WHEN** the user presses Tab or a forward navigation key
 - **THEN** focus advances to the next panel, wraps at the end, and is visible in
   both the status line and panel border
+
+### Requirement: Dashboard panels share terminal boundaries
+
+Dashboard panel grid edges that coincide SHALL map to the same terminal
+boundary, so adjacent panels tile without a gap or overlap.
+
+#### Scenario: Adjacent panels meet at a shared grid edge
+
+- **WHEN** two dashboard panels share a horizontal or vertical grid edge
+- **THEN** their terminal rectangles meet at the same column or row boundary

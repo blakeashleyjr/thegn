@@ -246,7 +246,19 @@ perf_watch_process_group() {
 # fixture. Podman overlay layers may be owned by its user namespace, so remove
 # them through `podman unshare` before trying ordinary rm.
 perf_cleanup() {
-  local pgid ppid pidfile job
+  local pgid ppid pidfile job tick
+  for job in "${PERF_COLLECTORS[@]:-}"; do
+    [ -n "$job" ] || continue
+    if kill -0 "$job" 2>/dev/null; then
+      kill -TERM "$job" 2>/dev/null || true
+      for ((tick = 0; tick < 120; tick++)); do
+        kill -0 "$job" 2>/dev/null || break
+        sleep 0.1
+      done
+      if kill -0 "$job" 2>/dev/null; then kill -KILL "$job" 2>/dev/null || true; fi
+    fi
+    wait "$job" 2>/dev/null || true
+  done
   for job in "${RSS_HOST_JOB:-}" "${RSS_DAEMON_JOB:-}" \
     "${DARWIN_HOST_JOB:-}" "${DARWIN_DAEMON_JOB:-}"; do
     if [ -n "$job" ]; then
@@ -287,6 +299,11 @@ perf_cleanup() {
   # environment, so scan after both deletion attempts. `/proc/PID/comm` holds
   # `podman pause`; cmdline contains only `podman`. Read races are silent.
   perf_kill_fixture_pauses
+}
+
+PERF_COLLECTORS=()
+perf_register_collector() {
+  PERF_COLLECTORS+=("$1")
 }
 
 # Kill only pause processes whose environment belongs to this fixture. The

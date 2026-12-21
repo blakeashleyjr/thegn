@@ -14,6 +14,9 @@ copy that pane's visible screen. The selection highlight SHALL clear after the
 copy action, and any other keypress SHALL continue to clear it before the key
 action runs, except `n`/`N` during an active search walk, which SHALL move the
 highlight to the next or previous search hit.
+An oversized copy request SHALL supersede pending and in-flight native
+clipboard work, and its refusal SHALL remain the reported outcome if older
+work completes afterward.
 
 #### Scenario: Copy a selected range with a key binding
 
@@ -87,15 +90,19 @@ thegn SHALL read the clipboard only within an explicit user paste action —
 never on a timer, at startup, on focus, or from any background watcher — and
 SHALL enforce `[clipboard] max_image_bytes` (default 10 MiB) **before** any
 byte is written locally or leaves the machine, refusing over-limit images
-with a status message stating the size and the cap. Image content MUST never
+with a status message stating the cap (and the size when the whole image was
+read). The clipboard read itself SHALL be bounded: it stops and kills the
+reader tool once the output exceeds the cap, and gives up on a reader that
+does not finish within a fixed time budget. Image content MUST never
 be logged or traced (byte counts and outcomes only), and `[clipboard]
 image_paste = false` SHALL disable the feature entirely.
 
 #### Scenario: Over-limit image is refused before transfer
 
 - **WHEN** the clipboard image exceeds `max_image_bytes` at paste time
-- **THEN** no file is created, nothing is streamed to any host, and the
-  status line reports the image size and the configured cap
+- **THEN** no file is created, nothing is streamed to any host, the reader
+  tool is stopped without buffering the whole image, and the status line
+  reports the configured cap
 
 #### Scenario: No paste action, no clipboard read
 
@@ -111,7 +118,20 @@ directory and remotely under `[clipboard] remote_dir` (default
 drop directory. On each image paste, files in the target drop directory older
 than `[clipboard] keep_hours` SHALL be swept (delete confined to the drop
 directory), with no background timer or reaper thread — the 0%-idle contract
-is untouched.
+is untouched. The remote drop script SHALL resolve the drop directory to an
+absolute physical path before printing the dropped file's path, preserving the
+same path traversal used by `mkdir` and `chmod`. Relative `remote_dir` values
+are based at the remote command's working directory, which is the target
+worktree for ssh and provider worktrees. If the remote drop directory cannot be made
+owner-only, the paste SHALL fail before writing image bytes or reporting a path.
+The receiving side MUST verify that the written file contains the full expected
+byte count before returning its path. Sweep failures are best-effort.
+
+#### Scenario: A relative remote_dir pastes an absolute path
+
+- **WHEN** `[clipboard] remote_dir` is `paste` and an image is dropped remotely
+- **THEN** the pasted path is the absolute path of `paste` under the remote
+  worktree directory
 
 #### Scenario: Stale drops are swept on the next paste
 
@@ -119,6 +139,20 @@ is untouched.
   than `keep_hours`
 - **THEN** those files are deleted as part of the same operation, and no
   path outside the drop directory is touched
+
+#### Scenario: A remote drop directory cannot be made owner-only
+
+- **WHEN** a remote paste cannot create or restrict its drop directory to mode
+  0700
+- **THEN** the action reports an error before writing image bytes or returning
+  a path to paste
+
+#### Scenario: Remote drop setup or delivery is incomplete
+
+- **WHEN** the remote drop directory cannot be restricted to mode 0700 or the
+  received image is shorter than the transmitted payload
+- **THEN** no image path is returned or pasted, and the operation reports a
+  failure
 
 ### Requirement: Copied text is not persisted by default
 

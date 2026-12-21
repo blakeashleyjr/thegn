@@ -8,7 +8,7 @@
 use serde::{Deserialize, Serialize};
 
 /// Addresses one worktree's snapshot lineage in the store:
-/// `<repo>/<worktree>/<env>` after sanitization.
+/// Versioned authority for a controller, repository, worktree, and environment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SnapshotKey {
     pub repo_slug: String,
@@ -22,7 +22,7 @@ impl SnapshotKey {
     /// so the result is safe as both a filesystem path and an S3 key.
     pub fn prefix(&self) -> String {
         format!(
-            "{}/{}/{}",
+            "v2/{}/{}/{}",
             encode_segment(&self.repo_slug),
             encode_segment(&self.worktree_slug),
             encode_segment(&self.env)
@@ -151,6 +151,14 @@ impl SnapshotManifest {
     /// artifact must be present and match exactly. Extra observations are an
     /// error too — the store returned something this manifest never wrote.
     pub fn verify(&self, got: &[(String, u64, String)]) -> Result<(), String> {
+        for (index, (name, _, _)) in got.iter().enumerate() {
+            if got[..index].iter().any(|(seen, _, _)| seen == name) {
+                return Err(format!(
+                    "snapshot {}: duplicate artifact observation {name}",
+                    self.id
+                ));
+            }
+        }
         for a in &self.artifacts {
             let hit = got
                 .iter()
@@ -232,7 +240,7 @@ mod tests {
             worktree_slug: "tg/brisk-fox".into(),
             env: "hetzner:prod".into(),
         };
-        assert_eq!(k.prefix(), "my~20repo/tg~2Fbrisk-fox/hetzner~3Aprod");
+        assert_eq!(k.prefix(), "v2/my~20repo/tg~2Fbrisk-fox/hetzner~3Aprod");
         assert_eq!(encode_segment("~é"), "~7E~C3~A9");
         let colliding = ["my repo", "my-repo", "my/repo"].map(|repo_slug| SnapshotKey {
             repo_slug: repo_slug.into(),
@@ -250,7 +258,7 @@ mod tests {
             env: "ok".into(),
         };
         let encoded = evil.prefix();
-        assert_eq!(encoded, "~2E~2E/~/ok");
+        assert_eq!(encoded, "v2/~2E~2E/~/ok");
         for segment in encoded.split('/') {
             assert!(!segment.is_empty());
             assert!(!segment.contains(['/', '\\']));
@@ -272,13 +280,13 @@ mod tests {
             ..evil.clone()
         };
         assert_ne!(empty.prefix(), dots.prefix());
-        assert_eq!(k.legacy().prefix(), "my-repo/tg-brisk-fox/hetzner-prod");
+        assert_ne!(k.legacy().prefix(), k.prefix());
         let legacy_empty = SnapshotKey {
             repo_slug: "".into(),
             worktree_slug: "..".into(),
             env: "ok".into(),
         };
-        assert_eq!(legacy_empty.legacy().prefix(), "_/_/ok");
+        assert_ne!(legacy_empty.legacy().prefix(), legacy_empty.prefix());
     }
 
     #[test]
@@ -356,6 +364,25 @@ mod tests {
         let mut extra = ok.clone();
         extra.push(("patch".to_string(), 1, "d".repeat(64)));
         assert!(man.verify(&extra).is_err());
+    }
+
+    #[test]
+    fn verify_rejects_duplicate_observations() {
+        let man = SnapshotManifest::new(
+            Some("abc"),
+            "main",
+            1,
+            vec![ArtifactMeta {
+                name: "bundle".into(),
+                bytes: 10,
+                sha256: "a".repeat(64),
+            }],
+        );
+        let duplicate = vec![
+            ("bundle".to_string(), 10, "a".repeat(64)),
+            ("bundle".to_string(), 99, "b".repeat(64)),
+        ];
+        assert!(man.verify(&duplicate).is_err());
     }
 
     #[test]

@@ -1,0 +1,22 @@
+# ControlErrorCode append-only contract: variant, wire id, HTTP status.
+# Removed/renamed entries are forbidden; update only for an accepted API change.
+NotFound	not_found	404
+NoScope	no_scope	403
+Conflict	conflict	409
+Unimplemented	unimplemented	501
+Internal	internal	500
+Unauthorized	unauthorized	401
+BadRequest	bad_request	400
+FailedPrecondition	failed_precondition	412
+ResourceExhausted	resource_exhausted	413
+Unavailable	unavailable	503
+PendingApproval	pending_approval	401
+ActionLocal	action_local	501
+ActionHostOnly	action_host_only	501
+ActionCatalogMissing	action_catalog_missing	501
+ForbiddenTopic	forbidden_topic	403
+InProgress	in_progress	409
+RateLimited	rate_limited	429
+OutcomeUnknown	outcome_unknown	503
+Gone	gone	410
+AlreadyApplied	already_applied	409

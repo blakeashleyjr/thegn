@@ -11,9 +11,13 @@ an unavailable tracker must never make a source-tree gate unavailable.
 
 ## Choosing Linear or OpenSpec
 
-Use Linear for requests, assignment, sequencing, acceptance criteria and closure. A tracking epic can point to child issues that own the behavior. For documentation, investigation, or a fix that restores an existing requirement, link the evidence and existing contract. A reviewed active inventory entry can carry a `no_spec_rationale` when it has no owning change. Check for an existing change before opening one.
+Use Linear for requests, assignment, sequencing, acceptance criteria and closure. A tracking epic can point to child issues that own the behavior. For documentation, investigation, or a fix that restores an existing requirement, link the evidence and existing contract. Regression reports should cite the governing [checkout-scope requirement](../openspec/specs/forge/spec.md#requirement-current-branch-pr-lookup-has-explicit-checkout-scope) and [exact diff-anchor requirement](../openspec/specs/panel/spec.md#requirement-full-in-app-pr-workflow-view) when applicable. A reviewed active inventory entry can carry a `no_spec_rationale` when it has no owning change. Check for an existing change before opening one.
 
 Use OpenSpec when the accepted behavior itself changes, including developer-workflow behavior such as which SDK a platform-specific development shell provides. Keep its requirements, platform scenarios and delta with the implementation so a reviewer can compare two commits offline and the strict validator can catch drift. Put a link to the change in Linear. Keep priority, assignee, backlog commentary and sprint status there. The checked-in lifecycle describes delivery of the change, which can differ from the state of a multi-change issue.
+
+Provider implementations that consume a shared worker contract keep their
+HTTP and reconnect behavior in the owning change tasks and link the provider
+issue in both delivery ledgers; THE-2851 is the Managed Agents client contract.
 
 **Evaluation on 2026-11-18.** The offline validator passed for 66 reviewed active issues. Ten had explicit reasons for having no spec. THE-41 is a tracking epic whose children own the contracts. THE-21 links to the typed-event automation change and its checked and outstanding tasks. These are examples of two different units of work. A Linear-only workflow would need a replacement for versioned behavior, offline validation, and branch-by-branch review. Making OpenSpec own the backlog would duplicate the team's existing triage and lose the issue relationships people use. Keep the split and use `just agent-context <issue>` to navigate it. This evaluation used the checked-in inventory and the prior private linear-reconciliation record (2026-09-08).
 

@@ -453,7 +453,8 @@ fn read_only_policy_does_not_block_event_fetches() {
 
 #[test]
 fn router_policy_blocks_command_plugin_before_provider_invocation() {
-    let marker = Tmp::new("policy-plugin").0.join("invoked");
+    let marker_dir = tempfile::tempdir().unwrap();
+    let marker = marker_dir.path().join("invoked");
     let cfg = CalendarConfig {
         accounts: vec![CalendarAccount {
             name: "plugin".into(),
@@ -462,7 +463,10 @@ fn router_policy_blocks_command_plugin_before_provider_invocation() {
             command: vec![
                 "sh".into(),
                 "-c".into(),
-                format!("touch {}", marker.display()),
+                // Positional, not interpolated, so paths with spaces work.
+                "touch \"$1\"".into(),
+                "sh".into(),
+                marker.display().to_string(),
             ],
             ..Default::default()
         }],
@@ -494,6 +498,20 @@ fn router_policy_blocks_command_plugin_before_provider_invocation() {
         !marker.exists(),
         "the plugin must not run before policy denial"
     );
+    #[cfg(unix)]
+    {
+        // Read-only accounts may still fetch, and a fetch runs the plugin.
+        let (from, to) = window();
+        let fetched = block_on(read_only_router.list_events(from, to, &BTreeMap::new()));
+        assert!(
+            marker.exists(),
+            "the probe must be able to observe a plugin run: {:?}",
+            fetched
+                .iter()
+                .map(|r| r.result.as_ref().err())
+                .collect::<Vec<_>>()
+        );
+    }
 
     let mut writable_cfg = cfg.clone();
     writable_cfg.accounts[0].read_only = false;
@@ -1124,6 +1142,35 @@ async fn caldav_delta_without_sync_token_falls_back_to_one_full_fetch() {
     assert_eq!(requests.len(), 2);
     assert!(requests[0].1.contains("old-token"));
     assert!(!requests[1].1.contains("old-token"));
+    drop(requests);
+    server.abort();
+}
+
+#[tokio::test]
+async fn caldav_cursor_from_old_collection_matcher_forces_full_query() {
+    let snapshot = "<multistatus xmlns=\"DAV:\"><sync-token>fresh-token</sync-token></multistatus>"
+        .to_string();
+    let (address, requests, server) =
+        serve_caldav_delta_then_snapshot(snapshot.clone(), snapshot).await;
+    let account = CalendarAccount {
+        url: format!("http://{address}/cal/"),
+        allow_private_network: true,
+        calendar_ids: vec!["work".into()],
+        ..account("dav", CalendarProviderKind::CalDav)
+    };
+    let backend = caldav::CalDavBackend::new(&account, adm());
+    let current_cursor = caldav::scope_token(&["work".into()], "UTC", "old-token");
+    let old_cursor = current_cursor.replacen("tgf3:", "tgf2:", 1);
+
+    backend
+        .list_events(window().0, window().1, &old_cursor)
+        .await
+        .unwrap();
+
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].1.contains("<c:calendar-query"));
+    assert!(!requests[0].1.contains("old-token"));
     drop(requests);
     server.abort();
 }
@@ -2453,6 +2500,44 @@ async fn pass_deadline_abandons_a_hung_account_and_still_applies_its_fast_siblin
 }
 
 #[tokio::test(start_paused = true)]
+async fn pass_deadline_reports_the_hung_duplicate_name_account_not_its_finished_twin() {
+    // Names are validated unique only by `thegn config validate`; the runtime
+    // still builds duplicates. The finished account must clear its own pending
+    // entry, not the first entry that shares its name.
+    let active = std::sync::Arc::new(ActiveFetches::default());
+    let router = timed_router(vec![
+        (
+            "x".into(),
+            FetchClass::Network,
+            "hung-provider",
+            std::time::Duration::from_secs(100_000),
+            false,
+            active.clone(),
+        ),
+        (
+            "x".into(),
+            FetchClass::Command,
+            "fast-provider",
+            std::time::Duration::ZERO,
+            false,
+            active,
+        ),
+    ]);
+    let mut got = Vec::new();
+    router
+        .list_events_each_while_bounded(
+            calendar_window(),
+            &BTreeMap::new(),
+            || true,
+            std::time::Duration::from_secs(30),
+            |result| got.push((result.provider, result.result.is_ok())),
+        )
+        .await;
+
+    assert_eq!(got, vec![("fast-provider", true), ("hung-provider", false)]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn pass_deadline_leaves_queued_accounts_unstarted() {
     let active = std::sync::Arc::new(ActiveFetches::default());
     let router = timed_router(
@@ -2942,8 +3027,12 @@ async fn dropping_a_mixed_class_pass_kills_command_children_and_siblings() {
         heartbeat = wait_for_marker(&marker) => heartbeat,
     };
     assert_eq!(probe.started.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(probe.dropped.load(std::sync::atomic::Ordering::SeqCst), 0);
 
     drop(pass);
+    // Dropping the pass must cancel the network and local siblings too, not
+    // only the command child.
+    assert_eq!(probe.dropped.load(std::sync::atomic::Ordering::SeqCst), 2);
     // Let the runner observe cancellation and kill the process group.
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     let settled = std::fs::read_to_string(&marker).unwrap();
@@ -3341,18 +3430,37 @@ fn an_ics_url_account_with_no_url_is_not_configured() {
     assert_eq!(b.caps(), CalendarCaps::default());
 }
 
-#[test]
-fn webcal_urls_are_fetched_over_https() {
+#[tokio::test]
+async fn webcal_urls_are_fetched_over_https() {
+    use tokio::io::AsyncReadExt;
     // `webcal://` only tells the OS to hand the link to a calendar app; over the
-    // wire it is an ordinary GET.
+    // wire it is an ordinary GET — over TLS, never plaintext HTTP.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        // Dropping the socket after the first byte fails the client handshake.
+        socket.read_u8().await.unwrap()
+    };
     let b = ics_url::IcsUrlBackend::new(
         &CalendarAccount {
-            url: "webcal://example.com/c.ics".into(),
+            url: format!("webcal://{address}/c.ics"),
+            allow_private_network: true,
             ..account("u", CalendarProviderKind::IcsUrl)
         },
         adm(),
     );
     assert_eq!(b.provider_id(), "ics_url");
+    let (from, to) = window();
+    let fetch = b.list_events(from, to, "");
+    let (first_byte, result) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        tokio::join!(server, fetch)
+    })
+    .await
+    .expect("webcal fetch and server exchange must finish promptly");
+    // 0x16 is a TLS handshake record; a plaintext request would start "GET".
+    assert_eq!(first_byte, 0x16, "webcal must be fetched over TLS");
+    assert!(result.is_err(), "a failed handshake is not a page");
 }
 
 // --- admission budget --------------------------------------------------------
@@ -4986,6 +5094,44 @@ END:VCALENDAR";
     let mut combined = diagnostics;
     combined.absorb(diagnostics);
     assert_eq!(combined.rejected.mixed_shape, 2);
+}
+
+#[test]
+fn page_diagnostics_keep_quarantine_count_at_the_diagnostic_cap() {
+    let mut input = String::from("BEGIN:VCALENDAR\n");
+    for index in 0..31 {
+        writeln!(input, "malformed-{index}").unwrap();
+    }
+    input.push_str(
+        "BEGIN:VEVENT\n\
+UID:mixed\n\
+DTSTART;VALUE=DATE:20261012\n\
+DTEND:20261012T100000Z\n\
+END:VEVENT\n\
+END:VCALENDAR",
+    );
+    let mut meter = thegn_core::calendar::AdmissionMeter::isolated(
+        thegn_core::calendar::AdmissionBudget::default(),
+    );
+    let mut events = Vec::new();
+    let mut report = thegn_core::calendar::ics::IcsReport::default();
+    thegn_core::calendar::ics::parse_ics_window_reported(
+        &input,
+        "UTC",
+        None,
+        &mut meter,
+        &mut events,
+        || Ok(()),
+        &mut report,
+    )
+    .unwrap();
+
+    let diagnostics = PageDiagnostics::from_report(&report);
+    assert_eq!(diagnostics.quarantined_events, 1);
+    assert_eq!(diagnostics.rejected.mixed_shape, 0);
+    assert_eq!(diagnostics.other, 31);
+    assert_eq!(diagnostics.overflow, 0);
+    assert_eq!(diagnostics.total(), 32);
 }
 
 #[test]

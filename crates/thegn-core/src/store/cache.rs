@@ -45,12 +45,20 @@ pub trait CacheStore {
     /// Replace the CI run-history cache for a worktree.
     fn put_ci_cache(&self, worktree: &str, branch: &str, json: &str) -> Result<()>;
 
-    /// One bounded, redacted cached CI job log.
+    /// The highest-attempt bounded, redacted cached CI job log for compatibility readers.
     fn get_ci_log(
         &self,
         worktree: &str,
         run_id: &str,
         job_id: &str,
+    ) -> Result<Option<crate::ci_log::CiLogEntry>>;
+    /// Read a log for one exact provider run attempt (`None` denotes an unknown attempt).
+    fn get_ci_log_for_attempt(
+        &self,
+        worktree: &str,
+        run_id: &str,
+        job_id: &str,
+        attempt: Option<u64>,
     ) -> Result<Option<crate::ci_log::CiLogEntry>>;
     /// All cached CI logs for a worktree, newest fetched entries first.
     fn list_ci_logs(&self, worktree: &str) -> Result<Vec<crate::ci_log::CiLogEntry>>;
@@ -58,6 +66,16 @@ pub trait CacheStore {
     fn put_ci_log(&self, entry: &crate::ci_log::CiLogEntry) -> Result<()>;
     /// Retain only logs belonging to the supplied newest terminal run ids.
     fn retain_ci_logs(&self, worktree: &str, run_ids: &[String]) -> Result<usize>;
+    /// Persist a provider-verified failed job name independently of evictable logs.
+    fn record_ci_run_failed_job(
+        &self,
+        worktree: &str,
+        run_id: &str,
+        job_id: &str,
+        job_name: &str,
+    ) -> Result<()>;
+    /// Names of verified failed jobs previously observed for this run.
+    fn list_ci_run_failed_jobs(&self, worktree: &str, run_id: &str) -> Result<Vec<String>>;
     /// Atomically claim an autofix candidate; false means another refresh won.
     fn claim_ci_autofix(&self, candidate: &crate::ci_log::CiLogCandidate) -> Result<bool>;
 
@@ -91,6 +109,12 @@ pub trait CacheStore {
     /// (one per `(provider, account)`; the account is not surfaced since callers
     /// only concatenate for display).
     fn get_all_issue_cache(&self, repo_root: &str) -> Result<Vec<(String, String)>>;
+    /// All cached provider payloads for a repo, retaining their provider and
+    /// account keys for callers that apply account-specific visibility rules.
+    fn get_all_issue_cache_with_accounts(
+        &self,
+        repo_root: &str,
+    ) -> Result<Vec<(String, String, String)>>;
     /// Replace the issue-tracker cache for `(repo, provider, account)`.
     fn put_issue_cache(
         &self,

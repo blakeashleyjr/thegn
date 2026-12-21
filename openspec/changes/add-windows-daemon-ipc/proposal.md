@@ -14,9 +14,12 @@ Mechanics:
 - **`IpcEndpoint`**: classifies a stored/configured "socket path" — a
   `\\.\pipe\…` string is used as-is; any other path is a unix socket on unix
   and is _derived into_ a pipe name on Windows
-  (`\\.\pipe\thegn-<hex(sha256(path))[..16]>`). Derivation + classification
-  are pure and unit-tested on Linux, so per-state-dir daemon isolation (the
-  "tests run inside a live thegn" gotcha) carries over unchanged.
+  (`\\.\pipe\thegn-v2-<hex(sha256("thegn/daemon-pipe/v2\0" || identity))[..32]>`).
+  The identity folds supported Windows path aliases; non-UTF-8 paths use
+  their raw encoded bytes. New daemons retain a differing pre-normalization
+  v2 pipe name as an upgrade lock. Derivation + classification are pure and
+  unit-tested on Linux, so per-state-dir daemon isolation (the "tests run
+  inside a live thegn" gotcha) carries over unchanged.
 - **`IpcListener::bind_exclusive`** — the endpoint IS the lock, preserving the
   daemon's exact bind-race semantics: unix keeps connect-probe + stale-file
   unlink + `AddrInUse` ⇒ `AlreadyRunning`; Windows uses

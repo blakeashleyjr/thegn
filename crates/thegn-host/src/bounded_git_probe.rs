@@ -31,6 +31,9 @@ impl CaptureLane {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ProbeErrorKind {
     Timeout,
+    /// The child's output exceeded the capture's byte bound.
+    OutputLimit,
+    Capacity,
     Other,
 }
 
@@ -86,14 +89,27 @@ pub(crate) fn capture_capability(
     timeout: std::time::Duration,
     byte_limit: usize,
 ) -> Result<std::process::Output, ProbeError> {
-    if timeout > std::time::Duration::from_secs(5) || byte_limit > 16 * 1024 {
+    capture_capability_with_input(command, None, timeout, byte_limit)
+}
+
+pub(crate) fn capture_capability_with_input(
+    command: std::process::Command,
+    input: Option<String>,
+    timeout: std::time::Duration,
+    byte_limit: usize,
+) -> Result<std::process::Output, ProbeError> {
+    if timeout > std::time::Duration::from_secs(5) || byte_limit > 1024 * 1024 {
         return Err(probe_error(
             "capability capture exceeds its fixed safety policy",
         ));
     }
+    // Parallel test threads share the one process-wide slot; wait for it
+    // instead of failing with "capacity held" (see the lock's docs).
+    #[cfg(test)]
+    let _lane = capability_lane_test_lock();
     capture_output_with(
         command,
-        None,
+        input,
         timeout,
         byte_limit,
         &CAPABILITY_IN_FLIGHT,
@@ -117,7 +133,7 @@ fn budget_for(
 ) -> Result<Arc<GitBudget>, ProbeError> {
     let slots = match lane {
         CaptureLane::Git => 2,
-        CaptureLane::Capability => 1,
+        CaptureLane::Capability => 8,
     };
     counter
         .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
@@ -125,14 +141,18 @@ fn budget_for(
         })
         .map(|_| Arc::new(GitBudget(counter)))
         .map_err(|_| {
-            probe_error(match lane {
+            let message = match lane {
                 CaptureLane::Git => {
                     "cleanup Git capacity held by unfinished child/pipe; retry later"
                 }
                 CaptureLane::Capability => {
                     "capability capacity held by unfinished child/pipe; retry later"
                 }
-            })
+            };
+            ProbeError {
+                message: message.to_string(),
+                kind: ProbeErrorKind::Capacity,
+            }
         })
 }
 
@@ -235,9 +255,10 @@ fn map_capture(
             )));
         }
         End::OutputLimit(_) => {
-            return Err(probe_error(format!(
-                "{prefix} probe output exceeded the safety bound"
-            )));
+            return Err(ProbeError {
+                message: format!("{prefix} probe output exceeded the safety bound"),
+                kind: ProbeErrorKind::OutputLimit,
+            });
         }
         End::Cancelled => return Err(probe_error(format!("{prefix} wait failed: cancelled"))),
         End::Supervise(error) => return Err(probe_error(format!("{prefix} wait failed: {error}"))),
@@ -268,6 +289,59 @@ fn map_capture(
         stdout: run.stdout.bytes,
         stderr: run.stderr.bytes,
     })
+}
+
+/// Test-only serialization of the one-slot capability lane.
+///
+/// `capture_capability` refuses rather than queues when its single slot is
+/// taken, so tests in one `cargo test` binary that run a capability probe in
+/// parallel (devcontainer startup fixtures' `--version` probe on their owner
+/// threads, the probe cache, the capture tests) failed spuriously with
+/// "capability capacity held". nextest's process-per-test isolation hides
+/// this; plain `cargo test` threads do not. `capture_capability` takes it for
+/// each capture in test builds; a test that times a capture takes it first so
+/// the wait is not counted. Reentrant per thread so those two nest.
+#[cfg(test)]
+pub(crate) fn capability_lane_test_lock() -> CapabilityLaneTestLock {
+    let me = std::thread::current().id();
+    let (lock, changed) = &CAPABILITY_LANE_TEST_LOCK;
+    let mut owner = lock.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        match &mut *owner {
+            None => {
+                *owner = Some((me, 1));
+                break;
+            }
+            Some((holder, depth)) if *holder == me => {
+                *depth += 1;
+                break;
+            }
+            Some(_) => owner = changed.wait(owner).unwrap_or_else(|e| e.into_inner()),
+        }
+    }
+    CapabilityLaneTestLock(())
+}
+#[cfg(test)]
+static CAPABILITY_LANE_TEST_LOCK: (
+    std::sync::Mutex<Option<(std::thread::ThreadId, usize)>>,
+    std::sync::Condvar,
+) = (std::sync::Mutex::new(None), std::sync::Condvar::new());
+#[cfg(test)]
+#[must_use = "the capability lane is released when this token drops"]
+pub(crate) struct CapabilityLaneTestLock(());
+#[cfg(test)]
+impl Drop for CapabilityLaneTestLock {
+    fn drop(&mut self) {
+        let (lock, changed) = &CAPABILITY_LANE_TEST_LOCK;
+        let mut owner = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, depth)) = &mut *owner {
+            *depth -= 1;
+            if *depth == 0 {
+                *owner = None;
+                changed.notify_all();
+            }
+        }
+    }
 }
 
 #[cfg(test)]

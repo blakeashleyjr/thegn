@@ -1,5 +1,5 @@
 //! Client side of the pane daemon: discovery / lazy spawn, and the
-//! [`ExecSource`] adapter that lets a compositor pane be daemon-backed through
+//! `ExecSource` adapter that lets a compositor pane be daemon-backed through
 //! the exact machinery provider panes already use (`PaneIo::Stream` +
 //! `relay_exec`'s reconnect ladder).
 
@@ -24,6 +24,9 @@ use thegn_svc::provider::{ExecControl, ExecFrame, ExecSession, ExecSpec};
 use crate::pane_source::ExecSource;
 
 const SCOPE_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Bound best-effort orphan cleanup after an attach fails. A pane must report
+/// the attach error promptly even if the daemon accepts DELETE and then stalls.
+const ORPHAN_CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
 /// One scope-probe budget shared by every startup candidate.
 const CONNECT_DAEMON_TOTAL_DEADLINE: Duration = SCOPE_PROBE_TIMEOUT;
 /// The spawn wait is bounded by the 3 s already promised by its timeout error.
@@ -47,8 +50,14 @@ fn is_legacy_unix_addr(addr: &ControlAddr, legacy: &std::path::Path) -> bool {
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum ScopeCheck {
-    Match,
-    Mismatch(String),
+    Match {
+        scope: String,
+        channel: Option<String>,
+    },
+    Mismatch {
+        scope: String,
+        channel: Option<String>,
+    },
     Unknown,
     NotOurs,
     TimedOut,
@@ -123,10 +132,26 @@ fn classify_scope_reply(reply: Result<Value>, expected: &[String]) -> ScopeCheck
     let Some(scope) = value.get("scope").and_then(Value::as_str) else {
         return ScopeCheck::NotOurs;
     };
+    let channel = match value.get("channel") {
+        None => None,
+        Some(Value::String(channel)) => {
+            let Some(channel) = thegn_core::channel::Channel::parse(channel) else {
+                return ScopeCheck::NotOurs;
+            };
+            Some(channel.as_str().to_owned())
+        }
+        Some(_) => return ScopeCheck::NotOurs,
+    };
     if expected.iter().any(|candidate| candidate == scope) {
-        ScopeCheck::Match
+        ScopeCheck::Match {
+            scope: scope.to_owned(),
+            channel,
+        }
     } else {
-        ScopeCheck::Mismatch(scope.to_owned())
+        ScopeCheck::Mismatch {
+            scope: scope.to_owned(),
+            channel,
+        }
     }
 }
 
@@ -147,18 +172,32 @@ pub(super) async fn check_daemon_scope(client: &ControlClient, expected: &[Strin
     check
 }
 
-/// The release channel a `/daemon/scope` reply reports: its string `channel`
-/// field, else `None` (a daemon that predates the field, or a malformed reply).
+/// Parse the optional validated channel from a `/daemon/scope` reply. A missing
+/// or malformed field returns `None`; the scope classifier rejects malformed
+/// replies before a CLI connection can treat them as legacy.
 fn channel_from_scope_reply(value: &Value) -> Option<String> {
     value
         .get("channel")
         .and_then(Value::as_str)
-        .map(str::to_owned)
+        .and_then(thegn_core::channel::Channel::parse)
+        .map(|channel| channel.as_str().to_owned())
 }
 
-/// Ask a running daemon which release channel it runs on. `None` covers a
-/// legacy daemon without the field or the route, a timeout and any error; it
-/// never spawns anything (callers pass a client they already found).
+fn verify_daemon_channel(actual: Option<&str>, expected: &str) -> Result<()> {
+    if let Some(actual) = actual.filter(|actual| *actual != expected) {
+        return Err(crate::public_refusal(format!(
+            "this thegn CLI uses the {expected} channel but reached a {actual} channel daemon; use the matching thegn instance or socket, or restart the daemon with THEGN_CHANNEL={expected}"
+        )));
+    }
+    Ok(())
+}
+
+fn scope_instance(scope: &str, channel: Option<&str>) -> Value {
+    serde_json::json!({ "state_scope": scope, "channel": channel })
+}
+
+/// Ask a running daemon which release channel it runs on. This diagnostic
+/// probe deliberately keeps failures indistinguishable from legacy responses.
 pub(crate) async fn daemon_channel(client: &ControlClient) -> Option<String> {
     let reply = tokio::time::timeout(
         SCOPE_PROBE_TIMEOUT,
@@ -381,8 +420,8 @@ pub(crate) async fn probe_stop_target(client: &ControlClient, scopes: &[String])
         };
     }
     match check_daemon_scope(client, scopes).await {
-        ScopeCheck::Match | ScopeCheck::Unknown => StopProbe::Ours,
-        ScopeCheck::Mismatch(actual) => StopProbe::Foreign(actual),
+        ScopeCheck::Match { .. } | ScopeCheck::Unknown => StopProbe::Ours,
+        ScopeCheck::Mismatch { scope, .. } => StopProbe::Foreign(scope),
         ScopeCheck::NotOurs => StopProbe::NotRunning,
         ScopeCheck::TimedOut => StopProbe::Unverified("scope probe timed out".into()),
     }
@@ -494,7 +533,63 @@ fn no_daemon_error() -> anyhow::Error {
 
 /// Verify that a CLI client reached a daemon for one of this process's state
 /// scopes. Unknown scope endpoints are accepted for pre-upgrade daemons.
+pub(crate) async fn verify_local_daemon_with_identity(
+    client: ControlClient,
+    scopes: &[String],
+) -> Result<(ControlClient, Option<Value>)> {
+    if client.health().await.is_err() {
+        return Err(no_daemon_error());
+    }
+    match check_daemon_scope(&client, scopes).await {
+        ScopeCheck::Match { scope, channel } => {
+            let expected = crate::channel_state::current().as_str();
+            verify_daemon_channel(channel.as_deref(), expected)?;
+            let identity = Some(scope_instance(&scope, channel.as_deref()));
+            Ok((client, identity))
+        }
+        ScopeCheck::Unknown => Ok((client, None)),
+        ScopeCheck::Mismatch { scope, channel } => {
+            if let Some(actual) = channel.as_deref() {
+                let expected = crate::channel_state::current().as_str();
+                verify_daemon_channel(Some(actual), expected)?;
+            }
+            Err(scope_mismatch_error(&client_socket_label(&client), &scope))
+        }
+        ScopeCheck::NotOurs => Err(no_daemon_error()),
+        ScopeCheck::TimedOut => Err(anyhow!(
+            "pane daemon scope probe timed out; endpoint remains unverified"
+        )),
+    }
+}
+
+/// Verify that an already reached daemon belongs to one of the expected
+/// state scopes. Unknown scope endpoints remain valid for pre-upgrade daemons.
+pub(crate) async fn verify_daemon_scope(client: &ControlClient, scopes: &[String]) -> Result<()> {
+    match check_daemon_scope(client, scopes).await {
+        ScopeCheck::Match { .. } | ScopeCheck::Unknown => Ok(()),
+        ScopeCheck::Mismatch { scope, .. } => {
+            Err(scope_mismatch_error(&client_socket_label(client), &scope))
+        }
+        ScopeCheck::NotOurs => Err(no_daemon_error()),
+        ScopeCheck::TimedOut => Err(anyhow!(
+            "pane daemon scope probe timed out; endpoint remains unverified"
+        )),
+    }
+}
+
 pub(crate) async fn verify_local_daemon(
+    client: ControlClient,
+    scopes: &[String],
+) -> Result<ControlClient> {
+    verify_local_daemon_with_identity(client, scopes)
+        .await
+        .map(|(client, _)| client)
+}
+
+/// Verify a daemon roster belongs to this state scope. Unlike ordinary CLI
+/// routing, unknown/legacy scope replies are not strong enough to prove that
+/// an absent session is gone.
+pub(crate) async fn verify_local_daemon_for_roster(
     client: ControlClient,
     scopes: &[String],
 ) -> Result<ControlClient> {
@@ -502,14 +597,11 @@ pub(crate) async fn verify_local_daemon(
         return Err(no_daemon_error());
     }
     match check_daemon_scope(&client, scopes).await {
-        ScopeCheck::Match | ScopeCheck::Unknown => Ok(client),
-        ScopeCheck::Mismatch(actual) => {
-            Err(scope_mismatch_error(&client_socket_label(&client), &actual))
+        ScopeCheck::Match { .. } => Ok(client),
+        ScopeCheck::Mismatch { scope, .. } => {
+            Err(scope_mismatch_error(&client_socket_label(&client), &scope))
         }
-        ScopeCheck::NotOurs => Err(no_daemon_error()),
-        ScopeCheck::TimedOut => Err(anyhow!(
-            "pane daemon scope probe timed out; endpoint remains unverified"
-        )),
+        ScopeCheck::Unknown | ScopeCheck::NotOurs | ScopeCheck::TimedOut => Err(no_daemon_error()),
     }
 }
 
@@ -525,6 +617,35 @@ pub(crate) async fn connect_daemon(dcfg: &DaemonConfig) -> Option<ControlClient>
         return Some(client);
     }
     None
+}
+
+/// Find a verified daemon for operator revocation. A database fallback is
+/// safe only when every configured and discovered endpoint was conclusively
+/// absent; any live foreign endpoint or incomplete probe is an error.
+pub(crate) async fn connect_daemon_for_pairing_revoke(
+    dcfg: &DaemonConfig,
+) -> Result<Option<ControlClient>> {
+    let scan = startup_scan(dcfg).await;
+    report_startup_scan(&scan);
+    if let Some(client) = scan.found {
+        start_error_state_bridge(&client);
+        return Ok(Some(client));
+    }
+    ensure_confirmed_daemon_absence(&scan)?;
+    Ok(None)
+}
+
+fn ensure_confirmed_daemon_absence(scan: &CandidateScan) -> Result<()> {
+    if scan.discovery == DiscoveryStatus::Incomplete
+        || !scan.unassessed.is_empty()
+        || !scan.unverified.is_empty()
+        || !scan.foreign.is_empty()
+    {
+        anyhow::bail!(
+            "pane daemon presence could not be ruled out; refusing offline pairing revocation"
+        );
+    }
+    Ok(())
 }
 
 fn report_startup_scan(scan: &CandidateScan) {
@@ -601,6 +722,11 @@ pub(crate) async fn ensure_daemon(dcfg: &DaemonConfig) -> Result<ControlClient> 
         .context("resolving this executable's path for daemon spawn")?;
     let mut cmd = thegn_core::util::detached(&exe.to_string_lossy());
     cmd.arg("daemon").arg("--socket").arg(&sock);
+    append_config_args(
+        &mut cmd,
+        crate::config_source::path().as_deref(),
+        &crate::config_source::overrides(),
+    );
     // The watch only shortens the wait. On a fresh boot the runtime directory
     // does not exist until the daemon creates it, so a failed watch falls back
     // to polling rather than refusing to start the daemon at all.
@@ -660,6 +786,19 @@ pub(crate) async fn ensure_daemon(dcfg: &DaemonConfig) -> Result<ControlClient> 
                 SPAWN_WAIT_DEADLINE.as_secs()
             ))
         }
+    }
+}
+
+fn append_config_args(
+    cmd: &mut std::process::Command,
+    config_path: Option<&std::path::Path>,
+    overrides: &[String],
+) {
+    if let Some(path) = config_path {
+        cmd.arg("--config").arg(path);
+    }
+    for value in overrides {
+        cmd.arg("--set").arg(value);
     }
 }
 
@@ -777,16 +916,35 @@ fn start_error_state_bridge(client: &ControlClient) {
 }
 
 /// A daemon-backed exec source for one worktree's panes. `sandbox_id` on the
-/// [`ExecSource`] contract maps to the daemon session id; persistence reuses
+/// `ExecSource` contract maps to the daemon session id; persistence reuses
 /// the existing `pane_sessions` capture verbatim with `provider = "daemon"`.
 pub(crate) struct DaemonSource {
     pub client: ControlClient,
     /// Worktree hint recorded on opened sessions (listing/grouping).
     pub worktree: Option<String>,
-    /// Shared with the [`LazyDaemonSource`] that built this (see [`HistoryOnce`]).
+    pub pane_request_id: Option<u64>,
+    pub secret_env_file_path: Option<String>,
+    pub secret_env_file: Option<thegn_core::sandbox::SecretEnvFile>,
+    /// Shared with the `LazyDaemonSource` that built this (see `HistoryOnce`).
     pub attached_once: HistoryOnce,
     /// Shared with the pane's lazy source so gap streaks survive relay reconnects.
     pub gap_tracker: GapTracker,
+    /// The pane's attach client id (see [`pane_client_id`]).
+    pub client_id: String,
+}
+
+/// A fresh attach client id for one pane: `compositor-<pid>-<n>`.
+///
+/// The daemon keys a session's subscribers by client id — an attach replaces
+/// any subscriber with the same id and a detach drops all of them — so two
+/// panes in one compositor attached to the same session (a pane re-materialised
+/// while its predecessor is still closing, or a restored layout) must not share
+/// one, or each evicts the other's stream. The id is stable for the pane's
+/// lifetime, so that pane's own reconnects still replace its stale subscriber.
+pub(crate) fn pane_client_id() -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("compositor-{}-{n}", std::process::id())
 }
 
 /// Whether THIS PANE has already been fed a session's screen.
@@ -803,9 +961,9 @@ pub(crate) struct DaemonSource {
 /// precisely the one that needs it, being a brand-new `PtyPane` with an empty
 /// emulator (a re-materialize after a workspace eviction, or a terminal restored
 /// from its persisted layout). Its screen came up blank, which reads exactly
-/// like the shell having restarted. One cell per pane: [`LazyDaemonSource`] is
+/// like the shell having restarted. One cell per pane: `LazyDaemonSource` is
 /// built per pane in `Panes::spawn_daemon_backed` and hands a clone to each
-/// short-lived [`DaemonSource`] it makes.
+/// short-lived `DaemonSource` it makes.
 pub(crate) type HistoryOnce = std::sync::Arc<std::sync::atomic::AtomicBool>;
 
 const GAP_BACKOFF_BASE: Duration = Duration::from_millis(500);
@@ -915,18 +1073,51 @@ impl DaemonSource {
                 rows: spec.rows,
                 cols: spec.cols,
                 worktree: self.worktree.clone(),
+                pane_request_id: self.pane_request_id,
+                secret_env_file_path: self.secret_env_file_path.clone(),
                 // The compositor composed this argv through
                 // `sandbox::enter_argv`, which already applied the pane CPU
                 // cap. Without this the daemon would wrap it a second time.
                 already_capped: true,
+                // A `thegn` hosted in a daemon session opens its panes as
+                // sessions of their own; name the session it runs in so the
+                // roster can group them and closing it closes them.
+                parent_session: std::env::var("THEGN_SESSION_ID")
+                    .ok()
+                    .filter(|id| !id.is_empty()),
                 ..Default::default()
             })
             .await?;
+        if let Some(owner) = self.secret_env_file.clone() {
+            owner.disarm();
+        }
         // A just-opened session has no history yet; claim the cell so a later
         // reconnect on this pane counts as a re-attach.
-        let session = self
+        let session = match self
             .attach_session(&info.id, spec.cols, spec.rows, true)
-            .await?;
+            .await
+        {
+            Ok(session) => session,
+            Err(error) => {
+                // The pane fails with no session id to resume, so nothing
+                // would ever reattach or reap the shell just opened.
+                match tokio::time::timeout(ORPHAN_CLEANUP_TIMEOUT, self.client.kill(&info.id)).await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(kill_error)) => tracing::warn!(
+                        target: "thegn::daemon",
+                        session = %info.id,
+                        "attach after open failed and the orphaned session could not be killed: {kill_error:#}"
+                    ),
+                    Err(_) => tracing::warn!(
+                        target: "thegn::daemon",
+                        session = %info.id,
+                        "attach after open failed and orphan cleanup exceeded its deadline"
+                    ),
+                }
+                return Err(error);
+            }
+        };
         self.attached_once
             .store(true, std::sync::atomic::Ordering::Relaxed);
         Ok(session)
@@ -939,10 +1130,9 @@ impl DaemonSource {
         rows: u16,
         include_history: bool,
     ) -> Result<ExecSession> {
-        let client_id = format!("compositor-{}", std::process::id());
         let stream = self
             .client
-            .attach_opts(session, &client_id, rows, cols, false, include_history)
+            .attach_opts(session, &self.client_id, rows, cols, false, include_history)
             .await?;
         Ok(adapt(session.to_string(), stream, self.gap_tracker.clone()))
     }
@@ -1017,10 +1207,11 @@ fn exec_exit_code(code: Option<i32>) -> i32 {
 }
 
 /// Bridge an [`AttachStream`] (decoded control-wire frames) to the pane
-/// machinery's [`ExecSession`] shape: snapshot and deltas both become raw
-/// `Stdout` bytes (the snapshot is an ANSI repaint — the emulator applies it
-/// like any output), `SessionExit` becomes `Exit`, and stdin/resize/close map
-/// onto the attach control channel.
+/// machinery's [`ExecSession`] shape: output-bearing snapshots and deltas
+/// become raw `Stdout` bytes (the snapshot is an ANSI repaint — the emulator applies it
+/// like any output), while a sequence-zero snapshot is omitted because the
+/// fresh pane is already blank. `SessionExit` becomes `Exit`, and
+/// stdin/resize/close map onto the attach control channel.
 fn adapt(session_id: String, stream: AttachStream, gaps: GapTracker) -> ExecSession {
     let AttachStream {
         mut frames,
@@ -1037,8 +1228,32 @@ fn adapt(session_id: String, stream: AttachStream, gaps: GapTracker) -> ExecSess
         loop {
             tokio::select! {
                 frame = frames.recv() => match frame {
-                    Some(EventFrame::PaneSnapshot { session, bytes, .. })
-                    | Some(EventFrame::PaneDelta { session, bytes, .. }) => {
+                    Some(EventFrame::PaneSnapshot { session, seq, bytes, .. }) => {
+                        if session != session_id {
+                            return;
+                        }
+                        // A zero-sequence snapshot is only the daemon's ANSI
+                        // clear/home repaint for a session that has emitted no
+                        // PTY bytes. The fresh pane emulator is already blank;
+                        // feeding the repaint would falsely arm output-based
+                        // watchdog evidence. A prompt in the snapshot advances
+                        // the daemon sequence and is forwarded below.
+                        if seq == 0 {
+                            continue;
+                        }
+                        if !forward_frame_while_servicing_control(
+                            &out_tx,
+                            ExecFrame::Stdout(bytes),
+                            &mut budget,
+                            &mut in_rx,
+                            &control,
+                        )
+                        .await
+                        {
+                            return; // pane gone
+                        }
+                    }
+                    Some(EventFrame::PaneDelta { session, bytes, .. }) => {
                         if session != session_id {
                             return;
                         }
@@ -1218,7 +1433,13 @@ pub(crate) struct LazyDaemonSource {
     pub control_addr: Option<ControlAddr>,
     /// Worktree hint recorded on opened sessions (listing/grouping).
     pub worktree: Option<String>,
-    /// This pane's history-tail cell — see [`HistoryOnce`]. One source is built
+    pub pane_request_id: Option<u64>,
+    /// Owning worktree root used to hold cleanup admission through fresh
+    /// session creation, including an attach or reconnect fallback.
+    pub admission_root: Option<std::path::PathBuf>,
+    pub secret_env_file_path: Option<String>,
+    pub secret_env_file: Option<thegn_core::sandbox::SecretEnvFile>,
+    /// This pane's history-tail cell — see `HistoryOnce`. One source is built
     /// per pane, so `Default` (unclaimed) is right for every new pane.
     pub attached_once: HistoryOnce,
     /// Per-pane sequence-gap policy, shared with every short-lived source.
@@ -1227,6 +1448,9 @@ pub(crate) struct LazyDaemonSource {
     /// absence check must not discover/start a different daemon with an empty
     /// roster and mistake that for proof that the original shell disappeared.
     pub last_client: std::sync::Mutex<Option<ControlClient>>,
+    /// This pane's attach client id, from [`pane_client_id`]. One source is
+    /// built per pane, so every pane gets its own subscriber slot.
+    pub client_id: String,
 }
 
 impl LazyDaemonSource {
@@ -1257,6 +1481,9 @@ impl LazyDaemonSource {
         Ok(DaemonSource {
             client,
             worktree: self.worktree.clone(),
+            pane_request_id: self.pane_request_id,
+            secret_env_file_path: self.secret_env_file_path.clone(),
+            secret_env_file: self.secret_env_file.clone(),
             // Cloned, not fresh: `source()` runs per open/attach, so a
             // per-`DaemonSource` cell would read as "first attach" every time
             // and replay the tail on every reconnect.
@@ -1265,6 +1492,7 @@ impl LazyDaemonSource {
                 Duration::from_secs(self.cfg.stream_gap_window_secs),
                 std::sync::Arc::clone(&self.gap_streak),
             ),
+            client_id: self.client_id.clone(),
         })
     }
 
@@ -1278,11 +1506,15 @@ impl LazyDaemonSource {
         Ok(DaemonSource {
             client,
             worktree: self.worktree.clone(),
+            pane_request_id: self.pane_request_id,
+            secret_env_file_path: self.secret_env_file_path.clone(),
+            secret_env_file: self.secret_env_file.clone(),
             attached_once: self.attached_once.clone(),
             gap_tracker: GapTracker::new(
                 Duration::from_secs(self.cfg.stream_gap_window_secs),
                 std::sync::Arc::clone(&self.gap_streak),
             ),
+            client_id: self.client_id.clone(),
         })
     }
 }
@@ -1290,8 +1522,18 @@ impl LazyDaemonSource {
 impl ExecSource for LazyDaemonSource {
     fn open<'a>(&'a self, spec: &'a ExecSpec) -> BoxFuture<'a, Result<ExecSession>> {
         Box::pin(async move {
-            let phase =
-                crate::perf_timing::LaunchPhase::start("pane.daemon_discovery_and_session_open");
+            let _admission =
+                crate::worktree_admission::admit_pane_open(self.admission_root.as_deref())
+                    .map_err(anyhow::Error::msg)?;
+            let phase = self.pane_request_id.map_or_else(
+                || crate::perf_timing::LaunchPhase::start("pane.daemon_discovery_and_session_open"),
+                |value| {
+                    crate::perf_timing::LaunchPhase::start_for(
+                        crate::perf_timing::PaneRequestId::from_value(value),
+                        "pane.daemon_discovery_and_session_open",
+                    )
+                },
+            );
             let result = self.source().await?.open_and_attach(spec).await;
             phase.finish();
             result
@@ -1328,6 +1570,81 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use thegn_core::control_wire::MAX_WIRE_PAYLOAD;
+
+    #[test]
+    fn detached_daemon_receives_host_config_path_and_overrides() {
+        let config = std::path::Path::new("/tmp/host-config.toml");
+        let overrides = vec![
+            "log.file=true".to_owned(),
+            "log.dir=/tmp/host-logs".to_owned(),
+        ];
+        let mut command = std::process::Command::new("thegn");
+        append_config_args(&mut command, Some(config), &overrides);
+        let args: Vec<_> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args.iter().map(String::as_str).collect::<Vec<_>>(),
+            vec![
+                "--config",
+                "/tmp/host-config.toml",
+                "--set",
+                "log.file=true",
+                "--set",
+                "log.dir=/tmp/host-logs",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn scheduled_fresh_daemon_open_refuses_lock_on_an_absent_worktree() {
+        let _state = crate::testenv::IsolatedState::new();
+        let worktree = tempfile::tempdir().unwrap();
+        let root = worktree.path().to_path_buf();
+        let source = std::sync::Arc::new(LazyDaemonSource {
+            cfg: DaemonConfig::default(),
+            control_addr: None,
+            worktree: None,
+            admission_root: Some(root.clone()),
+            pane_request_id: None,
+            secret_env_file_path: None,
+            secret_env_file: None,
+            attached_once: Default::default(),
+            gap_streak: Default::default(),
+            last_client: Default::default(),
+            client_id: pane_client_id(),
+        });
+        let spec = ExecSpec {
+            argv: vec!["/bin/sh".into()],
+            tty: true,
+            cols: 80,
+            rows: 24,
+            env: Vec::new(),
+            cwd: None,
+        };
+        // Match the relay race: the attach has been scheduled, but its
+        // fallback `open` has not run yet. Removal acquires its lock and
+        // unlinks the directory before that async open is polled.
+        let open_source = std::sync::Arc::clone(&source);
+        let open = tokio::spawn(async move { open_source.open(&spec).await });
+        let _destroy = crate::worktree_admission::DestroyLock::try_acquire(&[&root]).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+
+        let error = match open.await.unwrap() {
+            Ok(_) => panic!("destroy lock refuses the scheduled fresh open"),
+            Err(error) => error,
+        };
+
+        assert_eq!(
+            error.to_string(),
+            crate::worktree_admission::REMOVING_MESSAGE
+        );
+        assert!(
+            source.last_client.lock().unwrap().is_none(),
+            "admission is checked before daemon discovery or session creation"
+        );
+    }
 
     fn gap_tracker(window: Duration) -> GapTracker {
         GapTracker::new(window, Default::default())
@@ -1769,22 +2086,43 @@ mod tests {
     }
 
     #[test]
+    fn daemon_channel_mismatch_is_refused_and_legacy_channel_is_accepted() {
+        let mismatch = verify_daemon_channel(Some("stable"), "dev").unwrap_err();
+        assert!(
+            mismatch
+                .to_string()
+                .contains("reached a stable channel daemon")
+        );
+        assert!(verify_daemon_channel(Some("dev"), "dev").is_ok());
+        assert!(verify_daemon_channel(None, "dev").is_ok());
+    }
+
+    #[test]
     fn scope_reply_classification_is_fail_closed_and_accepts_legacy_daemons() {
         let expected = vec!["v1-current".to_owned(), "/old/state/thegn".to_owned()];
         assert_eq!(
             classify_scope_reply(Ok(serde_json::json!({ "scope": "v1-current" })), &expected),
-            ScopeCheck::Match
+            ScopeCheck::Match {
+                scope: "v1-current".to_owned(),
+                channel: None,
+            }
         );
         assert_eq!(
             classify_scope_reply(
                 Ok(serde_json::json!({ "scope": "/old/state/thegn" })),
                 &expected
             ),
-            ScopeCheck::Match
+            ScopeCheck::Match {
+                scope: "/old/state/thegn".to_owned(),
+                channel: None,
+            }
         );
         assert_eq!(
             classify_scope_reply(Ok(serde_json::json!({ "scope": "v1-other" })), &expected),
-            ScopeCheck::Mismatch("v1-other".to_owned())
+            ScopeCheck::Mismatch {
+                scope: "v1-other".to_owned(),
+                channel: None,
+            }
         );
         assert_eq!(
             classify_scope_reply(
@@ -1846,6 +2184,13 @@ mod tests {
         );
         assert_eq!(
             classify_scope_reply(Ok(serde_json::json!({ "scope": 42 })), &expected),
+            ScopeCheck::NotOurs
+        );
+        assert_eq!(
+            classify_scope_reply(
+                Ok(serde_json::json!({ "scope": "v1-current", "channel": "unknown" })),
+                &expected,
+            ),
             ScopeCheck::NotOurs
         );
     }
@@ -2034,6 +2379,27 @@ mod tests {
         assert!(startup_refusal(&other_foreign, "/configured.sock").is_none());
     }
 
+    #[tokio::test]
+    async fn pairing_revoke_fallback_requires_confirmed_listener_absence() {
+        let missing_listener = scan_startup_candidates(
+            Some(ControlAddr::Unix("/missing.sock".into())),
+            Vec::new(),
+            Duration::from_secs(1),
+            |_| Box::pin(async { StopProbe::NotRunning }),
+        )
+        .await;
+        assert!(ensure_confirmed_daemon_absence(&missing_listener).is_ok());
+
+        let inconclusive_listener = CandidateScan {
+            found: None,
+            foreign: Vec::new(),
+            unassessed: Vec::new(),
+            unverified: vec![("/candidate.sock".into(), "health timeout".into())],
+            discovery: DiscoveryStatus::Complete,
+        };
+        assert!(ensure_confirmed_daemon_absence(&inconclusive_listener).is_err());
+    }
+
     #[test]
     fn listener_absence_needs_a_missing_or_refused_socket() {
         let missing = anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::NotFound))
@@ -2216,7 +2582,7 @@ mod tests {
         );
         let snapshot = || EventFrame::PaneSnapshot {
             session: "session-1".into(),
-            seq: 0,
+            seq: 1,
             cols: 80,
             rows: 24,
             bytes: Vec::new(),
@@ -2269,6 +2635,90 @@ mod tests {
                 .await
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_initial_snapshot_is_not_forwarded_but_prompt_snapshot_is() {
+        let (frame_tx, frame_rx) = tokio_mpsc::channel(2);
+        let (attach_control_tx, _attach_control_rx) = tokio_mpsc::channel(1);
+        let stream = AttachStream {
+            frames: frame_rx,
+            control: attach_control_tx,
+            end: tokio::sync::oneshot::channel().1,
+        };
+        let mut session = adapt(
+            "session-1".into(),
+            stream,
+            gap_tracker(Duration::from_secs(600)),
+        );
+        let (pane_events, _pane_events_rx) = tokio_mpsc::channel(1);
+        let (pane_control, _pane_control_rx) = tokio_mpsc::channel(1);
+        let mut panes = crate::panes::Panes::new(pane_events);
+        panes
+            .table
+            .insert(9, crate::pane::PtyPane::test_stream(pane_control, 24, 80));
+        let mut backlog = crate::pty_drain::PtyBacklog::default();
+        let mut degraded_at = std::collections::HashMap::from([(9, std::time::Instant::now())]);
+        frame_tx
+            .send(EventFrame::PaneSnapshot {
+                session: "session-1".into(),
+                seq: 0,
+                cols: 80,
+                rows: 24,
+                bytes: b"\x1b[2J\x1b[H".to_vec(),
+            })
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), session.frames.recv())
+                .await
+                .is_err(),
+            "a blank snapshot must not become output evidence"
+        );
+        crate::pty_drain::drain_backlog_work(
+            &mut backlog,
+            1024,
+            Duration::from_secs(1),
+            std::time::Instant::now(),
+            |_, _, _| unreachable!("the adapter delivered no zero-sequence bytes"),
+            || false,
+        );
+        crate::pty_drain::prune_output_degraded(&mut degraded_at, &panes);
+        assert!(
+            degraded_at.contains_key(&9),
+            "the drain keeps a silent shell eligible for its one-time swap"
+        );
+        frame_tx
+            .send(EventFrame::PaneSnapshot {
+                session: "session-1".into(),
+                seq: 1,
+                cols: 80,
+                rows: 24,
+                bytes: b"user$ ".to_vec(),
+            })
+            .await
+            .unwrap();
+        let Some(ExecFrame::Stdout(prompt)) = session.frames.recv().await else {
+            unreachable!("the prompt-bearing snapshot is output")
+        };
+        assert_eq!(prompt.as_slice(), b"user$ ");
+        backlog.push(9, prompt);
+        crate::pty_drain::drain_backlog_work(
+            &mut backlog,
+            1024,
+            Duration::from_secs(1),
+            std::time::Instant::now(),
+            |id, bytes, admitted| {
+                let pane = panes.table.get_mut(&id).unwrap();
+                pane.feed_generation(bytes, admitted);
+            },
+            || false,
+        );
+        crate::pty_drain::prune_output_degraded(&mut degraded_at, &panes);
+        assert!(
+            !degraded_at.contains_key(&9),
+            "the drain retires the watchdog once the snapshot contains a prompt"
         );
     }
 
@@ -2405,6 +2855,10 @@ mod tests {
                 cfg: DaemonConfig::default(),
                 control_addr: None,
                 worktree: None,
+                pane_request_id: None,
+                admission_root: None,
+                secret_env_file_path: None,
+                secret_env_file: None,
                 attached_once: Default::default(),
                 gap_streak: Default::default(),
                 last_client: std::sync::Mutex::new(Some(ControlClient::new(
@@ -2413,6 +2867,7 @@ mod tests {
                         token: "fixture".into(),
                     },
                 ))),
+                client_id: pane_client_id(),
             };
             // No health endpoint exists. This must use the recorded client,
             // never discovery/ensure_daemon (or the user's configured socket).
@@ -2423,11 +2878,152 @@ mod tests {
             cfg: DaemonConfig::default(),
             control_addr: None,
             worktree: None,
+            pane_request_id: None,
+            admission_root: None,
+            secret_env_file_path: None,
+            secret_env_file: None,
             attached_once: Default::default(),
             gap_streak: Default::default(),
             last_client: Default::default(),
+            client_id: pane_client_id(),
         };
         assert!(source.session_absent("live").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn failed_attach_after_open_kills_the_orphaned_session() {
+        use axum::{
+            Router,
+            routing::{delete, post},
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let killed = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = killed.clone();
+        // No attach route: the websocket handshake is refused after the open.
+        let app = Router::new()
+            .route(
+                "/v1/sessions",
+                post(|| async {
+                    axum::Json(SessionInfo {
+                        id: "opened".into(),
+                        ..Default::default()
+                    })
+                }),
+            )
+            .route(
+                "/v1/sessions/{id}",
+                delete(
+                    move |axum::extract::Path(id): axum::extract::Path<String>| {
+                        let seen = seen.clone();
+                        async move {
+                            seen.lock().unwrap().push(id);
+                            axum::Json(serde_json::json!({"ok": true}))
+                        }
+                    },
+                ),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let source = DaemonSource {
+            client: ControlClient::new(ControlAddr::Tcp {
+                addr: address.to_string(),
+                token: "fixture".into(),
+            }),
+            worktree: None,
+            pane_request_id: None,
+            secret_env_file_path: None,
+            secret_env_file: None,
+            attached_once: Default::default(),
+            gap_tracker: gap_tracker(Duration::ZERO),
+            client_id: "fixture-client".into(),
+        };
+        let spec = ExecSpec {
+            argv: vec!["sh".into()],
+            tty: true,
+            rows: 24,
+            cols: 80,
+            env: Vec::new(),
+            cwd: None,
+        };
+        assert!(source.open_and_attach(&spec).await.is_err());
+        assert_eq!(*killed.lock().unwrap(), vec!["opened".to_string()]);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn failed_attach_returns_promptly_when_orphan_delete_stalls() {
+        use axum::{
+            Router,
+            routing::{delete, post},
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let deleted = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = deleted.clone();
+        // No attach route: the websocket handshake is refused after the open.
+        // DELETE is observed but never answered to model a stalled daemon.
+        let app = Router::new()
+            .route(
+                "/v1/sessions",
+                post(|| async {
+                    axum::Json(SessionInfo {
+                        id: "opened".into(),
+                        ..Default::default()
+                    })
+                }),
+            )
+            .route(
+                "/v1/sessions/{id}",
+                delete(
+                    move |axum::extract::Path(id): axum::extract::Path<String>| {
+                        let seen = seen.clone();
+                        async move {
+                            seen.lock().unwrap().push(id);
+                            std::future::pending::<axum::Json<serde_json::Value>>().await
+                        }
+                    },
+                ),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let source = DaemonSource {
+            client: ControlClient::new(ControlAddr::Tcp {
+                addr: address.to_string(),
+                token: "fixture".into(),
+            }),
+            worktree: None,
+            pane_request_id: None,
+            secret_env_file_path: None,
+            secret_env_file: None,
+            attached_once: Default::default(),
+            gap_tracker: gap_tracker(Duration::ZERO),
+            client_id: "fixture-client".into(),
+        };
+        let spec = ExecSpec {
+            argv: vec!["sh".into()],
+            tty: true,
+            rows: 24,
+            cols: 80,
+            env: Vec::new(),
+            cwd: None,
+        };
+
+        let started = tokio::time::Instant::now();
+        let result = tokio::time::timeout(
+            ORPHAN_CLEANUP_TIMEOUT + Duration::from_secs(1),
+            source.open_and_attach(&spec),
+        )
+        .await;
+        assert!(
+            result
+                .expect("orphan cleanup deadline bounds the pane")
+                .is_err()
+        );
+        assert!(
+            tokio::time::Instant::now() - started < ORPHAN_CLEANUP_TIMEOUT + Duration::from_secs(1)
+        );
+        assert_eq!(*deleted.lock().unwrap(), vec!["opened".to_string()]);
+        server.abort();
     }
 
     #[tokio::test]
@@ -2476,9 +3072,14 @@ mod tests {
                 token: "fixture-scoped-token".into(),
             }),
             worktree: None,
+            pane_request_id: None,
+            admission_root: None,
+            secret_env_file_path: None,
+            secret_env_file: None,
             attached_once: Default::default(),
             gap_streak: Default::default(),
             last_client: Default::default(),
+            client_id: pane_client_id(),
         };
 
         // An absence check only consults the endpoint pinned by the pane's first
@@ -2491,5 +3092,65 @@ mod tests {
             "the selected remote route did not create a local socket"
         );
         server.abort();
+    }
+    /// THE-3410: two panes in one compositor attached to the same daemon
+    /// session must present distinct client ids (the daemon replaces a
+    /// subscriber with the same id and a detach drops all of them), while one
+    /// pane's reconnects keep its own id so they replace its stale subscriber.
+    #[tokio::test]
+    async fn panes_attach_with_distinct_stable_client_ids() {
+        use axum::{Router, extract::RawQuery, http::StatusCode, routing::get};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let record = seen.clone();
+        let app = Router::new().route(
+            "/v1/sessions/{session}/attach",
+            get(move |RawQuery(query): RawQuery| {
+                let record = record.clone();
+                async move {
+                    let id = query
+                        .unwrap_or_default()
+                        .split('&')
+                        .find_map(|pair| pair.strip_prefix("client_id=").map(str::to_owned))
+                        .unwrap_or_default();
+                    record.lock().unwrap().push(id);
+                    StatusCode::NOT_FOUND
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let pane = || LazyDaemonSource {
+            cfg: DaemonConfig::default(),
+            control_addr: None,
+            worktree: None,
+            pane_request_id: None,
+            secret_env_file_path: None,
+            secret_env_file: None,
+            admission_root: None,
+            attached_once: Default::default(),
+            gap_streak: Default::default(),
+            last_client: std::sync::Mutex::new(Some(ControlClient::new(ControlAddr::HttpOrigin {
+                origin: format!("http://{address}"),
+                token: "fixture".into(),
+            }))),
+            client_id: pane_client_id(),
+        };
+        let (first, second) = (pane(), pane());
+        // The fixture refuses the upgrade; only the requested id matters.
+        let _ = first.attach("shared", 80, 24).await;
+        let _ = second.attach("shared", 80, 24).await;
+        let _ = first.attach("shared", 80, 24).await;
+        server.abort();
+
+        let ids = seen.lock().unwrap().clone();
+        assert_eq!(ids.len(), 3, "every attach reached the daemon: {ids:?}");
+        assert!(
+            ids.iter().all(|id| id.starts_with("compositor-")),
+            "{ids:?}"
+        );
+        assert_ne!(ids[0], ids[1], "two panes shared one attach client id");
+        assert_eq!(ids[0], ids[2], "a pane's reconnect changed its client id");
     }
 }

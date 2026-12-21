@@ -639,15 +639,23 @@ pub fn validate_calendar(cfg: &CalendarConfig) -> Vec<String> {
                     out.push(format!("calendar.accounts[{i}].url: {reason}"));
                 }
             }
-            CalendarProviderKind::Command if a.command.is_empty() => out.push(format!(
-                "calendar.accounts[{i}].command: required for provider \"command\""
-            )),
+            // A blank program name would only fail later, at spawn time, with
+            // an opaque OS error — treat it as missing.
+            CalendarProviderKind::Command
+                if a.command.first().is_none_or(|p| p.trim().is_empty()) =>
+            {
+                out.push(format!(
+                    "calendar.accounts[{i}].command: required for provider \"command\""
+                ))
+            }
             _ => {}
         }
         for c in &a.capabilities {
-            if !c.contains(':') {
+            // The same parser the command backend uses: a grant it rejects is
+            // dropped there without a word, so it must be reported here.
+            if crate::plugin_api::Capability::parse(c).is_none() {
                 out.push(format!(
-                    "calendar.accounts[{i}].capabilities: {c:?} must be \"kind:target\", e.g. \"run:khal\""
+                    "calendar.accounts[{i}].capabilities: invalid grant; expected \"kind:target\", e.g. \"run:khal\""
                 ));
             }
         }

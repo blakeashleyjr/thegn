@@ -21,6 +21,7 @@ while the process is contained.
 - [[sandbox-resources]] — CPU, memory and process limits, and caches
 - [[sandbox-network]] — network modes and the allow and block lists
 - [[environments]] — named environments, worktree toolchains, lifecycle hooks, remote worktrees and how a remote pane behaves (terminal identity, close versus quit, background setup)
+- [[atuin]] — Atuin shell history in panes, sandboxes and remote environments
 - [[sandbox-profiles]] — pinning a profile per worktree
 - [[sandbox-security-model]] — what the sandbox protects, what it does not, and which launches run on the host or sealed
 
@@ -49,12 +50,18 @@ In plain terms:
   `~/.aws` and other cloud CLI logins, the `gh` token, `~/.netrc` and similar)
   and the repositories beside the worktree, and keeps agent settings read-only.
   The rest of home stays readable, the agent's own login stays usable, and the
-  network is open. It stops accidental writes outside the worktree; it does not
-  stop a hostile agent from reading or sending anything else it can see.
+  network is open. On local bwrap launches, `~/.ssh/config`,
+  `~/.ssh/known_hosts` and public identity files are staged with SSH-safe
+  ownership and modes; private keys stay hidden. When `SSH_AUTH_SOCK` is
+  admitted by the sandbox environment policy and its socket is live, bwrap
+  binds that socket at its existing path so SSH can use the forwarded agent
+  without exposing the rest of `/tmp` or `/run/user`. It stops accidental
+  writes outside the worktree; it does not stop a hostile agent from reading
+  or sending anything else it can see.
 - `sealed` hides `$HOME` and the network. It shares the host's toolchain and
   package caches (cargo, rustup, npm and similar) read-only, so code in the
   sandbox cannot plant something the host later runs. Hook and compiler caches
-  (prek, pre-commit, sccache) and an out-of-tree shared target directory are
+  (prek, pre-commit, sccache, kache) and an out-of-tree shared target directory are
   private to each sandbox and start cold.
 - **Interactive worktree panes and the merge gate are sandboxed.** The gate
   runs sealed with local bwrap. Headless `thegn agent run`,
@@ -77,7 +84,9 @@ cannot disable sandboxing, expose more host environment, widen egress, change
 the Git write policy or execution backend, or redirect execution to another
 host. A repo may select a named environment only when its configured sandbox
 does not weaken the current policy. Denied changes are reported and the trusted
-setting remains effective. `[workspace.<slug>]` settings come from your global
+setting remains effective. A resource request is denied when its configured
+trusted ceiling cannot be compared, and approved repo ports add to rather than
+replace trusted ports. `[workspace.<slug>]` settings come from your global
 config and are trusted owner policy; use them only for repositories you trust.
 
 | Profile         | What it does                                                                                                                                                                                                |
@@ -181,19 +190,32 @@ agent's own login. `open` leaves `$HOME` readable and writable.
 `sealed` / `sealed-tunnel` add _confidentiality_: the host `$HOME` is
 **hidden**. The pane sees a private, empty `$HOME` (tmpfs; systemd uses
 `ProtectHome=tmpfs`, containers never mount it) with only a reviewed
-read-only allowlist of **single files** bound in — `~/.gitconfig`,
-`~/.config/git/{config,ignore,attributes,allowed_signers}`, the zsh and
+read-only allowlist of **single files** bound in —
+`~/.config/git/{ignore,attributes,allowed_signers}`, the zsh and
 bash rc files (`~/.zshrc`, `~/.config/zsh/.zshrc`, …), `~/.profile`,
 `~/.inputrc`, `~/.config/starship.toml` — plus the worktree and build
 caches. No directory is bound from the allowlist (`~/.config/git` and
 `~/.config/zsh` hold `credentials` and `.zsh_history`). Each entry is
 resolved through symlinks and bound from its real target, which must be a
-regular file under `$HOME`, `/nix/store`, `/usr` or `/etc`.
+regular file under `$HOME`, `/nix/store`, `/usr` or `/etc`. Host git
+configuration (`~/.gitconfig`, `~/.config/git/config`) is not on the
+allowlist because it can name credential helpers. The default
+`[sandbox] mounts` entry `~/.gitconfig:ro` can still expose `~/.gitconfig`
+when the source exists on the host and the mount passes the sealed deny
+checks; remove it from `mounts` to withhold it. Because git configuration can
+contain credential-bearing values, this default exposure merits a policy
+follow-up.
 
-The deny list (matched against resolved paths, for `$HOME` and the passwd
-home of `$USER` — read from `/etc/passwd` only, so NSS/LDAP users get just
-the `$HOME` spelling) covers `~/.ssh`, `~/.aws`, `~/.azure`, `~/.gnupg`,
-`~/.secrets`, `~/.netrc`, `~/.git-credentials`, `~/.npmrc`, `~/.pypirc`,
+The default `~/.gitconfig:ro` mount (and `~/.config/git/config`) is dropped
+under sealed profiles because Git configuration can enable credential helpers
+or include other host configuration. Git uses the repository's own config
+inside the pane.
+
+The deny list (matched against resolved and lexically normalized paths, for
+`$HOME` and the passwd home of `$USER` — read from `/etc/passwd` only, so
+NSS/LDAP users get just the `$HOME` spelling) covers `~/.ssh`, `~/.aws`,
+`~/.azure`, `~/.gnupg`, `~/.secrets`, `~/.netrc`, `~/.gitconfig`,
+`~/.git-credentials`, `~/.config/git/config`, `~/.npmrc`, `~/.pypirc`,
 `~/.cargo/credentials*`, `~/.vault-token`, `~/.docker`, `~/.kube`,
 `~/.config/{gh,gcloud,rclone,git/credentials,…}`, `~/.terraform.d`,
 keyrings, browser profiles, `~/.claude*`, `~/.codex`, thegn's state dir,
@@ -210,8 +232,11 @@ profile and do not inherit credential locators or runtime sockets. There is no d
 grant; add `"~/.gnupg:rw"` to `[sandbox] mounts` yourself if a pane must sign.
 Mount entries accept `path`, `path:rw`, `host:dest`, or `host:dest:rw`;
 malformed entries are ignored with a warning and listed by
-`thegn config validate`. A mount whose host path is, or contains, a protected
-path (the worktree being `$HOME` itself, a `~` mount) refuses the launch.
+`thegn config validate`. Its runtime-directory exposure warning resolves
+symlinked mount sources and the runtime path, so aliases such as `/var/run`
+still warn when they reach `$XDG_RUNTIME_DIR`. A mount whose host path is, or
+contains, a protected path (the worktree being `$HOME` itself, a `~` mount)
+refuses the launch.
 Compose on OCI backends is refused whenever the resolved spec requests
 `read_only_root`, `no_new_privileges`, a PID limit, dropped capabilities,
 sealed home, host or disabled networking, network filters, egress policy, an
@@ -318,8 +343,11 @@ those entries are not selectable and do not create or use a credential home.
 The automatic build caches (`~/.cargo/registry`, nix, `~/.m2`, gradle and
 similar) are mounted read-only, and the sccache, prek and pre-commit caches
 are private to each sandbox, so a pane cannot poison a cache the host later
-executes. Fetching a new dependency inside the sandbox therefore fails unless
-the host already has it. The allowlist and every
+executes. Kache is currently stripped by the default `off` policy and is not
+admitted by `auto`. Fetching a new dependency inside the sandbox therefore fails unless
+the host already has it. `~/.cache/nix` is also read-only, so `nix develop` may
+fail when it needs to populate a cache; this preserves the host-execution
+boundary for cached Nix content. The allowlist and every
 mount are re-validated when the command line is built; a swap in the
 instant between that check and the runtime starting remains possible.
 
@@ -341,11 +369,15 @@ an explicitly selected backend is refused with the unsupported controls.
 
 Writable carve-outs (non-sealed): the worktree and its git dir, build
 caches, `/tmp`, and a narrow set of shell-state paths (`~/tmp`,
-`$XDG_STATE_HOME/{bash,zsh}`, `$XDG_DATA_HOME/{fish,zoxide,atuin}`,
-`~/.zsh_history`, `~/.bash_history`). The XDG roots default to
-`~/.local/state` and `~/.local/share`; configured absolute roots outside
-`$HOME` work too. Only those application leaves are mounted. Missing,
-relative, symlinked, non-UTF-8, or overlapping roots are omitted. In agent
+`$XDG_STATE_HOME/{bash,zsh}`, `$XDG_DATA_HOME/{fish,zoxide}`, the selected
+Atuin data directory, `~/.zsh_history`, and `~/.bash_history`). Atuin's
+`~/.atuin/data` layout, legacy XDG fallback, and configured data directory are
+supported. Standard panes hide Atuin's key, session, and metadata database
+while leaving its history directory writable; syncing therefore remains a
+host or trusted-environment action. The XDG roots default to `~/.local/state`
+and `~/.local/share`; configured absolute roots outside `$HOME` work too. Only
+those application leaves are mounted. Missing, relative, symlinked, non-UTF-8,
+or overlapping roots are omitted. In agent
 config dirs (`CLAUDE_CONFIG_DIR` / `CODEX_HOME`, or the `~/.claude` / `~/.codex`
 defaults) only the runtime state is writable for a non-sealed pane: sessions,
 project state, todos, session env, logs, the prompt history and the login file.
@@ -455,7 +487,8 @@ Seatbelt (`/usr/bin/sandbox-exec`) on macOS. Its
   Lead its own network namespace. Outbound HTTP and HTTPS go through a host
   proxy that resolves names on the host and refuses a destination when any
   resolved address is loopback, unspecified, link-local, RFC1918, carrier-grade
-  NAT or IPv6 unique-local. It connects to one of the checked addresses, so a
+  NAT or IPv6 unique-local, including such an IPv4 address carried inside an
+  IPv6 one (IPv4-mapped, IPv4-compatible or NAT64 `64:ff9b::/96`). It connects to one of the checked addresses, so a
   second DNS lookup cannot change the destination.
   Host loopback services and abstract unix sockets, including X11, are not
   reachable. A scoped control bridge connects the Lead's loopback control
@@ -466,8 +499,11 @@ Seatbelt (`/usr/bin/sandbox-exec`) on macOS. Its
   local process can connect to that proxy while it is open; it receives only
   the same public-only egress available to that process already.
 - Seatbelt uses `(allow default)` to support agent harnesses and macOS system
-  services. The Lead can therefore access the logged-in user's keychain. This
-  is an owner decision for the macOS implementation.
+  services, so the Lead can access the logged-in user's keychain by default.
+  Set `[lead] macos_keychain = false` to deny the SecurityServer and securityd
+  services and hide `~/Library/Keychains`. The setup wizard asks about this on
+  macOS; the default answer allows access for keychain-based sign-in. `thegn
+doctor` reports the current setting.
 - **Network (`[lead] network = "host"`):** this legacy value is refused. It
   would let the Lead reach every loopback service and abstract unix socket,
   including an X11 display. Set `network = "isolated"`.
@@ -500,8 +536,9 @@ listener, as Lead-confined, whatever its scopes. A Lead-confined call:
   sandbox (bwrap, podman, docker, smolmachines or apple). A worktree that
   resolves to `host` (or `systemd`, which only caps resources) is refused with
   a message naming the worktree and its backend. A raw `argv`, an `env`
-  override, a `cwd` outside the worktree, `widen_permissions`, a fork and
-  prompts over 64 KiB are refused.
+  override, a `cwd` outside the worktree, `widen_permissions`, a fork, an
+  in-place `resume` or `continue_last` of a harness session, and prompts over
+  64 KiB are refused.
 - **May type into a worker it opened** (`sessions.input`), to answer a worker
   that is waiting on a question. The daemon records which sessions a
   Lead-confined `sessions.open` launched and allows input only into a live one
@@ -562,6 +599,13 @@ set `[merge_queue] gate_sandbox = "off"`.
   "sandboxed gate (network: none)" and never lands.
 - **Backend:** local bwrap. A sandbox with the Nix daemon socket or
   any socket or device mount is refused, so `nix develop` gates cannot run sealed.
+  A retained directory mount is refused if the bounded socket scan finds a
+  socket or cannot finish: it checks four directory levels and 10,000 entries,
+  and treats unreadable entries, child symlinks, and deeper subtrees as
+  incomplete. The main checkout and its git metadata mounts are discarded
+  before this check. Mounts covering `/run`, `/var/run`, `/dev`,
+  `/tmp/.X11-unix`, `/tmp/.ICE-unix` or an ssh-agent dir `/tmp/ssh-*` are
+  refused unconditionally (so a `/tmp` mount is refused).
 
 If no supported sandbox can start, install bubblewrap or set
 `[merge_queue] gate_sandbox = "off"` to opt out. A refused sandbox is an
@@ -613,7 +657,8 @@ through the CLI:
   stable JSON array.
 - `thegn sandbox ctl stop|start|restart <name>` operates only on a
   `thegn-` owned container. It asks for confirmation unless `--yes` is given;
-  foreign names fail without invoking a runtime.
+  without a TTY, including when stdin is a pipe, it requires `--yes`; foreign
+  names fail without invoking a runtime.
 - `thegn sandbox logs <name> [--tail N]` prints a bounded, non-following tail
   (up to 10,000 lines).
 
@@ -643,6 +688,9 @@ Cleanup is always explicit — thegn never prunes on a schedule.
   The sweep keeps a labelled container for a known worktree, removes one only
   when its worktree is gone, and keeps one whose labels it cannot interpret.
   Containers without those labels are judged as before.
+  A runtime removal failure is listed by backend and container name, and makes
+  `thegn sandbox gc` exit unsuccessfully; VPN staging is kept if any listed
+  backend still has a sidecar with that name.
   At startup, the sweep runs only when the effective configuration can produce
   a sandbox container (enabled globally or by the active profile, an env
   overlay, or a repo overlay for a known worktree); `thegn sandbox gc` runs it
@@ -654,15 +702,20 @@ Cleanup is always explicit — thegn never prunes on a schedule.
   When the startup sweep removes containers, the status
   line reports `sandbox: removed <n> orphan container(s): <names>`.
 - `thegn sandbox prune` reclaims **thegn-owned (`thegn-` name family) stopped
-  containers**, and `thegn.managed` images and volumes. On a terminal it
+  containers** (paused containers are left alone), and `thegn.managed` images
+  and volumes. Docker images with multiple managed tags have each managed tag
+  removed while their image count and size are counted once. On a terminal it
   lists what it would remove and asks to confirm; `--yes` skips the prompt for
   scripts and `--dry-run` never removes anything. Narrow it with `--containers`,
   `--images` or `--volumes`. Volumes that carry a **persistent role** (the
   seeded nix-store / cargo warm caches — potential user state) are always kept
-  and named in the listing.
+  and named in the listing. Only removals the runtime confirmed are reported;
+  anything it refused is listed as `failed` and the command exits non-zero.
 - `thegn sandbox prune --host <name>` runs the same owned-only prune on a
   provisioned host over its control channel — the way to reclaim the on-host
-  images and volumes that `thegn host rm`/`rm-cache` leave behind.
+  images and volumes that `thegn host rm`/`rm-cache` leave behind. If the
+  host is unreachable or a listing fails there, the prune fails with the
+  host's error instead of reporting nothing to remove.
 
 `thegn doctor` lists, per detected backend, which management operations it
 supports.

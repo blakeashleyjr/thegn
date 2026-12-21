@@ -26,6 +26,7 @@ pub mod recur;
 pub mod reminders;
 pub mod tz;
 pub mod validate;
+pub mod zone_math;
 
 pub use admission::{
     AdmissionBudget, AdmissionError, AdmissionLease, AdmissionLimit, AdmissionMeter, AdmissionPool,
@@ -149,6 +150,8 @@ pub enum ExpansionError {
     InvalidWindow,
     /// The event span or a recurrence value cannot be represented safely.
     InvalidSpan,
+    /// This recurrence form is valid but is not supported by the expander.
+    UnsupportedRecurrence,
     Arithmetic,
     Budget(ExpansionLimit),
 }
@@ -169,6 +172,7 @@ impl ExpansionError {
         matches!(
             self,
             Self::InvalidSpan
+                | Self::UnsupportedRecurrence
                 | Self::Budget(ExpansionLimit::EventPayload)
                 | Self::Budget(ExpansionLimit::EventChildren)
         )
@@ -180,11 +184,14 @@ impl fmt::Display for ExpansionError {
         match self {
             Self::InvalidWindow => f.write_str("calendar window is invalid"),
             Self::InvalidSpan => f.write_str("calendar event span or recurrence value is invalid"),
+            Self::UnsupportedRecurrence => f.write_str("calendar recurrence form is not supported"),
             Self::Arithmetic => f.write_str("calendar date arithmetic overflowed"),
             Self::Budget(limit) => write!(f, "calendar expansion budget exhausted ({limit})"),
         }
     }
 }
+
+impl std::error::Error for ExpansionError {}
 
 impl fmt::Display for ExpansionLimit {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -658,6 +665,10 @@ pub struct CalEvent {
     pub url: String,
     #[serde(default)]
     pub status: EventStatus,
+    /// RFC 5545 `SEQUENCE`, when supplied by the source. Missing sequence is
+    /// retained as `None`; parser precedence treats it as zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sequence: Option<u32>,
     #[serde(default)]
     pub busy: Busy,
     /// Which calendar within the account (a CalDAV collection, an ICS
@@ -711,6 +722,7 @@ impl CalEvent {
             location: String::new(),
             url: String::new(),
             status: EventStatus::default(),
+            sequence: None,
             busy: Busy::default(),
             calendar: String::new(),
             category: String::new(),
@@ -823,6 +835,7 @@ impl CalEvent {
             location: self.location.clone(),
             url: self.url.clone(),
             status: self.status,
+            sequence: self.sequence,
             busy: self.busy,
             calendar: self.calendar.clone(),
             category: self.category.clone(),
@@ -871,7 +884,7 @@ fn span_dates(
     let ordered = match (start, end) {
         (EventTime::Date { date: a }, EventTime::Date { date: b }) => a <= b,
         (EventTime::Zoned { local: a, zone: za }, EventTime::Zoned { local: b, zone: zb })
-            if za == zb =>
+            if za.same_zone(zb) =>
         {
             a <= b
         }
@@ -1124,7 +1137,7 @@ fn nominal_span(e: &CalEvent) -> Option<chrono::Duration> {
             Some(b.signed_duration_since(*a))
         }
         (EventTime::Zoned { local: a, zone: za }, EventTime::Zoned { local: b, zone: zb })
-            if za == zb && b >= a =>
+            if za.same_zone(zb) && b >= a =>
         {
             Some(b.signed_duration_since(*a))
         }

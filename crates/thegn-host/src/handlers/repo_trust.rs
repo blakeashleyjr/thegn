@@ -54,11 +54,24 @@ pub(crate) struct TrustedDevcontainer {
 /// The approvals a repo currently has (from the `repo_trust` table). Empty
 /// (fail-closed) on any DB error.
 pub(crate) fn approvals_for(db: &Db, repo_root: &str) -> Approvals {
-    match db.repo_trust_approved(repo_root) {
-        Ok(list) => Approvals::from_canonical(list),
+    Approvals::from_canonical(approved_canonical_for(db, repo_root))
+}
+
+fn approved_canonical_for(db: &Db, repo_root: &str) -> Vec<String> {
+    approved_canonical_from(db.repo_trust_approved(repo_root), repo_root)
+}
+
+fn approved_canonical_from(result: anyhow::Result<Vec<String>>, repo_root: &str) -> Vec<String> {
+    match result {
+        Ok(list) => list,
         Err(e) => {
-            tracing::warn!(target: "thegn::config_trust", error = %e, "repo_trust read failed; deny-all");
-            Approvals::deny_all()
+            tracing::warn!(
+                target: "thegn::config_trust",
+                repo = %repo_root,
+                error = %e,
+                "repo_trust read failed; deny-all"
+            );
+            Vec::new()
         }
     }
 }
@@ -156,7 +169,7 @@ pub(crate) fn resolve_env_trusted(
         profile: selected_env.profile.or(worktree_selection.profile),
     };
     let pin = worktree_selection.profile;
-    let approved_canonical = db.repo_trust_approved(&root_s).unwrap_or_default();
+    let approved_canonical = approved_canonical_for(db, &root_s);
     let approvals = Approvals::from_canonical(approved_canonical.clone());
     let (mut env, resolved) = cfg.resolve_env_with(
         repo_root,
@@ -186,7 +199,8 @@ pub(crate) fn resolve_env_trusted(
     } else {
         None
     };
-    apply_zone(db, cfg, worktree, &mut env);
+    apply_zone(db, cfg, worktree, &mut env)
+        .map_err(|error| unreadable_worktree_isolation(worktree, &error))?;
     Ok(TrustedEnvironment {
         environment: env,
         devcontainer,
@@ -202,13 +216,17 @@ fn unreadable_worktree_isolation(worktree: &str, error: &anyhow::Error) -> anyho
 /// (the local-sandbox invariant): the host and in-container workspace folders
 /// are the same path, so devcontainer `${localWorkspaceFolder}` and
 /// `${containerWorkspaceFolder}` both resolve to `worktree`.
-fn subst_ctx<'a>(worktree: &str, local_env: &'a dyn Fn(&str) -> Option<String>) -> SubstCtx<'a> {
+fn subst_ctx<'a>(
+    worktree: &str,
+    local_env: &'a dyn Fn(&str) -> Option<String>,
+    container_env: &'a dyn Fn(&str) -> Option<String>,
+) -> SubstCtx<'a> {
     let wt = worktree.to_string();
     SubstCtx {
         local_workspace_folder: wt.clone(),
         container_workspace_folder: wt,
         local_env,
-        container_env: &|_| None,
+        container_env,
     }
 }
 
@@ -258,7 +276,8 @@ fn overlay_devcontainer(
     };
     let allow_local_env =
         |key: &str| local_env_admitted(&allowed, key, |name| firewall.admits(name));
-    let ctx = subst_ctx(worktree, &local_env);
+    let container_env = |key: &str| dc.container_env.get(key).cloned();
+    let ctx = subst_ctx(worktree, &local_env, &container_env);
     let outcome = devcontainer_overlay::apply_gated_with_policy(
         dc,
         sb,
@@ -279,7 +298,10 @@ fn overlay_devcontainer(
     }
     let source_present = match &dc.source {
         ImageSource::Image(image) => !image.is_empty(),
-        ImageSource::Build(_) | ImageSource::Compose(_) => true,
+        ImageSource::Build(_) => true,
+        // The CLI may invoke a standalone docker-compose binary whose daemon
+        // selection can diverge from host inspection and cleanup commands.
+        ImageSource::Compose(_) => false,
     };
     let inventory = devcontainer::recognized_unapplied(dc);
     // The CLI consumes the original repo file, so it is only safe when every
@@ -290,9 +312,13 @@ fn overlay_devcontainer(
         && !user_source_pinned
         && outcome.pending.is_empty()
         && outcome.substitution.blocked_local_env.is_empty()
+        && outcome.raw_cli_mount_eligibility.is_eligible()
         && inventory.refused.is_empty()
         && inventory.reserved.is_empty()
-        && inventory.unknown.is_empty();
+        && inventory.unknown.is_empty()
+        // The CLI receives the original config, so a protected mount refused
+        // by the native overlay must also keep this config off the CLI path.
+        && !outcome.warnings.iter().any(|warning| warning.starts_with("refused:"));
     let config_path = selected.selected.unwrap_or_default();
     let Some(config_content) = selected.raw_content.as_ref() else {
         tracing::warn!(
@@ -372,7 +398,8 @@ pub(crate) fn devcontainer_lifecycle_steps(
             .then(|| std::env::var(key).ok())
             .flatten()
     };
-    let ctx = subst_ctx(worktree, &local_env);
+    let container_env = |key: &str| dc.container_env.get(key).cloned();
+    let ctx = subst_ctx(worktree, &local_env, &container_env);
     devcontainer_overlay::gated_steps(&dc, workdir, &ctx, &approvals)
 }
 
@@ -424,12 +451,29 @@ pub(crate) fn devcontainer_feature_steps(
 /// floor) to the resolved sandbox, and surface any egress entries the zone
 /// dropped. No-op for an unzoned worktree or a zone with no `[zone.<name>]`
 /// policy. Membership is DB-tracked (never path-inferred). See [`thegn_core::zone`].
-pub(crate) fn apply_zone(db: &Db, cfg: &Config, worktree: &str, env: &mut Environment) {
-    let Ok(Some(zrow)) = db.zone_of_worktree(worktree) else {
-        return;
+///
+/// An unreadable membership is an error, not "unzoned": the zone is a ceiling
+/// and a floor, so silently skipping it would hand a zoned worktree more
+/// egress and a weaker sandbox than its zone allows. With no `[zone.*]`
+/// policy configured nothing could apply, so the read is skipped.
+pub(crate) fn apply_zone(
+    db: &Db,
+    cfg: &Config,
+    worktree: &str,
+    env: &mut Environment,
+) -> anyhow::Result<()> {
+    use anyhow::Context;
+    if cfg.zone.is_empty() {
+        return Ok(());
+    }
+    let Some(zrow) = db
+        .zone_of_worktree(worktree)
+        .with_context(|| format!("thegn cannot read the zone membership of {worktree}"))?
+    else {
+        return Ok(());
     };
     let Some(zc) = cfg.zone.get(&zrow.name) else {
-        return;
+        return Ok(());
     };
     let dropped = thegn_core::zone::apply_zone_ceilings(&mut env.sandbox, &zrow.name, zc);
     for d in &dropped {
@@ -445,12 +489,11 @@ pub(crate) fn apply_zone(db: &Db, cfg: &Config, worktree: &str, env: &mut Enviro
             dropped.len()
         );
         let issue = format!("zone-egress:{}:{}", zrow.name, dropped.len());
-        if let Ok(existing) = db.get_all_notifications(200)
-            && !existing.iter().any(|n| n.source_ref == issue)
-        {
+        if !db.has_notification("zone_egress", &issue).unwrap_or(false) {
             let _ = crate::automation_events::emit(db, "zone_egress", &issue, &msg, worktree); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
         }
     }
+    Ok(())
 }
 
 /// Log every clamp event + pending request, and record one deduped notification
@@ -485,9 +528,7 @@ fn surface(
         thegn_core::repo_trust::request_id(&sig.join("\n"))
     );
     // Skip if we already recorded this exact set.
-    if let Ok(existing) = db.get_all_notifications(200)
-        && existing.iter().any(|n| n.source_ref == issue_id)
-    {
+    if db.has_notification(CLAMP_KIND, &issue_id).unwrap_or(false) {
         return;
     }
     let denied = events.len();
@@ -513,8 +554,175 @@ fn local_env_admitted(
 
 #[cfg(test)]
 mod tests {
-    use super::{environment_from_reads, local_env_admitted};
+    use super::{
+        apply_zone, devcontainer_overlay, environment_from_reads, local_env_admitted,
+        resolve_env_trusted, subst_ctx, surface,
+    };
+    use thegn_core::config::SandboxConfig;
+    use thegn_core::config_resolve::Approvals;
     use thegn_core::sandbox_pin::EnvSelection;
+
+    #[test]
+    fn native_overlay_substitutes_declared_and_missing_container_env_values() {
+        let dc = thegn_core::devcontainer::parse(
+            r#"{"containerEnv":{"COLOR":"red"},"remoteEnv":{
+                "DECLARED":"${containerEnv:COLOR:blue}",
+                "MISSING":"${containerEnv:MISSING:blue}"
+            }}"#,
+        )
+        .unwrap();
+        let local_env = |_: &str| None;
+        let container_env = |key: &str| dc.container_env.get(key).cloned();
+        let ctx = subst_ctx("/work/example", &local_env, &container_env);
+        let mut sandbox = SandboxConfig::default();
+        let result = devcontainer_overlay::apply_gated_with_policy(
+            &dc,
+            &mut sandbox,
+            &ctx,
+            "/work/example",
+            &Approvals::deny_all(),
+            &|_| true,
+        );
+
+        assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+        assert!(sandbox.init_script.contains("export DECLARED=red"));
+        assert!(sandbox.init_script.contains("export MISSING=blue"));
+    }
+
+    #[test]
+    fn shared_checkout_uses_target_profile_approval_and_named_identity() {
+        use thegn_core::store::RepoTrustStore;
+
+        let shared = tempfile::tempdir().unwrap();
+        let source_profile = tempfile::tempdir().unwrap();
+        let target_profile = tempfile::tempdir().unwrap();
+        std::fs::write(
+            shared.path().join(".thegn.toml"),
+            "[sandbox]\nmounts = [\"/source-data\"]\n",
+        )
+        .unwrap();
+        let source_git_config = source_profile.path().join("identity/gitconfig");
+        let target_git_config = target_profile.path().join("identity/gitconfig");
+        let config_text = format!(
+            "[profiles.work]\nidentity = \"work-id\"\n\
+             [profiles.personal]\nidentity = \"personal-id\"\n\
+             [identities.work-id.git]\nconfig = {:?}\n\
+             [identities.personal-id.git]\nconfig = {:?}\n",
+            source_git_config.to_string_lossy(),
+            target_git_config.to_string_lossy(),
+        );
+        let cfg: thegn_core::config::Config = toml::from_str(&config_text).unwrap();
+
+        let source_db =
+            thegn_core::db::Db::open_at(&source_profile.path().join("thegn.db")).unwrap();
+        let target_db =
+            thegn_core::db::Db::open_at(&target_profile.path().join("thegn.db")).unwrap();
+        let shared_path = shared.path().to_string_lossy().into_owned();
+        let source_vars = [
+            ("THEGN_SESSION", shared_path.as_str()),
+            ("GH_TOKEN", "source-token"),
+            ("GITHUB_TOKEN", "source-token"),
+            ("GIT_CONFIG_GLOBAL", "/source-profile/gitconfig"),
+            ("SSH_AUTH_SOCK", "/tmp/source-agent.sock"),
+        ];
+        let clear = thegn_core::profile::switch_env_vars_to_clear(
+            source_vars.iter().map(|(name, _)| (*name).to_string()),
+        );
+        let mut child = std::process::Command::new("thegn");
+        for (name, value) in source_vars {
+            child.env(name, value);
+        }
+        for name in clear {
+            child.env_remove(name);
+        }
+        for (name, _) in source_vars {
+            assert!(child.get_envs().any(|(child_name, value)| {
+                child_name == std::ffi::OsStr::new(name) && value.is_none()
+            }));
+        }
+
+        source_db
+            .repo_trust_decide(
+                &shared_path,
+                "source-approval",
+                r#"{"key":"sandbox.mounts","value":"/source-data"}"#,
+                "approved",
+                1,
+            )
+            .unwrap();
+        target_db
+            .repo_trust_decide(
+                &shared_path,
+                "target-different-approval",
+                r#"{"key":"sandbox.mounts","value":"/target-data"}"#,
+                "approved",
+                1,
+            )
+            .unwrap();
+
+        let source_environment = super::effective_environment_for_worktree(
+            &cfg,
+            Some(&source_db),
+            shared.path(),
+            shared.path(),
+            None,
+            &super::approvals_for(&source_db, &shared_path),
+        )
+        .unwrap();
+        let target_environment = super::effective_environment_for_worktree(
+            &cfg,
+            Some(&target_db),
+            shared.path(),
+            shared.path(),
+            None,
+            &super::approvals_for(&target_db, &shared_path),
+        )
+        .unwrap();
+
+        assert!(
+            source_environment
+                .sandbox
+                .mounts
+                .iter()
+                .any(|mount| mount == "/source-data")
+        );
+        assert!(
+            !target_environment
+                .sandbox
+                .mounts
+                .iter()
+                .any(|mount| mount == "/source-data")
+        );
+        let source_identity = thegn_core::identity::resolve(&cfg, &cfg.profiles["work"].identity)
+            .expect("source profile has its named identity");
+        let target_identity =
+            thegn_core::identity::resolve(&cfg, &cfg.profiles["personal"].identity)
+                .expect("target profile has its named identity");
+        assert_eq!(
+            thegn_core::identity::resolved(source_identity)
+                .git_config
+                .as_deref(),
+            Some(source_git_config.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            thegn_core::identity::resolved(target_identity)
+                .git_config
+                .as_deref(),
+            Some(target_git_config.to_string_lossy().as_ref())
+        );
+        let target_credentials = thegn_core::profile::credential_env(target_profile.path(), None);
+        assert!(target_credentials.iter().any(|(name, value)| {
+            *name == "GIT_CONFIG_GLOBAL"
+                && value.as_deref()
+                    == Some(
+                        target_profile
+                            .path()
+                            .join("config/git/config")
+                            .to_string_lossy()
+                            .as_ref(),
+                    )
+        }));
+    }
 
     #[test]
     fn environment_from_reads_refuses_an_unreadable_selection() {
@@ -613,6 +821,69 @@ mod tests {
         assert_eq!(environment.name, "box");
     }
 
+    fn zoned_config() -> thegn_core::config::Config {
+        thegn_core::config::Config {
+            zone: std::collections::BTreeMap::from([(
+                "corp".into(),
+                thegn_core::zone::ZoneConfig {
+                    network_allow: vec!["corp.example".into()],
+                    ..Default::default()
+                },
+            )]),
+            ..thegn_core::config::Config::default()
+        }
+    }
+
+    fn plain_env(
+        cfg: &thegn_core::config::Config,
+        root: &std::path::Path,
+    ) -> thegn_core::env::Environment {
+        environment_from_reads(
+            cfg,
+            root,
+            root,
+            Ok(None),
+            Ok(EnvSelection::none()),
+            &thegn_core::config_resolve::Approvals::deny_all(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn apply_zone_refuses_an_unreadable_zone_membership() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("thegn.db");
+        let db = thegn_core::db::Db::open_at(&path).unwrap();
+        // Break the membership read the way a damaged state DB would.
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch("ALTER TABLE zones RENAME TO zones_unreadable;")
+            .unwrap();
+        let cfg = zoned_config();
+        let mut env = plain_env(&cfg, dir.path());
+        env.sandbox.network_allow = vec!["anywhere.example".into()];
+
+        let error = super::apply_zone(&db, &cfg, "/wt/zoned", &mut env)
+            .expect_err("an unreadable zone membership must not read as unzoned");
+        assert!(format!("{error:#}").contains("zone membership"));
+        assert_eq!(env.sandbox.network_allow, vec!["anywhere.example"]);
+    }
+
+    #[test]
+    fn apply_zone_without_zone_policy_skips_the_membership_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("thegn.db");
+        let db = thegn_core::db::Db::open_at(&path).unwrap();
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch("ALTER TABLE zones RENAME TO zones_unreadable;")
+            .unwrap();
+        let cfg = thegn_core::config::Config::default();
+        let mut env = plain_env(&cfg, dir.path());
+        super::apply_zone(&db, &cfg, "/wt/plain", &mut env)
+            .expect("no [zone.*] policy means nothing to read");
+    }
+
     #[test]
     fn named_profile_does_not_substitute_unshared_credential() {
         let allowed = vec!["ANTHROPIC_API_KEY".to_owned(), "SSH_AUTH_SOCK".to_owned()];
@@ -630,5 +901,150 @@ mod tests {
             "SSH_AUTH_SOCK",
             named_profile_admits
         ));
+    }
+
+    #[test]
+    fn repo_trust_dedup_finds_an_old_source_after_newer_notifications() {
+        use thegn_core::store::NotificationStore;
+
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        let pending = [thegn_core::config_resolve::GatedRequest {
+            key: "sandbox.network".into(),
+            value: serde_json::json!("host"),
+            summary: "network access".into(),
+        }];
+        surface(&db, "/repo", "/worktree", &[], &pending);
+        for index in 0..205 {
+            db.put_notification("other", &format!("newer-{index}"), "newer", "/worktree")
+                .unwrap();
+        }
+
+        surface(&db, "/repo", "/worktree", &[], &pending);
+
+        let notes = db.get_all_notifications(usize::MAX).unwrap();
+        let trust_notes = notes
+            .iter()
+            .filter(|note| note.source_ref.starts_with("repo-trust:"))
+            .count();
+        assert_eq!(trust_notes, 1);
+    }
+
+    #[test]
+    fn zone_egress_dedup_finds_an_old_source_after_newer_notifications() {
+        use thegn_core::store::{NotificationStore, WorkspaceStore, ZoneStore};
+
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        let zone_id = db.create_zone("restricted", 1).unwrap();
+        db.put_workspace("/repo", "repo", "repo").unwrap();
+        db.assign_workspace_zone("/repo", Some(zone_id)).unwrap();
+        let cfg = thegn_core::config::Config {
+            zone: std::collections::BTreeMap::from([(
+                "restricted".into(),
+                thegn_core::zone::ZoneConfig {
+                    network_allow: vec!["allowed.example".into()],
+                    ..Default::default()
+                },
+            )]),
+            ..thegn_core::config::Config::default()
+        };
+        let mut env = thegn_core::env::Environment {
+            name: "default".into(),
+            placement: thegn_core::placement::Placement::Local,
+            sandbox: SandboxConfig {
+                network_allow: vec!["blocked.example".into()],
+                ..Default::default()
+            },
+            data: thegn_core::config::DataMode::LocalExec,
+            unresolved_selection: false,
+        };
+        apply_zone(&db, &cfg, "/repo", &mut env).unwrap();
+        for index in 0..205 {
+            db.put_notification("other", &format!("newer-{index}"), "newer", "/repo")
+                .unwrap();
+        }
+
+        env.sandbox.network_allow = vec!["blocked.example".into()];
+        apply_zone(&db, &cfg, "/repo", &mut env).unwrap();
+
+        let notes = db.get_all_notifications(usize::MAX).unwrap();
+        let zone_notes = notes
+            .iter()
+            .filter(|note| note.source_ref.starts_with("zone-egress:"))
+            .count();
+        assert_eq!(zone_notes, 1);
+    }
+
+    #[test]
+    fn resolver_logs_missing_repo_trust_table_and_keeps_overlay_gated() {
+        use std::io::{self, Write};
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone)]
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+
+        impl Write for Capture {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
+            type Writer = Self;
+
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join(".thegn.toml"),
+            "[sandbox]\nnetwork_allow = [\"blocked.example\"]\n",
+        )
+        .unwrap();
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        db.conn_for_test()
+            .execute_batch("DROP TABLE repo_trust")
+            .unwrap();
+        // A narrowing allow list is sanctioned without trust when the base is
+        // the universe, so give the base a ceiling the overlay host falls outside.
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.sandbox.network_allow = vec!["allowed.example".into()];
+        let root_path = root.path().to_path_buf();
+        let loc = thegn_core::remote::GitLoc::from_db(&root_path.to_string_lossy(), None);
+        let capture = Capture(Arc::new(Mutex::new(Vec::new())));
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .without_time()
+            .with_ansi(false)
+            .with_writer(capture.clone())
+            .finish();
+        let resolved = tracing::subscriber::with_default(subscriber, || {
+            resolve_env_trusted(
+                &cfg,
+                &root_path,
+                &loc,
+                &root_path.to_string_lossy(),
+                &EnvSelection::none(),
+                Some(&db),
+            )
+            .unwrap()
+        });
+
+        assert!(
+            !resolved
+                .environment
+                .sandbox
+                .network_allow
+                .contains(&"blocked.example".to_owned())
+        );
+        let log = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        assert!(log.contains("repo_trust read failed; deny-all"));
+        assert!(log.contains("no such table: repo_trust"));
     }
 }

@@ -22,6 +22,9 @@ use crate::collect::{
 struct StateSlot {
     state: CpuIdleState,
     time: Option<File>,
+    /// `stateN/disable` is runtime-writable, so it is re-read every sample
+    /// (the collector's own 5-tick cadence) instead of only at discovery.
+    disable: PathBuf,
     previous_us: Option<u64>,
 }
 struct CoreSlot {
@@ -59,6 +62,16 @@ impl CpuIdleCollector {
 impl Default for CpuIdleCollector {
     fn default() -> Self {
         Self::new()
+    }
+}
+/// Parse `stateN/disable` (`0`/`1`); anything else or a failed read is `None`.
+fn read_disabled(path: &Path) -> Option<bool> {
+    let mut bytes = [0_u8; 8];
+    let count = File::open(path).ok()?.read(&mut bytes).ok()?;
+    match bytes[..count].trim_ascii() {
+        b"0" => Some(false),
+        b"1" => Some(true),
+        _ => None,
     }
 }
 fn read_time(file: Option<&File>) -> Option<u64> {
@@ -109,12 +122,8 @@ impl Collector for CpuIdleCollector {
                 let state_name = Self::text(&path.join("name"));
                 let latency_us =
                     Self::text(&path.join("latency")).and_then(|value| value.parse().ok());
-                let disabled =
-                    Self::text(&path.join("disable")).and_then(|value| match value.as_str() {
-                        "0" => Some(false),
-                        "1" => Some(true),
-                        _ => None,
-                    });
+                let disable = path.join("disable");
+                let disabled = read_disabled(&disable);
                 states.push(StateSlot {
                     state: CpuIdleState {
                         index,
@@ -124,6 +133,7 @@ impl Collector for CpuIdleCollector {
                         residency_pct: None,
                     },
                     time: File::open(path.join("time")).ok(),
+                    disable,
                     previous_us: None,
                 });
             }
@@ -168,6 +178,7 @@ impl Collector for CpuIdleCollector {
                     all_held_states_valid = false;
                 }
                 slot.previous_us = current;
+                slot.state.disabled = read_disabled(&slot.disable);
                 state.index = slot.state.index;
                 state.name.clone_from(&slot.state.name);
                 state.latency_us = slot.state.latency_us;

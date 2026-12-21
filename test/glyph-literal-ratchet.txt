@@ -42,3 +42,10 @@ search_everywhere.rs
 search_overlay.rs
 seg.rs
 workspace_picker.rs
+
+# THE-3609 (eint-3): the GPU sparkline test asserts the rendered unicode glyph.
+monitor/tabs/gpu/gpu_view_tests.rs
+
+# menu.rs (fint-5 lane): TEST-ONLY literals asserting a rendered caret glyph
+# survives wide-character clipping; production menu glyphs are unchanged.
+menu.rs

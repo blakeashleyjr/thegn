@@ -3,6 +3,9 @@ use std::path::Path;
 
 pub(crate) const FILE: &str = "git-audit.jsonl";
 pub(crate) const PREV: &str = "git-audit.1.jsonl";
+/// Advisory lock serializing the size check, rotation and append across
+/// processes. Never unlinked: unlinking would race `flock` against a re-open.
+pub(crate) const LOCK: &str = "git-audit.lock";
 const MAX_BYTES: u64 = 1 << 20;
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -56,6 +59,11 @@ pub(crate) fn record_in(
     let mut line = serde_json::to_vec(&clean).map_err(std::io::Error::other)?;
     line.push(b'\n');
 
+    // Two writers that both saw a full log would both rotate: the second
+    // would delete the first's fresh `PREV` (losing a whole log's history) or
+    // hit ENOENT on its rename. Hold one lock across check, rotate and append.
+    let lock = dir.open_or_create_regular_nofollow(LOCK)?;
+    lock.lock()?;
     let mut file = dir.open_or_create_regular_nofollow_append(FILE)?;
     if file.metadata()?.len() >= max_bytes {
         drop(file);
@@ -63,7 +71,10 @@ pub(crate) fn record_in(
         dir.rename_child(FILE, PREV)?;
         file = dir.open_or_create_regular_nofollow_append(FILE)?;
     }
-    file.write_all(&line)
+    let written = file.write_all(&line);
+    drop(file);
+    lock.unlock()?;
+    written
 }
 
 fn clean_field(value: &str) -> String {
@@ -137,6 +148,39 @@ mod tests {
         let current_json: serde_json::Value =
             serde_json::from_str(current.trim()).expect("json line");
         assert_eq!(current_json["action"], "pull");
+    }
+
+    #[test]
+    fn concurrent_rotations_never_fail_or_lose_the_previous_log() {
+        // THE-3461: with a cap of one byte every append rotates. Unlocked,
+        // racing writers both rotate: one's rename hits ENOENT (an error and a
+        // dropped event) or removes the other's just-rotated previous log.
+        let state = IsolatedState::new();
+        let anchor = state.state_home().join("thegn");
+        std::fs::create_dir_all(&anchor).unwrap();
+        let threads = 8;
+        let rounds = 40;
+        let barrier = Arc::new(std::sync::Barrier::new(threads));
+        let handles: Vec<_> = (0..threads)
+            .map(|_| {
+                let dir = ensure_private_dir_beneath(&anchor, Path::new("provider")).unwrap();
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    (0..rounds)
+                        .map(|_| record_in(&dir, &event("pull"), 1))
+                        .filter(Result::is_err)
+                        .count()
+                })
+            })
+            .collect();
+        let failures: usize = handles.into_iter().map(|h| h.join().unwrap()).sum();
+        assert_eq!(failures, 0, "every racing append succeeds");
+
+        let previous = std::fs::read_to_string(audit_path(&state, PREV)).unwrap();
+        let current = std::fs::read_to_string(audit_path(&state, FILE)).unwrap();
+        assert_eq!(previous.lines().count(), 1, "{previous:?}");
+        assert_eq!(current.lines().count(), 1, "{current:?}");
     }
 
     #[test]

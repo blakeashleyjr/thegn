@@ -7,7 +7,7 @@
 # host's own unit tests; this covers the shell-invocable surface, including the
 # cross-profile session migration boundary.
 #
-# Usage: test/smoke.sh [path-to-thegn]   (defaults to ./target/debug/thegn)
+# Usage: test/smoke.sh [path-to-thegn]   (defaults to $CARGO_TARGET_DIR/debug/thegn)
 set -euo pipefail
 
 # The gate history guard requires its fixture repo and Git metadata to be
@@ -17,13 +17,31 @@ set -euo pipefail
 # set their unsafe permissions explicitly with chmod.
 umask 077
 
-SZ="${1:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/target/debug/thegn}"
-# Resolve to an absolute path — the test cd's into a temp repo before running it.
-SZ="$(cd "$(dirname "$SZ")" && pwd)/$(basename "$SZ")"
+SMOKE_ROOT="$(cd -P "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+SZ="${1:-${CARGO_TARGET_DIR:-$SMOKE_ROOT/target}/debug/thegn}"
+# Resolve physically before the test changes directory. Lexical normalization
+# would change Cargo's interpretation of paths containing symlink/.. segments.
+SZ="$(cd -P "$(dirname "$SZ")" && pwd -P)/$(basename "$SZ")"
 [[ -x $SZ ]] || {
   echo "not executable: $SZ (run: cargo build)" >&2
   exit 1
 }
+
+# Refuse a binary built from another commit (THE-3101): with CARGO_TARGET_DIR
+# set, an old ./target/debug/thegn once turned a green tree into 32 smoke
+# failures. Checked before the isolation below, which empties git's global
+# config (safe.directory included). SMOKE_ALLOW_STALE_BINARY=1 tests it anyway.
+# shellcheck source=test/lib/binary_freshness.sh disable=SC1091
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/binary_freshness.sh"
+if [[ ${SMOKE_ALLOW_STALE_BINARY:-0} != 1 ]]; then
+  smoke_fresh_rc=0
+  thegn_binary_freshness "$SZ" "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)" || smoke_fresh_rc=$?
+  if [[ $smoke_fresh_rc -eq 1 || $smoke_fresh_rc -eq 3 ]]; then
+    echo "smoke: refusing a stale binary. Rebuild it (just build; check CARGO_TARGET_DIR)," >&2
+    echo "smoke: or set SMOKE_ALLOW_STALE_BINARY=1 to test it anyway." >&2
+    exit 1
+  fi
+fi
 
 # shellcheck source=test/lib/podman_pause.sh disable=SC1091
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/podman_pause.sh"
@@ -300,98 +318,98 @@ echo "thegn smoke test"
 # Container discovery is read-only and degrades to an empty array when no OCI
 # runtime is installed on the machine running smoke.
 check "sandbox ls --json emits an array without requiring a runtime" \
-  "'$SZ' sandbox ls --json | grep -Eq '^\\[.*\\]$'"
+  "\"\$SZ\" sandbox ls --json | grep -Eq '^\\[.*\\]$'"
 
 # Directory-agnostic repo discovery: finds the two repos under the scan root,
 # and not the one outside it — regardless of $PWD.
 check "repos discovers repos under repo_roots" \
-  "[[ \$('$SZ' repos | wc -l) -eq 2 ]]"
+  "[[ \$(\"\$SZ\" repos | wc -l) -eq 2 ]]"
 check "discovery is scoped to repo_roots (excludes outside repos)" \
-  "! '$SZ' repos | grep -q '/repo$'"
+  "! \"\$SZ\" repos | grep -q '/repo$'"
 
 # config: effective value lookup + validation.
 check "config get returns a known key" \
-  "[[ -n \$('$SZ' config get picker) ]]"
+  "[[ -n \$(\"\$SZ\" config get picker) ]]"
 check "config validate succeeds on the seeded config" \
-  "'$SZ' config validate >/dev/null 2>&1"
+  "\"\$SZ\" config validate >/dev/null 2>&1"
 # A malformed config is NOT a validate failure -- thegn warns and falls back to
 # defaults, which validate cleanly. Every check that depends on a seeded key
 # would then silently test the default instead, so assert the seed really parsed.
 check "the seeded config parses (no fallback to defaults)" \
-  "! '$SZ' config validate 2>&1 | grep -q 'parse error'"
+  "! \"\$SZ\" config validate 2>&1 | grep -q 'parse error'"
 check "config show emits TOML" \
-  "'$SZ' config show | grep -q 'worktrees_dir'"
+  "\"\$SZ\" config show | grep -q 'worktrees_dir'"
 check "sandbox vpn config parses and surfaces the provider" \
-  "'$SZ' config show | grep -q 'tailscale'"
+  "\"\$SZ\" config show | grep -q 'tailscale'"
 check "config get reads a nested vpn key" \
-  "[[ \$('$SZ' config get sandbox.vpn.provider 2>/dev/null) == 'tailscale' || -n \$('$SZ' config show | grep -A2 'sandbox.vpn') ]]"
+  "[[ \$(\"\$SZ\" config get sandbox.vpn.provider 2>/dev/null) == 'tailscale' || -n \$(\"\$SZ\" config show | grep -A2 'sandbox.vpn') ]]"
 # A pre-existing bad enum value in some OTHER key must NOT block setting an
 # unrelated valid key (the whole-file re-validate only rolls back NEW errors).
 # Isolated config dir so the seeded config above stays clean.
 check "config set of a valid key survives a pre-existing bad value elsewhere" \
-  "D=\$(mktemp -d); mkdir -p \"\$D/thegn\"; printf 'lifecycle.eager = \"bogus\"\n' > \"\$D/thegn/config.toml\"; XDG_CONFIG_HOME=\"\$D\" '$SZ' config set picker fzf >/dev/null 2>&1 && XDG_CONFIG_HOME=\"\$D\" '$SZ' config get picker | grep -q fzf"
+  "D=\$(mktemp -d); mkdir -p \"\$D/thegn\"; printf 'lifecycle.eager = \"bogus\"\n' > \"\$D/thegn/config.toml\"; XDG_CONFIG_HOME=\"\$D\" \"\$SZ\" config set picker fzf >/dev/null 2>&1 && XDG_CONFIG_HOME=\"\$D\" \"\$SZ\" config get picker | grep -q fzf"
 
 # Model proxy (THE-58): opt-in and additive — disabled by default, nothing runs.
 check "model proxy is disabled by default" \
-  "'$SZ' proxy status --json | python3 -c 'import json,sys; s=json.load(sys.stdin); p=s[\"tgproxy\"]; status=s[\"tgproxy_status\"]; assert s[\"enabled\"] is False; assert (p is None and \"not installed\" in status and \"cargo install --path crates/thegn-proxy\" in status) or (p is not None and status == p), s'"
+  "\"\$SZ\" proxy status --json | python3 -c 'import json,sys; s=json.load(sys.stdin); p=s[\"tgproxy\"]; status=s[\"tgproxy_status\"]; assert s[\"enabled\"] is False; assert (p is None and \"not installed\" in status and \"cargo install --path crates/thegn-proxy\" in status) or (p is not None and status == p), s'"
 # SecretRef-only key custody: a raw literal api_key must fail `config validate`.
 check "config validate rejects a raw-literal model_proxy api_key" \
-  "D=\$(mktemp -d); mkdir -p \"\$D/thegn\"; printf '[model_proxy]\nenabled = true\n\n[[model_proxy.providers]]\nname = \"x\"\nkind = \"openai\"\nbase_url = \"https://x\"\napi_key = \"sk-raw-literal\"\n' > \"\$D/thegn/config.toml\"; ! XDG_CONFIG_HOME=\"\$D\" '$SZ' config validate >/dev/null 2>&1"
+  "D=\$(mktemp -d); mkdir -p \"\$D/thegn\"; printf '[model_proxy]\nenabled = true\n\n[[model_proxy.providers]]\nname = \"x\"\nkind = \"openai\"\nbase_url = \"https://x\"\napi_key = \"sk-raw-literal\"\n' > \"\$D/thegn/config.toml\"; ! XDG_CONFIG_HOME=\"\$D\" \"\$SZ\" config validate >/dev/null 2>&1"
 
 # `config get` resolves ANY dotted key, not a hand-maintained allowlist — the
 # whole nested surface (every [merge_queue] key, ui.*, …) used to exit 1 with
 # empty output while `config explain` resolved the same path fine.
 check "config get reads a nested merge_queue key" \
-  "[[ -n \$('$SZ' config get merge_queue.on_landed) ]]"
+  "[[ -n \$(\"\$SZ\" config get merge_queue.on_landed) ]]"
 check "config get --json emits a real bool, not a quoted string" \
-  "[[ \$('$SZ' config get merge_queue.auto_land --json) == 'true' ]]"
+  "[[ \$(\"\$SZ\" config get merge_queue.auto_land --json) == 'true' ]]"
 check "config get still errors on an unknown key" \
-  "! '$SZ' config get merge_queue.no_such_key >/dev/null 2>&1"
+  "! \"\$SZ\" config get merge_queue.no_such_key >/dev/null 2>&1"
 # `config set` can write sequence values; every value used to be written as a
 # TOML string, so array-typed keys had no CLI path at all.
 check "config set writes a real TOML array" \
-  "D=\$(mktemp -d); mkdir -p \"\$D/thegn\"; XDG_CONFIG_HOME=\"\$D\" '$SZ' config set merge_queue.regenerate_paths '[\"a.lock\", \"b.lock\"]' >/dev/null 2>&1 && XDG_CONFIG_HOME=\"\$D\" '$SZ' config get merge_queue.regenerate_paths --json | grep -q '\\[\"a.lock\",\"b.lock\"\\]'"
+  "D=\$(mktemp -d); mkdir -p \"\$D/thegn\"; XDG_CONFIG_HOME=\"\$D\" \"\$SZ\" config set merge_queue.regenerate_paths '[\"a.lock\", \"b.lock\"]' >/dev/null 2>&1 && XDG_CONFIG_HOME=\"\$D\" \"\$SZ\" config get merge_queue.regenerate_paths --json | grep -q '\\[\"a.lock\",\"b.lock\"\\]'"
 # Push-to-phone (THE-12): the command inbox must refuse to half-enable — an
 # `enabled = true` with no SecretRef secret (and an empty allow list) is a
 # startup config error, not a silent no-op. Isolated config dir so the seeded
 # config stays clean.
 check "config validate rejects a push inbox enabled without a secret" \
-  "D=\$(mktemp -d); mkdir -p \"\$D/thegn\"; printf '[notifications.push.inbox]\nenabled = true\ntopic = \"cmd\"\n' > \"\$D/thegn/config.toml\"; ! XDG_CONFIG_HOME=\"\$D\" '$SZ' config validate >/dev/null 2>&1"
+  "D=\$(mktemp -d); mkdir -p \"\$D/thegn\"; printf '[notifications.push.inbox]\nenabled = true\ntopic = \"cmd\"\n' > \"\$D/thegn/config.toml\"; ! XDG_CONFIG_HOME=\"\$D\" \"\$SZ\" config validate >/dev/null 2>&1"
 # A well-formed outbound push config (even pointed at an unreachable server)
 # loads and renders green — the doctor probe is offline (no network round-trip),
 # so nothing hangs.
 check "config with an outbound push channel loads and doctor renders it" \
-  "D=\$(mktemp -d); mkdir -p \"\$D/thegn\"; printf '[notifications.push]\nkind = \"ntfy\"\nserver = \"http://127.0.0.1:9\"\ntopic = \"t\"\n' > \"\$D/thegn/config.toml\"; XDG_CONFIG_HOME=\"\$D\" '$SZ' config validate >/dev/null 2>&1 && XDG_CONFIG_HOME=\"\$D\" '$SZ' doctor | grep -q 'push out'"
+  "D=\$(mktemp -d); mkdir -p \"\$D/thegn\"; printf '[notifications.push]\nkind = \"ntfy\"\nserver = \"http://127.0.0.1:9\"\ntopic = \"t\"\n' > \"\$D/thegn/config.toml\"; XDG_CONFIG_HOME=\"\$D\" \"\$SZ\" config validate >/dev/null 2>&1 && XDG_CONFIG_HOME=\"\$D\" \"\$SZ\" doctor | grep -q 'push out'"
 # Transport retry (THE-86): a `[pipeline.transport_retry]` override — including
 # a REPLACED signature list — parses and validates. Isolated config dir so the
 # seeded config stays clean.
 check "config validate accepts a [pipeline.transport_retry] override" \
-  "D=\$(mktemp -d); mkdir -p \"\$D/thegn\"; printf '[pipeline.transport_retry]\nenabled = true\nmax_attempts = 2\ntransport_signatures = [\"overloaded_error\", \"socket hang up\"]\nlimit_signatures = [\"weekly limit\"]\n' > \"\$D/thegn/config.toml\"; XDG_CONFIG_HOME=\"\$D\" '$SZ' config validate >/dev/null 2>&1"
+  "D=\$(mktemp -d); mkdir -p \"\$D/thegn\"; printf '[pipeline.transport_retry]\nenabled = true\nmax_attempts = 2\ntransport_signatures = [\"overloaded_error\", \"socket hang up\"]\nlimit_signatures = [\"weekly limit\"]\n' > \"\$D/thegn/config.toml\"; XDG_CONFIG_HOME=\"\$D\" \"\$SZ\" config validate >/dev/null 2>&1"
 # doctor surfaces the resolved paths, so a missing repo_root / a relocated $HOME
 # is one glance instead of "you have no repos".
 check "doctor reports a Paths section" \
-  "'$SZ' doctor | grep -q '^Paths'"
+  "\"\$SZ\" doctor | grep -q '^Paths'"
 check "doctor reports a Mobile access section" \
-  "'$SZ' doctor | grep -q '^Mobile access'"
+  "\"\$SZ\" doctor | grep -q '^Mobile access'"
 check "doctor states the fail-closed default floor" \
-  "D=\$(mktemp -d); mkdir -p \"\$D/config/thegn\"; printf '[sandbox]\\nenabled = true\\n' > \"\$D/config/thegn/config.toml\"; env -u THEGN_SANDBOX_BACKEND XDG_CONFIG_HOME=\"\$D/config\" '$SZ' doctor | grep -q '^  floor         shared-kernel (on miss: fail; default)$'"
+  "D=\$(mktemp -d); mkdir -p \"\$D/config/thegn\"; printf '[sandbox]\\nenabled = true\\n' > \"\$D/config/thegn/config.toml\"; env -u THEGN_SANDBOX_BACKEND XDG_CONFIG_HOME=\"\$D/config\" \"\$SZ\" doctor | grep -q '^  floor         shared-kernel (on miss: fail; default)$'"
 check "doctor reports devcontainer selection and provider status" \
-  "D2=\$(mktemp -d); mkdir -p \"\$D2/repo/.devcontainer\"; git init -q \"\$D2/repo\"; printf '{\"image\":\"alpine\"}\n' > \"\$D2/repo/.devcontainer/devcontainer.json\"; (cd \"\$D2/repo\" && XDG_STATE_HOME=\"\$D2/state\" '$SZ' doctor --json | grep -q '\"devcontainer\"')"
+  "D2=\$(mktemp -d); mkdir -p \"\$D2/repo/.devcontainer\"; git init -q \"\$D2/repo\"; printf '{\"image\":\"alpine\"}\n' > \"\$D2/repo/.devcontainer/devcontainer.json\"; (cd \"\$D2/repo\" && XDG_STATE_HOME=\"\$D2/state\" \"\$SZ\" doctor --json | grep -q '\"devcontainer\"')"
 # The drawer's file-manager provider is a seam like every other backend: it
 # reports a row in the Providers section (seam "files", provider "yazi" by
 # default) with its availability + caps.
 check "doctor reports the drawer file-manager provider" \
-  "'$SZ' doctor | grep -q '^Providers' && '$SZ' doctor --json | grep -q '\"seam\": \"files\"'"
+  "\"\$SZ\" doctor | grep -q '^Providers' && \"\$SZ\" doctor --json | grep -q '\"seam\": \"files\"'"
 
 # Diagnostics: the identification block (version / channel / build / OS, daemon
 # reachability, log sinks) in both text and JSON.
 echo "diagnostics:"
 check "doctor reports an Installation identification block" \
-  "'$SZ' doctor | grep -q '^Installation' && '$SZ' doctor | grep -q '^Logs (\[log\])'"
+  "\"\$SZ\" doctor | grep -q '^Installation' && \"\$SZ\" doctor | grep -q '^Logs (\[log\])'"
 check "doctor --json carries the identification block" \
-  "'$SZ' doctor --json | grep -q '\"identification\"' && '$SZ' doctor --json | grep -q '\"version\"'"
+  "\"\$SZ\" doctor --json | grep -q '\"identification\"' && \"\$SZ\" doctor --json | grep -q '\"version\"'"
 check "doctor lists the log sinks with their caps" \
-  "'$SZ' doctor | grep -q 'thegn-stderr.log' && '$SZ' doctor | grep -q 'thegn-daemon.log'"
+  "\"\$SZ\" doctor | grep -q 'thegn-stderr.log' && \"\$SZ\" doctor | grep -q 'thegn-daemon.log'"
 
 # Completions health: doctor reports, per shell AND per command name, where a
 # completion file is installed and whether it is current. Nothing is installed
@@ -399,16 +417,16 @@ check "doctor lists the log sinks with their caps" \
 # pins that an absent install is a report line carrying its fix command, never
 # a doctor failure.
 check "doctor reports a Completions section" \
-  "'$SZ' doctor | grep -q '^Completions'"
+  "\"\$SZ\" doctor | grep -q '^Completions'"
 check "doctor --json carries a completions row per shell and command" \
-  "'$SZ' doctor --json | python3 -c 'import json,sys; r=json.load(sys.stdin)[\"completions\"]; assert {x[\"shell\"] for x in r} == {\"zsh\",\"bash\",\"fish\"}, r; assert {x[\"command\"] for x in r} == {\"thegn\",\"tg\"}, r'"
+  "\"\$SZ\" doctor --json | python3 -c 'import json,sys; r=json.load(sys.stdin)[\"completions\"]; assert {x[\"shell\"] for x in r} == {\"zsh\",\"bash\",\"fish\"}, r; assert {x[\"command\"] for x in r} == {\"thegn\",\"tg\"}, r'"
 check "doctor exits 0 with no completions installed, and names the fix" \
-  "'$SZ' doctor >/dev/null && '$SZ' doctor | grep -q 'absent.*run: thegn completions zsh > '"
+  "\"\$SZ\" doctor >/dev/null && \"\$SZ\" doctor | grep -q 'absent.*run: .*thegn completions zsh > '"
 # The value-source seam's third leg: a slot that deliberately does not complete
 # says so, with its reason, instead of looking like a bug.
 check "doctor names the reserved completion value sources" \
-  "'$SZ' doctor | grep -qE '^  value sources +[0-9]+ live, [0-9]+ reserved$' \
-     && '$SZ' doctor | grep -q 'branch .*reserved: git I/O'"
+  "\"\$SZ\" doctor | grep -qE '^  value sources +[0-9]+ live, [0-9]+ reserved$' \
+     && \"\$SZ\" doctor | grep -q 'branch .*reserved: git I/O'"
 
 # A deliberate panic (test-only hook) must write a crash report even with no
 # logging configured, recording the version, the process kind, and a backtrace.
@@ -435,11 +453,11 @@ check "the bundle redacts the seeded token (no plaintext secret)" \
 
 # mcp serve: the read-only docs endpoint answers JSON-RPC over stdio.
 check "mcp serve initialize reports the docs server" \
-  "printf '%s\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}' | '$SZ' mcp serve | grep -q 'thegn-docs'"
+  "printf '%s\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}' | \"\$SZ\" mcp serve | grep -q 'thegn-docs'"
 check "mcp serve tools/list advertises search_docs" \
-  "printf '%s\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}' | '$SZ' mcp serve | grep -q 'search_docs'"
+  "printf '%s\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}' | \"\$SZ\" mcp serve | grep -q 'search_docs'"
 check "mcp serve search_docs finds the merge-queue help page" \
-  "printf '%s\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"search_docs\",\"arguments\":{\"query\":\"merge queue\"}}}' | '$SZ' mcp serve | grep -q 'merge-queue'"
+  "printf '%s\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"search_docs\",\"arguments\":{\"query\":\"merge queue\"}}}' | \"\$SZ\" mcp serve | grep -q 'merge-queue'"
 
 # ── mcp proxy hub: end-to-end against a stub stdio MCP server ────────────────
 # A tiny substring-matching MCP server (no JSON parser needed): it advertises
@@ -473,33 +491,33 @@ scope = "global"
 EOF
 
 check "mcp proxy initialize reports the proxy server" \
-  "printf '%s\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}' | '$SZ' mcp proxy | grep -q 'thegn-mcp-proxy'"
+  "printf '%s\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}' | \"\$SZ\" mcp proxy | grep -q 'thegn-mcp-proxy'"
 check "mcp proxy namespaces the exposed tool" \
-  "printf '%s\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}' | '$SZ' mcp proxy | grep -q 'stub__echo'"
+  "printf '%s\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}' | \"\$SZ\" mcp proxy | grep -q 'stub__echo'"
 check "mcp proxy default-deny hides the unexposed tool" \
-  "! { printf '%s\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}' | '$SZ' mcp proxy | grep -q 'stub__danger'; }"
+  "! { printf '%s\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}' | \"\$SZ\" mcp proxy | grep -q 'stub__danger'; }"
 check "mcp proxy routes a call to the exposed tool" \
-  "printf '%s\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"stub__echo\",\"arguments\":{}}}' | '$SZ' mcp proxy | grep -q 'echoed'"
+  "printf '%s\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"stub__echo\",\"arguments\":{}}}' | \"\$SZ\" mcp proxy | grep -q 'echoed'"
 check "mcp proxy refuses a filtered tool call" \
-  "printf '%s\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"stub__danger\",\"arguments\":{}}}' | '$SZ' mcp proxy | grep -q 'no such tool'"
+  "printf '%s\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"stub__danger\",\"arguments\":{}}}' | \"\$SZ\" mcp proxy | grep -q 'no such tool'"
 check "mcp list shows the exposed-vs-hidden proxy policy" \
-  "'$SZ' mcp list | grep -q 'proxy: exposed'"
+  "\"\$SZ\" mcp list | grep -q 'proxy: exposed'"
 check "mcp emit --proxy is secret-free (no env block)" \
-  "! { '$SZ' mcp emit --proxy | grep -q '\"env\"'; }"
+  "! { \"\$SZ\" mcp emit --proxy | grep -q '\"env\"'; }"
 check "mcp emit --proxy carries the proxy argv" \
-  "'$SZ' mcp emit --proxy | grep -q '\"mcp\"'"
+  "\"\$SZ\" mcp emit --proxy | grep -q '\"mcp\"'"
 check "mcp preset list includes a local memory preset" \
-  "'$SZ' mcp preset list | grep -q 'memory-graph'"
+  "\"\$SZ\" mcp preset list | grep -q 'memory-graph'"
 check "mcp preset show prints a config block" \
-  "'$SZ' mcp preset show memory-graph | grep -q '\\[mcp_servers.memory-graph\\]'"
+  "\"\$SZ\" mcp preset show memory-graph | grep -q '\\[mcp_servers.memory-graph\\]'"
 check "mcp secret list is empty and value-free by default" \
-  "'$SZ' mcp secret list | grep -q 'no thegn-managed'"
+  "\"\$SZ\" mcp secret list | grep -q 'no thegn-managed'"
 check "mcp wire --agent claude writes a marked secret-free entry" \
-  "'$SZ' mcp wire --agent claude >/dev/null 2>&1 && grep -q 'x-thegn-managed' \"\$HOME/.claude.json\" && ! grep -q '\"env\"' \"\$HOME/.claude.json\""
+  "\"\$SZ\" mcp wire --agent claude >/dev/null 2>&1 && grep -q 'x-thegn-managed' \"\$HOME/.claude.json\" && ! grep -q '\"env\"' \"\$HOME/.claude.json\""
 check "mcp wire --agent claude --remove is reversible" \
-  "'$SZ' mcp wire --agent claude --remove >/dev/null 2>&1 && ! grep -q 'thegn' \"\$HOME/.claude.json\""
+  "\"\$SZ\" mcp wire --agent claude --remove >/dev/null 2>&1 && ! grep -q 'thegn' \"\$HOME/.claude.json\""
 check "doctor reports the mcp proxy hub section" \
-  "'$SZ' doctor | grep -q 'MCP proxy hub'"
+  "\"\$SZ\" doctor | grep -q 'MCP proxy hub'"
 
 # A hand-built worktree exercises diff/pr/list against real git state without
 # the interactive host (worktree creation is a compositor action now).
@@ -511,62 +529,62 @@ git -C "$WT" commit -q -m work
 echo more >>"$WT/f.txt"
 
 check "diff emits without error" \
-  "'$SZ' diff --worktree '$WT' --base main >/dev/null 2>&1"
+  "\"\$SZ\" diff --worktree '$WT' --base main >/dev/null 2>&1"
 check "diff --stat emits without error" \
-  "'$SZ' diff --worktree '$WT' --base main --stat >/dev/null 2>&1"
+  "\"\$SZ\" diff --worktree '$WT' --base main --stat >/dev/null 2>&1"
 
 # pr status degrades gracefully on a repo with no remote / no gh PR (exit 0).
 check "pr status degrades gracefully (exit 0)" \
-  "'$SZ' pr status --worktree '$WT' >/dev/null 2>&1"
+  "\"\$SZ\" pr status --worktree '$WT' >/dev/null 2>&1"
 
 # The in-app PR workflow's headless seams (comment / review / diff) parse and
 # surface in --help (the acting paths need gh + a real PR, so only parsing is
 # hermetic here).
 check "pr comment subcommand parses" \
-  "'$SZ' pr comment --help >/dev/null 2>&1"
+  "\"\$SZ\" pr comment --help >/dev/null 2>&1"
 check "pr review subcommand parses" \
-  "'$SZ' pr review --help >/dev/null 2>&1"
+  "\"\$SZ\" pr review --help >/dev/null 2>&1"
 check "pr diff subcommand parses" \
-  "'$SZ' pr diff --help >/dev/null 2>&1"
+  "\"\$SZ\" pr diff --help >/dev/null 2>&1"
 
 # Hosts-as-resources CLI: list shows the seeded host; status renders an
 # unprovisioned host; rm-cache refuses without --force and succeeds with it.
 check "host list shows the seeded [host.*]" \
-  "'$SZ' host list | grep -q smoke-local"
+  "\"\$SZ\" host list | grep -q smoke-local"
 check "host status renders an unprovisioned host" \
-  "'$SZ' host status smoke-local | grep -q unprovisioned"
+  "\"\$SZ\" host status smoke-local | grep -q unprovisioned"
 check "host rm-cache refuses without --force" \
-  "! '$SZ' host rm-cache smoke-local >/dev/null 2>&1"
+  "! \"\$SZ\" host rm-cache smoke-local >/dev/null 2>&1"
 check "host rm-cache --force succeeds" \
-  "'$SZ' host rm-cache smoke-local --force >/dev/null 2>&1"
+  "\"\$SZ\" host rm-cache smoke-local --force >/dev/null 2>&1"
 
 # Inbound tailnet discovery degrades cleanly with no usable tailscale client:
 # non-zero exit, a message that NAMES the missing binary, and no panic. The
 # client is the bogus [host_discovery.tailnet] tailscale_bin seeded above, so
 # both checks hold whether or not the runner has a real tailscale on PATH.
 check "host discover exits non-zero when the tailscale client is missing" \
-  "! '$SZ' host discover >/dev/null 2>&1"
+  "! \"\$SZ\" host discover >/dev/null 2>&1"
 # Capture, then grep -- NOT `thegn ... | grep`: under `set -o pipefail` the
 # command's (expected, asserted above) non-zero exit fails the whole pipeline
 # even when grep matches, so the piped form could never go green.
 check "host discover names the missing client (no panic)" \
-  "out=\$('$SZ' host discover 2>&1) || true
+  "out=\$(\"\$SZ\" host discover 2>&1) || true
    printf '%s' \"\$out\" | grep -q 'not found on PATH' &&
      printf '%s' \"\$out\" | grep -q 'thegn-smoke-tailscale-xyz' &&
      ! printf '%s' \"\$out\" | grep -qi 'panicked'"
 check "host.discover is a catalog row (read scope), CLI surface" \
-  "'$SZ' api list | grep -E '^host.discover' | grep -q 'read'"
+  "\"\$SZ\" api list | grep -E '^host.discover' | grep -q 'read'"
 
 # GOLDEN PATH (gated: needs podman + registry egress): a first provision does
 # the work; the second must be a DB-only no-op that reports zero transfers
 # (its event trail gains no new 'deliver' rows). TG_SMOKE_HOST_LIVE=1 enables.
 if [[ ${TG_SMOKE_HOST_LIVE:-} == "1" ]] && command -v podman >/dev/null 2>&1; then
   check "host provision reaches ready (live)" \
-    "'$SZ' host provision smoke-local </dev/null"
+    "\"\$SZ\" host provision smoke-local </dev/null"
   DBH="$XDG_STATE_HOME/thegn/thegn.db"
   delivers_before="$(sqlite3 "$DBH" "SELECT count(*) FROM host_events WHERE step='deliver'")"
   check "second host provision is a no-op (live)" \
-    "'$SZ' host provision smoke-local </dev/null"
+    "\"\$SZ\" host provision smoke-local </dev/null"
   delivers_after="$(sqlite3 "$DBH" "SELECT count(*) FROM host_events WHERE step='deliver'")"
   check "second provision transferred nothing (golden path)" \
     "[[ '$delivers_before' -eq '$delivers_after' ]]"
@@ -579,15 +597,15 @@ fi
 mkdir -p "$WT/.github/workflows"
 echo "on: push" >"$WT/.github/workflows/ci.yml"
 check "ci detect finds the seeded GitHub Actions workflow" \
-  "'$SZ' ci detect --worktree '$WT' | grep -q 'GitHub Actions'"
+  "\"\$SZ\" ci detect --worktree '$WT' | grep -q 'GitHub Actions'"
 check "ci runs degrades gracefully (exit 0)" \
-  "'$SZ' ci runs --worktree '$WT' >/dev/null 2>&1"
+  "\"\$SZ\" ci runs --worktree '$WT' >/dev/null 2>&1"
 
 # list works against the DB (empty here is fine — must not error).
 check "list runs without error" \
-  "'$SZ' list >/dev/null 2>&1"
+  "\"\$SZ\" list >/dev/null 2>&1"
 check "recent runs without error" \
-  "'$SZ' recent >/dev/null 2>&1"
+  "\"\$SZ\" recent >/dev/null 2>&1"
 
 # ci log cache rows are bound to the provider context they were captured for
 # (THE-543): with no provider known for this worktree, a seeded row is never
@@ -598,13 +616,13 @@ if command -v sqlite3 >/dev/null 2>&1; then
   CIHEAD="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
   sqlite3 "$CIDB" "INSERT OR REPLACE INTO ci_log_cache (worktree, run_id, job_id, job_name, head_sha, text, truncated, redacted, fetched_at) VALUES ('$WT', '7101', '7202', 'build', '$CIHEAD', 'smoke cached failure line' || char(10) || 'token=smoke-secret-value' || char(10), 0, 2, $(date +%s))"
   check "ci log withholds a cached entry when no provider context is known" \
-    "! '$SZ' ci log 7101 7202 --worktree '$WT' --json 2>/dev/null | grep -q '\"source\":\"cache\"'"
+    "! \"\$SZ\" ci log 7101 7202 --worktree '$WT' --json 2>/dev/null | grep -q '\"source\":\"cache\"'"
   check "ci log does not print unbound cached text" \
-    "! '$SZ' ci log 7101 7202 --worktree '$WT' 2>/dev/null | grep -q 'smoke cached failure line'"
+    "! \"\$SZ\" ci log 7101 7202 --worktree '$WT' 2>/dev/null | grep -q 'smoke cached failure line'"
   check "ci log re-redacts a cached credential on read" \
-    "! '$SZ' ci log 7101 7202 --worktree '$WT' --json | grep -q 'smoke-secret-value'"
+    "! \"\$SZ\" ci log 7101 7202 --worktree '$WT' --json | grep -q 'smoke-secret-value'"
   check "ci log never reports a cache source for an uncached job" \
-    "! '$SZ' ci log 7101 7203 --worktree '$WT' --json 2>/dev/null | grep -q '\"source\":\"cache\"'"
+    "! \"\$SZ\" ci log 7101 7203 --worktree '$WT' --json 2>/dev/null | grep -q '\"source\":\"cache\"'"
 else
   echo "  skip ci log cache-first checks (sqlite3 not on PATH)"
 fi
@@ -612,11 +630,11 @@ fi
 # ── CLI surface v2: wt/repo namespaces + headless lifecycle + --json ─────────
 # Namespaced spellings mirror the (hidden but functional) legacy verbs.
 check "wt list matches legacy list" \
-  "[[ \"\$('$SZ' wt list)\" == \"\$('$SZ' list)\" ]]"
+  "[[ \"\$(\"\$SZ\" wt list)\" == \"\$(\"\$SZ\" list)\" ]]"
 check "repo list matches legacy repos" \
-  "[[ \"\$('$SZ' repo list)\" == \"\$('$SZ' repos)\" ]]"
+  "[[ \"\$(\"\$SZ\" repo list)\" == \"\$(\"\$SZ\" repos)\" ]]"
 check "repo recent matches legacy recent" \
-  "[[ \"\$('$SZ' repo recent)\" == \"\$('$SZ' recent)\" ]]"
+  "[[ \"\$(\"\$SZ\" repo recent)\" == \"\$(\"\$SZ\" recent)\" ]]"
 
 # Headless worktree lifecycle: create prints the path and registers in
 # git + DB; removal cleans the checkout + DB rows and honors --delete-branch.
@@ -633,20 +651,20 @@ check "wt new runs the pre-create hook" \
 check "wt new runs the post-create hook" "grep -qx 'post_create' '$NP/.thegn-smoke-post-create'"
 check "wt new registered the branch in git" \
   "git -C '$R' worktree list --porcelain | grep -q 'smoke-cli'"
-check "wt new appears in wt list" "'$SZ' wt list | grep -q 'smoke-cli'"
+check "wt new appears in wt list" "\"\$SZ\" wt list | grep -q 'smoke-cli'"
 NB="$(git -C "$NP" symbolic-ref --short HEAD)"
 NJ="$("$SZ" wt new smoke-json --repo "$R" --json)"
 check "wt new --json emits branch+path" "printf '%s' \"\$NJ\" | grep -q '\"branch\"'"
 NJ_PATH="$(grep -o '"path":"[^"]*"' <<<"$NJ" | cut -d'"' -f4)"
 check "wt rm by branch name removes the checkout" \
-  "'$SZ' wt rm '$NB' --force >/dev/null && [[ ! -d \$NP ]]"
+  "\"\$SZ\" wt rm '$NB' --force >/dev/null && [[ ! -d \$NP ]]"
 check "wt rm keeps the branch by default" \
   "git -C '$R' rev-parse --verify --quiet 'refs/heads/$NB' >/dev/null"
 check "wt rm --delete-branch drops the branch" \
-  "'$SZ' wt rm '$NJ_PATH' --delete-branch --force >/dev/null && \
+  "\"\$SZ\" wt rm '$NJ_PATH' --delete-branch --force >/dev/null && \
    [[ -z \$(git -C '$R' branch --list '*smoke-json*') ]]"
 check "wt rm unknown target exits 3" \
-  "'$SZ' wt rm no-such-thing --force >/dev/null 2>&1; [[ \$? -eq 3 ]]"
+  "\"\$SZ\" wt rm no-such-thing --force >/dev/null 2>&1; [[ \$? -eq 3 ]]"
 
 # A blocking pre-destroy failure is visible, while the existing --force
 # override lets cleanup continue and still runs post-destroy.
@@ -675,11 +693,11 @@ fi
 "$SZ" program assign smoke-proj "$TMP/code/alpha" >/dev/null
 "$SZ" program assign smoke-proj "$TMP/code/beta" >/dev/null
 check "program list --json reports the two members" \
-  "[[ \$('$SZ' program list --json | grep -o '\"members\":2' | head -1) == '\"members\":2' ]]"
+  "[[ \$(\"\$SZ\" program list --json | grep -o '\"members\":2' | head -1) == '\"members\":2' ]]"
 check "legacy project alias warns" \
-  "'$SZ' project list --json 2>&1 >/dev/null | grep 'use.*thegn program' >/dev/null"
+  "\"\$SZ\" project list --json 2>&1 >/dev/null | grep 'use.*thegn program' >/dev/null"
 check "program rm refuses a non-empty program without --force" \
-  "! '$SZ' program rm smoke-proj >/dev/null 2>&1"
+  "! \"\$SZ\" program rm smoke-proj >/dev/null 2>&1"
 
 # Batched create: one linked branch name, a worktree in each member repo.
 # shellcheck disable=SC2034 # read by the `check` bodies below, which run under `eval`
@@ -694,9 +712,9 @@ check "batched create made the branch in beta" \
 # Re-run attaches: both members already have the branch → reported exists,
 # exit 0 (idempotent retry-after-partial-failure recovery path).
 check "re-running --project alias warns and attaches existing members" \
-  "'$SZ' wt new cross-feat --project smoke-proj --json 2>&1 | grep -q '\"status\":\"exists\"'"
+  "\"\$SZ\" wt new cross-feat --project smoke-proj --json 2>&1 | grep -q '\"status\":\"exists\"'"
 check "re-running --project alias emits deprecation warning" \
-  "'$SZ' wt new cross-feat --project smoke-proj --json 2>&1 >/dev/null | grep 'use.*wt new --program' >/dev/null"
+  "\"\$SZ\" wt new cross-feat --project smoke-proj --json 2>&1 >/dev/null | grep 'use.*wt new --program' >/dev/null"
 
 # Subset: --repos restricts creation to the named member(s) only.
 # shellcheck disable=SC2034 # read by the `check` bodies below, which run under `eval`
@@ -710,7 +728,7 @@ check "batched create did not touch the excluded member" \
 "$SZ" program assign none "$TMP/code/alpha" >/dev/null
 "$SZ" program assign none "$TMP/code/beta" >/dev/null
 check "program rm removes an emptied program" \
-  "'$SZ' program rm smoke-proj >/dev/null && ! '$SZ' program list | grep -q smoke-proj"
+  "\"\$SZ\" program rm smoke-proj >/dev/null && ! \"\$SZ\" program list | grep -q smoke-proj"
 
 # Repo map: `thegn map` builds a capped tree-sitter entity index from the git
 # listing and renders a ranked, budgeted outline (no language server needed).
@@ -727,38 +745,38 @@ RS
 git -C "$R" -c commit.gpgsign=false add mapfile.rs
 git -C "$R" -c commit.gpgsign=false commit -q -m "add mapfile"
 check "map lists an indexed entity" \
-  "'$SZ' map --worktree '$R' | grep -q 'render_widget'"
+  "\"\$SZ\" map --worktree '$R' | grep -q 'render_widget'"
 check "map ranks the struct (kind fallback) into the outline" \
-  "'$SZ' map --worktree '$R' | grep -q 'struct Widget'"
+  "\"\$SZ\" map --worktree '$R' | grep -q 'struct Widget'"
 check "map --json emits rows with kind+name" \
-  "'$SZ' map --worktree '$R' --json | grep -q '\"name\":\"render_widget\"'"
+  "\"\$SZ\" map --worktree '$R' --json | grep -q '\"name\":\"render_widget\"'"
 check "map --json reports indexable files present" \
-  "'$SZ' map --worktree '$R' --json | grep -q '\"has_indexable_files\":true'"
+  "\"\$SZ\" map --worktree '$R' --json | grep -q '\"has_indexable_files\":true'"
 check "map --file narrows to one file's outline" \
-  "'$SZ' map --worktree '$R' --file mapfile.rs | grep -q 'Widget'"
+  "\"\$SZ\" map --worktree '$R' --file mapfile.rs | grep -q 'Widget'"
 
 # Machine-readable output: one parseable JSON document per list surface.
 check "list --json emits a JSON array" \
-  "'$SZ' list --json | head -c1 | grep -q '\['"
+  "\"\$SZ\" list --json | head -c1 | grep -q '\['"
 check "env list --json parses" \
-  "'$SZ' env list --json | head -c1 | grep -q '\['"
+  "\"\$SZ\" env list --json | head -c1 | grep -q '\['"
 check "host list --json includes the seeded host" \
-  "'$SZ' host list --json | grep -q smoke-local"
+  "\"\$SZ\" host list --json | grep -q smoke-local"
 check "disk --json emits a JSON array" \
-  "'$SZ' disk --json | head -c1 | grep -q '\['"
+  "\"\$SZ\" disk --json | head -c1 | grep -q '\['"
 # Build lanes (THE-2279, THE-2284): a dry run inventories one checkout's
 # target/lanes/ without removing anything; --apply reclaims only a lane whose
 # own checkout, lock and recency still prove it idle, and keeps its sources.
 mkdir -p "$R/target/lanes/smoke-lane/target/debug"
 printf 'artifact' >"$R/target/lanes/smoke-lane/target/debug/artifact.bin"
 check "wt disk --lanes inventories a build lane" \
-  "'$SZ' wt disk --lanes --worktree '$R' | grep -q 'smoke-lane'"
+  "\"\$SZ\" wt disk --lanes --worktree '$R' | grep -q 'smoke-lane'"
 check "wt disk --lanes --json emits one object per lane" \
-  "'$SZ' wt disk --lanes --worktree '$R' --json | grep -q '\"lane\":\"smoke-lane\"'"
+  "\"\$SZ\" wt disk --lanes --worktree '$R' --json | grep -q '\"lane\":\"smoke-lane\"'"
 check "wt disk --lanes leaves lane contents alone" \
   "[[ -f '$R/target/lanes/smoke-lane/target/debug/artifact.bin' ]]"
 check "wt disk --lanes --apply keeps a lane with no verified owner" \
-  "'$SZ' wt disk --lanes --worktree '$R' --apply >/dev/null && [[ -f '$R/target/lanes/smoke-lane/target/debug/artifact.bin' ]]"
+  "\"\$SZ\" wt disk --lanes --worktree '$R' --apply >/dev/null && [[ -f '$R/target/lanes/smoke-lane/target/debug/artifact.bin' ]]"
 # A lane with its own checkout, backdated past the activity window, is the one
 # shape --apply may reclaim.
 mkdir -p "$R/target/lanes/idle-lane/.git" "$R/target/lanes/idle-lane/target/debug"
@@ -767,51 +785,51 @@ printf '[package]\nname = "lane"\n' >"$R/target/lanes/idle-lane/Cargo.toml"
 printf 'artifact' >"$R/target/lanes/idle-lane/target/debug/artifact.bin"
 find "$R/target/lanes/idle-lane" -exec touch -t 200001010000 {} +
 check "wt disk --lanes --apply reclaims a verified idle lane" \
-  "'$SZ' wt disk --lanes --worktree '$R' --apply | grep -q 'reclaimed.*idle-lane'"
+  "\"\$SZ\" wt disk --lanes --worktree '$R' --apply | grep -q 'reclaimed.*idle-lane'"
 check "wt disk --lanes --apply keeps the checkout sources" \
   "[[ -f '$R/target/lanes/idle-lane/Cargo.toml' && -f '$R/target/lanes/idle-lane/.git/HEAD' ]]"
 check "wt disk --lanes --apply removed only the build output" \
   "[[ ! -e '$R/target/lanes/idle-lane/target' ]]"
 check "wt disk --lanes --apply --json reports reclaimed bytes" \
-  "'$SZ' wt disk --lanes --worktree '$R' --apply --json | grep -q '\"reclaimed_bytes\"'"
+  "\"\$SZ\" wt disk --lanes --worktree '$R' --apply --json | grep -q '\"reclaimed_bytes\"'"
 check "wt disk --apply without --lanes is a usage error" \
-  "! '$SZ' wt disk --worktree '$R' --apply >/dev/null 2>&1"
+  "! \"\$SZ\" wt disk --worktree '$R' --apply >/dev/null 2>&1"
 rm -rf "$R/target"
 check "share list --json parses" \
-  "'$SZ' share list --json | head -c1 | grep -q '\['"
+  "\"\$SZ\" share list --json | head -c1 | grep -q '\['"
 check "forward list --json parses" \
-  "'$SZ' forward list --json | head -c1 | grep -q '\['"
+  "\"\$SZ\" forward list --json | head -c1 | grep -q '\['"
 check "repo list --json parses" \
-  "'$SZ' repo list --json | head -c1 | grep -q '\['"
+  "\"\$SZ\" repo list --json | head -c1 | grep -q '\['"
 check "ci runs --json degrades gracefully" \
-  "'$SZ' ci runs --worktree '$WT' --json 2>/dev/null | grep -q '\"reason\":\"no-provider\"'"
+  "\"\$SZ\" ci runs --worktree '$WT' --json 2>/dev/null | grep -q '\"reason\":\"no-provider\"'"
 
 # Grouped help + shell completions.
-check "--help shows the Projects & worktrees group" "'$SZ' --help | grep -q 'Projects & worktrees:'"
-check "--help shows the Forge group" "'$SZ' --help | grep -q 'Forge:'"
+check "--help shows the Projects & worktrees group" "\"\$SZ\" --help | grep -q 'Projects & worktrees:'"
+check "--help shows the Forge group" "\"\$SZ\" --help | grep -q 'Forge:'"
 check "setup appears in --help (onboarding wizard)" \
-  "'$SZ' --help | grep -q '^  setup '"
+  "\"\$SZ\" --help | grep -q '^  setup '"
 check "--help hides the legacy verbs" \
-  "! '$SZ' --help | grep -qE '^  (repos|recent) '"
+  "! \"\$SZ\" --help | grep -qE '^  (repos|recent) '"
 # Completions (THE-36). The default output is a REGISTRATION SHIM whose body
 # calls back into the binary on every <TAB> — so each check greps for that
 # shell's own registration marker, not for command names (the whole point is
 # that the script contains none).
 check "completions bash emits a bash registration" \
-  "'$SZ' completions bash | grep -qE '^ *complete .* -F _clap_complete_thegn thegn$'"
+  "\"\$SZ\" completions bash | grep -qE '^ *complete .* -F _clap_complete_thegn thegn$'"
 check "completions zsh emits a zsh registration" \
-  "'$SZ' completions zsh | grep -q '^compdef _clap_dynamic_completer_thegn thegn$'"
+  "\"\$SZ\" completions zsh | grep -q '^compdef _clap_dynamic_completer_thegn thegn$'"
 check "completions fish emits a fish registration" \
-  "'$SZ' completions fish | grep -q '^complete .*--command thegn'"
+  "\"\$SZ\" completions fish | grep -q '^complete .*--command thegn'"
 # Every shim invokes the binary by NAME, never by the path it was generated
 # from: the shipped scripts are produced in a Nix build sandbox / CI temp dir.
 check "the shim calls thegn through PATH, not a build path" \
-  "! '$SZ' completions zsh | grep -q '$SZ'"
+  "! \"\$SZ\" completions zsh | grep -q \"\$SZ\""
 # The documented degradation path if the unstable clap APIs ever break.
 check "completions zsh --static emits a self-contained compdef" \
-  "'$SZ' completions zsh --static | grep -q '^#compdef thegn'"
+  "\"\$SZ\" completions zsh --static | grep -q '^#compdef thegn'"
 check "completions bash --static emits a self-contained script" \
-  "'$SZ' completions bash --static | grep -qi complete"
+  "\"\$SZ\" completions bash --static | grep -qi complete"
 
 # --- a <TAB> creates NO state ------------------------------------------------
 # The load-bearing check of the whole feature: pressing <TAB> on a machine that
@@ -821,14 +839,14 @@ check "completions bash --static emits a self-contained script" \
 CTAB="$TMP/completion-empty"
 mkdir -p "$CTAB"
 check "a completion request against an empty state root exits 0" \
-  "env XDG_STATE_HOME='$CTAB' _CLAP_COMPLETE_INDEX=3 COMPLETE=zsh '$SZ' -- thegn wt rm '' >/dev/null 2>&1"
+  "env XDG_STATE_HOME='$CTAB' _CLAP_COMPLETE_INDEX=3 COMPLETE=zsh \"\$SZ\" -- thegn wt rm '' >/dev/null 2>&1"
 check "a completion request created no state" \
   "[[ -z \$(find '$CTAB' -mindepth 1 -print -quit) ]]"
 check "a completion request printed nothing on stderr" \
-  "[[ -z \$(env XDG_STATE_HOME='$CTAB' _CLAP_COMPLETE_INDEX=3 COMPLETE=zsh '$SZ' -- thegn wt rm '' 2>&1 >/dev/null) ]]"
+  "[[ -z \$(env XDG_STATE_HOME='$CTAB' _CLAP_COMPLETE_INDEX=3 COMPLETE=zsh \"\$SZ\" -- thegn wt rm '' 2>&1 >/dev/null) ]]"
 # Structure still completes with no state at all (clap answers from the tree).
 check "a completion request completes subcommands with no state" \
-  "env XDG_STATE_HOME='$CTAB' _CLAP_COMPLETE_INDEX=1 COMPLETE=zsh '$SZ' -- thegn w | grep -q '^wt'"
+  "env XDG_STATE_HOME='$CTAB' _CLAP_COMPLETE_INDEX=1 COMPLETE=zsh \"\$SZ\" -- thegn w | grep -q '^wt'"
 
 # A word the shell hands over verbatim need not be valid UTF-8 — a latin-1 path
 # is enough. `std::env::args()` PANICS on one, which used to print a Rust
@@ -853,18 +871,18 @@ check "a non-UTF-8 word completes quietly instead of panicking" \
 # hard-coded name, so it does not go stale when a check above adds or removes a
 # worktree (the earlier `wt rm` checks already delete the ones they create).
 check "completion offers real worktrees for 'wt rm'" \
-  "_CLAP_COMPLETE_INDEX=3 COMPLETE=zsh '$SZ' -- thegn wt rm '$TMP/wt/' \
+  "_CLAP_COMPLETE_INDEX=3 COMPLETE=zsh \"\$SZ\" -- thegn wt rm '$TMP/wt/' \
      | grep -qE '^$TMP/wt/[^:]+'"
 check "completion prefix-filters worktrees" \
-  "[[ -z \$(_CLAP_COMPLETE_INDEX=3 COMPLETE=zsh '$SZ' -- thegn wt rm /no-such-prefix/) ]]"
+  "[[ -z \$(_CLAP_COMPLETE_INDEX=3 COMPLETE=zsh \"\$SZ\" -- thegn wt rm /no-such-prefix/) ]]"
 check "completion offers capability ids for 'api call'" \
-  "_CLAP_COMPLETE_INDEX=3 COMPLETE=zsh '$SZ' -- thegn api call worktrees. | grep -q '^worktrees.list'"
+  "_CLAP_COMPLETE_INDEX=3 COMPLETE=zsh \"\$SZ\" -- thegn api call worktrees. | grep -q '^worktrees.list'"
 check "completion offers config keys for 'config set'" \
-  "_CLAP_COMPLETE_INDEX=3 COMPLETE=zsh '$SZ' -- thegn config set theme.acc | grep -q '^theme.accent'"
+  "_CLAP_COMPLETE_INDEX=3 COMPLETE=zsh \"\$SZ\" -- thegn config set theme.acc | grep -q '^theme.accent'"
 # The budget is honoured: an impossibly small one yields nothing rather than
 # an error, a hang, or a backtrace.
 check "an exhausted completion budget completes nothing, quietly" \
-  "[[ -z \$(env THEGN_COMPLETE_BUDGET_MS=1 _CLAP_COMPLETE_INDEX=3 COMPLETE=zsh '$SZ' -- thegn api call worktrees. 2>&1) ]]"
+  "[[ -z \$(env THEGN_COMPLETE_BUDGET_MS=1 _CLAP_COMPLETE_INDEX=3 COMPLETE=zsh \"\$SZ\" -- thegn api call worktrees. 2>&1) ]]"
 
 # A coarse ceiling as a CANARY, not a perf gate — wall-clock gates stay out of
 # `just ci` per the repo's perf policy (CLAUDE.md). 300ms is ~6x the observed
@@ -885,16 +903,16 @@ check "a completion request answers well under 300ms (canary)" completion_under_
 # open: workspace pointer + repo-name resolution (no TUI launch in smoke;
 # the live-instance intent path is unit-tested in core + verified manually).
 check "open --no-launch sets the active-workspace pointer" \
-  "'$SZ' open '$TMP/code/alpha' --no-launch >/dev/null"
+  "\"\$SZ\" open '$TMP/code/alpha' --no-launch >/dev/null"
 check "open resolves a repo by basename" \
-  "'$SZ' open alpha --no-launch >/dev/null"
+  "\"\$SZ\" open alpha --no-launch >/dev/null"
 check "open unknown repo exits 3" \
-  "'$SZ' open no-such-repo --no-launch >/dev/null 2>&1; [[ \$? -eq 3 ]]"
+  "\"\$SZ\" open no-such-repo --no-launch >/dev/null 2>&1; [[ \$? -eq 3 ]]"
 # open --preset: validate against config, enqueue a NAME-ONLY launch intent.
 check "open --preset unknown exits 3" \
-  "'$SZ' open alpha --preset no-such-preset --no-launch >/dev/null 2>&1; [[ \$? -eq 3 ]]"
+  "\"\$SZ\" open alpha --preset no-such-preset --no-launch >/dev/null 2>&1; [[ \$? -eq 3 ]]"
 check "open --preset dev is accepted" \
-  "'$SZ' open alpha --preset dev --no-launch >/dev/null 2>&1"
+  "\"\$SZ\" open alpha --preset dev --no-launch >/dev/null 2>&1"
 if command -v sqlite3 >/dev/null 2>&1; then
   check "open recorded alpha as the active workspace" \
     "sqlite3 \"$XDG_STATE_HOME/thegn/thegn.db\" \
@@ -906,19 +924,19 @@ fi
 # `open` is what writes the `repos` rows, so the repo-derived completion check
 # lives here rather than up in the completions block.
 check "completion offers real repos for 'open'" \
-  "_CLAP_COMPLETE_INDEX=2 COMPLETE=zsh '$SZ' -- thegn open '' | grep -q '^alpha'"
+  "_CLAP_COMPLETE_INDEX=2 COMPLETE=zsh \"\$SZ\" -- thegn open '' | grep -q '^alpha'"
 
 # Named execution environments: list the library and resolve one for a worktree.
 check "env list reports the default env" \
-  "'$SZ' env list | grep -q 'default env:'"
+  "\"\$SZ\" env list | grep -q 'default env:'"
 check "env show resolves an environment for a worktree" \
-  "'$SZ' env show '$WT' | grep -q '^env:'"
+  "\"\$SZ\" env show '$WT' | grep -q '^env:'"
 check "env set/show round-trips a selection" \
-  "'$SZ' env set company-k8s '$WT' >/dev/null 2>&1 && '$SZ' env show '$WT' >/dev/null 2>&1"
+  "\"\$SZ\" env set company-k8s '$WT' >/dev/null 2>&1 && \"\$SZ\" env show '$WT' >/dev/null 2>&1"
 # The canonical `--worktree` flag form (the positionals above stay as the
 # hidden back-compat spelling — see docs/cli.md "Worktree targeting").
 check "env show accepts the canonical --worktree flag" \
-  "'$SZ' env show --worktree '$WT' | grep -q '^env:'"
+  "\"\$SZ\" env show --worktree '$WT' | grep -q '^env:'"
 # Round-trip: the flag-form WRITE must land on the SAME worktree a positional
 # READ resolves (cross-checks that --worktree isn't silently dropped in favor of
 # the cwd — `env set` exits 0 even when the selection is wrong, so assert the
@@ -926,30 +944,30 @@ check "env show accepts the canonical --worktree flag" \
 # and the read preserves the requested name, so this leaves $WT carrying
 # company-k8s exactly as the sandbox-argv check below documents.
 check "env set --worktree lands the selection (flag-write / positional-read round-trip)" \
-  "'$SZ' env set company-k8s --worktree '$WT' >/dev/null 2>&1 && '$SZ' env show '$WT' | grep -q company-k8s"
+  "\"\$SZ\" env set company-k8s --worktree '$WT' >/dev/null 2>&1 && \"\$SZ\" env show '$WT' | grep -q company-k8s"
 # Passing BOTH forms is a usage error: non-zero exit (no specific code promised).
 check "env show refuses --worktree plus a positional (non-zero)" \
-  "! '$SZ' env show --worktree '$WT' '$WT' >/dev/null 2>&1"
+  "! \"\$SZ\" env show --worktree '$WT' '$WT' >/dev/null 2>&1"
 # The conflict guard is per-verb (flatten site): spot-check a second verb.
 check "placement explain refuses --worktree plus a positional (non-zero)" \
-  "! '$SZ' placement explain --worktree '$WT' '$WT' >/dev/null 2>&1"
+  "! \"\$SZ\" placement explain --worktree '$WT' '$WT' >/dev/null 2>&1"
 # sandbox-argv takes the same flag and resolves like every other scoped verb.
 # Target the repo root ($WT now carries the deliberately undefined company-k8s
 # env selection, which launch_spec correctly refuses) and switch the seeded
 # tailscale VPN off for this one call — its auth key is unset here by design.
 check "sandbox-argv accepts the canonical --worktree flag" \
-  "'$SZ' --set sandbox.vpn.provider=none sandbox-argv --worktree '$R' | grep -q ."
+  "\"\$SZ\" --set sandbox.vpn.provider=none sandbox-argv --worktree '$R' | grep -q ."
 # No-arg default resolution: with $THEGN_WORKTREE exported to the repo root, a
 # flag-less sandbox-argv resolves to it (the shared chain, not the old raw cwd).
 # Run from a scratch cwd to prove $THEGN_WORKTREE — not the cwd — wins.
 check "sandbox-argv with no --worktree resolves via the THEGN_WORKTREE env" \
-  "(cd / && THEGN_WORKTREE='$R' '$SZ' --set sandbox.vpn.provider=none sandbox-argv | grep -q .)"
+  "(cd / && THEGN_WORKTREE='$R' \"\$SZ\" --set sandbox.vpn.provider=none sandbox-argv | grep -q .)"
 
 # ── merge queue (`merge` namespace, the fold-actor) ──────────────────────────
 # Assign a worktree branch to the queue and drain it: a clean branch folds onto
 # the target and lands (no agent needed). Exercises the CLI + DB round-trip.
 check "merge list starts empty" \
-  "'$SZ' merge list | grep -qi 'empty'"
+  "\"\$SZ\" merge list | grep -qi 'empty'"
 MP="$("$SZ" wt new smoke-merge --repo "$R")"
 MB="$(git -C "$MP" symbolic-ref --short HEAD)"
 echo hi >"$MP/smoke-merge.txt"
@@ -957,9 +975,9 @@ echo hi >"$MP/smoke-merge.txt"
 # here so the positive cleanup case has no uncommitted or ignored payload.
 git -C "$MP" add -f -A && git -C "$MP" commit -q -m "smoke merge change"
 check "merge add queues the worktree branch" \
-  "'$SZ' merge add '$MP' | grep -q 'queued'"
+  "\"\$SZ\" merge add '$MP' | grep -q 'queued'"
 check "merge list shows the queued branch" \
-  "'$SZ' merge list | grep -q '$MB'"
+  "\"\$SZ\" merge list | grep -q '$MB'"
 if command -v sqlite3 >/dev/null 2>&1; then
   check "merge add wrote a queued row" \
     "[[ \$(sqlite3 \"$XDG_STATE_HOME/thegn/thegn.db\" \
@@ -968,19 +986,19 @@ fi
 # `merge rm` removes a queued entry by path; re-add so drain has work. The
 # post-collection dismissal below also exercises a path that no longer exists.
 check "merge rm deletes the entry by the same path" \
-  "'$SZ' merge rm '$MP' >/dev/null 2>&1"
+  "\"\$SZ\" merge rm '$MP' >/dev/null 2>&1"
 # Flag-form twin: `merge rm` on a non-queued path exits non-zero, so it needs
 # its own preceding add before the canonical `--worktree` removal.
 check "merge add queues the branch again for the flag-form rm" \
-  "'$SZ' merge add '$MP' | grep -q 'queued'"
+  "\"\$SZ\" merge add '$MP' | grep -q 'queued'"
 check "merge rm accepts the canonical --worktree flag" \
-  "'$SZ' merge rm --worktree '$MP' >/dev/null 2>&1"
+  "\"\$SZ\" merge rm --worktree '$MP' >/dev/null 2>&1"
 check "merge add re-queues the branch after rm" \
-  "'$SZ' merge add '$MP' | grep -q 'queued'"
+  "\"\$SZ\" merge add '$MP' | grep -q 'queued'"
 # A landing command keeps working after it prints its result line. `grep -q` exits at the first match and closes
 # the pipe, which can end the command before it records the land: read all of its output instead.
 check "merge drain lands the clean branch" \
-  "'$SZ' merge drain | grep 'landed' >/dev/null"
+  "\"\$SZ\" merge drain | grep 'landed' >/dev/null"
 # No pipe into `grep -q` here: under pipefail it can exit at the first match and fail the check through git's SIGPIPE.
 check "drain advanced the target to include the branch's commit" \
   "[[ -n \"\$(git -C '$R' log --oneline --grep='smoke merge change')\" ]]"
@@ -994,11 +1012,22 @@ default_config_thegn() {
   env XDG_CONFIG_HOME="$DEFAULT_CONFIG" XDG_STATE_HOME="$DEFAULT_STATE" "$@"
 }
 git -C "$R" worktree add -qb smoke-default-merge "$DEFAULT_WT" main
+# The fresh state root has no database yet; let the CLI create it with its
+# schema before registering the worktree row directly.
+default_config_thegn "$SZ" merge list >/dev/null
+sqlite3 "$DEFAULT_STATE/thegn/thegn.db" \
+  "INSERT INTO worktrees(worktree,repo_path,branch,location) VALUES('$DEFAULT_WT','$R','smoke-default-merge','local')"
 echo default >"$DEFAULT_WT/default-merge.txt"
 git -C "$DEFAULT_WT" add default-merge.txt
 git -C "$DEFAULT_WT" commit -q -m "smoke default merge"
 check "default-config merge add queues without a config file" \
-  "default_config_thegn '$SZ' merge add '$DEFAULT_WT' | grep -q 'queued'"
+  "default_config_thegn \"\$SZ\" merge add '$DEFAULT_WT' | grep -q 'queued'"
+# A plain Git linked checkout is not enough to prove the registry's repository
+# and routing facts. An unregistered checkout is refused before a queue row is written.
+DEFAULT_UNREGISTERED_WT="$TMP/default-unregistered-merge-wt"
+git -C "$R" worktree add -qb smoke-default-unregistered-merge "$DEFAULT_UNREGISTERED_WT" main
+check "default-config merge add refuses an unregistered worktree" \
+  "! default_config_thegn \"\$SZ\" merge add '$DEFAULT_UNREGISTERED_WT' >/dev/null 2>&1 && [[ \$(sqlite3 \"$DEFAULT_STATE/thegn/thegn.db\" \"SELECT count(*) FROM merge_queue WHERE worktree='$DEFAULT_UNREGISTERED_WT'\") -eq 0 ]]"
 # Queue admission succeeds, then integration must fail closed without a gate
 # command or a matching trusted attestation, leaving the target untouched.
 set +e
@@ -1023,7 +1052,7 @@ check "the landed row survives as the grace-period clock" \
 # A sweep before the period is up must collect nothing — the default ttl is a
 # week, and an expiry that fires early is the bug the grace period exists to stop.
 check "sweep leaves a worktree that is not yet due" \
-  "'$SZ' merge sweep | grep -q 'Nothing to sweep' && [[ -d '$MP' ]]"
+  "\"\$SZ\" merge sweep | grep -q 'Nothing to sweep' && [[ -d '$MP' ]]"
 # --force ignores the clock, never real user work. Ignored build state IS
 # collected once the period is up (THE-686): the grace period exists *because*
 # the directory holds gitignored state, so refusing forever made
@@ -1116,9 +1145,9 @@ MB_IGNORED="$(git -C "$MP_IGNORED" symbolic-ref --short HEAD)"
 echo ignored-only merge change >"$MP_IGNORED/smoke-merge-ignored.txt"
 git -C "$MP_IGNORED" add -f -A && git -C "$MP_IGNORED" commit -q -m "smoke ignored-only merge change"
 check "merge add queues the ignored-only fixture" \
-  "'$SZ' merge add '$MP_IGNORED' | grep -q 'queued'"
+  "\"\$SZ\" merge add '$MP_IGNORED' | grep -q 'queued'"
 check "merge drain lands the ignored-only fixture" \
-  "'$SZ' merge drain | grep 'landed' >/dev/null"
+  "\"\$SZ\" merge drain | grep 'landed' >/dev/null"
 # Ignored-only build state is discarded, and the report says so, so an operator
 # can see which worktrees lost a warm target.
 printf '/.smoke-sweep-ignored\n' >>"$(git -C "$MP_IGNORED" rev-parse --git-path info/exclude)"
@@ -1135,7 +1164,7 @@ check "sweep records the retained branch cleanup hold" \
   "[[ \$(sqlite3 \"$XDG_STATE_HOME/thegn/thegn.db\" \
      \"SELECT count(*) FROM merge_queue WHERE branch='$MB_IGNORED' AND status='landed' AND error_detail='thegn-cleanup-hold:v1:branch-retained'\") -eq 1 ]]"
 check "explicit queue dismissal clears the collected fixture hold" \
-  "'$SZ' merge rm --worktree '$MP_IGNORED' >/dev/null && [[ \$(sqlite3 \"$XDG_STATE_HOME/thegn/thegn.db\" \"SELECT count(*) FROM merge_queue WHERE branch='$MB_IGNORED'\") -eq 0 ]]"
+  "\"\$SZ\" merge rm --worktree '$MP_IGNORED' >/dev/null && [[ \$(sqlite3 \"$XDG_STATE_HOME/thegn/thegn.db\" \"SELECT count(*) FROM merge_queue WHERE branch='$MB_IGNORED'\") -eq 0 ]]"
 
 # THE-692: the canonical one-shot land path must enter the same landed-row
 # lifecycle as `merge drain`, including the already-landed/UpToDate retry path.
@@ -1145,7 +1174,7 @@ printf 'manual land\n' >"$LM/manual-land.txt"
 git -C "$LM" -c commit.gpgsign=false add -A
 git -C "$LM" -c commit.gpgsign=false commit -q -m "smoke manual land"
 check "thegn land records the manual landed row" \
-  "'$SZ' land --worktree '$LM' | grep 'landed' >/dev/null"
+  "\"\$SZ\" land --worktree '$LM' | grep 'landed' >/dev/null"
 # shellcheck disable=SC2034 # read by the check body below through eval
 manual_land_roster="$("$SZ" dispatch list --json)"
 check "manual land records exactly one dispatch roster row" \
@@ -1157,7 +1186,7 @@ check "manual land keeps the worktree and branch during its grace period" \
   "[[ -d '$LM' ]] && [[ -n \$(git -C '$R' branch --list '$LB') ]]"
 LM_UPDATED_AT="$(sqlite3 "$XDG_STATE_HOME/thegn/thegn.db" "SELECT updated_at FROM merge_queue WHERE branch='$LB'")"
 check "a second manual land leaves the landed row and grace clock untouched" \
-  "'$SZ' land --worktree '$LM' | grep 'already in' >/dev/null && [[ \$(sqlite3 \"$XDG_STATE_HOME/thegn/thegn.db\" \"SELECT updated_at FROM merge_queue WHERE branch='$LB'\") == '$LM_UPDATED_AT' ]]"
+  "\"\$SZ\" land --worktree '$LM' | grep 'already in' >/dev/null && [[ \$(sqlite3 \"$XDG_STATE_HOME/thegn/thegn.db\" \"SELECT updated_at FROM merge_queue WHERE branch='$LB'\") == '$LM_UPDATED_AT' ]]"
 # The case above proves UpToDate does not DISTURB an existing row. This proves
 # UpToDate CREATES a missing one, which is the only thing that can repair a
 # worktree landed before this fix existed — on the machine this issue came from,
@@ -1168,12 +1197,12 @@ sqlite3 "$XDG_STATE_HOME/thegn/thegn.db" "DELETE FROM merge_queue WHERE branch='
 check "the pre-fix state really has no landed row" \
   "[[ \$(sqlite3 \"$XDG_STATE_HOME/thegn/thegn.db\" \"SELECT count(*) FROM merge_queue WHERE branch='$LB'\") -eq 0 ]]"
 check "a second manual land recreates a missing landed row from UpToDate" \
-  "'$SZ' land --worktree '$LM' | grep 'already in' >/dev/null && [[ \$(sqlite3 \"$XDG_STATE_HOME/thegn/thegn.db\" \"SELECT status || '|' || target_branch || '|' || result_oid FROM merge_queue WHERE branch='$LB'\") == 'landed|main|$LM_OID' ]]"
+  "\"\$SZ\" land --worktree '$LM' | grep 'already in' >/dev/null && [[ \$(sqlite3 \"$XDG_STATE_HOME/thegn/thegn.db\" \"SELECT status || '|' || target_branch || '|' || result_oid FROM merge_queue WHERE branch='$LB'\") == 'landed|main|$LM_OID' ]]"
 
 # Landing the repo root itself must never record a row: there is no worktree to
 # expire, and a row would make the sweep consider the canonical checkout.
 check "landing the repo root records no row" \
-  "'$SZ' land --worktree '$R' >/dev/null 2>&1; [[ \$(sqlite3 \"$XDG_STATE_HOME/thegn/thegn.db\" \"SELECT count(*) FROM merge_queue WHERE worktree='$R'\") -eq 0 ]]"
+  "\"\$SZ\" land --worktree '$R' >/dev/null 2>&1; [[ \$(sqlite3 \"$XDG_STATE_HOME/thegn/thegn.db\" \"SELECT count(*) FROM merge_queue WHERE worktree='$R'\") -eq 0 ]]"
 
 check "manual landed worktree is swept after the real TTL" \
   "sweep_due_expired 'swept' && [[ ! -d '$LM' ]]"
@@ -1258,7 +1287,7 @@ done
 # case a cron/CI loop hits most often, and it used to print prose ("Nothing to
 # drain.") with no JSON at all.
 check "merge drain --json emits JSON on the empty queue" \
-  "'$SZ' merge drain --json 2>/dev/null | python3 -c 'import json,sys; json.load(sys.stdin)'"
+  "\"\$SZ\" merge drain --json 2>/dev/null | python3 -c 'import json,sys; json.load(sys.stdin)'"
 
 # ── PR queue (`pr queue`, team mode) ────────────────────────────────────────
 # No forge is reachable in the smoke env, so this covers the CLI contract that
@@ -1266,25 +1295,25 @@ check "merge drain --json emits JSON on the empty queue" \
 # `list`/`clear`, and the `--json` shapes. The classify/decide logic that needs
 # a live PR is unit-tested in `thegn_core::pr_queue` instead.
 check "pr queue refuses while disabled, naming the key to set" \
-  "! '$SZ' pr queue list >/dev/null 2>&1"
+  "! \"\$SZ\" pr queue list >/dev/null 2>&1"
 # Capture the output so the message check works under `set -e`/pipefail even
 # though the command is expected to fail (same idiom as the share guard below).
 check "pr queue's refusal names the key to set" \
-  "out=\$('$SZ' pr queue list 2>&1) || printf '%s' \"\$out\" | grep -q 'pr_queue'"
+  "out=\$(\"\$SZ\" pr queue list 2>&1) || printf '%s' \"\$out\" | grep -q 'pr_queue'"
 PRQ="--set pr_queue.enabled=true"
 check "pr queue list starts empty once enabled" \
-  "'$SZ' $PRQ pr queue list | grep -qi 'empty'"
+  "\"\$SZ\" $PRQ pr queue list | grep -qi 'empty'"
 check "pr queue list --json emits JSON on the empty queue" \
-  "'$SZ' $PRQ pr queue list --json 2>/dev/null | python3 -c 'import json,sys; json.load(sys.stdin)'"
+  "\"\$SZ\" $PRQ pr queue list --json 2>/dev/null | python3 -c 'import json,sys; json.load(sys.stdin)'"
 check "pr queue status --json emits JSON on the empty queue" \
-  "'$SZ' $PRQ pr queue status --json 2>/dev/null | python3 -c 'import json,sys; json.load(sys.stdin)'"
+  "\"\$SZ\" $PRQ pr queue status --json 2>/dev/null | python3 -c 'import json,sys; json.load(sys.stdin)'"
 check "pr queue drain --json emits JSON on the empty queue" \
-  "'$SZ' $PRQ pr queue drain --json 2>/dev/null | python3 -c 'import json,sys; json.load(sys.stdin)'"
+  "\"\$SZ\" $PRQ pr queue drain --json 2>/dev/null | python3 -c 'import json,sys; json.load(sys.stdin)'"
 check "pr queue clear is a no-op on an empty queue, not an error" \
-  "'$SZ' $PRQ pr queue clear | grep -q '0 removed'"
+  "\"\$SZ\" $PRQ pr queue clear | grep -q '0 removed'"
 # `add` needs a real PR, so it must fail cleanly (not panic) with none.
 check "pr queue add reports there is no pull request rather than crashing" \
-  "! '$SZ' $PRQ pr queue add >/dev/null 2>&1"
+  "! \"\$SZ\" $PRQ pr queue add >/dev/null 2>&1"
 # The schema migration created the table on this fresh DB.
 if command -v sqlite3 >/dev/null 2>&1; then
   check "the pr_queue table exists after migration" \
@@ -1313,13 +1342,13 @@ GATE_DRAIN_OUTPUT="$("$SZ" --set merge_queue.gate_on=true \
 check "an unrunnable gate is reported as gate_error, not a build verdict" \
   gate_drain_output_is_error
 check "the queue row records gate_error with the real spawn reason" \
-  "'$SZ' merge list --json | python3 -c 'import json,sys; rows=json.load(sys.stdin); row=next(r for r in rows if r[\"branch\"] == \"$GB\"); detail=row[\"error_detail\"] or \"\"; headline=detail.splitlines()[0] if detail else \"\"; assert row[\"status\"] == \"gate_error\"; assert headline == \"gate command not found (exit 127)\" or headline == \"gate command could not be started with process containment: No such file or directory (os error 2)\", repr(headline)'"
+  "\"\$SZ\" merge list --json | python3 -c 'import json,sys; rows=json.load(sys.stdin); row=next(r for r in rows if r[\"branch\"] == \"$GB\"); detail=row[\"error_detail\"] or \"\"; headline=detail.splitlines()[0] if detail else \"\"; assert row[\"status\"] == \"gate_error\"; assert headline == \"gate command not found (exit 127)\" or headline == \"gate command could not be started with process containment: No such file or directory (os error 2)\", repr(headline)'"
 check "an unrunnable gate never dispatches the fixing agent" \
   "[[ ! -e '$AGENT_MARK' ]]"
 # The row must show the target the run actually folded into, not the one frozen
 # at enqueue time (two different targets used to be shown for one operation).
 check "merge list shows the run's effective target" \
-  "'$SZ' merge list | grep -q '$GB'"
+  "\"\$SZ\" merge list | grep -q '$GB'"
 # Per-repo `[merge_queue]`: the whole table used to be global-only, so a repo
 # whose gate or integration branch differed from the user's defaults could only
 # be handled with `--set` flags on every invocation. THE-515: a trusted overlay
@@ -1332,7 +1361,7 @@ repo_path = "$R"
 merge_queue.target_branch = "smoke-target"
 EOF
 check "a [workspace.<slug>] block refines merge_queue for that repo" \
-  "[[ \$('$SZ' config explain merge_queue.target_branch --repo '$R' --json | python3 -c 'import json,sys; print(json.load(sys.stdin)[\"value\"])') == 'smoke-target' ]]"
+  "[[ \$(\"\$SZ\" config explain merge_queue.target_branch --repo '$R' --json | python3 -c 'import json,sys; print(json.load(sys.stdin)[\"value\"])') == 'smoke-target' ]]"
 # The seeded table above is the DEPRECATED `[workspace.<slug>]` spelling, which
 # is exactly what makes this worth asserting: the alias must resolve *and* be
 # reported under the canonical layer name. `config explain` says `project` since
@@ -1340,7 +1369,7 @@ check "a [workspace.<slug>] block refines merge_queue for that repo" \
 # been failing ever since. (The deprecation notice does say "workspace", but it
 # goes to stderr, so it never satisfied a stdout-only grep either.)
 check "config explain names the project layer as the origin" \
-  "'$SZ' config explain merge_queue.target_branch --repo '$R' | grep -q 'project .\\[project\\.$WSLUG\\]'"
+  "\"\$SZ\" config explain merge_queue.target_branch --repo '$R' | grep -q 'project .\\[project\\.$WSLUG\\]'"
 # Trim it again so the rest of the merge checks see the plain global config.
 python3 - "$XDG_CONFIG_HOME/thegn/config.toml" <<'PYEOF'
 import sys
@@ -1353,22 +1382,22 @@ PYEOF
 # `merge retry` re-arms a blocked row (the CLI twin of the panel's `r`), and is
 # a distinct non-zero outcome when there is nothing to re-arm.
 check "merge retry re-queues a blocked row" \
-  "'$SZ' merge retry --worktree '$GP' | grep -qi 're-queued'"
+  "\"\$SZ\" merge retry --worktree '$GP' | grep -qi 're-queued'"
 check "merge retry on an unqueued path exits non-zero" \
-  "! '$SZ' merge retry --worktree '$R' >/dev/null 2>&1"
+  "! \"\$SZ\" merge retry --worktree '$R' >/dev/null 2>&1"
 "$SZ" merge rm --worktree "$GP" >/dev/null 2>&1 || true
 
 # ── placement engine ─────────────────────────────────────────────────────────
 # Engine OFF (the default): the dry-run reports passthrough and no state is
 # written — the byte-compatibility invariant's shell-visible face.
 check "placement plan reports passthrough while the engine is off" \
-  "'$SZ' placement plan '$R' | grep -q 'engine off'"
+  "\"\$SZ\" placement plan '$R' | grep -q 'engine off'"
 check "placement plan accepts the canonical --worktree flag" \
-  "'$SZ' placement plan --worktree '$R' | grep -q 'engine off'"
+  "\"\$SZ\" placement plan --worktree '$R' | grep -q 'engine off'"
 check "placement list renders the seeded host (unknown size)" \
-  "'$SZ' placement list | grep -q 'smoke-local'"
+  "\"\$SZ\" placement list | grep -q 'smoke-local'"
 check "placement events is empty while the engine is off" \
-  "'$SZ' placement events | grep -q 'no placement decisions'"
+  "\"\$SZ\" placement events | grep -q 'no placement decisions'"
 # Engine ON with a declared-capacity host: the broker's dry-run is
 # deterministic — an unprobed host can't pack (no known runtime), so `auto`
 # falls back to a dedicated placement on the empty box.
@@ -1384,29 +1413,29 @@ capacity = { cpu = "8", memory = "16g" }
 enabled = true
 EOF
 check "placement plan decides deterministically with the engine on" \
-  "'$SZ' placement plan '$R' --json | grep -q '\"decision\": \"dedicated\"'"
+  "\"\$SZ\" placement plan '$R' --json | grep -q '\"decision\": \"dedicated\"'"
 check "placement plan explains every candidate" \
-  "'$SZ' placement plan '$R' --json | grep -q 'trust_class'"
+  "\"\$SZ\" placement plan '$R' --json | grep -q 'trust_class'"
 # The dry-run must be side-effect free: no reservation, no event.
 check "placement plan writes no decision events" \
-  "'$SZ' placement events | grep -q 'no placement decisions'"
+  "\"\$SZ\" placement events | grep -q 'no placement decisions'"
 # Draining parks a host out of every lane: the plan flips to the other box.
 check "host drain excludes the host from placement candidates" \
-  "'$SZ' host drain pool-box >/dev/null 2>&1 && '$SZ' placement plan '$R' --json | grep -q 'draining'"
+  "\"\$SZ\" host drain pool-box >/dev/null 2>&1 && \"\$SZ\" placement plan '$R' --json | grep -q 'draining'"
 check "drained host refuses new provisioning" \
-  "! '$SZ' host provision pool-box </dev/null >/dev/null 2>&1"
+  "! \"\$SZ\" host provision pool-box </dev/null >/dev/null 2>&1"
 # Compute spend ledger: caps set/read + kill-switch round-trip.
 check "placement budget sets and reads a cap" \
-  "'$SZ' placement budget --set-limit 25 | grep -q '25.00'"
+  "\"\$SZ\" placement budget --set-limit 25 | grep -q '25.00'"
 check "placement budget kill-switch round-trips" \
-  "'$SZ' placement budget --kill | grep -q 'killed: true' && '$SZ' placement budget --unkill | grep -q 'killed: false'"
+  "\"\$SZ\" placement budget --kill | grep -q 'killed: true' && \"\$SZ\" placement budget --unkill | grep -q 'killed: false'"
 
 # ── ingress sharing (`[share]`) ──────────────────────────────────────────────
 # The config parses (all provider sub-tables, exercised by validate above).
 check "share config round-trips through config show" \
-  "'$SZ' config show | grep -q 'allow_public'"
+  "\"\$SZ\" config show | grep -q 'allow_public'"
 check "share list runs without error" \
-  "'$SZ' share list >/dev/null 2>&1"
+  "\"\$SZ\" share list >/dev/null 2>&1"
 
 # Stubbed providers exercise the subprocess seam: `frpc`/`dumbpipe` on a private
 # PATH stand in for the real binaries (each prints its line, then idles).
@@ -1471,7 +1500,7 @@ EOF
 # the reason. Capture output so the message check works under `set -e`/pipefail
 # even though the command is expected to fail.
 check "share allow_public guard refuses public shares" \
-  "out=\$('$SZ' --config '$TMP/share-guard.toml' share start 3000 --worktree '$WT' 2>&1) || printf '%s' \"\$out\" | grep -q 'public sharing is disabled'"
+  "out=\$(\"\$SZ\" --config '$TMP/share-guard.toml' share start 3000 --worktree '$WT' 2>&1) || printf '%s' \"\$out\" | grep -q 'public sharing is disabled'"
 
 # Intent-first reach mapping: `--reach peer` resolves to the iroh provider.
 cat >"$TMP/share-reach.toml" <<EOF
@@ -1497,7 +1526,7 @@ wait "$REACH_PID" 2>/dev/null || true
 
 # An invalid reach is rejected: exit non-zero (misuse) with a message naming it.
 check "share rejects an invalid --reach value" \
-  "out=\$('$SZ' --config '$TMP/share-reach.toml' share start 3000 --reach bogus --worktree '$WT' 2>&1) || printf '%s' \"\$out\" | grep -q 'reach'"
+  "out=\$(\"\$SZ\" --config '$TMP/share-reach.toml' share start 3000 --reach bogus --worktree '$WT' 2>&1) || printf '%s' \"\$out\" | grep -q 'reach'"
 
 # ── auto port forwarding (`[forward]`) ───────────────────────────────────────
 # Config round-trips (the [forward] block parses + serializes) and the
@@ -1505,9 +1534,9 @@ check "share rejects an invalid --reach value" \
 # detector, so the bring-up path is exercised by the host unit tests + a
 # live container check (below, guarded on podman); here we cover the CLI seam.
 check "forward config round-trips through config show" \
-  "'$SZ' config show | grep -q 'open_on_detect'"
+  "\"\$SZ\" config show | grep -q 'open_on_detect'"
 check "forward list runs and reports an empty set" \
-  "'$SZ' forward list 2>&1 | grep -q 'no forwards'"
+  "\"\$SZ\" forward list 2>&1 | grep -q 'no forwards'"
 
 # Seed a forward record and assert `forward list` renders the mapping + URL
 # (exercises Db::upsert/list_forwards through the CLI read path).
@@ -1518,11 +1547,11 @@ if command -v sqlite3 >/dev/null 2>&1; then
     "INSERT INTO forwards(worktree,container_port,host_port,url,created_at)
      VALUES('$WT',3000,8001,'http://127.0.0.1:8001',0);"
   check "forward list shows a remapped forward (container → host)" \
-    "'$SZ' forward list 2>&1 | grep -q '3000 → 8001'"
+    "\"\$SZ\" forward list 2>&1 | grep -q '3000 → 8001'"
   check "forward list shows the preview URL" \
-    "'$SZ' forward list 2>&1 | grep -q 'http://127.0.0.1:8001'"
+    "\"\$SZ\" forward list 2>&1 | grep -q 'http://127.0.0.1:8001'"
   check "forward stop removes the recorded forward" \
-    "'$SZ' forward stop 3000 --worktree '$WT' >/dev/null 2>&1 && ! '$SZ' forward list 2>&1 | grep -q '3000 → 8001'"
+    "\"\$SZ\" forward stop 3000 --worktree '$WT' >/dev/null 2>&1 && ! \"\$SZ\" forward list 2>&1 | grep -q '3000 → 8001'"
 else
   echo "  skip forward DB checks (sqlite3 not on PATH)"
 fi
@@ -1868,6 +1897,44 @@ SQL
     "[[ $dry_stale_human_rc -eq 0 && $dry_stale_json_rc -eq 0 ]] && [[ \"$dry_stale_source_before\" == \"$dry_stale_source_after\" ]] && [[ \"$dry_stale_target_before\" == \"$dry_stale_target_after\" ]] && [[ \"$dry_stale_db_before\" == \"$dry_stale_db_after\" ]]"
   check "session move stale dry-run outputs remain redacted" \
     "grep -q 'opaque payload warning:' <<<\"\$dry_stale_human\" && grep -q '\"opaque_payload_warning\"' <<<\"\$dry_stale_json\" && ! grep -q 'SMOKE_OPAQUE_' <<<\"\$dry_stale_human\$dry_stale_json\""
+
+  # Client preferences leg: the sidebar pin and collapse mark of a profile that
+  # already imported its legacy rows live in client-prefs.json, so the move must
+  # carry them across the two profiles' documents (the stale database rows are
+  # ignored) and remove only the moved entries from the source.
+  PREFS="$TMP/session-move-prefs"
+  init_move_case "$PREFS"
+  PREFS_WT="$PREFS/git-worktree"
+  git init -q "$PREFS_WT"
+  git -c commit.gpgsign=false -C "$PREFS_WT" commit -q --allow-empty -m move-prefs-smoke
+  seed_move_rows "$PREFS" "$PREFS_WT" move-prefs ""
+  PREFS_SRC_DIR="$PREFS/state/thegn"
+  PREFS_SRC="$PREFS_SRC_DIR/client-prefs.json"
+  PREFS_TARGET="$PREFS/thegn/profiles/target/state/thegn/client-prefs.json"
+  mkdir -p "$PREFS_SRC_DIR"
+  chmod 700 "$PREFS_SRC_DIR"
+  printf '%s\n' '{"version":1,"sidebar":{"collapsed":["move-prefs"],"pins":["other","move-prefs"],"cols":44},"migrated":["sidebar"]}' >"$PREFS_SRC"
+  chmod 600 "$PREFS_SRC"
+  set +e
+  # shellcheck disable=SC2034 # read by the `check` body below through `eval`
+  prefs_out="$(move_cli "$PREFS" session move "$PREFS_WT" --to-profile target 2>&1)"
+  # shellcheck disable=SC2034 # read by the `check` body below through `eval`
+  prefs_rc=$?
+  set -e
+  prefs_target_db="$PREFS/thegn/profiles/target/state/thegn/thegn.db"
+  # shellcheck disable=SC2034 # read by the `check` body below through `eval`
+  prefs_target_rows="$(sqlite3 "$prefs_target_db" "SELECT count(*) FROM ui_state WHERE scope='sidebar';" 2>/dev/null || echo no-target-db)"
+  # shellcheck disable=SC2034 # read by the `check` body below through `eval`
+  prefs_target_hits="$(grep -c '"move-prefs"' "$PREFS_TARGET" 2>/dev/null || true)"
+  # shellcheck disable=SC2034 # read by the `check` body below through `eval`
+  prefs_source_hits="$(grep -c '"move-prefs"' "$PREFS_SRC" 2>/dev/null || true)"
+  check "session move carries sidebar pins and collapse marks between client preferences" \
+    "[[ \$prefs_rc -eq 0 ]] && grep -q 'client prefs: carried (pins=1 collapsed=1)' <<<\"\$prefs_out\" && [[ \"\$prefs_target_hits\" == 2 ]]"
+  check "session move removes only the moved entries from the source preferences" \
+    "[[ \"\$prefs_source_hits\" == 0 ]] && grep -q '\"other\"' \"$PREFS_SRC\" && grep -q '\"cols\": 44' \"$PREFS_SRC\""
+  # shellcheck disable=SC2016 # expanded by the `eval` inside `check`, not here
+  check "session move ignores stale database sidebar rows once preferences own them" \
+    '[[ "$prefs_target_rows" == 0 ]]'
 fi
 # Pairing management is pure DB — must work with NO daemon running.
 # NOTE: command output is never interpolated into check()'s eval'd condition —
@@ -1936,11 +2003,11 @@ check "session wait/split without a daemon exit 1 with a clear message" \
 # proves that a non-root land is now represented in the normal roster.
 DISPATCH_EMPTY_STATE="$TMP/dispatch-empty-state"
 check "dispatch list --json is a clean empty array" \
-  "[[ \$(XDG_STATE_HOME='$DISPATCH_EMPTY_STATE' '$SZ' dispatch list --json) == '[]' ]]"
+  "[[ \$(XDG_STATE_HOME='$DISPATCH_EMPTY_STATE' \"\$SZ\" dispatch list --json) == '[]' ]]"
 check "dispatch list (human) says the roster is empty" \
-  "XDG_STATE_HOME='$DISPATCH_EMPTY_STATE' '$SZ' dispatch list | grep -q 'no dispatches'"
+  "XDG_STATE_HOME='$DISPATCH_EMPTY_STATE' \"\$SZ\" dispatch list | grep -q 'no dispatches'"
 check "dispatch set-status rejects a status outside the closed set" \
-  "'$SZ' dispatch set-status 1 bogus >/dev/null 2>&1; [[ \$? -ne 0 ]]"
+  "\"\$SZ\" dispatch set-status 1 bogus >/dev/null 2>&1; [[ \$? -ne 0 ]]"
 queued_matrix_row="$("$SZ" dispatch put linear:SMOKE-MATRIX "$R" claude | sed -n 's/^dispatch \([0-9]*\) .*/\1/p')"
 set +e
 queued_matrix_target="done"
@@ -1957,7 +2024,7 @@ check "dispatch set-status refuses queued directly to done" \
 check "dispatch set-status never accepts queued as a target" \
   "[[ $queued_matrix_queued_rc -ne 0 ]]"
 check "dispatch set-status rejects an unknown dispatch id" \
-  "'$SZ' dispatch set-status 999999 done >/dev/null 2>&1; [[ \$? -ne 0 ]]"
+  "\"\$SZ\" dispatch set-status 999999 done >/dev/null 2>&1; [[ \$? -ne 0 ]]"
 # A configured stage backs the `session open --stage` offline refusals below
 # (the prompt-refusal check needs a stage that EXISTS; the roster is DB-direct
 # and unaffected by this block). A deterministic fake worker backs the live
@@ -2049,19 +2116,19 @@ concurrency = 4
 prompt = "row={row} chunk={artifact} on {branch}; run thegn dispatch report {row} --text DONE"
 EOF
 check "dispatch claim rejects an unknown stage instead of disabling capacity" \
-  "! '$SZ' dispatch claim linear:SMOKE-CLAIM '$R' claude --stage typo-stage >/dev/null 2>&1"
+  "! \"\$SZ\" dispatch claim linear:SMOKE-CLAIM '$R' claude --stage typo-stage >/dev/null 2>&1"
 check "dispatch claim requires a non-empty duplicate override reason" \
-  "! '$SZ' dispatch claim linear:SMOKE-CLAIM '$R' claude --stage smoke-live --allow-duplicate '' >/dev/null 2>&1"
+  "! \"\$SZ\" dispatch claim linear:SMOKE-CLAIM '$R' claude --stage smoke-live --allow-duplicate '' >/dev/null 2>&1"
 # `dispatch put` is the roster's writer, and the v56 pipeline columns
 # (stage/parent/session/artifact) ride it — there is no second verb. A parent id
 # that names no row is refused BEFORE the insert, so a typo cannot leave a chunk
 # row orphaned off the board.
 check "dispatch put records the pipeline columns" \
-  "'$SZ' dispatch put linear:SMOKE-1 '$R' claude --stage architect --session s1 --json | grep -q '\"stage\":\"architect\"'"
+  "\"\$SZ\" dispatch put linear:SMOKE-1 '$R' claude --stage architect --session s1 --json | grep -q '\"stage\":\"architect\"'"
 check "dispatch list shows the new row's stage" \
-  "'$SZ' dispatch list | grep -q 'architect'"
+  "\"\$SZ\" dispatch list | grep -q 'architect'"
 check "dispatch put rejects a parent that does not exist" \
-  "'$SZ' dispatch put linear:SMOKE-2 '$R' claude --parent 999999 >/dev/null 2>&1; [[ \$? -ne 0 ]]"
+  "\"\$SZ\" dispatch put linear:SMOKE-2 '$R' claude --parent 999999 >/dev/null 2>&1; [[ \$? -ne 0 ]]"
 plain_row="$("$SZ" dispatch put linear:SMOKE-PLAIN "$R" claude | sed -n 's/^dispatch \([0-9]*\) .*/\1/p')"
 check "dispatch put creates a stage-less plain row" \
   "[[ -n '$plain_row' ]]"
@@ -2131,11 +2198,11 @@ gate_ok=1
 check "set-status done is refused for a row with a missing artifact" \
   "[[ $gate_ok -eq 1 ]]"
 check "set-status done --force requires a reason" \
-  "! '$SZ' dispatch set-status '$artifact_row' done --force >/dev/null 2>&1"
+  "! \"\$SZ\" dispatch set-status '$artifact_row' done --force >/dev/null 2>&1"
 check "dispatch put --force without --chunk is refused" \
-  "! '$SZ' dispatch put linear:SMOKE-FORCE '$R' claude --force >/dev/null 2>&1"
+  "! \"\$SZ\" dispatch put linear:SMOKE-FORCE '$R' claude --force >/dev/null 2>&1"
 check "set-status done --force overrides and says so" \
-  "'$SZ' dispatch set-status '$artifact_row' done --force --why 'smoke' | grep -q forced"
+  "\"\$SZ\" dispatch set-status '$artifact_row' done --force --why 'smoke' | grep -q forced"
 # Untracked: the artifact exists but git does not track it — the exact pilot
 # failure ("session exit ≠ done") the artifact gate exists to catch. A commit
 # satisfies the artifact check; trusted gate evidence is checked separately.
@@ -2160,9 +2227,9 @@ git -C "$R" -c commit.gpgsign=false commit -q -m 'smoke: commit the artifact'
 # THE-207: a tracked artifact and worker report are not enough — `done` also
 # needs the Lead's trusted attestation for the current committed HEAD.
 check "set-status done is refused while the report is missing" \
-  "! '$SZ' dispatch set-status '$untracked_row' done 2>&1 | grep -q '→ done'"
+  "! \"\$SZ\" dispatch set-status '$untracked_row' done 2>&1 | grep -q '→ done'"
 check "dispatch report files the handoff report" \
-  "'$SZ' dispatch report '$untracked_row' --text 'verdict: DONE; commits: 1
+  "\"\$SZ\" dispatch report '$untracked_row' --text 'verdict: DONE; commits: 1
 gate: just smoke -- exit 0' --json | grep -q '\"bytes\"'"
 set +e
 untrusted_done_out="$("$SZ" dispatch set-status "$untracked_row" "done" 2>&1)"
@@ -2173,7 +2240,7 @@ untrusted_done_ok=1
 check "set-status done is refused without a trusted gate attestation (THE-207)" \
   "[[ $untrusted_done_ok -eq 1 ]]"
 check "set-status done --force --why records an unattested completion" \
-  "'$SZ' dispatch set-status '$untracked_row' done --force --why 'smoke: no gate configured' | grep -q forced"
+  "\"\$SZ\" dispatch set-status '$untracked_row' done --force --why 'smoke: no gate configured' | grep -q forced"
 # `session open` shares the control-client connect path, so it degrades with
 # the same clear no-daemon message rather than crashing.
 set +e
@@ -2185,30 +2252,30 @@ sopen_ok=1
 check "session open without a daemon exits 1 with a clear message" \
   "[[ $sopen_ok -eq 1 ]]"
 check "session fork help is available in an isolated state" \
-  "'$SZ' session fork --help | grep -q -- '--fork-worktree'"
+  "\"\$SZ\" session fork --help | grep -q -- '--fork-worktree'"
 # THE-76: `session close` shares that same connect path, `session list --live`
 # degrades identically in both modes, and `session open`'s offline refusals
 # (stage lookup, clap conflict, empty-prompt-with-headless) are answerable
 # without a daemon at all — all checked daemon-free, same style as above.
 set +e
-sclose_out="$($SZ session close bogus 2>&1)"
+sclose_out="$("$SZ" session close bogus 2>&1)"
 sclose_rc=$?
-sclose_json="$($SZ session close bogus --json 2>/dev/null)"
-slive_out="$($SZ session list --live 2>&1)"
+sclose_json="$("$SZ" session close bogus --json 2>/dev/null)"
+slive_out="$("$SZ" session list --live 2>&1)"
 slive_rc=$?
-slive_json="$($SZ session list --live --json 2>/dev/null)"
-sstage_out="$($SZ session open --stage nosuchstage --issue linear:SMOKE-1 --worktree "$R" 2>&1)"
+slive_json="$("$SZ" session list --live --json 2>/dev/null)"
+sstage_out="$("$SZ" session open --stage nosuchstage --issue linear:SMOKE-1 --worktree "$R" 2>&1)"
 sstage_rc=$?
 # Overlay form (`--stage` WITHOUT `--issue`, THE-83): a legal plain open, so
 # with no daemon it must get as far as the offline stage-miss refusal (the
 # same stage_or_bail the dispatch path uses) — never a clap error.
-sstageoverlay_out="$($SZ session open --stage nosuchstage --prompt Y --worktree "$R" 2>&1)"
+sstageoverlay_out="$("$SZ" session open --stage nosuchstage --prompt Y --worktree "$R" 2>&1)"
 sstageoverlay_rc=$?
 # Dispatch + explicit --prompt: the template owns the task, refused offline.
 # (Stage 'smoke' is appended to the config below, before this runs.)
-sstageprompt_out="$($SZ session open --stage smoke --issue linear:SMOKE-1 --prompt Y --worktree "$R" 2>&1)"
+sstageprompt_out="$("$SZ" session open --stage smoke --issue linear:SMOKE-1 --prompt Y --worktree "$R" 2>&1)"
 sstageprompt_rc=$?
-sheadless_out="$($SZ session open --agent claude --worktree "$R" --headless 2>&1)"
+sheadless_out="$("$SZ" session open --agent claude --worktree "$R" --headless 2>&1)"
 sheadless_rc=$?
 set -e
 close_ok=1
@@ -2249,10 +2316,10 @@ check "session open --headless with no prompt is refused" \
 # and a plain (non-`--stage`) row is refused as not a pipeline row. Both
 # daemon-free, same style as above.
 set +e
-sresume_out="$($SZ session open --resume-work 999999 2>&1)"
+sresume_out="$("$SZ" session open --resume-work 999999 2>&1)"
 sresume_rc=$?
-sresume_row="$($SZ dispatch put linear:SMOKE-5 "$R" claude 2>/dev/null | sed -n 's/^dispatch \([0-9]*\) .*/\1/p')"
-sresumeplain_out="$($SZ session open --resume-work "$sresume_row" 2>&1)"
+sresume_row="$("$SZ" dispatch put linear:SMOKE-5 "$R" claude 2>/dev/null | sed -n 's/^dispatch \([0-9]*\) .*/\1/p')"
+sresumeplain_out="$("$SZ" session open --resume-work "$sresume_row" 2>&1)"
 sresumeplain_rc=$?
 set -e
 sresume_ok=1
@@ -2267,12 +2334,12 @@ check "session open --resume-work refuses a non-pipeline row" \
 # A row the Lead already closed is not a resume point (THE-86 review): a done
 # pipeline row is refused daemon-free, naming the status.
 set +e
-sdone_row="$($SZ dispatch put linear:SMOKE-5 "$R" claude --stage code 2>/dev/null | sed -n 's/^dispatch \([0-9]*\) .*/\1/p')"
+sdone_row="$("$SZ" dispatch put linear:SMOKE-5 "$R" claude --stage code 2>/dev/null | sed -n 's/^dispatch \([0-9]*\) .*/\1/p')"
 "$SZ" dispatch set-status "$sdone_row" running >/dev/null
 # `done` is passed via a variable: a literal `done` inside $() reads as a
 # shell keyword to shellcheck (SC1010).
 sdone_status="done"
-sresumedone_out="$($SZ dispatch set-status "$sdone_row" "$sdone_status" --force --why 'smoke' >/dev/null 2>&1 && $SZ session open --resume-work "$sdone_row" 2>&1)"
+sresumedone_out="$("$SZ" dispatch set-status "$sdone_row" "$sdone_status" --force --why 'smoke' >/dev/null 2>&1 && "$SZ" session open --resume-work "$sdone_row" 2>&1)"
 sresumedone_rc=$?
 set -e
 sresumedone_ok=1
@@ -2283,9 +2350,9 @@ check "session open --resume-work refuses a done row" \
 # The tracker doors honestly report an unconfigured tracker (the AI-free shell:
 # the verb exists, the provider simply is not wired) rather than pretending.
 check "issue list --status errors with no tracker configured" \
-  "'$SZ' issue list --status todo --limit 3 --json >/dev/null 2>&1; [[ \$? -ne 0 ]]"
+  "\"\$SZ\" issue list --status todo --limit 3 --json >/dev/null 2>&1; [[ \$? -ne 0 ]]"
 check "wt new --from-issue errors with no tracker configured" \
-  "'$SZ' wt new --from-issue linear:NONE-1 --repo '$R' >/dev/null 2>&1; [[ \$? -ne 0 ]]"
+  "\"\$SZ\" wt new --from-issue linear:NONE-1 --repo '$R' >/dev/null 2>&1; [[ \$? -ne 0 ]]"
 
 # --- chunk file-scope gate (THE-86): put --chunk / the scope display ---------
 # Daemon-free: the gate is roster + chunk-file logic over the local DB. A
@@ -2318,15 +2385,15 @@ after: [chunk-1]
 EOF
 # shellcheck disable=SC2034 # read by the `check` bodies below, which run under `eval`
 # THE-212: every chunk-bearing put carries --stage smoke-chunk (required now).
-CA_JSON="$($SZ dispatch put linear:SMOKE-6 "$CWT" claude --stage smoke-chunk --chunk .thegn/pipeline/SMOKE-7/code/chunk-1.md --json)"
+CA_JSON="$("$SZ" dispatch put linear:SMOKE-6 "$CWT" claude --stage smoke-chunk --chunk .thegn/pipeline/SMOKE-7/code/chunk-1.md --json)"
 check "dispatch put --chunk records the chunk_path" \
   "printf '%s' \"\$CA_JSON\" | grep -q '\"chunk_path\":\".thegn/pipeline/SMOKE-7/code/chunk-1.md\"'"
 CA_ROW="$(printf '%s' "$CA_JSON" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')"
 "$SZ" dispatch set-status "$CA_ROW" running >/dev/null
 check "dispatch list --json carries the parsed chunk_files" \
-  "'$SZ' dispatch list --json | grep -q '\"chunk_files_from_file_at_display_time\"' && '$SZ' dispatch list --json | grep -q 'pipeline_run.rs'"
+  "\"\$SZ\" dispatch list --json | grep -q '\"chunk_files_from_file_at_display_time\"' && \"\$SZ\" dispatch list --json | grep -q 'pipeline_run.rs'"
 set +e
-cgate_out="$($SZ dispatch put linear:SMOKE-6 "$CWT" claude --stage smoke-chunk --chunk .thegn/pipeline/SMOKE-7/code/chunk-2.md 2>&1)"
+cgate_out="$("$SZ" dispatch put linear:SMOKE-6 "$CWT" claude --stage smoke-chunk --chunk .thegn/pipeline/SMOKE-7/code/chunk-2.md 2>&1)"
 cgate_rc=$?
 set -e
 cgate_ok=1
@@ -2336,9 +2403,9 @@ grep -q "row $CA_ROW" <<<"$cgate_out" || cgate_ok=0
 check "dispatch put --chunk refuses an overlapping ACTIVE sibling" \
   "[[ $cgate_ok -eq 1 ]]"
 check "dispatch put --chunk --force overrides the gate and says so" \
-  "'$SZ' dispatch put linear:SMOKE-6 '$CWT' claude --stage smoke-chunk --chunk .thegn/pipeline/SMOKE-7/code/chunk-2.md --force --force-reason 'smoke override' | grep -q forced"
+  "\"\$SZ\" dispatch put linear:SMOKE-6 '$CWT' claude --stage smoke-chunk --chunk .thegn/pipeline/SMOKE-7/code/chunk-2.md --force --force-reason 'smoke override' | grep -q forced"
 set +e
-cafter_out="$($SZ dispatch put linear:SMOKE-6 "$CWT" claude --stage smoke-chunk --chunk .thegn/pipeline/SMOKE-7/code/chunk-3.md 2>&1)"
+cafter_out="$("$SZ" dispatch put linear:SMOKE-6 "$CWT" claude --stage smoke-chunk --chunk .thegn/pipeline/SMOKE-7/code/chunk-3.md 2>&1)"
 cafter_rc=$?
 set -e
 cafter_ok=1
@@ -2351,7 +2418,7 @@ check "an after: chunk whose prerequisite is not done is refused" \
 # order. The forced completion preserves this fixture's intended prerequisite
 # state while pipeline rows without published artifacts remain gated by default.
 check "a done prerequisite satisfies the after gate" \
-  "'$SZ' dispatch set-status '$CA_ROW' done --force --why 'smoke' >/dev/null && '$SZ' dispatch put linear:SMOKE-6 '$CWT' claude --stage smoke-chunk --chunk .thegn/pipeline/SMOKE-7/code/chunk-3.md | grep -q 'queued'"
+  "\"\$SZ\" dispatch set-status '$CA_ROW' done --force --why 'smoke' >/dev/null && \"\$SZ\" dispatch put linear:SMOKE-6 '$CWT' claude --stage smoke-chunk --chunk .thegn/pipeline/SMOKE-7/code/chunk-3.md | grep -q 'queued'"
 
 # Daemon lifecycle: spawn on an isolated socket, open a marker session over
 # the unix socket, see it in `session list` and its output in `snapshot`,
@@ -2395,7 +2462,7 @@ if command -v curl >/dev/null 2>&1; then
   # setup. A daemon-side refusal happens after the atomic roster insert, so it
   # must name and close that row as failed rather than leaving it queued.
   set +e
-  failed_stage_out="$($SZ session open --stage smoke-failed-open \
+  failed_stage_out="$("$SZ" session open --stage smoke-failed-open \
     --agent pipeline-smoke-agent-that-is-not-configured \
     --issue linear:SMOKE-FAILED-OPEN --worktree "$R" --json 2>&1)"
   failed_stage_rc=$?
@@ -2412,7 +2479,7 @@ if command -v curl >/dev/null 2>&1; then
   # artifact, files its report, and exits. The supervisor then observes that
   # exit and verifies the tracked artifact. The smoke fixture has no configured
   # trusted gate command, so the recorded completion uses the explicit override.
-  live_stage_json="$($SZ session open --stage smoke-live \
+  live_stage_json="$("$SZ" session open --stage smoke-live \
     --issue linear:SMOKE-LIVE --worktree "$R" --json)"
   live_stage_row="$(sed -n 's/.*\"row\":\([0-9][0-9]*\).*/\1/p' <<<"$live_stage_json")"
   live_stage_session="$(sed -n 's/.*\"session\":\"\([^\"]*\)\".*/\1/p' <<<"$live_stage_json")"
@@ -2422,7 +2489,7 @@ if command -v curl >/dev/null 2>&1; then
   check "successful stage dispatch returns row, session, and artifact handles" \
     "[[ $live_handles_ok -eq 1 ]]"
   set +e
-  live_stage_wait="$($SZ session wait --session "$live_stage_session" \
+  live_stage_wait="$("$SZ" session wait --session "$live_stage_session" \
     --until exited --timeout 15000 --json)"
   live_stage_wait_rc=$?
   set -e
@@ -2454,7 +2521,7 @@ if command -v curl >/dev/null 2>&1; then
   check "stage worker's unforced done is refused without a trusted gate attestation" \
     "[[ $live_untrusted_done_ok -eq 1 ]]"
   check "verified stage-worker row records an explicit forced completion" \
-    "'$SZ' dispatch set-status '$live_stage_row' done --force --why 'smoke: no gate configured' | grep -q forced"
+    "\"\$SZ\" dispatch set-status '$live_stage_row' done --force --why 'smoke: no gate configured' | grep -q forced"
 
   # Orchestration control routes over the same socket (THE-57): the dispatch
   # roster records and re-statuses a row, and `worktrees.create` spins up a
@@ -2611,7 +2678,7 @@ check "migration moved the app home" \
 check "migration wrote its forensics marker" \
   "[[ -f '$MIG/.thegn/.migrated-from-superzej' ]]"
 check "migration honors THEGN_NO_MIGRATE" \
-  "mkdir -p '$MIG/.config/superzej' && env HOME='$MIG' XDG_CONFIG_HOME='$MIG/.config' XDG_STATE_HOME='$MIG/.local/state' THEGN_NO_MIGRATE=1 '$SZ' repos >/dev/null 2>&1 || true; [[ -d '$MIG/.config/superzej' ]]"
+  "mkdir -p '$MIG/.config/superzej' && env HOME='$MIG' XDG_CONFIG_HOME='$MIG/.config' XDG_STATE_HOME='$MIG/.local/state' THEGN_NO_MIGRATE=1 \"\$SZ\" repos >/dev/null 2>&1 || true; [[ -d '$MIG/.config/superzej' ]]"
 rm -rf "$MIG"
 
 # --- release channels (stable vs dev) -------------------------------------
@@ -2619,32 +2686,34 @@ rm -rf "$MIG"
 # the dev-only Lead refusal, and stable-channel config behavior.
 echo "release channels:"
 check "stable channel allows the graduated host inventory" \
-  "env THEGN_CHANNEL=stable '$SZ' host list >/dev/null 2>&1"
+  "env THEGN_CHANNEL=stable \"\$SZ\" host list >/dev/null 2>&1"
 check "stable channel refuses the dev-only Lead command and names the channel" \
-  "set +e; out=\$(env THEGN_CHANNEL=stable '$SZ' lead status 2>&1); rc=\$?; set -e; \
+  "set +e; out=\$(env THEGN_CHANNEL=stable \"\$SZ\" lead status 2>&1); rc=\$?; set -e; \
    [[ \$rc -eq 1 ]] && grep -q 'dev-channel feature' <<<\"\$out\""
 check "dev channel allows the Lead command" \
-  "env THEGN_CHANNEL=dev '$SZ' lead status >/dev/null 2>&1"
+  "env THEGN_CHANNEL=dev \"\$SZ\" lead status >/dev/null 2>&1"
 check "dev channel allows the graduated host inventory" \
-  "env THEGN_CHANNEL=dev '$SZ' host list >/dev/null 2>&1"
+  "env THEGN_CHANNEL=dev \"\$SZ\" host list >/dev/null 2>&1"
 check "doctor reports stable remote support and the safe loopback transport" \
-  "env THEGN_CHANNEL=stable '$SZ' doctor --json | grep -q '\"channel\": \"stable\"' && env THEGN_CHANNEL=stable '$SZ' doctor --json | sed -n '/\"features\"/,/}/p' | grep -q '\"remote\": true' && env THEGN_CHANNEL=stable '$SZ' doctor | grep -q '^  remote        safe-loopback (direct)'"
+  "env THEGN_CHANNEL=stable \"\$SZ\" doctor --json | grep -q '\"channel\": \"stable\"' && env THEGN_CHANNEL=stable \"\$SZ\" doctor --json | sed -n '/\"features\"/,/}/p' | grep -q '\"remote\": true' && env THEGN_CHANNEL=stable \"\$SZ\" doctor | grep -q '^  remote        safe-loopback (direct)'"
 check "doctor reports the dev channel + dev-only remote extras on" \
-  "env THEGN_CHANNEL=dev '$SZ' doctor --json | sed -n '/\"features\"/,/}/p' | grep -q '\"remote\": true'"
+  "env THEGN_CHANNEL=dev \"\$SZ\" doctor --json | sed -n '/\"features\"/,/}/p' | grep -q '\"remote\": true'"
 # The provider-seams registry: every configured seam reports a probe, and
 # the text twin prints the same section.
 check "doctor --json lists providers with seam/id/availability" \
-  "'$SZ' doctor --json | grep -q '\"seam\": \"' && '$SZ' doctor --json | grep -q '\"availability\": {'"
+  "\"\$SZ\" doctor --json | grep -q '\"seam\": \"' && \"\$SZ\" doctor --json | grep -q '\"availability\": {'"
 check "doctor reports a Providers section" \
-  "'$SZ' doctor | grep -q '^Providers'"
+  "\"\$SZ\" doctor | grep -q '^Providers'"
 check "plugin list is empty-clean and check passes with no plugins" \
-  "'$SZ' plugin list | grep -q 'no plugins configured' && '$SZ' plugin check | grep -q 'plugins: ok'"
+  "\"\$SZ\" plugin list | grep -q 'no plugins configured' && \"\$SZ\" plugin check | grep -q 'plugins: ok'"
 CHCFG="$TMP/channel.toml"
-printf '[observe]\nenabled = true\n' >"$CHCFG"
-check "stable clamps observe toggles" \
-  "env THEGN_CHANNEL=stable '$SZ' --config '$CHCFG' config show | grep -A1 '^\[observe\]' | grep -q 'enabled = false'"
-check "dev honours the same toggles" \
-  "env THEGN_CHANNEL=dev '$SZ' --config '$CHCFG' config show | grep -A1 '^\[observe\]' | grep -q 'enabled = true'"
+printf '[lead]\n\n[observe]\nenabled = false\n' >"$CHCFG"
+check "stable clamps the dev-only lead" \
+  "! env THEGN_CHANNEL=stable \"\$SZ\" --config '$CHCFG' config show | grep -q '^\[lead\]'"
+check "dev honours the same config" \
+  "env THEGN_CHANNEL=dev \"\$SZ\" --config '$CHCFG' config show | grep -q '^\[lead\]'"
+check "a retired [observe] section still loads and is dropped" \
+  "\"\$SZ\" --config '$CHCFG' config show >/dev/null && ! \"\$SZ\" --config '$CHCFG' config show | grep -q '^\[observe\]'"
 
 # Closed-pipe regressions: a reader that hangs up mid-drain/land must not
 # strand a claimed row or skip the roster/DB bookkeeping after the ref moved.
@@ -2653,7 +2722,7 @@ MB2="$(git -C "$MP2" symbolic-ref --short HEAD)"
 echo p >"$MP2/pipe-drain.txt"
 git -C "$MP2" add -f -A && git -C "$MP2" commit -q -m "smoke pipe drain"
 check "merge drain with a closed stdout pipe still records the landed row" \
-  "'$SZ' merge add '$MP2' >/dev/null && ('$SZ' merge drain | true); [[ \$(sqlite3 \"$XDG_STATE_HOME/thegn/thegn.db\" \"SELECT count(*) FROM merge_queue WHERE branch='$MB2' AND status='landed'\") -eq 1 ]]"
+  "\"\$SZ\" merge add '$MP2' >/dev/null && (\"\$SZ\" merge drain | true); [[ \$(sqlite3 \"$XDG_STATE_HOME/thegn/thegn.db\" \"SELECT count(*) FROM merge_queue WHERE branch='$MB2' AND status='landed'\") -eq 1 ]]"
 MP3="$("$SZ" wt new smoke-pipe-land --repo "$R")"
 MB3="$(git -C "$MP3" symbolic-ref --short HEAD)"
 echo p >"$MP3/pipe-land.txt"
@@ -2663,7 +2732,7 @@ MT3="$(git -C "$MP3" rev-parse HEAD)"
 # git log then dies of SIGPIPE, and `set -o pipefail` fails the check even when
 # the land advanced the target.
 check "land with a closed stdout pipe still advances the target" \
-  "('$SZ' land --worktree '$MP3' | true); git -C '$R' merge-base --is-ancestor '$MT3' main"
+  "(\"\$SZ\" land --worktree '$MP3' | true); git -C '$R' merge-base --is-ancestor '$MT3' main"
 # shellcheck disable=SC2034 # read by the check body below through eval
 pipe_land_roster="$("$SZ" dispatch list --json)"
 MT3_FOLD="$(git -C "$R" rev-parse main)"
@@ -2678,7 +2747,7 @@ echo p >"$MP4/pipe-land-closed.txt"
 git -C "$MP4" add -f -A && git -C "$MP4" commit -q -m "smoke pipe land closed"
 MT4="$(git -C "$MP4" rev-parse HEAD)"
 check "land with stdout closed records the landed row" \
-  "'$SZ' land --worktree '$MP4' 1>&-; [[ \$(sqlite3 \"\$XDG_STATE_HOME/thegn/thegn.db\" \"SELECT status || '|' || result_oid FROM merge_queue WHERE branch='$MB4'\") == \"landed|\$(git -C '$R' rev-parse main)\" ]]"
+  "\"\$SZ\" land --worktree '$MP4' 1>&-; [[ \$(sqlite3 \"\$XDG_STATE_HOME/thegn/thegn.db\" \"SELECT status || '|' || result_oid FROM merge_queue WHERE branch='$MB4'\") == \"landed|\$(git -C '$R' rev-parse main)\" ]]"
 check "land with stdout closed still advances the target" \
   "git -C '$R' merge-base --is-ancestor '$MT4' main"
 

@@ -27,7 +27,7 @@ token value.
 
 The tokenizer SHALL reject unbalanced braces, empty tokens, invalid token path
 segments and unknown token paths with explicit errors. Template input and
-rendered output MUST each be no more than `MAX_TEMPLATE_ELEMENT_BYTES` (16 KiB)
+rendered output MUST each be no more than `MAX_TEMPLATE_ELEMENT_BYTES` (128 KiB)
 of UTF-8 bytes.
 
 #### Scenario: Malformed token syntax
@@ -38,7 +38,7 @@ of UTF-8 bytes.
 
 #### Scenario: An element exceeds the byte cap
 
-- **WHEN** template input or token expansion exceeds 16 KiB
+- **WHEN** template input or token expansion exceeds 128 KiB
 - **THEN** parsing or rendering returns `TemplateError::TooLarge` and never a
   truncated element
 

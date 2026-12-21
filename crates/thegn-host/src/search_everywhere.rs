@@ -15,6 +15,7 @@
 //!   `^`     PRs / CI  — pull requests and CI only
 //!   `&`     Issues    — issues only
 //!   `|`     Terminal  — terminal output only
+//!   `h:`    History   — local Atuin history (opt-in)
 //!
 //! Tab cycles modes. A mode chip appears in the header.
 //!
@@ -22,12 +23,33 @@
 //! channel owned by `PaletteSession`. `search_gen` increments on every
 //! keystroke; stale results are silently discarded by generation comparison.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use thegn_svc::lsp::CancelToken;
 
 /// Maximum visible rows for async-mode result lists (Files/Content/Git/Symbols).
 const MAX_ASYNC_ITEMS: usize = 8;
+
+fn history_has_status_row(has_hint: bool, commands_empty: bool, searching: bool) -> bool {
+    has_hint || (commands_empty && !searching)
+}
+
+fn history_command_rows(rows_avail: usize, has_status_row: bool) -> usize {
+    rows_avail.saturating_sub(usize::from(has_status_row))
+}
+
+fn async_range(offset: usize, rendered: usize, total: usize) -> String {
+    if rendered == 0 {
+        format!("0/{total}")
+    } else {
+        format!(
+            "{}-{}/{}",
+            offset + 1,
+            (offset + rendered).min(total),
+            total
+        )
+    }
+}
 const FILE_SEARCH_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(150);
 
 use termwiz::surface::Surface;
@@ -68,6 +90,8 @@ pub enum PaletteMode {
     Issues,
     /// `|` — terminal output only.
     TerminalOutput,
+    /// `h:` — local Atuin history, inserted into the focused prompt.
+    History,
 }
 
 impl PaletteMode {
@@ -88,6 +112,7 @@ impl PaletteMode {
             Some('^') => (PaletteMode::PullRequests, raw[1..].trim_start()),
             Some('&') => (PaletteMode::Issues, raw[1..].trim_start()),
             Some('|') => (PaletteMode::TerminalOutput, raw[1..].trim_start()),
+            Some('h') if raw.starts_with("h:") => (PaletteMode::History, raw[2..].trim_start()),
             _ => (PaletteMode::All, raw),
         }
     }
@@ -109,6 +134,7 @@ impl PaletteMode {
             PaletteMode::PullRequests => "^",
             PaletteMode::Issues => "&",
             PaletteMode::TerminalOutput => "|",
+            PaletteMode::History => "h:",
         }
     }
 
@@ -151,6 +177,7 @@ impl PaletteMode {
                 " {} ",
                 crate::i18n_surface::palette(crate::i18n_surface::PaletteText::ModeTerminalOutput)
             ),
+            PaletteMode::History => " history ".into(),
             PaletteMode::All => " all ".into(),
             PaletteMode::Worktrees => " worktrees ".into(),
             PaletteMode::Files => " files ".into(),
@@ -198,7 +225,8 @@ impl PaletteMode {
             PaletteMode::Settings => PaletteMode::PullRequests,
             PaletteMode::PullRequests => PaletteMode::Issues,
             PaletteMode::Issues => PaletteMode::TerminalOutput,
-            PaletteMode::TerminalOutput => PaletteMode::All,
+            PaletteMode::TerminalOutput => PaletteMode::History,
+            PaletteMode::History => PaletteMode::All,
         }
     }
 }
@@ -222,12 +250,14 @@ pub struct FileIndex {
 #[allow(dead_code)]
 pub struct FileMatch {
     pub path: Arc<str>,
+    pub rel_path: PathBuf,
     pub score: u32,
 }
 
 #[derive(Debug, Clone)]
 pub struct ContentMatch {
     pub path: String,
+    pub rel_path: PathBuf,
     pub line_no: u64,
     pub line_text: String,
 }
@@ -314,6 +344,7 @@ pub enum AsyncSearchResult {
         sg: u64,
         matches: Vec<ContentMatch>,
         done: bool,
+        truncated: bool,
     },
     GitMatches {
         sg: u64,
@@ -322,6 +353,12 @@ pub enum AsyncSearchResult {
     SymbolMatches {
         sg: u64,
         matches: Vec<SymbolMatch>,
+    },
+    HistoryMatches {
+        sg: u64,
+        commands: Vec<String>,
+        hint: Option<String>,
+        known_busy: bool,
     },
 }
 
@@ -333,6 +370,7 @@ pub struct AsyncResults {
     pub partial_sources: Vec<thegn_core::palette_search::Source>,
     pub content: Vec<ContentMatch>,
     pub content_done: bool,
+    pub content_truncated: bool,
     pub git: Vec<GitRefMatch>,
     pub symbols: Vec<SymbolMatch>,
     // Synchronous (local) providers — filled from panel state (item 523).
@@ -341,6 +379,9 @@ pub struct AsyncResults {
     pub tests: Vec<TestMatch>,
     /// Synchronous: filled from the palette's own item list (`~` mode).
     pub worktrees: Vec<WorktreeNavMatch>,
+    pub history: Vec<String>,
+    pub history_hint: Option<String>,
+    pub history_known_busy: bool,
 }
 
 impl AsyncResults {
@@ -349,12 +390,16 @@ impl AsyncResults {
         self.partial_sources.clear();
         self.content.clear();
         self.content_done = false;
+        self.content_truncated = false;
         self.git.clear();
         self.symbols.clear();
         self.tasks.clear();
         self.problems.clear();
         self.tests.clear();
         self.worktrees.clear();
+        self.history.clear();
+        self.history_hint = None;
+        self.history_known_busy = false;
     }
 }
 
@@ -371,7 +416,7 @@ pub struct PaletteSession {
     pub selected: usize,
     /// True when this session is the profile switcher, which supports reordering
     /// the highlighted profile with the move-item chord (Ctrl+Alt+↑/↓). Off for
-    /// every other palette. See [`crate::palette::build_profile_palette`].
+    /// every other palette. See `crate::palette::build_profile_palette`.
     pub profile_reorder: bool,
     /// Scroll offset for async-mode result lists (All-mode uses the inner
     /// Palette's own scroll_offset).
@@ -381,6 +426,10 @@ pub struct PaletteSession {
     pub search_gen: u64,
     pub(crate) symbol_search: CancelOnDrop,
     pub(crate) file_search: CancelOnDrop,
+    /// Cancels the in-flight content grep when a newer query supersedes it.
+    pub(crate) content_search: CancelOnDrop,
+    pub(crate) history_search: CancelOnDrop,
+    pub(crate) history_target: Option<(u32, PathBuf)>,
     pub searching: bool,
     pub(crate) db_pending: bool,
     pub(crate) db_key: Option<String>,
@@ -454,6 +503,9 @@ impl PaletteSession {
             search_gen: 0,
             symbol_search: CancelOnDrop(CancelToken::new()),
             file_search: CancelOnDrop(CancelToken::new()),
+            content_search: CancelOnDrop(CancelToken::new()),
+            history_search: CancelOnDrop(CancelToken::new()),
+            history_target: None,
             searching: false,
             db_pending: false,
             db_key: None,
@@ -511,13 +563,21 @@ impl PaletteSession {
 
     /// Remove the last character, re-detect mode.
     pub fn backspace(&mut self) -> (PaletteMode, String) {
-        self.raw_query.pop();
+        if self.mode != PaletteMode::All && self.raw_query == self.mode.prefix() {
+            self.raw_query.clear();
+        } else {
+            self.raw_query.pop();
+        }
         self.apply_query()
     }
 
     pub fn escape_empty_prefix(&mut self) -> Option<(PaletteMode, String)> {
-        (self.mode != PaletteMode::All && self.raw_query == self.mode.prefix())
-            .then(|| self.backspace())
+        if self.mode != PaletteMode::All && self.raw_query == self.mode.prefix() {
+            self.raw_query.clear();
+            Some(self.apply_query())
+        } else {
+            None
+        }
     }
 
     /// Cycle to the next mode, updating the raw_query prefix.
@@ -546,7 +606,9 @@ impl PaletteSession {
 
     fn apply_query(&mut self) -> (PaletteMode, String) {
         let (parsed_mode, parsed_inner) = PaletteMode::parse(&self.raw_query);
-        let (mode, inner) = if parsed_mode.source().is_some() && !self.palette.is_main() {
+        let (mode, inner) = if !self.palette.is_main()
+            && (parsed_mode.source().is_some() || parsed_mode == PaletteMode::History)
+        {
             (PaletteMode::All, self.raw_query.as_str())
         } else {
             (parsed_mode, parsed_inner)
@@ -555,25 +617,49 @@ impl PaletteSession {
             self.mode = mode;
             self.async_results.clear();
         }
+        if mode == PaletteMode::Content && inner.is_empty() {
+            self.async_results.content.clear();
+            self.async_results.content_done = true;
+        }
         self.selected = 0;
         self.scroll_offset = 0;
         self.search_gen += 1;
+        self.async_results.history.clear();
+        self.async_results.history_hint = None;
+        self.async_results.history_known_busy = false;
         self.async_results.files.clear();
         self.async_results
             .partial_sources
             .retain(|source| *source != thegn_core::palette_search::Source::Files);
         self.file_search.0.cancel();
+        // Every keystroke supersedes the previous content grep.
+        self.content_search.0.cancel();
+        self.history_search.0.cancel();
         self.file_deadline = None;
         // The spinner is only for the async workers. `All` resolves in-place
         // here; the local providers (tasks/tests/problems) resolve synchronously
         // in `kick_palette_search`, which always runs this turn — so neither
         // should flash a spinner.
-        self.searching = !mode.is_local();
+        self.searching = !mode.is_local() && !(mode == PaletteMode::Content && inner.is_empty());
         if mode == PaletteMode::All {
             self.palette.set_query(inner.to_string());
             self.searching = false;
         } else if let Some(source) = mode.source() {
             self.palette.set_source_query(source, inner.to_string());
+            self.searching = false;
+        } else if inner.is_empty()
+            && matches!(
+                mode,
+                PaletteMode::Files | PaletteMode::Content | PaletteMode::Symbols
+            )
+        {
+            // `kick_palette_search` spawns no worker for an empty query in these
+            // modes, so nothing would ever clear the spinner, and the previous
+            // query's rows would stay on screen (and selectable).
+            self.async_results.content.clear();
+            self.async_results.content_done = true;
+            self.async_results.content_truncated = false;
+            self.async_results.symbols.clear();
             self.searching = false;
         }
         (mode, inner.to_string())
@@ -586,7 +672,7 @@ impl PaletteSession {
             self.selected = self.palette.selected_idx();
         } else {
             self.selected = self.selected.saturating_sub(1);
-            self.clamp_scroll(MAX_ASYNC_ITEMS);
+            self.clamp_scroll(self.async_visible_rows());
         }
     }
 
@@ -599,7 +685,7 @@ impl PaletteSession {
             let total = self.visible_count();
             if total > 0 {
                 self.selected = (self.selected + 1).min(total - 1);
-                self.clamp_scroll(MAX_ASYNC_ITEMS);
+                self.clamp_scroll(self.async_visible_rows());
             }
         }
     }
@@ -612,6 +698,20 @@ impl PaletteSession {
         }
     }
 
+    fn async_visible_rows(&self) -> usize {
+        if self.mode == PaletteMode::History
+            && history_has_status_row(
+                self.async_results.history_hint.is_some(),
+                self.async_results.history.is_empty(),
+                self.searching,
+            )
+        {
+            MAX_ASYNC_ITEMS.saturating_sub(1)
+        } else {
+            MAX_ASYNC_ITEMS
+        }
+    }
+
     pub(crate) fn visible_count(&self) -> usize {
         match self.mode {
             PaletteMode::All
@@ -621,6 +721,11 @@ impl PaletteSession {
             | PaletteMode::PullRequests
             | PaletteMode::Issues
             | PaletteMode::TerminalOutput => self.palette.matches().len(),
+            PaletteMode::History => self
+                .async_results
+                .history
+                .len()
+                .max(usize::from(self.async_results.history_hint.is_some())),
             PaletteMode::Worktrees => self.async_results.worktrees.len(),
             PaletteMode::Files => self.async_results.files.len(),
             PaletteMode::Content => self.async_results.content.len(),
@@ -642,6 +747,11 @@ impl PaletteSession {
             | PaletteMode::PullRequests
             | PaletteMode::Issues
             | PaletteMode::TerminalOutput => self.palette.selected_item().map(|i| i.key.clone()),
+            PaletteMode::History => self
+                .async_results
+                .history
+                .get(self.selected)
+                .map(|_| format!("atuin-history:{}", self.selected)),
             PaletteMode::Worktrees => self
                 .async_results
                 .worktrees
@@ -651,20 +761,19 @@ impl PaletteSession {
                 .async_results
                 .files
                 .get(self.selected)
-                .map(|m| format!("open-file:{}:1", m.path)),
+                .map(|_| "open-file-selected:1".to_string()),
             PaletteMode::Content => self
                 .async_results
                 .content
                 .get(self.selected)
-                .map(|m| format!("open-file:{}:{}", m.path, m.line_no)),
+                .map(|m| format!("open-file-selected:{}", m.line_no)),
             PaletteMode::Git => self
                 .async_results
                 .git
                 .get(self.selected)
                 .map(|m| match m.kind {
-                    GitRefKind::Branch | GitRefKind::RemoteBranch => {
-                        format!("git-branch:{}", m.name)
-                    }
+                    GitRefKind::Branch => format!("git-branch:{}", m.name),
+                    GitRefKind::RemoteBranch => format!("git-remote-branch:{}", m.extra),
                     GitRefKind::Tag => format!("git-tag:{}", m.name),
                     GitRefKind::Commit => format!("git-commit:{}", m.name),
                     GitRefKind::Stash => format!("git-stash:{}", m.extra),
@@ -689,6 +798,24 @@ impl PaletteSession {
                 // inert rows.
                 (!m.path.is_empty()).then(|| format!("open-file:{}:{}", m.path, m.line))
             }),
+        }
+    }
+
+    /// Exact selected file target for Files and Content modes. The display
+    /// string can be lossy, so dispatch uses the retained OS path instead.
+    pub(crate) fn selected_file(&self) -> Option<(&Path, u64)> {
+        match self.mode {
+            PaletteMode::Files => self
+                .async_results
+                .files
+                .get(self.selected)
+                .map(|m| (m.rel_path.as_path(), 1)),
+            PaletteMode::Content => self
+                .async_results
+                .content
+                .get(self.selected)
+                .map(|m| (m.rel_path.as_path(), m.line_no)),
+            _ => None,
         }
     }
 
@@ -767,9 +894,12 @@ impl PaletteSession {
                     sg: g,
                     matches,
                     done,
+                    truncated,
                 } if g == sg => {
                     self.async_results.content.extend(matches);
+                    self.async_results.content_truncated |= truncated;
                     if done {
+                        self.async_results.content_done = true;
                         self.searching = false;
                     }
                     dirty = true;
@@ -781,6 +911,18 @@ impl PaletteSession {
                 }
                 AsyncSearchResult::SymbolMatches { sg: g, matches } if g == sg => {
                     self.async_results.symbols = matches;
+                    self.searching = false;
+                    dirty = true;
+                }
+                AsyncSearchResult::HistoryMatches {
+                    sg: g,
+                    commands,
+                    hint,
+                    known_busy,
+                } if g == sg => {
+                    self.async_results.history = commands;
+                    self.async_results.history_hint = hint;
+                    self.async_results.history_known_busy = known_busy;
                     self.searching = false;
                     dirty = true;
                 }
@@ -801,10 +943,21 @@ impl PaletteSession {
         dirty
     }
 
+    /// Whether the prompt has no query text beyond the mode prefix. Only the
+    /// one leading prefix character is stripped, so `///` (Content mode,
+    /// query `//`) is not mistaken for an empty prompt.
+    fn query_is_empty(&self) -> bool {
+        if self.mode == PaletteMode::All {
+            self.raw_query.is_empty()
+        } else {
+            PaletteMode::parse(&self.raw_query).1.is_empty()
+        }
+    }
+
     /// Draw the palette layer. Two-line rows for content/symbol/file matches.
     pub fn render(&self, surface: &mut Surface, screen: Rect) {
         const COLS: usize = 72;
-        const MAX_ITEMS: usize = 8;
+        const MAX_ITEMS: usize = crate::palette::LIVE_VISIBLE_ROWS;
         let shown = self.visible_count().min(MAX_ITEMS);
         let sectioned = self.mode == PaletteMode::All && self.palette.is_main();
         let all_sections = if sectioned {
@@ -837,6 +990,11 @@ impl PaletteSession {
         // Two-line modes need 2 rows per item.
         let item_rows = match self.mode {
             PaletteMode::Content | PaletteMode::Symbols => shown * 2,
+            PaletteMode::History => shown.max(usize::from(history_has_status_row(
+                self.async_results.history_hint.is_some(),
+                self.async_results.history.is_empty(),
+                self.searching,
+            ))),
             PaletteMode::All if sectioned => shown + all_sections.len(),
             PaletteMode::Files
                 if self
@@ -879,10 +1037,7 @@ impl PaletteSession {
         // (see `crate::caret`). Marking an existing cell as the caret claims it
         // without changing the layout: the placeholder's first cell when empty,
         // otherwise a trailing space that lands where padding already was.
-        if display_query
-            .trim_start_matches(self.mode.prefix())
-            .is_empty()
-        {
+        if self.query_is_empty() {
             prompt.push(seg(Tok::Slot(S::Ghost3), "type to search…").into_caret());
         } else {
             prompt.push(seg(Tok::Slot(S::Text), display_query));
@@ -990,7 +1145,14 @@ impl PaletteSession {
             | PaletteMode::PullRequests
             | PaletteMode::Issues
             | PaletteMode::TerminalOutput => {
-                let offset = self.palette.scroll_offset();
+                // A short terminal can expose fewer rows than the normal
+                // keyboard window. Keep the selected item inside what this
+                // layer actually drew, even before another key press clamps it.
+                let selected = self.palette.selected_idx();
+                let offset = self
+                    .palette
+                    .scroll_offset()
+                    .max(selected.saturating_add(1).saturating_sub(rows_avail));
                 for (row, item) in self
                     .palette
                     .matches()
@@ -1009,6 +1171,55 @@ impl PaletteSession {
                     );
                     row_y += 1;
                     rendered_hit_count += 1;
+                }
+            }
+            PaletteMode::History => {
+                let has_hint = history_has_status_row(
+                    self.async_results.history_hint.is_some(),
+                    self.async_results.history.is_empty(),
+                    self.searching,
+                );
+                let command_rows = history_command_rows(rows_avail, has_hint);
+                for (row, command) in self
+                    .async_results
+                    .history
+                    .iter()
+                    .enumerate()
+                    .skip(self.scroll_offset)
+                    .take(command_rows)
+                {
+                    let display = thegn_core::log_redact::redact_text_line(command);
+                    draw_single_line_item(
+                        surface,
+                        inner.x,
+                        row_y,
+                        inner.cols,
+                        &display,
+                        row == self.selected,
+                    );
+                    row_y += 1;
+                    rendered_hit_count += 1;
+                }
+                if let Some(hint) = &self.async_results.history_hint {
+                    let hint = seg(Tok::Slot(S::Ghost2), hint.clone());
+                    seg::draw_line(
+                        surface,
+                        inner.x,
+                        row_y,
+                        inner.cols,
+                        &Line::segs(vec![sp(1), hint]),
+                        panel,
+                    );
+                } else if self.async_results.history.is_empty() && !self.searching {
+                    let msg = seg(Tok::Slot(S::Ghost2), "No history matches");
+                    seg::draw_line(
+                        surface,
+                        inner.x,
+                        row_y,
+                        inner.cols,
+                        &Line::segs(vec![sp(1), msg]),
+                        panel,
+                    );
                 }
             }
             PaletteMode::Worktrees => {
@@ -1129,7 +1340,11 @@ impl PaletteSession {
                         GitRefKind::Commit => "● ",
                         GitRefKind::Stash => "⟳ ",
                     };
-                    let label = format!("{glyph}{}", m.name);
+                    let label = if m.kind == GitRefKind::RemoteBranch {
+                        format!("{glyph}{} (remote)", m.name)
+                    } else {
+                        format!("{glyph}{}", m.name)
+                    };
                     draw_single_line_item(surface, inner.x, row_y, inner.cols, &label, selected);
                     row_y += 1;
                 }
@@ -1280,15 +1495,14 @@ impl PaletteSession {
             let total = self.visible_count();
             let count_str = if sectioned {
                 let offset = all_offset;
-                let end = (offset + rendered_hit_count).min(total);
                 if rendered_hit_count == 0 {
                     if total == 0 {
                         "0 matches".to_string()
                     } else {
-                        format!("0/{total}")
+                        async_range(offset, 0, total)
                     }
                 } else {
-                    format!("{}-{}/{}", offset + 1, end, total)
+                    async_range(offset, rendered_hit_count, total)
                 }
             } else if total > MAX_ASYNC_ITEMS {
                 let offset = if self.mode == PaletteMode::All || self.mode.source().is_some() {
@@ -1296,9 +1510,10 @@ impl PaletteSession {
                 } else {
                     self.scroll_offset
                 };
-                let end = (offset + rendered_hit_count).min(total);
-                format!("{}-{}/{}", offset + 1, end, total)
-            } else if self.mode == PaletteMode::Content && !self.async_results.content_done {
+                async_range(offset, rendered_hit_count, total)
+            } else if self.mode == PaletteMode::Content
+                && (!self.async_results.content_done || self.async_results.content_truncated)
+            {
                 format!("{total}+ matches")
             } else {
                 format!("{total} matches")
@@ -1424,6 +1639,7 @@ pub(crate) fn spawn_file_search_cancellable(
                 .into_iter()
                 .map(|hit| FileMatch {
                     path: hit.path.into(),
+                    rel_path: hit.rel_path,
                     score: hit.score,
                 })
                 .collect()
@@ -1442,15 +1658,14 @@ fn spawn_file_deadline<W>(
 {
     tokio::spawn(async move {
         let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
-        if cancel
-            .on_cancel(move || {
-                // Best effort: the receiver may already have completed.
-                let _ = cancel_tx.send(());
-            })
-            .is_err()
-        {
+        let _cancel_registration = if let Ok(registration) = cancel.on_cancel(move || {
+            // Best effort: the receiver may already have completed.
+            let _ = cancel_tx.send(());
+        }) {
+            registration
+        } else {
             return;
-        }
+        };
         tokio::select! {
             () = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
                 cancel.cancel();
@@ -1507,15 +1722,14 @@ where
     });
     tokio::spawn(async move {
         let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
-        if cancel
-            .on_cancel(move || {
-                // Best effort: the receiver may already have completed.
-                let _ = cancel_tx.send(());
-            })
-            .is_err()
-        {
+        let _cancel_registration = if let Ok(registration) = cancel.on_cancel(move || {
+            // Best effort: the receiver may already have completed.
+            let _ = cancel_tx.send(());
+        }) {
+            registration
+        } else {
             return;
-        }
+        };
         let completed = tokio::select! {
             result = tokio::time::timeout(
                 deadline.saturating_duration_since(std::time::Instant::now()),
@@ -1541,26 +1755,88 @@ where
     });
 }
 
-pub fn spawn_content_search(
-    root: PathBuf,
-    query: String,
-    sg: u64,
-    max_results: usize,
-    include_hidden: bool,
+/// Inputs for one content (grep) query; see `spawn_content_search`.
+pub(crate) struct ContentSearchJob {
+    pub(crate) root: PathBuf,
+    pub(crate) query: String,
+    pub(crate) sg: u64,
+    pub(crate) max_results: usize,
+    /// `[palette] content_search_hidden`: walk dotfiles too.
+    pub(crate) include_hidden: bool,
+    /// Cancelled when a newer query supersedes this one; the walk stops and
+    /// nothing is sent.
+    pub(crate) cancel: CancelToken,
+}
+
+pub(crate) fn spawn_content_search(
+    job: ContentSearchJob,
     tx: UnboundedSender<AsyncSearchResult>,
     waker: termwiz::terminal::TerminalWaker,
 ) {
-    // The content walker applies gitignore rules and includes dotfiles.
-    let _ = include_hidden;
+    let ContentSearchJob {
+        root,
+        query,
+        sg,
+        max_results,
+        include_hidden,
+        cancel,
+    } = job;
     tokio::task::spawn_blocking(move || {
-        if gen_stale(sg) {
+        if cancel.is_cancelled() {
             return;
         }
-        // The bounded grep worker returns its result set in one call.
-        let matches = crate::fff_backend::content_search(&root, &query, max_results)
+        // Publish bounded batches as the walk finds them, polling cancellation
+        // between files. The generation check drops superseded batches.
+        let is_cancelled = || cancel.is_cancelled();
+        let mut published = 0usize;
+        // Ask for one sentinel hit past the cap so `truncated` means a match
+        // was actually omitted; batches never publish past the cap.
+        let hits = crate::fff_backend::content_search_with_batches(
+            &root,
+            &query,
+            max_results.saturating_add(1),
+            include_hidden,
+            &is_cancelled,
+            |mut batch| {
+                if cancel.is_cancelled() {
+                    return;
+                }
+                batch.truncate(max_results.saturating_sub(published));
+                if batch.is_empty() {
+                    return;
+                }
+                published += batch.len();
+                let matches = batch
+                    .into_iter()
+                    .map(|hit| ContentMatch {
+                        path: hit.path,
+                        rel_path: hit.rel_path,
+                        line_no: hit.line_no,
+                        line_text: hit.line_text,
+                    })
+                    .collect();
+                // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
+                let _ = tx.send(AsyncSearchResult::ContentMatches {
+                    sg,
+                    matches,
+                    done: false,
+                    truncated: false,
+                });
+                let _ = waker.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
+            },
+        );
+        if cancel.is_cancelled() {
+            // Superseded: drain_results would discard the stale generation.
+            return;
+        }
+        let truncated = hits.len() > max_results;
+        let matches = hits
             .into_iter()
+            .take(max_results)
+            .skip(published)
             .map(|hit| ContentMatch {
                 path: hit.path,
+                rel_path: hit.rel_path,
                 line_no: hit.line_no,
                 line_text: hit.line_text,
             })
@@ -1570,13 +1846,13 @@ pub fn spawn_content_search(
             sg,
             matches,
             done: true,
+            truncated,
         });
         let _ = waker.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
     });
 }
 
 // off-loop: the entire body runs inside spawn_blocking.
-#[expect(clippy::disallowed_methods)]
 pub fn spawn_git_search(
     root: PathBuf,
     query: String,
@@ -1585,94 +1861,125 @@ pub fn spawn_git_search(
     waker: termwiz::terminal::TerminalWaker,
 ) {
     tokio::task::spawn_blocking(move || {
-        let mut matches: Vec<GitRefMatch> = Vec::new();
-        let q_lower = query.to_ascii_lowercase();
-
-        // Branches via `git for-each-ref`
-        if let Ok(out) = thegn_core::util::git_cmd(&root)
-            .args([
-                "for-each-ref",
-                "--format=%(refname:short) %(objecttype)",
-                "refs/",
-            ])
-            .output()
-        {
-            for line in String::from_utf8_lossy(&out.stdout).lines() {
-                let mut parts = line.splitn(2, ' ');
-                let name = parts.next().unwrap_or("").trim();
-                let kind_s = parts.next().unwrap_or("").trim();
-                if name.is_empty() {
-                    continue;
-                }
-                let name_lower = name.to_ascii_lowercase();
-                if !q_lower.is_empty() && !name_lower.contains(&q_lower) {
-                    continue;
-                }
-                let kind = if kind_s == "tag" {
-                    GitRefKind::Tag
-                } else if name.starts_with("origin/") || name.contains('/') {
-                    GitRefKind::RemoteBranch
-                } else {
-                    GitRefKind::Branch
-                };
-                matches.push(GitRefMatch {
-                    kind,
-                    name: name.to_string(),
-                    extra: String::new(),
-                });
-                if matches.len() >= 100 {
-                    break;
-                }
-            }
-        }
-
-        // Recent commits (last 50)
-        if let Ok(out) = thegn_core::util::git_cmd(&root)
-            .args(["log", "--oneline", "-50", "--no-decorate"])
-            .output()
-        {
-            for line in String::from_utf8_lossy(&out.stdout).lines() {
-                if let Some((sha, msg)) = line.split_once(' ') {
-                    let haystack = format!("{sha} {msg}").to_ascii_lowercase();
-                    if !q_lower.is_empty() && !haystack.contains(&q_lower) {
-                        continue;
-                    }
-                    matches.push(GitRefMatch {
-                        kind: GitRefKind::Commit,
-                        name: format!("{sha} {msg}"),
-                        extra: sha.to_string(),
-                    });
-                }
-            }
-        }
-
-        // Stash list
-        if let Ok(out) = thegn_core::util::git_cmd(&root)
-            .args(["stash", "list"])
-            .output()
-        {
-            for (idx, line) in String::from_utf8_lossy(&out.stdout).lines().enumerate() {
-                let line_lower = line.to_ascii_lowercase();
-                if !q_lower.is_empty() && !line_lower.contains(&q_lower) {
-                    continue;
-                }
-                // line format: "stash@{0}: ..."
-                let name = line
-                    .split_once(": ")
-                    .map(|x| x.1)
-                    .unwrap_or(line)
-                    .to_string();
-                matches.push(GitRefMatch {
-                    kind: GitRefKind::Stash,
-                    name,
-                    extra: idx.to_string(),
-                });
-            }
-        }
-
+        let matches = collect_git_matches(&root, &query);
         let _ = tx.send(AsyncSearchResult::GitMatches { sg, matches }); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
         let _ = waker.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
     });
+}
+
+/// Shell line that pops the stash a `git-stash:<idx>` palette key names.
+///
+/// Plain `pop` (no `--index`): `--index` refuses the whole pop when the
+/// stash's index cannot be reapplied cleanly, where plain `pop` succeeds. The
+/// stash is named explicitly as `stash@{N}`. `None` when `idx` is not a stash
+/// number, so nothing from the key reaches the shell unvalidated.
+pub(crate) fn stash_pop_command(worktree: &std::path::Path, idx: &str) -> Option<String> {
+    if idx.is_empty() || !idx.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(format!(
+        "git -C {} stash pop {}\n",
+        thegn_core::util::sh_quote(&worktree.display().to_string()),
+        thegn_core::util::sh_quote(&format!("stash@{{{idx}}}")),
+    ))
+}
+
+#[expect(clippy::disallowed_methods)]
+fn collect_git_matches(root: &std::path::Path, query: &str) -> Vec<GitRefMatch> {
+    let mut matches: Vec<GitRefMatch> = Vec::new();
+    let q_lower = query.to_ascii_lowercase();
+
+    // Full ref names preserve their namespace through classification and dispatch.
+    if let Ok(out) = thegn_core::util::git_cmd(root)
+        .args([
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/heads/",
+            "refs/remotes/",
+            "refs/tags/",
+        ])
+        .output()
+    {
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            let full = line.trim();
+            let Some((kind, name)) = classify_ref(full) else {
+                continue;
+            };
+            let name_lower = name.to_ascii_lowercase();
+            if !q_lower.is_empty() && !name_lower.contains(&q_lower) {
+                continue;
+            }
+            matches.push(GitRefMatch {
+                kind,
+                name: name.to_string(),
+                extra: full.to_string(),
+            });
+            if matches.len() >= 100 {
+                break;
+            }
+        }
+    }
+
+    // Recent commits (last 50)
+    if let Ok(out) = thegn_core::util::git_cmd(root)
+        .args(["log", "--oneline", "-50", "--no-decorate"])
+        .output()
+    {
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            if let Some((sha, msg)) = line.split_once(' ') {
+                let haystack = format!("{sha} {msg}").to_ascii_lowercase();
+                if !q_lower.is_empty() && !haystack.contains(&q_lower) {
+                    continue;
+                }
+                matches.push(GitRefMatch {
+                    kind: GitRefKind::Commit,
+                    name: format!("{sha} {msg}"),
+                    extra: sha.to_string(),
+                });
+            }
+        }
+    }
+
+    // Stash list
+    if let Ok(out) = thegn_core::util::git_cmd(root)
+        .args(["stash", "list"])
+        .output()
+    {
+        for (idx, line) in String::from_utf8_lossy(&out.stdout).lines().enumerate() {
+            let line_lower = line.to_ascii_lowercase();
+            if !q_lower.is_empty() && !line_lower.contains(&q_lower) {
+                continue;
+            }
+            // line format: "stash@{0}: ..."
+            let name = line
+                .split_once(": ")
+                .map(|x| x.1)
+                .unwrap_or(line)
+                .to_string();
+            matches.push(GitRefMatch {
+                kind: GitRefKind::Stash,
+                name,
+                extra: idx.to_string(),
+            });
+        }
+    }
+    matches
+}
+
+/// Classify a full ref name (`refs/heads/…`, `refs/remotes/…`, `refs/tags/…`)
+/// by its namespace and return the short name. Lightweight tags point straight
+/// at a commit, so the object type cannot tell a tag from a branch; and local
+/// branches may contain `/`. Anything outside the three namespaces (e.g.
+/// `refs/stash`, listed separately) yields `None`.
+fn classify_ref(full: &str) -> Option<(GitRefKind, &str)> {
+    let (kind, name) = if let Some(n) = full.strip_prefix("refs/heads/") {
+        (GitRefKind::Branch, n)
+    } else if let Some(n) = full.strip_prefix("refs/remotes/") {
+        (GitRefKind::RemoteBranch, n)
+    } else {
+        (GitRefKind::Tag, full.strip_prefix("refs/tags/")?)
+    };
+    (!name.is_empty()).then_some((kind, name))
 }
 
 pub(crate) struct SymbolSearchContext {
@@ -1958,6 +2265,10 @@ pub fn kick_palette_search(
     file_index: Option<&FileIndex>,
     worktree_root: PathBuf,
     cfg: &thegn_core::config::Config,
+    remote_or_stream: bool,
+    target_pane: u32,
+    foreground_pid: Option<u32>,
+    sealed: bool,
     lsp: std::sync::Arc<crate::lsp::LspInner>,
     panel: &crate::panel::PanelData,
     tests: &crate::panel::TestPanelState,
@@ -1981,6 +2292,12 @@ pub fn kick_palette_search(
     if mode != PaletteMode::Files {
         session.file_search.0.cancel();
     }
+    if mode != PaletteMode::Content {
+        session.content_search.0.cancel();
+    }
+    if mode != PaletteMode::History {
+        session.history_search.0.cancel();
+    }
 
     match mode {
         PaletteMode::All => {
@@ -1993,6 +2310,33 @@ pub fn kick_palette_search(
         | PaletteMode::Issues
         | PaletteMode::TerminalOutput => {
             // These modes filter the main palette's in-memory source snapshot.
+        }
+        PaletteMode::History => {
+            session.history_target = Some((target_pane, worktree_root.clone()));
+            let all_history = query.starts_with('*');
+            let query = query.strip_prefix('*').unwrap_or(&query).to_owned();
+            if let Some(hint) =
+                crate::atuin_history::state_hint(cfg.palette.atuin_history, false, true)
+            {
+                session.async_results.history_hint = Some(hint.to_owned());
+                session.searching = false;
+                return;
+            }
+            session.async_results.history_hint = None;
+            let cancel = session.history_search.replace();
+            crate::atuin_history::spawn_search(crate::atuin_history::SearchRequest {
+                query,
+                cwd: worktree_root,
+                all_history,
+                remote_or_stream,
+                sealed: sealed || cfg.sandbox.profile.hides_home(),
+                foreground_pid,
+                sg,
+                tx,
+                waker: waker.clone(),
+                cancel,
+                deadline: std::time::Instant::now() + std::time::Duration::from_millis(300),
+            });
         }
         // The frecency opener: filled synchronously from the palette's own
         // frecency-ordered item list — no I/O, no worker.
@@ -2057,12 +2401,17 @@ pub fn kick_palette_search(
             }
             session.async_results.content.clear();
             session.async_results.content_done = false;
+            let cancel = session.content_search.replace();
+            session.async_results.content_truncated = false;
             spawn_content_search(
-                worktree_root,
-                query,
-                sg,
-                max_content,
-                hidden,
+                ContentSearchJob {
+                    root: worktree_root,
+                    query,
+                    sg,
+                    max_results: max_content,
+                    include_hidden: hidden,
+                    cancel,
+                },
                 tx,
                 waker.clone(),
             );
@@ -2147,13 +2496,6 @@ pub fn kick_palette_search(
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
-/// Placeholder for a generation staleness check (can't access the gen from
-/// inside a closure without threading it). We always run to completion and
-/// let the session's drain_results discard stale gen results.
-fn gen_stale(_sg: u64) -> bool {
-    false
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2194,6 +2536,33 @@ mod tests {
     }
 
     #[test]
+    fn history_prefix_reset_clears_both_characters() {
+        // `h:` is a main-palette prefix; a scoped palette keeps it as text.
+        let mut session = PaletteSession::new_main(Vec::new());
+        session.push_char('h');
+        let (mode, query) = session.push_char(':');
+        assert_eq!(mode, PaletteMode::History);
+        assert!(query.is_empty());
+        let (mode, query) = session.backspace();
+        assert_eq!((mode, query.as_str()), (PaletteMode::All, ""));
+
+        session.push_char('h');
+        session.push_char(':');
+        let reset = session.escape_empty_prefix();
+        assert_eq!(reset, Some((PaletteMode::All, String::new())));
+    }
+
+    #[test]
+    fn history_hints_keep_a_row_and_scrolled_ranges_count_commands() {
+        assert!(history_has_status_row(true, true, false));
+        assert!(history_has_status_row(false, true, false));
+        assert!(!history_has_status_row(false, false, false));
+        assert_eq!(history_command_rows(8, true), 7);
+        assert_eq!(history_command_rows(8, false), 8);
+        assert_eq!(async_range(4, 8, 50), "5-12/50");
+    }
+
+    #[test]
     fn mode_parse_table_covers_all_prefixes_and_literal_leading_text() {
         let cases = [
             ("~value", PaletteMode::Worktrees, "value"),
@@ -2210,6 +2579,7 @@ mod tests {
             ("^value", PaletteMode::PullRequests, "value"),
             ("&value", PaletteMode::Issues, "value"),
             ("|value", PaletteMode::TerminalOutput, "value"),
+            ("h:value", PaletteMode::History, "value"),
         ];
         for (raw, expected_mode, expected_query) in cases {
             assert_eq!(
@@ -2254,6 +2624,7 @@ mod tests {
             PaletteMode::PullRequests,
             PaletteMode::Issues,
             PaletteMode::TerminalOutput,
+            PaletteMode::History,
         ];
         for mode in modes {
             let expected_prefix = match mode {
@@ -2272,6 +2643,7 @@ mod tests {
                 PaletteMode::PullRequests => "^",
                 PaletteMode::Issues => "&",
                 PaletteMode::TerminalOutput => "|",
+                PaletteMode::History => "h:",
             };
             let prefix = mode.prefix();
             assert_eq!(prefix, expected_prefix, "update this ratchet for {mode:?}");
@@ -2302,17 +2674,18 @@ mod tests {
         assert_eq!(PaletteMode::Tasks.cycle(), PaletteMode::Tests);
         assert_eq!(PaletteMode::Tests.cycle(), PaletteMode::Problems);
         assert_eq!(PaletteMode::Problems.cycle(), PaletteMode::Help);
-        assert_eq!(PaletteMode::TerminalOutput.cycle(), PaletteMode::All);
+        assert_eq!(PaletteMode::TerminalOutput.cycle(), PaletteMode::History);
+        assert_eq!(PaletteMode::History.cycle(), PaletteMode::All);
         // The full cycle visits every mode exactly once and returns home.
         let mut seen = vec![PaletteMode::All];
         let mut m = PaletteMode::All;
-        for _ in 0..15 {
+        for _ in 0..16 {
             m = m.cycle();
             seen.push(m);
         }
         assert_eq!(seen.first(), seen.last());
-        assert_eq!(seen.len(), 16, "15 modes + wrap");
-        for (index, mode) in seen[..15].iter().enumerate() {
+        assert_eq!(seen.len(), 17, "16 modes + wrap");
+        for (index, mode) in seen[..16].iter().enumerate() {
             assert!(!seen[..index].contains(mode), "duplicate mode {mode:?}");
         }
     }
@@ -2471,6 +2844,122 @@ mod tests {
     }
 
     #[test]
+    fn stash_pop_command_names_the_stash_without_index() {
+        // Regression (THE-3535): the stash row ran `git stash pop --index N`,
+        // which refuses stashes whose index can't be reapplied cleanly.
+        let cmd = stash_pop_command(std::path::Path::new("/wt/my repo"), "2").unwrap();
+        assert_eq!(cmd, "git -C '/wt/my repo' stash pop 'stash@{2}'\n");
+        assert!(!cmd.contains("--index"));
+        assert_eq!(
+            stash_pop_command(std::path::Path::new("/wt"), "1; rm -rf ~"),
+            None
+        );
+        assert_eq!(stash_pop_command(std::path::Path::new("/wt"), ""), None);
+    }
+
+    #[test]
+    fn content_keystroke_cancels_the_superseded_grep() {
+        // Regression (THE-3535): content greps had no cancel token, so every
+        // superseded keystroke's walk ran to completion on the blocking pool.
+        let mut session = PaletteSession::new_main(vec![]);
+        for ch in "/ne".chars() {
+            session.push_char(ch);
+        }
+        let in_flight = session.content_search.replace();
+        session.push_char('e');
+        assert!(in_flight.is_cancelled());
+        let next = session.content_search.replace();
+        assert!(!next.is_cancelled());
+        drop(session);
+        assert!(next.is_cancelled());
+    }
+
+    #[test]
+    fn content_backspace_to_prefix_clears_results_and_finishes_search() {
+        let mut session = PaletteSession::new_main(vec![]);
+        session.mode = PaletteMode::Content;
+        session.raw_query = "/x".into();
+        session.searching = true;
+        let sg = session.search_gen;
+        session
+            .result_tx
+            .send(AsyncSearchResult::ContentMatches {
+                sg,
+                matches: vec![ContentMatch {
+                    path: "src/old.rs".into(),
+                    rel_path: "src/old.rs".into(),
+                    line_no: 1,
+                    line_text: "x".into(),
+                }],
+                done: true,
+                truncated: false,
+            })
+            .unwrap();
+        assert!(session.drain_results());
+        assert_eq!(session.async_results.content.len(), 1);
+
+        let (mode, query) = session.backspace();
+
+        assert_eq!(mode, PaletteMode::Content);
+        assert!(query.is_empty());
+        assert!(session.async_results.content.is_empty());
+        assert!(session.async_results.content_done);
+        assert!(!session.searching);
+        assert_eq!(session.selected_key(), None);
+    }
+
+    #[test]
+    fn content_batches_stream_and_discard_superseded_generation() {
+        let mut session = PaletteSession::new_main(vec![]);
+        session.mode = PaletteMode::Content;
+        session.search_gen = 2;
+        session.searching = true;
+        let content_match = |path: &str| ContentMatch {
+            path: path.into(),
+            rel_path: path.into(),
+            line_no: 1,
+            line_text: "needle".into(),
+        };
+        session
+            .result_tx
+            .send(AsyncSearchResult::ContentMatches {
+                sg: 1,
+                matches: vec![content_match("stale.rs")],
+                done: false,
+                truncated: false,
+            })
+            .unwrap();
+        session
+            .result_tx
+            .send(AsyncSearchResult::ContentMatches {
+                sg: 2,
+                matches: vec![content_match("first.rs")],
+                done: false,
+                truncated: false,
+            })
+            .unwrap();
+        assert!(session.drain_results());
+        assert_eq!(session.async_results.content.len(), 1);
+        assert_eq!(session.async_results.content[0].path, "first.rs");
+        assert!(!session.async_results.content_done);
+        assert!(session.searching);
+
+        session
+            .result_tx
+            .send(AsyncSearchResult::ContentMatches {
+                sg: 2,
+                matches: vec![content_match("last.rs")],
+                done: true,
+                truncated: false,
+            })
+            .unwrap();
+        assert!(session.drain_results());
+        assert_eq!(session.async_results.content.len(), 2);
+        assert!(session.async_results.content_done);
+        assert!(!session.searching);
+    }
+
+    #[test]
     fn palette_session_cycle_mode_updates_prefix() {
         let mut s = PaletteSession::new_main(vec![]);
         let (mode, _) = s.cycle_mode();
@@ -2490,9 +2979,11 @@ mod tests {
         s.mode = PaletteMode::Files;
         s.async_results.files.push(FileMatch {
             path: "src/main.rs".into(),
+            rel_path: PathBuf::from("src/main.rs"),
             score: 100,
         });
-        assert_eq!(s.selected_key(), Some("open-file:src/main.rs:1".into()));
+        assert_eq!(s.selected_key(), Some("open-file-selected:1".into()));
+        assert_eq!(s.selected_file(), Some((Path::new("src/main.rs"), 1)));
     }
 
     #[test]
@@ -2501,10 +2992,64 @@ mod tests {
         s.mode = PaletteMode::Content;
         s.async_results.content.push(ContentMatch {
             path: "src/lib.rs".into(),
+            rel_path: PathBuf::from("src/lib.rs"),
             line_no: 42,
             line_text: "let x = 1;".into(),
         });
-        assert_eq!(s.selected_key(), Some("open-file:src/lib.rs:42".into()));
+        assert_eq!(s.selected_key(), Some("open-file-selected:42".into()));
+        assert_eq!(s.selected_file(), Some((Path::new("src/lib.rs"), 42)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn selected_non_utf8_file_and_content_rows_keep_distinct_paths() {
+        use std::os::unix::ffi::OsStringExt;
+        let exact = PathBuf::from(std::ffi::OsString::from_vec(b"caf\xe9.txt".to_vec()));
+        let collision = PathBuf::from("caf\u{FFFD}.txt");
+
+        let mut files = PaletteSession::new(vec![]);
+        files.mode = PaletteMode::Files;
+        files.async_results.files.push(FileMatch {
+            path: "caf\u{FFFD}.txt".into(),
+            rel_path: exact.clone(),
+            score: 2,
+        });
+        files.async_results.files.push(FileMatch {
+            path: "caf\u{FFFD}.txt".into(),
+            rel_path: collision.clone(),
+            score: 1,
+        });
+        assert_eq!(files.selected_key(), Some("open-file-selected:1".into()));
+        assert_eq!(files.selected_file(), Some((exact.as_path(), 1)));
+        let launched = thegn_core::editor::EditorTarget::file(
+            "/work/tree",
+            files.selected_file().unwrap().0,
+            Some(1),
+            None,
+        )
+        .unwrap();
+        assert_eq!(launched.relative_file(), Some(exact.as_path()));
+        files.move_down();
+        assert_eq!(files.selected_file(), Some((collision.as_path(), 1)));
+
+        let mut content = PaletteSession::new(vec![]);
+        content.mode = PaletteMode::Content;
+        content.async_results.content.push(ContentMatch {
+            path: "caf\u{FFFD}.txt".into(),
+            rel_path: exact.clone(),
+            line_no: 8,
+            line_text: "needle".into(),
+        });
+        assert_eq!(content.selected_key(), Some("open-file-selected:8".into()));
+        assert_eq!(content.selected_file(), Some((exact.as_path(), 8)));
+        let launched = thegn_core::editor::EditorTarget::file(
+            "/work/tree",
+            content.selected_file().unwrap().0,
+            Some(8),
+            None,
+        )
+        .unwrap();
+        assert_eq!(launched.relative_file(), Some(exact.as_path()));
     }
 
     #[test]
@@ -2553,6 +3098,7 @@ mod tests {
                 sg,
                 matches: vec![FileMatch {
                     path: "src/run.rs".into(),
+                    rel_path: PathBuf::from("src/run.rs"),
                     score: 10,
                 }],
             })
@@ -2626,6 +3172,7 @@ mod tests {
                 sg: old_generation,
                 matches: vec![FileMatch {
                     path: "src/previous.rs".into(),
+                    rel_path: PathBuf::from("src/previous.rs"),
                     score: 1,
                 }],
             })
@@ -2812,6 +3359,41 @@ mod tests {
             "empty sections are omitted: {text}"
         );
         assert!(!text.contains("Help"), "empty sections are omitted: {text}");
+    }
+
+    #[test]
+    fn settings_section_and_prefix_are_visible_in_palette_frames() {
+        let settings =
+            crate::palette::PaletteItem::new("help:config-reference", "file_max_results")
+                .with_source(thegn_core::palette_search::Source::Settings);
+        let mut session = PaletteSession::new_main(vec![settings]);
+        let mut surface = Surface::new(90, 30);
+        session.render(
+            &mut surface,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 90,
+                rows: 30,
+            },
+        );
+        assert!(surface.screen_chars_to_string().contains("Settings"));
+
+        for ch in "=file_max_results".chars() {
+            session.push_char(ch);
+        }
+        let mut surface = Surface::new(90, 30);
+        session.render(
+            &mut surface,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 90,
+                rows: 30,
+            },
+        );
+        let text = surface.screen_chars_to_string().to_lowercase();
+        assert!(text.contains(&PaletteMode::Settings.chip_label().trim().to_lowercase()));
     }
 
     #[test]
@@ -3008,5 +3590,276 @@ mod tests {
         session.mark_db_pending(key.into(), 9);
         session.clear_db_pending(key, 9);
         assert!(!session.db_pending);
+    }
+
+    #[test]
+    fn content_batch_with_done_marks_content_done() {
+        let mut s = PaletteSession::new_main(vec![]);
+        for c in "/needle".chars() {
+            s.push_char(c);
+        }
+        let _ = s.result_tx.send(AsyncSearchResult::ContentMatches {
+            sg: s.search_gen,
+            matches: vec![ContentMatch {
+                path: "src/a.rs".into(),
+                rel_path: "src/a.rs".into(),
+                line_no: 3,
+                line_text: "needle".into(),
+            }],
+            done: true,
+            truncated: false,
+        });
+        assert!(s.drain_results());
+        assert!(!s.searching);
+        // Without this the footer reads "1+ matches" forever.
+        assert!(s.async_results.content_done);
+    }
+
+    #[test]
+    fn emptied_async_query_clears_stale_rows_and_spinner() {
+        let mut s = PaletteSession::new_main(vec![]);
+        for c in "/a".chars() {
+            s.push_char(c);
+        }
+        s.async_results.content.push(ContentMatch {
+            path: "src/a.rs".into(),
+            rel_path: "src/a.rs".into(),
+            line_no: 1,
+            line_text: "a".into(),
+        });
+        s.backspace();
+        assert_eq!(s.mode, PaletteMode::Content);
+        assert!(s.async_results.content.is_empty(), "stale content row kept");
+        assert_eq!(s.selected_key(), None);
+        assert!(!s.searching, "spinner left running with no worker");
+        assert!(s.async_results.content_done);
+
+        let mut s = PaletteSession::new_main(vec![]);
+        for c in "#a".chars() {
+            s.push_char(c);
+        }
+        s.async_results.symbols.push(SymbolMatch {
+            path: "src/a.rs".into(),
+            line_no: 1,
+            symbol: "a".into(),
+            kind: None,
+        });
+        s.backspace();
+        assert!(s.async_results.symbols.is_empty(), "stale symbol row kept");
+        assert!(!s.searching);
+
+        let mut s = PaletteSession::new_main(vec![]);
+        s.push_char('>');
+        assert!(!s.searching);
+    }
+
+    #[test]
+    fn repeated_prefix_char_query_is_not_rendered_as_placeholder() {
+        let mut s = PaletteSession::new_main(vec![]);
+        for c in "///".chars() {
+            s.push_char(c);
+        }
+        assert_eq!(s.mode, PaletteMode::Content);
+        assert!(!s.query_is_empty());
+        let mut surface = Surface::new(90, 20);
+        s.render(
+            &mut surface,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 90,
+                rows: 20,
+            },
+        );
+        let text = surface.screen_chars_to_string();
+        assert!(text.contains("///"), "query hidden: {text}");
+        assert!(
+            !text.contains("type to search"),
+            "placeholder shown: {text}"
+        );
+
+        let mut s = PaletteSession::new_main(vec![]);
+        s.push_char('/');
+        assert!(s.query_is_empty());
+    }
+
+    #[test]
+    fn git_refs_are_classified_by_namespace() {
+        // A lightweight tag's object type is "commit"; it must still be a tag
+        // (selecting a branch runs `git checkout` in the focused pane).
+        assert_eq!(
+            classify_ref("refs/tags/v1.0"),
+            Some((GitRefKind::Tag, "v1.0"))
+        );
+        // A local branch with a slash is still local.
+        assert_eq!(
+            classify_ref("refs/heads/feature/x"),
+            Some((GitRefKind::Branch, "feature/x"))
+        );
+        assert_eq!(
+            classify_ref("refs/remotes/origin/main"),
+            Some((GitRefKind::RemoteBranch, "origin/main"))
+        );
+        assert_eq!(classify_ref("refs/stash"), None);
+        assert_eq!(classify_ref("refs/heads/"), None);
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test fixture creates a temporary git repository"
+    )]
+    fn git_fixture_command(root: &std::path::Path, args: &[&str]) -> std::process::Output {
+        thegn_core::util::git_cmd(root)
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .expect("run git fixture command")
+    }
+
+    #[test]
+    fn git_provider_and_selection_keep_ref_namespace_identity() {
+        let dir = tempfile::tempdir().expect("temporary git repository");
+        let root = dir.path();
+        assert!(git_fixture_command(root, &["init", "-q"]).status.success());
+        std::fs::write(root.join("seed"), "seed\n").expect("write seed file");
+        assert!(git_fixture_command(root, &["add", "seed"]).status.success());
+        assert!(
+            git_fixture_command(
+                root,
+                &[
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.test",
+                    "commit",
+                    "-qm",
+                    "seed",
+                ],
+            )
+            .status
+            .success()
+        );
+        assert!(
+            git_fixture_command(root, &["branch", "origin/topic"])
+                .status
+                .success()
+        );
+        assert!(
+            git_fixture_command(root, &["update-ref", "refs/remotes/origin/topic", "HEAD"],)
+                .status
+                .success()
+        );
+        assert!(git_fixture_command(root, &["tag", "v1.0"]).status.success());
+        std::fs::write(root.join("seed"), "stashed change\n").expect("modify seed file");
+        assert!(
+            git_fixture_command(
+                root,
+                &[
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.test",
+                    "stash",
+                    "push",
+                    "-m",
+                    "fixture-stash",
+                ],
+            )
+            .status
+            .success()
+        );
+
+        let matches = collect_git_matches(root, "");
+        assert!(
+            matches
+                .iter()
+                .any(|m| m.kind == GitRefKind::Branch && m.name == "origin/topic")
+        );
+        assert!(
+            matches
+                .iter()
+                .any(|m| m.kind == GitRefKind::RemoteBranch && m.name == "origin/topic")
+        );
+        assert!(
+            matches
+                .iter()
+                .any(|m| m.kind == GitRefKind::Tag && m.name == "v1.0")
+        );
+        assert!(
+            matches
+                .iter()
+                .any(|m| m.kind == GitRefKind::Stash && m.name.contains("fixture-stash"))
+        );
+
+        let mut session = PaletteSession::new_main(vec![]);
+        session.mode = PaletteMode::Git;
+        session.async_results.git = matches;
+        let local = session
+            .async_results
+            .git
+            .iter()
+            .position(|m| m.kind == GitRefKind::Branch && m.name == "origin/topic")
+            .expect("local collision row");
+        session.selected = local;
+        assert_eq!(
+            session.selected_key().as_deref(),
+            Some("git-branch:origin/topic")
+        );
+        let remote = session
+            .async_results
+            .git
+            .iter()
+            .position(|m| m.kind == GitRefKind::RemoteBranch && m.name == "origin/topic")
+            .expect("remote collision row");
+        session.selected = remote;
+        assert_eq!(
+            session.selected_key().as_deref(),
+            Some("git-remote-branch:refs/remotes/origin/topic")
+        );
+        let mut surface = Surface::new(90, 20);
+        session.render(
+            &mut surface,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 90,
+                rows: 20,
+            },
+        );
+        assert!(surface.screen_chars_to_string().contains("(remote)"));
+    }
+
+    #[test]
+    fn content_footer_marks_capped_count_but_not_complete_count() {
+        let content = ContentMatch {
+            path: "src/a.rs".into(),
+            rel_path: "src/a.rs".into(),
+            line_no: 1,
+            line_text: "needle".into(),
+        };
+        for (truncated, expected) in [(false, "1 matches"), (true, "1+ matches")] {
+            let mut session = PaletteSession::new_main(vec![]);
+            for c in "/needle".chars() {
+                session.push_char(c);
+            }
+            let _ = session.result_tx.send(AsyncSearchResult::ContentMatches {
+                sg: session.search_gen,
+                matches: vec![content.clone()],
+                done: true,
+                truncated,
+            });
+            session.drain_results();
+            let mut surface = Surface::new(90, 20);
+            session.render(
+                &mut surface,
+                Rect {
+                    x: 0,
+                    y: 0,
+                    cols: 90,
+                    rows: 20,
+                },
+            );
+            assert!(surface.screen_chars_to_string().contains(expected));
+        }
     }
 }

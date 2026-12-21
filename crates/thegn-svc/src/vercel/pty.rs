@@ -88,8 +88,9 @@ pub(super) fn interactive_hosts(ticket: &url::Url) -> Result<InteractiveHosts> {
 }
 
 /// The socket URL: the ticket URL (`http`→`ws`, `https`→`wss`) with the ticket
-/// token appended as the `token` query pair (url-encoded). The result is a
-/// secret: never log or format it.
+/// token as the only `token` query pair (url-encoded; any `token` pair the
+/// ticket URL already carries is dropped). The result is a secret: never log
+/// or format it.
 pub(super) fn ws_url_with_token(ticket: &url::Url, token: &str) -> Result<url::Url> {
     let mut url = ticket.clone();
     let scheme = match ticket.scheme() {
@@ -107,7 +108,29 @@ pub(super) fn ws_url_with_token(ticket: &url::Url, token: &str) -> Result<url::U
         url = url::Url::parse(&format!("{scheme}://{rest}"))
             .map_err(|_| anyhow!("vercel: bad interactive url"))?;
     }
-    url.query_pairs_mut().append_pair("token", token);
+    let kept: Vec<&str> = ticket
+        .query()
+        .unwrap_or_default()
+        .split('&')
+        // An absent or empty query splits into one empty component; keep none.
+        .filter(|component| !component.is_empty())
+        .filter(|component| {
+            let raw_key = component.split_once('=').map_or(*component, |(key, _)| key);
+            url::form_urlencoded::parse(format!("{raw_key}=").as_bytes())
+                .next()
+                .is_none_or(|(key, _)| key != "token")
+        })
+        .collect();
+    let mut query = kept.join("&");
+    if !kept.is_empty() {
+        query.push('&');
+    }
+    query.push_str(
+        &url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("token", token)
+            .finish(),
+    );
+    url.set_query(Some(&query));
     Ok(url)
 }
 
@@ -130,7 +153,12 @@ fn jitter_ms() -> u64 {
 /// `GET /health` until a 2xx, with [`HEALTH_RETRIES`] retries. No auth header:
 /// the sandbox endpoint is not the API authority.
 async fn wait_healthy(url: &url::Url) -> Result<()> {
-    let client = crate::provider::provider_http_client();
+    wait_healthy_with_client(url, crate::provider::provider_http_client()).await
+}
+
+async fn wait_healthy_with_client(url: &url::Url, client: reqwest::Client) -> Result<()> {
+    // The last attempt's HTTP status; `None` when it timed out or failed to
+    // connect, so an early 503 is not reported after the endpoint went away.
     let mut last_status: Option<u16> = None;
     for attempt in 0..=HEALTH_RETRIES {
         if attempt > 0 {
@@ -139,7 +167,7 @@ async fn wait_healthy(url: &url::Url) -> Result<()> {
         match tokio::time::timeout(HEALTH_ATTEMPT_TIMEOUT, client.get(url.clone()).send()).await {
             Ok(Ok(resp)) if resp.status().is_success() => return Ok(()),
             Ok(Ok(resp)) => last_status = Some(resp.status().as_u16()),
-            Ok(Err(_)) | Err(_) => {}
+            Ok(Err(_)) | Err(_) => last_status = None,
         }
         tracing::debug!(
             target: "thegn::provider",
@@ -677,6 +705,70 @@ mod tests {
         let t = url::Url::parse("ws://127.0.0.1:9/i?k=v").expect("url");
         let u = ws_url_with_token(&t, "t").expect("ws");
         assert_eq!(u.as_str(), "ws://127.0.0.1:9/i?k=v&token=t");
+    }
+
+    /// A ticket URL that already carries `token` must not end up with two:
+    /// which one the server reads is undefined.
+    #[test]
+    fn ws_url_replaces_an_existing_token_pair() {
+        let t =
+            url::Url::parse("https://sb-1.vercel.run/i?token=old&k=v&token=older").expect("url");
+        let u = ws_url_with_token(&t, "new").expect("ws");
+        assert_eq!(u.as_str(), "wss://sb-1.vercel.run/i?k=v&token=new");
+        let tokens: Vec<_> = u.query_pairs().filter(|(k, _)| k == "token").collect();
+        assert_eq!(tokens.len(), 1);
+    }
+
+    #[test]
+    fn ws_url_preserves_raw_non_token_query_components() {
+        let t =
+            url::Url::parse("https://sb-1.vercel.run/i?flag&route=a%20b&%74oken=old").expect("url");
+        let u = ws_url_with_token(&t, "new").expect("ws");
+        assert_eq!(u.query(), Some("flag&route=a%20b&token=new"));
+    }
+
+    /// One 503 followed by attempts that cannot connect reports the endpoint
+    /// unreachable, not a stale "unhealthy (http 503)".
+    #[tokio::test]
+    async fn wait_healthy_reports_unreachable_after_an_early_status() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let (mut tcp, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+                .await
+                .expect("fixture accept timed out")
+                .expect("accept");
+            let mut buf = [0u8; 1024];
+            let read = tokio::time::timeout(Duration::from_secs(2), tcp.read(&mut buf))
+                .await
+                .expect("fixture request read timed out")
+                .expect("read request");
+            assert!(read > 0, "health client sent no request bytes");
+            tcp.write_all(
+                b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+            )
+            .await
+            .expect("write");
+            tcp.shutdown().await.expect("shutdown");
+            // Dropping the listener: every later attempt is refused.
+        });
+        let url = url::Url::parse(&format!("http://{addr}/health")).expect("url");
+        let client = crate::reqwest_client_builder()
+            .no_proxy()
+            .build()
+            .expect("proxy-free health client");
+        let error = wait_healthy_with_client(&url, client).await.unwrap_err();
+        tokio::time::timeout(Duration::from_secs(1), server)
+            .await
+            .expect("server fixture join timed out")
+            .expect("server fixture panicked");
+        assert_eq!(
+            error.to_string(),
+            "vercel: interactive endpoint unreachable"
+        );
     }
 
     #[test]

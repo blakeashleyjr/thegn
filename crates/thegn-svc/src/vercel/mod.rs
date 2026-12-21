@@ -314,11 +314,6 @@ impl Api for client::VercelClient {
 static CREATE_LOCK: LazyLock<tokio::sync::Mutex<()>> =
     LazyLock::new(|| tokio::sync::Mutex::new(()));
 
-/// Sandboxes already warned about reaching the plan's extension ceiling (one
-/// `warn` per process per sandbox).
-static CEILING_WARNED: LazyLock<Mutex<HashSet<String>>> =
-    LazyLock::new(|| Mutex::new(HashSet::new()));
-
 /// Removes a freshly reserved intent unless creation reached the POST (the
 /// `_at` twin of `registry::IntentGuard`, bound to this provider's ledger dir).
 struct IntentGuard {
@@ -518,8 +513,8 @@ pub struct VercelProvider {
     client: client::VercelClient,
     owner: Option<String>,
     worktree: Option<String>,
-    /// name -> current session id (in-process cache only).
-    sessions: Mutex<HashMap<String, String>>,
+    /// name -> current session id and its plan-ceiling warning state.
+    sessions: Mutex<HashMap<String, SessionState>>,
     /// name -> (session id, estimated expiry in unix ms). Sessions this process
     /// did not start are estimated as already due, so the bridge extends early
     /// rather than late (the lifetime ceiling still bounds every extension).
@@ -532,6 +527,20 @@ pub struct VercelProvider {
     destroy_budget: Duration,
     #[cfg(test)]
     fake: Option<std::sync::Arc<dyn Api>>,
+}
+
+/// Sandbox absence can be confirmed even when later snapshot cleanup fails.
+pub struct DeleteWithSnapshotsReport {
+    /// Whether the sandbox was confirmed absent before snapshot cleanup.
+    pub confirmed_absent: bool,
+    /// Snapshot cleanup status, kept separate so callers can retire local
+    /// sandbox state while still reporting cleanup failures.
+    pub snapshot_cleanup: Result<()>,
+}
+
+struct SessionState {
+    id: String,
+    ceiling_warned: bool,
 }
 
 impl VercelProvider {
@@ -705,10 +714,18 @@ impl VercelProvider {
     }
 
     fn remember_session(&self, name: &str, session: &str, started_here: bool) {
-        self.sessions
-            .lock()
-            .unwrap()
-            .insert(name.to_string(), session.to_string());
+        let mut sessions = self.sessions.lock().unwrap();
+        let fresh_session = sessions.get(name).is_none_or(|known| known.id != session);
+        if fresh_session {
+            sessions.insert(
+                name.to_string(),
+                SessionState {
+                    id: session.to_string(),
+                    ceiling_warned: false,
+                },
+            );
+        }
+        drop(sessions);
         let mut expiry = self.expiry.lock().unwrap();
         let fresh = expiry.get(name).is_none_or(|(known, _)| known != session);
         if started_here || fresh {
@@ -821,8 +838,12 @@ impl VercelProvider {
             let cap_ms = i64::try_from(policy::max_lifetime_secs(self.spec.max_lifetime_secs))
                 .unwrap_or(i64::MAX)
                 .saturating_mul(1000);
+            // An unknown creation time (absent or <= 0, as every other caller
+            // reads it) cannot prove the sandbox is past the ceiling, so it is
+            // resumed like a sandbox with no createdAt at all.
             if view
                 .created_at_ms
+                .filter(|c| *c > 0)
                 .is_some_and(|c| now_ms().saturating_sub(c) >= cap_ms)
             {
                 bail!(
@@ -852,12 +873,9 @@ impl VercelProvider {
 
     /// Extend the session timeout when due (bridge and one-shot exec). `Some(ms)` is the
     /// extension made; `None` = not due, not running, unbounded by a known
-    /// creation time, or at the plan ceiling (warned once per sandbox).
+    /// creation time, or at the plan ceiling (warned once per session).
     pub async fn extend_if_due(&self, name: &str) -> Result<Option<u64>> {
         checked_name(name)?;
-        if CEILING_WARNED.lock().unwrap().contains(name) {
-            return Ok(None);
-        }
         let Some(view) = self.api().get(name, false).await? else {
             return Ok(None);
         };
@@ -865,11 +883,20 @@ impl VercelProvider {
         else {
             return Ok(None);
         };
+        self.remember_session(name, session, false);
+        if self
+            .sessions
+            .lock()
+            .unwrap()
+            .get(name)
+            .is_some_and(|state| state.id == session && state.ceiling_warned)
+        {
+            return Ok(None);
+        }
         // Without a creation time the lifetime ceiling cannot bound us.
         let Some(created_at_ms) = view.created_at_ms.filter(|ms| *ms > 0) else {
             return Ok(None);
         };
-        self.remember_session(name, session, false);
         let now = now_ms();
         // A GET just saw this session Running, so it has not expired: an estimate in
         // the past is stale bookkeeping, not expiry. The lifetime ceiling still bounds it.
@@ -891,14 +918,29 @@ impl VercelProvider {
         };
         match self.api().extend(session, ms).await? {
             client::ExtendOutcome::Extended => {
-                if let Some((_, est)) = self.expiry.lock().unwrap().get_mut(name) {
+                if let Some((current_session, stored)) = self.expiry.lock().unwrap().get_mut(name)
+                    && current_session == session
+                {
+                    // Extend from the same base the due check used: a stale
+                    // estimate in the past would stay too early, and concurrent
+                    // successful extends must each advance the current estimate.
                     let step = i64::try_from(ms).unwrap_or(i64::MAX);
-                    *est = est.saturating_add(step);
+                    *stored = (*stored).max(est).saturating_add(step);
                 }
                 Ok(Some(ms))
             }
             client::ExtendOutcome::AtCeiling => {
-                if CEILING_WARNED.lock().unwrap().insert(name.to_string()) {
+                let mut sessions = self.sessions.lock().unwrap();
+                let warned = sessions.get_mut(name).is_some_and(|state| {
+                    if state.id == session {
+                        let first = !state.ceiling_warned;
+                        state.ceiling_warned = true;
+                        first
+                    } else {
+                        false
+                    }
+                });
+                if warned {
                     tracing::warn!(
                         sandbox = %name,
                         "vercel: session timeout is at the plan ceiling; no further extensions"
@@ -997,6 +1039,16 @@ impl VercelProvider {
     /// Delete the sandbox, then every snapshot of it (404-tolerant). Never
     /// checkpoints first.
     pub async fn delete_with_snapshots(&self, name: &str) -> Result<()> {
+        let report = self.delete_with_snapshots_report(name).await?;
+        report.snapshot_cleanup
+    }
+
+    /// Delete a sandbox and report its confirmed absence separately from
+    /// snapshot cleanup, which may fail after the sandbox is already gone.
+    pub async fn delete_with_snapshots_report(
+        &self,
+        name: &str,
+    ) -> Result<DeleteWithSnapshotsReport> {
         checked_name(name)?;
         match self.api().get(name, false).await? {
             Some(view) => {
@@ -1019,42 +1071,52 @@ impl VercelProvider {
                     .is_some_and(|r| r.provider == LEDGER_PROVIDER);
                 if !recorded {
                     self.forget_session(name);
-                    return Ok(());
+                    return Ok(DeleteWithSnapshotsReport {
+                        confirmed_absent: true,
+                        snapshot_cleanup: Ok(()),
+                    });
                 }
             }
         }
         self.forget_session(name);
         self.policies.lock().unwrap().remove(name);
-        let (snapshots, complete) = self.api().snapshots_for(name).await?;
-        let mut failed = 0usize;
-        let mut auth_error = None;
-        for id in &snapshots {
-            if let Err(error) = self.api().delete_snapshot(id).await {
-                tracing::warn!(sandbox = %name, "vercel: snapshot delete failed: {error:#}");
-                if crate::provider::is_provider_auth_expired(&error) && auth_error.is_none() {
-                    auth_error = Some(error);
+        let snapshot_cleanup = async {
+            let (snapshots, complete) = self.api().snapshots_for(name).await?;
+            let mut failed = 0usize;
+            let mut auth_error = None;
+            for id in &snapshots {
+                if let Err(error) = self.api().delete_snapshot(id).await {
+                    tracing::warn!(sandbox = %name, "vercel: snapshot delete failed: {error:#}");
+                    if crate::provider::is_provider_auth_expired(&error) && auth_error.is_none() {
+                        auth_error = Some(error);
+                    }
+                    failed = failed.saturating_add(1);
                 }
-                failed = failed.saturating_add(1);
             }
+            if let Some(error) = auth_error {
+                return Err(error.context(format!(
+                    "vercel: snapshot cleanup for {name} was refused; keeping its ledger record"
+                )));
+            }
+            if failed > 0 {
+                bail!(
+                    "vercel: {failed} of {} snapshots of {name} could not be deleted",
+                    snapshots.len()
+                );
+            }
+            if !complete {
+                bail!(
+                    "vercel: the snapshot listing of {name} did not finish (page cap or repeated cursor); {} listed snapshots were deleted; run thegn env down again to continue",
+                    snapshots.len()
+                );
+            }
+            Ok(())
         }
-        if let Some(error) = auth_error {
-            return Err(error.context(format!(
-                "vercel: snapshot cleanup for {name} was refused; keeping its ledger record"
-            )));
-        }
-        if failed > 0 {
-            bail!(
-                "vercel: {failed} of {} snapshots of {name} could not be deleted",
-                snapshots.len()
-            );
-        }
-        if !complete {
-            bail!(
-                "vercel: the snapshot listing of {name} did not finish (page cap or repeated cursor); {} listed snapshots were deleted; run thegn env down again to continue",
-                snapshots.len()
-            );
-        }
-        Ok(())
+        .await;
+        Ok(DeleteWithSnapshotsReport {
+            confirmed_absent: true,
+            snapshot_cleanup,
+        })
     }
 
     async fn confirm_gone(&self, name: &str) -> Result<()> {
@@ -1264,6 +1326,7 @@ impl VercelProvider {
                 instance_id: String::new(),
                 ip: String::new(),
                 created_at: created_at_secs(view.created_at_ms),
+                intent_id: None,
                 owner: String::new(),
                 account: account.clone(),
                 worktree: String::new(),
@@ -1291,6 +1354,7 @@ impl VercelProvider {
             instance_id: String::new(),
             ip: String::new(),
             created_at: thegn_core::util::now(),
+            intent_id: None,
             owner: owner.clone(),
             account: account.clone(),
             worktree: self.worktree.clone().unwrap_or_default(),
@@ -1362,6 +1426,7 @@ impl VercelProvider {
             instance_id: name.clone(),
             ip: String::new(),
             created_at: created_at_secs(created.created_at_ms),
+            intent_id: None,
             owner,
             account,
             worktree: self.worktree.clone().unwrap_or_default(),
@@ -1417,38 +1482,7 @@ impl ProviderEgress for VercelProvider {
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             checked_name(id)?;
-            let rules = crate::provider::rules_from(allow, block).map_err(|e| anyhow!("{e}"))?;
-            let domains: Vec<String> = rules
-                .iter()
-                .filter(|r| r.action == "allow")
-                .map(|r| r.domain.clone())
-                .collect();
-            // Vercel's custom policy is an allow list (an empty list is sent as deny-all; ["*"] as allow-all; anything unlisted is denied, so blocks are implied). A
-            // block-only policy cannot be expressed, and an allow list emptied
-            // by blocks would fail open: both are refused.
-            if domains.is_empty() && !rules.is_empty() {
-                bail!(
-                    "vercel: egress supports allow lists only; refusing a policy with no allowed \
-                     domain"
-                );
-            }
-            let covered = rules
-                .iter()
-                .filter(|r| r.action == "deny" && r.domain != "*")
-                .any(|d| {
-                    domains.iter().any(|a| {
-                        a == "*"
-                            || a.strip_prefix("*.").is_some_and(|s| {
-                                d.domain == s || d.domain.ends_with(&format!(".{s}"))
-                            })
-                    })
-                });
-            if covered {
-                bail!(
-                    "vercel: egress cannot block a domain inside an allowed wildcard; narrow the \
-                     allow list"
-                );
-            }
+            let (domains, rules) = vercel_policy_domains(allow, block)?;
             let body = api::network_policy_body(&domains);
             self.api().set_network_policy(id, &body).await?;
             self.policies.lock().unwrap().insert(id.to_string(), rules);
@@ -1471,6 +1505,45 @@ impl ProviderEgress for VercelProvider {
                 })
         })
     }
+}
+
+/// Lower the general policy rules to Vercel's allow-list form, refusing
+/// explicit denies that Vercel cannot represent beneath an allowed wildcard.
+fn vercel_policy_domains(
+    allow: &[String],
+    block: &[String],
+) -> Result<(Vec<String>, Vec<PolicyRule>)> {
+    let rules = crate::provider::rules_from(allow, block).map_err(|e| anyhow!("{e}"))?;
+    let domains: Vec<String> = rules
+        .iter()
+        .filter(|r| r.action == "allow")
+        .map(|r| r.domain.clone())
+        .collect();
+    // Vercel denies unlisted domains, so explicit blocks are implied unless
+    // they overlap a wildcard allow. A block-only policy cannot be expressed.
+    if domains.is_empty() && !rules.is_empty() {
+        bail!(
+            "vercel: egress supports allow lists only; refusing a policy with no allowed \
+             domain"
+        );
+    }
+    let covered = rules
+        .iter()
+        .filter(|r| r.action == "deny" && r.domain != "*")
+        .any(|d| {
+            domains.iter().any(|a| {
+                a == "*"
+                    || a.strip_prefix("*.")
+                        .is_some_and(|s| d.domain == s || d.domain.ends_with(&format!(".{s}")))
+            })
+        });
+    if covered {
+        bail!(
+            "vercel: egress cannot block a domain inside an allowed wildcard; narrow the \
+             allow list"
+        );
+    }
+    Ok((domains, rules))
 }
 
 #[cfg(test)]
@@ -1497,6 +1570,20 @@ mod tests {
         let shown = format!("{token:?}");
         assert!(!shown.contains("vcp_secret_value"), "{shown}");
         assert!(shown.contains("redacted"), "{shown}");
+    }
+
+    #[test]
+    fn listed_build_failure_reaches_remote_row_as_failed() {
+        let (views, _) = api::parse_list_page(&serde_json::json!({
+            "sandboxes": [{"name": "failed-build", "status": "build_failed"}]
+        }))
+        .expect("the provider list response parses");
+        let info = sandbox_info(&views[0]);
+        assert_eq!(info.state.as_deref(), Some("failed"));
+        assert_eq!(
+            thegn_core::remote_table::RowState::from_provider(info.state.as_deref()),
+            thegn_core::remote_table::RowState::Failed
+        );
     }
 
     #[test]

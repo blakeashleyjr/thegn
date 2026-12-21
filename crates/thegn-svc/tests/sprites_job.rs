@@ -79,8 +79,12 @@ struct Mock {
     write_status: Arc<Mutex<Option<u16>>>,
     stale: Arc<Mutex<bool>>,
     write_delay_ms: Arc<Mutex<u64>>,
+    write_started: Arc<Mutex<usize>>,
     missing_parent: Arc<Mutex<Option<String>>>,
     absent: Arc<Mutex<bool>>,
+    read_status: Arc<Mutex<Option<u16>>>,
+    fail_reads: Arc<Mutex<Option<(String, u16)>>>,
+    drop_reads: Arc<Mutex<Option<String>>>,
 }
 
 #[derive(Clone)]
@@ -92,8 +96,12 @@ struct State {
     write_status: Arc<Mutex<Option<u16>>>,
     stale: Arc<Mutex<bool>>,
     write_delay_ms: Arc<Mutex<u64>>,
+    write_started: Arc<Mutex<usize>>,
     missing_parent: Arc<Mutex<Option<String>>>,
     absent: Arc<Mutex<bool>>,
+    read_status: Arc<Mutex<Option<u16>>>,
+    fail_reads: Arc<Mutex<Option<(String, u16)>>>,
+    drop_reads: Arc<Mutex<Option<String>>>,
     scripts: Arc<Mutex<VecDeque<Script>>>,
 }
 
@@ -107,8 +115,12 @@ fn start_mock(scripts: Vec<Script>) -> Mock {
     let write_status = Arc::new(Mutex::new(None));
     let stale = Arc::new(Mutex::new(false));
     let write_delay_ms = Arc::new(Mutex::new(0));
+    let write_started = Arc::new(Mutex::new(0));
     let missing_parent = Arc::new(Mutex::new(None));
     let absent = Arc::new(Mutex::new(false));
+    let read_status = Arc::new(Mutex::new(None));
+    let fail_reads = Arc::new(Mutex::new(None));
+    let drop_reads = Arc::new(Mutex::new(None));
     let state = State {
         fs: Arc::clone(&fs),
         execs: Arc::clone(&execs),
@@ -117,8 +129,12 @@ fn start_mock(scripts: Vec<Script>) -> Mock {
         write_status: Arc::clone(&write_status),
         stale: Arc::clone(&stale),
         write_delay_ms: Arc::clone(&write_delay_ms),
+        write_started: Arc::clone(&write_started),
         missing_parent: Arc::clone(&missing_parent),
         absent: Arc::clone(&absent),
+        read_status: Arc::clone(&read_status),
+        fail_reads: Arc::clone(&fail_reads),
+        drop_reads: Arc::clone(&drop_reads),
         scripts: Arc::new(Mutex::new(VecDeque::from(scripts))),
     };
     thread::spawn(move || {
@@ -136,8 +152,12 @@ fn start_mock(scripts: Vec<Script>) -> Mock {
         write_status,
         stale,
         write_delay_ms,
+        write_started,
         missing_parent,
         absent,
+        read_status,
+        fail_reads,
+        drop_reads,
     }
 }
 
@@ -163,9 +183,26 @@ fn require_parent(mock: &Mock, dir: &str) {
     *mock.missing_parent.lock().unwrap() = Some(dir.to_owned());
 }
 
+/// Answer `status` to every `fs/read` of a path ending in `suffix`, the way a
+/// provider fault (a 5xx) looks to the reader.
+fn fail_reads(mock: &Mock, suffix: &str, status: u16) {
+    *mock.fail_reads.lock().unwrap() = Some((suffix.to_owned(), status));
+}
+
+/// Close the connection for every `fs/read` of a path ending in `suffix`.
+fn drop_reads(mock: &Mock, suffix: &str) {
+    *mock.drop_reads.lock().unwrap() = Some(suffix.to_owned());
+}
+
 /// Make the sprite itself not exist: every fs call and the sprite lookup answer `404`.
 fn remove_sprite(mock: &Mock) {
     *mock.absent.lock().unwrap() = true;
+}
+
+/// Fail every `fs/read` with `status` — a sprite that answers, but not with
+/// the file and not with a clean `404`.
+fn deny_reads(mock: &Mock, status: u16) {
+    *mock.read_status.lock().unwrap() = Some(status);
 }
 
 fn script(out: Vec<Out>) -> Script {
@@ -253,6 +290,7 @@ fn serve(mut stream: TcpStream, state: State) {
         return;
     };
     if head.method == "PUT" && head.target.contains("/fs/write?") {
+        *state.write_started.lock().unwrap() += 1;
         let delay = *state.write_delay_ms.lock().unwrap();
         if delay > 0 {
             thread::sleep(Duration::from_millis(delay));
@@ -318,6 +356,25 @@ fn serve(mut stream: TcpStream, state: State) {
         return;
     }
     if head.method == "GET" && head.target.contains("/fs/read?") {
+        let status = *state.read_status.lock().unwrap();
+        if let Some(status) = status {
+            respond(&mut stream, status, b"");
+            return;
+        }
+        let dropped = state.drop_reads.lock().unwrap().clone();
+        if dropped
+            .as_ref()
+            .is_some_and(|suffix| path.ends_with(suffix))
+        {
+            return;
+        }
+        let failing = state.fail_reads.lock().unwrap().clone();
+        if let Some((suffix, status)) = failing
+            && path.ends_with(&suffix)
+        {
+            respond(&mut stream, status, b"");
+            return;
+        }
         let bytes = state.fs.lock().unwrap().get(&path).cloned();
         match bytes {
             Some(bytes) => respond(&mut stream, 200, &bytes),
@@ -665,6 +722,80 @@ fn fs_has_under(mock: &Mock, dir: &str) -> bool {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_output_read_fault_is_unreadable_not_missing() {
+    let misleading_path = "target/debug/app (404 Not Found)";
+    let mut build = script(vec![session_info(), Out::Exit(0)]);
+    build.produces = vec![(misleading_path, b"\x7fELF the built binary")];
+    let mock = start_mock(vec![build]);
+    fail_reads(&mock, misleading_path, 503);
+    let (_dir, store) = store();
+    let mut options = outputs_options(DEADLINE);
+    options.outputs = vec![misleading_path.to_owned()];
+    let runner = runner_for(&mock, binding(), store, options);
+
+    let receipt = runner
+        .run(Recipe::CargoBuild, &pinned(), &content(), DEADLINE)
+        .await
+        .unwrap();
+
+    assert_eq!(receipt.completion, SelectedCompletion::Exited(0));
+    assert!(!receipt.outputs_fenced);
+    assert!(receipt.outputs.is_empty());
+    assert_eq!(
+        receipt.outputs_missing,
+        Vec::<String>::new(),
+        "a provider fault is not proof the build produced nothing"
+    );
+    let error = receipt
+        .outputs_unreadable
+        .get(misleading_path)
+        .expect("the unreadable output is reported");
+    assert!(error.contains("503"), "{error}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_output_transport_failure_is_redacted_in_the_receipt() {
+    let mut build = script(vec![session_info(), Out::Exit(0)]);
+    build.produces = vec![(OUTPUT, b"\x7fELF the built binary")];
+    let mock = start_mock(vec![build]);
+    drop_reads(&mock, OUTPUT);
+    let (_dir, store) = store();
+    let runner = runner(&mock, store, outputs_options(DEADLINE));
+
+    let receipt = runner
+        .run(Recipe::CargoBuild, &pinned(), &content(), DEADLINE)
+        .await
+        .unwrap();
+
+    assert!(receipt.outputs_missing.is_empty());
+    let error = receipt
+        .outputs_unreadable
+        .get(OUTPUT)
+        .expect("the transport failure is reported as unreadable");
+    assert!(error.contains("provider endpoint"), "{error}");
+    assert!(!error.contains(&mock.base), "transport URL leaked: {error}");
+    assert!(
+        !error.contains("/fs/read?path="),
+        "transport URL leaked: {error}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_output_the_build_never_wrote_is_missing() {
+    let mock = start_mock(vec![script(vec![session_info(), Out::Exit(0)])]);
+    let (_dir, store) = store();
+    let runner = runner(&mock, store, outputs_options(DEADLINE));
+
+    let receipt = runner
+        .run(Recipe::CargoBuild, &pinned(), &content(), DEADLINE)
+        .await
+        .unwrap();
+
+    assert_eq!(receipt.outputs_missing, vec![OUTPUT.to_owned()]);
+    assert!(receipt.outputs_unreadable.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cold_attempt_materializes_the_pinned_tree_and_reports_the_exit() {
     let mut build = script(vec![
         session_info(),
@@ -714,6 +845,7 @@ async fn cold_attempt_materializes_the_pinned_tree_and_reports_the_exit() {
     assert_eq!(receipt.files_transferred, 2);
     assert_eq!(receipt.bytes_transferred, content.total_bytes());
     assert_eq!(receipt.outputs_missing, Vec::<String>::new());
+    assert!(receipt.outputs_unreadable.is_empty());
     let hashed = receipt.outputs.get(OUTPUT).expect("output was hashed");
     assert_eq!(hashed.len(), 64);
     assert!(receipt.stdout_tail.contains("Compiling demo"));
@@ -1796,6 +1928,19 @@ fn a_snapshot_preserves_the_executable_bit_and_refuses_symlinks() {
     assert!(format!("{error:#}").contains("symlink"), "{error:#}");
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_snapshot_refuses_a_non_utf8_name_rather_than_dropping_it() {
+    use std::os::unix::ffi::OsStrExt;
+    let root = tempfile::tempdir().unwrap();
+    write_tree(root.path(), "Cargo.toml", b"[package]\n");
+    let name = std::ffi::OsStr::from_bytes(b"data-\xff.bin");
+    std::fs::write(root.path().join(name), b"input the build reads\n").unwrap();
+
+    let error = DirSnapshot::new(root.path()).capture().unwrap_err();
+    assert!(format!("{error:#}").contains("non-UTF-8"), "{error:#}");
+}
+
 #[test]
 fn an_oversized_file_is_refused_from_its_metadata() {
     let root = tempfile::tempdir().unwrap();
@@ -2087,6 +2232,114 @@ async fn a_token_cancelled_before_dispatch_never_sends_a_command() {
         store.read(1).unwrap().unwrap().state,
         AttemptState::Rejected
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancel_during_the_transfer_stops_it_without_waiting_out_the_budget() {
+    let mock = start_mock(Vec::new());
+    // The sprite is already this project's, so the claim is a read and only
+    // the attempt's own writes are slow.
+    mock.fs.lock().unwrap().insert(
+        format!("{DEFAULT_CHECKOUT_ROOT}/.owner"),
+        b"proj-one".to_vec(),
+    );
+    slow_writes(&mock, 5_000);
+    let (_dir, store) = store();
+    let runner = runner(&mock, store.clone(), outputs_options(DEADLINE));
+    let content = content();
+    let token = CancelToken::new();
+    let canceller = token.clone();
+    let write_started = Arc::clone(&mock.write_started);
+    tokio::spawn(async move {
+        for _ in 0..100 {
+            if *write_started.lock().unwrap() > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        canceller.cancel();
+    });
+
+    let started = std::time::Instant::now();
+    let refusal = runner
+        .run_cancellable(Recipe::CargoBuild, &pinned(), &content, DEADLINE, &token)
+        .await
+        .unwrap_err();
+
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "the cancel waited for the transfer: {:?}",
+        started.elapsed()
+    );
+    let why = match refusal {
+        RunnerRefusal::NotStarted(why) => why,
+        other => panic!("expected a not-started refusal, got {other:?}"),
+    };
+    assert!(why.contains("cancelled before dispatch"), "{why}");
+    assert!(mock.execs.lock().unwrap().is_empty());
+    let pending = store.read(1).unwrap().unwrap();
+    assert_eq!(pending.state, AttemptState::Rejected);
+    assert_eq!(pending.cleanup, Cleanup::Pending);
+    assert!(!pending.checkout_removed);
+    let fenced = runner
+        .reconcile_pending_at(thegn_core::util::now_ms())
+        .await
+        .unwrap();
+    assert!(matches!(fenced.as_slice(), [row] if row.outcome == ReconcileOutcome::StillPending));
+
+    // The fixture has accepted the PUT body, but commits it only after the
+    // client cancellation. Wait for it to settle and for the owner fence to
+    // expire before asking reconciliation to delete the checkout.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    // The fixture sleeps 5 s from the start of the PUT before it commits, so
+    // under load the commit can land after the fixed sleep above. Wait for it,
+    // or reconciliation deletes the checkout before the late write recreates it.
+    let settle = std::time::Instant::now() + Duration::from_secs(10);
+    while !fs_has_under(&mock, &pending.checkout) && std::time::Instant::now() < settle {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let reconciled = runner
+        .reconcile_pending_at(thegn_core::util::now_ms().saturating_add(31_000))
+        .await
+        .unwrap();
+    assert!(matches!(reconciled.as_slice(), [row] if row.outcome == ReconcileOutcome::Cleaned));
+    let cleaned = store.read(1).unwrap().unwrap();
+    assert_eq!(cleaned.cleanup, Cleanup::Done);
+    assert!(cleaned.checkout_removed);
+    assert!(!fs_has_under(&mock, &cleaned.checkout));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_owner_marker_read_failure_is_not_mistaken_for_absent_by_a_404_in_the_path() {
+    // The checkout root holds `404`, so the read error's text does too; the
+    // read itself fails with a 500, which proves nothing about the marker.
+    let mock = start_mock(Vec::new());
+    deny_reads(&mock, 500);
+    let (_dir, store) = store();
+    let runner = runner(
+        &mock,
+        store.clone(),
+        AttemptOptions {
+            checkout_root: "/workspace/404/jobs".to_owned(),
+            ..outputs_options(DEADLINE)
+        },
+    );
+    let content = content();
+
+    let refusal = runner
+        .run(Recipe::CargoBuild, &pinned(), &content, DEADLINE)
+        .await
+        .unwrap_err();
+
+    let why = match refusal {
+        RunnerRefusal::NotStarted(why) => why,
+        other => panic!("expected a not-started refusal, got {other:?}"),
+    };
+    assert!(why.contains("cannot read the owner marker"), "{why}");
+    // Fail closed: no marker was written over whatever the sprite holds, and
+    // nothing of the attempt was transferred.
+    assert!(mock.writes.lock().unwrap().is_empty());
+    assert!(mock.execs.lock().unwrap().is_empty());
 }
 
 const HOLD: &str = "thegn-hold-0123456789abcdef";

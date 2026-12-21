@@ -196,6 +196,8 @@ pub(crate) fn with_unambiguous<'a, T>(
             || other.api_base != first.api_base
             || other.api_key_env.trim() != first.api_key_env.trim()
             || other.max_lifetime_secs != first.max_lifetime_secs
+            || (first.provider.trim() == "vercel"
+                && (other.team_id != first.team_id || other.project_id != first.project_id))
     }) {
         return Err(
             "ambiguous environment account/lifetime policy; bind ownership or align configuration before automatic cleanup",
@@ -437,17 +439,20 @@ mod tests {
     #[test]
     fn ambiguity_precedes_inventory_deletion_and_ledger_retirement() {
         let first = EnvProviderConfig {
-            provider: "fly".into(),
+            api_version: None,
+            provider: "vercel".into(),
             api_key_env: "ACCOUNT_A".into(),
             max_lifetime_secs: 60,
             ..Default::default()
         };
-        for field in ["lifetime", "credentials", "endpoint"] {
+        for field in ["lifetime", "credentials", "endpoint", "team", "project"] {
             let mut other = first.clone();
             match field {
                 "lifetime" => other.max_lifetime_secs = 0,
                 "credentials" => other.api_key_env = "ACCOUNT_B".into(),
-                _ => other.api_base = "https://other.invalid".into(),
+                "endpoint" => other.api_base = "https://other.invalid".into(),
+                "team" => other.team_id = "team_other".into(),
+                _ => other.project_id = "prj_other".into(),
             }
             let mut actions = [0; 3];
             let result = with_unambiguous([&first, &other], |_| {

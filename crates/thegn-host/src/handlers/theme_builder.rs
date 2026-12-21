@@ -122,7 +122,10 @@ pub(crate) fn drain(
             ThemeStoreResult::Catalog { themes, warnings } => {
                 *users = themes;
                 builder.set_catalog(cfg, users);
-                if let Some(warning) = warnings.first() {
+                builder.catalog_warnings(&cfg.theme.preset, &warnings);
+                if let Some(warning) = warnings.first()
+                    && builder.status().is_none()
+                {
                     builder.set_status(warning.clone());
                 }
             }

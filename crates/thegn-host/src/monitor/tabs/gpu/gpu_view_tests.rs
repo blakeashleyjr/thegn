@@ -549,7 +549,7 @@ fn busy_area_and_activity_rows_do_not_overlap_with_vcn_present() {
 }
 
 #[test]
-fn implausible_activity_is_blank_and_suspended_frames_do_not_push() {
+fn implausible_activity_is_blank_and_suspension_records_a_gap() {
     let mut first = fixture(1, GpuKind::Apu, RuntimeStatus::Active);
     first.parts.amd_smu.cards[0].metrics.activity_gfx = Some(64);
     let mut model = GpuModel::default();
@@ -597,7 +597,46 @@ fn implausible_activity_is_blank_and_suspended_frames_do_not_push() {
 
     let suspended = fixture(4, GpuKind::Apu, RuntimeStatus::Suspended);
     model.absorb_frame(&suspended);
-    assert_eq!(model.histories[0].activity[0].len, 3);
+    let ring = &model.histories[0].activity[0];
+    assert_eq!(ring.len, 4);
+    let suspended = ring.values[(ring.next + HISTORY_CAP - 1) % HISTORY_CAP];
+    assert!(suspended.is_nan(), "suspended activity must remain a gap");
+}
+
+#[test]
+fn multi_gpu_busy_sparkline_keeps_suspended_sample_blank() {
+    let mut model = GpuModel::default();
+    let mut before = two_device_fixture(1);
+    before.parts.gpu_engines.devices[0].gfx_busy_pct = Some(0);
+    model.absorb_frame(&before);
+
+    let mut suspended = two_device_fixture(2);
+    suspended.parts.gpu_devices.devices[0].runtime_status = RuntimeStatus::Suspended;
+    suspended.parts.gpu_engines.devices[0].runtime_status = RuntimeStatus::Suspended;
+    model.absorb_frame(&suspended);
+
+    let mut after = two_device_fixture(3);
+    after.parts.gpu_engines.devices[0].gfx_busy_pct = Some(0);
+    model.absorb_frame(&after);
+
+    caps::test_override::with_unicode(UnicodeLevel::Full, || {
+        let mut surface = Surface::new(80, 2);
+        let rect = Rect::full(80, 2);
+        GpuView(&model).paint_busy_history(&mut surface, rect, rect);
+        let lines = surface.screen_lines();
+        let row = lines.first().expect("first GPU busy row rendered");
+        let cell = |column| {
+            row.visible_cells()
+                .find(|cell| cell.cell_index() == column)
+                .expect("busy sparkline sample rendered")
+                .str()
+                .to_owned()
+        };
+
+        assert_eq!(cell(72), "▁", "measured zero keeps its sparkline glyph");
+        assert_eq!(cell(73), " ", "suspend gap remains blank");
+        assert_eq!(cell(74), "▁", "resumed measured zero keeps its glyph");
+    });
 }
 
 #[test]
@@ -667,7 +706,7 @@ fn odd_ending_braille_run_keeps_its_first_half_cell() {
 }
 
 #[test]
-fn missing_aux_readings_keep_time_alignment_and_paint_blank_gaps() {
+fn missing_and_suspended_readings_keep_time_alignment_and_paint_blank_gaps() {
     let mut warmup = GpuModel::default();
     let mut first_missing = fixture(0, GpuKind::Apu, RuntimeStatus::Active);
     first_missing.parts.gpu_engines.devices[0].vram_used = None;
@@ -788,10 +827,22 @@ fn missing_aux_readings_keep_time_alignment_and_paint_blank_gaps() {
     let mut suspended = fixture(6, GpuKind::Apu, RuntimeStatus::Suspended);
     suspended.parts.gpu_engines.devices[0].vram_used = None;
     model.absorb_frame(&suspended);
-    assert_eq!(model.histories[0].memory.len(), len);
-    assert_eq!(model.histories[0].gtt.len(), len);
-    assert_eq!(model.histories[0].clocks.len(), len);
-    assert_eq!(model.histories[0].power.len(), len);
+    let history = &model.histories[0];
+    for ring in [
+        &history.busy,
+        &history.vcn,
+        &history.memory,
+        &history.gtt,
+        &history.clocks,
+        &history.power,
+    ]
+    .into_iter()
+    .chain(history.activity.iter())
+    {
+        assert_eq!(ring.len(), len + 1);
+        let newest = ring.values[(ring.next + HISTORY_CAP - 1) % HISTORY_CAP];
+        assert!(newest.is_nan(), "suspend records a gap in every GPU history ring");
+    }
 }
 
 #[test]

@@ -24,7 +24,8 @@ thegn SHALL open a selected preview in the user's external browser or, when a
 terminal preview tool is configured, through the existing ordinary pane/tool
 placement mechanisms. thegn MUST NOT embed a browser engine or read, copy, or
 decrypt an installed browser's profile, cookies, history, sessions, or
-credentials.
+credentials. An unusable `$BROWSER` value SHALL fall through to the OS opener;
+an explicit `[forward] browser` remains final.
 
 #### Scenario: Open in the user's browser
 
@@ -35,6 +36,11 @@ credentials.
 
 - **WHEN** any preview surface is used
 - **THEN** no installed-browser profile or OS-keychain material is accessed
+
+#### Scenario: Malformed environment browser falls through
+
+- **WHEN** `$BROWSER` contains an unusable command template
+- **THEN** the parse error is logged under a static label and the OS opener is tried
 
 #### Scenario: Placements without a supported transport are not presented as client loopback
 
@@ -53,6 +59,11 @@ credentials.
   upgrades and HMR pass unmodified
 - **AND** the forward uses no agent forwarding or shared control master, binds
   loopback only, and never enables public sharing
+- **AND** the loopback `-L` supplied by thegn remains active under OpenSSH
+  option processing with the options thegn supplies; SSH configuration files
+  continue to apply, including any forwards they define, and an explicit
+  `ClearAllForwardings yes` in user configuration may clear the generated
+  forward
 - **AND** a preview action is blocked while the selected worktree's placement
   is unresolved or does not match the selected preview
 
@@ -108,14 +119,27 @@ not yet proven.
 
 `preview.fetch` SHALL fetch an explicitly selected preview URL without ambient
 cookies or browser identity, off the UI loop, with configured timeout and
-response-size bounds. Completion SHALL return through the normal async result
-and waker path, and failure SHALL preserve UI responsiveness.
+response-size bounds. It SHALL require the `exec` scope because loopback
+targets can expose services on the daemon host. Lead-confined callers SHALL
+not be allowed to invoke it. Completion SHALL return through the normal async
+result and waker path, and failure SHALL preserve UI responsiveness.
+
+#### Scenario: Read-only callers cannot fetch daemon loopback services
+
+- **WHEN** a caller with only the `read` scope requests a loopback URL
+- **THEN** the control API rejects the request before dispatching it to the
+  daemon fetch implementation
 
 #### Scenario: Oversized response is bounded
 
 - **WHEN** a preview response exceeds the configured maximum size
-- **THEN** the fetch stops at the bound and reports a stable error without
-  blocking the event loop
+- **THEN** the fetch reads at most `max_body_bytes + 1` bytes to detect
+  overflow, then returns the lossy UTF-8 rendering of the first
+  `max_body_bytes` bytes with the reply's `truncated` flag set, and does not
+  block the event loop
+
+The size limit applies before UTF-8 conversion, which can expand the returned
+string beyond `max_body_bytes`.
 
 #### Scenario: Disabled preview is idle
 

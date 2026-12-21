@@ -34,6 +34,11 @@ const MAX_SAMPLE_GAP_SECS: f64 = 1.0 + COVERAGE_SLACK_SECS;
 /// Fed samples closer than this to the newest retained one are dropped, so
 /// RING_CAP still covers RETENTION_SECS at any feed cadence.
 const MIN_FEED_SPACING_SECS: f64 = 1.0;
+/// Largest fed cadence trusted for gap tolerance. A cadence above this is
+/// treated as invalid and falls back to the 1 Hz tolerance so it cannot widen
+/// the leading and trailing tolerances enough to hide missing samples across
+/// the supported window.
+const MAX_FEED_CADENCE_SECS: f64 = RETENTION_SECS / 8.0;
 
 #[derive(Clone, Copy)]
 struct HostSample {
@@ -74,6 +79,11 @@ impl HostFeed {
     /// before it. Samples under `MIN_FEED_SPACING_SECS` after the newest
     /// retained one are dropped.
     pub fn push(&self, ts_secs: f64, snap: &StatsSnapshot, cadence_secs: f64) {
+        // A NaN or infinite timestamp would break the ring's sort order (or
+        // evict every retained sample), so such samples are rejected.
+        if !ts_secs.is_finite() {
+            return;
+        }
         if let Ok(mut r) = self.ring.lock() {
             if r.back().is_some_and(|(last, _)| {
                 ts_secs >= *last && ts_secs - *last < MIN_FEED_SPACING_SECS
@@ -463,9 +473,13 @@ fn timestamp_secs(now: SystemTime) -> f64 {
 
 /// Gap tolerance for a fed sample: two feed intervals (one missed beat plus
 /// ticker jitter) plus the coverage slack, never tighter than the 1 Hz one.
+/// Non-finite or out-of-range cadences use the 1 Hz tolerance so they cannot
+/// widen tolerances enough to mark an uncovered window complete.
 fn fed_max_gap_secs(cadence_secs: f64) -> f64 {
-    let cadence = if cadence_secs.is_finite() {
-        cadence_secs.max(MIN_FEED_SPACING_SECS)
+    let cadence = if cadence_secs.is_finite()
+        && (MIN_FEED_SPACING_SECS..=MAX_FEED_CADENCE_SECS).contains(&cadence_secs)
+    {
+        cadence_secs
     } else {
         MIN_FEED_SPACING_SECS
     };
@@ -580,6 +594,18 @@ mod tests {
                 to: Utc::now(),
             },
         }
+    }
+
+    #[test]
+    fn feed_rejects_non_finite_timestamps() {
+        let feed = HostFeed::new();
+        push_cpu(&feed, 100.0, 1, 1.0);
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            push_cpu(&feed, bad, 2, 1.0);
+        }
+        assert_eq!(feed.len(), 1);
+        push_cpu(&feed, 102.0, 3, 1.0);
+        assert_eq!(feed.len(), 2);
     }
 
     #[tokio::test]
@@ -1053,6 +1079,31 @@ mod tests {
         ] {
             assert_eq!(fed_max_gap_secs(cadence), expected);
         }
+    }
+
+    #[test]
+    fn out_of_range_cadences_fall_back_to_one_hz_tolerance() {
+        for cadence in [
+            1.0e300,
+            f64::MAX,
+            RETENTION_SECS,
+            MAX_FEED_CADENCE_SECS + 1.0,
+        ] {
+            let tolerance = fed_max_gap_secs(cadence);
+            assert!(tolerance.is_finite());
+            assert_eq!(tolerance, MAX_SAMPLE_GAP_SECS);
+        }
+        let feed = HostFeed::new();
+        push_cpu(&feed, 86_400.0, 7, f64::MAX);
+        let source = HostSource::fed(&feed);
+        assert_eq!(
+            source
+                .frame_for_at("host_cpu_pct", &range(0, 86_400), 86_400.0)
+                .coverage,
+            Coverage::Partial {
+                retained_from: Some(86_400.0)
+            }
+        );
     }
 
     #[test]

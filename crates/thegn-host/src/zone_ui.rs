@@ -6,7 +6,7 @@
 //! a workspace from its zone, or moving it between zones, may widen ceilings:
 //! those confirms default to cancel. The picker reads the hydrated
 //! `model.zone_catalog` (no DB read on the loop); the write is
-//! [`crate::db_task::persist_critical`]. CLI parity: `thegn zone assign`.
+//! `crate::db_task::persist_critical`. CLI parity: `thegn zone assign`.
 
 use crate::chrome::ZoneCatalog;
 use crate::menu::{MenuOverlay, ZONE_NONE_ARG};

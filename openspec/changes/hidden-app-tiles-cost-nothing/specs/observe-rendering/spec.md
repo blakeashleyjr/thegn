@@ -22,6 +22,12 @@ identity.
 - **THEN** the results remain buffered without waking the terminal loop
 - **AND** showing Observe drains the buffered results and resumes result wakes
 
+#### Scenario: Show resets a coalesced wake from before hide
+
+- **WHEN** a result has armed the coalesced wake and Observe is hidden before
+  the UI drains it
+- **THEN** showing Observe allows a newly completed result to wake the host
+
 #### Scenario: Hidden Observe pauses host feed admission
 
 - **WHEN** the stats ticker samples while Observe is hidden

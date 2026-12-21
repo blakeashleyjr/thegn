@@ -49,6 +49,30 @@ pty_run_to() {
   fi
 }
 
+# The welcome frame, matched with ESC bytes stripped so styling between words
+# does not hide it: the full-size header ("thegn · welcome") or the small-window
+# fallback ("thegn welcome tour"). Which one draws first depends on when the
+# PTY's size lands, so either counts.
+PTY_WELCOME_RE='thegn welcome tour|thegn(\[[0-9;]*m)* [^ ]{1,4} (\[[0-9;]*m)*welcome'
+
+pty_welcome_visible() {
+  LC_ALL=C tr -d '\033' <"$1" | grep -Eq "$PTY_WELCOME_RE"
+}
+
+# Run the first-run quit flow under a PTY. Keep the pipe open until the welcome
+# frame is visible, then dismiss it, request quit, and accept the default
+# confirmation. The caller's timeout bounds both a missing frame and a stuck
+# child, and script receives EOF only after the full sequence.
+pty_run_welcome_quit_to() {
+  local log="$1" cmd="$2"
+  local tracked_cmd="${cmd}; rc=\$?; printf '\\n__FIRST_RUN_CHILD_EXIT:%s\\n' \"\$rc\"; exit \"\$rc\""
+  if _pty_is_util_linux; then
+    { bash -c 'while ! LC_ALL=C tr -d "\033" <"$1" | grep -Eq "$2"; do sleep 0.1; done; printf "\033"; sleep 0.2; printf "\021"; sleep 0.2; printf "\r"' _ "$log" "$PTY_WELCOME_RE"; } | script -qfec "$tracked_cmd" "$log"
+  else
+    { bash -c 'while ! LC_ALL=C tr -d "\033" <"$1" | grep -Eq "$2"; do sleep 0.1; done; printf "\033"; sleep 0.2; printf "\021"; sleep 0.2; printf "\r"' _ "$log" "$PTY_WELCOME_RE"; } | script -qF "$log" /bin/sh -c "$tracked_cmd"
+  fi
+}
+
 # Run "$1" under a PTY, discarding the typescript.
 pty_run() {
   pty_run_to /dev/null "$1"

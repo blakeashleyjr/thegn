@@ -33,8 +33,7 @@ fn cache_dir() -> PathBuf {
     state_root().join("sandbox-home")
 }
 
-/// The pre-THE-2040 location under `thegn_dir()` (`$HOME`-relative). Read-only:
-/// a hit is promoted into [`cache_dir`].
+/// The pre-THE-2040 location under `thegn_dir()` (`$HOME`-relative).
 fn legacy_cache_dir() -> PathBuf {
     thegn_core::util::thegn_dir().join("sandbox-home")
 }
@@ -82,8 +81,9 @@ pub fn cache_home(id: &str, home: &str) {
 /// previously-poisoned value (interior whitespace) so a bad cache written by an
 /// older build self-heals to the bare default until the next provision re-probes.
 ///
-/// Falls back to the legacy `thegn_dir()` location; a valid legacy value is
-/// promoted into the shared state dir (best-effort) and returned.
+/// Falls back to the legacy `thegn_dir()` location. Lookups deliberately do not
+/// promote legacy values: doing so can race cache invalidation and restore a
+/// stale home after teardown.
 pub fn cached_home(id: &str) -> Option<String> {
     let read = |path: PathBuf| {
         std::fs::read_to_string(path)
@@ -94,9 +94,7 @@ pub fn cached_home(id: &str) -> Option<String> {
     if let Some(home) = read(cache_file(id)) {
         return Some(home);
     }
-    let home = read(legacy_cache_dir().join(id))?;
-    cache_home(id, &home);
-    Some(home)
+    read(legacy_cache_dir().join(id))
 }
 
 /// The default workspace dir under a sandbox `$HOME` (the repo clone root).
@@ -111,12 +109,15 @@ pub fn default_workdir(home: &str) -> String {
 /// — the machine0 bare `sh` at `/home/nix`. No-op for `clean-shell` (the bare
 /// escape hatch) or a non-provider placement.
 ///
-/// Before the home is cached locally (e.g. this host never ran the provision),
-/// the `cd` targets the REMOTE `$HOME/workspace` — `$HOME` is expanded by the
+/// An explicit `[env.<name>.provider] workdir` (`explicit_workdir`, non-empty)
+/// always wins, matching where provisioning cloned the repo. Otherwise, before
+/// the home is cached locally (e.g. this host never ran the provision), the
+/// `cd` targets the REMOTE `$HOME/workspace` — `$HOME` is expanded by the
 /// provider's shell, not here — falling back to the bare `/workspace`.
 pub fn with_workdir_cd(
     choice: &str,
     placement: Option<&thegn_core::placement::Placement>,
+    explicit_workdir: &str,
     cmd: String,
 ) -> String {
     if choice == "clean-shell" {
@@ -125,6 +126,11 @@ pub fn with_workdir_cd(
     let Some(thegn_core::placement::Placement::Provider(p)) = placement else {
         return cmd;
     };
+    let explicit = explicit_workdir.trim();
+    if !explicit.is_empty() {
+        let wd = thegn_core::util::sh_quote(explicit);
+        return format!("cd {wd} 2>/dev/null; {cmd}");
+    }
     let Some(home) = cached_home(&p.id) else {
         return format!("cd \"$HOME/workspace\" 2>/dev/null || cd /workspace 2>/dev/null; {cmd}");
     };
@@ -184,12 +190,36 @@ pub fn is_provisioned_locally_read_only(id: &str) -> bool {
 /// Drop the local provisioned marker (sandbox destroyed/recycled) so a recreated
 /// bare VM under the same id isn't treated as provisioned.
 /// Removes both the shared-state marker and any legacy `thegn_dir()` one, so a
-/// stale legacy marker can't be re-promoted.
+/// stale legacy marker can't be re-promoted. The cached sandbox `$HOME` (new
+/// and legacy) goes too: a sandbox recreated under the same id may boot a
+/// different image (ubuntu → nixos), so the old home would point every workdir
+/// lookup at a non-existent dir until the next provision re-probed.
 pub fn clear_provisioned(id: &str) {
     // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
     let _ = thegn_core::fsperm::open_private_dir(&provisioned_dir())
         .and_then(|dir| dir.remove_file(id));
     let _ = std::fs::remove_file(legacy_provisioned_dir().join(id)); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
+    // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
+    let _ = thegn_core::fsperm::open_private_dir(&cache_dir()).and_then(|dir| dir.remove_file(id));
+    let _ = open_legacy_cache_dir().and_then(|dir| dir.remove_file(id)); // best-effort: cleanup: no-follow pinned legacy cache dir
+}
+
+/// Pin the legacy cache dir no-follow. A pre-THE-2040 dir was created with
+/// default permissions, which `open_private_dir` refuses; tighten a real
+/// directory (never a symlink) to owner-only first so its stale home can
+/// still be invalidated.
+fn open_legacy_cache_dir() -> std::io::Result<thegn_core::fsperm::PrivateDir> {
+    let dir = legacy_cache_dir();
+    match thegn_core::fsperm::open_private_dir(&dir) {
+        Err(error)
+            if error.kind() == std::io::ErrorKind::PermissionDenied
+                && std::fs::symlink_metadata(&dir).is_ok_and(|meta| meta.is_dir()) =>
+        {
+            thegn_core::fsperm::restrict_dir_to_owner(&dir)?;
+            thegn_core::fsperm::open_private_dir(&dir)
+        }
+        other => other,
+    }
 }
 
 /// The sandbox login's real `$HOME` (absolute), via one cheap exec. Falls back to
@@ -292,11 +322,10 @@ pub fn resolve(pc: &EnvProviderConfig, id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        EnvProviderConfig, cache_home, cached_home, clear_provisioned, default_workdir,
+        EnvProviderConfig, cache_file, cache_home, cached_home, clear_provisioned, default_workdir,
         extract_home, is_provisioned_locally, is_provisioned_locally_read_only, is_valid_home,
-        legacy_cache_dir,
-        legacy_provisioned_dir, mark_provisioned, probe_and_resolve_with, provisioned_dir, resolve,
-        with_workdir_cd,
+        legacy_cache_dir, legacy_provisioned_dir, mark_provisioned, probe_and_resolve_with,
+        provisioned_dir, resolve, with_workdir_cd,
     };
 
     // These tests mutate process-global env (HOME / THEGN_DIR / XDG_STATE_HOME)
@@ -305,6 +334,7 @@ mod tests {
 
     fn pc(provider: &str, workdir: &str) -> EnvProviderConfig {
         EnvProviderConfig {
+            api_version: None,
             provider: provider.into(),
             workdir: workdir.into(),
             ..Default::default()
@@ -333,6 +363,48 @@ mod tests {
     fn explicit_workdir_wins_over_cache() {
         // No cache lookup at all when the env pins a workdir.
         assert_eq!(resolve(&pc("machine0", "/srv/code"), "id-1"), "/srv/code");
+    }
+
+    #[test]
+    fn legacy_home_lookup_does_not_restore_cache_after_invalidation() {
+        let _state = crate::testenv::IsolatedState::new();
+        let id = "tg-legacy-home";
+        std::fs::create_dir_all(legacy_cache_dir()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(legacy_cache_dir(), std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+        }
+        std::fs::write(legacy_cache_dir().join(id), "/home/ubuntu").unwrap();
+
+        assert_eq!(cached_home(id).as_deref(), Some("/home/ubuntu"));
+        assert!(!cache_file(id).exists(), "legacy lookup must not promote");
+        clear_provisioned(id);
+        assert_eq!(cached_home(id), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn legacy_home_invalidation_does_not_follow_cache_directory_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let _state = crate::testenv::IsolatedState::new();
+        let outside = tempfile::tempdir().unwrap();
+        let outside_file = outside.path().join("tg-legacy-symlink");
+        std::fs::write(&outside_file, "/home/ubuntu").unwrap();
+        let legacy = legacy_cache_dir();
+        std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        if legacy.exists() {
+            std::fs::remove_dir_all(&legacy).unwrap();
+        }
+        symlink(outside.path(), &legacy).unwrap();
+
+        clear_provisioned("tg-legacy-symlink");
+        assert!(
+            outside_file.exists(),
+            "unlink must stay anchored to cache dir"
+        );
     }
 
     #[test]
@@ -375,19 +447,19 @@ mod tests {
         // Cached home ⇒ cd into <home>/workspace first.
         cache_home("tg-x-abc", "/home/nix");
         assert_eq!(
-            with_workdir_cd("shell", Some(&provider), "run".into()),
+            with_workdir_cd("shell", Some(&provider), "", "run".into()),
             "cd /home/nix/workspace 2>/dev/null; run"
         );
         // clean-shell escape hatch, a local placement, and no placement ⇒ unchanged.
         assert_eq!(
-            with_workdir_cd("clean-shell", Some(&provider), "run".into()),
+            with_workdir_cd("clean-shell", Some(&provider), "", "run".into()),
             "run"
         );
         assert_eq!(
-            with_workdir_cd("shell", Some(&Placement::Local), "run".into()),
+            with_workdir_cd("shell", Some(&Placement::Local), "", "run".into()),
             "run"
         );
-        assert_eq!(with_workdir_cd("shell", None, "run".into()), "run");
+        assert_eq!(with_workdir_cd("shell", None, "", "run".into()), "run");
     }
 
     #[test]
@@ -396,12 +468,41 @@ mod tests {
         let provider = provider_placement("tg-never-cached");
         // `$HOME` stays literal: the provider's remote shell expands it.
         assert_eq!(
-            with_workdir_cd("shell", Some(&provider), "run".into()),
+            with_workdir_cd("shell", Some(&provider), "", "run".into()),
             "cd \"$HOME/workspace\" 2>/dev/null || cd /workspace 2>/dev/null; run"
         );
         // clean-shell is still untouched.
         assert_eq!(
-            with_workdir_cd("clean-shell", Some(&provider), "run".into()),
+            with_workdir_cd("clean-shell", Some(&provider), "", "run".into()),
+            "run"
+        );
+    }
+
+    #[test]
+    fn with_workdir_cd_explicit_workdir_wins_over_cached_home() {
+        let _state = crate::testenv::IsolatedState::new();
+        let id = "tg-explicit-wd";
+        let provider = provider_placement(id);
+        // Cold: the explicit workdir beats the `$HOME/workspace` fallback.
+        assert_eq!(
+            with_workdir_cd("shell", Some(&provider), "/srv/code", "run".into()),
+            "cd /srv/code 2>/dev/null; run"
+        );
+        // Warm: it also beats the cached-home default, and agrees with `resolve`
+        // (where provisioning cloned and the persisted location points).
+        cache_home(id, "/home/nix");
+        assert_eq!(
+            with_workdir_cd("shell", Some(&provider), " /srv/code ", "run".into()),
+            "cd /srv/code 2>/dev/null; run"
+        );
+        assert_eq!(resolve(&pc("machine0", "/srv/code"), id), "/srv/code");
+        // A path needing quoting is shell-quoted; clean-shell stays untouched.
+        assert_eq!(
+            with_workdir_cd("shell", Some(&provider), "/srv/my code", "run".into()),
+            "cd '/srv/my code' 2>/dev/null; run"
+        );
+        assert_eq!(
+            with_workdir_cd("clean-shell", Some(&provider), "/srv/code", "run".into()),
             "run"
         );
     }
@@ -444,7 +545,7 @@ mod tests {
         assert_eq!(cached_home(id).as_deref(), Some("/home/sprite"));
         assert_eq!(resolve(&pc("sprites", ""), id), "/home/sprite/workspace");
         assert_eq!(
-            with_workdir_cd("shell", Some(&provider_placement(id)), "run".into()),
+            with_workdir_cd("shell", Some(&provider_placement(id)), "", "run".into()),
             "cd /home/sprite/workspace 2>/dev/null; run"
         );
     }
@@ -472,10 +573,9 @@ mod tests {
             "legacy marker promoted"
         );
         assert_eq!(cached_home(id).as_deref(), Some("/home/nix"));
-        assert_eq!(
-            std::fs::read_to_string(super::cache_file(id)).unwrap(),
-            "/home/nix",
-            "legacy home promoted"
+        assert!(
+            !super::cache_file(id).exists(),
+            "legacy home lookup does not promote"
         );
         // A poisoned legacy home is neither returned nor promoted.
         let bad = "thegn-tg-legacy-poisoned";
@@ -495,6 +595,28 @@ mod tests {
         assert!(!provisioned_dir().join(id).exists());
         assert!(!legacy_provisioned_dir().join(id).exists());
         assert!(!is_provisioned_locally(id), "no legacy re-promotion");
+    }
+
+    #[test]
+    fn clear_provisioned_forgets_cached_home_new_and_legacy() {
+        let _state = crate::testenv::IsolatedState::new();
+        let id = "thegn-tg-recycled";
+        // Provisioned once on an ubuntu image (home cached in both locations).
+        mark_provisioned(id);
+        cache_home(id, "/home/ubuntu");
+        std::fs::create_dir_all(legacy_cache_dir()).unwrap();
+        std::fs::write(legacy_cache_dir().join(id), "/home/ubuntu\n").unwrap();
+        clear_provisioned(id);
+        assert!(!super::cache_file(id).exists(), "shared-state home removed");
+        assert!(!legacy_cache_dir().join(id).exists(), "legacy home removed");
+        // A sandbox recreated under the same id (maybe a different image) must
+        // not resolve against the stale `/home/ubuntu`.
+        assert_eq!(cached_home(id), None);
+        assert_eq!(resolve(&pc("machine0", ""), id), "/workspace");
+        assert_eq!(
+            with_workdir_cd("shell", Some(&provider_placement(id)), "", "run".into()),
+            "cd \"$HOME/workspace\" 2>/dev/null || cd /workspace 2>/dev/null; run"
+        );
     }
 
     #[test]

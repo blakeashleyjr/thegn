@@ -2,7 +2,7 @@
 //! drag-to-rearrange. Both resolve a pointer plus the laid-out pane rects to an
 //! *intent*, with no I/O and no tree mutation, so they are exhaustively unit
 //! tested here; the run loop applies the resolved intent through the same
-//! [`crate::center`] mutations the keyboard uses (so every mouse op has a
+//! `crate::center` mutations the keyboard uses (so every mouse op has a
 //! keyboard equivalent). Chrome owns the pane *frame* cells; a pointer inside a
 //! pane's content rect is never a gesture here (it forwards to the pane app).
 
@@ -167,9 +167,13 @@ pub fn resolve_drop(
     if tid == dragged {
         return DropTarget::None;
     }
-    // Position within the target frame rect, as fractions in 0..1.
-    let rel_x = (mx - f.x) as f32 / f.cols.max(1) as f32;
-    let rel_y = (my - f.y) as f32 / f.rows.max(1) as f32;
+    // Position of the pointer *cell's center* within the target frame rect,
+    // as fractions in 0..1. Measuring the cell's left/top edge instead made the
+    // bands lopsided: the first cell sat at distance 0 from its edge but the
+    // last cell at 1/n from the far edge, so a 4-row pane's bottom border row
+    // (rel 0.75) never reached the Bottom band while its top row always hit Top.
+    let rel_x = ((mx - f.x) as f32 + 0.5) / f.cols.max(1) as f32;
+    let rel_y = ((my - f.y) as f32 + 0.5) / f.rows.max(1) as f32;
     // Distance to each edge; the nearest edge wins if it's inside the band.
     let edges = [
         (rel_x, Side::Left),
@@ -182,7 +186,7 @@ pub fn resolve_drop(
         .fold((f32::MAX, Side::Left), |(md, ms), (d, s)| {
             if d < md { (d, s) } else { (md, ms) }
         });
-    if min_d < EDGE_BAND {
+    if min_d <= EDGE_BAND {
         DropTarget::Anchor(tid, side)
     } else {
         DropTarget::Swap(tid)
@@ -369,6 +373,83 @@ mod tests {
             resolve_drop(&frames, 1, 52, 20),
             DropTarget::Anchor(2, Side::Left)
         );
+    }
+
+    // Pane 1 (dragged) on top, a short 4-row pane 2 below it.
+    fn over_short_pane() -> Vec<(PaneId, Rect, Rect)> {
+        let r = |y, rows| Rect {
+            x: 0,
+            y,
+            cols: 40,
+            rows,
+        };
+        vec![(1, r(0, 10), r(1, 8)), (2, r(10, 4), r(11, 2))]
+    }
+
+    #[test]
+    fn short_pane_bottom_row_anchors_below_like_top_row_anchors_above() {
+        let frames = over_short_pane();
+        // Top border row of the 4-row pane re-anchors above…
+        assert_eq!(
+            resolve_drop(&frames, 1, 20, 10),
+            DropTarget::Anchor(2, Side::Top)
+        );
+        // …and its bottom border row must mirror that, not fall to a swap.
+        assert_eq!(
+            resolve_drop(&frames, 1, 20, 13),
+            DropTarget::Anchor(2, Side::Bottom)
+        );
+    }
+
+    #[test]
+    fn two_row_target_keeps_both_horizontal_edges_targetable() {
+        let r = |y, rows| Rect {
+            x: 0,
+            y,
+            cols: 40,
+            rows,
+        };
+        let frames = vec![(1, r(0, 10), r(1, 8)), (2, r(10, 2), r(11, 0))];
+        assert_eq!(
+            resolve_drop(&frames, 1, 20, 10),
+            DropTarget::Anchor(2, Side::Top)
+        );
+        assert_eq!(
+            resolve_drop(&frames, 1, 20, 11),
+            DropTarget::Anchor(2, Side::Bottom)
+        );
+    }
+
+    #[test]
+    fn two_column_target_keeps_both_vertical_edges_targetable() {
+        let r = |x, cols| Rect {
+            x,
+            y: 0,
+            cols,
+            rows: 40,
+        };
+        let frames = vec![(1, r(0, 50), r(1, 48)), (2, r(50, 2), r(51, 0))];
+        assert_eq!(
+            resolve_drop(&frames, 1, 50, 20),
+            DropTarget::Anchor(2, Side::Left)
+        );
+        assert_eq!(
+            resolve_drop(&frames, 1, 51, 20),
+            DropTarget::Anchor(2, Side::Right)
+        );
+    }
+
+    #[test]
+    fn edge_bands_are_symmetric() {
+        let frames = side_by_side();
+        // Pane 2's frame spans columns 50..100: count cells per side band
+        // along its middle row.
+        let count = |side| {
+            (50..100)
+                .filter(|&x| resolve_drop(&frames, 1, x, 20) == DropTarget::Anchor(2, side))
+                .count()
+        };
+        assert_eq!(count(Side::Left), count(Side::Right));
     }
 
     #[test]

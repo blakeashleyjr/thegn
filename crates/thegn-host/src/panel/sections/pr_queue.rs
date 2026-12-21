@@ -58,14 +58,21 @@ pub(super) fn content(ctx: &SectionCtx) -> Vec<PanelRow> {
         if r.worktree.as_deref().is_none_or(str::is_empty) {
             left.push(seg(g(), " (no worktree)"));
         }
+        if let Some(code) = r.headless_hold_code() {
+            left.push(seg(hue(Hue::Amber), format!("  [{}]", code.as_str())));
+        }
         // The blocker detail is what the reader came for; a row that was never
         // refreshed but *was* refused still owes them the reason, so fall back
         // to the durable typed refusal rather than showing an empty row.
         let detail = r
-            .detail
-            .as_deref()
-            .filter(|s| !s.is_empty())
+            .headless_hold_reason()
             .map(str::to_owned)
+            .or_else(|| {
+                r.detail
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
             .or_else(|| r.admission_refusal.as_ref().map(ToString::to_string));
         if let Some(detail) = detail.as_deref() {
             let head = detail.lines().next().unwrap_or(detail);
@@ -108,21 +115,28 @@ pub(super) fn content(ctx: &SectionCtx) -> Vec<PanelRow> {
                 | thegn_core::issue::AgentDispatchStatus::Failed => Hue::Red,
                 _ => Hue::Green,
             };
-            let left = vec![
+            let mut left = vec![
                 seg(g(), "   "),
                 seg(hue(task_hue), crate::caps::active_glyphs().diamond_hollow),
                 seg(d(), format!(" #{} / {} ", task.pr_number, task.thread_id)),
                 seg(g2(), display_cell(&location)),
                 seg(g(), format!("  role {}", display_cell(role))),
             ];
-            let right = vec![seg(
-                g2(),
-                format!(
-                    "{} · rev {}",
-                    display_cell(task.status.as_str()),
-                    task.source_revision
-                ),
-            )];
+            let state = task
+                .hold_detail
+                .as_deref()
+                .and_then(|detail| {
+                    thegn_core::agent_task::HeadlessCapabilityCode::from_hold_detail(detail)
+                        .map(|code| format!("held ({})", code.as_str()))
+                })
+                .unwrap_or_else(|| display_cell(task.status.as_str()));
+            let right = vec![seg(g2(), format!("{state} · rev {}", task.source_revision))];
+            if let Some(detail) = task.hold_detail.as_deref() {
+                left.push(seg(
+                    hue(Hue::Amber),
+                    display_cell(detail.lines().next().unwrap_or(detail)),
+                ));
+            }
             out.push(
                 PanelRow::plain(Line::split(left, right))
                     .with_hit(PanelHit::Row(Section::PrQueue, display_index)),
@@ -146,4 +160,75 @@ fn prq_hint_row() -> PanelRow {
         ("o", "browser"),
         ("h", "handle"),
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normal_sidebar_shows_hold_label_before_its_detail() {
+        let held = thegn_core::db::PrQueueRow {
+            key: "repo#7".into(),
+            repo_root: "/repo".into(),
+            number: 7,
+            worktree: Some("/repo/wt".into()),
+            branch: "feature".into(),
+            base_branch: "main".into(),
+            forge: "github".into(),
+            pr_url: None,
+            forge_host: None,
+            project: None,
+            checkout_gen: 0,
+            status: "blocked_ci".into(),
+            blocker: Some("ci".into()),
+            detail: Some("unsupported on this headless platform; agent dispatch refused".into()),
+            agent_attempts: 0,
+            ci_rerun_head: None,
+            last_head_oid: Some("head-7".into()),
+            admission_refusal: Some(
+                thegn_core::pr_queue::AgentAdmissionRefusal::UnsupportedHeadlessPlatform {
+                    kind: thegn_core::agent_task::TaskKind::PrCiFailure,
+                },
+            ),
+            admission_refusal_head: Some("head-7".into()),
+            queued_at: 0,
+            updated_at: 0,
+        };
+        let model = crate::chrome::FrameModel {
+            panel: crate::panel::PanelData {
+                pr_queue: vec![held],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let ui = crate::panel::PanelUi {
+            open: Section::PrQueue,
+            width: crate::layout::PanelWidth::Normal,
+            ..Default::default()
+        };
+        let rows = content(&SectionCtx {
+            model: &model,
+            ui: &ui,
+            pipeline_lane: None,
+            cols: 80,
+            rows: 24,
+        });
+        let text = rows
+            .iter()
+            .find_map(|row| match &row.line {
+                Line::Split { l, r } | Line::SplitMinLeft { l, r, .. } => Some(format!(
+                    "{} {}",
+                    l.iter().map(|part| part.text.as_str()).collect::<String>(),
+                    r.iter().map(|part| part.text.as_str()).collect::<String>()
+                )),
+                _ => None,
+            })
+            .unwrap();
+
+        let label = text.find("unsupported_headless_platform").unwrap();
+        let detail = text.find("unsupported on this headless platform").unwrap();
+        assert!(label < detail, "{text}");
+        assert!(text.contains("blocked_ci"), "{text}");
+    }
 }

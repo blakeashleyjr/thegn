@@ -19,10 +19,10 @@ use crate::diagnostics;
 use crate::theme;
 use std::cell::RefCell;
 use std::fmt::Write as _;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use tracing::{Event, Level, Subscriber};
 use tracing_subscriber::EnvFilter;
@@ -33,6 +33,7 @@ use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::util::SubscriberInitExt;
 
 static READY: AtomicBool = AtomicBool::new(false);
+static NEXT_FILE_SINK_MARKER: AtomicU64 = AtomicU64::new(1);
 
 /// Whether [`install`] has installed the subscriber. `msg` consults this so its
 /// functions fall back to direct stderr before logging is up.
@@ -123,23 +124,21 @@ pub fn over_cap(size_bytes: u64, cap_mb: u64) -> bool {
 /// if it exceeds `cap_mb` MiB. Best-effort and one-generation — used to bound
 /// the otherwise-uncapped `thegn-stderr.log` and `audit.log` across restarts.
 pub fn rotate_if_over(path: &Path, cap_mb: u64) {
-    if let Ok(meta) = std::fs::metadata(path)
-        && over_cap(meta.len(), cap_mb)
-    {
-        let mut rotated = path.as_os_str().to_os_string();
-        rotated.push(".1");
-        let _ = std::fs::rename(path, PathBuf::from(rotated)); // best-effort: rotation is advisory: a failed rotate just keeps appending
+    if cap_mb == 0 {
+        return;
     }
+    let cap_bytes = cap_mb.saturating_mul(1024 * 1024);
+    let _ = crate::fsperm::rotate_log_if_over(path, cap_bytes); // advisory: failures keep appending
 }
 
 pub fn audit(event: &str) {
     let dir = crate::util::thegn_dir();
-    let audit_log = dir.join("audit.log");
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&audit_log)
-    {
+    audit_to_dir(&dir, event);
+}
+
+fn audit_to_dir(dir: &Path, event: &str) {
+    let _ = std::fs::create_dir_all(dir);
+    if let Ok(mut file) = crate::fsperm::open_log_append(&dir.join("audit.log")) {
         use std::io::Write;
         let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
         let event = crate::log_redact::redact_text(event);
@@ -200,7 +199,10 @@ impl Role {
 /// records must be filtered by their real target in both the configured sink
 /// and the always-on ring. These directives are appended last even when
 /// `THEGN_LOG` is set, so a user filter cannot re-enable the noise.
-const NOISY_LOG_DIRECTIVE: &str = "log=error,tokei=error,ignore=error,globset=error";
+const NOISY_LOG_DIRECTIVE: &str = concat!(
+    "log=error,tokei=error,ignore=error,globset=error,",
+    "tungstenite=off,tokio_tungstenite=off"
+);
 
 fn noisy_log_target(target: &str) -> bool {
     ["tokei", "ignore", "globset"].iter().any(|prefix| {
@@ -714,7 +716,11 @@ where
         let mut fields = String::new();
         ctx.field_format()
             .format_fields(Writer::new(&mut fields), event)?;
+        // Redact first, then neutralise line breaks: one event must stay one
+        // physical line, or an embedded `\n` could forge a whole Brand-shaped
+        // row (level, target, `wt=`) that `parse_log` would trust.
         let fields = crate::log_redact::redact_text(&fields);
+        let fields = escape_line_breaks(&fields);
         if self.ansi {
             write!(writer, "{}", ansi_field_names(&fields))?;
         } else {
@@ -722,6 +728,23 @@ where
         }
         writeln!(writer)
     }
+}
+
+/// Escape `\n` / `\r` as the two-character sequences `\\n` / `\\r` so a
+/// rendered event can never span more than one physical log line.
+fn escape_line_breaks(s: &str) -> std::borrow::Cow<'_, str> {
+    if !s.contains(['\n', '\r']) {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len() + 8);
+    for c in s.chars() {
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            c => out.push(c),
+        }
+    }
+    std::borrow::Cow::Owned(out)
 }
 
 /// Reapply the default field formatter's ANSI name/equal styling after the
@@ -831,6 +854,10 @@ struct FileSink(Arc<Mutex<Rotating>>);
 
 struct Rotating {
     path: PathBuf,
+    name: String,
+    dir: crate::fsperm::PrivateDir,
+    _writer_marker: Option<File>,
+    writer_marker_name: Option<String>,
     cap_bytes: u64,
     max_files: usize,
     file: File,
@@ -887,13 +914,61 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for BridgeFileSink {
 impl FileSink {
     fn open(cfg: &LogConfig, name: &str) -> io::Result<FileSink> {
         let dir = cfg.dir_path();
-        std::fs::create_dir_all(&dir)?;
+        if cfg.dir.trim().is_empty() {
+            crate::fsperm::ensure_private_dir(&dir)?;
+        } else {
+            std::fs::create_dir_all(&dir)?;
+        }
+        let dir_handle = if cfg.dir.trim().is_empty() {
+            crate::fsperm::open_private_dir(&dir)?
+        } else {
+            crate::fsperm::open_log_dir(&dir)?
+        };
         let path = dir.join(name);
-        let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        let file = dir_handle.open_or_create_regular_nofollow_append(name)?;
         let size = file.metadata().map(|m| m.len()).unwrap_or(0);
+        let marker_id = NEXT_FILE_SINK_MARKER.fetch_add(1, Ordering::Relaxed);
+        let marker_name = format!("{name}.writer-start.{}.{}", std::process::id(), marker_id);
+        let writer_marker = match dir_handle.open_or_create_regular_nofollow_append(&marker_name) {
+            Ok(mut marker) => match marker.try_lock() {
+                Ok(()) => {
+                    if let Err(error) = marker
+                        .set_len(0)
+                        .and_then(|()| writeln!(marker, "{}", std::process::id()))
+                    {
+                        eprintln!(
+                            "thegn could not record the writer start for {}: {error}",
+                            path.display()
+                        );
+                        None
+                    } else {
+                        Some(marker)
+                    }
+                }
+                Err(error) => {
+                    eprintln!(
+                        "thegn could not lock the writer-start marker for {}: {error}",
+                        path.display()
+                    );
+                    None
+                }
+            },
+            Err(error) => {
+                eprintln!(
+                    "thegn could not record the writer start for {}: {error}",
+                    path.display()
+                );
+                None
+            }
+        };
+        let writer_marker_name = writer_marker.as_ref().map(|_| marker_name);
         Ok(FileSink(Arc::new(Mutex::new(Rotating {
             path,
-            cap_bytes: cfg.rotation_size_mb.max(1) * 1024 * 1024,
+            name: name.to_owned(),
+            dir: dir_handle,
+            _writer_marker: writer_marker,
+            writer_marker_name,
+            cap_bytes: cfg.rotation_size_mb.max(1).saturating_mul(1024 * 1024),
             max_files: cfg.max_files.max(1),
             file,
             size,
@@ -901,8 +976,26 @@ impl FileSink {
     }
 }
 
+impl Drop for Rotating {
+    fn drop(&mut self) {
+        drop(self._writer_marker.take());
+        if let Some(name) = self.writer_marker_name.take()
+            && let Err(error) = self.dir.remove_file(&name)
+        {
+            eprintln!("thegn could not remove its writer-start marker {name}: {error}");
+        }
+    }
+}
+
 impl Rotating {
     fn rotate(&mut self) -> io::Result<()> {
+        self.rotate_with(|dir, name| dir.open_or_create_regular_nofollow_append(name))
+    }
+
+    fn rotate_with(
+        &mut self,
+        reopen: impl FnOnce(&crate::fsperm::PrivateDir, &str) -> io::Result<File>,
+    ) -> io::Result<()> {
         // Shift .log.(n-1) → .log.n, dropping the oldest, then .log → .log.1.
         for n in (1..self.max_files).rev() {
             let from = self.numbered(n);
@@ -911,13 +1004,32 @@ impl Rotating {
                 let _ = std::fs::rename(&from, &to); // best-effort: rotation is advisory: a failed rotate just keeps appending
             }
         }
-        let _ = std::fs::rename(&self.path, self.numbered(1)); // best-effort: rotation is advisory: a failed rotate just keeps appending
-        self.file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)?;
-        self.size = 0;
+        if let Err(error) = std::fs::rename(&self.path, self.numbered(1)) {
+            eprintln!(
+                "thegn log rotation could not rename {}: {error}; continuing to append to the active log",
+                self.path.display()
+            );
+            return Ok(());
+        }
+        match reopen(&self.dir, &self.name) {
+            Ok(file) => {
+                self.file = file;
+                self.size = 0;
+            }
+            Err(error) => {
+                eprintln!(
+                    "thegn log rotation moved {} but could not open a replacement: {error}; continuing to append to the rotated log until the active path is available",
+                    self.path.display()
+                );
+            }
+        }
         Ok(())
+    }
+
+    fn append(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let written = self.file.write(buf)?;
+        self.size += written as u64;
+        Ok(written)
     }
 
     fn numbered(&self, n: usize) -> PathBuf {
@@ -930,12 +1042,39 @@ impl Rotating {
 impl Write for FileSink {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let mut g = self.0.lock().map_err(|_| io::Error::other("log lock"))?;
-        if g.size + buf.len() as u64 > g.cap_bytes {
+        let lock_name = format!("{}.lock", g.name);
+        let lock_file = g.dir.open_or_create_regular_nofollow(&lock_name)?;
+        loop {
+            match lock_file.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                Err(std::fs::TryLockError::Error(error)) => return Err(error),
+            }
+        }
+        // Another process may have rotated since this sink last wrote. Reopen
+        // the current active path under the shared lock before measuring or
+        // appending, so no writer remains attached to a rotated inode.
+        match g.dir.open_or_create_regular_nofollow_append(&g.name) {
+            Ok(file) => {
+                g.size = file.metadata().map(|m| m.len()).unwrap_or(g.size);
+                g.file = file;
+            }
+            Err(error) => {
+                eprintln!(
+                    "thegn log sink {} is not a usable regular file: {error}; retaining the existing writer",
+                    g.path.display()
+                );
+            }
+        }
+        // Never rotate an empty active file: a single oversized write would
+        // otherwise shift real history down a slot (or, with `max_files = 1`,
+        // overwrite `.1`) with an empty generation.
+        if g.size > 0 && g.size + buf.len() as u64 > g.cap_bytes {
             g.rotate()?;
         }
-        let n = g.file.write(buf)?;
-        g.size += n as u64;
-        Ok(n)
+        g.append(buf)
     }
     fn flush(&mut self) -> io::Result<()> {
         self.0
@@ -991,6 +1130,60 @@ mod tests {
     }
 
     #[test]
+    fn oversized_write_into_empty_file_does_not_rotate() {
+        // THE-3391: one event larger than the cap must not rename the empty
+        // active file over `.1` (with `max_files = 1` that destroys history).
+        let dir = tmp("rot-empty");
+        let cfg = LogConfig {
+            file: true,
+            dir: dir.to_string_lossy().into_owned(),
+            rotation_size_mb: 1,
+            max_files: 1,
+            ..LogConfig::default()
+        };
+        std::fs::write(dir.join("t.log.1"), b"older history\n").unwrap();
+        let mut sink = FileSink::open(&cfg, "t.log").unwrap();
+        sink.0.lock().unwrap().cap_bytes = 16;
+        sink.write_all(b"an event much larger than the sixteen byte cap\n")
+            .unwrap();
+        sink.flush().unwrap();
+        assert_eq!(
+            std::fs::read(dir.join("t.log.1")).unwrap(),
+            b"older history\n"
+        );
+        assert!(
+            std::fs::read_to_string(dir.join("t.log"))
+                .unwrap()
+                .starts_with("an event much larger")
+        );
+        // The next write finds a non-empty, over-cap file and rotates normally.
+        sink.write_all(b"next\n").unwrap();
+        assert!(
+            std::fs::read_to_string(dir.join("t.log.1"))
+                .unwrap()
+                .starts_with("an event much larger")
+        );
+        assert_eq!(std::fs::read(dir.join("t.log")).unwrap(), b"next\n");
+        let _ = std::fs::remove_dir_all(&dir); // best-effort: test cleanup: scratch removal must never fail the test
+    }
+
+    #[test]
+    fn huge_rotation_size_saturates_instead_of_overflowing() {
+        // `rotation_size_mb` is a user u64; MiB → bytes must not overflow (a
+        // debug panic at startup, or a wrapped tiny cap that rotates on every
+        // write in release).
+        let dir = tmp("huge-cap");
+        let cfg = LogConfig {
+            dir: dir.to_string_lossy().into_owned(),
+            rotation_size_mb: u64::MAX / 1024,
+            ..LogConfig::default()
+        };
+        let sink = FileSink::open(&cfg, "thegn.log").unwrap();
+        assert_eq!(sink.0.lock().unwrap().cap_bytes, u64::MAX);
+        let _ = std::fs::remove_dir_all(&dir); // best-effort: test cleanup
+    }
+
+    #[test]
     fn bridge_trace_needs_an_absolute_path_and_a_level() {
         let absolute = tmp("bridge-target").join("bridge.trace");
         let absolute = absolute.to_string_lossy().into_owned();
@@ -1031,6 +1224,202 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn file_sink_creates_and_reopens_owner_only_while_preserving_records() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tmp("private-file-sink");
+        let cfg = LogConfig {
+            file: true,
+            dir: dir.to_string_lossy().into_owned(),
+            ..LogConfig::default()
+        };
+        let path = dir.join("active.log");
+        let mut fresh = FileSink::open(&cfg, "active.log").unwrap();
+        fresh.write_all(b"fresh record\n").unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        drop(fresh);
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let mut reopened = FileSink::open(&cfg, "active.log").unwrap();
+        reopened.write_all(b"reopened record\n").unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "fresh record\nreopened record\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_sink_rotation_keeps_both_generations_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tmp("private-rotation");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cfg = LogConfig {
+            file: true,
+            dir: dir.to_string_lossy().into_owned(),
+            max_files: 2,
+            ..LogConfig::default()
+        };
+        let mut sink = FileSink::open(&cfg, "active.log").unwrap();
+        sink.0.lock().unwrap().cap_bytes = 8;
+        sink.write_all(b"old record\n").unwrap();
+        sink.write_all(b"new record\n").unwrap();
+
+        for path in [dir.join("active.log"), dir.join("active.log.1")] {
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        assert_eq!(
+            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(
+            std::fs::read(dir.join("active.log.1")).unwrap(),
+            b"old record\n"
+        );
+        assert_eq!(
+            std::fs::read(dir.join("active.log")).unwrap(),
+            b"new record\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn audit_sink_creates_and_reopens_owner_only_without_losing_records() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tmp("private-audit");
+        audit_to_dir(&dir, "fresh audit record");
+        let path = dir.join("audit.log");
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        audit_to_dir(&dir, "reopened audit record");
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let records = std::fs::read_to_string(&path).unwrap();
+        assert!(records.contains("fresh audit record"), "{records}");
+        assert!(records.contains("reopened audit record"), "{records}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn audit_append_preserves_shared_parent_and_accepts_write_only_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tmp("audit-shared-write-only");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = dir.join("audit.log");
+        std::fs::write(&path, b"prior audit record\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o200)).unwrap();
+
+        audit_to_dir(&dir, "new audit record");
+
+        assert_eq!(
+            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 2);
+        let records = std::fs::read_to_string(&path).unwrap();
+        assert!(records.contains("prior audit record"), "{records}");
+        assert!(records.contains("new audit record"), "{records}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn startup_rotation_secures_loose_audit_generation_and_replacement() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tmp("private-audit-rotation");
+        let active = dir.join("audit.log");
+        let history = vec![b'a'; 2 * 1024 * 1024];
+        std::fs::write(&active, &history).unwrap();
+        std::fs::set_permissions(&active, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        rotate_if_over(&active, 1);
+        audit_to_dir(&dir, "replacement audit event");
+
+        for path in [active, dir.join("audit.log.1")] {
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        assert_eq!(std::fs::read(dir.join("audit.log.1")).unwrap(), history);
+        assert!(
+            std::fs::read_to_string(dir.join("audit.log"))
+                .unwrap()
+                .contains("replacement audit event")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn startup_rotation_handles_write_only_and_read_only_logs() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tmp("startup-rotation-access-modes");
+        for (name, mode) in [("write-only.log", 0o200), ("read-only.log", 0o400)] {
+            let path = dir.join(name);
+            let history = vec![name.as_bytes()[0]; 2 * 1024 * 1024];
+            std::fs::write(&path, &history).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            rotate_if_over(&path, 1);
+            assert_eq!(
+                std::fs::read(path.with_file_name(format!("{name}.1"))).unwrap(),
+                history
+            );
+            assert!(!path.exists());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn startup_rotation_preserves_replacement_and_prior_generation() {
+        let dir = tmp("startup-rotation-replaced-source");
+        let active = dir.join("active.log");
+        let history = dir.join("active.log.1");
+        std::fs::write(&active, vec![b'x'; 2 * 1024 * 1024]).unwrap();
+        std::fs::write(&history, b"prior generation\n").unwrap();
+
+        let rotated = crate::fsperm::rotate_log_if_over_with_hook(&active, 1024 * 1024, || {
+            std::fs::remove_file(&active).unwrap();
+            std::fs::write(&active, b"replacement entry\n").unwrap();
+        })
+        .unwrap();
+
+        assert!(!rotated);
+        assert_eq!(std::fs::read(&active).unwrap(), b"replacement entry\n");
+        assert_eq!(std::fs::read(&history).unwrap(), b"prior generation\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn file_sink_writes_and_rotates() {
         let dir = tmp("rot");
@@ -1054,6 +1443,131 @@ mod tests {
         // Never keep more than max_files rotations.
         assert!(!dir.join("t.log.4").exists());
         let _ = std::fs::remove_dir_all(&dir); // best-effort: test cleanup: scratch removal must never fail the test
+    }
+
+    #[test]
+    fn file_sink_serializes_two_writers_across_rotation() {
+        let dir = tmp("rot-two-writers");
+        let cfg = LogConfig {
+            file: true,
+            dir: dir.to_string_lossy().into_owned(),
+            rotation_size_mb: 1,
+            max_files: 3,
+            ..LogConfig::default()
+        };
+        let mut first = FileSink::open(&cfg, "shared.log").unwrap();
+        let mut second = FileSink::open(&cfg, "shared.log").unwrap();
+        first.0.lock().unwrap().cap_bytes = 32;
+        second.0.lock().unwrap().cap_bytes = 32;
+
+        first
+            .write_all(b"first writer payload that exceeds cap\n")
+            .unwrap();
+        second.write_all(b"second\n").unwrap();
+        first.write_all(b"first again\n").unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(dir.join("shared.log.1")).unwrap(),
+            "first writer payload that exceeds cap\n"
+        );
+        let active = std::fs::read_to_string(dir.join("shared.log")).unwrap();
+        assert!(active.contains("second\n"));
+        assert!(active.contains("first again\n"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_sink_keeps_size_and_writer_when_active_rename_fails() {
+        let dir = tmp("rot-rename-failure");
+        let cfg = LogConfig {
+            file: true,
+            dir: dir.to_string_lossy().into_owned(),
+            rotation_size_mb: 1,
+            max_files: 2,
+            ..LogConfig::default()
+        };
+        let mut sink = FileSink::open(&cfg, "active.log").unwrap();
+        sink.0.lock().unwrap().cap_bytes = 8;
+        sink.write_all(b"oversized\n").unwrap();
+        std::fs::create_dir(dir.join("active.log.1")).unwrap();
+        // A non-empty `.2` blocks the shift, so `.1` stays a directory and the
+        // active rename fails.
+        std::fs::create_dir_all(dir.join("active.log.2").join("occupied")).unwrap();
+        sink.write_all(b"still writable\n").unwrap();
+        assert_eq!(sink.0.lock().unwrap().size, 25);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("active.log")).unwrap(),
+            "oversized\nstill writable\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_sink_keeps_rotated_writer_when_replacement_open_fails() {
+        let dir = tmp("rot-reopen-failure");
+        let cfg = LogConfig {
+            file: true,
+            dir: dir.to_string_lossy().into_owned(),
+            rotation_size_mb: 1,
+            max_files: 2,
+            ..LogConfig::default()
+        };
+        let mut sink = FileSink::open(&cfg, "active.log").unwrap();
+        sink.write_all(b"retained history\n").unwrap();
+        {
+            let mut rotating = sink.0.lock().unwrap();
+            let size = rotating.size;
+            rotating
+                .rotate_with(|_, _| Err(io::Error::other("injected reopen failure")))
+                .unwrap();
+            assert_eq!(rotating.size, size);
+            rotating.append(b"still writable\n").unwrap();
+            assert_eq!(rotating.size, size + 15);
+        }
+        assert_eq!(
+            std::fs::read_to_string(dir.join("active.log.1")).unwrap(),
+            "retained history\nstill writable\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_sink_rejects_fifo_without_opening_it() {
+        let dir = tmp("nonregular");
+        let fifo = dir.join("fifo.log");
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
+        let victim = dir.join("victim.log");
+        std::fs::write(&victim, b"untouched\n").unwrap();
+        let link = dir.join("linked.log");
+        crate::fsperm::create_symlink(&victim, &link, false).unwrap();
+        let cfg = LogConfig {
+            file: true,
+            dir: dir.to_string_lossy().into_owned(),
+            ..LogConfig::default()
+        };
+        assert!(FileSink::open(&cfg, "fifo.log").is_err());
+        assert!(FileSink::open(&cfg, "linked.log").is_err());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"untouched\n");
+
+        let mut sink = FileSink::open(&cfg, "rotate.log").unwrap();
+        sink.write_all(b"rotated history\n").unwrap();
+        {
+            let mut rotating = sink.0.lock().unwrap();
+            rotating
+                .rotate_with(|dir, name| {
+                    crate::fsperm::create_symlink(&victim, &dir.path().join(name), false)?;
+                    dir.open_or_create_regular_nofollow_append(name)
+                })
+                .unwrap();
+            rotating.append(b"still writable\n").unwrap();
+        }
+        assert_eq!(std::fs::read(&victim).unwrap(), b"untouched\n");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("rotate.log.1")).unwrap(),
+            "rotated history\nstill writable\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1112,12 +1626,13 @@ mod tests {
             assert!(filter.contains("info"), "{filter}");
             assert!(filter.contains("log=error"), "{filter}");
             assert!(filter.contains("tokei=error"), "{filter}");
+            assert!(filter.contains("tungstenite=off"), "{filter}");
             assert!(!level_requested());
         }
         {
             let _env = crate::testenv::EnvGuard::set(&[("THEGN_LOG", "thegn_core=trace")]);
             let filter = level_filter(LogLevel::Warn).to_string();
-            assert!(filter.starts_with("thegn_core=trace"), "{filter}");
+            assert!(filter.contains("thegn_core=trace"), "{filter}");
             for directive in NOISY_LOG_DIRECTIVE.split(',') {
                 assert!(filter.contains(directive), "{filter}");
             }
@@ -1149,6 +1664,36 @@ mod tests {
         ] {
             assert_eq!(noisy_log_target(target), expected, "target={target}");
         }
+    }
+
+    #[test]
+    fn trace_filter_drops_tungstenite_ticket_and_frame_bodies() {
+        let ticket = "slack-socket-ticket-sentinel";
+        let message = "slack-event-body-sentinel";
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let layer = tracing_subscriber::fmt::layer()
+            .with_writer(BufWriter(output.clone()))
+            .event_format(Brand {
+                ansi: false,
+                timestamp: false,
+                json: false,
+            });
+        let filter = EnvFilter::new("trace,tungstenite=off,tokio_tungstenite=off");
+        let subscriber = tracing_subscriber::registry().with(filter).with(layer);
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::trace!(
+                target: "tungstenite::handshake::client",
+                "request GET /?ticket={ticket}"
+            );
+            tracing::trace!(
+                target: "tungstenite::protocol::mod",
+                "Received message {message}"
+            );
+        });
+        let output = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+        assert!(!output.contains(ticket), "{output}");
+        assert!(!output.contains(message), "{output}");
+        assert!(output.is_empty(), "{output}");
     }
 
     #[test]
@@ -1379,6 +1924,50 @@ mod tests {
             let line = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
             assert!(line.contains("formatter sentinel event"), "{line:?}");
             assert!(!line.contains(sentinel), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn text_formatter_escapes_embedded_newlines_so_rows_cannot_be_forged() {
+        // THE-3391: a message or field carrying `\n` must not produce a second
+        // physical line that `parse_log` reads back as a genuine ERROR row
+        // attributed to another worktree.
+        let forged = "2026-07-03T10:00:00  ERROR  thegn::host  wt=other-wt  fake";
+        for ansi in [false, true] {
+            let buf = Arc::new(Mutex::new(Vec::new()));
+            let layer = tracing_subscriber::fmt::layer()
+                .with_ansi(ansi)
+                .with_writer(BufWriter(buf.clone()))
+                .event_format(Brand {
+                    ansi,
+                    timestamp: true,
+                    json: false,
+                });
+            {
+                let _worktree = enter_wt("original-wt");
+                tracing::subscriber::with_default(
+                    tracing_subscriber::registry().with(layer),
+                    || {
+                        tracing::error!(
+                            target: "thegn::inject",
+                            detail = %format!("y\r\n{forged}"),
+                            "x\n{forged}"
+                        );
+                    },
+                );
+            }
+            let out = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+            assert_eq!(out.matches('\n').count(), 1, "{out:?}");
+            assert!(!out.contains('\r'), "{out:?}");
+            assert!(out.contains("x\\n2026-07-03T10:00:00"), "{out:?}");
+            if !ansi {
+                for line in out.lines() {
+                    let row = crate::log::parser::parse_log(line);
+                    assert_eq!(row.level, crate::log::parser::LogLevel::Error, "{line:?}");
+                    assert_eq!(row.worktree.as_deref(), Some("original-wt"), "{line:?}");
+                    assert_eq!(row.target.as_deref(), Some("thegn::inject"), "{line:?}");
+                }
+            }
         }
     }
 

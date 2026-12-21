@@ -10,7 +10,7 @@
 use crate::sidebar_keytable::{HintTier, hints};
 
 /// The always-on statusbar pairs while the sidebar owns focus, spliced ahead of
-/// the registry hints by [`crate::keyhint::context_hints`].
+/// the registry hints by `crate::keyhint::context_hints`.
 pub(crate) fn statusbar_pairs() -> Vec<(String, String)> {
     hints(HintTier::Essential)
 }

@@ -272,6 +272,8 @@ pub struct RenderOpts<'a> {
     pub sel: Option<RangeInclusive<usize>>,
     /// Custom-patch building marks; `Some` also reserves the `◆` column.
     pub marks: Option<&'a BTreeSet<usize>>,
+    /// Search result rows; `Some` reserves a `●` result marker column.
+    pub search_hits: Option<&'a BTreeSet<usize>>,
     /// Whether the panel owns focus — controls the cursor's accent tint.
     pub focused: bool,
     /// Usable content columns (long lines clip; the seg layer re-cuts).
@@ -289,17 +291,41 @@ fn num(n: Option<u32>) -> String {
     }
 }
 
-fn clip(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        s.to_string()
+/// Display form of one diff body line, clipped to `max` chars. Tabs and a
+/// literal carriage return on a no-newline row get visible markers; ordinary
+/// CRLF carriage returns are hidden while remaining intact in the patch model.
+fn clip(s: &str, max: usize, show_cr: bool) -> String {
+    let mut out = String::new();
+    let mut used = 0usize;
+    let has_cr = s.ends_with('\r');
+    let body = if has_cr {
+        s.strip_suffix('\r').unwrap_or(s)
     } else {
-        s.chars().take(max).collect()
+        s
+    };
+    let content_max = max.saturating_sub(if show_cr && has_cr { 1 } else { 0 });
+    for ch in body.chars() {
+        let (piece, w) = if ch == '\t' { ("⇥", 1) } else { ("", 1) };
+        if used + w > content_max {
+            break;
+        }
+        if piece.is_empty() {
+            out.push(ch);
+        } else {
+            out.push_str(piece);
+        }
+        used += w;
     }
+    if show_cr && has_cr && max > 0 {
+        out.push('␍');
+    }
+    out
 }
 
 /// Render the doc as panel rows: `±` gutter (green/red), dim old/new line
 /// numbers, faint-italic hunk headers, the cursor row accent-tinted via bg
-/// (when `focused`), range rows tinted, marked rows with a `◆` gutter.
+/// (when `focused`), range rows tinted, patch marks with a `◆` gutter, and
+/// search hits with a `●` gutter.
 /// Returns `(rows, cursor_row_index_in_rows)` so the caller can scroll to it.
 pub fn rows(doc: &StageDoc, opts: &RenderOpts) -> (Vec<PanelRow>, usize) {
     if doc.binary {
@@ -309,7 +335,11 @@ pub fn rows(doc: &StageDoc, opts: &RenderOpts) -> (Vec<PanelRow>, usize) {
         )]));
         return (vec![row], 0);
     }
-    let mark_w = if opts.marks.is_some() { 2 } else { 0 };
+    let mark_w = if opts.marks.is_some() || opts.search_hits.is_some() {
+        2
+    } else {
+        0
+    };
     let text_w = opts.cols.saturating_sub(mark_w + GUTTER);
     let mut out: Vec<PanelRow> = Vec::with_capacity(doc.lines.len());
     for (i, l) in doc.lines.iter().enumerate() {
@@ -317,6 +347,12 @@ pub fn rows(doc: &StageDoc, opts: &RenderOpts) -> (Vec<PanelRow>, usize) {
         if let Some(marks) = opts.marks {
             segs.push(if marks.contains(&i) {
                 seg(ac(), "◆ ")
+            } else {
+                sp(2)
+            });
+        } else if let Some(search_hits) = opts.search_hits {
+            segs.push(if search_hits.contains(&i) {
+                seg(ac(), "● ")
             } else {
                 sp(2)
             });
@@ -335,7 +371,10 @@ pub fn rows(doc: &StageDoc, opts: &RenderOpts) -> (Vec<PanelRow>, usize) {
                 LineKind::NoNewlineOld | LineKind::NoNewlineNew => ("\\", g2()),
             };
             segs.push(seg(tok, format!("{glyph} ")));
-            segs.push(seg(tok, clip(&l.text, text_w)));
+            let followed_by_no_newline = doc.lines.get(i + 1).is_some_and(|next| {
+                matches!(next.kind, LineKind::NoNewlineOld | LineKind::NoNewlineNew)
+            });
+            segs.push(seg(tok, clip(&l.text, text_w, followed_by_no_newline)));
         }
         let mut row = PanelRow::plain(Line::segs(segs));
         let in_sel = opts.sel.as_ref().is_some_and(|r| r.contains(&i));
@@ -686,6 +725,7 @@ mod tests {
                 cursor: 2,
                 sel: Some(2..=4),
                 marks: None,
+                search_hits: None,
                 focused: true,
                 cols: 80,
             },
@@ -724,12 +764,72 @@ mod tests {
                 cursor: 2,
                 sel: None,
                 marks: None,
+                search_hits: None,
                 focused: false,
                 cols: 80,
             },
         );
         assert_eq!(rows[2].bg, Some(Tok::Sel(Hue::Blue, 10)));
         assert_eq!(rows[3].bg, None);
+    }
+
+    /// Tabs and literal CR bytes must be visible, while ordinary CRLF endings
+    /// stay clean in the staging rows.
+    #[test]
+    fn rows_mark_tabs_and_literal_cr_but_hide_crlf_endings() {
+        let doc = build(
+            "Makefile",
+            &diff(&[
+                "diff --git a/Makefile b/Makefile",
+                "--- a/Makefile",
+                "+++ b/Makefile",
+                "@@ -1,3 +1,3 @@",
+                " all:\r",
+                "-\tcc -o a a.c\r",
+                "+    cc -o a a.c\r",
+                "-literal-cr\r",
+                "\\ No newline at end of file",
+                "+literal-cr",
+                "\\ No newline at end of file",
+            ]),
+        );
+        let (rows, _) = rows(
+            &doc,
+            &RenderOpts {
+                cursor: 1,
+                sel: None,
+                marks: None,
+                search_hits: None,
+                focused: true,
+                cols: 80,
+            },
+        );
+        for row in &rows[1..] {
+            let t = text(row);
+            assert!(!t.contains('\u{FFFD}'), "replacement glyph in {t:?}");
+        }
+        assert!(
+            text(&rows[2]).ends_with("− ⇥cc -o a a.c"),
+            "{:?}",
+            text(&rows[2])
+        );
+        assert!(
+            // The `+ ` gutter glyph, then the line's own four spaces.
+            text(&rows[3]).ends_with("+     cc -o a a.c"),
+            "{:?}",
+            text(&rows[3])
+        );
+        assert!(
+            text(&rows[4]).ends_with("− literal-cr␍"),
+            "{:?}",
+            text(&rows[4])
+        );
+        assert!(text(&rows[1]).ends_with("all:"), "{:?}", text(&rows[1]));
+        assert!(!text(&rows[1]).contains('␍'));
+        // The parse itself keeps the raw bytes for the apply path.
+        assert_eq!(doc.lines[2].text, "\tcc -o a a.c\r");
+        assert_eq!(doc.lines[4].text, "literal-cr\r");
+        assert_eq!(doc.lines[6].text, "literal-cr");
     }
 
     #[test]
@@ -742,6 +842,7 @@ mod tests {
                 cursor: 3,
                 sel: None,
                 marks: Some(&marks),
+                search_hits: None,
                 focused: true,
                 cols: 80,
             },
@@ -768,6 +869,7 @@ mod tests {
                 cursor: 5,
                 sel: None,
                 marks: None,
+                search_hits: None,
                 focused: true,
                 cols: 40,
             },
@@ -784,6 +886,7 @@ mod tests {
                 cursor: 999,
                 sel: None,
                 marks: None,
+                search_hits: None,
                 focused: true,
                 cols: 80,
             },

@@ -11,8 +11,9 @@ use crate::store::{
     MERGE_CLAIM_LOST, MERGE_CLAIM_MAX_LEASE_MS, MERGE_CLAIM_OWNER_HINT_MAX,
     MERGE_QUEUE_EVENTS_PER_WORKTREE, MergeAttemptResult, MergeCandidate, MergeClaim,
     MergeClaimActive, MergeClaimPhase, MergeClaimRequest, MergeClaimView, MergeEnqueueIdentity,
-    MergeFinalOutcome, MergeFinalStatus, MergeOutcomeObservation, MergeOutcomeWrite,
-    MergeQueueEvent, MergeRegistryIdentity, MergeRetryOutcome, MergeStatusFields, WorktreeAuxStore,
+    MergeEnqueueRegistry, MergeFinalOutcome, MergeFinalStatus, MergeOutcomeObservation,
+    MergeOutcomeWrite, MergeQueueEvent, MergeRegistryIdentity, MergeRetryOutcome,
+    MergeStatusFields, WorktreeAuxStore,
 };
 use crate::util;
 use anyhow::{Context, Result};
@@ -33,6 +34,10 @@ mod merge_status_tests;
 #[cfg(test)]
 #[path = "db_merge_candidate_tests.rs"]
 mod merge_candidate_tests;
+
+#[cfg(test)]
+#[path = "db_pr_review_viewed_tests.rs"]
+mod pr_review_viewed_tests;
 
 fn ensure_known_merge_status(status: &str) -> Result<()> {
     anyhow::ensure!(
@@ -322,7 +327,7 @@ pub(crate) fn reap_expired_landed_claim(conn: &Connection, worktree: &str) -> Re
         "UPDATE merge_queue SET claim_owner=NULL,claim_phase='unclaimed',claim_lease_until_ms=NULL, \
          claim_owner_hint=NULL,claim_launch_nonce=NULL,claim_diagnostic=NULL \
          WHERE worktree=?1 AND status='landed' AND claim_owner IS NOT NULL \
-           AND claim_lease_until_ms IS NOT NULL AND claim_lease_until_ms<?2",
+           AND claim_lease_until_ms IS NOT NULL AND claim_lease_until_ms<=?2",
         params![worktree, util::now_ms()],
     )?;
     if changed > 0 {
@@ -404,7 +409,7 @@ fn write_merge_status_claimed(
          landed_source_oid=?10,landed_target_base_oid=?11,isolated=?12 \
          WHERE worktree=?6 AND claim_owner=?7 AND claim_generation=?8 \
          AND (claim_phase='settled' OR \
-              (claim_phase='claimed_no_child' AND claim_lease_until_ms>=?9))",
+              (claim_phase='claimed_no_child' AND claim_lease_until_ms>?9))",
         params![status, util::now(), fields.result_oid, fields.conflict_paths, error_detail,
             claim.worktree, claim.owner_token, claim.generation, now, landed_source, landed_base,
             fields.isolated],
@@ -437,14 +442,99 @@ fn write_merge_status_claimed(
 }
 
 impl Db {
+    /// Mark a PR file as viewed for one worktree, replacing its timestamp.
+    pub fn put_pr_file_viewed(
+        &self,
+        worktree: &str,
+        pr_number: u64,
+        file_path: &str,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            (1..=i64::MAX as u64).contains(&pr_number),
+            "PR number must fit a positive SQLite integer"
+        );
+        self.conn().execute(
+            "INSERT INTO pr_file_views(worktree, pr_number, file_path, viewed_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(worktree, pr_number, file_path)
+             DO UPDATE SET viewed_at=excluded.viewed_at",
+            params![worktree, pr_number as i64, file_path, util::now()],
+        )?;
+        Ok(())
+    }
+
+    /// List viewed file paths for one worktree and PR in stable path order.
+    pub fn get_pr_files_viewed(&self, worktree: &str, pr_number: u64) -> Result<Vec<String>> {
+        anyhow::ensure!(
+            (1..=i64::MAX as u64).contains(&pr_number),
+            "PR number must fit a positive SQLite integer"
+        );
+        let mut stmt = self.conn().prepare(
+            "SELECT file_path FROM pr_file_views
+             WHERE worktree=?1 AND pr_number=?2 ORDER BY file_path",
+        )?;
+        let rows = stmt.query_map(params![worktree, pr_number as i64], |row| row.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Clear one file's viewed state, or all viewed files for a PR when
+    /// `file_path` is `None`.
+    pub fn clear_pr_file_viewed(
+        &self,
+        worktree: &str,
+        pr_number: u64,
+        file_path: Option<&str>,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            (1..=i64::MAX as u64).contains(&pr_number),
+            "PR number must fit a positive SQLite integer"
+        );
+        if let Some(file_path) = file_path {
+            self.conn().execute(
+                "DELETE FROM pr_file_views WHERE worktree=?1 AND pr_number=?2 AND file_path=?3",
+                params![worktree, pr_number as i64, file_path],
+            )?;
+        } else {
+            self.conn().execute(
+                "DELETE FROM pr_file_views WHERE worktree=?1 AND pr_number=?2",
+                params![worktree, pr_number as i64],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Read merge queue rows for one exact worktree path.
+    pub fn merge_queue_for_worktree(&self, worktree: &str) -> Result<Vec<MergeQueueRow>> {
+        let mut statement = self.conn().prepare(
+            r#"SELECT worktree,branch,target_branch,status,queued_at,updated_at,
+                      result_oid,conflict_paths,error_detail,location,agent_attempts,isolated
+               FROM merge_queue WHERE worktree=?1 ORDER BY queued_at"#,
+        )?;
+        let rows = statement.query_map([worktree], merge_queue_row)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
+
     fn admit_merge_claim_tx(
         &self,
         request: &MergeClaimRequest,
         token: &str,
         identity: ClaimIdentity,
     ) -> Result<Option<MergeClaim>> {
+        self.admit_merge_claim_tx_at(request, token, identity, None)
+    }
+
+    fn admit_merge_claim_tx_at(
+        &self,
+        request: &MergeClaimRequest,
+        token: &str,
+        identity: ClaimIdentity,
+        now: Option<i64>,
+    ) -> Result<Option<MergeClaim>> {
         let tx = Transaction::new_unchecked(self.conn(), TransactionBehavior::Immediate)?;
-        let now = util::now_ms();
+        // Read the clock only once the write lock is held: a lease can expire
+        // while this admission waits behind another writer.
+        let now = now.unwrap_or_else(util::now_ms);
         let location = merge_location(Some(&request.location));
         if request.lease_until_ms <= now
             || request.lease_until_ms.saturating_sub(now) > MERGE_CLAIM_MAX_LEASE_MS
@@ -478,7 +568,7 @@ impl Db {
                claim_diagnostic=NULL,claim_launch_nonce=NULL WHERE worktree=?4 AND branch=?5 \
                AND target_branch=?6 \
                AND ((claim_phase='unclaimed' AND status=?7) OR \
-                    (claim_phase IN ('claimed_no_child','settled') AND claim_lease_until_ms<?9)) \
+                    (claim_phase IN ('claimed_no_child','settled') AND claim_lease_until_ms<=?9)) \
                AND CASE WHEN COALESCE(location,'') IN ('','local') THEN '' ELSE location END=?8 \
                AND claim_generation<9223372036854775807",
             params![
@@ -579,8 +669,9 @@ impl Db {
                 r#"INSERT INTO merge_queue
                      (worktree,branch,target_branch,status,queued_at,updated_at,
                       result_oid,conflict_paths,error_detail,location,branch_ref,candidate_oid,
-                      enqueue_common_dir,enqueue_admin_dir)
-                   VALUES(?1,?2,?3,'queued',?4,?4,NULL,NULL,NULL,?5,NULL,NULL,NULL,NULL)
+                      enqueue_common_dir,enqueue_admin_dir,enqueue_root_identity,
+                      enqueue_common_identity,enqueue_admin_identity)
+                   VALUES(?1,?2,?3,'queued',?4,?4,NULL,NULL,NULL,?5,NULL,NULL,NULL,NULL,NULL,NULL,NULL)
                    ON CONFLICT(worktree) DO UPDATE SET
                      branch=?2, target_branch=?3, status='queued',
                      queued_at=?4, updated_at=?4,
@@ -591,7 +682,9 @@ impl Db {
                        ('queued','folding','verifying','agent_running')
                      THEN merge_queue.agent_attempts ELSE 0 END,
                      location=?5, branch_ref=NULL, candidate_oid=NULL,
-                     enqueue_common_dir=NULL, enqueue_admin_dir=NULL
+                     enqueue_common_dir=NULL, enqueue_admin_dir=NULL,
+                     enqueue_root_identity=NULL, enqueue_common_identity=NULL,
+                     enqueue_admin_identity=NULL
                    WHERE merge_queue.claim_owner IS NULL"#,
                 params![worktree, branch, target_branch, now, location],
             )?;
@@ -631,16 +724,70 @@ fn enqueue_merge_row(
     target_branch: &str,
     candidate: Option<&MergeCandidate>,
     identity: Option<&MergeEnqueueIdentity>,
+    registry: Option<&MergeEnqueueRegistry>,
 ) -> Result<()> {
     let now = util::now();
-    reap_expired_landed_claim(db.conn(), worktree)?;
-    let changed = db.conn().execute(
+    // The reap, the registry check and the upsert are one enqueue: outside a
+    // caller's transaction, hold the write lock across all of them so a refused
+    // upsert also undoes the reap and no admission or registry change can slip
+    // in between them.
+    let base = db.conn();
+    let tx = if base.is_autocommit() {
+        Some(Transaction::new_unchecked(
+            base,
+            TransactionBehavior::Immediate,
+        )?)
+    } else {
+        None
+    };
+    let conn: &Connection = tx.as_deref().unwrap_or(base);
+    reap_expired_landed_claim(conn, worktree)?;
+    if let Some(registry) = registry {
+        let matches: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM worktrees WHERE worktree=?1 AND branch IS ?2 \
+             AND repo_path IS ?3 AND location IS ?4)",
+            params![
+                worktree,
+                registry.branch,
+                registry.repo_path,
+                registry.location
+            ],
+            |row| row.get(0),
+        )?;
+        anyhow::ensure!(matches, "worktree registry changed before enqueue write");
+    }
+    enqueue_merge_row_inner(
+        conn,
+        worktree,
+        branch,
+        target_branch,
+        candidate,
+        identity,
+        now,
+    )?;
+    if let Some(tx) = tx {
+        tx.commit()?;
+    }
+    Ok(())
+}
+
+fn enqueue_merge_row_inner(
+    conn: &Connection,
+    worktree: &str,
+    branch: &str,
+    target_branch: &str,
+    candidate: Option<&MergeCandidate>,
+    identity: Option<&MergeEnqueueIdentity>,
+    now: i64,
+) -> Result<()> {
+    let changed = conn.execute(
         r#"INSERT INTO merge_queue
              (worktree,branch,target_branch,status,queued_at,updated_at,
               result_oid,conflict_paths,error_detail,location,branch_ref,candidate_oid,
-              enqueue_common_dir,enqueue_admin_dir)
+                      enqueue_common_dir,enqueue_admin_dir,enqueue_root_identity,
+                      enqueue_common_identity,enqueue_admin_identity)
            VALUES(?1,?2,?3,'queued',?4,?4,NULL,NULL,NULL,
-              (SELECT location FROM worktrees WHERE worktree=?1),?5,?6,?7,?8)
+              (SELECT location FROM worktrees WHERE worktree=?1),?5,?6,?7,?8,?9,?10,?11)
            ON CONFLICT(worktree) DO UPDATE SET
              branch=?2, target_branch=?3, status='queued',
              queued_at=?4, updated_at=?4,
@@ -652,7 +799,9 @@ fn enqueue_merge_row(
                  THEN merge_queue.agent_attempts ELSE 0 END,
              location=(SELECT location FROM worktrees WHERE worktree=?1),
              branch_ref=?5, candidate_oid=?6,
-             enqueue_common_dir=?7, enqueue_admin_dir=?8
+             enqueue_common_dir=?7, enqueue_admin_dir=?8,
+             enqueue_root_identity=?9, enqueue_common_identity=?10,
+             enqueue_admin_identity=?11
            WHERE merge_queue.claim_owner IS NULL"#,
         params![
             worktree,
@@ -662,7 +811,10 @@ fn enqueue_merge_row(
             candidate.map(|value| value.branch_ref.as_str()),
             candidate.map(|value| value.candidate_oid.as_str()),
             identity.map(|value| value.common_dir.as_str()),
-            identity.map(|value| value.admin_dir.as_str())
+            identity.map(|value| value.admin_dir.as_str()),
+            identity.map(|value| value.worktree_root_identity.as_str()),
+            identity.map(|value| value.common_dir_identity.as_str()),
+            identity.map(|value| value.admin_dir_identity.as_str())
         ],
     )?;
     if changed != 1 {
@@ -723,10 +875,36 @@ impl WorktreeAuxStore for Db {
         Ok(out)
     }
 
+    fn insert_share_if_absent(
+        &self,
+        worktree: &str,
+        local_port: u16,
+        generation: u64,
+        provider: &str,
+        public_url: Option<&str>,
+        state: &str,
+    ) -> Result<bool> {
+        let changed = self.conn().execute(
+            "INSERT INTO shares(worktree,local_port,provider,public_url,state,created_at,generation)
+             VALUES(?1,?2,?3,?4,?5,?6,?7)
+             ON CONFLICT(worktree,local_port) DO NOTHING",
+            params![
+                worktree,
+                local_port as i64,
+                provider,
+                public_url,
+                state,
+                util::now(),
+                encode_share_generation(generation)
+            ],
+        )?;
+        Ok(changed == 1)
+    }
+
     // --- ingress shares (`[share]`; resurrection layer for tunnels) --------
-    /// Insert or update the share record for `(worktree, local_port)`. Known lifecycle states
-    /// may only follow `ShareState::may_become` within the same generation; restarts and
-    /// unknown legacy/new state text remain unrestricted.
+    /// Atomically insert a share reservation or transition the row owned by the same generation.
+    /// An existing row owned by another generation retains the canonical key; callers must not
+    /// use an upsert to take over a row that another lifecycle may still own.
     fn upsert_share(
         &self,
         worktree: &str,
@@ -749,9 +927,7 @@ impl WorktreeAuxStore for Db {
                     .map(|state| format!("'{}'", state.as_str()))
                     .collect::<Vec<_>>()
                     .join(",");
-                format!(
-                    " WHERE shares.generation != excluded.generation OR shares.state NOT IN ({all}) OR shares.state IN ({allowed})"
-                )
+                format!(" AND (shares.state NOT IN ({all}) OR shares.state IN ({allowed}))")
             }
             None => String::new(),
         };
@@ -764,7 +940,8 @@ impl WorktreeAuxStore for Db {
                state=excluded.state,
                generation=excluded.generation,
                owner_pid=CASE WHEN shares.generation=excluded.generation THEN shares.owner_pid ELSE NULL END,
-               owner_start_ticks=CASE WHEN shares.generation=excluded.generation THEN shares.owner_start_ticks ELSE NULL END{}",
+               owner_start_ticks=CASE WHEN shares.generation=excluded.generation THEN shares.owner_start_ticks ELSE NULL END
+             WHERE shares.generation=excluded.generation{}",
             guard
         );
         let changed = self.conn().execute(
@@ -789,6 +966,37 @@ impl WorktreeAuxStore for Db {
         Ok(())
     }
 
+    fn mark_share_stopping_if_owned(
+        &self,
+        worktree: &str,
+        local_port: u16,
+        generation: u64,
+        provider: &str,
+    ) -> Result<bool> {
+        let generation = encode_share_generation(generation);
+        let changed = self.conn().execute(
+            "INSERT INTO shares(worktree,local_port,provider,public_url,state,created_at,generation)
+             VALUES(?1,?2,?3,NULL,'stopping',?4,?5)
+             ON CONFLICT(worktree,local_port) DO UPDATE SET state='stopping'
+             WHERE shares.generation=excluded.generation",
+            params![worktree, local_port as i64, provider, util::now(), generation],
+        )?;
+        Ok(changed > 0)
+    }
+
+    fn mark_share_failed_if_generation(
+        &self,
+        worktree: &str,
+        local_port: u16,
+        generation: u64,
+    ) -> Result<bool> {
+        let changed = self.conn().execute(
+            "UPDATE shares SET state='failed' WHERE worktree=?1 AND local_port=?2 AND generation=?3",
+            params![worktree, local_port as i64, encode_share_generation(generation)],
+        )?;
+        Ok(changed == 1)
+    }
+
     /// All persisted shares, newest first (restore + panel listing).
     fn list_shares(&self) -> Result<Vec<ShareRow>> {
         let mut stmt = self.conn().prepare(
@@ -808,8 +1016,12 @@ impl WorktreeAuxStore for Db {
         generation: u64,
     ) -> Result<bool> {
         let changed = self.conn().execute(
-            "DELETE FROM shares WHERE worktree=?1 AND local_port=?2 AND (generation=?3 OR generation=0)",
-            params![worktree, local_port as i64, encode_share_generation(generation)],
+            "DELETE FROM shares WHERE worktree=?1 AND local_port=?2 AND generation=?3",
+            params![
+                worktree,
+                local_port as i64,
+                encode_share_generation(generation)
+            ],
         )?;
         Ok(changed > 0)
     }
@@ -916,7 +1128,7 @@ impl WorktreeAuxStore for Db {
     /// counter. `location` mirrors `worktrees.location` via a correlated subquery;
     /// NULL when the worktree is unregistered is treated as local.
     fn enqueue_merge(&self, worktree: &str, branch: &str, target_branch: &str) -> Result<()> {
-        enqueue_merge_row(self, worktree, branch, target_branch, None, None)
+        enqueue_merge_row(self, worktree, branch, target_branch, None, None, None)
     }
 
     fn enqueue_merge_candidate(
@@ -927,7 +1139,15 @@ impl WorktreeAuxStore for Db {
         candidate: &MergeCandidate,
     ) -> Result<()> {
         Self::validate_merge_candidate(branch, candidate)?;
-        enqueue_merge_row(self, worktree, branch, target_branch, Some(candidate), None)
+        enqueue_merge_row(
+            self,
+            worktree,
+            branch,
+            target_branch,
+            Some(candidate),
+            None,
+            None,
+        )
     }
 
     fn enqueue_merge_candidate_with_identity(
@@ -951,6 +1171,36 @@ impl WorktreeAuxStore for Db {
             target_branch,
             Some(candidate),
             Some(identity),
+            None,
+        )
+    }
+
+    fn enqueue_merge_candidate_with_registry(
+        &self,
+        worktree: &str,
+        branch: &str,
+        target_branch: &str,
+        candidate: &MergeCandidate,
+        identity: &MergeEnqueueIdentity,
+        registry: &MergeEnqueueRegistry,
+    ) -> Result<()> {
+        Self::validate_merge_candidate(branch, candidate)?;
+        anyhow::ensure!(
+            valid_claim_text(&identity.common_dir, 4096)
+                && valid_claim_text(&identity.common_dir_identity, 4096)
+                && valid_claim_text(&identity.admin_dir, 4096)
+                && valid_claim_text(&identity.admin_dir_identity, 4096)
+                && valid_claim_text(&identity.worktree_root_identity, 4096),
+            "invalid merge enqueue identity"
+        );
+        enqueue_merge_row(
+            self,
+            worktree,
+            branch,
+            target_branch,
+            Some(candidate),
+            Some(identity),
+            Some(registry),
         )
     }
 
@@ -964,25 +1214,76 @@ impl WorktreeAuxStore for Db {
         issue_id: &str,
         proof: crate::db::LeadProof<'_>,
     ) -> Result<()> {
+        self.enqueue_merge_candidate_with_identity_and_lead_registry(
+            worktree,
+            branch,
+            target_branch,
+            candidate,
+            identity,
+            &MergeEnqueueRegistry {
+                branch: None,
+                repo_path: None,
+                location: None,
+            },
+            issue_id,
+            proof,
+        )
+    }
+
+    fn enqueue_merge_candidate_with_identity_and_lead_registry(
+        &self,
+        worktree: &str,
+        branch: &str,
+        target_branch: &str,
+        candidate: &MergeCandidate,
+        identity: &MergeEnqueueIdentity,
+        registry: &MergeEnqueueRegistry,
+        issue_id: &str,
+        proof: crate::db::LeadProof<'_>,
+    ) -> Result<()> {
         Self::validate_merge_candidate(branch, candidate)?;
         anyhow::ensure!(
             valid_claim_text(&identity.common_dir, 4096)
-                && valid_claim_text(&identity.admin_dir, 4096),
+                && valid_claim_text(&identity.admin_dir, 4096)
+                && valid_claim_text(&identity.common_dir_identity, 4096)
+                && valid_claim_text(&identity.admin_dir_identity, 4096)
+                && valid_claim_text(&identity.worktree_root_identity, 4096),
             "invalid merge enqueue identity"
         );
         let conn = self.conn();
         conn.execute_batch("BEGIN IMMEDIATE")?;
-        let result = (|| -> Result<()> {
-            crate::db_dispatch::validate_issue_lead_proof(conn, issue_id, worktree, proof)?;
-            enqueue_merge_row(
-                self,
-                worktree,
-                branch,
-                target_branch,
-                Some(candidate),
-                Some(identity),
-            )
-        })();
+        let result =
+            (|| -> Result<()> {
+                reap_expired_landed_claim(conn, worktree)?;
+                let registry_matches: bool =
+                    if registry.branch.is_none()
+                        && registry.repo_path.is_none()
+                        && registry.location.is_none()
+                    {
+                        true
+                    } else {
+                        conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM worktrees WHERE worktree=?1 AND branch IS ?2 \
+                 AND repo_path IS ?3 AND location IS ?4)",
+                params![worktree, registry.branch, registry.repo_path, registry.location],
+                |row| row.get(0),
+            )?
+                    };
+                anyhow::ensure!(
+                    registry_matches,
+                    "worktree registry changed before enqueue write"
+                );
+                crate::db_dispatch::validate_issue_lead_proof(conn, issue_id, worktree, proof)?;
+                enqueue_merge_row_inner(
+                    conn,
+                    worktree,
+                    branch,
+                    target_branch,
+                    Some(candidate),
+                    Some(identity),
+                    util::now(),
+                )
+            })();
         match result {
             Ok(()) => conn.execute_batch("COMMIT")?,
             Err(error) => {
@@ -997,25 +1298,45 @@ impl WorktreeAuxStore for Db {
         let pair = self
             .conn()
             .query_row(
-                "SELECT enqueue_common_dir, enqueue_admin_dir FROM merge_queue WHERE worktree=?1",
+                "SELECT enqueue_common_dir, enqueue_admin_dir, enqueue_root_identity, \
+                        enqueue_common_identity, enqueue_admin_identity \
+                 FROM merge_queue WHERE worktree=?1",
                 [worktree],
                 |row| {
                     Ok((
                         row.get::<_, Option<String>>(0)?,
                         row.get::<_, Option<String>>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                        row.get::<_, Option<String>>(4)?,
                     ))
                 },
             )
             .optional()?;
-        Ok(
-            pair.and_then(|(common_dir, admin_dir)| match (common_dir, admin_dir) {
-                (Some(common_dir), Some(admin_dir)) => Some(MergeEnqueueIdentity {
+        Ok(pair.and_then(
+            |(common_dir, admin_dir, root_identity, common_identity, admin_identity)| match (
+                common_dir,
+                admin_dir,
+                root_identity,
+                common_identity,
+                admin_identity,
+            ) {
+                (
+                    Some(common_dir),
+                    Some(admin_dir),
+                    Some(worktree_root_identity),
+                    Some(common_dir_identity),
+                    Some(admin_dir_identity),
+                ) => Some(MergeEnqueueIdentity {
                     common_dir,
                     admin_dir,
+                    worktree_root_identity,
+                    common_dir_identity,
+                    admin_dir_identity,
                 }),
                 _ => None,
-            }),
-        )
+            },
+        ))
     }
 
     fn merge_candidate(&self, worktree: &str) -> Result<Option<MergeCandidate>> {
@@ -1061,6 +1382,39 @@ impl WorktreeAuxStore for Db {
                 expected.candidate_oid
             ],
         )?;
+        Ok(changed == 1)
+    }
+
+    fn record_merge_candidate_claimed(
+        &self,
+        claim: &MergeClaim,
+        expected: &MergeCandidate,
+        candidate_oid: &str,
+    ) -> Result<bool> {
+        let candidate = MergeCandidate {
+            branch_ref: expected.branch_ref.clone(),
+            candidate_oid: candidate_oid.to_owned(),
+        };
+        Self::validate_merge_candidate(&claim.branch, &candidate)?;
+        let tx = Transaction::new_unchecked(self.conn(), TransactionBehavior::Immediate)?;
+        let now = util::now_ms();
+        let changed = tx.execute(
+            "UPDATE merge_queue SET candidate_oid=?1,updated_at=?2 \
+             WHERE worktree=?3 AND branch_ref=?4 AND candidate_oid=?5 \
+             AND claim_owner=?6 AND claim_generation=?7 AND claim_phase='claimed_no_child' \
+             AND claim_lease_until_ms>?8 AND status='agent_running'",
+            params![
+                candidate_oid,
+                util::now(),
+                claim.worktree,
+                expected.branch_ref,
+                expected.candidate_oid,
+                claim.owner_token,
+                claim.generation,
+                now
+            ],
+        )?;
+        tx.commit()?;
         Ok(changed == 1)
     }
 
@@ -1563,6 +1917,83 @@ impl WorktreeAuxStore for Db {
         Ok(outcome)
     }
 
+    fn retry_held_merge_entry_if_matches(
+        &self,
+        expected: &MergeQueueRow,
+    ) -> Result<MergeRetryOutcome> {
+        let tx = Transaction::new_unchecked(self.conn(), TransactionBehavior::Immediate)?;
+        let saved: Option<(MergeQueueRow, Option<String>, Option<String>)> = tx
+            .query_row(
+                "SELECT worktree,branch,target_branch,status,queued_at,updated_at,\
+                        result_oid,conflict_paths,error_detail,location,agent_attempts,isolated,\
+                        claim_owner,candidate_oid \
+                 FROM merge_queue WHERE worktree=?1",
+                [&expected.worktree],
+                |row| Ok((merge_queue_row(row)?, row.get(12)?, row.get(13)?)),
+            )
+            .optional()?;
+        let Some((saved, claim_owner, candidate_oid)) = saved else {
+            tx.commit()?;
+            return Ok(MergeRetryOutcome::NotQueued);
+        };
+        if &saved != expected {
+            tx.commit()?;
+            return Ok(MergeRetryOutcome::Stale);
+        }
+        if claim_owner.is_some() {
+            tx.commit()?;
+            return Ok(MergeRetryOutcome::Claimed);
+        }
+        if !MqStatus::parse(&saved.status).is_some_and(MqStatus::is_held) {
+            let status = saved.status;
+            tx.commit()?;
+            return Ok(MergeRetryOutcome::NotRetryable { status });
+        }
+        if saved.target_branch.trim().is_empty() {
+            tx.commit()?;
+            return Ok(MergeRetryOutcome::MissingTarget);
+        }
+
+        let changed = tx.execute(
+            "UPDATE merge_queue SET status='queued', agent_attempts=0, isolated=0, updated_at=?2, \
+             result_oid=NULL, conflict_paths=NULL, error_detail=NULL, \
+             landed_source_oid=NULL, landed_target_base_oid=NULL \
+             WHERE worktree=?1 AND branch=?3 AND target_branch=?4 AND status=?5 \
+               AND queued_at=?6 AND updated_at=?7 AND claim_owner IS NULL",
+            params![
+                expected.worktree,
+                util::now(),
+                expected.branch,
+                expected.target_branch,
+                expected.status,
+                expected.queued_at,
+                expected.updated_at,
+            ],
+        )?;
+        if changed != 1 {
+            tx.commit()?;
+            return Ok(MergeRetryOutcome::Stale);
+        }
+        record_merge_event(
+            &tx,
+            &MergeQueueEvent {
+                worktree: expected.worktree.clone(),
+                operation: "retry".into(),
+                outcome: "rearmed".into(),
+                old_status: expected.status.clone(),
+                new_status: Some("queued".into()),
+                row_updated_at: expected.updated_at,
+                candidate_oid,
+                result_oid: expected.result_oid.clone(),
+                target_base_oid: None,
+                actor: format!("thegn pid {}", std::process::id()),
+                at_ms: util::now_ms(),
+            },
+        )?;
+        tx.commit()?;
+        Ok(MergeRetryOutcome::Rearmed)
+    }
+
     /// Drop a worktree's merge-queue row (e.g. after a clean land is recorded
     /// elsewhere, or the worktree is removed). When called inside a caller's
     /// transaction, the row deletion and event join it and commit or roll back together.
@@ -1744,8 +2175,10 @@ impl WorktreeAuxStore for Db {
         retry: crate::merge_sweep::CleanupRetry,
     ) -> Result<bool> {
         use crate::merge_sweep::CleanupHold;
+        let missing_identity_repair = row.result_oid.as_deref().is_none_or(str::is_empty)
+            && matches!(retry.class_id.as_deref(), Some("identity" | "database"));
         if row.status != "landed"
-            || row.result_oid.as_deref().is_none_or(str::is_empty)
+            || (row.result_oid.as_deref().is_none_or(str::is_empty) && !missing_identity_repair)
             || CleanupHold::from_detail(row.error_detail.as_deref()).is_some()
         {
             return Ok(false);
@@ -1767,6 +2200,49 @@ impl WorktreeAuxStore for Db {
                FROM merge_queue ORDER BY queued_at"#,
         )?;
         let rows = stmt.query_map([], merge_queue_row)?;
+        let mut v = Vec::new();
+        for row in rows {
+            v.push(row?);
+        }
+        Ok(v)
+    }
+
+    fn list_merge_queue_with_enqueue_identity(
+        &self,
+    ) -> Result<Vec<(MergeQueueRow, Option<MergeEnqueueIdentity>)>> {
+        let mut stmt = self.conn().prepare(
+            r#"SELECT worktree,branch,target_branch,status,queued_at,updated_at,
+                      result_oid,conflict_paths,error_detail,location,agent_attempts,isolated,
+                      enqueue_common_dir,enqueue_admin_dir,enqueue_root_identity,
+                      enqueue_common_identity,enqueue_admin_identity
+               FROM merge_queue ORDER BY queued_at"#,
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let queue_row = merge_queue_row(row)?;
+            let identity = match (
+                row.get::<_, Option<String>>(12)?,
+                row.get::<_, Option<String>>(13)?,
+                row.get::<_, Option<String>>(14)?,
+                row.get::<_, Option<String>>(15)?,
+                row.get::<_, Option<String>>(16)?,
+            ) {
+                (
+                    Some(common_dir),
+                    Some(admin_dir),
+                    Some(worktree_root_identity),
+                    Some(common_dir_identity),
+                    Some(admin_dir_identity),
+                ) => Some(MergeEnqueueIdentity {
+                    common_dir,
+                    common_dir_identity,
+                    admin_dir,
+                    admin_dir_identity,
+                    worktree_root_identity,
+                }),
+                _ => None,
+            };
+            Ok((queue_row, identity))
+        })?;
         let mut v = Vec::new();
         for row in rows {
             v.push(row?);
@@ -1814,7 +2290,7 @@ impl WorktreeAuxStore for Db {
         );
         let changed = tx.execute(
             "UPDATE merge_queue SET claim_lease_until_ms=?1 WHERE worktree=?2 AND claim_owner=?3 \
-             AND claim_generation=?4 AND claim_phase='claimed_no_child' AND claim_lease_until_ms>=?5",
+             AND claim_generation=?4 AND claim_phase='claimed_no_child' AND claim_lease_until_ms>?5",
             params![lease_until_ms, claim.worktree, claim.owner_token, claim.generation, now],
         )?;
         anyhow::ensure!(changed == 1, MERGE_CLAIM_LOST);
@@ -1862,7 +2338,7 @@ impl WorktreeAuxStore for Db {
         let changed = tx.execute(
             "UPDATE merge_queue SET agent_attempts=agent_attempts+1,updated_at=?1 WHERE worktree=?2 \
              AND claim_owner=?3 AND claim_generation=?4 AND claim_phase='claimed_no_child' \
-             AND claim_lease_until_ms>=?5 AND agent_attempts<?6",
+             AND claim_lease_until_ms>?5 AND agent_attempts<?6",
             params![util::now(), claim.worktree, claim.owner_token, claim.generation, now, max],
         )?;
         let result =
@@ -1876,7 +2352,7 @@ impl WorktreeAuxStore for Db {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             ).optional()?;
                 if row.is_some_and(|(lease, attempts)| {
-                    lease.is_some_and(|lease| lease >= now) && attempts.unwrap_or_default() >= max
+                    lease.is_some_and(|lease| lease > now) && attempts.unwrap_or_default() >= max
                 }) {
                     MergeAttemptResult::BudgetExhausted
                 } else {
@@ -1893,7 +2369,7 @@ impl WorktreeAuxStore for Db {
         let changed = tx.execute(
             "UPDATE merge_queue SET agent_attempts=agent_attempts-1,updated_at=?1 WHERE worktree=?2 \
              AND claim_owner=?3 AND claim_generation=?4 AND claim_phase='claimed_no_child' \
-             AND claim_lease_until_ms>=?5 AND agent_attempts>0",
+             AND claim_lease_until_ms>?5 AND agent_attempts>0",
             params![util::now(), claim.worktree, claim.owner_token, claim.generation, now],
         )?;
         tx.commit()?;
@@ -2130,6 +2606,45 @@ impl WorktreeAuxStore for Db {
         Ok(())
     }
 
+    fn update_pr_status_if_unsettled(
+        &self,
+        key: &str,
+        status: &str,
+        blocker: Option<&str>,
+        detail: Option<&str>,
+        last_head_oid: Option<&str>,
+    ) -> Result<bool> {
+        let changed = self.conn().execute(
+            "UPDATE pr_queue SET
+               status=?2,
+               blocker=COALESCE(?3, blocker),
+               detail=COALESCE(?4, detail),
+               ci_rerun_head=CASE WHEN ?5 IS NOT NULL AND last_head_oid IS NOT ?5
+                                  THEN NULL ELSE ci_rerun_head END,
+               admission_refusal=CASE
+                   WHEN ?5 IS NOT NULL AND admission_refusal_head IS NOT ?5
+                   THEN NULL ELSE admission_refusal END,
+               admission_refusal_head=CASE
+                   WHEN ?5 IS NOT NULL AND admission_refusal_head IS NOT ?5
+                   THEN NULL ELSE admission_refusal_head END,
+               last_head_oid=COALESCE(?5, last_head_oid),
+               updated_at=?6
+             WHERE key=?1 AND status NOT IN ('merged', 'closed', 'needs_human')
+               AND (agent_claim_owner IS NULL OR agent_claim_lease_until_ms IS NULL
+                    OR agent_claim_lease_until_ms < ?7)",
+            params![
+                key,
+                status,
+                blocker,
+                detail,
+                last_head_oid,
+                util::now(),
+                util::now_ms()
+            ],
+        )?;
+        Ok(changed == 1)
+    }
+
     fn record_pr_agent_refusal(
         &self,
         key: &str,
@@ -2257,6 +2772,11 @@ impl WorktreeAuxStore for Db {
             return Ok(PrAgentAdmission::Refused(refusal));
         }
         if let Some(candidate) = request.ci_candidate {
+            let Some(attempt_key) = crate::db_ci::ci_autofix_attempt_key(candidate) else {
+                return Ok(PrAgentAdmission::Refused(
+                    PrAgentRefusal::DuplicateCandidate,
+                ));
+            };
             let inserted = tx.execute(
                 crate::db_ci::CLAIM_CI_AUTOFIX_SQL,
                 params![
@@ -2266,7 +2786,7 @@ impl WorktreeAuxStore for Db {
                     candidate.head_sha,
                     util::now(),
                     candidate.context,
-                    crate::db_ci::ci_autofix_attempt_key(candidate)
+                    attempt_key
                 ],
             )?;
             if inserted == 0 {
@@ -2323,7 +2843,9 @@ impl WorktreeAuxStore for Db {
         let changed = self.conn().execute(
             "UPDATE pr_queue SET agent_claim_lease_until_ms=?1
              WHERE key=?2 AND agent_claim_owner=?3 AND agent_claim_generation=?4
-               AND agent_claim_lease_until_ms>=?5",
+               AND agent_claim_lease_until_ms>=?5
+               AND agent_claim_lease_until_ms > CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)
+               AND ?1 > CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)",
             params![
                 lease_until_ms,
                 lease.key,
@@ -2336,6 +2858,16 @@ impl WorktreeAuxStore for Db {
         let mut renewed = lease.clone();
         renewed.lease_until_ms = lease_until_ms;
         Ok(renewed)
+    }
+
+    fn renew_pr_agent_with_timeout(
+        &self,
+        lease: &crate::pr_queue::PrAgentLease,
+        lease_until_ms: i64,
+        busy_timeout: std::time::Duration,
+    ) -> Result<crate::pr_queue::PrAgentLease> {
+        self.conn().busy_timeout(busy_timeout)?;
+        <Self as WorktreeAuxStore>::renew_pr_agent(self, lease, lease_until_ms)
     }
 
     fn release_pr_agent(
@@ -2459,6 +2991,7 @@ impl WorktreeAuxStore for Db {
                         ELSE admission_refusal_head END,
                     updated_at=?4
              WHERE key=?1 AND last_head_oid IS ?2
+               AND status NOT IN ('merged', 'closed', 'needs_human')
                AND (ci_rerun_head IS NULL OR ci_rerun_head <> ?3)",
             params![key, expected_head, head, util::now()],
         )?;
@@ -2579,13 +3112,13 @@ impl WorktreeAuxStore for Db {
             .map_err(Into::into)
     }
 
+    /// Always refreshes `fetched_at`, even when the sizes are unchanged: the
+    /// disk lane re-stamps a quiet row from cache so its scheduler sees it fresh.
     fn put_worktree_disk(&self, worktree: &str, size_bytes: i64, target_bytes: i64) -> Result<()> {
         self.conn().execute(
             r#"INSERT INTO worktree_disk(worktree,size_bytes,target_bytes,fetched_at)
                VALUES(?1,?2,?3,?4)
-               ON CONFLICT(worktree) DO UPDATE SET size_bytes=?2, target_bytes=?3, fetched_at=?4
-               WHERE worktree_disk.size_bytes IS NOT excluded.size_bytes
-                  OR worktree_disk.target_bytes IS NOT excluded.target_bytes"#,
+               ON CONFLICT(worktree) DO UPDATE SET size_bytes=?2, target_bytes=?3, fetched_at=?4"#,
             params![worktree, size_bytes, target_bytes, util::now()],
         )?;
         Ok(())
@@ -2670,7 +3203,7 @@ impl WorktreeAuxStore for Db {
             "SELECT issue_id FROM issue_links WHERE worktree_path=?1 ORDER BY linked_at DESC",
         )?;
         let rows = stmt.query_map(params![worktree_path], |r| r.get::<_, String>(0))?;
-        Ok(rows.filter_map(|r| r.ok()).collect())
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     /// Every issue/worktree association, newest links first.
@@ -2887,17 +3420,18 @@ impl WorktreeAuxStore for Db {
     // --- reflog-undo bookkeeping (which resets are OURS, per worktree) ------
     /// Record a reset target we are about to create, pruning each worktree's
     /// mark set to the freshest 100 (the undo planner only reads ~100 reflog
-    /// entries anyway).
+    /// entries anyway). `ts` is whole seconds, so the insertion `rowid` breaks
+    /// ties: `REPLACE` gives a refreshed mark a fresh, maximal rowid, and the
+    /// mark just recorded always survives its own prune.
     fn add_undo_mark(&self, worktree: &str, sha: &str) -> Result<()> {
         self.conn().execute(
-            r#"INSERT INTO undo_marks(worktree,sha,ts) VALUES(?1,?2,?3)
-               ON CONFLICT(worktree,sha) DO UPDATE SET ts=?3"#,
+            "INSERT OR REPLACE INTO undo_marks(worktree,sha,ts) VALUES(?1,?2,?3)",
             params![worktree, sha, util::now()],
         )?;
         self.conn().execute(
             r#"DELETE FROM undo_marks WHERE worktree=?1 AND sha NOT IN (
                  SELECT sha FROM undo_marks WHERE worktree=?1
-                 ORDER BY ts DESC LIMIT 100)"#,
+                 ORDER BY ts DESC, rowid DESC LIMIT 100)"#,
             params![worktree],
         )?;
         Ok(())
@@ -2907,7 +3441,7 @@ impl WorktreeAuxStore for Db {
     fn undo_marks(&self, worktree: &str) -> Result<Vec<String>> {
         let mut stmt = self
             .conn()
-            .prepare("SELECT sha FROM undo_marks WHERE worktree=?1 ORDER BY ts DESC")?;
+            .prepare("SELECT sha FROM undo_marks WHERE worktree=?1 ORDER BY ts DESC, rowid DESC")?;
         let rows = stmt.query_map(params![worktree], |r| r.get::<_, String>(0))?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }

@@ -1,0 +1,2 @@
+# UI-owned client capabilities must not be referenced from control handlers,
+# daemon modules, or the service's incoming control/event dispatch.

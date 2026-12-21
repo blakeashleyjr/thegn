@@ -9,10 +9,7 @@ use regex::Regex;
 /// such a module is not scanned. A direct `use std::thread::spawn; spawn(..)`
 /// import is also outside this lexical check.
 pub fn spawns_unnamed_thread(code: &str) -> bool {
-    let mut code = crate::test_support::ratchet::code_only(code);
-    if let Some(test_module) = inline_test_module_start(&code) {
-        code.truncate(test_module);
-    }
+    let code = production_code_without_literals(code);
 
     Regex::new(r"(?:^|[^A-Za-z0-9_])thread::spawn\s*\(")
         .expect("thread spawn predicate regex is valid")
@@ -21,14 +18,12 @@ pub fn spawns_unnamed_thread(code: &str) -> bool {
 
 /// Return whether production code constructs a thread with `thread::Builder`.
 ///
-/// Production threads go through `thegn_core::thread_name::spawn_named` or
+/// Production threads go through `thegn_proto::thread_name::spawn_named` or
 /// `try_spawn_named`; a direct Builder is debt because those helpers are the
-/// naming chokepoint (and `thread_name.rs` is excluded from this ratchet).
+/// naming chokepoint (which lives in `thegn-proto/src/thread_name.rs`, outside
+/// every crate this ratchet scans).
 pub fn builds_thread_directly(code: &str) -> bool {
-    let mut code = crate::test_support::ratchet::code_only(code);
-    if let Some(test_module) = inline_test_module_start(&code) {
-        code.truncate(test_module);
-    }
+    let code = production_code_without_literals(code);
 
     Regex::new(r"(?:^|[^A-Za-z0-9_])thread::Builder::new\s*\(")
         .expect("thread builder predicate regex is valid")
@@ -48,7 +43,10 @@ pub fn is_test_module_file(key: &str) -> bool {
 /// unchecked because a lexical scan cannot evaluate them.
 pub fn bad_thread_name_literals(code: &str) -> Vec<String> {
     let mut code = crate::test_support::ratchet::code_only(code);
-    if let Some(test_module) = inline_test_module_start(&code) {
+    let blanked = crate::test_support::ratchet::blank_literals(&code);
+    // Blanking preserves byte offsets, so the header found in the blanked
+    // text truncates the literal-bearing text at the same place.
+    if let Some(test_module) = inline_test_module_start(&blanked) {
         code.truncate(test_module);
     }
 
@@ -71,22 +69,100 @@ pub fn bad_thread_name_literals(code: &str) -> Vec<String> {
     .collect()
 }
 
+/// Comment-free, literal-blanked production code: everything before the first
+/// inline test module. Literal text can neither match a predicate nor fake a
+/// test-module header that would hide later production code.
+fn production_code_without_literals(code: &str) -> String {
+    let code = crate::test_support::ratchet::code_only(code);
+    let mut code = crate::test_support::ratchet::blank_literals(&code);
+    if let Some(test_module) = inline_test_module_start(&code) {
+        code.truncate(test_module);
+    }
+    code
+}
+
 fn inline_test_module_start(code: &str) -> Option<usize> {
     let header = Regex::new(
         r"(?m)((?:^[ \t]*#[^\n]*\n)+)^[ \t]*(?:pub(?:\([^)]*\))?\s+)?mod\s+[A-Za-z_][A-Za-z0-9_]*\s*\{",
     )
     .expect("inline module header regex is valid");
-    let test_cfg = Regex::new(r"#\[cfg\((?:test|all\([^)]*\btest\b[^)]*\))\)\]")
-        .expect("test cfg regex is valid");
 
     header.captures_iter(code).find_map(|captures| {
         let attributes = captures.get(1)?.as_str();
-        if test_cfg.is_match(attributes) {
+        if has_test_only_cfg(attributes) {
             captures.get(0).map(|capture| capture.start())
         } else {
             None
         }
     })
+}
+
+/// Whether `attributes` carries a `#[cfg(test)]` or `#[cfg(all(test, ..))]`
+/// attribute: one whose predicate can only hold under `cfg(test)`. The
+/// predicate is split on top-level commas with balanced parentheses, so
+/// nested arguments such as `not(windows)` are read whole and a `test`
+/// that is only a string (`feature = "test"`) or sits under `not(..)` or
+/// `any(..)` does not count.
+fn has_test_only_cfg(attributes: &str) -> bool {
+    let attributes = crate::test_support::ratchet::blank_literals(
+        &crate::test_support::ratchet::code_only(attributes),
+    );
+    let opener = Regex::new(r"#\[\s*cfg\s*\(").expect("cfg opener regex is valid");
+    opener.find_iter(&attributes).any(|open| {
+        balanced_args(&attributes[open.end()..]).is_some_and(|args| {
+            let [predicate] = args.as_slice() else {
+                return false;
+            };
+            if *predicate == "test" {
+                return true;
+            }
+            predicate
+                .strip_prefix("all")
+                .map(str::trim_start)
+                .and_then(|rest| rest.strip_prefix('('))
+                .and_then(balanced_args)
+                .is_some_and(|args| args.contains(&"test"))
+        })
+    })
+}
+
+/// Split the text up to the `)` that closes an already-opened `(` into its
+/// trimmed top-level comma-separated arguments. `None` if it never closes.
+fn balanced_args(text: &str) -> Option<Vec<&str>> {
+    let mut depth = 0usize;
+    let mut start = 0;
+    let mut args = Vec::new();
+    let mut in_string = false;
+    let mut escaped = false;
+    for (index, byte) in text.bytes().enumerate() {
+        if in_string {
+            match byte {
+                _ if escaped => escaped = false,
+                b'\\' => escaped = true,
+                b'"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'(' => depth += 1,
+            b')' if depth == 0 => {
+                let last = text[start..index].trim();
+                if !last.is_empty() || !args.is_empty() {
+                    args.push(last);
+                }
+                return Some(args);
+            }
+            b')' => depth -= 1,
+            b',' if depth == 0 => {
+                args.push(text[start..index].trim());
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -107,6 +183,11 @@ mod tests {
             ("// thread::Builder::new()", false),
             ("spawn_named(\"thegn-worker\", f);", false),
             ("tokio::runtime::Builder::new_multi_thread();", false),
+            ("let s = \"thread::Builder::new()\";", false),
+            (
+                "let s = \"\n#[cfg(test)]\nmod x {\";\nstd::thread::Builder::new();",
+                true,
+            ),
         ];
 
         for (source, expected) in cases {
@@ -148,7 +229,34 @@ mod tests {
             ),
             ("#[cfg(not(test))] mod real { thread::spawn(|| {}); }", true),
             ("#[cfg(test)] mod tests;\nthread::spawn(|| {});", true),
+            (
+                "#[cfg(all(test, not(windows)))]\nmod tests { thread::spawn(|| {}); }",
+                false,
+            ),
+            (
+                "#[cfg(all(test, target_os = \"linux\"))]\nmod tests { thread::spawn(|| {}); }",
+                false,
+            ),
+            (
+                "#[cfg(all(feature = \"test\", unix))]\nmod real { thread::spawn(|| {}); }",
+                true,
+            ),
+            (
+                "#[cfg(all(unix, not(test)))]\nmod real { thread::spawn(|| {}); }",
+                true,
+            ),
+            (
+                "#[cfg(any(test, feature = \"x\"))]\nmod real { thread::spawn(|| {}); }",
+                true,
+            ),
             ("// thread::spawn(|| {});", false),
+            ("let s = \"thread::spawn(\";", false),
+            ("let s = r#\"thread::spawn(\"#;", false),
+            ("let c = '\"'; let s = \"thread::spawn(\";", false),
+            (
+                "let s = \"\n#[cfg(test)]\nmod x {\";\nthread::spawn(|| {});",
+                true,
+            ),
         ];
 
         for (source, expected) in cases {
@@ -157,8 +265,24 @@ mod tests {
     }
 
     #[test]
+    fn cfg_text_inside_doc_literals_does_not_hide_production_modules() {
+        let source = r##"#[doc = "Example: #[cfg (test)]"]
+mod production {
+    thread::spawn(|| {});
+    std::thread::Builder::new().name("bad-worker");
+}"##;
+
+        assert!(spawns_unnamed_thread(source));
+        assert!(builds_thread_directly(source));
+        assert_eq!(
+            bad_thread_name_literals(source),
+            vec!["bad-worker".to_string()]
+        );
+    }
+
+    #[test]
     fn bad_thread_name_literals_cover_builder_and_spawn_named_shapes() {
-        let cases: [(&str, &[&str]); 14] = [
+        let cases: [(&str, &[&str]); 15] = [
             (
                 r#"std::thread::Builder::new().name("thegn-plugin-once".into()).spawn(f);"#,
                 &["thegn-plugin-once"],
@@ -203,6 +327,10 @@ mod tests {
                 r##"#[cfg(test)]
 mod tests { fn t() { std::thread::Builder::new().name("private-late-resource"); } }"##,
                 &[],
+            ),
+            (
+                "let s = \"\n#[cfg(test)]\nmod x {\";\nspawn_named(\"late-name\", f);",
+                &["late-name"],
             ),
         ];
 

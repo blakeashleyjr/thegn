@@ -6,7 +6,7 @@
 //! `now_ms`. That is the whole point: the rules that can be wrong in ways a
 //! screenshot won't show (column precedence, the columns↔stacked boundary, edge
 //! classification, the stall predicate) live in a function with unit tests, and
-//! [`super::view`] only turns the answer into glyphs.
+//! `super::view` only turns the answer into glyphs.
 //!
 //! # Doctrine
 //!
@@ -172,7 +172,7 @@ pub(crate) fn stalled(row: &PipelineRow, timeout_secs: u64, now_ms: i64) -> bool
 
 /// Lay the folded roster rows out as stage columns.
 ///
-/// `rows` must be [`crate::monitor_pipeline::ordered_rows`]' output (it carries
+/// `rows` must be `crate::monitor_pipeline::ordered_rows`' output (it carries
 /// the fold's grouping and depth); `stages` is `[[pipeline.stages]]` in
 /// declaration order — the column order. `hide_finished` drops terminal rows
 /// AFTER the header counts are taken, so a stage still reports how many rows it
@@ -215,6 +215,9 @@ pub(crate) fn board(
         let (Some(parent), Some(&mine)) = (r.parent_id, col_of_id.get(&r.id)) else {
             continue;
         };
+        // A row hide-finished will drop is never drawn, so it cannot be the
+        // tree corner: the last *visible* child must close the branch.
+        let drawn = !(hide_finished && r.status.is_terminal());
         let parent_row = row_of_id.get(&parent);
         if parent_row.is_some_and(|p| {
             p.stage != r.stage
@@ -228,7 +231,7 @@ pub(crate) fn board(
         }
         match col_of_id.get(&parent) {
             // Same column AND the fold indented it: a genuine in-stage child.
-            Some(&pc) if pc == mine && r.depth > 0 => {
+            Some(&pc) if pc == mine && r.depth > 0 && drawn => {
                 last_child.insert(parent, r.id);
             }
             _ => {}
@@ -286,9 +289,15 @@ pub(crate) fn board(
                 {
                     Edge::Inbound
                 }
-                (Some(_), Some(&pc)) if pc == ci && r.depth > 0 => Edge::Child {
-                    last: last_child.get(&p) == Some(&r.id),
-                },
+                (Some(parent), Some(&pc))
+                    if pc == ci
+                        && r.depth > 0
+                        && !(hide_finished && parent.status.is_terminal()) =>
+                {
+                    Edge::Child {
+                        last: last_child.get(&p) == Some(&r.id),
+                    }
+                }
                 _ => Edge::None,
             },
             None => Edge::None,
@@ -390,6 +399,8 @@ mod tests {
     ) -> thegn_core::config::NamedCommand {
         thegn_core::config::NamedCommand {
             backends: Vec::new(),
+            failover: Default::default(),
+            params: Default::default(),
             name: name.into(),
             command: harness.unwrap_or("claude").into(),
             hints: Vec::new(),
@@ -551,6 +562,33 @@ mod tests {
     }
 
     #[test]
+    fn hidden_finished_last_child_moves_the_tree_corner_to_the_last_visible_one() {
+        let stages = [stage("code", None)];
+        let mut done = d(3, Some("code"), Some(1), 30);
+        done.status = AgentDispatchStatus::Done;
+        let rows = fold(
+            &[
+                d(1, Some("code"), None, 10),
+                d(2, Some("code"), Some(1), 20),
+                done,
+            ],
+            &stages,
+            0,
+        );
+        let b = board(&rows, &config(&stages), 200, 0, true);
+        let edges: Vec<(i64, Edge)> = b.columns[0]
+            .rows
+            .iter()
+            .map(|r| (r.row.id, r.edge))
+            .collect();
+        assert_eq!(
+            edges,
+            vec![(1, Edge::None), (2, Edge::Child { last: true })],
+            "a tee with nothing under it is a dangling branch"
+        );
+    }
+
+    #[test]
     fn configured_transition_renders_across_reordered_columns_and_skips() {
         // Declaration order controls display only. `a → c` remains a real
         // transition even though b sits between them and c is declared first.
@@ -592,14 +630,35 @@ mod tests {
     }
 
     #[test]
-    fn hidden_terminal_parent_keeps_child_edge_without_visible_outbound_row() {
-        let stages = [stage("b", None), stage("a", Some("b"))];
-        let mut parent = d(1, Some("a"), None, 10);
+    fn hidden_terminal_parent_does_not_leave_a_child_connector() {
+        let stages = [stage("code", None)];
+        let mut parent = d(1, Some("code"), None, 10);
         parent.status = AgentDispatchStatus::Done;
-        let rows = fold(&[parent, d(2, Some("b"), Some(1), 20)], &stages, 0);
+        let rows = fold(&[parent, d(2, Some("code"), Some(1), 20)], &stages, 0);
         let b = board(&rows, &config(&stages), 200, 0, true);
-        assert_eq!(b.columns[1].rows.len(), 0);
-        assert_eq!(b.columns[0].rows[0].edge, Edge::Inbound);
+        assert_eq!(b.columns[0].rows.len(), 1);
+        assert_eq!(b.columns[0].rows[0].row.id, 2);
+        assert_eq!(b.columns[0].rows[0].edge, Edge::None);
+    }
+
+    #[test]
+    fn hidden_cross_stage_parent_keeps_the_inbound_stage_marker() {
+        let stages = [stage("architect", Some("code")), stage("code", None)];
+        let mut parent = d(1, Some("architect"), None, 10);
+        parent.status = AgentDispatchStatus::Done;
+        let rows = fold(&[parent, d(2, Some("code"), Some(1), 20)], &stages, 0);
+        let b = board(&rows, &config(&stages), 200, 0, true);
+
+        assert!(
+            b.columns[0].rows.is_empty(),
+            "the finished parent is hidden"
+        );
+        assert_eq!(b.columns[1].rows.len(), 1);
+        assert_eq!(b.columns[1].rows[0].edge, Edge::Inbound);
+        assert_eq!(
+            b.columns[1].rows[0].inbound_from.as_deref(),
+            Some("architect")
+        );
     }
 
     #[test]

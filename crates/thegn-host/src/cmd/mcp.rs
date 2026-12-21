@@ -85,8 +85,8 @@ pub enum Action {
     /// touching an entry thegn did not write. Codex's TOML config is edited in
     /// place, comments kept.
     Wire {
-        /// A specific agent kind (claude|codex|cursor|windsurf|vscode|zed|amp|
-        /// gemini). Omit to wire every configured `[[agents]]` with a known
+        /// A specific agent kind (claude|codex|pi|cursor|windsurf|vscode|zed|
+        /// amp|gemini). Omit to wire every configured `[[agents]]` with a known
         /// adapter plus every such agent installed for you (or pass `--all`).
         #[arg(long)]
         agent: Option<String>,
@@ -160,13 +160,11 @@ pub enum Action {
 #[derive(clap::Subcommand, Clone)]
 pub enum SecretAction {
     /// Store a secret under a keyring account (a `keyring:<name>` ref resolves
-    /// to it at upstream spawn). Reads the value from stdin if omitted, so it
-    /// never lands in shell history.
+    /// to it at upstream spawn). Reads the value from stdin, so it never lands
+    /// in argv or shell history.
     Set {
         /// The keyring account name (the `<name>` in `keyring:<name>`).
         name: String,
-        /// The secret value (omit to read one line from stdin).
-        value: Option<String>,
     },
     /// Remove a keyring entry.
     Rm {
@@ -358,7 +356,7 @@ fn serve(
 
     // `explain_config` resolves layers from the config file — that I/O lives
     // here (host), not in the pure core router.
-    let explain = move |key: &str, _repo: Option<&str>| explain_key(key, config_path.clone());
+    let explain = move |key: &str| explain_key(key, config_path.clone());
 
     // State tools: config-resolved (clamp-only) scope ceiling ∩ `--scopes` →
     // allowed capability set; one current-thread runtime reused across calls,
@@ -402,33 +400,58 @@ fn serve(
     );
 
     let stdin = io::stdin();
-    let mut stdout = io::stdout();
-    for line in stdin.lock().lines() {
+    let stdout = io::stdout();
+    pump_stdio(stdin.lock(), stdout.lock(), &router)?;
+    Ok(())
+}
+
+fn pump_stdio<R: BufRead, W: Write>(
+    reader: R,
+    mut writer: W,
+    router: &thegn_core::mcp::docs::DocsRouter<'_>,
+) -> io::Result<()> {
+    for line in reader.lines() {
         let Ok(line) = line else { break };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let val: serde_json::Value = match serde_json::from_str(trimmed) {
-            Ok(v) => v,
-            Err(e) => {
-                let resp = serde_json::json!({ "jsonrpc": "2.0", "id": serde_json::Value::Null,
-                    "error": { "code": -32700, "message": format!("Parse error: {e}") } });
-                writeln!(stdout, "{resp}")?;
-                stdout.flush()?;
-                continue;
-            }
-        };
-        // JSON-RPC notifications carry no `id` and get no reply (e.g.
-        // `notifications/initialized` sent right after `initialize`).
-        if val.get("id").is_none() {
-            continue;
+        if let Some(resp) = stdio_response(trimmed, router) {
+            writeln!(writer, "{resp}")?;
+            writer.flush()?;
         }
-        let resp = router.handle(&val);
-        writeln!(stdout, "{resp}")?;
-        stdout.flush()?;
     }
     Ok(())
+}
+
+fn stdio_response(
+    line: &str,
+    router: &thegn_core::mcp::docs::DocsRouter<'_>,
+) -> Option<serde_json::Value> {
+    let val: serde_json::Value = match serde_json::from_str(line) {
+        Ok(value) => value,
+        Err(error) => {
+            return Some(
+                serde_json::json!({ "jsonrpc": "2.0", "id": serde_json::Value::Null,
+                "error": { "code": -32700, "message": format!("Parse error: {error}") } }),
+            );
+        }
+    };
+    // Suppress only valid notifications. Invalid envelopes without an id must
+    // reach the router so it can return Invalid Request with a null id.
+    if val.as_object().is_some_and(|object| {
+        object.get("jsonrpc").and_then(serde_json::Value::as_str) == Some("2.0")
+            && object
+                .get("method")
+                .is_some_and(serde_json::Value::is_string)
+            && !object.contains_key("id")
+            && object
+                .get("params")
+                .is_none_or(|params| params.is_object() || params.is_array())
+    }) {
+        return None;
+    }
+    Some(router.handle(&val))
 }
 
 /// Render a config key's layer-resolution trace (effective value + which layer
@@ -535,7 +558,7 @@ fn without_local_orchestration(
     token_addressed: bool,
 ) -> Vec<&'static str> {
     if token_addressed {
-        caps.retain(|id| !matches!(*id, "agent.dispatch" | "agents.run"));
+        caps.retain(|id| *id != "agent.dispatch");
     }
     caps
 }
@@ -602,6 +625,52 @@ fn agent_dispatch_admit<'a>(
     Ok((agent, worktree, issue_id, prompt, stage, exec_env, identity))
 }
 
+/// `agents.run` onto an agent-only `exec_env` (THE-2878): the
+/// `workers.spawn` body it becomes, or `None` when `exec_env` is absent or
+/// not agent-only (the ordinary headless launch). A harness choice other
+/// than `worker` and a `stage` are refused with the reason. Pure over `cfg`.
+fn agents_run_worker_alias(
+    cfg: &Config,
+    args: &serde_json::Value,
+) -> Result<Option<serde_json::Value>, String> {
+    let Some(env) = str_arg(args, "exec_env") else {
+        return Ok(None);
+    };
+    let agent_only = cfg
+        .env
+        .get(env)
+        .is_some_and(|e| e.placement == thegn_core::config::PlacementMode::AgentOnly);
+    if !agent_only {
+        return Ok(None);
+    }
+    admit_exec_env(cfg, env)?;
+    if let Some(refusal) = thegn_core::worker_api::agent_run_alias_refusal(
+        env,
+        str_arg(args, "agent").unwrap_or_default(),
+        None,
+        false,
+    ) {
+        return Err(refusal);
+    }
+    if str_arg(args, "stage").is_some() {
+        return Err(format!(
+            "agent-only env {env} runs its provider's own agent; a pipeline stage cannot be \
+             applied (use workers_spawn)"
+        ));
+    }
+    let request = thegn_core::worker_api::WorkerSpawnRequest {
+        env: env.to_string(),
+        worktree: str_arg(args, "worktree").unwrap_or_default().to_string(),
+        prompt: str_arg(args, "prompt").unwrap_or_default().to_string(),
+        issue_id: str_arg(args, "issue_id").map(str::to_string),
+        ..Default::default()
+    };
+    request.validate()?;
+    serde_json::to_value(request)
+        .map(Some)
+        .map_err(|e| e.to_string())
+}
+
 fn admit_exec_env(cfg: &Config, env_name: &str) -> Result<(), String> {
     thegn_core::identity::validate_path_identity_name(env_name, "execution env name", false)
         .map_err(|error| error.to_string())?;
@@ -657,7 +726,8 @@ fn issue_write_call(
 }
 
 /// The state tools' clean no-daemon answer (the JSON-RPC error message).
-const NO_DAEMON: &str = "daemon not reachable — start thegn or `thegn daemon`";
+const NO_DAEMON: &str =
+    "daemon endpoint unavailable; retry through the allowed host or start `thegn daemon`";
 
 /// Control-route params for the routed state tools (`sessions.resize`,
 /// `sessions.snapshot`, `sessions.split`, `worktrees.open`) from the
@@ -726,7 +796,7 @@ fn routed_params(
     }
     if cap == "dispatches.set_status" {
         let id = params.get("id").ok_or("missing `id`")?;
-        if !id.as_i64().is_some_and(|n| n > 0) {
+        if id.as_i64().is_none_or(|n| n <= 0) {
             return Err("`id` must be a positive integer".into());
         }
     }
@@ -845,6 +915,24 @@ async fn fetch_state(
         "semantic.map" => return semantic_map(cfg, args),
         "semantic.blast_radius" => return semantic_blast_radius(args),
         _ => {}
+    }
+    // THE-2878: `agents.run` with an agent-only `exec_env` is a thin alias
+    // for `workers.spawn`; `workers.spawn` itself names its env, which must be
+    // on the owner's `[mcp.serve] allowed_envs` list like any MCP env choice.
+    if cap == "agents.run"
+        && let Some(body) = agents_run_worker_alias(cfg, args)?
+    {
+        let client = super::session::connect_read_only(cfg).await;
+        let c = client.map_err(|_| NO_DAEMON.to_string())?;
+        let params = body.as_object().cloned().unwrap_or_default();
+        let (method, path, body) = thegn_svc::control::routes::build_call("workers.spawn", params)?;
+        return c
+            .call_raw(method, &path, body)
+            .await
+            .map_err(|e| e.to_string());
+    }
+    if cap == "workers.spawn" {
+        admit_exec_env(cfg, str_arg(args, "env").unwrap_or_default())?;
     }
     // Admit a dispatch (token path, worktree, identity, stage, task) before
     // connecting: nothing here touches the daemon or the roster.
@@ -968,7 +1056,14 @@ async fn fetch_state(
                 "worktree".into(),
                 json!(worktree.to_string_lossy().to_string()),
             );
-            let (method, path, body) = thegn_svc::control::routes::build_call(cap, params)?;
+            let (method, path, body) = thegn_svc::control::routes::build_call(cap, params)
+                .map_err(|error| {
+                    if cap == "issues.list" {
+                        format!("\0jsonrpc:-32602:{error}")
+                    } else {
+                        error
+                    }
+                })?;
             c.call_raw(method, &path, body)
                 .await
                 .map_err(|e| e.to_string())
@@ -978,15 +1073,28 @@ async fn fetch_state(
         // `notify.push` arguments are exactly the validated `PushedNote`
         // caller fields (automation ancestry is never MCP-supplied).
         "merge.add" | "notify.push" => {
-            let c = client.map_err(|_| NO_DAEMON.to_string())?;
+            let c = client.map_err(|error| {
+                if cap == "notify.push" {
+                    notification_control_error_message(error)
+                } else {
+                    NO_DAEMON.to_string()
+                }
+            })?;
             let mut params = args.as_object().cloned().unwrap_or_default();
             if cap == "merge.add" && !params.contains_key("worktree") {
                 params.insert("worktree".into(), json!(serving_worktree));
             }
-            let (method, path, body) = thegn_svc::control::routes::build_call(cap, params)?;
+            let (method, path, body) = thegn_svc::control::routes::build_call(cap, params)
+                .map_err(|error| {
+                    if cap == "issues.list" {
+                        format!("\0jsonrpc:-32602:{error}")
+                    } else {
+                        error
+                    }
+                })?;
             c.call_raw(method, &path, body)
                 .await
-                .map_err(|e| e.to_string())
+                .map_err(state_control_error_message)
         }
         "pr.status" => {
             let c = client.map_err(|_| NO_DAEMON.to_string())?;
@@ -1050,31 +1158,57 @@ async fn fetch_state(
         | "approvals.request"
         | "merge.drain"
         // THE-2197: the Lead's kill switch (no args; resume is never MCP).
-        | "automations.pause" => {
+        | "automations.pause"
+        // THE-2878: agent-only cloud workers (`workers.approve` is never MCP).
+        | "workers.spawn"
+        | "workers.list"
+        | "workers.status"
+        | "workers.transcript"
+        | "workers.send"
+        | "workers.interrupt"
+        | "workers.collect"
+        | "workers.cancel" => {
             let c = client.map_err(|_| NO_DAEMON.to_string())?;
             let mut params = args
                 .as_object()
                 .cloned()
                 .ok_or("state tool arguments must be an object")?;
+            if matches!(cap, "workers.status" | "workers.transcript") {
+                let id = params
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or("missing `id`")?;
+                let (method, path, body) = thegn_svc::control::routes::build_call(
+                    "workers.status",
+                    serde_json::Map::from_iter([("id".to_string(), json!(id))]),
+                )?;
+                let status = c
+                    .call_raw(method, &path, body)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                if !worker_view_matches_worktree(&status["worker"], serving_worktree) {
+                    return Err(format!("tool `{cap}` is scoped to the server's worktree"));
+                }
+            }
             if cap == "notifications.list" && !params.contains_key("worktree") {
                 params.insert("worktree".into(), json!(serving_worktree));
             }
             let (method, path, body) = thegn_svc::control::routes::build_call(cap, params)?;
-            c.call_raw(method, &path, body)
+            let mut result = c
+                .call_raw(method, &path, body)
                 .await
-                .map_err(|e| e.to_string())
+                .map_err(state_control_error_message)?;
+            if cap == "workers.list"
+                && let Some(workers) = result["workers"].as_array_mut()
+            {
+                workers.retain(|worker| worker_view_matches_worktree(worker, serving_worktree));
+            }
+            Ok(result)
         }
         // A pure filesystem read of the harness session stores — answered
         // locally, no daemon required (like the worktrees.list DB fallback).
         "agent.sessions" => {
-            let known: std::collections::HashSet<String> = thegn_core::db::Db::open()
-                .ok()
-                .and_then(|db| {
-                    use thegn_core::store::WorkspaceStore;
-                    db.worktrees().ok()
-                })
-                .map(|rows| rows.into_iter().map(|r| r.worktree).collect())
-                .unwrap_or_default();
+            let known = known_agent_worktrees()?;
             let filter = thegn_svc::sessions::SessionFilter {
                 worktree: Some(serving_worktree),
                 harness: str_arg(args, "harness"),
@@ -1198,6 +1332,8 @@ async fn fetch_state(
                 issue: str_arg(args, "issue").map(str::to_string),
                 branch: str_arg(args, "branch").map(str::to_string),
                 env_name: create_env.map(str::to_string),
+                base: None,
+                template: None,
             };
             let info = c.worktree_create(&request).await.map_err(|e| e.to_string())?;
             serde_json::to_value(&info).map_err(|e| e.to_string())
@@ -1308,7 +1444,6 @@ async fn fetch_state(
         // and `POST /v1/dispatches/{id}/status` do; no extra interlock.
         "git.stage"
         | "git.commit"
-        | "calendar.ingest"
         | "sessions.resize"
         | "sessions.split"
         | "worktrees.open"
@@ -1360,7 +1495,7 @@ async fn fetch_state(
         }
         // Tracker writes: `write`, as `POST /v1/issues/{id}` and its comment
         // route require. `account`/`repo` travel in the query string.
-        "issues.update" | "issues.comment" => {
+        "issues.create" | "issues.update" | "issues.comment" => {
             let (method, path, body) = issue_write_call(cap, args)?;
             let c = client.map_err(|_| NO_DAEMON.to_string())?;
             c.call_raw(method, &path, body)
@@ -1400,6 +1535,10 @@ async fn fetch_state(
     }
 }
 
+fn worker_view_matches_worktree(worker: &serde_json::Value, serving_worktree: &str) -> bool {
+    worker["worktree"].as_str() == Some(serving_worktree)
+}
+
 fn sessions_for_worktree(
     sessions: Vec<thegn_svc::control::SessionInfo>,
     worktree: &str,
@@ -1426,6 +1565,7 @@ fn state_control_error_message(error: anyhow::Error) -> String {
         .and_then(|request| match request.code() {
             Some(thegn_svc::control::ControlErrorCode::NotFound) => Some(-32004),
             Some(thegn_svc::control::ControlErrorCode::Unavailable) => Some(-32003),
+            Some(thegn_svc::control::ControlErrorCode::BadRequest) => Some(-32602),
             _ => None,
         });
     let is_transport_unavailable = error
@@ -1440,10 +1580,69 @@ fn state_control_error_message(error: anyhow::Error) -> String {
         || error
             .downcast_ref::<thegn_svc::control::client::ControlTransportError>()
             .is_some();
-    let code = request_code
-        .or_else(|| is_transport_unavailable.then_some(-32003))
-        .unwrap_or(-32000);
+    if is_transport_unavailable {
+        return format!("\0jsonrpc:-32003:{NO_DAEMON}");
+    }
+    let code = request_code.unwrap_or(-32000);
     format!("\0jsonrpc:{code}:{error}")
+}
+
+fn notification_control_error_message(error: anyhow::Error) -> String {
+    let request_code = error
+        .downcast_ref::<thegn_svc::control::client::ControlRequestError>()
+        .and_then(|request| match request.code() {
+            Some(thegn_svc::control::ControlErrorCode::Unavailable) => Some(-32003),
+            Some(thegn_svc::control::ControlErrorCode::BadRequest) => Some(-32602),
+            _ => None,
+        });
+    let endpoint_failure = error
+        .to_string()
+        .contains("THEGN_CONTROL_ADDR is set but the daemon's Lead listener is unreachable")
+        || error
+            .to_string()
+            .starts_with("no thegn pane daemon is running")
+        || error
+            .downcast_ref::<thegn_svc::control::client::ControlTransportError>()
+            .is_some()
+        || error
+            .downcast_ref::<thegn_svc::control::client::ControlBoundError>()
+            .is_some_and(|bound| {
+                matches!(
+                    bound,
+                    thegn_svc::control::client::ControlBoundError::ConnectTimeout
+                        | thegn_svc::control::client::ControlBoundError::RequestTimeout
+                )
+            })
+        || error.chain().any(|cause| {
+            cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
+                matches!(
+                    io.kind(),
+                    std::io::ErrorKind::NotFound
+                        | std::io::ErrorKind::ConnectionRefused
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::TimedOut
+                )
+            })
+        });
+    if endpoint_failure {
+        let message = if std::env::var_os("THEGN_SANDBOX").is_some() {
+            "The sandbox cannot reach the daemon notification endpoint; retry through the allowed host path or start `thegn daemon`"
+        } else {
+            "The daemon notification endpoint is unavailable; check daemon health and retry, or start `thegn daemon`"
+        };
+        return format!("\0jsonrpc:-32003:{message}");
+    }
+    let code = request_code.unwrap_or(-32000);
+    format!("\0jsonrpc:{code}:{error}")
+}
+
+fn state_error_message(error: anyhow::Error) -> String {
+    let error = crate::classify_read_only_state_error(error);
+    if let Some(message) = crate::sandbox_state_error_message(&error) {
+        message
+    } else {
+        error.to_string()
+    }
 }
 
 fn redact_snapshot_credentials(text: String, ansi: Vec<u8>) -> (String, Vec<u8>) {
@@ -1454,9 +1653,7 @@ fn redact_snapshot_credentials(text: String, ansi: Vec<u8>) -> (String, Vec<u8>)
                 let Some((key, _)) = part.split_once('=') else {
                     return part.to_string();
                 };
-                let key = key.trim_matches(|ch: char| {
-                    !ch.is_ascii_alphanumeric() && ch != '_'
-                });
+                let key = key.trim_matches(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_');
                 if !thegn_core::redact::is_sensitive(key) {
                     return part.to_string();
                 }
@@ -1477,17 +1674,25 @@ fn redact_snapshot_credentials(text: String, ansi: Vec<u8>) -> (String, Vec<u8>)
     let mut start = 0;
     while start < ansi.len() {
         let mut end = start;
-        while end < ansi.len() && !ansi[end].is_ascii_whitespace() {
+        while end < ansi.len()
+            && !ansi[end].is_ascii_whitespace()
+            && cursor_position_end(&ansi, end).is_none()
+        {
             end += 1;
+        }
+        if end == start
+            && let Some(cursor_end) = cursor_position_end(&ansi, start)
+        {
+            redacted_ansi.extend_from_slice(&ansi[start..cursor_end]);
+            start = cursor_end;
+            continue;
         }
         let chunk = &ansi[start..end];
         if let Some(equal) = chunk.iter().position(|byte| *byte == b'=') {
             let mut key = Vec::new();
             let mut index = 0;
             while index < equal {
-                if ansi[start + index] == 0x1b
-                    && ansi.get(start + index + 1) == Some(&b'[')
-                {
+                if ansi[start + index] == 0x1b && ansi.get(start + index + 1) == Some(&b'[') {
                     index += 2;
                     while index < equal && !(b'@'..=b'~').contains(&ansi[start + index]) {
                         index += 1;
@@ -1500,13 +1705,14 @@ fn redact_snapshot_credentials(text: String, ansi: Vec<u8>) -> (String, Vec<u8>)
                     index += 1;
                 }
             }
-            let key = key
-                .iter()
-                .copied()
-                .skip_while(|byte| !byte.is_ascii_alphanumeric() && *byte != b'_')
-                .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
-                .collect::<Vec<_>>();
-            let sensitive = std::str::from_utf8(&key)
+            // Trim the key exactly as the text scrub does (both ends only), so
+            // `x-auth-token=` or `db.password=` is judged on the same key in
+            // `ansi_b64` as in `text`.
+            let keep = |byte: &u8| byte.is_ascii_alphanumeric() || *byte == b'_';
+            let first = key.iter().position(keep).unwrap_or(key.len());
+            let last = key.iter().rposition(keep).map_or(first, |i| i + 1);
+            let key = &key[first..last];
+            let sensitive = std::str::from_utf8(key)
                 .ok()
                 .is_some_and(thegn_core::redact::is_sensitive);
             if sensitive {
@@ -1518,13 +1724,39 @@ fn redact_snapshot_credentials(text: String, ansi: Vec<u8>) -> (String, Vec<u8>)
         } else {
             redacted_ansi.extend_from_slice(chunk);
         }
-        if end < ansi.len() {
+        if end < ansi.len() && cursor_position_end(&ansi, end).is_none() {
             redacted_ansi.push(ansi[end]);
+            start = end + 1;
+        } else {
+            start = end;
         }
-        start = end.saturating_add(1);
     }
     let ansi = redacted_ansi;
     (text, ansi)
+}
+
+/// End of a daemon repaint cursor-position escape (`ESC[row;colH`). The
+/// sequence separates rows even when the painted row has no trailing blanks.
+fn cursor_position_end(bytes: &[u8], start: usize) -> Option<usize> {
+    if bytes.get(start..start + 2)? != b"\x1b[" {
+        return None;
+    }
+    let mut index = start + 2;
+    let mut digits = 0;
+    let mut separator = false;
+    while let Some(byte) = bytes.get(index) {
+        match byte {
+            b'0'..=b'9' => digits += 1,
+            b';' if !separator && digits > 0 => {
+                separator = true;
+                digits = 0;
+            }
+            b'H' if separator && digits > 0 => return Some(index + 1),
+            _ => return None,
+        }
+        index += 1;
+    }
+    None
 }
 
 /// A tool call's string argument by name (the JSON-RPC `arguments` object,
@@ -1566,7 +1798,7 @@ fn semantic_map(cfg: &Config, args: &serde_json::Value) -> Result<serde_json::Va
         .map(|b| (b as usize).max(1))
         .unwrap_or_else(|| cfg.semantic.budget());
     let cap = cfg.semantic.file_cap();
-    let db = thegn_core::db::Db::open_read_only_current().map_err(|e| e.to_string())?;
+    let db = thegn_core::db::Db::open_read_only_current().map_err(state_error_message)?;
     let load =
         crate::repo_index::load_repo_map_read_only(&root, cap, db.as_ref(), str_arg(args, "file"))
             .map_err(|e| e.to_string())?;
@@ -1574,6 +1806,8 @@ fn semantic_map(cfg: &Config, args: &serde_json::Value) -> Result<serde_json::Va
     Ok(json!({
         "worktree": root.to_string_lossy(),
         "has_indexable_files": load.has_ts_files,
+        "available": load.unavailable.is_none(),
+        "message": load.unavailable.as_ref().map(ToString::to_string),
         "partial": load.map.partial(),
         "total": load.map.total(),
         "shown": rows.len(),
@@ -1588,7 +1822,7 @@ fn semantic_map(cfg: &Config, args: &serde_json::Value) -> Result<serde_json::Va
 fn semantic_blast_radius(args: &serde_json::Value) -> Result<serde_json::Value, String> {
     use serde_json::json;
     let root = semantic_root(args);
-    let db = thegn_core::db::Db::open_read_only_current().map_err(|e| e.to_string())?;
+    let db = thegn_core::db::Db::open_read_only_current().map_err(state_error_message)?;
     match db
         .as_ref()
         .and_then(|db| crate::blast_radius::blast_report_for_worktree(&root, db))
@@ -1644,14 +1878,20 @@ fn open_spec_from_args(args: &serde_json::Value) -> Result<thegn_svc::control::O
         _ => Vec::new(),
     };
 
-    let rows = args
-        .get("rows")
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(24) as u16;
-    let cols = args
-        .get("cols")
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(80) as u16;
+    // Bound the geometry before narrowing to u16: a bare `as u16` wrapped
+    // 65560 to 24 (and 65536 to 0), slipping past the daemon's size check.
+    let dim = |key: &str, default: u16, max: u16| -> Result<u16, String> {
+        match args.get(key) {
+            None => Ok(default),
+            Some(v) => v
+                .as_u64()
+                .filter(|n| *n <= u64::from(max))
+                .and_then(|n| u16::try_from(n).ok())
+                .ok_or_else(|| format!("`{key}` must be an integer from 0 to {max}")),
+        }
+    };
+    let rows = dim("rows", 24, thegn_svc::control::MAX_PTY_ROWS)?;
+    let cols = dim("cols", 80, thegn_svc::control::MAX_PTY_COLS)?;
 
     let agent = str_arg(args, "agent").map(|agent| AgentLaunch {
         agent: agent.to_string(),
@@ -1684,6 +1924,10 @@ fn open_spec_from_args(args: &serde_json::Value) -> Result<thegn_svc::control::O
         adopt: false,
         already_capped: false,
         automation_origin: None,
+        pane_request_id: None,
+        secret_env_file_path: None,
+        program: None,
+        parent_session: None,
     })
 }
 
@@ -1691,7 +1935,8 @@ fn open_spec_from_args(args: &serde_json::Value) -> Result<thegn_svc::control::O
 /// the control API's `WorktreeInfo`.
 fn db_worktrees() -> Result<Vec<serde_json::Value>, String> {
     use thegn_core::store::WorkspaceStore;
-    let Some(db) = thegn_core::db::Db::open_read_only_current().map_err(|e| e.to_string())? else {
+    let Some(db) = thegn_core::db::Db::open_read_only_current().map_err(state_error_message)?
+    else {
         return Ok(Vec::new());
     };
     let rows = db.worktrees().map_err(|e| e.to_string())?;
@@ -1707,6 +1952,23 @@ fn db_worktrees() -> Result<Vec<serde_json::Value>, String> {
             })
         })
         .collect())
+}
+
+fn known_agent_worktrees() -> Result<std::collections::HashSet<String>, String> {
+    known_agent_worktrees_with(thegn_core::db::Db::open_read_only_current)
+}
+
+fn known_agent_worktrees_with(
+    open: impl FnOnce() -> anyhow::Result<Option<thegn_core::db::Db>>,
+) -> Result<std::collections::HashSet<String>, String> {
+    use thegn_core::store::WorkspaceStore;
+
+    let Some(db) = open().map_err(state_error_message)? else {
+        return Ok(std::collections::HashSet::new());
+    };
+    db.worktree_paths()
+        .map(|paths| paths.into_iter().collect())
+        .map_err(|error| error.to_string())
 }
 
 fn list(cfg: &Config) -> Result<()> {
@@ -1746,10 +2008,13 @@ fn list(cfg: &Config) -> Result<()> {
 fn source_label(srv: &thegn_core::mcp::config::McpServerConfig) -> String {
     use thegn_core::mcp::config::McpSource;
     match &srv.source {
-        Some(McpSource::Npm { package, version }) => format!("npm {package}@{version}"),
+        Some(McpSource::Npm {
+            package, version, ..
+        }) => format!("npm {package}@{version}"),
         Some(McpSource::Cargo {
             crate_name,
             version,
+            ..
         }) => format!("cargo {crate_name}@{version}"),
         None => "(none)".to_string(),
     }
@@ -1771,7 +2036,19 @@ fn host_install_choice(
     })
 }
 
-fn install(cfg: &Config, name: &str, unsafe_host_install: bool) -> Result<()> {
+fn mcp_install_tool(
+    source: &thegn_core::mcp::config::McpSource,
+    name: &str,
+) -> Result<thegn_core::managed_tool::ManagedTool> {
+    source.validate_bin_name(name).map_err(anyhow::Error::msg)?;
+    Ok(source.tool_for(name))
+}
+
+fn install_mcp_source(
+    cfg: &Config,
+    name: &str,
+    install_tool: impl FnOnce(&thegn_core::managed_tool::ManagedTool) -> Result<()>,
+) -> Result<thegn_core::managed_tool::ManagedTool> {
     let Some(srv) = cfg.mcp_servers.get(name) else {
         bail!("no such MCP server `{name}` in [mcp_servers]");
     };
@@ -1780,7 +2057,7 @@ fn install(cfg: &Config, name: &str, unsafe_host_install: bool) -> Result<()> {
             "MCP server `{name}` has no `source` to install (put its binary on PATH, or add [mcp_servers.{name}.source])"
         );
     };
-    // Grant check: the declared grants must cover this acquisition.
+    let tool = mcp_install_tool(source, name)?;
     let grants = Grants::new(srv.grants.clone());
     let action = source.install_action();
     if !grants.allows(&action) {
@@ -1789,31 +2066,149 @@ fn install(cfg: &Config, name: &str, unsafe_host_install: bool) -> Result<()> {
             grants.deny_reason(&action)
         );
     }
-    let tool = source.to_tool(name, name);
+    install_tool(&tool)?;
+    Ok(tool)
+}
+
+fn install(cfg: &Config, name: &str, unsafe_host_install: bool) -> Result<()> {
     let choice = host_install_choice(
         unsafe_host_install,
         std::io::IsTerminal::is_terminal(&std::io::stdin()),
     )?;
-    crate::managed_tool::install_with(&tool, false, choice)?;
+    let tool = install_mcp_source(cfg, name, |tool| {
+        crate::managed_tool::install_with(tool, false, choice)
+    })?;
     outln!("installed `{name}` → {}", tool.bin_path().display());
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use super::agents_run_worker_alias;
     use super::allowed_state_caps;
     use super::explain_key;
     use super::fetch_state;
     use super::host_install_choice;
     use super::input_payload;
+    use super::install_mcp_source;
     use super::issue_write_call;
+
+    use super::open_spec_from_args;
+
+    use super::known_agent_worktrees_with;
+    use super::notification_control_error_message;
     use super::redact_snapshot_credentials;
     use super::routed_params;
     use super::sessions_for_worktree;
+    use super::state_error_message;
     use super::state_fetch_jsonrpc_error;
     use super::with_terminal_search_opt_in;
     use thegn_core::config::Config;
     use thegn_core::control::ScopeSet;
+
+    #[test]
+    fn agent_sessions_known_worktrees_use_read_only_db_and_surface_errors() {
+        use thegn_core::store::WorkspaceStore;
+
+        let dir = tempfile::tempdir().expect("temporary DB directory");
+        let path = dir.path().join("state.db");
+        let writer = thegn_core::db::Db::open_at(&path).expect("create state DB");
+        writer
+            .put_worktree("tab", "/repo", "/repo/feature", "feature", None, None)
+            .expect("register worktree");
+        drop(writer);
+
+        let known =
+            known_agent_worktrees_with(|| thegn_core::db::Db::open_read_only_current_at(&path))
+                .expect("read registered worktrees");
+        assert!(known.contains("/repo/feature"));
+
+        let missing = known_agent_worktrees_with(|| Ok(None)).expect("missing DB is empty");
+        assert!(missing.is_empty());
+
+        let error = known_agent_worktrees_with(|| Err(anyhow::anyhow!("state DB unavailable")))
+            .expect_err("DB errors must reach the MCP caller");
+        assert!(error.contains("state DB unavailable"));
+    }
+
+    #[test]
+    fn mcp_install_selects_declared_binary_and_recognizes_current_copy() {
+        let dir = tempfile::tempdir().expect("managed install directory");
+        let bin = dir.path().join("node_modules/.bin/mcp-server-git");
+        std::fs::create_dir_all(bin.parent().expect("bin parent")).expect("create bin dir");
+        std::fs::write(&bin, "fixture").expect("write installed binary");
+        std::fs::write(dir.path().join(".version"), "0.5.0\n").expect("write version marker");
+
+        let mut cfg = Config::default();
+        cfg.mcp_servers.insert(
+            "git".into(),
+            thegn_core::mcp::config::McpServerConfig {
+                source: Some(thegn_core::mcp::config::McpSource::Npm {
+                    package: "@modelcontextprotocol/server-git".into(),
+                    version: "0.5.0".into(),
+                    bin: Some("mcp-server-git".into()),
+                }),
+                grants: vec![thegn_core::grants::Grant {
+                    kind: "npm:install".into(),
+                    scope: "@modelcontextprotocol/*".into(),
+                }],
+                ..Default::default()
+            },
+        );
+
+        let mut acquisitions = 0;
+        let tool = install_mcp_source(&cfg, "git", |tool| {
+            assert!(
+                tool.bin_path()
+                    .ends_with("node_modules/.bin/mcp-server-git")
+            );
+            assert!(tool.is_current_at(dir.path()));
+            if !tool.is_current_at(dir.path()) {
+                acquisitions += 1;
+            }
+            Ok(())
+        })
+        .expect("install selection succeeds");
+        assert_eq!(tool.name, "git");
+        assert_eq!(acquisitions, 0, "already-current binary is reused");
+    }
+
+    #[test]
+    fn stdio_validates_envelopes_before_suppressing_notifications() {
+        let (registry, _) = thegn_core::help::HelpRegistry::build(&[], &[]);
+        let router = thegn_core::mcp::docs::DocsRouter::new(
+            &registry,
+            serde_json::json!({}),
+            serde_json::json!({}),
+            vec![],
+            &crate::fff_backend::fuzzy_rank,
+            |_| String::new(),
+        );
+        let input = concat!(
+            "{}\n",
+            r#"{"jsonrpc":"1.0","id":9,"method":"ping"}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":7,"method":"ping"}"#,
+            "\n",
+        );
+        let mut output = Vec::new();
+        super::pump_stdio(std::io::Cursor::new(input), &mut output, &router).unwrap();
+        let output = String::from_utf8(output).unwrap();
+        let replies: Vec<serde_json::Value> = output
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+
+        assert_eq!(replies.len(), 3, "{replies:?}");
+        assert_eq!(replies[0]["error"]["code"], -32600, "{replies:?}");
+        assert_eq!(replies[0]["id"], serde_json::Value::Null, "{replies:?}");
+        assert_eq!(replies[1]["error"]["code"], -32600, "{replies:?}");
+        assert_eq!(replies[1]["id"], 9, "{replies:?}");
+        assert_eq!(replies[2]["id"], 7, "{replies:?}");
+        assert_eq!(replies[2]["result"], serde_json::json!({}), "{replies:?}");
+    }
 
     const READ_CAPS: &[&str] = &[
         // THE-2020: the provider fleet inventory read (no daemon required at
@@ -1824,7 +2219,6 @@ mod tests {
         "sessions.search",
         "worktrees.list",
         "worktrees.sandbox_profile",
-        "preview.fetch",
         "git.status",
         "merge.list",
         "leases.list",
@@ -1851,6 +2245,10 @@ mod tests {
         "approvals.list",
         // b163.
         "producers.status",
+        // THE-2878: the cloud-worker ledger reads.
+        "workers.list",
+        "workers.status",
+        "workers.transcript",
     ];
 
     #[test]
@@ -1869,15 +2267,20 @@ mod tests {
             Ok(serde_json::json!({ "sessions": sessions_for_worktree(sessions.clone(), "/repo/current") }))
         })
         .with_worktree_scope(Some("/repo/current".to_string()));
-        let reply = router.call("sessions_list", &serde_json::json!({})).unwrap().unwrap();
-        let payload: serde_json::Value = serde_json::from_str(
-            reply["content"][0]["text"].as_str().unwrap(),
-        ).unwrap();
+        let reply = router
+            .call("sessions_list", &serde_json::json!({}))
+            .unwrap()
+            .unwrap();
+        let payload: serde_json::Value =
+            serde_json::from_str(reply["content"][0]["text"].as_str().unwrap()).unwrap();
         let rows = payload["sessions"].as_array().unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["worktree"], "/repo/current");
         let rejected = router
-            .call("sessions_list", &serde_json::json!({"worktree":"/repo/other"}))
+            .call(
+                "sessions_list",
+                &serde_json::json!({"worktree":"/repo/other"}),
+            )
             .expect("known tool")
             .unwrap_err();
         assert_eq!(rejected.0, -32602);
@@ -1886,19 +2289,18 @@ mod tests {
     #[test]
     fn mcp_snapshot_redacts_credentials_in_text_and_ansi() {
         let original = "API_TOKEN=mcp-snapshot-secret".to_string();
-        let (text, ansi) = redact_snapshot_credentials(
-            original.clone(),
-            original.as_bytes().to_vec(),
-        );
-        let router = thegn_core::mcp::state::StateRouter::new(vec!["sessions.snapshot"], move |_, _| {
-            Ok(serde_json::json!({
-                "text": text,
-                "ansi_b64": base64::Engine::encode(
-                    &base64::engine::general_purpose::STANDARD,
-                    ansi.clone(),
-                ),
-            }))
-        });
+        let (text, ansi) =
+            redact_snapshot_credentials(original.clone(), original.as_bytes().to_vec());
+        let router =
+            thegn_core::mcp::state::StateRouter::new(vec!["sessions.snapshot"], move |_, _| {
+                Ok(serde_json::json!({
+                    "text": text,
+                    "ansi_b64": base64::Engine::encode(
+                        &base64::engine::general_purpose::STANDARD,
+                        ansi.clone(),
+                    ),
+                }))
+            });
         let reply = router
             .call("sessions_snapshot", &serde_json::json!({"session":"s1"}))
             .unwrap()
@@ -1906,12 +2308,22 @@ mod tests {
         let encoded = reply["content"][0]["text"].as_str().unwrap();
         assert!(!encoded.contains("mcp-snapshot-secret"));
         let payload: serde_json::Value = serde_json::from_str(encoded).unwrap();
-        assert!(!payload["text"].as_str().unwrap().contains("mcp-snapshot-secret"));
+        assert!(
+            !payload["text"]
+                .as_str()
+                .unwrap()
+                .contains("mcp-snapshot-secret")
+        );
         let ansi = base64::Engine::decode(
             &base64::engine::general_purpose::STANDARD,
             payload["ansi_b64"].as_str().unwrap(),
-        ).unwrap();
-        assert!(!String::from_utf8(ansi).unwrap().contains("mcp-snapshot-secret"));
+        )
+        .unwrap();
+        assert!(
+            !String::from_utf8(ansi)
+                .unwrap()
+                .contains("mcp-snapshot-secret")
+        );
     }
 
     #[test]
@@ -1922,6 +2334,59 @@ mod tests {
                 (code, message.to_string())
             );
         }
+    }
+
+    #[test]
+    fn readonly_wal_failure_is_a_safe_jsonrpc_state_error() {
+        // The sandbox-specific recovery wording is keyed on the sandbox marker.
+        let _env = crate::testenv::EnvVarGuard::set(&[("THEGN_SANDBOX", "1")]);
+        let error = anyhow::Error::new(thegn_core::db::ReadOnlyOpenError::WalWithoutIndex {
+            path: std::path::PathBuf::from("/private/state/thegn.db"),
+        });
+        let message = state_error_message(error);
+        let (code, rendered) = state_fetch_jsonrpc_error(message);
+        assert_eq!(code, -32000);
+        assert!(rendered.contains("sandbox cannot recover it"));
+        assert!(rendered.contains("allowed host or daemon path"));
+        assert!(!rendered.contains("/private/state"));
+        let response = serde_json::json!({
+            "jsonrpc": "2.0", "id": 9,
+            "error": { "code": code, "message": rendered }
+        });
+        assert_eq!(response["jsonrpc"], "2.0");
+        assert!(response["error"]["code"].is_i64());
+        assert!(response["error"]["message"].is_string());
+    }
+
+    #[test]
+    fn notification_transport_failure_uses_safe_jsonrpc_unavailable_mapping() {
+        let _env = crate::testenv::EnvVarGuard::set(&[("THEGN_SANDBOX", "1")]);
+        let message = notification_control_error_message(anyhow::Error::new(
+            thegn_svc::control::client::ControlTransportError,
+        ));
+        let (code, rendered) = state_fetch_jsonrpc_error(message);
+        assert_eq!(code, -32003);
+        assert!(rendered.contains("sandbox cannot reach the daemon notification endpoint"));
+        assert!(rendered.contains("allowed host"));
+        assert!(rendered.contains("thegn daemon"));
+
+        let disappeared =
+            anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::ConnectionRefused))
+                .context("connect failed for /private/control/endpoint.sock");
+        let message = notification_control_error_message(disappeared);
+        let (code, rendered) = state_fetch_jsonrpc_error(message);
+        assert_eq!(code, -32003);
+        assert!(rendered.contains("sandbox cannot reach"));
+        assert!(!rendered.contains("/private/control"));
+
+        let authorization = thegn_svc::control::client::ControlRequestError::with_code(
+            403,
+            "write scope required",
+            Some(thegn_svc::control::ControlErrorCode::NoScope),
+        );
+        let message = notification_control_error_message(anyhow::Error::new(authorization));
+        assert!(message.contains("write scope required"));
+        assert!(!message.contains("daemon endpoint unavailable"));
     }
 
     /// The Lead's write-scoped MCP tools (THE-2172).
@@ -1970,7 +2435,7 @@ mod tests {
             sorted(READ_CAPS.to_vec()),
             "--scopes read"
         );
-        assert_eq!(READ_CAPS.len(), 31);
+        assert_eq!(READ_CAPS.len(), 33);
     }
 
     #[test]
@@ -1990,7 +2455,6 @@ mod tests {
         assert!(allowed.contains(&"sessions.open"), "{allowed:?}");
         assert!(allowed.contains(&"sessions.kill"), "{allowed:?}");
         assert!(allowed.contains(&"editor.open"), "{allowed:?}");
-        assert!(allowed.contains(&"calendar.ingest"), "{allowed:?}");
         assert!(!allowed.contains(&"git.stage"), "{allowed:?}");
         assert!(!allowed.contains(&"git.commit"), "{allowed:?}");
         assert!(!allowed.contains(&"sessions.input"), "{allowed:?}");
@@ -2012,6 +2476,7 @@ mod tests {
         expected.push("merge.add");
         expected.push("merge.drain");
         expected.push("worktrees.create");
+        expected.push("workers.collect");
         assert_eq!(
             sorted(allowed_state_caps(ScopeSet::parse("read,git"), false)),
             sorted(expected),
@@ -2076,6 +2541,84 @@ mod tests {
         }
         assert!(!allowed_state_caps(ScopeSet::parse("read"), true).contains(&"automations.pause"));
         assert!(allowed_state_caps(ScopeSet::parse("write"), false).contains(&"automations.pause"));
+    }
+
+    #[test]
+    fn workers_approve_is_never_an_mcp_tool_and_writes_need_write() {
+        for scopes in ["none", "read", "write", "git", "merge_add", "exec", "admin"] {
+            let allowed = allowed_state_caps(ScopeSet::parse(scopes), true);
+            assert!(!allowed.contains(&"workers.approve"), "--scopes {scopes}");
+        }
+        let read = allowed_state_caps(ScopeSet::parse("read"), false);
+        let write = allowed_state_caps(ScopeSet::parse("write"), false);
+        for cap in [
+            "workers.spawn",
+            "workers.send",
+            "workers.interrupt",
+            "workers.cancel",
+        ] {
+            assert!(!read.contains(&cap), "--scopes read must not grant {cap}");
+            assert!(write.contains(&cap), "--scopes write must grant {cap}");
+        }
+        assert!(!write.contains(&"workers.collect"), "collect is git-scoped");
+    }
+
+    fn worker_cfg(allowed: bool) -> Config {
+        let mut cfg = Config::default();
+        cfg.env.insert(
+            "cloud".into(),
+            thegn_core::config::EnvConfig {
+                placement: thegn_core::config::PlacementMode::AgentOnly,
+                provider: thegn_core::config::EnvProviderConfig {
+                    api_version: None,
+                    provider: "fake-worker".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        cfg.env
+            .insert("local".into(), thegn_core::config::EnvConfig::default());
+        if allowed {
+            cfg.mcp.serve.allowed_envs = vec!["cloud".into(), "local".into()];
+        }
+        cfg
+    }
+
+    #[test]
+    fn agents_run_on_an_agent_only_env_becomes_workers_spawn() {
+        let args = |agent: &str, env: &str| {
+            serde_json::json!({
+                "agent": agent,
+                "worktree": "/w/feature",
+                "issue_id": "linear:THE-1",
+                "prompt": "fix it",
+                "exec_env": env,
+            })
+        };
+        let cfg = worker_cfg(true);
+        let body = agents_run_worker_alias(&cfg, &args("worker", "cloud"))
+            .unwrap()
+            .expect("routes to workers.spawn");
+        assert_eq!(body["env"], "cloud");
+        assert_eq!(body["worktree"], "/w/feature");
+        assert_eq!(body["issue_id"], "linear:THE-1");
+        // A non-agent-only env keeps the ordinary headless launch.
+        assert!(
+            agents_run_worker_alias(&cfg, &args("worker", "local"))
+                .unwrap()
+                .is_none()
+        );
+        // Harness choice and a stage are refused with the reason.
+        let harness = agents_run_worker_alias(&cfg, &args("claude", "cloud")).unwrap_err();
+        assert!(harness.contains("harness `claude`"), "{harness}");
+        let mut staged = args("worker", "cloud");
+        staged["stage"] = serde_json::json!("review");
+        assert!(agents_run_worker_alias(&cfg, &staged).is_err());
+        // The owner allow list gates the env choice (shared with THE-2792).
+        let denied =
+            agents_run_worker_alias(&worker_cfg(false), &args("worker", "cloud")).unwrap_err();
+        assert!(denied.contains("allowed_envs"), "{denied}");
     }
 
     #[test]
@@ -2328,7 +2871,7 @@ mod tests {
 
     #[test]
     fn issue_writes_need_write_like_http() {
-        for cap in ["issues.update", "issues.comment"] {
+        for cap in ["issues.create", "issues.update", "issues.comment"] {
             assert!(!READ_CAPS.contains(&cap), "{cap} must not be read-scoped");
             for scopes in ["none", "read", "git", "merge_add", "read,git", "exec"] {
                 assert!(
@@ -2343,6 +2886,31 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn issue_create_maps_payload_and_account_to_the_create_route() {
+        let args = serde_json::json!({
+            "title": "Follow-up",
+            "body": "repro steps",
+            "parent_id": "linear:T-1",
+            "labels": ["bug"],
+            "priority": "high",
+            "project_id": "project-id",
+            "account": "work",
+            "repo": "/repo"
+        });
+        let (method, path, body) = issue_write_call("issues.create", &args).unwrap();
+        assert_eq!(method, "POST");
+        assert_eq!(path, "/v1/issues?repo=%2Frepo&account=work");
+        let draft: thegn_core::issue::IssueDraft = serde_json::from_value(body.unwrap()).unwrap();
+        assert_eq!(draft.title, "Follow-up");
+        assert_eq!(draft.body.as_deref(), Some("repro steps"));
+        assert_eq!(draft.parent_id.as_deref(), Some("linear:T-1"));
+        assert_eq!(draft.labels, ["bug"]);
+        assert_eq!(draft.priority, thegn_core::issue::IssuePriority::High);
+        assert_eq!(draft.project_id.as_deref(), Some("project-id"));
+        assert!(!allowed_state_caps(ScopeSet::parse("read"), false).contains(&"issues.create"));
     }
 
     #[test]
@@ -2647,7 +3215,106 @@ api_key = "mcp-token-sentinel-9e0"
         assert!(local.contains(&"agent.dispatch"));
         let token = super::without_local_orchestration(write, true);
         assert!(!token.contains(&"agent.dispatch"));
-        assert!(!token.contains(&"agents.run"));
+        assert!(token.contains(&"agents.run"));
         assert!(token.contains(&"sessions.open"));
+    }
+
+    #[test]
+    fn mcp_snapshot_redacts_punctuated_keys_in_ansi_like_text() {
+        // The text scrub trims only the key's ends; the ANSI scrub used to stop
+        // at the first `-`/`.`, so `x-auth-token` was judged as `x` and the
+        // secret stayed in `ansi_b64` while `text` was masked.
+        let original = "x-auth-token=hunter2 db.password=pw-two".to_string();
+        let ansi = b"\x1b[1mx-auth-token\x1b[0m=hunter2 db.password=pw-two".to_vec();
+        let (text, ansi) = redact_snapshot_credentials(original, ansi);
+        let ansi = String::from_utf8(ansi).unwrap();
+        for secret in ["hunter2", "pw-two"] {
+            assert!(!text.contains(secret), "text leaked {secret}: {text}");
+            assert!(!ansi.contains(secret), "ansi leaked {secret}: {ansi:?}");
+        }
+        // Non-secret keys stay as they were in both.
+        let (text, ansi) =
+            redact_snapshot_credentials("x-mode=fast".to_string(), b"x-mode=fast".to_vec());
+        assert_eq!(text, "x-mode=fast");
+        assert_eq!(ansi, b"x-mode=fast");
+    }
+
+    #[test]
+    fn mcp_snapshot_redacts_credentials_across_daemon_repaint_rows() {
+        use base64::Engine as _;
+        use thegn_core::term_snapshot::{ScreenSnapshot, SnapCell, encode_ansi};
+
+        for (first, second) in [
+            ("mode=fast", "db.password=fixture"),
+            ("db.password=fixture", "mode=fast"),
+        ] {
+            let mut cells = vec![SnapCell::default(); 2 * 24];
+            for (index, ch) in first.chars().enumerate() {
+                cells[index] = SnapCell {
+                    text: ch.to_string(),
+                    ..SnapCell::default()
+                };
+            }
+            for (index, ch) in second.chars().enumerate() {
+                cells[24 + index] = SnapCell {
+                    text: ch.to_string(),
+                    ..SnapCell::default()
+                };
+            }
+            let snapshot = ScreenSnapshot {
+                rows: 2,
+                cols: 24,
+                cursor: (0, 0),
+                cursor_visible: true,
+                alt_screen: false,
+                app_cursor: false,
+                bracketed_paste: false,
+                modify_other_keys: 0,
+                mouse: 0,
+                sgr_mouse: false,
+                utf8_mouse: false,
+                focus_reporting: false,
+                application_keypad: false,
+                alternate_scroll: false,
+                kitty_keyboard_flags: 0,
+                title: String::new(),
+                history_tail: String::new(),
+                cells,
+                seq: 0,
+            };
+            let (text, ansi) =
+                redact_snapshot_credentials(format!("{first}\n{second}"), encode_ansi(&snapshot));
+            let ansi_b64 = base64::engine::general_purpose::STANDARD.encode(&ansi);
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(ansi_b64)
+                .unwrap();
+            let decoded = String::from_utf8(decoded).unwrap();
+            assert!(!text.contains("fixture"), "text leaked: {text}");
+            assert!(!decoded.contains("fixture"), "ansi_b64 leaked: {decoded:?}");
+            assert!(
+                decoded.contains("mode=fast"),
+                "neighbor row lost: {decoded:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sessions_open_refuses_geometry_that_does_not_fit_instead_of_wrapping() {
+        use thegn_svc::control::{MAX_PTY_COLS, MAX_PTY_ROWS};
+        let spec = open_spec_from_args(&serde_json::json!({})).unwrap();
+        assert_eq!((spec.rows, spec.cols), (24, 80));
+        let spec =
+            open_spec_from_args(&serde_json::json!({ "rows": MAX_PTY_ROWS, "cols": MAX_PTY_COLS }))
+                .unwrap();
+        assert_eq!((spec.rows, spec.cols), (MAX_PTY_ROWS, MAX_PTY_COLS));
+        // 65560 used to wrap to 24 and 65536 to 0, passing the daemon's bound.
+        for bad in [
+            serde_json::json!({ "rows": 65_560 }),
+            serde_json::json!({ "cols": 65_536 }),
+            serde_json::json!({ "rows": u64::from(MAX_PTY_ROWS) + 1 }),
+            serde_json::json!({ "cols": -1 }),
+        ] {
+            assert!(open_spec_from_args(&bad).is_err(), "{bad}");
+        }
     }
 }

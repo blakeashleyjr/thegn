@@ -47,6 +47,11 @@ Membership is recorded explicitly — never guessed from a filesystem path.
 | `thegn program assign <name> [repo]` | Assign a repo to a program (repo defaults to the current directory's repo root)                |
 | `thegn program assign none [repo]`   | Unassign a repo from its program                                                               |
 
+`assign` refuses an explicitly empty path or a path that is not inside a git
+repository and assigns nothing. Omitting `[repo]` uses the current directory's
+repo root. `assign none` still accepts the path a repo was stored under, so a
+repo deleted since it was assigned can be unassigned.
+
 The equivalent `thegn project …` forms still execute the same multi-repo
 operation and print a deprecation warning naming `thegn program …`.
 
@@ -70,6 +75,7 @@ thegn wt new payments-retry --program shop
 ```
 
 - **`--repos api,web`** restricts creation to a named subset of members.
+  An empty list (`--repos ""`) is refused: name at least one member.
 - Each member runs the ordinary per-repo create pipeline independently. The
   command prints a **per-member outcome** (`created` / `exists` / `failed`),
   and its exit code is non-zero if any member failed.
@@ -89,8 +95,8 @@ worktree add`) in a member repo simply belongs to the same feature.
 
 ## Not yet
 
-The sidebar does not yet group member projects under a program header, and the
-merge queue stays strictly per-repo (there is no atomic cross-repo land — two
-repos share no transaction, and thegn will never pretend otherwise). An
-ordered cross-repo drain (a per-program `land_order`, walked stop-on-failure)
-is a designed follow-up, not shipped here.
+Program header navigation, program-scoped Across aggregation, and
+`thegn merge add --program <p> --feature <branch>` are not available yet.
+Merge queues remain independent per repository. A future batched enqueue
+will not provide atomic cross-repository landing; ordered cross-repository
+draining (`land_order`, walked stop-on-failure) remains a separate follow-up.

@@ -127,6 +127,13 @@ impl StepBudget {
 /// The final error is annotated with the attempt count when retries happened,
 /// so a persisted failure reads "… (after 4 attempts)" — evidence the ladder
 /// ran, not a one-blip verdict.
+///
+/// # Blocking
+///
+/// Backoff sleeps on the calling thread (`std::thread::sleep`, up to
+/// `max_delay_ms` per retry and `budget.overall` in total). Call it only from
+/// a blocking context — a `spawn_blocking` task or a dedicated worker thread —
+/// never from the host event loop or an async tokio task.
 pub fn with_retry<T>(
     label: &str,
     budget: &StepBudget,

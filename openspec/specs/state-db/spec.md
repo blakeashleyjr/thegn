@@ -9,15 +9,86 @@ forward deterministically.
 
 ## Requirements
 
+### Requirement: Sandbox backend hints are bounded advisory state
+
+The owner-private state database SHALL store at most 64 advisory sandbox
+backend hints, keyed by host identity, effective sandbox config fingerprint,
+and runtime binary identity. Each hint SHALL contain only those identities,
+the backend label, a successful-proof timestamp, and a positive generation;
+it MUST NOT contain commands, environment values, or secrets. A hint SHALL
+expire at seven days. Reads SHALL treat absent, malformed, identity-mismatched,
+future-dated, and expired rows as cache misses. A cache miss SHALL be
+refreshable with a compare-and-update that rejects a concurrent valid
+replacement. Proposed writes SHALL contain a proof newer than the expiry
+boundary and no later than the caller's current time. Generations SHALL remain
+unique across eviction and reinsertion within the database, and writes SHALL
+use an atomic generation compare-and-update so an out-of-order writer cannot
+replace a newer proof. Database I/O for these records SHALL run off the host
+event loop.
+
+#### Scenario: A valid hint survives a restart
+
+- **WHEN** a successful backend hint is written and the state database is
+  reopened
+- **THEN** the matching host, config, and binary identities read the hint
+  until its expiry
+
+#### Scenario: Changed identity, invalid data, or expiry
+
+- **WHEN** the host, effective config, or runtime binary changes, or the stored
+  row is malformed, future-dated, or older than seven days
+- **THEN** the lookup returns a cache miss
+
+#### Scenario: A stale writer races with a newer proof
+
+- **WHEN** a writer compares against an earlier generation after a newer
+  generation has been stored
+- **THEN** its update is rejected and the newer proof remains stored
+
+#### Scenario: Hint storage reaches its bound
+
+- **WHEN** more than 64 distinct identity combinations are written
+- **THEN** the database retains no more than 64 rows
+
+### Requirement: Panicking writer jobs are reported and draining continues
+
+The background DB writer SHALL contain panics from individual jobs, report a
+failed best-effort job through the dropped-write count and a failed critical
+job through the required-write loss count and notice, then reopen the
+connection before continuing to drain later jobs. A shutdown flush SHALL
+report these losses even when the failed job has already left the queue.
+
+#### Scenario: Critical write panics before committing
+
+- **WHEN** a critical DB writer job panics before its write commits and later
+  jobs remain queued
+- **THEN** shutdown reports one required write lost and the writer continues
+  draining the queued jobs and accepting later writes
+
 ### Requirement: Single versioned SQLite store
 
-Persistent state SHALL live in a single SQLite database at `$XDG_STATE_HOME/thegn/thegn.db` in WAL mode with the schema version tracked via SQLite `user_version`, and any schema change MUST bump `user_version` and provide a forward migration.
+Persistent state SHALL live in a single SQLite database at
+`$XDG_STATE_HOME/thegn/thegn.db` in WAL mode with the schema version tracked
+via SQLite `user_version`, and any schema change MUST bump `user_version` and
+provide a forward migration. On Unix, an empty or relative
+`XDG_STATE_HOME` MUST be ignored in favor of `$HOME/.local/state`.
 
 #### Scenario: Forward migration on open
 
 - **WHEN** the host opens a DB whose `user_version` is older than the current
   schema
 - **THEN** the migrations run in order to bring the schema up to date before use
+
+#### Scenario: Invalid Unix state home falls back
+
+- **WHEN** `XDG_STATE_HOME` is empty or relative on a Unix host
+- **THEN** the state database is opened at `$HOME/.local/state/thegn/thegn.db`
+
+#### Scenario: Malformed legacy tab layout is preserved during migration
+
+- **WHEN** a legacy `tab_layout` row cannot be decoded during the v6 migration
+- **THEN** the migration warns, preserves the entire legacy table, and database
+  initialization continues with a fresh layout
 
 ### Requirement: State database open failures are recoverable
 
@@ -48,6 +119,15 @@ partial copy.
 - **WHEN** an older build opens a database written by a newer build
 - **THEN** opening is refused with the on-disk schema version and the database
   remains available for a compatible build or backup restore
+
+#### Scenario: An override preserves schema lease failures
+
+- **WHEN** the operator enables `THEGN_ALLOW_SCHEMA_DOWNGRADE=1` and opening a
+  newer-schema database fails while acquiring its schema lease
+- **THEN** the returned error identifies the lease failure instead of reporting
+  a newer-schema refusal
+- **AND** when the override is absent, the newer-schema refusal still names the
+  observed schema version
 
 #### Scenario: Version-zero state is checked after bootstrap arbitration
 
@@ -89,6 +169,14 @@ store. Static CLI help SHALL complete before state startup.
 - **THEN** checked location and selection lookups report the read failure rather
   than falling back to local placement or the default environment
 
+#### Scenario: A read-only sandbox cannot recover a residual WAL
+
+- **WHEN** a read-only state command finds a non-empty WAL without its shared-
+  memory index
+- **THEN** its diagnostic identifies the sandbox restriction and directs the
+  caller to retry through the allowed host or daemon path
+- **AND** the diagnostic does not expose the database path
+
 ### Requirement: DB is a cache, not the source of truth
 
 The database SHALL function as a cache and resurrection layer, and git MUST remain authoritative for worktrees such that the DB never contradicts git's view.
@@ -98,6 +186,12 @@ The database SHALL function as a cache and resurrection layer, and git MUST rema
 - **WHEN** the host restarts
 - **THEN** it restores the prior workspace/worktree/tab/pane context (including
   pane working directories) from the DB, reconciled against git's actual state
+
+#### Scenario: A non-UTF-8 pane cwd is omitted from the snapshot
+
+- **WHEN** a live pane's working directory cannot be represented as UTF-8
+- **THEN** its cwd hint is removed from the snapshot instead of saving a lossy
+  path that cannot be opened on resurrection
 
 ### Requirement: Unchanged glyph cache rows do not write
 
@@ -151,7 +245,15 @@ It SHALL list `live-backup-*` directories and pre-migration database copies
 older than seven days, including their sizes, while preserving the newest copy
 of each kind. Apply mode SHALL take the database maintenance lease, recheck
 worktree eligibility before deletion, and SHALL NOT remove the live database
-or its WAL/SHM files. `--json` SHALL emit one machine-readable report.
+or its WAL/SHM files. A backup that vanished between the plan and its removal
+SHALL be skipped, and a per-backup recheck or removal error SHALL be reported
+for that entry without stopping the rest of the cleanup; the command then
+exits non-zero. The preview SHALL fall back to the immutable read-only view
+when a non-empty WAL has no `-shm` index, provided the checkpointed main
+database contains the worktree schema needed by the preview. If that schema is
+absent from the checkpointed snapshot, tidy SHALL refuse with recovery guidance
+instead of returning a raw query error. `--json` SHALL emit one machine-readable
+report.
 
 #### Scenario: Tidy previews only eligible worktrees and expired backups
 
@@ -168,6 +270,26 @@ or its WAL/SHM files. `--json` SHALL emit one machine-readable report.
   worktrees with folders or active dispatches and the newest backup of each
   kind, and leaves the live database and its WAL/SHM files in place
 
+#### Scenario: One bad backup does not abort apply
+
+- **WHEN** `thegn db tidy --apply` finds one planned backup gone and cannot
+  recheck another
+- **THEN** it skips the vanished copy, removes the remaining eligible copies,
+  lists the failed copy with its error in the report, and exits non-zero
+
+#### Scenario: Tidy previews after a crash left a WAL without its index
+
+- **WHEN** `thegn db tidy` runs while `thegn.db-wal` is non-empty and
+  `thegn.db-shm` is missing
+- **THEN** it previews from the immutable view of the main database file
+  instead of failing
+
+#### Scenario: Tidy refuses an incomplete checkpointed schema
+
+- **WHEN** the WAL without its index contains the worktree schema, but the
+  checkpointed main database does not
+- **THEN** tidy explains that the database must be recovered before previewing
+
 #### Scenario: Tidy preserves uncertain and remote worktree locations
 
 - **WHEN** a candidate path lookup fails or its row records a remote location
@@ -182,6 +304,24 @@ The persisted layout SHALL model tabs as belonging to worktree groups (one group
 
 - **WHEN** the host restarts with multiple worktrees each holding multiple tabs
 - **THEN** each worktree group and its previously active tab are restored
+
+#### Scenario: Restore focus to a pane in the restored tree
+
+- **WHEN** a persisted tab has malformed layout data or a focused pane id that
+  is absent from its restored tree
+- **THEN** the host restores focus to the first pane in the restored tree
+
+#### Scenario: Keep the active group pointer within the persisted groups
+
+- **WHEN** a layout snapshot's active group is removed before the snapshot is
+  written
+- **THEN** the host records the first surviving group as active, when one exists
+
+#### Scenario: Clear the active group pointer when no groups survive
+
+- **WHEN** a layout snapshot is written after every group has been removed
+- **THEN** the host clears the persisted active group pointer while preserving
+  other session state
 
 ### Requirement: Per-pane scrollback is captured on snapshot and repainted on restore
 
@@ -454,6 +594,23 @@ no refusal.
 - **WHEN** a pull request is queued and thegn is restarted
 - **THEN** the entry is still present with its status, blocker, and attempt count
 
+### Requirement: PR file viewed state is cached per worktree
+
+The state database SHALL store viewed PR file paths by worktree, PR number, and
+file path, with a viewed timestamp. The table SHALL be introduced by an additive
+migration with a `user_version` bump; a database without prior viewed-state rows
+SHALL report no files as viewed.
+
+#### Scenario: Viewed files remain scoped to their worktree and PR
+
+- **WHEN** a file is marked viewed for one worktree and PR
+- **THEN** reads for another worktree or PR do not include that file
+
+#### Scenario: An older database gains an empty viewed-state table
+
+- **WHEN** a database created before viewed-state support is upgraded
+- **THEN** it gains the table without losing existing state and reads no files as viewed
+
 ### Requirement: The state DB caches only complete identity-bearing PR reviews
 
 The state database SHALL store at most one complete PR review snapshot per
@@ -663,13 +820,15 @@ report ordinary success.
 ### Requirement: CI job logs are cached bounded and pre-redacted
 
 The store SHALL carry a `ci_log_cache` table keyed by (worktree, run id, job
-id) holding redacted log text, a truncation flag, and `fetched_at`, with the
+id, attempt key) holding redacted log text, a truncation flag, and `fetched_at`, with the
 schema `user_version` bumped for its introduction. Rows MUST only ever contain
 text that has passed the CI redaction chokepoint; retention MUST evict the
 oldest runs' rows per worktree beyond the configured `[ci] log_cache_runs`
 count; and the table remains a cache — deleting it loses nothing the CI
-provider cannot restore, and a terminal run's row is authoritative enough to
-skip re-fetching (finished-job logs are immutable upstream).
+provider cannot restore. A known attempt is stored under its positive attempt
+key and the unknown-attempt sentinel is reserved for providers that omit
+attempt metadata; an attempt value that cannot fit the SQLite key is not cached.
+An exact attempt lookup never falls back to the unknown-attempt row.
 
 #### Scenario: A cached log round-trips
 

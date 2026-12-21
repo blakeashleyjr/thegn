@@ -3,7 +3,7 @@
 //!
 //! A worktree's reorder neighbourhood is its **run**, keyed by
 //! `(workspace_slug, folder_id)`. Within a workspace the runs are ordered the
-//! way [`crate::sidebar::build_rows`] emits them: the loose run first (with
+//! way `crate::sidebar::build_rows` emits them: the loose run first (with
 //! `home` anchored at its head), then one run per folder in `folders.position`
 //! order. Before this module every ordering path treated a workspace as one
 //! flat run, so a `position` swap across a folder boundary changed nothing
@@ -155,7 +155,7 @@ fn adjacent(runs: &[Run], ri: usize, up: bool) -> Option<usize> {
     }
 }
 
-/// Build a [`Plan`] from mutated runs, or `None` when nothing actually moved.
+/// Build a `Plan` from mutated runs, or `None` when nothing actually moved.
 fn plan_from(
     runs: Vec<Run>,
     before: &[String],
@@ -257,6 +257,24 @@ pub(crate) fn place_at(
     dest: Option<i64>,
     landing: Landing<'_>,
 ) -> Option<Plan> {
+    if !rows.iter().any(|row| {
+        row.visible
+            && row.workspace_slug == slug
+            && row.kind.is_worktree()
+            && row.worktree_path.as_deref() == Some(path)
+    }) {
+        return None;
+    }
+    if let Landing::Slot(anchor) = landing
+        && !rows.iter().any(|row| {
+            row.visible
+                && row.workspace_slug == slug
+                && row.kind.is_worktree()
+                && row.worktree_path.as_deref() == Some(anchor)
+        })
+    {
+        return None;
+    }
     let mut runs = runs(rows, slug);
     let prev = flatten(&runs);
     let (ri, mi) = locate(&runs, path)?;
@@ -277,7 +295,9 @@ pub(crate) fn place_at(
             if target == ri && h == mi {
                 return None; // hovering the source itself
             }
-            if h == 0 && runs[target].members[0].home {
+            // Home's slot is never a destination, wherever it sits: a pinned
+            // worktree renders above home, so home is not always index 0.
+            if runs[target].members[h].home {
                 return None; // nothing may displace home
             }
             Some(h)
@@ -365,6 +385,14 @@ pub(crate) fn displace_folder(
     fid: i64,
     anchor: i64,
 ) -> Option<Vec<i64>> {
+    if !rows.iter().any(|row| {
+        row.visible
+            && row.workspace_slug == slug
+            && row.kind == RowKind::Folder
+            && row.folder_id == Some(anchor)
+    }) {
+        return None;
+    }
     let mut order = folder_order(rows, slug);
     let prev = order.clone();
     let i = order.iter().position(|f| *f == fid)?;
@@ -409,7 +437,7 @@ pub(crate) fn displace_workspace(
 /// leaf row is its own block; a folder or workspace header extends through its
 /// visible subtree.
 ///
-/// [`crate::sidebar_view::DragSpotViz::InsertAfter`] paints its rule *below*
+/// `crate::sidebar_view::DragSpotViz::InsertAfter` paints its rule *below*
 /// the visible row it names, so a header must pass its block end — passing the
 /// header index painted the rule under the header while the drop landed after
 /// the whole subtree.
@@ -587,6 +615,37 @@ mod tests {
         assert_eq!(
             place_at(&tree(), "r", "/w/c", None, Landing::Slot("/w/home")),
             None
+        );
+
+        let mut home_second = tree();
+        home_second.swap(1, 2);
+        assert_eq!(
+            place_at(&home_second, "r", "/w/b", None, Landing::Slot("/w/home")),
+            None,
+            "home remains fixed when a loose worktree precedes it"
+        );
+    }
+
+    #[test]
+    fn drop_never_displaces_home_below_a_pinned_worktree() {
+        // A pinned loose worktree renders above home (apply_pins moves pinned
+        // blocks to the front), so home sits at loose index 1, not 0.
+        let rows = vec![
+            ws("r"),
+            wt("r", "p", 1),
+            wt("r", "home", 1),
+            wt("r", "a", 1),
+            wt("r", "b", 1),
+        ];
+        assert_eq!(
+            place_at(&rows, "r", "/w/b", None, Landing::Slot("/w/home")),
+            None,
+            "dragging from below must not take home's slot"
+        );
+        assert_eq!(
+            place_at(&rows, "r", "/w/p", None, Landing::Slot("/w/home")),
+            None,
+            "dragging from above must not take home's slot"
         );
     }
 

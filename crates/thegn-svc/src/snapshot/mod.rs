@@ -62,7 +62,7 @@ pub fn open_store(
     resolve_secret: &dyn Fn(&SecretRef, &str) -> Option<String>,
 ) -> Result<Box<dyn SnapshotStore>> {
     match cfg.backend {
-        SnapshotBackend::Local => Ok(Box::new(fs::FsSnapshotStore::new(cfg))),
+        SnapshotBackend::Local => Ok(Box::new(fs::FsSnapshotStore::new(cfg)?)),
         SnapshotBackend::S3 => Ok(Box::new(s3::S3SnapshotStore::new(cfg, resolve_secret)?)),
     }
 }

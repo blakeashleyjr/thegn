@@ -132,24 +132,40 @@ fn is_branch_ref(refname: &str) -> bool {
             .all(|part| !part.is_empty() && !part.starts_with('.') && !part.ends_with(".lock"))
 }
 
+/// `s` ASCII-lowercased when `ignore_case`, unchanged otherwise.
+fn fold_case(s: &str, ignore_case: bool) -> String {
+    if ignore_case {
+        s.to_ascii_lowercase()
+    } else {
+        s.to_string()
+    }
+}
+
 /// May `refname` be accepted back from a sandbox? Only a well-formed
 /// `refs/heads/` branch is; the merge target and the default branch are an
 /// implicit deny regardless of `deny_refs`, and anything matching a
 /// `deny_refs` glob is refused.
+///
+/// `ignore_case` is the repository's `core.ignorecase` (the caller reads it;
+/// this module does no I/O). On a case-insensitive filesystem the loose refs
+/// `refs/heads/MAIN` and `refs/heads/main` are one file, so the protected-ref
+/// and `deny_refs` comparisons are then ASCII case-insensitive (THE-3355).
 pub fn check_pull_ref(
     cfg: &SandboxGitConfig,
     refname: &str,
     target_branch: Option<&str>,
     default_branch: Option<&str>,
+    ignore_case: bool,
 ) -> Result<(), String> {
     if !is_branch_ref(refname) {
         return Err(format!(
             "refusing ref {refname:?}: only well-formed refs/heads/ branches are accepted from a sandbox"
         ));
     }
+    let folded = fold_case(refname, ignore_case);
     if let Some((what, _)) = protected_refs(target_branch, default_branch)
         .into_iter()
-        .find(|(_, r)| r == refname)
+        .find(|(_, r)| fold_case(r, ignore_case) == folded)
     {
         return Err(format!(
             "refusing {refname}: it is the {what}; sandbox work lands through the queue"
@@ -158,7 +174,7 @@ pub fn check_pull_ref(
     if let Some(pattern) = cfg
         .deny_refs
         .iter()
-        .find(|pattern| ref_glob_matches(pattern, refname))
+        .find(|pattern| ref_glob_matches(&fold_case(pattern, ignore_case), &folded))
     {
         return Err(format!(
             "refusing {refname}: matches sandbox.git.deny_refs entry {pattern:?}"
@@ -169,14 +185,16 @@ pub fn check_pull_ref(
 
 /// May a sandbox push `refname`? Every pull refusal applies; `read-only` and
 /// `commit-only` never push; `push-lane` additionally requires a `push_refs`
-/// match; `full` is bounded by the deny list only.
+/// match; `full` is bounded by the deny list only. `ignore_case` is as for
+/// [`check_pull_ref`].
 pub fn check_push_ref(
     cfg: &SandboxGitConfig,
     refname: &str,
     target_branch: Option<&str>,
     default_branch: Option<&str>,
+    ignore_case: bool,
 ) -> Result<(), String> {
-    check_pull_ref(cfg, refname, target_branch, default_branch)?;
+    check_pull_ref(cfg, refname, target_branch, default_branch, ignore_case)?;
     match cfg.mode {
         SandboxGitMode::ReadOnly | SandboxGitMode::CommitOnly => Err(format!(
             "refusing push of {refname}: sandbox.git.mode = \"{}\" does not push",
@@ -281,6 +299,18 @@ pub fn control_pins(common: &Path, admin: &Path, worktree: &Path) -> Vec<PathBuf
     pins
 }
 
+/// Directories of the common dir holding OTHER repositories' git control
+/// files: sibling worktrees' admin dirs (`<common>/worktrees`) and submodule
+/// git dirs (`<common>/modules`). Host git executes their `config`, `hooks`
+/// and `commondir` when it later runs in that sibling worktree or submodule,
+/// so a caller that binds the common dir read-write (the legacy binds) must
+/// bind these read-only and re-open only the current worktree's admin dir
+/// (THE-3653). The planned modes need nothing extra: their common dir is
+/// read-only and only the current admin dir is carved out.
+pub fn shared_admin_fences(common: &Path) -> [PathBuf; 2] {
+    [common.join("worktrees"), common.join("modules")]
+}
+
 /// The directory under `refs/heads/` holding `branch`'s loose ref, or an error
 /// for a branch that cannot be confined (top level, malformed).
 fn branch_parent(branch: &str) -> Result<&str, String> {
@@ -303,24 +333,31 @@ fn branch_parent(branch: &str) -> Result<&str, String> {
 /// Does the writable `carve` (`refs/heads/<parent>`) also contain the merge
 /// target, the default branch or anything a `deny_refs` entry protects?
 /// Returns what it exposes. An unknown merge target fails closed: the carve-out
-/// cannot be shown not to contain it.
+/// cannot be shown not to contain it. With `ignore_case` (`core.ignorecase`)
+/// every comparison is ASCII case-insensitive: `refs/heads/TG/` and
+/// `refs/heads/tg/` are one directory there.
 fn carve_out_conflict(
     cfg: &SandboxGitConfig,
     carve: &str,
     target_branch: Option<&str>,
     default_branch: Option<&str>,
+    ignore_case: bool,
 ) -> Option<String> {
+    let carve = fold_case(carve, ignore_case);
+    let carve = carve.as_str();
     let dir = format!("{carve}/");
     if branch_ref(target_branch).is_none() {
         return Some("an unknown merge target".to_string());
     }
     if let Some((what, r)) = protected_refs(target_branch, default_branch)
         .into_iter()
-        .find(|(_, r)| r.starts_with(&dir))
+        .find(|(_, r)| fold_case(r, ignore_case).starts_with(&dir))
     {
         return Some(format!("the {what} {r}"));
     }
-    cfg.deny_refs.iter().find_map(|p| {
+    cfg.deny_refs.iter().find_map(|pattern| {
+        let p = fold_case(pattern, ignore_case);
+        let p = p.as_str();
         let conflict = if let Some(s) = p.strip_suffix("/**") {
             s == carve || s.starts_with(&dir) || carve.starts_with(&format!("{s}/"))
         } else if let Some(s) = p.strip_suffix("/*") {
@@ -328,7 +365,7 @@ fn carve_out_conflict(
         } else {
             p.starts_with(&dir)
         };
-        conflict.then(|| format!("sandbox.git.deny_refs entry {p:?}"))
+        conflict.then(|| format!("sandbox.git.deny_refs entry {pattern:?}"))
     })
 }
 
@@ -361,10 +398,9 @@ fn carve_out_conflict(
 ///   `refs/heads/main`; host code that later commits, merges or fast-forwards
 ///   in that worktree must verify `HEAD` is the lane branch first;
 /// - the rw index plus the rw worktree let the sandbox plant a gitlink plus
-///   `<sub>/.git` pointing at its own git dir; host `git status` recurses into
-///   populated submodules and would run that dir's `core.fsmonitor`, so host
-///   git in a sandboxed worktree must run with `--ignore-submodules` and
-///   `-c core.fsmonitor=false` (or equivalent);
+///   `<sub>/.git` pointing at its own git dir; host Git reads must not recurse
+///   into submodules or allow repository-controlled config to execute filters,
+///   fsmonitor hooks, textconv, or diff drivers;
 /// - the object store is rw, so existing object files (including main's
 ///   blobs) can be rewritten in place.
 ///
@@ -382,6 +418,9 @@ fn carve_out_conflict(
 /// contain the merge target, the default branch or a `deny_refs` entry, and
 /// when `target_branch` is unknown (`None` or blank: fail closed). For that
 /// error the caller must fall back to read-only git, not read-write.
+/// `ignore_case` is the repository's `core.ignorecase`: the conflict check is
+/// then ASCII case-insensitive, as the filesystem is.
+#[allow(clippy::too_many_arguments)]
 pub fn plan_git_mounts(
     cfg: &SandboxGitConfig,
     common_dir: &Path,
@@ -390,6 +429,7 @@ pub fn plan_git_mounts(
     branch: &str,
     target_branch: Option<&str>,
     default_branch: Option<&str>,
+    ignore_case: bool,
 ) -> Result<GitMountPlan, String> {
     if cfg.mode == SandboxGitMode::ReadOnly {
         return Ok(GitMountPlan {
@@ -401,7 +441,8 @@ pub fn plan_git_mounts(
     }
     let parent = branch_parent(branch)?;
     let carve = format!("refs/heads/{parent}");
-    if let Some(what) = carve_out_conflict(cfg, &carve, target_branch, default_branch) {
+    if let Some(what) = carve_out_conflict(cfg, &carve, target_branch, default_branch, ignore_case)
+    {
         return Err(format!(
             "commit-only cannot confine {branch}: the writable {carve}/ would also expose {what}"
         ));
@@ -585,7 +626,7 @@ mod tests {
             assert!(ref_glob_error(bad).is_some(), "{bad:?} should be invalid");
             let refname = bad.trim_end_matches("/**").trim_end_matches("/*");
             assert!(
-                check_pull_ref(&SandboxGitConfig::default(), refname, None, None).is_err()
+                check_pull_ref(&SandboxGitConfig::default(), refname, None, None, false).is_err()
                     || !refname.starts_with("refs/heads/"),
                 "{refname:?}"
             );
@@ -618,29 +659,31 @@ mod tests {
     #[test]
     fn pull_denies_implicit_target_and_deny_list() {
         let cfg = SandboxGitConfig::default();
-        assert!(check_pull_ref(&cfg, "refs/heads/tg/lane", Some("main"), None).is_ok());
-        assert!(check_pull_ref(&cfg, "refs/heads/tg/lane", None, None).is_ok());
+        assert!(check_pull_ref(&cfg, "refs/heads/tg/lane", Some("main"), None, false).is_ok());
+        assert!(check_pull_ref(&cfg, "refs/heads/tg/lane", None, None, false).is_ok());
         // Implicit target deny, even when the deny list is empty.
         let open = SandboxGitConfig {
             deny_refs: Vec::new(),
             ..SandboxGitConfig::default()
         };
-        let err = check_pull_ref(&open, "refs/heads/develop", Some("develop"), None).unwrap_err();
+        let err =
+            check_pull_ref(&open, "refs/heads/develop", Some("develop"), None, false).unwrap_err();
         assert!(err.contains("merge target"), "{err}");
         assert!(
             check_pull_ref(
                 &open,
                 "refs/heads/develop",
                 Some("refs/heads/develop"),
-                None
+                None,
+                false
             )
             .is_err()
         );
-        assert!(check_pull_ref(&open, "refs/heads/develop", Some("  "), None).is_ok());
+        assert!(check_pull_ref(&open, "refs/heads/develop", Some("  "), None, false).is_ok());
         // Default deny list.
-        let err = check_pull_ref(&cfg, "refs/heads/main", None, None).unwrap_err();
+        let err = check_pull_ref(&cfg, "refs/heads/main", None, None, false).unwrap_err();
         assert!(err.contains("deny_refs"), "{err}");
-        assert!(check_pull_ref(&cfg, "refs/tags/v1", None, None).is_err());
+        assert!(check_pull_ref(&cfg, "refs/tags/v1", None, None, false).is_err());
         // Malformed refs.
         for bad in [
             "",
@@ -670,9 +713,12 @@ mod tests {
             "refs/heads/.hidden",
             "refs/heads/tg/.x",
         ] {
-            assert!(check_pull_ref(&cfg, bad, None, None).is_err(), "{bad:?}");
+            assert!(
+                check_pull_ref(&cfg, bad, None, None, false).is_err(),
+                "{bad:?}"
+            );
         }
-        assert!(check_pull_ref(&open, "refs/heads/tg/a.b@c", None, None).is_ok());
+        assert!(check_pull_ref(&open, "refs/heads/tg/a.b@c", None, None, false).is_ok());
     }
 
     #[test]
@@ -681,29 +727,72 @@ mod tests {
             deny_refs: Vec::new(),
             ..SandboxGitConfig::default()
         };
-        let err =
-            check_pull_ref(&open, "refs/heads/trunk", Some("develop"), Some("trunk")).unwrap_err();
+        let err = check_pull_ref(
+            &open,
+            "refs/heads/trunk",
+            Some("develop"),
+            Some("trunk"),
+            false,
+        )
+        .unwrap_err();
         assert!(err.contains("default branch"), "{err}");
         // A `refs/heads/` prefix on either name is normalised.
-        assert!(check_pull_ref(&open, "refs/heads/trunk", None, Some("refs/heads/trunk")).is_err());
+        assert!(
+            check_pull_ref(
+                &open,
+                "refs/heads/trunk",
+                None,
+                Some("refs/heads/trunk"),
+                false
+            )
+            .is_err()
+        );
         assert!(
             check_pull_ref(
                 &open,
                 "refs/heads/develop",
                 Some("refs/heads/develop"),
-                Some("trunk")
+                Some("trunk"),
+                false
             )
             .is_err()
         );
-        assert!(check_pull_ref(&open, "refs/heads/tg/a", Some("develop"), Some("trunk")).is_ok());
+        assert!(
+            check_pull_ref(
+                &open,
+                "refs/heads/tg/a",
+                Some("develop"),
+                Some("trunk"),
+                false
+            )
+            .is_ok()
+        );
         let lane = SandboxGitConfig {
             mode: SandboxGitMode::PushLane,
             push_refs: vec!["refs/heads/*".into()],
             deny_refs: Vec::new(),
             ..SandboxGitConfig::default()
         };
-        assert!(check_push_ref(&lane, "refs/heads/trunk", Some("develop"), Some("trunk")).is_err());
-        assert!(check_push_ref(&lane, "refs/heads/other", Some("develop"), Some("trunk")).is_ok());
+        assert!(
+            check_push_ref(
+                &lane,
+                "refs/heads/trunk",
+                Some("develop"),
+                Some("trunk"),
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            check_push_ref(
+                &lane,
+                "refs/heads/other",
+                Some("develop"),
+                Some("trunk"),
+                false
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -713,19 +802,20 @@ mod tests {
             ..SandboxGitConfig::default()
         };
         for mode in [SandboxGitMode::ReadOnly, SandboxGitMode::CommitOnly] {
-            let err =
-                check_push_ref(&with(mode), "refs/heads/tg/a", Some("main"), None).unwrap_err();
+            let err = check_push_ref(&with(mode), "refs/heads/tg/a", Some("main"), None, false)
+                .unwrap_err();
             assert!(err.contains("does not push"), "{err}");
         }
         let lane = with(SandboxGitMode::PushLane);
-        assert!(check_push_ref(&lane, "refs/heads/tg/a", Some("main"), None).is_ok());
-        let err = check_push_ref(&lane, "refs/heads/feature", Some("main"), None).unwrap_err();
+        assert!(check_push_ref(&lane, "refs/heads/tg/a", Some("main"), None, false).is_ok());
+        let err =
+            check_push_ref(&lane, "refs/heads/feature", Some("main"), None, false).unwrap_err();
         assert!(err.contains("push_refs"), "{err}");
-        assert!(check_push_ref(&lane, "refs/heads/main", Some("main"), None).is_err());
+        assert!(check_push_ref(&lane, "refs/heads/main", Some("main"), None, false).is_err());
         let full = with(SandboxGitMode::Full);
-        assert!(check_push_ref(&full, "refs/heads/feature", Some("main"), None).is_ok());
-        assert!(check_push_ref(&full, "refs/tags/v1", Some("main"), None).is_err());
-        assert!(check_push_ref(&full, "refs/heads/main", None, None).is_err());
+        assert!(check_push_ref(&full, "refs/heads/feature", Some("main"), None, false).is_ok());
+        assert!(check_push_ref(&full, "refs/tags/v1", Some("main"), None, false).is_err());
+        assert!(check_push_ref(&full, "refs/heads/main", None, None, false).is_err());
     }
 
     fn fixture() -> (PathBuf, PathBuf) {
@@ -747,7 +837,91 @@ mod tests {
         target: Option<&str>,
     ) -> Result<GitMountPlan, String> {
         let (common, admin) = fixture();
-        plan_git_mounts(cfg, &common, &admin, Path::new("/wt"), branch, target, None)
+        plan_git_mounts(
+            cfg,
+            &common,
+            &admin,
+            Path::new("/wt"),
+            branch,
+            target,
+            None,
+            false,
+        )
+    }
+
+    /// THE-3355: on a case-insensitive filesystem (`core.ignorecase`)
+    /// `refs/heads/MAIN` is the loose-ref file of `refs/heads/main`, so the
+    /// protected-ref and deny-glob checks must fold ASCII case.
+    #[test]
+    fn ignore_case_protects_refs_spelled_in_another_case() {
+        let open = SandboxGitConfig {
+            deny_refs: Vec::new(),
+            ..SandboxGitConfig::default()
+        };
+        // Merge target and default branch.
+        let err = check_pull_ref(&open, "refs/heads/MAIN", Some("main"), None, true).unwrap_err();
+        assert!(err.contains("merge target"), "{err}");
+        let err = check_pull_ref(
+            &open,
+            "refs/heads/Trunk",
+            Some("develop"),
+            Some("trunk"),
+            true,
+        )
+        .unwrap_err();
+        assert!(err.contains("default branch"), "{err}");
+        // deny_refs globs, exact and wildcard.
+        let deny = SandboxGitConfig {
+            deny_refs: vec!["refs/heads/release/*".into(), "refs/heads/prod".into()],
+            ..SandboxGitConfig::default()
+        };
+        for refname in ["refs/heads/RELEASE/1.0", "refs/heads/Prod"] {
+            let err = check_pull_ref(&deny, refname, Some("main"), None, true).unwrap_err();
+            assert!(err.contains("deny_refs"), "{refname}: {err}");
+        }
+        // Push-lane pushes are refused the same way.
+        let lane = SandboxGitConfig {
+            mode: SandboxGitMode::PushLane,
+            push_refs: vec!["refs/heads/*".into()],
+            deny_refs: Vec::new(),
+            ..SandboxGitConfig::default()
+        };
+        assert!(check_push_ref(&lane, "refs/heads/MAIN", Some("main"), None, true).is_err());
+        assert!(check_push_ref(&lane, "refs/heads/other", Some("main"), None, true).is_ok());
+        // A case-sensitive repository keeps the exact comparison.
+        assert!(check_pull_ref(&open, "refs/heads/MAIN", Some("main"), None, false).is_ok());
+        assert!(check_pull_ref(&deny, "refs/heads/Prod", Some("main"), None, false).is_ok());
+    }
+
+    /// THE-3355: a lane on `TG/x` must not get a carve-out of `refs/heads/TG/`
+    /// that is, on a case-insensitive filesystem, the target's `tg/` directory.
+    #[test]
+    fn ignore_case_carve_out_conflicts_fold_case() {
+        let (common, admin) = fixture();
+        let cfg = SandboxGitConfig {
+            deny_refs: vec!["refs/heads/Ops/**".into()],
+            ..mode_cfg(SandboxGitMode::CommitOnly)
+        };
+        let plan = |branch: &str, target: &str, ignore_case: bool| {
+            plan_git_mounts(
+                &cfg,
+                &common,
+                &admin,
+                Path::new("/wt"),
+                branch,
+                Some(target),
+                None,
+                ignore_case,
+            )
+        };
+        let err = plan("TG/x", "tg/main", true).unwrap_err();
+        assert!(err.contains("merge target"), "{err}");
+        let err = plan("ops/x", "main", true).unwrap_err();
+        assert!(err.contains("deny_refs"), "{err}");
+        assert!(plan("tg/x", "main", true).is_ok());
+        // Case-sensitive: distinct directories, so the carve-out is allowed.
+        assert!(plan("TG/x", "tg/main", false).is_ok());
+        assert!(plan("ops/x", "main", false).is_ok());
     }
 
     #[test]
@@ -785,6 +959,7 @@ mod tests {
             "tg/lane",
             Some("main"),
             None,
+            false,
         )
         .expect("plan");
         assert!(plan.ro_after.contains(&common.join("hooks")));
@@ -801,6 +976,7 @@ mod tests {
             "tg/lane",
             None,
             None,
+            false,
         )
         .expect("plan");
         assert!(plan.ro_after.contains(&common.join("info")));
@@ -1001,6 +1177,7 @@ mod tests {
                 "tg/lane",
                 Some("main"),
                 default,
+                false,
             )
         };
         assert!(plan(Some("trunk")).is_ok());
@@ -1020,6 +1197,7 @@ mod tests {
                 "tg/lane",
                 Some("refs/heads/tg/b139-integration"),
                 None,
+                false,
             )
             .is_err()
         );

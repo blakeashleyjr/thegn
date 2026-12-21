@@ -20,6 +20,13 @@ A managed-sandbox provider SHALL declare an `exec_api` capability and, when set,
 - **WHEN** `open_exec` is called on a provider whose `exec_api` is false
 - **THEN** it returns a clear unsupported error rather than a partial session
 
+#### Scenario: Iroh rejects an oversized exec request locally
+
+- **WHEN** `open_exec` receives argv or environment data whose encoded request
+  exceeds the Iroh wire payload limit
+- **THEN** it returns an `exec request too large` diagnostic before waiting for
+  bidirectional stream capacity
+
 ### Requirement: An interactive pane can be backed by a provider exec session
 
 A pane SHALL support a stream transport whose bytes come from a provider exec session instead of a local PTY, and it MUST feed the same emulator/grid and emit the same pane output/exit events as a PTY pane so the event loop and renderer are transport-blind.
@@ -28,6 +35,13 @@ A pane SHALL support a stream transport whose bytes come from a provider exec se
 
 - **WHEN** a worktree's env selects native provider exec
 - **THEN** opening its shell pane streams the sandbox shell over the API, forwards keystrokes and resizes, and ends the pane on the remote shell's exit — with no vendor CLI process spawned
+
+#### Scenario: Native shell applies a configured workdir literally
+
+- **WHEN** a native shell is opened with a workdir containing spaces or shell
+  metacharacters
+- **THEN** the shell changes to that exact directory before running the shell
+  command, without interpreting the workdir as shell syntax
 
 ### Requirement: A per-env exec mode selects native vs CLI
 
@@ -45,18 +59,26 @@ An env's provider config SHALL accept an `exec` mode of `auto`, `api`, or `cli` 
 
 ### Requirement: Native exec sessions reattach across restart
 
-A native-exec pane's provider session id SHALL be persisted with the tab layout, and on restart the pane MUST reattach that session (replaying its scrollback) when it still exists, falling back to a fresh exec otherwise.
+A native-exec pane's provider session id SHALL be persisted with the tab layout. On restart, the pane MUST reattach and replay scrollback when the persisted provider and sandbox match the currently selected target and the session remains live. If the selected provider or sandbox differs, the pane SHALL start a fresh exec on the selected target without trying to attach the old target's session. During recovery on the same target, a fresh exec is allowed only after a successful, valid authoritative session roster proves the persisted identifier absent.
 
 #### Scenario: Restart resumes the live session
 
 - **WHEN** thegn restarts with a persisted native-exec pane whose remote session is still alive
 - **THEN** the resurrected pane reattaches and replays the scrollback rather than starting a new shell
 
+#### Scenario: Selected target changed since the session was persisted
+
+- **WHEN** the persisted session's provider or sandbox differs from the currently selected target
+- **THEN** the pane starts a fresh exec on the selected target without attaching the persisted session
+
 ### Requirement: Provider fallback requires authoritative session absence
 
-Native provider recovery SHALL open a fresh session only after a successful,
-valid authoritative session roster proves the persisted identifier is absent.
-Named sessions MUST remain on their native identity-bearing transport.
+Native provider recovery on the same provider and sandbox SHALL open a fresh
+session only after a successful, valid authoritative session roster proves the
+persisted identifier is absent. Named sessions MUST remain on their native
+identity-bearing transport. A provider or sandbox change selects a different
+target and starts a fresh exec there; the old target's session identifier is
+not queried against the newly selected target.
 
 #### Scenario: Provider roster is inaccessible
 
@@ -79,3 +101,14 @@ MUST retain their existing detach semantics.
 - **WHEN** a provider-backed pane closes without being marked detached
 - **THEN** the provider's persistent exec session is killed, with an already
   absent session treated as success
+
+### Requirement: Sprite-exec returns a representable process status
+
+The sprite-exec bridge SHALL preserve remote exit codes from 0 through 255.
+For a remote exit code outside that range, it SHALL exit with status 1 so the
+remote failure cannot be truncated into local success.
+
+#### Scenario: Remote exit code exceeds the process status range
+
+- **WHEN** a remote command or finished session reports exit code 256
+- **THEN** sprite-exec exits with status 1

@@ -84,6 +84,32 @@ pub struct IcsReport {
     overflow: usize,
     document_failure: bool,
     cancelled: Vec<String>,
+    cancellations: Vec<IcsCancellation>,
+}
+
+/// An effective cancellation in one iCalendar document. The provider supplies
+/// the source and resource identity; this record preserves the document-local
+/// series UID, optional detached-instance identity, and revision sequence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IcsCancellation {
+    pub uid: String,
+    pub recurrence_id: Option<EventTime>,
+    /// Missing sequence is distinct from an explicit `SEQUENCE:0`; both sort
+    /// as revision zero when resolving precedence within this document.
+    pub sequence: Option<u32>,
+}
+
+struct ComponentRevision {
+    cancellation: IcsCancellation,
+    cancelled: bool,
+    bodyless_master: bool,
+}
+
+fn event_time_owned_bytes(time: &EventTime) -> usize {
+    match time {
+        EventTime::Zoned { zone, .. } => zone.0.len(),
+        EventTime::Date { .. } | EventTime::Instant { .. } => 0,
+    }
 }
 
 pub const MAX_ICS_DIAGNOSTICS: usize = 32;
@@ -110,6 +136,11 @@ impl IcsReport {
         &self.cancelled
     }
 
+    /// Effective cancelled revisions, keyed by UID and optional recurrence ID.
+    pub fn cancellations(&self) -> &[IcsCancellation] {
+        &self.cancellations
+    }
+
     fn record(&mut self, diagnostic: IcsDiagnostic) {
         if matches!(
             diagnostic,
@@ -120,10 +151,15 @@ impl IcsReport {
         ) {
             self.document_failure = true;
         }
-        if self.diagnostics.len() < MAX_ICS_DIAGNOSTICS {
+        // Every validator rejection is paired with an InvalidEvent recorded next by the
+        // caller, so a RejectedEvent needs two free slots: retaining it in the last slot
+        // would push its InvalidEvent to `overflow` and count a rejection with no
+        // matching quarantine.
+        let rejected = matches!(diagnostic, IcsDiagnostic::RejectedEvent(_));
+        let needed = if rejected { 2 } else { 1 };
+        if self.diagnostics.len() + needed <= MAX_ICS_DIAGNOSTICS {
             self.diagnostics.push(diagnostic);
-        } else if !matches!(diagnostic, IcsDiagnostic::RejectedEvent(_)) {
-            // Every validator rejection is paired with an InvalidEvent by the caller.
+        } else if !rejected {
             self.overflow = self.overflow.saturating_add(1);
         }
     }
@@ -634,9 +670,9 @@ pub fn parse_ics_window_reported(
     report.overflow = 0;
     report.document_failure = false;
     report.cancelled.clear();
+    report.cancellations.clear();
     let first = out.len();
-    let mut sequences = Vec::new();
-    let mut tombstones: Vec<(String, u32)> = Vec::new();
+    let mut revisions: Vec<ComponentRevision> = Vec::new();
     let timezone_bindings = prescan_timezones(input, &mut check, report)?;
     let mut timezone_matches = BTreeMap::new();
     let mut cur: Option<Builder> = None;
@@ -753,6 +789,21 @@ pub fn parse_ics_window_reported(
                         builder.adopt_cancelled_override();
                         builder
                     });
+                    if let Some(builder) = ended.as_ref()
+                        && !builder.quarantined
+                        && !builder.uid.trim().is_empty()
+                        && (builder.start.is_some() || builder.is_series_tombstone())
+                    {
+                        revisions.push(ComponentRevision {
+                            cancellation: IcsCancellation {
+                                uid: builder.uid.clone(),
+                                recurrence_id: builder.recurrence_id.clone(),
+                                sequence: builder.sequence,
+                            },
+                            cancelled: builder.status == Some(EventStatus::Cancelled),
+                            bodyless_master: builder.is_series_tombstone(),
+                        });
+                    }
                     match ended {
                         Some(b) if b.quarantined => {
                             report.record(IcsDiagnostic::InvalidEvent);
@@ -761,7 +812,6 @@ pub fn parse_ics_window_reported(
                         Some(b) if b.is_series_tombstone() => {
                             meter.charge_event(b.uid.len(), 0)?;
                             meter.admit_event()?;
-                            tombstones.push((b.uid, b.sequence.unwrap_or(0)));
                         }
                         Some(b) if b.start.is_none() => {
                             report.record(IcsDiagnostic::EventWithoutStart);
@@ -775,13 +825,18 @@ pub fn parse_ics_window_reported(
                                 cal_name.len() + if b.uid.is_empty() { ENTRY_OVERHEAD } else { 0 };
                             meter.charge_event(extra, 0)?;
                             meter.admit_event()?;
-                            let sequence = b.sequence.unwrap_or(0);
-                            if let Some(mut e) = b.finish(default_zone, report) {
-                                e.calendar = cal_name.clone();
-                                out.push(e);
-                                sequences.push(sequence);
-                            } else {
-                                report.record(IcsDiagnostic::InvalidEvent);
+                            match b.finish(default_zone, report) {
+                                Ok(Some(mut e)) => {
+                                    e.calendar = cal_name.clone();
+                                    out.push(e);
+                                }
+                                Ok(None) => report.record(IcsDiagnostic::InvalidEvent),
+                                Err(defect) => {
+                                    // Keep the quarantine count when only one slot remains;
+                                    // the more specific rejection reason is optional.
+                                    report.record(IcsDiagnostic::InvalidEvent);
+                                    report.record(IcsDiagnostic::RejectedEvent(defect));
+                                }
                             }
                         }
                         Some(_) => {
@@ -821,17 +876,23 @@ pub fn parse_ics_window_reported(
                 let related = line.param("RELATED").map(str::to_ascii_uppercase);
                 match related.as_deref() {
                     None | Some("START") => {
+                        b.reminder_supplied = true;
                         if let Some(mins) = parse_trigger_minutes(&line.value) {
                             meter.charge_event(ENTRY_OVERHEAD, 1)?;
                             b.reminders.push(Reminder {
                                 minutes_before: mins,
                             });
+                        } else {
+                            meter.charge_event(ENTRY_OVERHEAD, 1)?;
                         }
                     }
                     Some("END") => {
+                        b.reminder_supplied = true;
                         if let Some(mins) = parse_trigger_minutes(&line.value) {
                             meter.charge_event(ENTRY_OVERHEAD, 1)?;
                             b.end_reminders.push(mins);
+                        } else {
+                            meter.charge_event(ENTRY_OVERHEAD, 1)?;
                         }
                     }
                     Some(_) => {}
@@ -862,46 +923,97 @@ pub fn parse_ics_window_reported(
         report.record(IcsDiagnostic::MissingEnvelope);
     }
     let mut newest = BTreeMap::new();
-    for (event, sequence) in out[first..].iter().zip(&sequences) {
+    for event in &out[first..] {
+        let sequence = event.sequence.unwrap_or(0);
         let key = (event.uid.clone(), event.recurrence_key());
         newest
             .entry(key)
-            .and_modify(|current: &mut u32| *current = (*current).max(*sequence))
-            .or_insert(*sequence);
-    }
-    let mut retained: Vec<(CalEvent, u32)> =
-        out.split_off(first).into_iter().zip(sequences).collect();
-    retained.retain(|(event, sequence)| {
-        newest
-            .get(&(event.uid.clone(), event.recurrence_key()))
-            .is_some_and(|maximum| *sequence >= *maximum)
-    });
-    let mut newest_tombstones = BTreeMap::new();
-    for (uid, sequence) in tombstones {
-        newest_tombstones
-            .entry(uid)
             .and_modify(|current: &mut u32| *current = (*current).max(sequence))
             .or_insert(sequence);
     }
-    let mut newest_surviving_by_uid = BTreeMap::new();
-    for (event, sequence) in &retained {
-        newest_surviving_by_uid
-            .entry(event.uid.clone())
-            .and_modify(|current: &mut u32| *current = (*current).max(*sequence))
-            .or_insert(*sequence);
+    let mut retained = out.split_off(first);
+    retained.retain(|event| {
+        let sequence = event.sequence.unwrap_or(0);
+        newest
+            .get(&(event.uid.clone(), event.recurrence_key()))
+            .is_some_and(|maximum| sequence >= *maximum)
+    });
+    let mut newest_revision_by_key = BTreeMap::new();
+    let mut newest_event_by_uid = BTreeMap::new();
+    let mut newest_bodyless_master_by_uid = BTreeMap::new();
+    for revision in &revisions {
+        let sequence = revision.cancellation.sequence.unwrap_or(0);
+        let key = (
+            revision.cancellation.uid.clone(),
+            revision
+                .cancellation
+                .recurrence_id
+                .as_ref()
+                .map(ics_key)
+                .unwrap_or_default(),
+        );
+        newest_revision_by_key
+            .entry(key)
+            .and_modify(|current: &mut u32| *current = (*current).max(sequence))
+            .or_insert(sequence);
+        if !revision.bodyless_master {
+            newest_event_by_uid
+                .entry(revision.cancellation.uid.clone())
+                .and_modify(|current: &mut u32| *current = (*current).max(sequence))
+                .or_insert(sequence);
+        } else {
+            newest_bodyless_master_by_uid
+                .entry(revision.cancellation.uid.clone())
+                .and_modify(|current: &mut u32| *current = (*current).max(sequence))
+                .or_insert(sequence);
+        }
     }
-    let cancelled: BTreeSet<_> = newest_tombstones
-        .into_iter()
+    let cancelled: BTreeSet<_> = newest_bodyless_master_by_uid
+        .iter()
         .filter_map(|(uid, sequence)| {
-            newest_surviving_by_uid
-                .get(&uid)
-                .is_none_or(|newest| *newest <= sequence)
-                .then_some(uid)
+            newest_event_by_uid
+                .get(uid)
+                .is_none_or(|newest| *newest <= *sequence)
+                .then_some(uid.clone())
         })
         .collect();
     report.cancelled.extend(cancelled.iter().cloned());
-    retained.retain(|(event, _)| !cancelled.contains(&event.uid));
-    out.extend(retained.into_iter().map(|(event, _)| event));
+    retained.retain(|event| !cancelled.contains(&event.uid));
+    let report_cancellations: Vec<&IcsCancellation> = revisions
+        .iter()
+        .filter(|revision| {
+            revision.cancelled
+                && (!revision.bodyless_master || cancelled.contains(&revision.cancellation.uid))
+                && newest_revision_by_key
+                    .get(&(
+                        revision.cancellation.uid.clone(),
+                        revision
+                            .cancellation
+                            .recurrence_id
+                            .as_ref()
+                            .map(ics_key)
+                            .unwrap_or_default(),
+                    ))
+                    .is_some_and(|newest| *newest == revision.cancellation.sequence.unwrap_or(0))
+        })
+        .map(|revision| &revision.cancellation)
+        .collect();
+    for cancellation in report_cancellations {
+        let owned_bytes = std::mem::size_of::<IcsCancellation>()
+            + cancellation.uid.len()
+            + cancellation
+                .recurrence_id
+                .as_ref()
+                .map(event_time_owned_bytes)
+                .unwrap_or(0);
+        meter.charge_retained(owned_bytes)?;
+        report.cancellations.push(IcsCancellation {
+            uid: cancellation.uid.clone(),
+            recurrence_id: cancellation.recurrence_id.clone(),
+            sequence: cancellation.sequence,
+        });
+    }
+    out.extend(retained);
     // A document that ends mid-event keeps nothing of it, as before.
     meter.abandon_event();
     Ok(())
@@ -1091,48 +1203,14 @@ fn prescan_timezones(
 /// `-PT15M` / `-PT1H` / `-P1D` → minutes before. A positive (after-start)
 /// trigger has no meaning for a reminder here and is dropped.
 pub fn parse_trigger_minutes(v: &str) -> Option<u32> {
-    let t = v.trim().to_ascii_uppercase();
-    let neg = t.starts_with('-');
-    if !neg {
+    let duration = parse_duration(v)?;
+    let seconds = duration.num_seconds();
+    if seconds >= 0 {
         return None;
     }
-    let body = t.trim_start_matches(['-', '+']).trim_start_matches('P');
-    let (date_part, time_part) = match body.split_once('T') {
-        Some((d, t)) => (d, t),
-        None => (body, ""),
-    };
-    let mut mins: u32 = 0;
-    let mut num = String::new();
-    for c in date_part.chars() {
-        if c.is_ascii_digit() {
-            num.push(c);
-        } else {
-            let n: u32 = num.parse().unwrap_or(0);
-            num.clear();
-            match c {
-                'W' => mins += n * 7 * 24 * 60,
-                'D' => mins += n * 24 * 60,
-                _ => {}
-            }
-        }
-    }
-    num.clear();
-    for c in time_part.chars() {
-        if c.is_ascii_digit() {
-            num.push(c);
-        } else {
-            let n: u32 = num.parse().unwrap_or(0);
-            num.clear();
-            match c {
-                'H' => mins += n * 60,
-                'M' => mins += n,
-                // Sub-minute reminder lead times round to "now".
-                'S' => {}
-                _ => {}
-            }
-        }
-    }
-    Some(mins)
+    // Sub-minute reminder lead times round down to "now". The checked shared
+    // duration parser rejects malformed forms such as `-P` and preserves `S`.
+    u32::try_from(seconds.checked_neg()? / 60).ok()
 }
 
 /// Accumulates one VEVENT's properties.
@@ -1154,10 +1232,15 @@ struct Builder {
     rdates: Vec<EventTime>,
     exdates: Vec<EventTime>,
     reminders: Vec<Reminder>,
+    reminder_supplied: bool,
     end_reminders: Vec<u32>,
     organizer: String,
     categories: String,
-    last_modified: i64,
+    /// `LAST-MODIFIED`, the event's own modification time; preferred.
+    last_modified: Option<i64>,
+    /// `DTSTAMP`, the export time; only a fallback when `LAST-MODIFIED` is
+    /// absent, since feeds such as Google Calendar refresh it on every fetch.
+    dtstamp: Option<i64>,
     sequence: Option<u32>,
     extra: BTreeMap<String, String>,
     seen_singletons: BTreeSet<&'static str>,
@@ -1386,12 +1469,14 @@ impl Builder {
             }
             "ORGANIZER" => {
                 meter.charge_event(text, 0)?;
-                self.organizer = line
-                    .value
-                    .trim()
-                    .strip_prefix("mailto:")
-                    .unwrap_or(&line.value)
-                    .to_string()
+                // URI schemes are case-insensitive: Exchange emits `MAILTO:`.
+                let value = line.value.trim();
+                self.organizer = match value.get(..7) {
+                    Some(scheme) if scheme.eq_ignore_ascii_case("mailto:") => {
+                        value[7..].to_string()
+                    }
+                    _ => line.value.clone(),
+                }
             }
             "STATUS" => {
                 self.status = match line.value.trim().to_ascii_uppercase().as_str() {
@@ -1481,10 +1566,15 @@ impl Builder {
                 }
             }
             "LAST-MODIFIED" | "DTSTAMP" => {
-                if self.last_modified == 0
+                let slot = if line.name == "LAST-MODIFIED" {
+                    &mut self.last_modified
+                } else {
+                    &mut self.dtstamp
+                };
+                if slot.is_none()
                     && let Some(d) = parse_ics_datetime(&line.value)
                 {
-                    self.last_modified = d.and_utc().timestamp_millis();
+                    *slot = Some(d.and_utc().timestamp_millis());
                 }
             }
             // Anything else worth keeping for a round trip, but only the
@@ -1499,13 +1589,19 @@ impl Builder {
         Ok(())
     }
 
-    fn finish(mut self, default_zone: &str, report: &mut IcsReport) -> Option<CalEvent> {
+    fn finish(
+        mut self,
+        default_zone: &str,
+        report: &mut IcsReport,
+    ) -> Result<Option<CalEvent>, super::validate::EventDefect> {
         if self.quarantined {
-            return None;
+            return Ok(None);
         }
-        let start = self.start?;
+        let Some(start) = self.start else {
+            return Ok(None);
+        };
         if self.end.is_some() && self.duration_seen {
-            return None;
+            return Ok(None);
         }
         // RFC 5545: DTEND is optional. With a DURATION, add it; with neither, a
         // dated event lasts one day and a timed event is a point in time.
@@ -1514,7 +1610,9 @@ impl Builder {
         } else {
             match &start {
                 EventTime::Date { date } => {
-                    let default_end = date.succ_opt()?;
+                    let Some(default_end) = date.succ_opt() else {
+                        return Ok(None);
+                    };
                     match self.duration {
                         None => EventTime::Date { date: default_end },
                         Some(duration) => {
@@ -1535,14 +1633,19 @@ impl Builder {
                     }
                 }
                 EventTime::Zoned { local, zone } => {
-                    let local = local.checked_add_signed(self.duration.unwrap_or_default())?;
+                    let Some(local) = local.checked_add_signed(self.duration.unwrap_or_default())
+                    else {
+                        return Ok(None);
+                    };
                     EventTime::Zoned {
                         local,
                         zone: zone.clone(),
                     }
                 }
                 EventTime::Instant { at } => {
-                    let at = at.checked_add_signed(self.duration.unwrap_or_default())?;
+                    let Some(at) = at.checked_add_signed(self.duration.unwrap_or_default()) else {
+                        return Ok(None);
+                    };
                     EventTime::Instant { at }
                 }
             }
@@ -1570,6 +1673,7 @@ impl Builder {
         e.organizer = self.organizer;
         e.category = self.categories;
         e.status = self.status.unwrap_or_default();
+        e.sequence = self.sequence;
         e.busy = self.transp.unwrap_or_default();
         if let Some(span) = super::nominal_span(&e) {
             let span_minutes = span.num_minutes();
@@ -1583,8 +1687,16 @@ impl Builder {
                 }
             }
         }
+        if self.reminder_supplied && self.reminders.is_empty() {
+            // Keep an explicit but unsupported source alarm distinct from no
+            // alarm, so configured defaults cannot replace it. The scheduler
+            // ignores leads beyond its supported horizon.
+            self.reminders.push(Reminder {
+                minutes_before: super::reminders::MAX_LEAD_MINS + 1,
+            });
+        }
         e.reminders = self.reminders;
-        e.updated_at_ms = self.last_modified;
+        e.updated_at_ms = self.last_modified.or(self.dtstamp).unwrap_or(0);
         e.extra = self.extra;
         if !self.rrules.is_empty() || !self.rdates.is_empty() || !self.exdates.is_empty() {
             e.recurrence = Some(Recurrence {
@@ -1597,13 +1709,9 @@ impl Builder {
             && let Err(error) = super::recur::diagnose_values(rec, &e.start)
         {
             report.record(IcsDiagnostic::InvalidRecurrenceValue(error));
-            return None;
+            return Ok(None);
         }
-        if let Err(defect) = validate_event(&e) {
-            report.record(IcsDiagnostic::RejectedEvent(defect));
-            return None;
-        }
-        Some(e)
+        validate_event(&e).map(|()| Some(e))
     }
 }
 

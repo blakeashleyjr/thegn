@@ -14,11 +14,12 @@ configuration without being enforced by the sandbox attached to the pane.
 - Keep provider-native pane use available when no unsupported explicit network
   or isolation promise is configured.
 - Keep doctor and isolation-floor reporting explicit that provider placement is
-  unverified. A visible pane label, provider capability reporting, immutable
-  effective-policy identity, and per-provider credential grants remain open.
+  unverified. A visible pane label, provider capability reporting, and immutable
+  effective-policy identity remain open. Native pane credential forwarding is
+  separately granted by trusted provider account and category.
 
 ## Scope
 
 This is a conservative launch-admission slice for THE-801. It does not claim
-that provider policies are attested or that credential grants cover all
-passthrough environment variables.
+that provider policies are attested. Credential grants cover the native pane
+payload categories described by the sandbox requirement.

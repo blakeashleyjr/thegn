@@ -35,11 +35,27 @@ pub fn checkpoint_on_close(worktree: &str) {
             return;
         }
     };
-    let repo_root = db.repo_root_for(worktree).ok().flatten();
-    let env = db
-        .effective_env_checked(worktree, repo_root.as_deref().unwrap_or_default())
-        .map_err(|error| format!("{error:#}"));
+    let (repo_root, env) = close_env_read(db.repo_root_for(worktree), |repo_root| {
+        db.effective_env_checked(worktree, repo_root)
+    });
     checkpoint_on_close_with(worktree, repo_root.as_deref(), env);
+}
+
+/// Read the close-time env selection. An unreadable repo root is an unreadable
+/// selection (`Err`), not "no workspace": looking the workspace env up under ""
+/// would silently miss a workspace-level provider selection.
+fn close_env_read(
+    repo_root: anyhow::Result<Option<String>>,
+    read_env: impl FnOnce(&str) -> anyhow::Result<Option<String>>,
+) -> (Option<String>, Result<Option<String>, String>) {
+    match repo_root {
+        Ok(repo_root) => {
+            let env = read_env(repo_root.as_deref().unwrap_or_default())
+                .map_err(|error| format!("{error:#}"));
+            (repo_root, env)
+        }
+        Err(error) => (None, Err(format!("{error:#}"))),
+    }
 }
 
 pub fn checkpoint_on_close_with(
@@ -180,7 +196,7 @@ pub fn destroy_provider_sandbox_with(
         return Ok(Teardown::Recycled { name });
     }
     let mut ops = provider_for_named(pc, &name).map(LiveOps);
-    let outcome = destroy_confirmed(
+    let outcome = destroy_and_clear_vercel_marker(
         ops.as_mut().map(|ops| ops as &mut dyn SandboxOps),
         pc.provider.trim(),
         worktree,
@@ -195,13 +211,32 @@ pub fn destroy_provider_sandbox_with(
         return Err(error);
     }
     thegn_core::msg::info(&format!("destroyed sandbox {name} on worktree delete"));
-    // Drop the local provisioned marker so a later sandbox reusing this id isn't
-    // treated as provisioned (the attach gate would skip re-provisioning).
+    // Drop local markers so later state for a reused id doesn't inherit this
+    // sandbox's provisioned or unpulled state.
     crate::provider_workdir::clear_provisioned(&name);
     if let Err(error) = thegn_core::provision_journal::clear(&name) {
         tracing::debug!(target: "thegn::provider", sandbox = %name, %error, "could not clear deferred provision journal");
     }
     Ok(Teardown::Destroyed { name })
+}
+
+fn clear_vercel_pull_marker(provider: &str, name: &str) {
+    if provider == "vercel" {
+        crate::vercel_pull_marker::clear(name);
+    }
+}
+
+fn destroy_and_clear_vercel_marker(
+    ops: Option<&mut dyn SandboxOps>,
+    provider: &str,
+    worktree: &str,
+    name: &str,
+    deadline_after_send: &mut dyn FnMut() -> Instant,
+    sleep: &mut dyn FnMut(Duration),
+) -> Result<(), String> {
+    destroy_confirmed(ops, provider, worktree, name, deadline_after_send, sleep)?;
+    clear_vercel_pull_marker(provider, name);
+    Ok(())
 }
 
 /// Send the destroy and confirm it against a complete inventory. `None` ops =
@@ -522,6 +557,45 @@ mod tests {
     }
 
     #[test]
+    fn teardown_decision_clears_marker_only_after_confirmed_vercel_destroy() {
+        let _state = crate::testenv::IsolatedState::new();
+        let clock = FakeClock::new();
+        let mut confirmed = FakeOps::default();
+        crate::vercel_pull_marker::mark("tg-a");
+        assert!(crate::vercel_pull_marker::is_marked("tg-a"));
+        assert_eq!(
+            destroy_and_clear_vercel_marker(
+                Some(&mut confirmed),
+                "vercel",
+                "/wt/a",
+                "tg-a",
+                &mut || clock.now() + DESTROY_VERIFY_TIMEOUT,
+                &mut |duration| clock.sleep(duration),
+            ),
+            Ok(())
+        );
+        assert_eq!(confirmed.destroys, 1);
+        assert!(!crate::vercel_pull_marker::is_marked("tg-a"));
+
+        let mut unconfirmed = FakeOps {
+            listed: true,
+            ..FakeOps::default()
+        };
+        crate::vercel_pull_marker::mark("tg-a");
+        assert!(crate::vercel_pull_marker::is_marked("tg-a"));
+        assert!(destroy_and_clear_vercel_marker(
+            Some(&mut unconfirmed),
+            "vercel",
+            "/wt/a",
+            "tg-a",
+            &mut || clock.now() + DESTROY_VERIFY_TIMEOUT,
+            &mut |duration| clock.sleep(duration),
+        )
+        .is_err());
+        assert!(crate::vercel_pull_marker::is_marked("tg-a"));
+    }
+
+    #[test]
     fn checkpoint_selection_skips_an_unreadable_selection() {
         let Err(message) = checkpoint_selection(Err("unavailable".into())) else {
             panic!("unreadable selection must skip checkpoint");
@@ -537,6 +611,45 @@ mod tests {
             Ok(Some("box".into()))
         );
         assert_eq!(checkpoint_selection(Ok(None)), Ok(None));
+    }
+
+    #[test]
+    fn close_env_read_surfaces_an_unreadable_repo_root() {
+        let mut read = false;
+        let (repo_root, env) = close_env_read(
+            Err(anyhow::anyhow!("database is locked").context("repo root read failed")),
+            |_| {
+                read = true;
+                Ok(Some("ws-env".into()))
+            },
+        );
+        assert_eq!(repo_root, None);
+        let Err(error) = env else {
+            panic!("an unreadable repo root must be an unreadable selection");
+        };
+        assert!(error.contains("database is locked"), "{error}");
+        assert!(!read, "the workspace env must not be looked up under \"\"");
+        let Err(message) = checkpoint_selection(Err(error)) else {
+            panic!("the close checkpoint must skip with a warning");
+        };
+        assert!(message.starts_with("auto-checkpoint on close skipped"));
+    }
+
+    #[test]
+    fn close_env_read_looks_up_the_env_under_the_repo_root() {
+        let (repo_root, env) = close_env_read(Ok(Some("/repo".into())), |root| {
+            assert_eq!(root, "/repo");
+            Ok(Some("ws-env".into()))
+        });
+        assert_eq!(repo_root.as_deref(), Some("/repo"));
+        assert_eq!(env, Ok(Some("ws-env".into())));
+
+        let (repo_root, env) = close_env_read(Ok(None), |root| {
+            assert_eq!(root, "");
+            Ok(None)
+        });
+        assert_eq!(repo_root, None);
+        assert_eq!(env, Ok(None));
     }
 
     #[test]

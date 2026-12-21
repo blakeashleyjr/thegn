@@ -964,12 +964,12 @@ mod tests {
             assert!(collapsed.contains(command), "missing {command}");
         }
         assert!(collapsed.contains(
-            "dispatch lease renew --name \"$lease_name\" --owner \"$lease_owner\" --ttl 300"
+            "dispatch lease renew --name \"$issue_id\" --owner \"$lease_owner\" --ttl 300"
         ));
-        assert!(collapsed.contains("<repo>:<issue-id>"));
+        assert!(collapsed.contains("canonical Git common-directory repository authority"));
         assert!(collapsed.contains("--ttl 300"));
         assert!(collapsed.contains("every 100 seconds"));
-        assert!(collapsed.contains("record the literal name and owner printed above"));
+        assert!(collapsed.contains("record the canonical `name` and `generation` fields"));
         assert!(!collapsed.contains("--name lead"));
         assert!(!collapsed.contains("Nothing in thegn checks this"));
         assert!(!collapsed.contains("is yours to enforce"));
@@ -1003,7 +1003,7 @@ mod tests {
         assert!(monitor.contains("--timeout 100000 --json"));
         assert!(monitor.contains("wait_ms"));
         assert!(monitor.contains(
-            "dispatch lease renew --name \"$lease_name\" --owner \"$lease_owner\" --ttl 300"
+            "dispatch lease renew --name \"$issue_id\" --owner \"$lease_owner\" --ttl 300"
         ));
         assert!(!monitor.contains("--timeout 600000"));
     }

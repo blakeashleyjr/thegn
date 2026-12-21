@@ -34,6 +34,7 @@ pub enum HostCompositionError {
     Source(HostDefinitionReadError),
     Bounds,
     InvalidFinalConfig,
+    InvalidZoneComputeCap { key: String },
 }
 
 impl fmt::Display for HostCompositionError {
@@ -42,6 +43,9 @@ impl fmt::Display for HostCompositionError {
             Self::Source(error) => write!(f, "host source refused: {error}"),
             Self::Bounds => f.write_str("host composition exceeds checked data or work limits"),
             Self::InvalidFinalConfig => f.write_str("composed host configuration is invalid"),
+            Self::InvalidZoneComputeCap { key } => {
+                write!(f, "{key}: must be a finite non-negative amount")
+            }
         }
     }
 }
@@ -92,9 +96,24 @@ pub fn compose_host_definitions_checked(
     let mut config = config.clone();
     crate::host_config::merge_host_defs(&mut config, hosts.definitions());
     let value = admit(&config)?;
-    if !config_validate::validate_config_schema_value(&value).is_empty()
-        || !config_validate::typed_semantic_errors(&config, SemanticMode::StopOnError).is_empty()
+    if !config_validate::validate_config_schema_value(&value).is_empty() {
+        return Err(HostCompositionError::InvalidFinalConfig);
+    }
+    if let Some(error) = config_validate::typed_semantic_errors(&config, SemanticMode::StopOnError)
+        .into_iter()
+        .next()
     {
+        // This diagnostic contains only a bounded config key and a fixed
+        // message. Do not expose the configured cap value in a refusal.
+        const SUFFIX: &str = ".budget.limit_compute_cost: must be a finite non-negative amount";
+        if let Some(zone) = error
+            .strip_prefix("zone.")
+            .and_then(|key| key.strip_suffix(SUFFIX))
+        {
+            return Err(HostCompositionError::InvalidZoneComputeCap {
+                key: format!("zone.{zone}.budget.limit_compute_cost"),
+            });
+        }
         return Err(HostCompositionError::InvalidFinalConfig);
     }
     Ok(HostComposedConfig { config })

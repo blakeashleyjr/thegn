@@ -4,15 +4,32 @@ The flake exposes stable packages for ordinary use and a dev-channel package
 for experimental provider and remote features. The bridge posture below is the
 one currently built by each attribute.
 
-| Attribute          | What it is                                                                            | Provider bridge                                            |
-| ------------------ | ------------------------------------------------------------------------------------- | ---------------------------------------------------------- |
-| `.#default`        | Stable host package and default profile install.                                      | On x86_64-linux, an adjacent `thegn-musl`; elsewhere none. |
-| `.#thegn`          | Alias of the default stable package.                                                  | On x86_64-linux, an adjacent `thegn-musl`; elsewhere none. |
-| `.#thegn-nobridge` | Stable host package without the adjacent bridge; used by the routine Nix build check. | no bridge                                                  |
-| `.#batteries`      | Stable host with the pinned terminal and font setup.                                  | no bridge                                                  |
-| `.#dev`            | Experimental dev-channel host, installed as `thegn-dev`.                              | On x86_64-linux, `THEGN_BRIDGE_BINARY`; elsewhere none.    |
-| `.#thegn-dev`      | Alias of the dev-channel host package.                                                | On x86_64-linux, `THEGN_BRIDGE_BINARY`; elsewhere none.    |
-| `.#thegn-musl`     | Static musl bridge binary for provider microVMs.                                      | the bridge itself                                          |
+| Attribute              | What it is                                                                                | Provider bridge                                            |
+| ---------------------- | ----------------------------------------------------------------------------------------- | ---------------------------------------------------------- |
+| `.#default`            | Stable host package and default profile install.                                          | On x86_64-linux, an adjacent `thegn-musl`; elsewhere none. |
+| `.#thegn`              | Alias of the default stable package.                                                      | On x86_64-linux, an adjacent `thegn-musl`; elsewhere none. |
+| `.#thegn-nobridge`     | Stable host package without the adjacent bridge; used by the routine Nix build check.     | no bridge                                                  |
+| `.#batteries`          | Stable host with the pinned terminal and font setup.                                      | no bridge                                                  |
+| `.#dev`                | Experimental dev-channel host, installed as `thegn-dev`.                                 | On x86_64-linux, `THEGN_BRIDGE_BINARY`; elsewhere none.    |
+| `.#thegn-dev`          | Alias of the dev-channel host package.                                                    | On x86_64-linux, `THEGN_BRIDGE_BINARY`; elsewhere none.    |
+| `.#thegn-musl`         | Static musl bridge binary for provider microVMs.                                          | the bridge itself                                          |
+| `.#thegn-server-image` | Versioned Linux OCI archive; on Apple silicon macOS it uses a remote Linux builder.        | Bundles `thegn-musl` as `/bin/thegn-musl`                  |
+
+## Server image release artifact
+
+The release workflow builds `server-image-<tag>` from the commit admitted for
+that tag. Download the artifact from the tagged release workflow run, then
+load and publish it through the host-selected registry repository:
+
+```sh
+gh run download <run-id> -n server-image-v0.1.0-alpha.1 -D ./server-image
+just server-image-publish registry.example.com/team/thegn v0.1.0-alpha.1 ./server-image --dry-run
+```
+
+Omit `--dry-run` to push. The publisher verifies the archive digest and release
+identity from the artifact manifest before it tags the image. On macOS, the
+configured Linux builder produces the same transferable archive, which native
+Podman can load.
 
 ## Run without installing
 

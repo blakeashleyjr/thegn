@@ -70,7 +70,10 @@ impl CiState {
         match status.to_ascii_lowercase().as_str() {
             "success" => CiState::Pass,
             "failed" => CiState::Fail,
-            "running" => CiState::Running,
+            // `canceling` is a started job being torn down and
+            // `waiting_for_callback` a started job awaiting an external
+            // callback: both have begun, so neither is not-started Pending.
+            "running" | "canceling" | "waiting_for_callback" => CiState::Running,
             "canceled" | "cancelled" => CiState::Cancelled,
             "skipped" | "manual" => CiState::Skipped,
             // created, pending, preparing, scheduled, waiting_for_resource
@@ -382,7 +385,8 @@ pub fn line_is_failure(line: &str) -> bool {
 }
 
 /// True when `phrase` appears in `haystack` immediately followed by a **nonzero**
-/// integer code — so benign success lines (`exited with code 0`, `Process
+/// integer code (optionally negative) — so benign success lines
+/// (`exited with code 0`, `Process
 /// completed with exit code 0`, common in docker-compose / GitHub Actions logs)
 /// don't count as failures, and `exit code 1` no longer matches `exit code 10`
 /// only by accident. A phrase with no parseable trailing integer is not a match
@@ -390,8 +394,11 @@ pub fn line_is_failure(line: &str) -> bool {
 fn nonzero_exit_after(haystack: &str, phrase: &str) -> bool {
     haystack.match_indices(phrase).any(|(i, _)| {
         let rest = haystack[i + phrase.len()..].trim_start();
+        // Signal deaths and Windows NTSTATUS codes print negative
+        // (`exit code -1`, `exit code -1073741819`); any nonzero value counts.
+        let rest = rest.strip_prefix('-').unwrap_or(rest);
         let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-        digits.parse::<u64>().is_ok_and(|code| code != 0)
+        !digits.is_empty() && digits.bytes().any(|b| b != b'0')
     })
 }
 
@@ -537,20 +544,33 @@ impl std::fmt::Display for CiError {
     }
 }
 
-/// Classify a tool's lowercased stderr into a [`CiError`] (parallels
-/// [`crate::github`]'s private `classify`). Pure + tested.
+impl std::error::Error for CiError {}
+
+/// Classify a tool's lowercased stderr into a [`CiError`] (parallels the
+/// private `classify` helper in `crate::github`). Pure + tested.
 pub fn classify_stderr(stderr: &str) -> CiError {
+    // Missing binaries are represented by the typed spawn error, not inferred
+    // from stderr emitted by a successfully started CLI.
     let s = stderr.to_ascii_lowercase();
-    if s.contains("command not found") || s.contains("no such file") || s.contains("not found: ") {
-        CiError::NotInstalled
-    } else if s.contains("401")
-        || s.contains("unauthorized")
+    if s.contains("unauthorized")
         || s.contains("authentication")
         || s.contains("not logged")
-        || s.contains("token")
+        || s.contains("bad credentials")
+        || s.contains("invalid token")
+        || s.contains("invalid_token")
+        || s.contains("token expired")
+        || s.contains("token has expired")
+        || s.contains("token is expired")
+        || s.contains("token was revoked")
+        || s.contains("token has been revoked")
+        || has_http_status(&s, "401")
     {
         CiError::NotAuthenticated
-    } else if s.contains("rate limit") || s.contains("api rate") {
+    } else if s.contains("rate limit")
+        || s.contains("api rate")
+        || s.contains("too many requests")
+        || has_http_status(&s, "429")
+    {
         CiError::RateLimited
     } else if s.contains("error connecting to")
         || s.contains("could not resolve host")
@@ -564,11 +584,24 @@ pub fn classify_stderr(stderr: &str) -> CiError {
         // Transient network failure — distinct from Other so the UI can show
         // "CI unreachable" and the connectivity holder can flip offline.
         CiError::Offline
-    } else if s.contains("404") || s.contains("not found") {
+    } else if has_http_status(&s, "404") || s.contains("404 project not found") {
         CiError::NotFound
     } else {
         CiError::Other(stderr.trim().to_string())
     }
+}
+
+/// Recognise status codes in an HTTP diagnostic, avoiding incidental digits
+/// in project URLs and parser positions (for example `position 429`).
+fn has_http_status(stderr: &str, code: &str) -> bool {
+    stderr.lines().any(|line| {
+        let http_response =
+            line.contains(&format!("http {code}")) || line.contains(&format!("http/1.1 {code}"));
+        let provider_request = ["get ", "post ", "put ", "patch ", "delete "]
+            .iter()
+            .any(|method| line.starts_with(method) && line.contains(&format!(": {code} ")));
+        http_response || provider_request
+    })
 }
 
 // --- repo CI-config detection ("how is the repo looking") -----------------
@@ -822,6 +855,12 @@ mod tests {
         assert_eq!(CiState::from_gitlab("failed"), CiState::Fail);
         assert_eq!(CiState::from_gitlab("running"), CiState::Running);
         assert_eq!(CiState::from_gitlab("canceled"), CiState::Cancelled);
+        // A started job being cancelled or awaiting a callback has begun.
+        assert_eq!(CiState::from_gitlab("canceling"), CiState::Running);
+        assert_eq!(
+            CiState::from_gitlab("waiting_for_callback"),
+            CiState::Running
+        );
         assert_eq!(CiState::from_gitlab("manual"), CiState::Skipped);
         assert_eq!(CiState::from_gitlab("created"), CiState::Pending);
         assert_eq!(CiState::from_gitlab("anything-else"), CiState::Pending);
@@ -1070,6 +1109,10 @@ mod tests {
         assert!(line_is_failure("db_1 exited with code 137"));
         assert!(line_is_failure("Process completed with exit code 2"));
         assert!(line_is_failure("step failed with exit code 1"));
+        assert!(line_is_failure(
+            "Process completed with exit code -1073741819"
+        ));
+        assert!(!line_is_failure("Process completed with exit code -0"));
 
         // "exit code 1" no longer matches "exit code 10" only by accident: both
         // are nonzero and both correctly count.
@@ -1077,6 +1120,16 @@ mod tests {
 
         // A phrase with no parseable trailing code is conservatively ignored.
         assert!(!line_is_failure("see exit code documentation"));
+        // Negative codes (signal deaths, Windows NTSTATUS) are failures too.
+        assert!(line_is_failure("Process completed with exit code -1"));
+        assert!(line_is_failure(
+            "Process completed with exit code -1073741819"
+        ));
+        assert!(line_is_failure("exited with code -9"));
+        assert!(!line_is_failure("exit code -0"));
+        assert!(!line_is_failure("exit code -"));
+        // A code too large for u64 is still a nonzero code.
+        assert!(line_is_failure("exit code 99999999999999999999999"));
 
         // first_failure_line skips the benign code-0 line and lands on the real
         // failure further down.
@@ -1089,9 +1142,10 @@ mod tests {
 
     #[test]
     fn error_classification_and_messages() {
+        // A missing CLI is the typed spawn error, not inferred from stderr.
         assert_eq!(
             classify_stderr("command not found: glab"),
-            CiError::NotInstalled
+            CiError::Other("command not found: glab".into())
         );
         assert_eq!(
             classify_stderr("HTTP 401 Unauthorized"),
@@ -1106,6 +1160,41 @@ mod tests {
             CiError::RateLimited
         );
         assert_eq!(classify_stderr("404 project not found"), CiError::NotFound);
+        // Provider auth phrases still classify as unauthenticated.
+        for s in [
+            "HTTP 401: Bad credentials (https://api.github.com/graphql)",
+            "error: token has expired",
+            "invalid_token",
+        ] {
+            assert_eq!(classify_stderr(s), CiError::NotAuthenticated, "{s:?}");
+        }
+        // GitLab rate limiting.
+        assert_eq!(
+            classify_stderr("GET https://gitlab.com/api/v4/projects/401: 429 Too Many Requests"),
+            CiError::RateLimited
+        );
+    }
+
+    #[test]
+    fn stderr_classification_is_not_fooled_by_incidental_words() {
+        // A JSON parse error mentions "token" but is not an auth failure.
+        assert_eq!(
+            classify_stderr("unexpected token in JSON at position 0"),
+            CiError::Other("unexpected token in JSON at position 0".into())
+        );
+        // A missing input file is not a missing CLI.
+        assert_eq!(
+            classify_stderr("open .gitlab-ci.yml: no such file or directory"),
+            CiError::Other("open .gitlab-ci.yml: no such file or directory".into())
+        );
+        for s in [
+            "glab: command not found",
+            "glab: executable file not found in $PATH",
+            "unexpected token in JSON at position 429",
+            "project 401 was not found",
+        ] {
+            assert_eq!(classify_stderr(s), CiError::Other(s.into()), "{s:?}");
+        }
         // Transient network failures classify as Offline (before the 404 branch).
         for s in [
             "error connecting to api.github.com",
@@ -1139,6 +1228,33 @@ mod tests {
             assert!(!e.message().is_empty());
             assert_eq!(e.to_string(), e.message());
         }
+    }
+
+    /// HTTP status codes are matched only in HTTP diagnostics: a run id or port
+    /// that merely contains `401`/`404` must not decide the classification.
+    #[test]
+    fn status_codes_inside_longer_numbers_do_not_classify() {
+        assert_eq!(
+            classify_stderr(
+                "failed to get run: HTTP 404: Not Found (https://api.github.com/repos/o/r/actions/runs/14012345)"
+            ),
+            CiError::NotFound
+        );
+        assert_eq!(
+            classify_stderr("job 94017 failed: exit status 2"),
+            CiError::Other("job 94017 failed: exit status 2".into())
+        );
+        assert_eq!(
+            classify_stderr("pipeline 1404 is still running"),
+            CiError::Other("pipeline 1404 is still running".into())
+        );
+        // Whole status codes still classify, at either end or before ':'.
+        assert_eq!(
+            classify_stderr("HTTP 401: Bad credentials"),
+            CiError::NotAuthenticated
+        );
+        // Bare numbers are not HTTP diagnostics under `has_http_status`.
+        assert_eq!(classify_stderr("gh: HTTP 404"), CiError::NotFound);
     }
 
     #[test]
