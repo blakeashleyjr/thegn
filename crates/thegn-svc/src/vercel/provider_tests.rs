@@ -744,6 +744,50 @@ async fn destroy_deletes_the_snapshots() {
     assert!(registry::read_at(ledger.path(), NAME).is_none());
 }
 
+/// A sandbox already absent from this account whose ledger record another
+/// Vercel account wrote (here: the env's project id changed after create) is
+/// not ours to clean: its snapshots by name in this project are left alone and
+/// the record survives `destroy` for the account that can still see it.
+#[tokio::test]
+async fn destroy_of_an_absent_sandbox_refuses_another_accounts_record() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let ledger = tempfile::tempdir().unwrap();
+    let mut foreign = ledger_record(NAME, "ready");
+    foreign.account = "acct1-another-project".into();
+    registry::write_at(ledger.path(), &foreign).unwrap();
+    let fake = Arc::new(FakeApi {
+        snapshots: vec!["snap_1".into()],
+        ..FakeApi::default()
+    });
+    fake.gets.lock().unwrap().push_back(None);
+    let error = provider(&fake, ledger.path(), 2)
+        .destroy(NAME)
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("another vercel account"),
+        "{error:#}"
+    );
+    assert_eq!(fake.count("snapshots"), 0, "{:?}", fake.calls());
+    assert_eq!(fake.count("delete_snapshot"), 0, "{:?}", fake.calls());
+    let kept = registry::read_at(ledger.path(), NAME).expect("record kept");
+    assert_eq!(kept.account, "acct1-another-project");
+
+    // This account's own record still clears the snapshots and the record.
+    let fake = Arc::new(FakeApi {
+        snapshots: vec!["snap_1".into()],
+        ..FakeApi::default()
+    });
+    fake.gets.lock().unwrap().push_back(None);
+    let own = provider(&fake, ledger.path(), 2);
+    let mut mine = ledger_record(NAME, "ready");
+    mine.account = own.account().unwrap();
+    registry::write_at(ledger.path(), &mine).unwrap();
+    own.destroy(NAME).await.unwrap();
+    assert_eq!(fake.count("delete_snapshot"), 1, "{:?}", fake.calls());
+    assert!(registry::read_at(ledger.path(), NAME).is_none());
+}
+
 #[tokio::test]
 async fn delete_with_an_incomplete_snapshot_listing_deletes_what_it_saw_and_errs() {
     let _state = thegn_core::testenv::IsolatedState::new();
@@ -1633,6 +1677,7 @@ fn env_allowlist_drops_credentials() {
         ("THEGN_API_TOKEN", "t"),
         ("THEGN_SIGNING_KEY", "k"),
         ("THEGN_CLIENT_SECRET", "s"),
+        ("THEGN_DISPATCH_CAPABILITY", "c"),
         (HOME_VAR, "/root"),
         ("TERM", "xterm-256color"),
         ("LANG", "C.UTF-8"),

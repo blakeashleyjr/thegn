@@ -425,9 +425,19 @@ pub fn env_key_allowed(key: &str) -> bool {
     {
         return false;
     }
-    !["TOKEN", "SECRET", "KEY", "PASSWORD", "CREDENTIAL", "AUTH"]
-        .iter()
-        .any(|deny| key.contains(deny))
+    // `CAPABILITY`: the worker dispatch capability (`THEGN_DISPATCH_CAPABILITY`)
+    // is a bearer secret for the host daemon and must never reach a sandbox.
+    ![
+        "TOKEN",
+        "SECRET",
+        "KEY",
+        "PASSWORD",
+        "CREDENTIAL",
+        "AUTH",
+        "CAPABILITY",
+    ]
+    .iter()
+    .any(|deny| key.contains(deny))
 }
 
 /// Whether `key` names the configured token ref (`VERCEL_TOKEN`, or the tail
@@ -1065,11 +1075,24 @@ impl VercelProvider {
                 // Already gone: only clear snapshots of a name our ledger holds.
                 let dir = self.ledger_dir();
                 let owned = name.to_string();
-                let recorded = tokio::task::spawn_blocking(move || registry::read_at(&dir, &owned))
+                let record = tokio::task::spawn_blocking(move || registry::read_at(&dir, &owned))
                     .await
                     .context("vercel: ledger worker failed")?
-                    .is_some_and(|r| r.provider == LEDGER_PROVIDER);
-                if !recorded {
+                    .filter(|r| r.provider == LEDGER_PROVIDER);
+                if let Some(record) = record.as_ref() {
+                    // A record another Vercel account wrote (a changed team,
+                    // project or credential ref) names a sandbox this account
+                    // cannot see: its absence here proves nothing, and the
+                    // same name's snapshots in this project are not ours.
+                    // Refuse, so `destroy` keeps the record for its owner.
+                    let account = self.account()?;
+                    if !record.account.is_empty() && record.account != account {
+                        bail!(
+                            "vercel: refusing to clean up {name}: its ledger record belongs to another vercel account (team, project or credential ref changed); the record is kept"
+                        );
+                    }
+                }
+                if record.is_none() {
                     self.forget_session(name);
                     return Ok(DeleteWithSnapshotsReport {
                         confirmed_absent: true,
