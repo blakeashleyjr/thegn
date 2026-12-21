@@ -282,10 +282,14 @@ fn strongest_class(
         FailureClass::Transport,
     ];
     let evidence = evidence.collect::<Vec<_>>();
+    // Within a class, a record that carries a reset marker beats one that
+    // does not, so a later `reset_at` is not discarded by an earlier match.
     PRECEDENCE.iter().find_map(|class| {
-        evidence
-            .iter()
-            .find(|(candidate, _)| candidate == class)
+        let mut matches = evidence.iter().filter(|(candidate, _)| candidate == class);
+        let first = matches.clone().next()?;
+        matches
+            .find(|(_, reset)| reset.is_some())
+            .or(Some(first))
             .cloned()
     })
 }
@@ -576,6 +580,28 @@ mod tests {
         });
         assert_eq!(result.class, FailureClass::RateLimit);
         assert_eq!(result.reset_at.as_deref(), Some("2026-12-12T15:00:00+01:00"));
+    }
+
+    #[test]
+    fn later_same_class_record_with_reset_marker_is_preserved() {
+        let result = classify_attempt(AttemptEvidence {
+            harness: "claude",
+            structured_output: concat!(
+                r#"{"type":"result","subtype":"error","is_error":true,"error":{"type":"rate_limit_exceeded","message":"rate limit exceeded"}}"#,
+                "\n",
+                r#"{"type":"result","subtype":"error","is_error":true,"error":{"type":"rate_limit_exceeded","message":"rate limit exceeded"},"reset_at":"2026-12-12T15:00:00+01:00"}"#,
+            ),
+            output_tail: "",
+            exit_code: Some(1),
+            timed_out: false,
+            tool_error_storm: false,
+            tail_lines: 8,
+        });
+        assert_eq!(result.class, FailureClass::RateLimit);
+        assert_eq!(
+            result.reset_at.as_deref(),
+            Some("2026-12-12T15:00:00+01:00")
+        );
     }
 
     #[test]
