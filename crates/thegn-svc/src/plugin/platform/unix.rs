@@ -230,9 +230,16 @@ fn linux_descendants_subtree_walk(
                 else {
                     continue;
                 };
-                let Some((_, start_time)) = proc_stat_ppid_start(&stat) else {
+                let Some((ppid, start_time)) = proc_stat_ppid_start(&stat) else {
                     continue;
                 };
+                // The pid named by the children snapshot may have exited and
+                // been reused by an unrelated process. Its stat must still name
+                // the parent we are walking, or tracking it would later kill a
+                // stranger whose start time we recorded from the reused pid.
+                if ppid != parent {
+                    continue;
+                }
                 descendants.push((child, start_time));
                 if depth < MAX_DESCENDANT_DEPTH {
                     pending.push_back((child, depth + 1));
@@ -845,6 +852,14 @@ impl Leader {
                 "leader identity was lost; signaling forbidden",
             ));
         }
+        // A child reaped outside this owner leaves its numeric pid reusable;
+        // detect that ECHILD before discovering descendants or signaling a
+        // group through a pid that may already name another process.
+        if self.exited_without_reaping().is_err() && self.identity_lost {
+            return Err(io::Error::other(
+                "leader identity was lost; signaling forbidden",
+            ));
+        }
         let leader_pid = self
             .child
             .as_ref()
@@ -1191,6 +1206,25 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn linux_descendants_subtree_rejects_a_reused_child_pid() {
+        let root = tempfile::tempdir().unwrap();
+        let leader = 671;
+        fake_proc_process(root.path(), leader, &fake_proc_stat(leader, 1, 10), "672");
+        // The pid listed as the leader's child has exited and been reused by an
+        // unrelated process, visible because its stat names another parent.
+        fake_proc_process(root.path(), 672, &fake_proc_stat(672, 999, 11), "");
+
+        assert!(linux_descendants_in(root.path(), leader).is_empty());
+        assert!(
+            linux_descendants_subtree(root.path(), leader)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(linux_descendants_subtree_only_in(root.path(), leader).is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn tracked_live_in_group_checks_state_group_and_start_without_dir_reads() {
         let root = tempfile::tempdir().unwrap();
         let stat = |pid: libc::pid_t, state: &str, pgrp: libc::pid_t, start: u64| {
@@ -1443,6 +1477,44 @@ mod tests {
         }));
         assert!(process.leader.terminate().is_err());
         assert_eq!(calls.load(Ordering::Relaxed), 0);
+        assert!(runtime.block_on(process.settle_pipes(Instant::now())));
+    }
+
+    #[test]
+    fn resident_unix_external_reap_before_terminate_forbids_signals() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let entered = runtime.enter();
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", "exit 0"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut process = Prepared::new().unwrap().spawn(command).unwrap();
+        drop(entered);
+        runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(2), process.leader.wait_ready())
+                .await
+                .unwrap()
+                .unwrap();
+        });
+        let pid = process.leader.child.as_ref().unwrap().id() as libc::pid_t;
+        // Model an external reaper consuming the completed fixture child before
+        // this owner observes ECHILD through its own non-reaping wait.
+        let mut status = 0;
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observed = calls.clone();
+        process.leader.signal_override = Some(Box::new(move |_| {
+            observed.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }));
+        assert!(process.leader.terminate().is_err());
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        assert!(process.leader.identity_lost);
         assert!(runtime.block_on(process.settle_pipes(Instant::now())));
     }
 
