@@ -215,15 +215,26 @@ pub(crate) fn states(loc: &GitLoc) -> Result<Vec<SubmoduleState>> {
     metadata_states(loc, &gitmodules, &recorded, &pointer_diffs)
 }
 
-/// Whether `HEAD` names no commit yet. Any exit other than the quiet "does not
-/// resolve" answer is an error, so a broken repository never reads as unborn.
+/// Whether `HEAD` names no commit yet. A failed `rev-parse` resolution alone
+/// is not proof: a symbolic HEAD aimed at a malformed branch ref exits 1 too.
+/// Require HEAD to resolve as a valid symbolic branch ref before treating the
+/// missing target as unborn, so broken repositories preserve their error.
 fn head_is_unborn(loc: &GitLoc) -> Result<bool> {
     let (exit, _) = super::run_status(loc, &["rev-parse", "--verify", "--quiet", "HEAD"])?;
     match exit {
         0 => Ok(false),
-        1 => Ok(true),
+        1 => {
+            let (sym_exit, reference) =
+                super::run_status(loc, &["symbolic-ref", "--quiet", "HEAD"])?;
+            Ok(sym_exit == 0 && reference.trim().starts_with("refs/heads/"))
+        }
         other => anyhow::bail!("git rev-parse HEAD exited with status {other}"),
     }
+}
+
+/// Read-only probes in `summary` must never trigger a promisor lazy fetch.
+fn run_status_no_fetch(loc: &GitLoc, args: &[&str]) -> Result<(i32, String)> {
+    super::run_status_with_env(loc, &[("GIT_NO_LAZY_FETCH", "1")], args)
 }
 
 /// The index-versus-HEAD gitlink transitions of a repository with no commit:
@@ -320,7 +331,7 @@ pub(crate) fn diffs(loc: &GitLoc, base: &str) -> Result<Vec<SubmoduleDiff>> {
 }
 
 fn ancestor(loc: &GitLoc, older: &str, newer: &str) -> Result<Option<bool>> {
-    let (exit, _) = super::run_status(loc, &["merge-base", "--is-ancestor", older, newer])?;
+    let (exit, _) = run_status_no_fetch(loc, &["merge-base", "--is-ancestor", older, newer])?;
     match exit {
         0 => Ok(Some(true)),
         1 => Ok(Some(false)),
@@ -332,7 +343,7 @@ fn ancestor(loc: &GitLoc, older: &str, newer: &str) -> Result<Option<bool>> {
 /// Whether `oid` names an object in the local object database. `cat-file -e`
 /// exits 1 for a well-formed id that is absent; any other failure is an error.
 fn object_present(loc: &GitLoc, oid: &str) -> Result<bool> {
-    let (exit, _) = super::run_status(loc, &["cat-file", "-e", oid])?;
+    let (exit, _) = run_status_no_fetch(loc, &["cat-file", "-e", oid])?;
     match exit {
         0 => Ok(true),
         1 => Ok(false),
@@ -390,7 +401,7 @@ pub(crate) fn summary(
     let cap_s = cap.to_string();
     let range = format!("{from}..{to}");
     let (exit, output) =
-        super::run_status(loc, &["log", "--format=%h", "--max-count", &cap_s, &range])?;
+        run_status_no_fetch(loc, &["log", "--format=%h", "--max-count", &cap_s, &range])?;
     anyhow::ensure!(exit == 0, "git submodule log exited with status {exit}");
     Ok(SubmoduleSummary::bounded(
         direction,
@@ -617,7 +628,7 @@ mod tests {
     #[test]
     fn states_before_the_first_commit_report_recorded_gitlinks_as_moved() {
         // `git submodule add` in a fresh repository: `.gitmodules` and the
-        // gitlink are staged while HEAD is still unborn.
+        // gitlink are present while HEAD is still unborn.
         let repo = TestRepo::new("submodule-states-unborn-head");
         std::fs::write(
             repo.dir.join(".gitmodules"),
@@ -664,6 +675,85 @@ mod tests {
             assert_eq!(got.direction, SubmoduleDirection::Unknown);
             assert!(got.commits.is_empty());
         }
+    }
+
+    #[test]
+    fn states_with_a_corrupted_branch_ref_is_an_error_not_unborn() {
+        let repo = TestRepo::new("submodule-states-corrupt-head");
+        repo.commit_file("base.txt", "base\n", "base");
+        std::fs::write(
+            repo.dir.join(".gitmodules"),
+            "[submodule \"vendor/lib\"]\n\tpath = vendor/lib\n\turl = https://example.invalid/lib.git\n",
+        )
+        .unwrap();
+        let sha = "a".repeat(40);
+        git_in(
+            &repo.dir,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{sha},vendor/lib"),
+            ],
+        );
+        // The index is intact, but the symbolic HEAD points at a malformed
+        // loose branch ref. Resolution fails without proving HEAD is unborn.
+        std::fs::write(repo.dir.join(".git/refs/heads/main"), "not an object id\n").unwrap();
+        assert!(states(&repo.loc()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn summary_does_not_lazy_fetch_a_missing_promisor_object() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let source = TestRepo::new("submodule-summary-promisor-source");
+        git_in(&source.dir, &["config", "user.name", "t"]);
+        git_in(&source.dir, &["config", "user.email", "t@e"]);
+        git_in(&source.dir, &["config", "commit.gpgsign", "false"]);
+        source.commit_file("img.png", "promised image", "base");
+        git_in(&source.dir, &["config", "uploadpack.allowFilter", "true"]);
+
+        let temp = tempfile::tempdir().unwrap();
+        let clone_dir = temp.path().join("partial");
+        let source_url = format!("file://{}", source.dir.display());
+        git_in(
+            temp.path(),
+            &[
+                "clone",
+                "-q",
+                "--filter=blob:none",
+                "--no-checkout",
+                &source_url,
+                clone_dir.to_str().unwrap(),
+            ],
+        );
+        let marker = temp.path().join("fetch-attempted");
+        let helper = temp.path().join("fetch-helper.sh");
+        std::fs::write(
+            &helper,
+            format!(
+                "#!/bin/sh\nprintf attempted > '{}'\nexit 1\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        git_in(&clone_dir, &["config", "protocol.ext.allow", "always"]);
+        let helper_url = format!("ext::{}", helper.display());
+        git_in(&clone_dir, &["remote", "set-url", "origin", &helper_url]);
+
+        let loc = GitLoc::for_worktree(&clone_dir);
+        let present = source.head();
+        let missing = "b".repeat(40);
+        let got = summary(&loc, &present, &missing, 10).unwrap();
+        assert!(got.unavailable, "{got:?}");
+        assert_eq!(got.direction, SubmoduleDirection::Unknown);
+        assert!(got.commits.is_empty());
+        assert!(
+            !marker.exists(),
+            "summary attempted to fetch a missing promisor object"
+        );
     }
 
     #[test]
