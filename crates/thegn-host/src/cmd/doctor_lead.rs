@@ -2,7 +2,7 @@
 //! locally; never writes. Every check is a pure fn over an input struct (so
 //! tests build inputs without touching the host); [`inspect`] gathers them.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use thegn_core::config::Config;
 use thegn_core::outln;
@@ -626,30 +626,66 @@ fn which(program: &str) -> Option<PathBuf> {
 }
 
 /// Binaries under a masked root, unless they sit inside a re-exposed
-/// (registered repo/worktree) root.
-pub(crate) fn offending(bins: &[PathBuf], masks: &[PathBuf], reexposed: &[PathBuf]) -> Vec<String> {
-    let mut out = Vec::new();
-    for b in bins {
-        if !under_any(b, masks) {
-            continue;
-        }
-        let canon = std::fs::canonicalize(b).unwrap_or_else(|_| b.clone());
-        if reexposed
-            .iter()
-            .any(|r| canon.starts_with(r) || b.starts_with(r))
-        {
-            continue;
-        }
-        out.push(b.display().to_string());
+/// (registered repo/worktree) root. `reexposed` is only called when a binary
+/// is under a mask: building it resolves every registered path on disk.
+pub(crate) fn offending(
+    bins: &[PathBuf],
+    masks: &[PathBuf],
+    reexposed: impl FnOnce() -> Vec<PathBuf>,
+) -> Vec<String> {
+    let masked: Vec<(&PathBuf, PathBuf)> = bins
+        .iter()
+        .filter_map(|b| {
+            let canon = std::fs::canonicalize(b).unwrap_or_else(|_| b.clone());
+            masks
+                .iter()
+                .any(|r| canon.starts_with(r) || b.starts_with(r))
+                .then_some((b, canon))
+        })
+        .collect();
+    if masked.is_empty() {
+        return Vec::new();
     }
-    out
+    let reexposed = reexposed();
+    masked
+        .into_iter()
+        .filter(|(b, canon)| {
+            !reexposed
+                .iter()
+                .any(|r| canon.starts_with(r) || b.starts_with(r))
+        })
+        .map(|(b, _)| b.display().to_string())
+        .collect()
 }
 
-fn under_any(path: &Path, roots: &[PathBuf]) -> bool {
-    let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    roots
-        .iter()
-        .any(|r| canon.starts_with(r) || path.starts_with(r))
+/// Registered repo and local worktree roots, resolved on disk. Each distinct
+/// path is resolved once (every worktree row repeats its repo root).
+fn reexposed_roots(db: &thegn_core::db::Db) -> Vec<PathBuf> {
+    use thegn_core::store::WorkspaceStore;
+    let mut raw: std::collections::BTreeSet<PathBuf> = db
+        .workspaces()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|w| PathBuf::from(w.repo_path))
+        .collect();
+    raw.extend(
+        db.worktrees()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|w| w.location.trim().is_empty())
+            .flat_map(|w| [PathBuf::from(w.worktree), PathBuf::from(w.repo_root)]),
+    );
+    raw.into_iter()
+        .filter_map(|p| std::fs::canonicalize(p).ok())
+        .collect()
+}
+
+/// Whether to ask the daemon for its producer status. `lead_probe` is the
+/// Lead block's own daemon probe (`None` when it did not run): a daemon that
+/// just failed to answer is not asked again, so a hung socket costs one
+/// timeout, not two.
+fn ask_producers(daemon_enabled: bool, lead_probe: Option<bool>) -> bool {
+    daemon_enabled && lead_probe != Some(false)
 }
 
 /// Inspect the Lead's readiness.
@@ -667,6 +703,7 @@ pub(crate) fn inspect(cfg: &Config) -> LeadReadiness {
         };
     }
     let mut checks = Vec::new();
+    let mut lead_probe = None;
     let clamped = thegn_host_clamped();
     checks.push(check_channel(clamped));
     if let Some(lead) = &cfg.lead {
@@ -687,6 +724,9 @@ pub(crate) fn inspect(cfg: &Config) -> LeadReadiness {
         } else {
             None
         };
+        if cfg.daemon.enabled {
+            lead_probe = Some(probe.is_some());
+        }
         checks.push(check_daemon(&DaemonFacts {
             enabled: cfg.daemon.enabled,
             answers: probe.is_some(),
@@ -723,28 +763,9 @@ pub(crate) fn inspect(cfg: &Config) -> LeadReadiness {
             if let Ok(exe) = std::env::current_exe() {
                 bins.push(exe);
             }
-            let mut reexposed: Vec<PathBuf> = Vec::new();
-            if let Some(d) = &db {
-                use thegn_core::store::WorkspaceStore;
-                let mut raw: Vec<PathBuf> = d
-                    .workspaces()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|w| PathBuf::from(w.repo_path))
-                    .collect();
-                raw.extend(
-                    d.worktrees()
-                        .unwrap_or_default()
-                        .into_iter()
-                        .filter(|w| w.location.trim().is_empty())
-                        .flat_map(|w| [PathBuf::from(w.worktree), PathBuf::from(w.repo_root)]),
-                );
-                reexposed = raw
-                    .into_iter()
-                    .filter_map(|p| std::fs::canonicalize(p).ok())
-                    .collect();
-            }
-            offenders = offending(&bins, &roots, &reexposed);
+            offenders = offending(&bins, &roots, || {
+                db.as_ref().map(reexposed_roots).unwrap_or_default()
+            });
         }
         checks.push(check_masks(&offenders));
         let members = cfg.mcp_proxy.profiles.get(&lead.mcp_profile).map(|names| {
@@ -825,7 +846,7 @@ pub(crate) fn inspect(cfg: &Config) -> LeadReadiness {
         paused,
     }));
     checks.push(check_push(&push_facts(&cfg.notifications.push)));
-    let reply = if cfg.daemon.enabled {
+    let reply = if ask_producers(cfg.daemon.enabled, lead_probe) {
         super::inbox::daemon_producers_status(cfg)
     } else {
         None
@@ -1185,8 +1206,36 @@ mod tests {
     fn offending_skips_reexposed() {
         let masks = vec![PathBuf::from("/m")];
         let bins = vec![PathBuf::from("/m/wt/bin")];
-        assert_eq!(offending(&bins, &masks, &[]).len(), 1);
-        assert!(offending(&bins, &masks, &[PathBuf::from("/m/wt")]).is_empty());
+        assert_eq!(offending(&bins, &masks, Vec::new).len(), 1);
+        assert!(offending(&bins, &masks, || vec![PathBuf::from("/m/wt")]).is_empty());
+    }
+
+    #[test]
+    fn offending_resolves_reexposed_roots_only_for_a_masked_binary() {
+        let masks = vec![PathBuf::from("/m")];
+        let calls = std::cell::Cell::new(0);
+        let roots = || {
+            calls.set(calls.get() + 1);
+            Vec::new()
+        };
+        // The usual case: nothing is under a mask, so the registered repo and
+        // worktree paths are never resolved.
+        let clear = vec![PathBuf::from("/usr/bin/agent"), PathBuf::from("/opt/thegn")];
+        assert!(offending(&clear, &masks, roots).is_empty());
+        assert_eq!(calls.get(), 0);
+        // Two masked binaries still resolve the roots once.
+        let masked = vec![PathBuf::from("/m/a"), PathBuf::from("/m/b")];
+        assert_eq!(offending(&masked, &masks, roots).len(), 2);
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn producers_are_not_asked_of_a_daemon_that_just_failed_to_answer() {
+        assert!(!ask_producers(true, Some(false)));
+        assert!(ask_producers(true, Some(true)));
+        // No Lead block ran the probe: the producers call does its own.
+        assert!(ask_producers(true, None));
+        assert!(!ask_producers(false, None));
     }
 
     #[test]

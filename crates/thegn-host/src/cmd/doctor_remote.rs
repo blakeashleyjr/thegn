@@ -3,7 +3,7 @@
 //! Offline: no provider call, names only, never values. `json` is a stable
 //! shape that the live preflight reads (`remote_live`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use thegn_core::config::{Config, EnvProviderKind};
 use thegn_core::outln;
@@ -252,6 +252,21 @@ fn bound_names(cfg: &Config, db: &thegn_core::db::Db, provider: &str) -> Option<
     Some(out)
 }
 
+/// Bound sandbox names per provider, read at most once per report: every env
+/// of a provider shares the answer, and reading it walks every worktree row.
+type BoundCache = BTreeMap<&'static str, Option<BTreeSet<String>>>;
+
+fn bound_for<'c>(
+    cache: &'c mut BoundCache,
+    provider: &'static str,
+    load: impl FnOnce(&str) -> Option<BTreeSet<String>>,
+) -> Option<&'c BTreeSet<String>> {
+    cache
+        .entry(provider)
+        .or_insert_with(|| load(provider))
+        .as_ref()
+}
+
 pub(crate) fn json(cfg: &Config) -> serde_json::Value {
     let db = thegn_core::db::Db::open_read_only_current().ok().flatten();
     let (journal, unreadable, journal_error) = match sync_journal::list_at(&sync_journal::dir()) {
@@ -305,6 +320,7 @@ pub(crate) fn json_with(
     journal: &[SyncJournalEntry],
 ) -> serde_json::Value {
     let controller = controller_id_readable();
+    let mut bound_cache = BoundCache::new();
     let rows = remote_envs(cfg)
         .into_iter()
         .map(|(name, kind)| {
@@ -336,22 +352,29 @@ pub(crate) fn json_with(
                 .iter()
                 .filter(|(_, s, at)| s == "creating" && now.saturating_sub(*at) > STALE_CREATING_SECS)
                 .count();
+            let spare_names = pool_spares
+                .iter()
+                .map(|spare| spare.sandbox_name.as_str())
+                .collect::<BTreeSet<_>>();
             let mut unbound_error = String::new();
-            let unbound: Vec<String> = match db.map(|db| (db, bound_names(cfg, db, provider))) {
-                Some((db, Some(bound))) => ledger
-                    .iter()
-                    .map(|(n, _, _)| n)
-                    .filter(|n| !bound.contains(*n))
-                    .filter(|n| !matches!(db.pool_spare_by_name(n), Ok(Some(_))))
-                    .map(|n| clean(n))
-                    .collect(),
-                Some((_, None)) => {
-                    if !ledger.is_empty() {
-                        unbound_error = "could not read worktrees".to_string();
+            // With no ledger sandbox nothing can be unbound: skip the read.
+            let unbound: Vec<String> = match db {
+                Some(db) if !ledger.is_empty() => {
+                    match bound_for(&mut bound_cache, provider, |p| bound_names(cfg, db, p)) {
+                        Some(bound) => ledger
+                            .iter()
+                            .map(|(n, _, _)| n)
+                            .filter(|n| !bound.contains(*n))
+                            .filter(|n| !spare_names.contains(n.as_str()))
+                            .map(|n| clean(n))
+                            .collect(),
+                        None => {
+                            unbound_error = "could not read worktrees".to_string();
+                            Vec::new()
+                        }
                     }
-                    Vec::new()
                 }
-                None => Vec::new(),
+                _ => Vec::new(),
             };
             let sandbox = env_sandbox(cfg, env);
             let placement = env.placement.as_str();
@@ -734,6 +757,32 @@ mod tests {
         assert!(row["token_resolves"].as_bool().unwrap_or(false));
         assert_eq!(row["ledger"]["ready"], 0);
         assert_eq!(row["review"], "");
+    }
+
+    #[test]
+    fn bound_names_are_read_once_per_provider_across_envs() {
+        let loads = std::cell::RefCell::new(Vec::<String>::new());
+        let mut cache = BoundCache::new();
+        // Three sprites envs and one vercel env, as the report walks them.
+        for provider in ["sprites", "sprites", "vercel", "sprites"] {
+            let bound = bound_for(&mut cache, provider, |p| {
+                loads.borrow_mut().push(p.to_string());
+                Some(BTreeSet::from([format!("{p}-box")]))
+            });
+            assert!(bound.is_some_and(|b| b.contains(&format!("{provider}-box"))));
+        }
+        assert_eq!(*loads.borrow(), ["sprites", "vercel"]);
+        // A failed read is remembered too, not retried for every env.
+        let mut cache = BoundCache::new();
+        let failures = std::cell::Cell::new(0);
+        for _ in 0..3 {
+            let bound = bound_for(&mut cache, "sprites", |_| {
+                failures.set(failures.get() + 1);
+                None
+            });
+            assert!(bound.is_none());
+        }
+        assert_eq!(failures.get(), 1);
     }
 
     #[test]
