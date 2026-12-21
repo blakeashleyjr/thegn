@@ -833,7 +833,7 @@ pub fn spawn_tree(_cmd: &mut Command, _pipes: OwnedPipeRequest) -> io::Result<Ow
 }
 
 #[cfg(target_os = "linux")]
-pub use unix::group_has_live_members;
+pub use unix::{GroupLiveness, group_has_live_members};
 
 #[cfg(not(target_os = "linux"))]
 /// Return whether the process group has a live member.
@@ -844,9 +844,25 @@ pub fn group_has_live_members(_pgid: u32) -> bool {
     true
 }
 
+#[cfg(not(target_os = "linux"))]
+/// Reusable process-group liveness observer.
+///
+/// Platforms without the Linux `/proc` liveness probe conservatively report
+/// that the group is live.
+#[derive(Debug, Default)]
+pub struct GroupLiveness;
+
+#[cfg(not(target_os = "linux"))]
+impl GroupLiveness {
+    /// Return whether `pgid` has a live member.
+    pub fn group_has_live_members(&mut self, pgid: u32) -> bool {
+        group_has_live_members(pgid)
+    }
+}
+
 /// First drain/supervise poll interval; doubles up to BACKOFF_CAP.
 pub const POLL_INTERVAL: Duration = Duration::from_millis(10);
-/// Ceiling of the supervise/drain backoff (each liveness check is a /proc scan on Linux).
+/// Ceiling of the supervise/drain backoff (Linux fallback scans reuse a 50 ms window).
 pub const BACKOFF_CAP: Duration = Duration::from_millis(250);
 /// Doubles `current`, never above BACKOFF_CAP, never above `remaining`.
 pub fn next_backoff(current: Duration, remaining: Duration) -> Duration {
