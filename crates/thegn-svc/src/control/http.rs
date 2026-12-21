@@ -3546,6 +3546,21 @@ pub(super) async fn bindings_set(
     }
 }
 
+/// `connections.act` (admin scope).
+pub(super) async fn connections_act(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    body: axum::Json<super::ConnectionActionReq>,
+) -> Response {
+    if let Err(r) = authed_target(&state, &headers, Verb::ConnectionsAct, &body.0.worktree).await {
+        return r;
+    }
+    match state.api.connections_act(body.0).await {
+        Ok(reply) => axum::Json(reply).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
 /// `workspaces.list` (read scope).
 pub(super) async fn workspaces_list(
     State(state): State<ControlState>,

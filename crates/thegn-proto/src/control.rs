@@ -648,6 +648,9 @@ pub enum Verb {
     BindingsList,
     /// Pin or clear a worktree's account, env bundle or identity binding.
     BindingsSet,
+    /// Apply one confirmed account or agent-access action (reconnect, replace
+    /// credential, disconnect, grant, revoke) through its configured owner.
+    ConnectionsAct,
     /// List the registered workspaces (the project switcher's rows).
     WorkspacesList,
     /// Register a git repository as a workspace.
@@ -834,6 +837,7 @@ impl Verb {
         Verb::GitStageLines,
         Verb::BindingsList,
         Verb::BindingsSet,
+        Verb::ConnectionsAct,
         Verb::WorkspacesList,
         Verb::WorkspacesAdd,
         Verb::WorkspacesRemove,
@@ -1071,7 +1075,11 @@ pub fn required_scope(verb: Verb) -> Scope {
         // THE-2197: restarting automations is the operator's call alone.
         | Verb::AutomationsResume
         // b155 (6f): killing sessions is the operator's kill switch.
-        | Verb::AutomationsHalt => Scope::Admin,
+        | Verb::AutomationsHalt
+        // THE-2596: signing an account out and granting or revoking agent
+        // access to one are the operator's calls. No agent door may widen its
+        // own access, so these stay Admin like secret custody and approvals.
+        | Verb::ConnectionsAct => Scope::Admin,
         // THE-2878: operator authorization is checked at the approval
         // boundary; this is a write capability and remains unavailable to MCP.
         Verb::WorkersApprove => Scope::Write,
@@ -1621,6 +1629,8 @@ mod tests {
             // Restarting automations is the operator's call (THE-2197).
             AutomationsResume,
             AutomationsHalt,
+            // Account and agent-access controls are the operator's (THE-2596).
+            ConnectionsAct,
         ];
         for v in read {
             assert_eq!(required_scope(v), Scope::Read, "{v:?}");

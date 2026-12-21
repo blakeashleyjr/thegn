@@ -278,7 +278,9 @@ pub fn rule(verb: Verb) -> Rule {
         Verb::SidebarReorder | Verb::NotifyMarkRead | Verb::NotifyMarkAllRead => {
             Rule::Refuse(NO_OPERATOR_UI)
         }
-        Verb::BindingsList | Verb::BindingsSet => Rule::Refuse(NO_BINDINGS),
+        Verb::BindingsList | Verb::BindingsSet | Verb::ConnectionsAct => {
+            Rule::Refuse(NO_BINDINGS)
+        }
         Verb::PoolTargetAdjust => Rule::Refuse(NO_POOL),
         Verb::SearchReplace | Verb::SkillsSeed | Verb::ProjectNewFeature => {
             Rule::Refuse(NO_HOST_WRITE)
@@ -897,6 +899,7 @@ mod tests {
         (Verb::GitStageLines, Refuse),
         (Verb::BindingsList, Refuse),
         (Verb::BindingsSet, Refuse),
+        (Verb::ConnectionsAct, Refuse),
         (Verb::WorkspacesAdd, Refuse),
         (Verb::WorkspacesRemove, Refuse),
         (Verb::WorktreeRemove, Refuse),

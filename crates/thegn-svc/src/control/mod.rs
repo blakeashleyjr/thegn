@@ -68,9 +68,10 @@ pub use thegn_core::control_dto::{
     ActionInvokeReply, ActionInvokeReq, ActionRegistryEntry, ActionRouteKind, ActionsListReply,
     AgentLaunch, AttachKind, AutomationOrigin, BindingKind, BindingSetReq, BindingsQuery,
     BindingsReply, CiCancelReply, CiCancelReq, CiControlCaps, CiRerunReply, CiRerunReq,
-    CiRerunScope, CiTriggerReply, CiTriggerReq, ForkSpec, GitDiffAgainst, GitDiffFile,
-    GitDiffFileBody, GitDiffHunk, GitDiffLine, GitDiffLineKind, GitDiffQuery, GitDiffReply,
-    GitDiscardFile, GitDiscardReply, GitDiscardReq, GitDiscardSkipped, GitStageHunk,
+    CiRerunScope, CiTriggerReply, CiTriggerReq, ConnectionAction, ConnectionActionReq,
+    ConnectionActionState, ConnectionOwnerKind, ConnectionRow, ForkSpec, GitDiffAgainst,
+    GitDiffFile, GitDiffFileBody, GitDiffHunk, GitDiffLine, GitDiffLineKind, GitDiffQuery,
+    GitDiffReply, GitDiscardFile, GitDiscardReply, GitDiscardReq, GitDiscardSkipped, GitStageHunk,
     GitStageLinesReply, GitStageLinesReq, GitStageTarget, GitSyncOp, GitSyncReply, GitSyncReq,
     GitUnstageReply, GitUnstageReq, InfoQuery, InfoReply, LaunchCatalogEntry, LaunchCatalogReply,
     LaunchOpenReply, LaunchOpenReq, MAX_PTY_COLS, MAX_PTY_ROWS, NamedBindings,
@@ -2243,6 +2244,15 @@ pub trait ControlApi: Send + Sync + 'static {
     /// (`bindings.list`).
     fn bindings_list(&self, _query: BindingsQuery) -> BoxFuture<'_, ControlResult<BindingsReply>> {
         Box::pin(async { Err(ControlError::Unimplemented("bindings are not available")) })
+    }
+
+    /// Apply one confirmed account or agent-access action through its
+    /// configured owner (`connections.act`). The reply is the fresh listing.
+    fn connections_act(
+        &self,
+        _req: ConnectionActionReq,
+    ) -> BoxFuture<'_, ControlResult<BindingsReply>> {
+        Box::pin(async { Err(ControlError::Unimplemented("connections are not available")) })
     }
 
     /// Pin or clear an account, bundle or identity binding (`bindings.set`).
