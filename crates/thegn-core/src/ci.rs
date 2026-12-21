@@ -370,18 +370,33 @@ pub fn line_is_failure(line: &str) -> bool {
     if l.starts_with("##[error]") {
         return true;
     }
-    let lower = l.to_ascii_lowercase();
-    lower.starts_with("error:")
-        || lower.starts_with("error ")
-        || lower.starts_with("fatal:")
-        || lower.starts_with("failed:")
-        || nonzero_exit_after(&lower, "exit code")
-        || nonzero_exit_after(&lower, "exited with code")
-        || nonzero_exit_after(&lower, "process completed with exit code")
-        || lower.contains("test failed")
-        || lower.contains("build failed")
-        || lower.contains("failures:")
-        || lower.contains("panicked at")
+    starts_with_ascii_case_insensitive(l, "error:")
+        || starts_with_ascii_case_insensitive(l, "error ")
+        || starts_with_ascii_case_insensitive(l, "fatal:")
+        || starts_with_ascii_case_insensitive(l, "failed:")
+        || nonzero_exit_after(l, "exit code")
+        || nonzero_exit_after(l, "exited with code")
+        || nonzero_exit_after(l, "process completed with exit code")
+        || contains_ascii_case_insensitive(l, "test failed")
+        || contains_ascii_case_insensitive(l, "build failed")
+        || contains_ascii_case_insensitive(l, "failures:")
+        || contains_ascii_case_insensitive(l, "panicked at")
+}
+
+fn starts_with_ascii_case_insensitive(haystack: &str, prefix: &str) -> bool {
+    haystack
+        .as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|bytes| bytes.eq_ignore_ascii_case(prefix.as_bytes()))
+}
+
+fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
+    let needle = needle.as_bytes();
+    !needle.is_empty()
+        && haystack
+            .as_bytes()
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle))
 }
 
 /// True when `phrase` appears in `haystack` immediately followed by a **nonzero**
@@ -392,14 +407,32 @@ pub fn line_is_failure(line: &str) -> bool {
 /// only by accident. A phrase with no parseable trailing integer is not a match
 /// (conservative: avoids a false jump on ambiguous text).
 fn nonzero_exit_after(haystack: &str, phrase: &str) -> bool {
-    haystack.match_indices(phrase).any(|(i, _)| {
-        let rest = haystack[i + phrase.len()..].trim_start();
-        // Signal deaths and Windows NTSTATUS codes print negative
-        // (`exit code -1`, `exit code -1073741819`); any nonzero value counts.
-        let rest = rest.strip_prefix('-').unwrap_or(rest);
-        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-        !digits.is_empty() && digits.bytes().any(|b| b != b'0')
-    })
+    let phrase_bytes = phrase.as_bytes();
+    if phrase_bytes.is_empty() {
+        return false;
+    }
+    haystack
+        .as_bytes()
+        .windows(phrase_bytes.len())
+        .enumerate()
+        .any(|(i, window)| {
+            if !window.eq_ignore_ascii_case(phrase_bytes) {
+                return false;
+            }
+            let rest = haystack[i + phrase.len()..].trim_start();
+            // Signal deaths and Windows NTSTATUS codes print negative
+            // (`exit code -1`, `exit code -1073741819`); any nonzero value counts.
+            let rest = rest.strip_prefix('-').unwrap_or(rest);
+            for byte in rest.bytes() {
+                if !byte.is_ascii_digit() {
+                    break;
+                }
+                if byte != b'0' {
+                    return true;
+                }
+            }
+            false
+        })
 }
 
 // --- dispatchable workflows (trigger, Phase B) ----------------------------

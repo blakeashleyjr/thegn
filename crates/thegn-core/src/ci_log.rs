@@ -154,20 +154,28 @@ pub fn bounded_tail(text: &str, max_lines: usize, max_bytes: usize) -> (String, 
         return (String::new(), true);
     }
 
-    let chunks: Vec<&str> = text.split_inclusive('\n').collect();
-    let mut kept = Vec::new();
+    // Walk the newline-inclusive chunks backward so a short tail never
+    // allocates a slice for every earlier line in a long log.
+    let mut end = text.len();
+    let mut kept = 0;
     let mut bytes = 0;
-    for chunk in chunks.iter().rev().take(max_lines) {
+    while kept < max_lines && end > 0 {
+        let search_end = if text.as_bytes()[end - 1] == b'\n' {
+            end - 1
+        } else {
+            end
+        };
+        let start = text[..search_end].rfind('\n').map_or(0, |newline| newline + 1);
+        let chunk = &text[start..end];
         if bytes + chunk.len() > max_bytes {
             break;
         }
         bytes += chunk.len();
-        kept.push(*chunk);
+        kept += 1;
+        end = start;
     }
-    kept.reverse();
-    let out = kept.concat();
-    let truncated = out.len() != text.len() || kept.len() < chunks.len();
-    (out, truncated)
+    let truncated = end > 0;
+    (text[end..].to_owned(), truncated)
 }
 
 static URL_USERINFO: Lazy<Regex> =
