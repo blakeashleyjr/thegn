@@ -5,6 +5,15 @@ Measured numbers only. Nothing here is a target; targets live in
 section records the machine, versions and command, so a number can be reproduced
 or discarded.
 
+## Blocking-pool admission under saturated background work (THE-655)
+
+A synthetic release-profile model of the host runtime (4 async workers, 8
+blocking threads, 8 background permits) puts interactive hydration's
+submission-to-sink p95 at 113–202 ms under saturated background work. Exec time
+stays near 12 ms. Leaving blocking threads background work cannot reach brings
+p95 to 12.5–16 ms. Method, raw evidence, costs and the decision are in
+[pool-sizing-experiment.md](pool-sizing-experiment.md). No default was changed.
+
 ## gix native diff vs Git CLI (THE-673)
 
 ### Method
