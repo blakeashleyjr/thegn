@@ -214,6 +214,27 @@ admission so the proxy can omit their lanes while routing implemented providers.
 Unknown provider kinds SHALL still fail admission, and strict config validation
 SHALL retain the named reserved-kind diagnostic.
 
+OpenAI-compatible and Anthropic providers with a configured `api_key` or any
+configured `api_keys` entry MUST use an HTTPS `base_url` unless its parsed host
+is loopback and the URL uses HTTP. This restriction SHALL be checked during
+config validation, before runtime construction or upstream dispatch, and its
+diagnostic MUST name the provider without including credential material.
+Keyless HTTP providers SHALL remain valid for compatible local runtimes.
+
+#### Scenario: A keyed remote provider cannot send credentials over HTTP
+
+- **WHEN** an OpenAI-compatible or Anthropic provider has a configured key
+  reference and a remote `http://` base URL
+- **THEN** config validation rejects it before upstream network I/O and names
+  the provider without exposing the key
+
+#### Scenario: Local and secure provider transports remain compatible
+
+- **WHEN** a keyed provider uses HTTPS, loopback HTTP, or a keyless provider
+  uses HTTP
+- **THEN** config validation accepts the transport under the compatible runtime
+  policy
+
 #### Scenario: A reserved kind is diagnosed, not crashed on
 
 - **WHEN** a provider entry declares `kind = "gemini"` and `gemini` is reserved
