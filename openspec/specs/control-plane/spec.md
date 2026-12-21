@@ -850,12 +850,14 @@ authentication requirements.
 
 ### Requirement: Mutating control calls emit audit records
 
-Every control invocation whose required scope is `write`, `git`, `exec` or `admin`,
+Every control invocation whose required scope is anything other than `read`,
 and every authentication or scope rejection, SHALL emit one structured audit
 record on the tracing target `thegn::control::audit` carrying the caller's
 pairing id and label, the capability id, the target resource, and the
-outcome. Records MUST never contain a token secret, and emission MUST be free
-when no tracing subscriber is installed.
+outcome. The target resource SHALL be bounded to at most 256 bytes on a UTF-8
+character boundary, so no transport can log an oversized request target.
+Records MUST never contain a token secret, and emission MUST be free when no
+tracing subscriber is installed.
 
 #### Scenario: A commit from a paired phone is attributable
 

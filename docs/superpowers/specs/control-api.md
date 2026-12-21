@@ -44,7 +44,7 @@ is `thegn_core::control::required_scope` — the single tested policy source.
 | `write`     | open/interactive attach/detach/kill sessions, terminal input, resize, open-worktree (implies read)                                         |
 | `git`       | stage + commit through the GitBackend seam (implies read, **not** write); also allows merge enqueue                                        |
 | `exec`      | run a trusted daemon-configured launch entry, tool, the CLI-local launch preset, or bounded preview fetch (implies read, not write or git) |
-| `merge_add` | enqueue a worktree for merge (no read surface; independent of write and git)                                                               |
+| `merge_add` | enqueue a worktree for merge and start the merge-queue drain for its repository (no read surface; git and admin also satisfy it; a narrow `merge_add` token must carry the route-to-host binding for that exact worktree) |
 | `admin`     | pairing management, daemon shutdown (implies everything)                                                                                   |
 
 **`read` includes the live contents of every terminal.** A snapshot and an
