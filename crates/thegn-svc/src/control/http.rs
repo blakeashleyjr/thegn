@@ -1052,39 +1052,50 @@ pub(super) async fn authenticate(
             move || -> Result<Result<AuthCtx, auth::AuthFailure>, ()> {
                 let store = store.lock().map_err(|_| ())?;
                 let now = now_ms();
-                Ok(auth::verify_detailed(&*store, &token, now).and_then(|ctx| {
-                    let ctx = ctx.on_listener(lead_listener);
-                    if ctx.lead_confined && lead_token_ttl_secs > 0 {
-                        auth::slide_lead_expiry(&*store, &ctx, now, lead_token_ttl_secs);
-                    }
-                    if ctx.device.is_some()
-                        && !auth::device_token_within_hard_cap(
-                            &*store,
-                            &ctx,
-                            now,
-                            device_token_max_secs,
-                        )
-                    {
-                        return Err(auth::AuthFailure::Invalid);
-                    }
-                    // A peer-mismatched device request is refused below; it
-                    // must not move the expiry first (a copied bearer would
-                    // otherwise keep the phone's token alive).
-                    if let Some(device) = &ctx.device
-                        && device_token_idle_secs > 0
-                        && device_token_max_secs > 0
-                        && device_peer_matches(device, peer.as_ref())
-                    {
-                        auth::slide_device_expiry(
-                            &*store,
-                            &ctx,
-                            now,
-                            device_token_idle_secs,
-                            device_token_max_secs,
-                        );
-                    }
-                    Ok(ctx)
-                }))
+                // One row read serves verification, the hard cap and both
+                // slides: the store stays locked for this whole closure.
+                Ok(
+                    auth::verify_detailed_with_lifetime(&*store, &token, now).and_then(
+                        |(ctx, lifetime)| {
+                            let ctx = ctx.on_listener(lead_listener);
+                            if ctx.lead_confined && lead_token_ttl_secs > 0 {
+                                auth::slide_lead_expiry_from(
+                                    &*store,
+                                    &ctx,
+                                    lifetime,
+                                    now,
+                                    lead_token_ttl_secs,
+                                );
+                            }
+                            if !auth::within_device_hard_cap(
+                                ctx.device.is_some(),
+                                lifetime.created_at,
+                                now,
+                                device_token_max_secs,
+                            ) {
+                                return Err(auth::AuthFailure::Invalid);
+                            }
+                            // A peer-mismatched device request is refused below; it
+                            // must not move the expiry first (a copied bearer would
+                            // otherwise keep the phone's token alive).
+                            if let Some(device) = &ctx.device
+                                && device_token_idle_secs > 0
+                                && device_token_max_secs > 0
+                                && device_peer_matches(device, peer.as_ref())
+                            {
+                                auth::slide_device_expiry_from(
+                                    &*store,
+                                    &ctx,
+                                    lifetime,
+                                    now,
+                                    device_token_idle_secs,
+                                    device_token_max_secs,
+                                );
+                            }
+                            Ok(ctx)
+                        },
+                    ),
+                )
             },
         )
         .await;
