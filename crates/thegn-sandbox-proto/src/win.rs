@@ -53,15 +53,102 @@ pub struct WinSandboxRequest {
 }
 
 impl WinSandboxRequest {
-    /// Check the request's cross-field and numeric policy constraints.
+    /// Check the request's version, wire-shape and policy constraints.
     pub fn validate(&self) -> Result<(), ProtoError> {
+        if self.version != WIN_PROTO_VERSION {
+            return Err(ProtoError::UnsupportedVersion(self.version));
+        }
         if (self.mode == WinMode::Mxc) != self.mxc.is_some() {
             return Err(ProtoError::InvalidRequest);
         }
         if matches!(self.job.cpu_rate, Some(rate) if !(1..=10_000).contains(&rate)) {
             return Err(ProtoError::InvalidRequest);
         }
+        if self.argv.is_empty() {
+            return Err(ProtoError::InvalidRequest);
+        }
+        if self.argv.iter().any(|arg| arg.contains('\0'))
+            || has_control(&self.argv[0])
+            || !is_absolute_windows_path(&self.argv[0])
+        {
+            return Err(ProtoError::InvalidRequest);
+        }
+        if !self.env.iter().all(|(name, value)| {
+            !name.is_empty()
+                && !name.contains('=')
+                && !has_control(name)
+                && !value.contains('\0')
+        }) {
+            return Err(ProtoError::InvalidRequest);
+        }
+        if !valid_absolute_path(&self.cwd) {
+            return Err(ProtoError::InvalidRequest);
+        }
+        if self
+            .profile_name
+            .as_deref()
+            .is_some_and(|name| name.is_empty() || has_control(name))
+        {
+            return Err(ProtoError::InvalidRequest);
+        }
+        if self.status_path.as_deref().is_some_and(has_control) {
+            return Err(ProtoError::InvalidRequest);
+        }
+        if let Some(mxc) = &self.mxc {
+            let fs = &mxc.fs;
+            if !fs.read_write.iter().all(|path| valid_absolute_path(path))
+                || !fs.read_only.iter().all(|path| valid_absolute_path(path))
+                || !fs.deny.iter().all(|path| valid_absolute_path(path))
+                || !fs.enumerate.iter().all(|path| valid_absolute_path(path))
+            {
+                return Err(ProtoError::InvalidRequest);
+            }
+            match &mxc.net {
+                WinNetPolicy::None | WinNetPolicy::Open => {}
+                WinNetPolicy::Outbound { deny, .. } => {
+                    if deny
+                        .iter()
+                        .any(|cidr| cidr.is_empty() || has_control(cidr))
+                    {
+                        return Err(ProtoError::InvalidRequest);
+                    }
+                }
+                WinNetPolicy::ProxyOnly { proxy_url, peer } => {
+                    if proxy_url.is_empty()
+                        || has_control(proxy_url)
+                        || peer
+                            .as_deref()
+                            .is_some_and(|peer| peer.is_empty() || has_control(peer))
+                    {
+                        return Err(ProtoError::InvalidRequest);
+                    }
+                }
+            }
+        }
         Ok(())
+    }
+}
+
+fn has_control(value: &str) -> bool {
+    value.chars().any(char::is_control)
+}
+
+fn valid_absolute_path(path: &str) -> bool {
+    !has_control(path) && is_absolute_windows_path(path)
+}
+
+fn is_absolute_windows_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+    {
+        return true;
+    }
+    match path.strip_prefix("\\\\").or_else(|| path.strip_prefix("//")) {
+        Some(rest) => !rest.is_empty() && !rest.starts_with(['\\', '/']),
+        None => false,
     }
 }
 
@@ -197,6 +284,32 @@ pub enum WinNetPolicy {
     },
 }
 
+struct NetworkPolicyFields;
+
+impl<'de> serde::de::Visitor<'de> for NetworkPolicyFields {
+    type Value = serde_json::Map<String, serde_json::Value>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a network policy object")
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        let mut fields: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
+        while let Some(key) = map.next_key::<String>()? {
+            let value: serde_json::Value = map.next_value()?;
+            if fields.insert(key, value).is_some() {
+                return Err(<A::Error as serde::de::Error>::custom(
+                    "duplicate network policy field",
+                ));
+            }
+        }
+        Ok(fields)
+    }
+}
+
 impl<'de> Deserialize<'de> for WinNetPolicy {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
@@ -204,11 +317,7 @@ impl<'de> Deserialize<'de> for WinNetPolicy {
     {
         use serde::de::Error as _;
 
-        let value = serde_json::Value::deserialize(deserializer)?;
-        let mut fields = match value {
-            serde_json::Value::Object(fields) => fields,
-            _ => return Err(D::Error::custom("network policy must be an object")),
-        };
+        let mut fields = serde::Deserializer::deserialize_map(deserializer, NetworkPolicyFields)?;
         let kind = fields
             .remove("kind")
             .and_then(|value| value.as_str().map(str::to_owned))
@@ -423,9 +532,9 @@ pub fn decode_request_env(
     env: &mut Vec<(String, String)>,
 ) -> Result<WinSandboxRequest, ProtoError> {
     let mut chunks = Vec::new();
-    env.retain(|(name, value)| match chunk_index(name) {
+    env.retain_mut(|(name, value)| match chunk_index(name) {
         Some(suffix) => {
-            chunks.push((suffix.to_owned(), value.clone()));
+            chunks.push((suffix.to_owned(), std::mem::take(value)));
             false
         }
         None => true,
@@ -461,7 +570,8 @@ pub fn decode_request_env(
         return Err(ProtoError::DuplicateChunk(pair[0].0));
     }
 
-    let mut json = String::new();
+    let total_len: usize = numbered.iter().map(|(_, value)| value.len()).sum();
+    let mut json = String::with_capacity(total_len);
     for (expected, (index, value)) in numbered.into_iter().enumerate() {
         if index != expected {
             return Err(ProtoError::MissingChunk(expected));
@@ -781,6 +891,95 @@ mod tests {
     }
 
     #[test]
+    fn request_rejects_nul_control_and_invalid_env_names() {
+        let mut bad = Vec::new();
+        let mut request = fixture();
+        request.cwd = "C:\\work\0hidden".to_owned();
+        bad.push(request);
+        let mut request = fixture();
+        request.argv.push("arg\0injected".to_owned());
+        bad.push(request);
+        let mut request = fixture();
+        request.env = vec![("A".to_owned(), "value\0x".to_owned())];
+        bad.push(request);
+        let mut request = fixture();
+        request.env = vec![("A=B".to_owned(), "value".to_owned())];
+        bad.push(request);
+        let mut request = fixture();
+        request.env = vec![(String::new(), "value".to_owned())];
+        bad.push(request);
+        let mut request = fixture();
+        request.env = vec![("A\nB".to_owned(), "value".to_owned())];
+        bad.push(request);
+        let mut request = fixture();
+        request.status_path = Some("C:\\work\\status\n".to_owned());
+        bad.push(request);
+        let mut request = fixture();
+        request.mxc.as_mut().unwrap().net = WinNetPolicy::ProxyOnly {
+            proxy_url: "http://127.0.0.1:1234\r\nX-Evil: 1".to_owned(),
+            peer: None,
+        };
+        bad.push(request);
+
+        for request in bad {
+            let mut env = encode_request_env(&request).unwrap();
+            assert_eq!(
+                decode_request_env(&mut env),
+                Err(ProtoError::InvalidRequest)
+            );
+            assert!(env.is_empty());
+        }
+    }
+
+    #[test]
+    fn request_rejects_relative_and_control_paths() {
+        let mut bad = Vec::new();
+        let mut request = fixture();
+        request.cwd = "work".to_owned();
+        bad.push(request);
+        let mut request = fixture();
+        request.argv = vec!["app.exe".to_owned()];
+        bad.push(request);
+        let mut request = fixture();
+        request.mxc.as_mut().unwrap().fs.read_only.push("..\\outside".to_owned());
+        bad.push(request);
+        let mut request = fixture();
+        request
+            .mxc
+            .as_mut()
+            .unwrap()
+            .fs
+            .deny
+            .push("C:\\work\ninjected".to_owned());
+        bad.push(request);
+
+        for request in bad {
+            let mut env = encode_request_env(&request).unwrap();
+            assert_eq!(
+                decode_request_env(&mut env),
+                Err(ProtoError::InvalidRequest)
+            );
+            assert!(env.is_empty());
+        }
+
+        assert!(valid_absolute_path(r"C:\work"));
+        assert!(valid_absolute_path("C:/work"));
+        assert!(valid_absolute_path(r"\\server\share"));
+        assert!(!valid_absolute_path("C:relative"));
+        assert!(!valid_absolute_path(r"\rooted"));
+    }
+
+    #[test]
+    fn validate_rejects_wrong_version() {
+        let mut request = fixture();
+        request.version = WIN_PROTO_VERSION + 1;
+        assert_eq!(
+            request.validate(),
+            Err(ProtoError::UnsupportedVersion(WIN_PROTO_VERSION + 1))
+        );
+    }
+
+    #[test]
     fn request_rejects_unknown_fields_on_none_network_policy() {
         let mut value = serde_json::to_value(fixture()).unwrap();
         value["mxc"]["net"] = serde_json::json!({
@@ -814,6 +1013,20 @@ mod tests {
             serde_json::to_string(&WinStdio::Console).unwrap(),
             "\"console\""
         );
+    }
+
+    #[test]
+    fn winnet_policy_rejects_duplicate_fields() {
+        for json in [
+            r#"{"kind":"none","kind":"open"}"#,
+            r#"{"kind":"proxy-only","proxy_url":"a","proxy_url":"b"}"#,
+            r#"{"kind":"outbound","deny":[],"deny":["10.0.0.0/8"],"host_loopback":false}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<WinNetPolicy>(json).is_err(),
+                "duplicate field must be refused: {json}"
+            );
+        }
     }
 
     #[test]

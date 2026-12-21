@@ -1,6 +1,21 @@
 //! Pure parser for Linux `/proc/diskstats` rows.
 use super::{fields, parse_u64};
 
+#[cfg(test)]
+thread_local! {
+    static PARSE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_parse_calls() {
+    PARSE_CALLS.with(|calls| calls.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn parse_calls() -> usize {
+    PARSE_CALLS.with(|calls| calls.get())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DiskstatsLine<'a> {
     pub major: u32,
@@ -22,6 +37,8 @@ pub struct DiskstatsLine<'a> {
 }
 
 pub fn parse_line(line: &[u8]) -> Option<DiskstatsLine<'_>> {
+    #[cfg(test)]
+    PARSE_CALLS.with(|calls| calls.set(calls.get().saturating_add(1)));
     let count = fields(line).count();
     if count < 14 || (count > 14 && count < 18) || count == 19 {
         return None;

@@ -4178,6 +4178,18 @@
       "summary": "Compose-backed sandboxes are attested by exact container ID before hardened policy is trusted."
     },
     {
+      "change": "the-2524-connections-view",
+      "lifecycle": "active",
+      "disposition": "residual-split",
+      "owners": [
+        {
+          "issue": "THE-2524",
+          "project": "Agent & Workflow Platform"
+        }
+      ],
+      "summary": "Shared credential-free account inventory and verification status are specified and modeled; provider population, owner actions, and UI wiring remain open."
+    },
+    {
       "change": "the-2596-connection-owner-actions",
       "lifecycle": "active",
       "disposition": "residual-split",

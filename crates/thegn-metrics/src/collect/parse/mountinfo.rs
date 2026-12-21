@@ -1,5 +1,5 @@
 //! Borrowed parser and mount grouping helpers for `/proc/*/mountinfo`.
-use super::{fields, parse_u64};
+use super::parse_u64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MountLine<'a> {
@@ -19,7 +19,7 @@ pub fn parse_line(line: &[u8]) -> Option<MountLine<'_>> {
     let sep = line.windows(3).position(|w| w == b" - ")?;
     let (left, right_with_sep) = line.split_at(sep);
     let right = &right_with_sep[3..];
-    let mut left = fields(left);
+    let mut left = left.split(|byte| *byte == b' ');
     let mount_id = u32::try_from(parse_u64(left.next()?)?).ok()?;
     let parent_id = u32::try_from(parse_u64(left.next()?)?).ok()?;
     let (major, minor) = super::cgroup::maj_min(left.next()?)?;
@@ -151,6 +151,18 @@ pub fn group_mounts(rows: Vec<MountRow>) -> Vec<(Vec<MountRow>, u32)> {
 #[cfg(test)]
 mod tests {
     use super::{group_mounts, parse_line, parse_mountinfo, unescape_into};
+    #[test]
+    fn left_fields_preserve_carriage_returns_and_form_feeds() {
+        let parsed =
+            parse_line(b"1 0 8:1 / /mnt/a\rb rw - ext4 /dev/sda1 rw").unwrap();
+        assert_eq!(parsed.mount_point, b"/mnt/a\rb");
+        assert_eq!(parsed.options, b"rw");
+        let form_feed =
+            parse_line(b"2 0 8:1 / /mnt/a\x0cb rw,ro - ext4 /dev/sda1 rw").unwrap();
+        assert_eq!(form_feed.mount_point, b"/mnt/a\x0cb");
+        assert_eq!(form_feed.options, b"rw,ro");
+    }
+
     #[test]
     fn borrowed_parser_handles_optional_fields_escape_and_bad_prefixes() {
         let line = b"1 0 0:35 /@home /mnt/a\\040b rw - overlay overlay rw";
