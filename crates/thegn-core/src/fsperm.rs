@@ -27,6 +27,10 @@ thread_local! {
     static PRIVATE_WRITE_FAULT: std::cell::Cell<Option<PrivateWriteFault>> = const { std::cell::Cell::new(None) };
     #[cfg(unix)]
     static DIR_SYNCS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    #[cfg(unix)]
+    static PUBLISH_STAGE_OBSERVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    #[cfg(unix)]
+    static PUBLISH_STAGE_MODE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]
@@ -44,6 +48,26 @@ pub(crate) fn with_private_write_fault<T>(fault: PrivateWriteFault, f: impl FnOn
     PRIVATE_WRITE_FAULT.set(Some(fault));
     let _guard = PrivateWriteFaultGuard;
     f()
+}
+
+#[cfg(all(test, unix))]
+struct PublishStageObserveGuard;
+
+#[cfg(all(test, unix))]
+impl Drop for PublishStageObserveGuard {
+    fn drop(&mut self) {
+        PUBLISH_STAGE_OBSERVE.set(false);
+        PUBLISH_STAGE_MODE.set(None);
+    }
+}
+
+#[cfg(all(test, unix))]
+fn observe_publish_stage_mode<T>(f: impl FnOnce() -> T) -> (T, Option<u32>) {
+    PUBLISH_STAGE_OBSERVE.set(true);
+    PUBLISH_STAGE_MODE.set(None);
+    let _guard = PublishStageObserveGuard;
+    let result = f();
+    (result, PUBLISH_STAGE_MODE.get())
 }
 
 #[cfg(all(test, unix))]
@@ -2675,6 +2699,14 @@ impl RootedDir {
                 Err(error) => return Err(nix_io_error(error)),
             };
 
+            // Existing destinations stage owner-only from creation so another
+            // local user cannot open the temporary file before the preserved
+            // mode is applied. New destinations keep the normal umask-based
+            // creation mode.
+            let creation_mode = match existing_mode {
+                Some(_) => 0o600,
+                None => 0o666,
+            };
             for _ in 0..8 {
                 let temporary = format!(".thegn-sync-{}.tmp", temp_token());
                 let fd = match openat(
@@ -2685,7 +2717,7 @@ impl RootedDir {
                         | OFlag::O_NOFOLLOW
                         | OFlag::O_WRONLY
                         | OFlag::O_CLOEXEC,
-                    Mode::from_bits_truncate(0o666),
+                    Mode::from_bits_truncate(creation_mode),
                 ) {
                     Ok(fd) => fd,
                     Err(nix::errno::Errno::EEXIST) => continue,
@@ -2695,10 +2727,16 @@ impl RootedDir {
                 let identity = (stat.st_dev as u64, stat.st_ino as u64);
                 let mut file = std::fs::File::from(fd);
                 let staged = (|| {
+                    #[cfg(all(test, unix))]
+                    if PUBLISH_STAGE_OBSERVE.with(|observe| observe.get()) {
+                        let staged = fstat(&file).map_err(nix_io_error)?;
+                        PUBLISH_STAGE_MODE.set(Some(staged.st_mode as u32 & 0o7777));
+                    }
+                    file.write_all(bytes)?;
                     if let Some(mode) = existing_mode {
                         fchmod(&file, Mode::from_bits_truncate(mode)).map_err(nix_io_error)?;
                     }
-                    file.write_all(bytes)
+                    Ok(())
                 })();
                 let result = match staged {
                     Ok(()) => renameat(&self.fd, temporary.as_str(), &self.fd, name_path)
@@ -5357,6 +5395,57 @@ mod tests {
             .publish_file("tool", b"")
             .unwrap();
         assert_eq!(full_mode_bits(&file).unwrap(), Some(0o755));
+    }
+
+    #[test]
+    fn rooted_dir_publish_stages_replacements_owner_only_under_permissive_umask() {
+        const CHILD_ENV: &str = "THEGN_FSPERM_PUBLISH_STAGE_UMASK_CHILD";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            use std::os::unix::process::CommandExt;
+            let executable = std::env::current_exe().expect("test executable path");
+            let mut command = std::process::Command::new(executable);
+            command
+                .args([
+                    "--exact",
+                    "fsperm::tests::rooted_dir_publish_stages_replacements_owner_only_under_permissive_umask",
+                    "--nocapture",
+                ])
+                .env(CHILD_ENV, "1");
+            // SAFETY: the pre-exec closure only invokes umask, which is async-signal-safe.
+            unsafe {
+                command.pre_exec(|| {
+                    // SAFETY: this changes only the child process's file-creation mask.
+                    libc::umask(0);
+                    Ok(())
+                });
+            }
+            let output = command.output().expect("run permissive-umask child");
+            assert!(
+                output.status.success(),
+                "status={} stdout={} stderr={}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let existing = root.join("secret");
+        std::fs::write(&existing, b"old").unwrap();
+        set_mode_for_test(&existing, 0o640).unwrap();
+
+        let rooted = open_rooted_dir(root).unwrap();
+        let (result, staged_mode) =
+            observe_publish_stage_mode(|| rooted.publish_file("secret", b"new"));
+        result.unwrap();
+        assert_eq!(staged_mode, Some(0o600));
+        assert_eq!(std::fs::read(&existing).unwrap(), b"new");
+        assert_eq!(mode_bits(&existing).unwrap(), Some(0o640));
+
+        rooted.publish_file("fresh", b"new").unwrap();
+        assert_eq!(mode_bits(&root.join("fresh")).unwrap(), Some(0o666));
     }
 
     #[test]
