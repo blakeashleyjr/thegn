@@ -62,6 +62,8 @@ pub struct ProviderEntry {
     /// Stable provider id referenced by `[[model_proxy.routes]].backends`.
     pub name: String,
     /// Wire protocol (implemented or reserved).
+    #[serde(deserialize_with = "de_provider_kind")]
+    #[schemars(with = "ModelProviderKind")]
     pub kind: ModelProviderKind,
     /// Upstream base URL, e.g. `https://api.anthropic.com` or an Ollama endpoint.
     pub base_url: String,
@@ -96,6 +98,25 @@ pub struct ProviderEntry {
     /// Per-provider default request-body params merged for keys the caller left
     /// unset (caller values always win).
     pub defaults: BTreeMap<String, serde_json::Value>,
+}
+
+/// Deserialize a provider `kind`, keeping a reserved kind as itself so the
+/// proxy can exclude it from routing. The generic `config_enum!` deserializer
+/// maps a reserved value to the default (`openai`), which would route a
+/// `kind = "gemini"` entry over the OpenAI wire protocol. Only an unknown value
+/// still falls back to the default; both cases warn.
+fn de_provider_kind<'de, D>(deserializer: D) -> Result<ModelProviderKind, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = String::deserialize(deserializer)?;
+    Ok(match ModelProviderKind::from_str_validated(&raw) {
+        Ok(kind) => kind,
+        Err(error) => {
+            config_warn(&error);
+            ModelProviderKind::from_str_any(&raw).unwrap_or_default()
+        }
+    })
 }
 
 impl Default for ProviderEntry {
@@ -277,6 +298,15 @@ pub const MAX_BUDGET_USD: f64 = 1_000_000_000.0;
 /// Maximum individual key weight accepted for weighted key rotation.
 pub const MAX_KEY_WEIGHT: u32 = 1_000_000;
 
+/// Whether `base_url` uses the https scheme, ignoring surrounding whitespace
+/// and scheme case (`HTTPS://` is as valid as `https://`).
+fn base_url_is_https(base_url: &str) -> bool {
+    base_url
+        .trim()
+        .get(..8)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"))
+}
+
 impl ModelProxyConfig {
     /// Whether `listen` binds a loopback (or unspecified-but-local) address.
     pub fn listen_is_loopback(&self) -> bool {
@@ -331,13 +361,15 @@ impl ModelProxyConfig {
                         p.name
                     ));
                 }
-                if !p.base_url.starts_with("https://") {
+                if !base_url_is_https(&p.base_url) {
                     errs.push(format!(
                         "[[model_proxy.providers]] name = {:?}: azure-openai base_url must use https",
                         p.name
                     ));
                 }
-                if p.api_key.trim().is_empty() && p.api_keys.iter().all(|key| key.trim().is_empty())
+                if !std::iter::once(&p.api_key)
+                    .chain(p.api_keys.iter())
+                    .any(|key| SecretRef::parse(key.trim(), BareAs::Literal).is_configured())
                 {
                     errs.push(format!(
                         "[[model_proxy.providers]] name = {:?}: azure-openai requires an API key SecretRef",
@@ -414,18 +446,43 @@ impl ModelProxyConfig {
                 if raw.is_empty() {
                     continue;
                 }
-                if SecretRef::parse(raw, BareAs::Literal).is_literal() {
+                let parsed = SecretRef::parse(raw, BareAs::Literal);
+                if parsed.is_literal() {
                     errs.push(format!(
                         "[[model_proxy.providers]] name = {:?}: api_key must be a secret \
                          reference (env:VAR or file:PATH), not a raw literal",
                         p.name
                     ));
+                } else if !parsed.is_configured() {
+                    errs.push(format!(
+                        "[[model_proxy.providers]] name = {:?}: api_key secret reference {raw:?} \
+                         names no variable or file path (use env:VAR or file:PATH)",
+                        p.name
+                    ));
                 }
             }
         }
+        // Provider lookup keeps the last declaration, while route lookup uses
+        // the first match; duplicate names would make lookup order-dependent.
+        let mut known: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for p in &self.providers {
+            if !known.insert(p.name.as_str()) {
+                errs.push(format!(
+                    "[[model_proxy.providers]] name = {:?} is declared more than once",
+                    p.name
+                ));
+            }
+        }
+        let mut seen_routes: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for r in &self.routes {
+            if !seen_routes.insert(r.name.as_str()) {
+                errs.push(format!(
+                    "[[model_proxy.routes]] name = {:?} is declared more than once",
+                    r.name
+                ));
+            }
+        }
         // Every route backend must reference a declared provider.
-        let known: std::collections::HashSet<&str> =
-            self.providers.iter().map(|p| p.name.as_str()).collect();
         for r in &self.routes {
             if r.auto_max_tokens == Some(0) {
                 errs.push(format!(
@@ -649,6 +706,105 @@ mod tests {
                 .any(|e| e.contains("anthropic") && e.contains("secret reference")),
             "{errs:?}"
         );
+    }
+
+    #[test]
+    fn empty_operand_secret_ref_is_rejected() {
+        for raw in ["env:", "file:", "keyring:", "env:  "] {
+            let mut c = ModelProxyConfig {
+                enabled: true,
+                ..Default::default()
+            };
+            c.providers.push(provider("anthropic", raw));
+            let errs = c.validate();
+            assert!(
+                errs.iter()
+                    .any(|e| e.contains("anthropic") && e.contains("names no variable")),
+                "{raw:?}: {errs:?}"
+            );
+
+            let mut c = ModelProxyConfig {
+                enabled: true,
+                ..Default::default()
+            };
+            let mut entry = provider("anthropic", "");
+            entry.api_keys = vec![raw.into()];
+            c.providers.push(entry);
+            let errs = c.validate();
+            assert!(
+                errs.iter()
+                    .any(|e| e.contains("anthropic") && e.contains("names no variable")),
+                "api_keys {raw:?}: {errs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn azure_empty_operand_key_does_not_satisfy_key_requirement() {
+        let mut c = ModelProxyConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        c.providers.push(ProviderEntry {
+            name: "azure".into(),
+            kind: ModelProviderKind::AzureOpenai,
+            base_url: "https://resource.openai.azure.com".into(),
+            api_version: "2024-10-21".into(),
+            api_key: "env:".into(),
+            ..Default::default()
+        });
+        let errors = c.validate().join(" ");
+        assert!(errors.contains("requires an API key SecretRef"), "{errors}");
+    }
+
+    #[test]
+    fn azure_https_check_ignores_scheme_case_and_whitespace() {
+        for base_url in [
+            "HTTPS://res.openai.azure.com",
+            " https://res.openai.azure.com",
+            "Https://res.openai.azure.com ",
+        ] {
+            let mut c = ModelProxyConfig {
+                enabled: true,
+                ..Default::default()
+            };
+            c.providers.push(ProviderEntry {
+                name: "azure".into(),
+                kind: ModelProviderKind::AzureOpenai,
+                base_url: base_url.into(),
+                api_version: "2024-10-21".into(),
+                api_key: "env:AZURE_KEY".into(),
+                ..Default::default()
+            });
+            assert_eq!(c.validate(), Vec::<String>::new(), "{base_url:?}");
+        }
+        assert!(!base_url_is_https("http://res.openai.azure.com"));
+        assert!(!base_url_is_https("https:/x"));
+        assert!(!base_url_is_https(""));
+    }
+
+    #[test]
+    fn reserved_provider_kind_survives_deserialization() {
+        // A reserved kind must reach runtime `is_reserved()` guards (the
+        // proxy skips it) rather than silently becoming the default `openai`.
+        let c: ModelProxyConfig = toml::from_str(
+            r#"
+            [[providers]]
+            name = "g"
+            kind = "gemini"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(c.providers[0].kind, ModelProviderKind::Gemini);
+        let c: ModelProxyConfig = toml::from_str(
+            r#"
+            [[providers]]
+            name = "x"
+            kind = "no-such-kind"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(c.providers[0].kind, ModelProviderKind::default());
     }
 
     #[test]
@@ -992,6 +1148,62 @@ mod tests {
                 "{field} = {set} was accepted"
             );
         }
+    }
+
+    #[test]
+    fn reserved_provider_kind_aliases_survive_deserialization() {
+        // A reserved kind must stay reserved so the proxy excludes it, never
+        // silently become the `openai` default and route over that protocol.
+        let c: ModelProxyConfig = toml::from_str(
+            r#"
+            [[providers]]
+            name = "g"
+            kind = "gemini"
+            [[providers]]
+            name = "alias"
+            kind = "google"
+            [[providers]]
+            name = "typo"
+            kind = "anthropc"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(c.providers[0].kind, ModelProviderKind::Gemini);
+        assert_eq!(c.providers[1].kind, ModelProviderKind::Gemini);
+        // An unknown value keeps the repo-wide warn-and-default contract.
+        assert_eq!(c.providers[2].kind, ModelProviderKind::Openai);
+    }
+
+    #[test]
+    fn duplicate_provider_and_route_names_are_errors() {
+        let mut c = ModelProxyConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        c.providers.push(provider("p", "env:A"));
+        c.providers.push(provider("p", "env:B"));
+        for _ in 0..2 {
+            c.routes.push(RouteEntry {
+                name: "standard".into(),
+                backends: vec![RouteBackend {
+                    provider: "p".into(),
+                    model: "m".into(),
+                }],
+                ..Default::default()
+            });
+        }
+        let errs = c.validate();
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("providers") && e.contains("more than once")),
+            "{errs:?}"
+        );
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("routes") && e.contains("more than once")),
+            "{errs:?}"
+        );
+        assert_eq!(errs.len(), 2, "{errs:?}");
     }
 
     #[test]

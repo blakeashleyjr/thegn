@@ -31,8 +31,9 @@ a laptop and on a GPU-less server. On a terminal too narrow for the whole
 strip, the bar scrolls to keep the active tab whole and marks the tabs scrolled
 off each end, rather than clipping the tab you are on.
 
-Tabs only appear when their source is available — no battery means no Power
-tab, and the GPU tab appears when a GPU reports utilisation. AMD cards and APUs
+Tabs only appear when their source is available — the Power tab appears when a
+battery, power rail, platform profile, or mains/USB power source is available,
+and the GPU tab appears when a GPU reports utilisation. AMD cards and APUs
 use sysfs, NVIDIA uses NVML when its library is installed and falls back to
 `nvidia-smi`, and Apple silicon uses its system GPU reader. A metric that
 disappears while you are looking at it (an unplugged battery, an unmounted
@@ -46,11 +47,15 @@ macOS stops exposing them, the tab hides rather than showing zeroes.
 When a tab has several panels, `f` and `F` focus the next and previous panel,
 and `z` zooms or unzooms the focused panel. In normal monitor navigation, `Esc`
 leaves zoom before closing the monitor. The footer shows the `f panel` and
-`z zoom` hints only when more than one panel is placed; the tab bar shows
+`z zoom` hints only when more than one panel is placed, and `z unzoom` while a
+panel is zoomed; the tab bar shows
 `+N hidden` when panels do not fit. On a tab with a single panel, these keys do
 nothing, and the footer leaves them out.
 
 ## Reading the graphs
+
+Compact axis labels keep negative signs when they shorten large values, and
+remain within the graph's five-cell gutter.
 
 A plot whose history does not cover the whole window is labelled `partial`.
 When the retained data starts inside the window, the label says how much is
@@ -86,10 +91,10 @@ The dashboard takes the masthead's samples rather than running a second
 sampler, so history starts at launch and keeps filling while the tab is
 hidden. The gap tolerance follows the masthead's sampling rate.
 
-`Space` **pauses**. That freezes the picture. The history graphs keep recording
-at the normal, non-live rate, so resuming shows no gap; the monitor's detailed
-sampler stops until you resume. That makes a paused monitor cheaper than a live
-one.
+`Space` **pauses**. That freezes the picture and shows a paused marker in the
+tab bar. The history graphs keep recording at the normal, non-live rate, so
+resuming shows no gap; the monitor's detailed sampler stops until you resume.
+That makes a paused monitor cheaper than a live one.
 
 On the Overview, CPU, Memory, Thermal, Network, Disk, Power and Containers tabs,
 and on the GPU tab when an amdgpu device is present, the sampler reads only what
@@ -155,7 +160,8 @@ with labelled window peaks alongside current rates; `memory.kernel` shows minor
 and major fault
 histories, page-in/out rates, THP and hugepage details, and dirty/writeback
 histories; and `memory.limit` shows the process cgroup
-limit and thegn.slice usage history. A missing limit is shown as
+limit and thegn.slice usage history. Pressure and slice-limit histories advance
+only when their collectors sample. A missing limit is shown as
 `—`; when every cgroup level is unlimited, the panel says `no limit`. Use
 `f`/`F` to focus or unfocus a panel,
 `z` to zoom it, and `Esc` to step back through focus and zoom. The memory and
@@ -187,7 +193,8 @@ tab.
 The Network board has panels for mirrored receive/transmit throughput,
 interfaces, error/drop health, and Wi-Fi. The throughput plot uses telemetry
 history; interface rates and Wi-Fi signal use sampled per-interface rings. The
-Wi-Fi panel shows the SSID, a masked BSSID, frequency and width, signal and
+interface spark peak follows live links. The Wi-Fi panel shows the SSID, a
+masked BSSID, frequency and width, signal and
 average signal, retry/failure counts, and connection time. Its sparkline uses a
 labelled −90 to −30 dBm scale. Totals count physical links only, so VPN traffic
 is not double-counted. Interface rows keep idle and down links visible, and
@@ -203,19 +210,30 @@ The network masthead chip expands into this tab.
 ## Disk
 
 The Disk tab is a panel board. `disk.io` shows aggregate read/write throughput
-and its selected-window history with the actual peak values and units. `disk.pressure`
+with ↓ for reads and ↑ for writes, plus its selected-window history with the
+actual peak values and units. Per-device history rows follow physical devices,
+so virtual devices do not leave empty rows. `disk.pressure`
 shows I/O PSI on a 0–100% scale. `disk.devices` shows device rates and utilization
 with each trend's peak labeled. `disk.filesystems` shows each mount point,
 filesystem type, used/total space, and a fill gauge; it does not show available
 space as a separate column; `+N` marks further mount points of the same
-superblock folded into that row. `disk.slice` shows thegn.slice I/O totals,
+superblock folded into that row. Capacity uses the shortest accessible mount
+point for that filesystem; if that mount cannot be read, the sampler tries the
+next alias and omits the row only when all aliases are unreadable. `disk.slice`
+shows thegn.slice I/O totals,
 interval rates, and their actual history peaks. Each placed panel requests only
 its own collectors; `disk.worktrees` uses the background `[disk]` scanner cache
-and requests no collector.
+and requests no collector. At seven rows tall, `disk.io` keeps separate rows
+for aggregate read and write history and omits device plots that cannot fit
+inside the panel border.
 
 `disk.worktrees` lists each cached worktree's total size, reclaimable `target/`
 size, and measurement age; its title gives the total reclaimable amount. It
-does not show a time-to-full projection. The optional `[stats.alerts] disk_eta`
+does not show a time-to-full projection. Aggregate worktree bytes count nested
+in-repo checkouts once, and reclaimable bytes include each registered
+checkout's own `target/` directory. Sizes use binary units and roll into the
+next unit instead of displaying 1024 of the current unit. The optional
+`[stats.alerts] disk_eta`
 rule (off by default) still uses recorded free-space history and fires when its
 runway drops below the configured number of hours. An empty cache says “no
 cached sizes yet”.
@@ -231,10 +249,11 @@ The Disk masthead chip expands into this tab.
 On Linux, `thegn doctor` also reports Disk health from UDisks2 when available,
 including health, critical warnings, wear, spare, read/write totals, power-on
 time, and the last four serial characters. Missing serial or health values
-show `n/a`. A partial report still lists the drives it could read and gives the
-reason; if UDisks2 is unavailable, it says `n/a (udisks2 unavailable)` and
-gives the reason. On other platforms the reason is `unsupported on this
-platform`. The check does not prompt.
+show `n/a`; temperature also shows `n/a` when UDisks2 has no valid reading. A
+partial report still lists the drives it could read and gives the reason; if
+UDisks2 is unavailable, it says `n/a (udisks2 unavailable)` and gives the
+reason. On other platforms the reason is `unsupported on this platform`. The
+check does not prompt.
 
 ## GPU
 
@@ -244,15 +263,21 @@ on a labelled 0–100% scale, alongside engine busy history. Memory and clocks
 panels plot each device's VRAM/GTT use, clock level, and power against its
 reported cap on labelled 0–100% scales when readings are available. A runtime-
 suspended card is not woken to sample it; its values are shown as unavailable
-rather than zero. Missing per-sample readings leave gaps in the history plots
-instead of being drawn as zero. On APUs, shared memory is labelled `shared vram`.
+rather than zero, with a gap in each history plot for the suspended interval.
+Missing per-sample readings also leave gaps instead of being drawn as zero. On
+APUs, shared memory is labelled `shared vram`.
 
 On NVIDIA and Intel, the tab keeps the legacy GPU readings because this board's
 engine counters are AMDGPU-only. The GPU masthead chip expands into the tab. When
 several cards are available, it shows the busiest awake card.
 
 On NVIDIA, the masthead uses NVML in process when `libnvidia-ml.so.1` is
-installed; otherwise it reads through `nvidia-smi`.
+installed; otherwise it reads through `nvidia-smi`. Sampling pauses only while
+every NVIDIA card is runtime-suspended. If NVML does not start again after a card
+wakes, the masthead falls back to `nvidia-smi`. The fallback combines rows
+for all GPUs: it shows the maximum utilization and temperature, and sums
+available memory and power. A row with unavailable utilization can still
+contribute its other readings.
 
 ## Power
 
@@ -288,15 +313,16 @@ and new/exited values unknown until their baselines are available.
 - `r` reverses the sort direction.
 - `/` opens an incremental, space-separated AND filter (type to narrow,
   `Backspace` to edit, `Enter` to apply, `Esc` to clear). A bare word matches
-  process name, PID, or owner. Field terms include `user:blake`, `wt:feat`,
-  `cpu>10`, `mem>1G`, `age<5m`, `pid:42`, `pane:3`, and `owner:thegn`; `!term` negates
-  a term. `cpu`, `mem`, `age`, `pid`, `pane`, `owner`, and `wt` are the fields
+  process name, PID, or owner, with text matched case-insensitively. Field terms
+  include `user:blake`, `wt:feat`, `cpu>10`, `mem>1G`, `age<5m`, `pid:42`,
+  `pane:3`, and `owner:thegn`; `!term` negates a term. `cpu`, `mem`, `age`,
+  `pid`, `pane`, `owner`, and `wt` are the fields
   currently applied. `wt:feat` matches the worktree's name or directory name
   (contains, case-insensitive) and `wt=name` its exact name; only processes in
   a pane have a worktree. `user`, `ctr`, `s`, `io`, and `thr` are recognized but
   currently ignored; ignored and malformed terms are listed in the header.
   `Esc` backs out of the filter first — it does not close the monitor while a
-  filter is open.
+  filter is open or applied: the first `Esc` clears it, the next one closes.
 - `t` toggles a tree view grouped by the sampled parent chain. Because the tab
   only keeps the heaviest processes, a child whose parent fell outside that set
   is hoisted to a top-level row and marked with a leading `…`, rather than
@@ -372,14 +398,13 @@ useful rows off screen. The `cpu`, `mem` and `disk` popups share one width and
 a compact three-line graph, and each opens directly under its masthead chip.
 
 Attribution uses the same ancestry walk as the `owner` column: a process
-belongs to the pane whose shell it descends from. The per-pane totals come
-from the complete native process pass, which exists on Linux; elsewhere the
-heading reads "per-pane totals unavailable on this platform" and only the
-sampled processes are placed under their panes. Panes closed since the last
-sample fold into "unattributed panes". The list is capped at 64 rows —
-processes are trimmed first, then panes, behind a "+N more" row; workspaces
-and worktrees always show. Like the Processes tab, sampling happens only while
-the popup is open.
+belongs to the pane whose shell it descends from. Per-pane totals come from
+the complete process map on Linux, macOS, and Windows, before the bounded
+display rows are selected. Panes closed since the last sample fold into
+"unattributed panes". The list is capped at 64 rows —
+processes are trimmed first, then gate/agent job rows nested under `thegn`,
+then panes, behind a "+N more" row; workspaces and worktrees always show. Like
+the Processes tab, sampling happens only while the popup is open.
 
 While the popup is open each row also shows a short CPU trend (the last
 few samples, up to 8 cells). A row needs two samples before its trend
@@ -391,6 +416,8 @@ worktree). `↵` on a process row opens the monitor's Processes tab, where kill
 and renice live behind their confirmation. The `thegn` and `outside thegn`
 rows have no jump of their own, so `↵` there opens the monitor, like `M` does
 from any row.
+Click a workspace, worktree, or pane row to jump to its worktree; this also
+works when the table is scrolled.
 
 #### Gate and agent jobs
 
@@ -433,6 +460,9 @@ otherwise with how many are running. The tab appears while any container is
 listed and, until the first listing arrives, keeps a tab you left open; an
 empty listing hides it.
 
+A runtime status containing `(Paused)` is shown as `paused`; its `Up` prefix
+does not mean its processes are running.
+
 Sampling those per-container numbers (and the disk total) is the one expensive
 reading here, so — like Processes — it runs only while this tab is open and the
 monitor is not paused, or while the panel's Sandbox section is open; close both
@@ -462,7 +492,8 @@ tab.
 ## Notifications
 
 The Notifications tab reports configured notification sinks and their kind,
-queue drops, rate drops, retries, sent messages, and dead letters. It appears
+queue drops, rate drops, retries (re-attempts after a failed delivery; local
+rate-limit pacing is not counted), sent messages, and dead letters. It appears
 when a sink is configured or a notification counter has been reported. No
 masthead chip expands into this tab.
 
@@ -479,6 +510,9 @@ threshold — see `[stats.alerts]` in the config reference. A reading has to sta
 past the line for `sustain_secs` before anything fires, a standing alert repeats
 at most every `repeat_secs`, and clearing needs the value to retreat past the
 threshold by `clear_margin` and stay there for `sustain_secs`, so nothing flaps.
+If a live configuration reload disables the alert's fired level, its latch is
+cleared even when that metric has no current reading; re-enabling it starts a
+fresh sustain interval.
 Set `toast = true` to pop a toast and `notify = true` to record the alert to the
 notification inbox; both are off by default.
 

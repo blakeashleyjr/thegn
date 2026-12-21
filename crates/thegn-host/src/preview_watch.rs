@@ -2,7 +2,7 @@
 //!
 //! Pane output/exit and sandbox-provider events already arrive through the
 //! host's waker-backed channels, so they are consumed directly by
-//! [`crate::preview::PreviewSupervisor`]. The only filesystem work is this
+//! `crate::preview::PreviewSupervisor`. The only filesystem work is this
 //! one-shot scan, requested at startup and on worktree/config changes. There is
 //! deliberately no interval timer, reconnect probe, or idle poll here.
 
@@ -101,25 +101,39 @@ pub(crate) struct ScanResult {
 }
 
 fn read_package(path: &Path) -> Result<Option<String>, String> {
-    let metadata = match std::fs::metadata(path) {
-        Ok(metadata) => metadata,
+    read_package_after_metadata(path, || {})
+}
+
+fn read_package_after_metadata(
+    path: &Path,
+    after_metadata: impl FnOnce(),
+) -> Result<Option<String>, String> {
+    match std::fs::metadata(path) {
+        Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(format!("{}: {error}", path.display())),
-    };
-    if !metadata.is_file() {
-        return Err(format!("{}: not a regular file", path.display()));
     }
-    let file = match std::fs::File::open(path) {
+    after_metadata();
+    // Open non-blocking and re-check the opened handle so swapping the path
+    // for a FIFO cannot park the one-shot scan thread in open(2).
+    let file = match crate::rasterize::open_regular_nonblocking(path) {
         Ok(file) => file,
         Err(error) => return Err(format!("{}: {error}", path.display())),
     };
     // Read one byte past the core parser's cap so oversized manifests are
     // rejected without ever allocating an unbounded file in the host.
-    let mut text = String::new();
+    let mut bytes = Vec::new();
     file.take((MAX_PACKAGE_JSON_BYTES + 1) as u64)
-        .read_to_string(&mut text)
+        .read_to_end(&mut bytes)
         .map_err(|error| format!("{}: {error}", path.display()))?;
-    Ok(Some(text))
+    if bytes.len() > MAX_PACKAGE_JSON_BYTES {
+        // The cut may split a multi-byte character; keep it oversized so the
+        // parser reports the size limit rather than a spurious UTF-8 error.
+        return Ok(Some(String::from_utf8_lossy(&bytes).into_owned()));
+    }
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|error| format!("{}: {error}", path.display()))
 }
 
 /// Read `package.json` once off the render loop and publish the parsed result
@@ -181,6 +195,20 @@ mod tests {
     }
 
     #[test]
+    fn oversized_package_split_mid_character_reports_the_size_limit() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("package.json");
+        // A 2-byte `é` straddles the read cap at MAX_PACKAGE_JSON_BYTES + 1.
+        let mut text = "x".repeat(MAX_PACKAGE_JSON_BYTES);
+        text.push_str("é more");
+        std::fs::write(&path, text).unwrap();
+
+        let read = read_package(&path).expect("oversized manifest is still read");
+        let error = parse_package_scripts(&read.unwrap()).unwrap_err();
+        assert!(error.contains("byte preview limit"), "{error}");
+    }
+
+    #[test]
     fn package_reader_rejects_non_regular_targets() {
         let root = std::env::temp_dir().join(format!(
             "thegn-preview-watch-special-{}",
@@ -196,5 +224,67 @@ mod tests {
                 .contains("not a regular file")
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Regression (THE-3502): `package.json` swapped for a FIFO between the
+    /// path check and the open must not park the scan thread in a blocking
+    /// `open(2)` (a FIFO with no writer never returns).
+    #[test]
+    fn package_reader_never_blocks_when_manifest_is_swapped_for_a_fifo() {
+        let root = tempfile::tempdir().unwrap();
+        if !crate::platform::test_fifo_supported() {
+            return;
+        }
+        let root = root.path();
+        let path = root.join("package.json");
+        std::fs::write(&path, "{}").unwrap();
+        let fifo_path = path.clone();
+        let (metadata_tx, metadata_rx) = std::sync::mpsc::channel();
+        let (continue_tx, continue_rx) = std::sync::mpsc::channel();
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        let reader_path = path.clone();
+        let reader = std::thread::spawn(move || {
+            let result = read_package_after_metadata(&reader_path, || {
+                metadata_tx.send(()).unwrap();
+                continue_rx.recv().unwrap();
+            });
+            result_tx.send(result).unwrap();
+        });
+        let reached_check = metadata_rx.recv_timeout(std::time::Duration::from_secs(2));
+        if reached_check.is_err() {
+            drop(continue_tx);
+            reader.join().unwrap();
+            panic!("reader did not reach the post-metadata check");
+        }
+
+        std::fs::remove_file(&path).unwrap();
+        crate::platform::test_fifo(&fifo_path).unwrap();
+        continue_tx.send(()).unwrap();
+        let result = match result_rx.recv_timeout(std::time::Duration::from_secs(2)) {
+            Ok(result) => Ok(result),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                // If a regression blocks in open(2), connect a writer so the
+                // reader can finish before the test reports the timeout.
+                let writer_path = fifo_path.clone();
+                let writer = std::thread::spawn(move || {
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(writer_path)
+                        .map(drop)
+                        .is_ok()
+                });
+                assert!(writer.join().unwrap(), "could not release blocked FIFO reader");
+                Err("reader timed out")
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                reader.join().unwrap();
+                panic!("reader exited without returning its result");
+            }
+        };
+        reader.join().unwrap();
+        assert!(
+            matches!(&result, Ok(Err(_))),
+            "swapped FIFO should be rejected promptly, got {result:?}"
+        );
     }
 }

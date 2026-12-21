@@ -95,6 +95,14 @@ verified OS-level network isolation, and durable private storage for private-cop
 that operating system is verified or attested. systemd, Landlock-only, native Windows Job Object and host
 execution MUST be refused for secure policies. Seatbelt, MXC, WSL and virtual-machine engines SHALL be refused
 until their evidence exists. Every refused combination SHALL appear in the refusal table with a test.
+The core admission decision SHALL also require an explicit OS/runtime qualification: bwrap qualifies only on
+Linux, OCI qualifies on Linux or macOS only when fresh or attested, and OpenShell SHALL remain unavailable
+until host-owned evidence records filesystem, connection-boundary, provider-mediation and persistence-across-
+gateway-crash conformance for the local gateway. A caller-supplied conformance declaration is not evidence.
+systemd, WSL without inner-boundary evidence, native Windows, host execution and unknown OS/runtime pairs
+SHALL be refused before a launch handle is minted. Offline requirements include filesystem scope, a hidden
+home, network isolation, durable storage and no host fallback; endpoint-capable requests additionally require
+enforced egress evidence. A sealed profile requires this qualification even for an `InteractiveOwner` class.
 
 #### Scenario: systemd is refused for a sealed untrusted launch
 
@@ -106,6 +114,41 @@ until their evidence exists. Every refused combination SHALL appear in the refus
 - **WHEN** a secure policy resolves to Seatbelt before its verification evidence exists
 - **THEN** admission is refused, and doctor reports the evidence as missing
 
+#### Scenario: Seatbelt evidence requires a passing host self-test
+
+- **WHEN** Seatbelt is considered for admission on macOS
+- **THEN** its evidence is credited only after bounded read, write, IP-connect, Unix-socket, invalid-profile, and nested-sandbox canaries pass for the current thegn version, macOS version, and sandbox-exec executable identity
+- **AND** any failed or timed-out canary marks Seatbelt unavailable and names the failing case
+
+#### Scenario: Every Seatbelt pane launch requires current host evidence
+
+- **WHEN** a local pane resolves to Seatbelt, whether explicitly or through `backend_chain`
+- **THEN** the current thegn version, macOS version, and root-owned launcher identity have a passing bounded self-test before spawn
+- **AND** a missing, stale, failed, or timed-out result makes Seatbelt unavailable and carries the failing case into the isolation-floor refusal
+- **AND** `auto` may select the next qualifying backend, but MUST refuse before spawn when no backend meets the floor
+- **AND** the refusal names Apple `container`, podman, or explicit opt-out as remedies
+
+#### Scenario: Doctor reports only observed Seatbelt guarantees
+
+- **WHEN** `thegn doctor` reports the macOS sandbox backends
+- **THEN** Seatbelt is reported ready with the self-test date or unavailable with its failing case
+- **AND** the credentials, sibling, write, network, and home cells are credited only where the effective policy and current probe evidence support them
+- **AND** pids and memory are reported as none and CPU as soft
+- **AND** the floor summary names Seatbelt only when its effective policy meets that floor
+
+#### Scenario: Seatbelt verification records a fresh attestation
+
+- **WHEN** a user runs `thegn sandbox verify seatbelt`
+- **THEN** the complete bounded canary suite runs uncached for the current host identity
+- **AND** a passing result is recorded as an attestation with its checked date and identity
+- **AND** a failing result names the failed case and is not recorded as passing evidence
+
+#### Scenario: Stable channel clamps Seatbelt selection
+
+- **WHEN** stable-channel configuration explicitly selects Seatbelt or includes it in `backend_chain`
+- **THEN** thegn records the Seatbelt channel note and clamps the explicit selection and automatic candidate to a supported backend
+- **AND** a stable chain cannot bypass the clamp
+
 #### Scenario: Native Windows isolation is refused
 
 - **WHEN** a secure policy resolves to a Windows Job Object
@@ -115,6 +158,32 @@ until their evidence exists. Every refused combination SHALL appear in the refus
 
 - **WHEN** a secure policy resolves to bwrap or an OCI backend whose enforced controls cover the requirement
 - **THEN** admission mints a handle carrying the effective-policy identity
+
+#### Scenario: Runtime qualification is specific to the operating system
+
+- **WHEN** a secure launch selects bwrap outside Linux, OCI outside Linux or macOS, or an unknown OS/runtime pair
+- **THEN** admission refuses it before minting a launch handle
+
+#### Scenario: OCI reuse needs freshness or attestation
+
+- **WHEN** a secure launch selects OCI without a fresh container or an attested policy identity
+- **THEN** admission refuses it as unverified
+
+#### Scenario: OpenShell remains unavailable without host-owned evidence
+
+- **WHEN** a secure launch selects OpenShell without current host-owned filesystem, connection-boundary,
+  provider-mediation and gateway-crash persistence evidence
+- **THEN** admission refuses it as unverified
+
+#### Scenario: Endpoint networking needs enforced egress
+
+- **WHEN** an offline-qualified adapter is requested for an endpoint-capable secure network policy
+- **THEN** admission refuses it unless the adapter also reports enforced egress
+
+#### Scenario: A sealed owner launch needs secure qualification
+
+- **WHEN** an `InteractiveOwner` launch requests a sealed profile
+- **THEN** it uses secure adapter qualification and refuses when the runtime or controls are unqualified
 
 ### Requirement: A secure refusal never spawns on the host
 

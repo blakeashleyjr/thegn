@@ -46,6 +46,39 @@ statusbar item list SHALL be the same list consumed by painting and hit testing.
 - **THEN** fitting uses the shared UI-core cell measure, and the terminal
   frontend paints the surviving rows within the same measured cell budget
 
+#### Scenario: A badge followed by a widget keeps its spacer when fitting
+
+- **WHEN** a statusbar badge is followed by a widget such as the update chip
+- **THEN** fitting reserves the same one-cell separator that painting emits,
+  and the widget's hit span begins after that separator
+
+### Requirement: Statusbar keeper chips fit together under width pressure
+
+When key locking is active, the statusbar SHALL keep both the lock indication
+and the daemon/status affordance visible whenever the row can hold their compact
+forms. The compact lock chip SHALL retain its lock glyph and padding, and the
+right-cluster hit spans SHALL cover only cells painted for each keeper. This
+keeper pair takes priority over the left help chip and key hints at narrow
+widths.
+
+#### Scenario: Locked statusbar narrows to the keeper pair
+
+- **WHEN** a locked statusbar is ten columns wide
+- **THEN** the compact lock chip and daemon glyph are both painted, and their
+  hit spans match the painted cells
+
+### Requirement: Status ellipses do not preserve discarded padding
+
+When a status widget is clipped, the statusbar SHALL remove spaces at the end
+of the retained prefix before adding its ellipsis. Clipping SHALL preserve whole
+wide glyphs and omit a glyph that straddles the cutoff.
+
+#### Scenario: Status text clips at a wide-glyph boundary
+
+- **WHEN** the retained status prefix ends at a wide glyph
+- **THEN** the ellipsis immediately follows that glyph, or the whole glyph is
+  omitted when it does not fit
+
 ### Requirement: The host cursor follows the focused pane at frame end
 
 The host SHALL hide its hardware cursor while writing a frame, then position
@@ -127,6 +160,32 @@ cursor with the cells it represents.
 - **THEN** the render-plan invariant tests execute and a violation of the
   Skip/Panes/Full mapping causes CI to fail
 
+### Requirement: Pane overlays stay within content cells
+
+Prediction and selection overlays SHALL treat each painted grapheme as one
+unit, use the same terminal cell-width accounting for paint and caret placement,
+and SHALL NOT write outside a pane's content rectangle. Overlays SHALL do
+nothing when the content rectangle has collapsed to zero width or height.
+
+#### Scenario: Mixed-width predictions respect the pane edge
+
+- **WHEN** a pane has four cells remaining and predicts a wide glyph, a
+  separately written combining mark, and another wide glyph
+- **THEN** only predictions whose termwiz writes fit are painted, the border
+  cell remains untouched, and the caret advances by the width of the painted
+  predictions
+
+#### Scenario: Selecting a wide glyph preserves its text and highlight
+
+- **WHEN** a selection covers both cells of a wide grapheme
+- **THEN** the grapheme is repainted once as a unit and both occupied cells
+  retain the selection highlight
+
+#### Scenario: Collapsed content receives no overlay
+
+- **WHEN** a pane's content rectangle has zero columns or zero rows
+- **THEN** prediction and selection overlays leave neighboring cells unchanged
+
 ### Requirement: Chrome geometry is stable across tab and workspace switches
 
 Chrome geometry SHALL be recomputed (`layout::compute`) only on startup, sidebar toggle, panel toggle, and terminal resize; tab/workspace switches, palette navigation, new/close tab, split/focus, and model hydration MUST reuse the current `ChromeLayout` so the panel width and tab-label region do not shift.
@@ -141,6 +200,14 @@ Chrome geometry SHALL be recomputed (`layout::compute`) only on startup, sidebar
 
 - **WHEN** the sidebar or panel is toggled, or the terminal is resized
 - **THEN** chrome geometry is recomputed
+
+#### Scenario: Hidden Full panel restores an eligible sidebar
+
+- **WHEN** a Full-width panel is hidden by toggle or auto-hidden after a resize
+  below its visibility threshold, while the sidebar otherwise meets its
+  visibility threshold
+- **THEN** the sidebar is shown and the panel's remembered Full width is
+  retained for when the panel is shown again
 
 ### Requirement: Tabbar background and label regions are separated
 
@@ -165,6 +232,39 @@ On a genuine first launch or fresh workspace the center SHALL start dormant — 
 
 - **WHEN** no visible leaf has a live emulator
 - **THEN** the splash replaces the empty center while chrome continues to draw
+
+### Requirement: Loading progress remains bounded and signals omitted text
+
+Compact loading progress SHALL clamp reported completion to 100%, matching
+the full progress bar. Wrapped loading hints and details SHALL end the last
+line permitted by the configured sub-line reserve with the active caps
+ellipsis when the wrapper drops content beyond its `max_lines` limit.
+Viewport clipping after wrapping does not imply that the retained line gains
+an ellipsis.
+
+#### Scenario: An underestimated total does not show over-completion
+
+- **WHEN** a loading producer reports more completed work than its total
+- **THEN** compact progress displays at most 100%
+
+#### Scenario: A capped loading detail marks omitted content
+
+- **WHEN** a loading hint or detail exceeds the configured wrapped-line limit
+- **THEN** the last line permitted by that limit ends with the active caps ellipsis
+
+### Requirement: Splash text stays inside its drawing rectangle
+
+Every splash text row SHALL budget cells according to the surface painter's
+grapheme advancement, including a standalone zero-width grapheme that occupies
+one painted cell. Text and neighboring cells outside the supplied splash
+rectangle MUST remain untouched.
+
+#### Scenario: A combining mark begins a clipped Text splash label
+
+- **WHEN** a Text splash label begins with a standalone combining mark and
+  continues to the rectangle's right edge
+- **THEN** the painted label stays inside the rectangle and the adjacent cell
+  remains unchanged
 
 ### Requirement: No stale cells survive a geometry change
 
@@ -255,3 +355,22 @@ incremental or full composition, without changing the render decision.
 - **WHEN** an incremental frame performs the periodic full-screen resync
 - **THEN** telemetry identifies that extra work without classifying it as a
   chrome recompose or asserting a cause for a slow-frame warning
+
+### Requirement: Summoned menus keep their active choice visible
+
+When a menu has more selectable rows than its clamped layer can display, the
+rendered window SHALL include the selected row. Custom command hotkeys that
+conflict with menu navigation or cancellation (`j`, `k`, or `q`, case
+insensitively) SHALL be omitted while their commands remain selectable by
+navigation and Enter.
+
+#### Scenario: The selected choice moves beyond the visible menu rows
+
+- **WHEN** the user navigates beyond the rows that fit in a short terminal
+- **THEN** the menu scrolls to display the selected row before Enter can pick it
+
+#### Scenario: A configured custom command uses a menu-owned key
+
+- **WHEN** a custom command is configured with `j`, `k`, or `q` in either case
+- **THEN** its hotkey is omitted and the command remains reachable by selection
+  and Enter

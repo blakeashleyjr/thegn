@@ -265,7 +265,12 @@ impl FilterClient {
         if !self.negotiated.has(command) {
             return Err(ProtocolError::Unsupported(command));
         }
-        if pathname.is_empty() || pathname.bytes().any(|byte| byte == b'\n' || byte == 0) {
+        // The whole `pathname=<p>\n` line must fit one pkt; checked before
+        // anything is written so a refusal never leaves the stream half-sent.
+        if pathname.is_empty()
+            || pathname.len() + b"pathname=\n".len() > MAX_PKT_DATA
+            || pathname.bytes().any(|byte| byte == b'\n' || byte == 0)
+        {
             return Err(ProtocolError::InvalidPath);
         }
         let was_aborted = match command {
@@ -578,7 +583,23 @@ mod tests {
             client.request(&mut reader, &mut writer, Command::Clean, "a\0b", &[], 1),
             Err(ProtocolError::InvalidPath)
         ));
+        // THE-3430: a pathname whose `pathname=<p>\n` line exceeds one pkt is
+        // refused as InvalidPath (non-fatal) before `command=` is written.
+        let too_long = "p".repeat(MAX_PKT_DATA - b"pathname=\n".len() + 1);
+        assert!(matches!(
+            client.request(&mut reader, &mut writer, Command::Clean, &too_long, &[], 1),
+            Err(ProtocolError::InvalidPath)
+        ));
         assert!(writer.is_empty());
+        let longest = "p".repeat(MAX_PKT_DATA - b"pathname=\n".len());
+        let mut ok = Cursor::new(b"0013status=success\n000000000000".to_vec());
+        assert_eq!(
+            client
+                .request(&mut ok, &mut writer, Command::Clean, &longest, &[], 1)
+                .unwrap(),
+            Outcome::Success(Vec::new())
+        );
+        writer.clear();
         let mut delayed = Cursor::new(b"0013status=delayed\n0000".to_vec());
         assert!(matches!(
             client.request(&mut delayed, &mut writer, Command::Clean, "x", &[], 1),

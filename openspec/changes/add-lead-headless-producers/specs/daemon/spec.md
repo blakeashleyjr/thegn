@@ -27,3 +27,14 @@ disarms SHALL release its lease.
 
 - **WHEN** a producer disarms
 - **THEN** it releases its lease and, with no other producer armed, the daemon may idle-exit
+
+#### Scenario: Short-lived session resets idle exit
+
+- **WHEN** a session is admitted and exits between two idle-exit checks
+- **THEN** the admission resets the idle window even though no session remains live
+
+#### Scenario: Session admission races idle exit
+
+- **WHEN** a session admission contends with the final idle-exit check
+- **THEN** an admission that wins the registration locks keeps the daemon running
+- **AND** an idle exit that closes admission first refuses the open with a shutdown conflict

@@ -32,13 +32,23 @@ pub fn parse_blame_porcelain(text: &str) -> Vec<BlameRow> {
     let mut lines = text.lines().peekable();
     while let Some(header) = lines.next() {
         // Each group starts with "<40-sha> <orig> <final> [<num-lines>]".
-        let parts: Vec<&str> = header.split_whitespace().collect();
-        if parts.len() < 3 || parts[0].len() < 7 {
+        let mut parts = header.split_whitespace();
+        let Some(full_sha) = parts.next() else {
+            continue;
+        };
+        let Some(_orig) = parts.next() else {
+            continue;
+        };
+        let Some(lineno_text) = parts.next() else {
+            continue;
+        };
+        // A real header starts with a hex object id; anything else (including
+        // non-ASCII text, which `[..7]` could split mid-character) is skipped.
+        if full_sha.len() < 7 || !full_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
             continue;
         }
-        let full_sha = parts[0].to_string();
-        let sha = parts[0][..7].to_string();
-        let lineno: usize = parts[2].parse().unwrap_or(0);
+        let sha = full_sha[..7].to_string();
+        let lineno: usize = lineno_text.parse().unwrap_or(0);
         let mut author = String::new();
         let mut date: i64 = 0;
         let mut saw_meta = false;
@@ -50,8 +60,8 @@ pub fn parse_blame_porcelain(text: &str) -> Vec<BlameRow> {
                     // First occurrence carries the metadata → cache it; repeat
                     // occurrences omit it → restore from the cache.
                     if saw_meta {
-                        meta.insert(full_sha.clone(), (author.clone(), date));
-                    } else if let Some((a, d)) = meta.get(&full_sha) {
+                        meta.insert(full_sha.to_owned(), (author.clone(), date));
+                    } else if let Some((a, d)) = meta.get(full_sha) {
                         author = a.clone();
                         date = *d;
                     }
@@ -182,6 +192,26 @@ author-time 1000\n\
         let rows = parse_blame_porcelain(input);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].author, "Valid");
+        assert_eq!(rows[0].lineno, 3);
+    }
+
+    #[test]
+    fn parse_blame_porcelain_skips_non_hex_headers_without_panicking() {
+        // Regression: after a skipped group, its content line is read as a
+        // header; a first word whose 7th byte is inside a multi-byte char
+        // (`résumé`) panicked the `[..7]` slice.
+        let input = "\
+short 1 1 1\n\
+\trésumé de la ligne\n\
+résumé 2 2 1\n\
+abc1234abc1234abc1234abc1234abc1234abc1234 3 3 1\n\
+author Valid\n\
+author-time 1000\n\
+\tvalid line\n\
+";
+        let rows = parse_blame_porcelain(input);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].sha, "abc1234");
         assert_eq!(rows[0].lineno, 3);
     }
 }

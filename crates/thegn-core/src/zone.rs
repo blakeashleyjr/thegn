@@ -42,8 +42,12 @@ pub struct ZoneConfig {
     pub budget: Option<ZoneBudget>,
     /// Placement-mode floor for member worktrees: a member's requested mode
     /// may only be equal-or-stricter (auto < packed < dedicated). The
-    /// placement analog of `sandbox_floor`.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// placement analog of `sandbox_floor`. Production admission rejects
+    /// unknown values; tolerant direct loads fail closed to `dedicated`.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::config_placement::de_mode_floor_opt"
+    )]
     pub placement_floor: Option<crate::config_placement::PlacementModePref>,
 }
 
@@ -95,17 +99,28 @@ pub fn apply_zone_ceilings(
         } else {
             let mut kept = Vec::new();
             for entry in std::mem::take(&mut sb.network_allow) {
-                if zc
-                    .network_allow
-                    .iter()
-                    .any(|z| z == &entry || crate::egress::pattern::name_matches(&entry, z))
-                {
+                if zc.network_allow.iter().any(|z| {
+                    crate::egress::pattern::HostPattern::parse(z)
+                        .ok()
+                        .zip(crate::egress::pattern::HostPattern::parse(&entry).ok())
+                        .is_some_and(|(ceiling, member)| ceiling.covers(&member))
+                }) {
                     kept.push(entry);
                 } else {
                     dropped.push(DroppedEgress {
                         entry,
                         zone: zone_name.to_string(),
                     });
+                }
+            }
+            if kept.is_empty() {
+                // Every member entry fell outside the ceiling: the intersection
+                // is empty. An empty `network_allow` means "allow everything",
+                // so leaving it empty would widen past the zone ceiling. Encode
+                // deny-all as the universal block, like the repo clamp engine
+                // (`config_resolve`) does for an empty intersection.
+                if !sb.network_block.iter().any(|b| b.trim() == "*") {
+                    sb.network_block.push("*".to_string());
                 }
             }
             sb.network_allow = kept;
@@ -136,28 +151,53 @@ pub fn bundle_visible(bundle_zone: &str, worktree_zone: &str) -> bool {
     bundle_zone.is_empty() || bundle_zone == worktree_zone
 }
 
-/// Push each zone's COMPUTE cap (+ the global `[placement] max_monthly_spend`)
-/// into the compute ledger — spend preserved. Best-effort; call at startup +
-/// the placement CLI.
+/// Reconcile configured COMPUTE caps (+ global `[placement] max_monthly_spend`)
+/// with the compute ledger — spend and other ledger state are preserved. A
+/// non-positive or absent cap clears the configured scope, and capped zones
+/// removed from config are cleared. Best-effort; call at startup + the
+/// placement CLI.
 pub fn sync_compute_budget_caps<S: crate::store::ComputeLedgerStore>(
     cfg: &crate::config::Config,
     db: &S,
 ) {
-    if cfg.placement.max_monthly_spend > 0.0 {
-        // best-effort: budget limit push: config is the source of truth; a failed write keeps the previous limits
-        let _ = db.set_compute_budget_limits(
-            "global",
-            "monthly",
-            Some(cfg.placement.max_monthly_spend),
-            0,
-        );
+    let global_limit =
+        (cfg.placement.max_monthly_spend > 0.0).then_some(cfg.placement.max_monthly_spend);
+    if let Err(error) = db.set_compute_budget_limits("global", "monthly", global_limit, 0) {
+        tracing::debug!(%error, "could not reconcile global compute budget cap");
     }
+
+    let configured_zones: std::collections::BTreeSet<_> = cfg.zone.keys().cloned().collect();
     for (name, zc) in &cfg.zone {
-        if let Some(limit) = zc.budget.as_ref().and_then(|b| b.limit_compute_cost) {
-            // best-effort: budget limit push: config is the source of truth; a failed write keeps the previous limits
-            let _ =
-                db.set_compute_budget_limits(&format!("zone:{name}"), "monthly", Some(limit), 0);
+        let limit = zc
+            .budget
+            .as_ref()
+            .and_then(|budget| budget.limit_compute_cost)
+            .filter(|limit| *limit > 0.0);
+        if let Err(error) =
+            db.set_compute_budget_limits(&format!("zone:{name}"), "monthly", limit, 0)
+        {
+            tracing::debug!(%error, zone = %name, "could not reconcile zone compute budget cap");
         }
+    }
+
+    match db.capped_zone_compute_budget_scopes() {
+        Ok(scopes) => {
+            for scope in scopes {
+                let Some(name) = scope.strip_prefix("zone:") else {
+                    continue;
+                };
+                if !configured_zones.contains(name)
+                    && let Err(error) = db.set_compute_budget_limits(&scope, "monthly", None, 0)
+                {
+                    tracing::debug!(
+                        %error,
+                        zone = %name,
+                        "could not clear removed zone compute budget cap"
+                    );
+                }
+            }
+        }
+        Err(error) => tracing::debug!(%error, "could not list zone compute budget caps"),
     }
 }
 
@@ -167,6 +207,86 @@ mod tests {
 
     fn sb() -> SandboxConfig {
         SandboxConfig::default()
+    }
+
+    #[test]
+    fn compute_budget_sync_reconciles_caps_and_preserves_other_ledger_state() {
+        use crate::store::ComputeLedgerStore;
+
+        let db = crate::db::Db::open_memory().unwrap();
+        let seed = |scope: &str, cap: f64, killed: bool| {
+            db.add_compute_spend(scope, 4.5, 10).unwrap();
+            db.set_compute_budget_limits(scope, "monthly", Some(cap), 0)
+                .unwrap();
+            if killed {
+                db.set_compute_kill_switch(scope, true).unwrap();
+            }
+            db.compute_budget(scope).unwrap().unwrap()
+        };
+
+        let global = seed("global", 100.0, true);
+        let kept = seed("zone:kept", 20.0, true);
+        let loses_cap = seed("zone:loses-cap", 30.0, false);
+        let removed = seed("zone:removed", 40.0, false);
+        let provider = seed("provider:hetzner", 50.0, false);
+        let worktree = seed("worktree:/repo/wt", 60.0, false);
+
+        let mut cfg = crate::config::Config::default();
+        cfg.placement.max_monthly_spend = 0.0;
+        cfg.zone.insert(
+            "kept".into(),
+            ZoneConfig {
+                budget: Some(ZoneBudget {
+                    limit_compute_cost: Some(25.0),
+                }),
+                ..ZoneConfig::default()
+            },
+        );
+        cfg.zone.insert("loses-cap".into(), ZoneConfig::default());
+
+        sync_compute_budget_caps(&cfg, &db);
+
+        for (scope, expected_limit, before) in [
+            ("global", None, global),
+            ("zone:kept", Some(25.0), kept),
+            ("zone:loses-cap", None, loses_cap),
+            ("zone:removed", None, removed),
+            ("provider:hetzner", Some(50.0), provider),
+            ("worktree:/repo/wt", Some(60.0), worktree),
+        ] {
+            let after = db.compute_budget(scope).unwrap().unwrap();
+            assert_eq!(after.limit_cost, expected_limit, "{scope} cap");
+            assert_eq!(after.spent_cost, before.spent_cost, "{scope} spend");
+            assert_eq!(after.reset_ms, before.reset_ms, "{scope} reset");
+            assert_eq!(after.killed, before.killed, "{scope} kill-switch");
+            assert!(after.reset_ms > 0, "{scope} has a reset window");
+        }
+
+        let first_sync: Vec<_> = [
+            "global",
+            "zone:kept",
+            "zone:loses-cap",
+            "zone:removed",
+            "provider:hetzner",
+            "worktree:/repo/wt",
+        ]
+        .map(|scope| db.compute_budget(scope).unwrap().unwrap())
+        .into();
+        sync_compute_budget_caps(&cfg, &db);
+        let second_sync: Vec<_> = [
+            "global",
+            "zone:kept",
+            "zone:loses-cap",
+            "zone:removed",
+            "provider:hetzner",
+            "worktree:/repo/wt",
+        ]
+        .map(|scope| db.compute_budget(scope).unwrap().unwrap())
+        .into();
+        assert_eq!(
+            second_sync, first_sync,
+            "repeated config sync is idempotent"
+        );
     }
 
     #[test]
@@ -181,6 +301,62 @@ mod tests {
         assert_eq!(s.network_allow, vec!["api.clienta.com".to_string()]);
         assert_eq!(dropped.len(), 1);
         assert_eq!(dropped[0].entry, "evil.com");
+    }
+
+    #[test]
+    fn fully_dropped_member_allow_denies_all_instead_of_allowing_all() {
+        let mut s = sb();
+        s.network_allow = vec!["evil.com".into(), "other.org".into()];
+        let zc = ZoneConfig {
+            network_allow: vec!["*.clienta.com".into()],
+            ..Default::default()
+        };
+        let dropped = apply_zone_ceilings(&mut s, "clientA", &zc);
+        assert_eq!(dropped.len(), 2);
+        // An empty allow list alone would mean "allow everything"; the empty
+        // intersection must instead deny all egress.
+        assert!(s.network_allow.is_empty());
+        assert_eq!(s.network_block, vec!["*".to_string()]);
+
+        // A member that already denies all keeps a single universal block.
+        let mut s2 = sb();
+        s2.network_allow = vec!["evil.com".into()];
+        s2.network_block = vec!["*".into()];
+        apply_zone_ceilings(&mut s2, "clientA", &zc);
+        assert_eq!(s2.network_block, vec!["*".to_string()]);
+    }
+
+    #[test]
+    fn zone_ceiling_covers_member_port_pattern() {
+        let mut s = sb();
+        s.network_allow = vec!["example.com:443".into()];
+        let zc = ZoneConfig {
+            network_allow: vec!["example.com:*".into()],
+            ..Default::default()
+        };
+
+        let dropped = apply_zone_ceilings(&mut s, "z", &zc);
+
+        assert!(dropped.is_empty());
+        assert_eq!(s.network_allow, vec!["example.com:443".to_string()]);
+        assert!(s.network_block.is_empty());
+    }
+
+    #[test]
+    fn exact_zone_ceiling_does_not_cover_member_subtree() {
+        let mut s = sb();
+        s.network_allow = vec!["example.com".into()];
+        let zc = ZoneConfig {
+            network_allow: vec!["=example.com".into()],
+            ..Default::default()
+        };
+
+        let dropped = apply_zone_ceilings(&mut s, "z", &zc);
+
+        assert_eq!(dropped.len(), 1);
+        assert_eq!(dropped[0].entry, "example.com");
+        assert!(s.network_allow.is_empty());
+        assert_eq!(s.network_block, vec!["*".to_string()]);
     }
 
     #[test]

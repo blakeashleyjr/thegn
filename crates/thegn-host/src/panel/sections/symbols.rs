@@ -472,6 +472,7 @@ mod tests {
             deleted,
             count: thegn_svc::git::DiffCount::Exact(added + deleted),
             submodule: None,
+            added_in_index: false,
             incoming: false,
         }
     }
@@ -482,6 +483,7 @@ mod tests {
         cols: usize,
     ) -> SectionCtx<'a> {
         SectionCtx {
+            pipeline_lane: None,
             model,
             ui,
             cols,

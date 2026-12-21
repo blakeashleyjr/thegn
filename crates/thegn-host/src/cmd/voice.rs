@@ -71,10 +71,8 @@ struct Facts<'a> {
 /// should take. Never opens the microphone, so it cannot prove device access.
 fn readiness(cfg: &VoiceConfig, facts: &Facts) -> Option<String> {
     if !facts.channel_allowed {
-        return Some(
-            "voice is experimental and off on the stable channel; relaunch with THEGN_CHANNEL=dev"
-                .into(),
-        );
+        // Voice is stable today, so this only fires if a future channel gates it.
+        return Some("voice is not available on the current release channel".into());
     }
     if !cfg.enabled {
         return Some("voice is disabled; run `thegn voice setup`".into());
@@ -181,11 +179,72 @@ fn validate_credential_reference(reference: &str) -> Result<()> {
     Ok(())
 }
 
+/// Model used when `voice setup` gets no `--model`; `None` means prompt.
+/// Non-embedded providers keep the configured server model, since an
+/// OpenAI-compatible server may reject a local Whisper name like `base.en`.
+fn default_model(kind: &str, yes: bool, current: &str, recommended: &str) -> Option<String> {
+    if kind != "embedded" {
+        let keep = if current.is_empty() {
+            recommended
+        } else {
+            current
+        };
+        return Some(keep.into());
+    }
+    yes.then(|| recommended.into())
+}
+
+/// Store `--endpoint` after validating the URL for every provider kind.
+fn set_endpoint(voice: &mut VoiceConfig, endpoint: Option<String>) -> Result<()> {
+    if let Some(endpoint) = endpoint {
+        thegn_svc::voice_http::validate_endpoint(&endpoint)?;
+        voice.endpoint = endpoint;
+    }
+    Ok(())
+}
+
+/// English-only (`.en`) catalogue models ignore the language setting, so
+/// Whisper would transcribe other languages as English.
+fn validate_model_language(model: &str, language: &str) -> Result<()> {
+    anyhow::ensure!(
+        !model.ends_with(".en") || matches!(language, "en" | "english"),
+        "model `{model}` is English-only; use a multilingual model (tiny, base, small) for language `{language}`"
+    );
+    Ok(())
+}
+
+/// The saved `model_path` setting: absolute (the dictation worker does not run
+/// in the setup shell's directory) and exactly the path given (never lossy).
+fn model_path_setting(
+    path: PathBuf,
+    current_dir: impl FnOnce() -> Result<PathBuf>,
+) -> Result<String> {
+    let path = if path.is_relative() && !path.starts_with("~") {
+        current_dir()?.join(path)
+    } else {
+        path
+    };
+    path.into_os_string()
+        .into_string()
+        .map_err(|_| anyhow::anyhow!("model path must be UTF-8"))
+}
+
 fn remove_model(dir: &std::path::Path, name: &str) -> Result<()> {
     models::remove(dir, name)
 }
 
 pub fn run(cfg: &Config, action: Action, config_path: PathBuf) -> Result<()> {
+    run_with_current_dir(cfg, action, config_path, || {
+        std::env::current_dir().context("current directory unavailable")
+    })
+}
+
+fn run_with_current_dir(
+    cfg: &Config,
+    action: Action,
+    config_path: PathBuf,
+    current_dir: impl FnOnce() -> Result<PathBuf>,
+) -> Result<()> {
     match action {
         Action::Status { json } => {
             let report = status(&cfg.voice);
@@ -264,11 +323,13 @@ pub fn run(cfg: &Config, action: Action, config_path: PathBuf) -> Result<()> {
             let recommended = if language == "en" { "base.en" } else { "base" };
             let selected = match model {
                 Some(v) => v,
-                None if yes || kind != "embedded" => recommended.into(),
-                None => prompt(
-                    "Whisper model (tiny/base/small; .en for English)",
-                    recommended,
-                )?,
+                None => match default_model(&kind, yes, &cfg.voice.model, recommended) {
+                    Some(v) => v,
+                    None => prompt(
+                        "Whisper model (tiny/base/small; .en for English)",
+                        recommended,
+                    )?,
+                },
             };
             let provider = match kind.as_str() {
                 "embedded" => VoiceKind::Embedded,
@@ -282,11 +343,12 @@ pub fn run(cfg: &Config, action: Action, config_path: PathBuf) -> Result<()> {
             voice.kind = provider;
             voice.language = language;
             voice.model = selected;
-            voice.model_path = model_path.map(|p| p.to_string_lossy().into_owned());
+            voice.model_path = match model_path {
+                Some(path) => Some(model_path_setting(path, current_dir)?),
+                None => None,
+            };
             voice.live_preview = !final_only;
-            if let Some(endpoint) = endpoint {
-                voice.endpoint = endpoint;
-            }
+            set_endpoint(&mut voice, endpoint)?;
             if let Some(reference) = credential {
                 validate_credential_reference(&reference)?;
                 voice.credential = Some(reference);
@@ -299,6 +361,9 @@ pub fn run(cfg: &Config, action: Action, config_path: PathBuf) -> Result<()> {
                     );
                     #[cfg(voice_native)]
                     thegn_voice::whisper::Engine::validate_language(&voice.language)?;
+                    if voice.model_path.is_none() {
+                        validate_model_language(&voice.model, &voice.language)?;
+                    }
                     let path = models::resolve(&voice)?;
                     if voice.model_path.is_some() {
                         anyhow::ensure!(path.is_file(), "local model path does not exist");
@@ -397,14 +462,22 @@ fn pull(name: &str, yes: bool) -> Result<PathBuf> {
     if !yes && !prompt("Download? Type yes to continue", "no")?.eq_ignore_ascii_case("yes") {
         bail!("model download cancelled");
     }
-    let cancel = AtomicBool::new(false);
+    // Ctrl-C stops the download and the SHA-256 pass only while this guard
+    // lives; dropping it restores the previous SIGINT disposition, so later
+    // prompts (e.g. in `voice setup`) are interruptible again.
+    let interrupt = crate::platform::InterruptGuard::install();
     let mut last = std::time::Instant::now();
-    let path = models::pull(&models::store_dir(), artifact, &cancel, |done, total| {
-        if last.elapsed() >= std::time::Duration::from_millis(250) || done == total {
-            eprint!("\rDownloading: {done}/{total} bytes");
-            last = std::time::Instant::now();
-        }
-    })
+    let path = models::pull(
+        &models::store_dir(),
+        artifact,
+        interrupt.flag(),
+        |done, total| {
+            if last.elapsed() >= std::time::Duration::from_millis(250) || done == total {
+                eprint!("\rDownloading: {done}/{total} bytes");
+                last = std::time::Instant::now();
+            }
+        },
+    )
     .context("model download failed; run voice model pull again to retry")?;
     eprintln!("\nInstalled {}", path.display());
     Ok(path)
@@ -424,6 +497,157 @@ mod tests {
         assert!(validate_credential_reference("literal-token").is_err());
         assert!(thegn_svc::voice_http::validate_endpoint("http://127.0.0.1:8000/stt").is_ok());
         assert!(thegn_svc::voice_http::validate_endpoint("file:///tmp/audio").is_err());
+    }
+
+    #[test]
+    fn setup_rejects_english_only_models_for_other_languages() {
+        assert!(validate_model_language("base.en", "en").is_ok());
+        assert!(validate_model_language("base.en", "english").is_ok());
+        assert!(validate_model_language("base", "fr").is_ok());
+        assert!(validate_model_language("small", "auto").is_ok());
+        assert!(validate_model_language("base.en", "fr").is_err());
+        assert!(validate_model_language("tiny.en", "auto").is_err());
+    }
+
+    #[test]
+    fn setup_saves_an_absolute_model_path() {
+        let cwd = std::env::temp_dir().join("work");
+        let expected = cwd.join("models").join("ggml.bin");
+        assert_eq!(
+            model_path_setting(PathBuf::from("models").join("ggml.bin"), || Ok(cwd.clone()))
+                .unwrap(),
+            expected.to_str().unwrap()
+        );
+        assert_eq!(
+            model_path_setting(expected.clone(), || {
+                Err(anyhow::anyhow!("working directory unavailable"))
+            })
+            .unwrap(),
+            expected.to_str().unwrap()
+        );
+        assert_eq!(
+            model_path_setting(PathBuf::from("~/ggml.bin"), || {
+                Err(anyhow::anyhow!("working directory unavailable"))
+            })
+            .unwrap(),
+            "~/ggml.bin"
+        );
+    }
+
+    #[cfg(voice_native)]
+    #[test]
+    fn setup_rejects_non_english_catalogue_model_before_acquisition_or_write() {
+        let state = thegn_core::testenv::IsolatedState::new();
+        let config_path = state.root().join("config.toml");
+        let result = run_with_current_dir(
+            &Config::default(),
+            Action::Setup {
+                language: Some("fr".into()),
+                model: Some("tiny.en".into()),
+                kind: "embedded".into(),
+                endpoint: None,
+                credential: None,
+                model_path: None,
+                final_only: false,
+                yes: false,
+            },
+            config_path.clone(),
+            || Ok(state.root().to_path_buf()),
+        );
+
+        assert!(result.unwrap_err().to_string().contains("English-only"));
+        assert!(!config_path.exists());
+    }
+
+    #[cfg(voice_native)]
+    #[test]
+    fn setup_persists_relative_local_model_path_as_absolute() {
+        let state = thegn_core::testenv::IsolatedState::new();
+        let cwd = state.root().join("work");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::write(cwd.join("model.bin"), b"local model").unwrap();
+        let config_path = state.root().join("config.toml");
+        let result = run_with_current_dir(
+            &Config::default(),
+            Action::Setup {
+                language: Some("en".into()),
+                model: Some("base".into()),
+                kind: "embedded".into(),
+                endpoint: None,
+                credential: None,
+                model_path: Some(PathBuf::from("model.bin")),
+                final_only: false,
+                yes: true,
+            },
+            config_path.clone(),
+            || Ok(cwd.clone()),
+        );
+
+        result.unwrap();
+        let saved = std::fs::read_to_string(config_path).unwrap();
+        assert!(saved.contains(&cwd.join("model.bin").display().to_string()));
+    }
+
+    #[cfg(voice_native)]
+    #[test]
+    fn setup_absolute_and_home_paths_do_not_require_current_directory() {
+        let state = thegn_core::testenv::IsolatedState::new();
+        let absolute_model = state.root().join("absolute-model.bin");
+        let home_model = state.root().join("home-model.bin");
+        std::fs::write(&absolute_model, b"local model").unwrap();
+        std::fs::write(&home_model, b"local model").unwrap();
+
+        for (path, config_name) in [
+            (absolute_model, "absolute-config.toml"),
+            (PathBuf::from("~/home-model.bin"), "home-config.toml"),
+        ] {
+            let result = run_with_current_dir(
+                &Config::default(),
+                Action::Setup {
+                    language: Some("en".into()),
+                    model: Some("base".into()),
+                    kind: "embedded".into(),
+                    endpoint: None,
+                    credential: None,
+                    model_path: Some(path),
+                    final_only: false,
+                    yes: true,
+                },
+                state.root().join(config_name),
+                || Err(anyhow::anyhow!("working directory unavailable")),
+            );
+            result.unwrap();
+        }
+    }
+
+    #[test]
+    fn setup_rejects_non_utf8_model_path() {
+        let state = thegn_core::testenv::IsolatedState::new();
+        let config_path = state.root().join("config.toml");
+        let invalid = crate::platform::config_file_capture::invalid_native_string();
+        let result = run_with_current_dir(
+            &Config::default(),
+            Action::Setup {
+                language: Some("en".into()),
+                model: Some("base".into()),
+                kind: "embedded".into(),
+                endpoint: None,
+                credential: None,
+                model_path: Some(PathBuf::from(invalid)),
+                final_only: false,
+                yes: true,
+            },
+            config_path.clone(),
+            || Ok(state.root().to_path_buf()),
+        );
+
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("model path must be UTF-8")
+        );
+        assert!(!config_path.exists());
     }
 
     #[test]
@@ -468,13 +692,92 @@ mod tests {
     }
 
     #[test]
+    fn setup_rerun_without_model_keeps_the_configured_server_model() {
+        // HUNT-host-39: rerunning HTTP setup without --model replaced the
+        // server model with the local Whisper recommendation.
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut cfg = Config::default();
+        cfg.voice.kind = VoiceKind::Http;
+        cfg.voice.model = "Systran/faster-whisper-small".into();
+        cfg.voice.endpoint = "https://build-host-1/stt".into();
+        cfg.voice.capture_command = vec!["capture-audio".into(), "--wav".into()];
+        std::fs::write(&path, toml::to_string(&cfg).unwrap()).unwrap();
+
+        let setup = || Action::Setup {
+            language: Some("en".into()),
+            model: None,
+            kind: "http".into(),
+            endpoint: None,
+            credential: None,
+            model_path: None,
+            final_only: true,
+            yes: false,
+        };
+        run(&cfg, setup(), path.clone()).unwrap();
+        let saved: Config = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved.voice.model, "Systran/faster-whisper-small");
+
+        run(&saved, setup(), path.clone()).unwrap();
+        let rerun: Config = toml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(rerun.voice.model, "Systran/faster-whisper-small");
+    }
+
+    #[test]
+    fn setup_rejects_invalid_endpoint_for_command_without_writing_config() {
+        // HUNT-host-39: `--kind command --endpoint 'not a url'` was saved
+        // unvalidated and broke config load after a switch to kind = "http".
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut cfg = Config::default();
+        cfg.voice.kind = VoiceKind::Command;
+        cfg.voice.model = "custom-command-model".into();
+        cfg.voice.command = vec!["transcribe".into(), "{wav}".into()];
+        cfg.voice.capture_command = vec!["capture-audio".into(), "--wav".into()];
+        cfg.voice.endpoint = "https://build-host-1/stt".into();
+        let original = toml::to_string(&cfg).unwrap();
+        std::fs::write(&path, &original).unwrap();
+
+        let result = run(
+            &cfg,
+            Action::Setup {
+                language: Some("en".into()),
+                model: None,
+                kind: "command".into(),
+                endpoint: Some("not a url".into()),
+                credential: None,
+                model_path: None,
+                final_only: true,
+                yes: false,
+            },
+            path.clone(),
+        );
+        assert!(result.is_err());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), original);
+    }
+
+    #[test]
+    fn readiness_channel_message_is_generic_and_uses_no_invalid_help_command() {
+        // HUNT-host-39: Feature::Voice is stable; the gate text said otherwise.
+        assert!(
+            thegn_core::channel::Feature::Voice.allowed_in(thegn_core::channel::Channel::Stable)
+        );
+        let cfg = VoiceConfig::default();
+        let msg = readiness(&cfg, &facts(false, true, true)).unwrap();
+        assert_eq!(msg, "voice is not available on the current release channel");
+        assert!(!msg.contains("thegn help"), "{msg}");
+    }
+
+    #[test]
     fn readiness_names_the_next_step_in_order() {
         let mut cfg = VoiceConfig {
             kind: VoiceKind::Embedded,
             ..VoiceConfig::default()
         };
-        let stable = readiness(&cfg, &facts(false, true, true)).unwrap();
-        assert!(stable.contains("THEGN_CHANNEL=dev"));
+        let gated = readiness(&cfg, &facts(false, true, true)).unwrap();
+        assert!(gated.contains("release channel"));
         assert!(
             readiness(&cfg, &facts(true, true, true))
                 .unwrap()

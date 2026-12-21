@@ -203,3 +203,69 @@ pub fn build_diff(files: usize) -> GitFixture {
         worktrees: vec![GitLoc::Local(wt)],
     }
 }
+
+/// Clone the source repository at its current HEAD into a disposable worktree
+/// and append a deterministic line to the first `edits` tracked Rust/Markdown
+/// files. Source working-tree changes are never copied or modified.
+pub fn build_diff_from_repo(source: &Path, edits: usize) -> GitFixture {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    let home = root.join("home");
+    let gitconfig = root.join("gitconfig");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(
+        &gitconfig,
+        "[user]\n\tname = bench\n\temail = bench@example.invalid\n[init]\n\tdefaultBranch = main\n",
+    )
+    .unwrap();
+
+    let repo = root.join("thegn");
+    git(
+        root,
+        &[
+            "clone",
+            "-q",
+            "--shared",
+            "--no-checkout",
+            source.to_str().expect("UTF-8 source path"),
+            repo.to_str().expect("UTF-8 fixture path"),
+        ],
+        &home,
+        &gitconfig,
+    );
+    git(&repo, &["checkout", "-q", "--detach", "HEAD"], &home, &gitconfig);
+    let output = thegn_core::util::git_cmd(&repo)
+        .args(["ls-files", "-z"])
+        .env("HOME", &home)
+        .env("GIT_CONFIG_GLOBAL", &gitconfig)
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .output()
+        .expect("spawn git ls-files");
+    assert!(output.status.success(), "git ls-files failed");
+    let candidates = output
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter_map(|path| std::str::from_utf8(path).ok())
+        .filter(|path| path.ends_with(".rs") || path.ends_with(".md"))
+        .filter(|path| {
+            std::fs::symlink_metadata(repo.join(path))
+                .is_ok_and(|metadata| metadata.file_type().is_file())
+        })
+        .filter(|path| std::fs::read_to_string(repo.join(path)).is_ok())
+        .take(edits)
+        .collect::<Vec<_>>();
+    assert_eq!(candidates.len(), edits, "not enough tracked text files to edit");
+    for path in candidates {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(repo.join(path))
+            .expect("open benchmark edit");
+        file.write_all(b"\n// THE-673 benchmark edit\n")
+            .expect("write benchmark edit");
+    }
+    GitFixture {
+        dir,
+        worktrees: vec![GitLoc::Local(repo)],
+    }
+}

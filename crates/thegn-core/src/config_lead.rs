@@ -49,6 +49,8 @@ pub struct LeadConfig {
     pub notes_dir: Option<PathBuf>,
     /// Network namespace for the Lead sandbox. Default `isolated`.
     pub network: LeadNetwork,
+    /// Whether the macOS Seatbelt profile may use the login keychain. Default true.
+    pub macos_keychain: bool,
     /// Lead control-token lifetime in seconds (300..=604800, default 43200).
     /// A token in use slides forward once less than half remains, capped at
     /// seven days from minting.
@@ -74,6 +76,7 @@ impl Default for LeadConfig {
             skill: "lead".into(),
             notes_dir: None,
             network: LeadNetwork::default(),
+            macos_keychain: true,
             token_ttl_secs: DEFAULT_TOKEN_TTL_SECS,
             outward_allow: Vec::new(),
             preview: false,
@@ -193,6 +196,7 @@ mod tests {
         assert!(d.account.is_none() && d.notes_dir.is_none());
         assert!(d.notes_dir_resolved().ends_with("thegn/lead"));
         assert_eq!(d.network, LeadNetwork::Isolated);
+        assert!(d.macos_keychain);
         assert_eq!(d.token_ttl_secs, 43_200);
         assert!(d.outward_allow.is_empty());
         assert!(!d.preview);
@@ -212,6 +216,15 @@ mod tests {
         let c: LeadConfig = toml::from_str("network = \"bridge\"").unwrap();
         assert_eq!(c.network, LeadNetwork::default());
         assert_eq!(c.network, LeadNetwork::Isolated);
+    }
+
+    #[test]
+    fn macos_keychain_defaults_to_allowed_and_can_be_disabled() {
+        let defaulted: LeadConfig = toml::from_str("agent = \"claude\"").unwrap();
+        assert!(defaulted.macos_keychain);
+        let disabled: LeadConfig =
+            toml::from_str("agent = \"claude\"\nmacos_keychain = false").unwrap();
+        assert!(!disabled.macos_keychain);
     }
 
     #[test]

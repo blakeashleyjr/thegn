@@ -27,6 +27,8 @@ pub const GROUPS: &[(&str, &[&str])] = &[
             "merge",
             "release",
             "search",
+            "scrub",
+            "stop",
         ],
     ),
     (
@@ -47,11 +49,13 @@ pub const GROUPS: &[(&str, &[&str])] = &[
             "env",
             "zone",
             "host",
+            "builder",
             "placement",
             "fleet",
             "job",
             "sandbox",
             "debug",
+            "browser",
             "mcp",
             "plugin",
         ],
@@ -68,12 +72,13 @@ pub const GROUPS: &[(&str, &[&str])] = &[
             "forward",
             "sandbox-argv",
             "events",
+            "views",
         ],
     ),
     (
         "Control plane",
         &[
-            "serve", "session", "attach", "pair", "api", "proxy", "agent",
+            "serve", "session", "attach", "pair", "api", "proxy", "agent", "worker",
         ],
     ),
     (
@@ -83,6 +88,7 @@ pub const GROUPS: &[(&str, &[&str])] = &[
             "voice",
             "config",
             "secret",
+            "creds",
             "keys",
             "theme",
             "skills",
@@ -189,6 +195,24 @@ mod tests {
         );
     }
 
+    /// The grouped block is spliced into clap's `help_template`, which
+    /// substitutes `{name}`, `{bin}`, `{usage}` … anywhere in it and drops
+    /// text after an unclosed `{`; clap has no escape for a literal brace. An
+    /// about-string with a brace would therefore render wrongly.
+    #[test]
+    fn grouped_about_lines_contain_no_template_braces() {
+        let block = grouped_commands(&built());
+        let offending: Vec<&str> = block
+            .lines()
+            .filter(|line| line.contains('{') || line.contains('}'))
+            .collect();
+        assert!(
+            offending.is_empty(),
+            "top-level about-strings must not contain braces (clap's help \
+             template would interpret them): {offending:?}"
+        );
+    }
+
     #[test]
     fn grouped_help_renders_headings_not_hidden_commands() {
         let mut cmd = attach(crate::Cli::command());
@@ -217,6 +241,8 @@ mod doc_drift {
     const CLI_DOC: &str = include_str!("../../../docs/cli.md");
     /// The in-app CLI help page is a second public command inventory.
     const HELP_DOC: &str = include_str!("../../../docs/help/cli.md");
+    /// Debugger setup has its own in-app help page.
+    const DEBUGGING_DOC: &str = include_str!("../../../docs/help/debugging.md");
 
     /// True when `doc` names `verb` as a command token: the verb is immediately
     /// preceded by a backtick or by `thegn ` and is not followed by an
@@ -265,6 +291,20 @@ mod doc_drift {
     }
 
     #[test]
+    fn managed_installer_cache_limitations_are_documented() {
+        assert!(HELP_DOC.contains("fresh private home and empty npm/Cargo caches"));
+        assert!(HELP_DOC.contains(
+            "A registry-backed install\ntherefore fails in contained mode even when the package is cached on the host.\nFor `thegn mcp install`, use `--unsafe-host-install`"
+        ));
+        assert!(HELP_DOC.contains("thegn debug\nsetup` has no unsafe-install option"));
+        assert!(DEBUGGING_DOC.contains("no seeded registry cache"));
+        assert!(DEBUGGING_DOC.contains(
+            "so a fresh setup cannot fetch\nBugStalker from crates.io. Install `bs` separately and use `path`, `run`, or\n`attach` to resolve it from PATH instead."
+        ));
+        assert!(DEBUGGING_DOC.contains("debug setup` has no unsafe-host-install option"));
+    }
+
+    #[test]
     fn every_visible_top_level_verb_is_documented_in_both_cli_pages() {
         for (path, doc) in [("docs/cli.md", CLI_DOC), ("docs/help/cli.md", HELP_DOC)] {
             let missing: Vec<String> = visible_top_level_verbs()
@@ -285,7 +325,7 @@ mod doc_drift {
             cmd.build();
             cmd
         };
-        let expected: [(&str, &[&str]); 5] = [
+        let expected: [(&str, &[&str]); 6] = [
             (
                 "wt",
                 &[
@@ -299,6 +339,7 @@ mod doc_drift {
                     "clear",
                     "create",
                     "deprovision",
+                    "disown",
                     "down",
                     "forward",
                     "image-bake",
@@ -328,6 +369,7 @@ mod doc_drift {
             ),
             ("api", &["call", "coverage", "list", "schema"]),
             ("agent", &["backends", "list", "result", "run", "sessions"]),
+            ("builder", &["admit", "list", "status"]),
         ];
         for (parent, children) in expected {
             let expected_children: std::collections::BTreeSet<String> =
@@ -341,10 +383,11 @@ mod doc_drift {
 
         let grammar_forms = [
             "wt list\\|new\\|rm\\|folder\\|reopen\\|prune\\|diff\\|disk\\|clean",
-            "env list\\|show\\|status\\|set\\|clear\\|up\\|down\\|forward\\|provision\\|deprovision\\|snapshot\\|snapshots\\|restore\\|image-bake\\|create\\|rm\\|test\\|pull\\|reap\\|adopt\\|sync-retry\\|pool-fill",
+            "env list\\|show\\|status\\|set\\|clear\\|up\\|down\\|forward\\|provision\\|deprovision\\|snapshot\\|snapshots\\|restore\\|image-bake\\|create\\|rm\\|test\\|pull\\|reap\\|adopt\\|disown\\|sync-retry\\|pool-fill",
             "session move\\|list\\|search\\|open\\|fork\\|close\\|send\\|snapshot\\|attach\\|wait\\|split\\|record\\|leases",
             "api list\\|coverage\\|schema\\|call",
             "agent list\\|backends\\|sessions\\|run\\|result",
+            "builder status\\|list\\|admit",
         ];
         for (path, doc) in [("docs/cli.md", CLI_DOC), ("docs/help/cli.md", HELP_DOC)] {
             for form in grammar_forms {

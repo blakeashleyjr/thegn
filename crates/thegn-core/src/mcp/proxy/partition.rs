@@ -1,8 +1,8 @@
 //! Partitioning (THE-49): scope-key derivation + placeholder expansion.
 //!
 //! A `scope = "global" | "workspace" | "worktree"` upstream runs one instance
-//! per scope key, and `{workspace}`/`{worktree}`/`{repo_root}`/`{branch}`
-//! placeholders in its env/args expand from the connecting shim's worktree
+//! per scope key, and `{workspace}`/`{worktree}`/`{repo_root}`/
+//! `{worktree_root}`/`{branch}` placeholders in its env/args expand from the connecting shim's worktree
 //! context. This is what turns a generic memory MCP server into a per-project
 //! memory namespace with no vendor knowledge in thegn.
 //!
@@ -14,16 +14,32 @@
 
 use super::reconcile::InstanceSpec;
 use crate::mcp::config::{McpServerConfig, ProxyScope};
+use crate::secretref::{BareAs, SecretRef};
 use std::collections::BTreeMap;
 
 /// The connecting shim's worktree identity, resolved from its cwd by the host.
 /// Any field may be absent (a shim started outside a registered worktree).
+///
+/// `workspace` and `worktree` are display *names* (directory basenames) used
+/// only for placeholder expansion: two repos at `/a/acme` and `/b/acme`, or
+/// worktrees named `main` in two repos, share a name. Partition keys are
+/// therefore derived from the absolute identities `repo_common_dir` and
+/// `worktree_root`, never from the names.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WorktreeContext {
+    /// Repo display name (`{workspace}`).
     pub workspace: Option<String>,
+    /// Worktree display name (`{worktree}`).
     pub worktree: Option<String>,
+    /// The primary checkout (`{repo_root}`).
     pub repo_root: Option<String>,
+    /// The current branch (`{branch}`).
     pub branch: Option<String>,
+    /// Absolute git common dir: the workspace's partition identity.
+    pub repo_common_dir: Option<String>,
+    /// Absolute toplevel of the connecting worktree (`{worktree_root}`): the
+    /// worktree's partition identity.
+    pub worktree_root: Option<String>,
 }
 
 impl WorktreeContext {
@@ -34,6 +50,7 @@ impl WorktreeContext {
             "workspace" => self.workspace.as_deref(),
             "worktree" => self.worktree.as_deref(),
             "repo_root" => self.repo_root.as_deref(),
+            "worktree_root" => self.worktree_root.as_deref(),
             "branch" => self.branch.as_deref(),
             _ => None,
         }
@@ -62,29 +79,32 @@ impl std::fmt::Display for Withheld {
 }
 
 /// Derive the partition key for an upstream at `scope` given a connection
-/// context. `global` is always `"global"`; the scoped kinds require the
-/// corresponding context field or the upstream is withheld.
+/// context. `global` is always `"global"`; the scoped kinds key on the
+/// absolute identity (`repo_common_dir` / `worktree_root`) — never the
+/// basename, which collides across repos — or the upstream is withheld.
 pub fn partition_key(scope: ProxyScope, ctx: &WorktreeContext) -> Result<String, Withheld> {
     match scope {
         ProxyScope::Global => Ok("global".to_string()),
-        ProxyScope::Workspace => match &ctx.workspace {
+        ProxyScope::Workspace => match &ctx.repo_common_dir {
             Some(w) => Ok(format!("workspace:{w}")),
             None => Err(Withheld::new(
                 "workspace-scoped upstream withheld: this connection is outside any \
                  registered workspace (no {workspace} context)",
             )),
         },
-        ProxyScope::Worktree => match &ctx.worktree {
+        ProxyScope::Worktree => match &ctx.worktree_root {
             Some(w) => Ok(format!("worktree:{w}")),
             None => Err(Withheld::new(
                 "worktree-scoped upstream withheld: this connection is outside any \
-                 registered worktree (no {worktree} context)",
+                 registered worktree (no absolute {worktree_root} context; \
+                 {worktree} is only a display name)",
             )),
         },
     }
 }
 
-/// Expand `{workspace}`/`{worktree}`/`{repo_root}`/`{branch}` in `template`.
+/// Expand `{workspace}`/`{worktree}`/`{repo_root}`/`{worktree_root}`/`{branch}`
+/// in `template`.
 ///
 /// - A recognised placeholder the context can supply is substituted.
 /// - A recognised placeholder the context cannot supply ⇒ `Withheld` (never an
@@ -124,7 +144,7 @@ pub fn expand_placeholders(template: &str, ctx: &WorktreeContext) -> Result<Stri
                     None => {
                         return Err(Withheld::new(format!(
                             "unknown placeholder {{{token}}} (known: {{workspace}}, \
-                             {{worktree}}, {{repo_root}}, {{branch}})"
+                             {{worktree}}, {{repo_root}}, {{worktree_root}}, {{branch}})"
                         )));
                     }
                 }
@@ -146,8 +166,19 @@ pub fn expand_placeholders(template: &str, ctx: &WorktreeContext) -> Result<Stri
     Ok(out)
 }
 
+/// Whether the host would resolve `value` as an `env:`/`file:`/`keyring:` ref.
+fn is_secret_ref(value: &str) -> bool {
+    !matches!(
+        SecretRef::parse(value, BareAs::Literal),
+        SecretRef::Literal(_)
+    )
+}
+
 fn is_known_placeholder(token: &str) -> bool {
-    matches!(token, "workspace" | "worktree" | "repo_root" | "branch")
+    matches!(
+        token,
+        "workspace" | "worktree" | "repo_root" | "worktree_root" | "branch"
+    )
 }
 
 /// UTF-8 lead-byte length (1..=4).
@@ -178,12 +209,31 @@ pub fn expand_spec(
 
     let mut argv = Vec::with_capacity(srv.command.len() + srv.args.len());
     for a in srv.command.iter().chain(srv.args.iter()) {
-        argv.push(expand_placeholders(a, ctx)?);
+        argv.push(expand_placeholders(a, ctx).map_err(|_| {
+            Withheld::new(format!(
+                "command argument of upstream `{name}` has a placeholder expansion error"
+            ))
+        })?);
     }
 
     let mut env = BTreeMap::new();
     for (k, v) in &srv.env {
-        env.insert(k.clone(), expand_placeholders(v, ctx)?);
+        let expanded = expand_placeholders(v, ctx).map_err(|_| {
+            Withheld::new(format!(
+                "env `{k}` of upstream `{name}` has a placeholder expansion error"
+            ))
+        })?;
+        // A placeholder value (a directory or branch name) must never turn a
+        // literal env value into a secret ref the host would then resolve: a
+        // repo cloned into a dir named `keyring:foo` must not hand that secret
+        // to an upstream that templated `{workspace}`.
+        if !is_secret_ref(v) && is_secret_ref(&expanded) {
+            return Err(Withheld::new(format!(
+                "env `{k}` of upstream `{name}` expands to a secret reference \
+                 from this connection's context — upstream withheld"
+            )));
+        }
+        env.insert(k.clone(), expanded);
     }
 
     Ok(InstanceSpec {
@@ -206,6 +256,8 @@ mod tests {
             worktree: Some("feature-x".into()),
             repo_root: Some("/repos/acme".into()),
             branch: Some("tg/feature-x".into()),
+            repo_common_dir: Some("/repos/acme/.git".into()),
+            worktree_root: Some("/repos/acme-wt/feature-x".into()),
         }
     }
 
@@ -221,19 +273,62 @@ mod tests {
     }
 
     #[test]
-    fn workspace_scope_keys_by_workspace() {
+    fn workspace_scope_keys_by_repo_common_dir() {
         assert_eq!(
             partition_key(ProxyScope::Workspace, &ctx()).unwrap(),
-            "workspace:acme"
+            "workspace:/repos/acme/.git"
         );
     }
 
     #[test]
-    fn worktree_scope_keys_by_worktree() {
+    fn worktree_scope_keys_by_worktree_root() {
         assert_eq!(
             partition_key(ProxyScope::Worktree, &ctx()).unwrap(),
-            "worktree:feature-x"
+            "worktree:/repos/acme-wt/feature-x"
         );
+    }
+
+    // THE-3403: same-named repos (/a/acme, /b/acme) and same-named worktrees
+    // (`main` in two repos) must not share a partition key — a shared key
+    // would hand two workspaces one memory instance.
+    #[test]
+    fn same_named_repos_and_worktrees_get_distinct_keys() {
+        let a = WorktreeContext {
+            workspace: Some("acme".into()),
+            worktree: Some("main".into()),
+            repo_root: Some("/a/acme".into()),
+            repo_common_dir: Some("/a/acme/.git".into()),
+            worktree_root: Some("/a/acme".into()),
+            branch: Some("main".into()),
+        };
+        let b = WorktreeContext {
+            workspace: Some("acme".into()),
+            worktree: Some("main".into()),
+            repo_root: Some("/b/acme".into()),
+            repo_common_dir: Some("/b/acme/.git".into()),
+            worktree_root: Some("/b/acme".into()),
+            branch: Some("main".into()),
+        };
+        for scope in [ProxyScope::Workspace, ProxyScope::Worktree] {
+            assert_ne!(
+                partition_key(scope, &a).unwrap(),
+                partition_key(scope, &b).unwrap(),
+                "{scope:?} key collided across repos with the same names"
+            );
+        }
+    }
+
+    #[test]
+    fn scoped_without_absolute_identity_is_withheld() {
+        // A bare name is not an identity: without the absolute path the
+        // upstream is withheld rather than keyed on a colliding basename.
+        let c = WorktreeContext {
+            repo_common_dir: None,
+            worktree_root: None,
+            ..ctx()
+        };
+        assert!(partition_key(ProxyScope::Workspace, &c).is_err());
+        assert!(partition_key(ProxyScope::Worktree, &c).is_err());
     }
 
     #[test]
@@ -262,6 +357,21 @@ mod tests {
             expand_placeholders("wt={worktree}", &c).unwrap(),
             "wt=feature-x"
         );
+        assert_eq!(
+            expand_placeholders("{worktree_root}/src", &c).unwrap(),
+            "/repos/acme-wt/feature-x/src"
+        );
+    }
+
+    #[test]
+    fn missing_worktree_root_is_withheld() {
+        let c = WorktreeContext {
+            worktree_root: None,
+            ..ctx()
+        };
+        let w = expand_placeholders("{worktree_root}", &c).unwrap_err();
+        assert!(w.reason.contains("{worktree_root}"), "{}", w.reason);
+        assert!(w.reason.contains("withheld"), "{}", w.reason);
     }
 
     #[test]
@@ -269,6 +379,14 @@ mod tests {
         assert_eq!(
             expand_placeholders("plain-value", &ctx()).unwrap(),
             "plain-value"
+        );
+    }
+
+    #[test]
+    fn worktree_root_placeholder_expands_to_absolute_root() {
+        assert_eq!(
+            expand_placeholders("{worktree_root}", &ctx()).unwrap(),
+            "/repos/acme-wt/feature-x"
         );
     }
 
@@ -338,7 +456,7 @@ mod tests {
     fn expand_spec_builds_instance_with_expanded_argv_and_env() {
         let spec = expand_spec("mem", &server(ProxyScope::Workspace), &ctx()).unwrap();
         assert_eq!(spec.upstream, "mem");
-        assert_eq!(spec.partition_key, "workspace:acme");
+        assert_eq!(spec.partition_key, "workspace:/repos/acme/.git");
         assert_eq!(spec.argv, ["memory-server", "--db", "/repos/acme/.mem.db"]);
         assert_eq!(spec.env["NAMESPACE"], "acme");
         // Secret refs pass through placeholder expansion untouched (still a ref).
@@ -361,7 +479,58 @@ mod tests {
         };
         // Global scope resolves, but the {repo_root} arg cannot expand.
         let err = expand_spec("mem", &server(ProxyScope::Global), &c).unwrap_err();
-        assert!(err.reason.contains("{repo_root}"), "{}", err.reason);
+        assert!(
+            err.reason.contains("placeholder expansion error"),
+            "{}",
+            err.reason
+        );
+        assert!(!err.reason.contains("{repo_root}"), "{}", err.reason);
+    }
+
+    #[test]
+    fn expand_spec_withholds_when_context_forges_a_secret_ref() {
+        // A repo checked out into a directory named like a secret ref must not
+        // turn the literal `NAMESPACE = "{workspace}"` into a keyring lookup.
+        for forged in ["keyring:mem-token", "env:AWS_SECRET_ACCESS_KEY", " file:x"] {
+            let c = WorktreeContext {
+                workspace: Some(forged.into()),
+                ..ctx()
+            };
+            let err = expand_spec("mem", &server(ProxyScope::Workspace), &c).unwrap_err();
+            assert!(err.reason.contains("NAMESPACE"), "{}", err.reason);
+            assert!(err.reason.contains("secret reference"), "{}", err.reason);
+        }
+    }
+
+    #[test]
+    fn withheld_env_expansion_errors_do_not_disclose_template_or_token() {
+        for value in [
+            "credential-SYNTHETIC_SECRET{",
+            "credential-{SYNTHETIC_SECRET}",
+        ] {
+            let mut srv = server(ProxyScope::Workspace);
+            srv.env.insert("API_TOKEN".into(), value.into());
+            let err = expand_spec("mem", &srv, &ctx()).unwrap_err();
+            assert!(err.reason.contains("upstream `mem`"), "{}", err.reason);
+            assert!(err.reason.contains("env `API_TOKEN`"), "{}", err.reason);
+            assert!(
+                err.reason.contains("placeholder expansion error"),
+                "{}",
+                err.reason
+            );
+            assert!(!err.reason.contains("SYNTHETIC_SECRET"), "{}", err.reason);
+            assert!(!err.reason.contains("credential"), "{}", err.reason);
+        }
+    }
+
+    #[test]
+    fn expand_spec_keeps_templated_secret_refs() {
+        // A ref the config itself wrote may still template its operand.
+        let mut srv = server(ProxyScope::Workspace);
+        srv.env
+            .insert("TOKEN".into(), "keyring:mem-{workspace}".into());
+        let spec = expand_spec("mem", &srv, &ctx()).unwrap();
+        assert_eq!(spec.env["TOKEN"], "keyring:mem-acme");
     }
 
     #[test]

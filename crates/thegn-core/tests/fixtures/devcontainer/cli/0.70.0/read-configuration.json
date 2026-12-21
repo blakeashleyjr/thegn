@@ -1,0 +1,18 @@
+{
+  "configuration": {
+    "image": "example/image:stable",
+    "features": {
+      "ghcr.io/example/feature:1": {}
+    }
+  },
+  "mergedConfiguration": {
+    "image": "example/image:stable",
+    "features": {
+      "ghcr.io/example/feature:1": {}
+    },
+    "privileged": true,
+    "capAdd": ["SYS_PTRACE"],
+    "init": true,
+    "runArgs": ["--unsupported-option", "value"]
+  }
+}

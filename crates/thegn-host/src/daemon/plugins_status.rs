@@ -6,6 +6,9 @@ use std::path::{Path, PathBuf};
 use thegn_core::plugin_status::{MAX_STATUS_BYTES, STATUS_FILE};
 use thegn_svc::control::PluginsStatusReply;
 
+/// Identity-less snapshots remain live only while their writer heartbeat is fresh.
+const STATUS_FRESH_MS: i64 = 30_000;
+
 /// Read and validate the UI's published snapshot under `state_dir`.
 /// Every failure is represented as `published: false`.
 pub(crate) fn read_status(state_dir: &Path) -> PluginsStatusReply {
@@ -29,11 +32,58 @@ pub(crate) fn read_status(state_dir: &Path) -> PluginsStatusReply {
     };
     PluginsStatusReply {
         published: true,
-        live: crate::platform::pid_alive(i64::from(snapshot.pid)),
+        live: publisher_live(
+            snapshot.pid,
+            snapshot.pid_start,
+            snapshot.pid_boot_id.as_deref(),
+            snapshot.published_at_ms,
+            thegn_core::util::now_ms(),
+        ),
         pid: Some(snapshot.pid),
         published_at_ms: Some(snapshot.published_at_ms),
         rows: snapshot.rows,
     }
+}
+
+/// Whether the snapshot's publisher is still running. Linux process ticks are
+/// compared together with their boot ID. Older snapshots and platforms without
+/// a process identity use the writer heartbeat, refreshed every ten seconds.
+fn publisher_live(
+    pid: u32,
+    recorded_start: Option<u64>,
+    recorded_boot_id: Option<&str>,
+    published_at_ms: i64,
+    now_ms: i64,
+) -> bool {
+    if !crate::platform::pid_alive(i64::from(pid)) {
+        return false;
+    }
+    match (
+        recorded_start,
+        recorded_boot_id,
+        crate::platform::process_boot_id(),
+    ) {
+        (Some(start), Some(boot_id), Some(current_boot_id)) => recorded_identity_matches(
+            Some(start),
+            Some(boot_id),
+            crate::platform::proxy_process_start_time(pid),
+            Some(current_boot_id.as_str()),
+        ),
+        _ => now_ms >= published_at_ms && now_ms.saturating_sub(published_at_ms) <= STATUS_FRESH_MS,
+    }
+}
+
+fn recorded_identity_matches(
+    recorded_start: Option<u64>,
+    recorded_boot_id: Option<&str>,
+    current_start: Option<u64>,
+    current_boot_id: Option<&str>,
+) -> bool {
+    matches!(
+        (recorded_start, recorded_boot_id, current_start, current_boot_id),
+        (Some(recorded), Some(recorded_boot), Some(current), Some(current_boot))
+            if recorded == current && recorded_boot == current_boot
+    )
 }
 
 pub(crate) fn production_state_dir() -> PathBuf {
@@ -42,7 +92,7 @@ pub(crate) fn production_state_dir() -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::read_status;
+    use super::{STATUS_FRESH_MS, read_status, recorded_identity_matches};
     use std::path::Path;
     use thegn_core::plugin_status::{
         MAX_STATUS_BYTES, PluginStatusRow, PluginStatusSnapshot, STATUS_FILE, STATUS_SCHEMA,
@@ -61,7 +111,9 @@ mod tests {
         PluginStatusSnapshot {
             schema: STATUS_SCHEMA,
             pid,
-            published_at_ms: 1234,
+            pid_start: None,
+            pid_boot_id: None,
+            published_at_ms: thegn_core::util::now_ms(),
             rows: vec![PluginStatusRow {
                 plugin: "example".into(),
                 in_flight: 2,
@@ -92,13 +144,86 @@ mod tests {
         assert!(status.published);
         assert!(!status.live);
         assert_eq!(status.pid, Some(u32::MAX));
-        assert_eq!(status.published_at_ms, Some(1234));
+        assert!(status.published_at_ms.is_some());
         assert_eq!(status.rows[0].plugin, "example");
 
         let current = tempfile::tempdir().unwrap();
         let encoded = thegn_core::plugin_status::encode(&snapshot(std::process::id())).unwrap();
         publish(current.path(), &encoded);
         assert!(read_status(current.path()).live);
+    }
+
+    #[test]
+    fn read_status_does_not_trust_a_recycled_pid() {
+        let pid = std::process::id();
+        let (Some(start), Some(boot_id)) = (
+            crate::platform::proxy_process_start_time(pid),
+            crate::platform::process_boot_id(),
+        ) else {
+            return;
+        };
+        // Same live pid, different start identity: the publisher exited and
+        // its pid now belongs to an unrelated process.
+        let recycled = tempfile::tempdir().unwrap();
+        let mut stale = snapshot(pid);
+        stale.pid_start = Some(start.wrapping_add(1));
+        stale.pid_boot_id = Some(boot_id.clone());
+        publish(
+            recycled.path(),
+            &thegn_core::plugin_status::encode(&stale).unwrap(),
+        );
+        let status = read_status(recycled.path());
+        assert!(status.published);
+        assert!(!status.live, "a recycled pid must not read as live");
+
+        let same = tempfile::tempdir().unwrap();
+        let mut current = snapshot(pid);
+        current.pid_start = Some(start);
+        current.pid_boot_id = Some(boot_id.clone());
+        publish(
+            same.path(),
+            &thegn_core::plugin_status::encode(&current).unwrap(),
+        );
+        assert!(read_status(same.path()).live);
+
+        let old_boot = tempfile::tempdir().unwrap();
+        let mut old = snapshot(pid);
+        old.pid_start = Some(start);
+        old.pid_boot_id = Some(format!("{boot_id}-old"));
+        publish(
+            old_boot.path(),
+            &thegn_core::plugin_status::encode(&old).unwrap(),
+        );
+        let status = read_status(old_boot.path());
+        assert!(!status.live, "start ticks from another boot must not match");
+        assert_eq!(status.rows[0].rejected, 3);
+    }
+
+    #[test]
+    fn read_status_uses_freshness_for_legacy_identityless_snapshots() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut old = snapshot(std::process::id());
+        old.pid_start = None;
+        old.pid_boot_id = None;
+        old.published_at_ms = thegn_core::util::now_ms().saturating_sub(STATUS_FRESH_MS + 1);
+        publish(
+            temp.path(),
+            &thegn_core::plugin_status::encode(&old).unwrap(),
+        );
+        let status = read_status(temp.path());
+        assert!(status.published);
+        assert!(!status.live);
+        assert_eq!(status.rows[0].rejected, 3);
+    }
+
+    #[test]
+    fn recorded_start_ticks_from_an_old_boot_do_not_match() {
+        assert!(!recorded_identity_matches(
+            Some(42),
+            Some("old-boot"),
+            Some(42),
+            Some("current-boot"),
+        ));
     }
 
     #[test]

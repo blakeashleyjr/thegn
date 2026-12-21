@@ -4,7 +4,7 @@ use crate::{Normalizer, SAMPLE_RATE, STOP_TAIL, tail_done};
 use anyhow::{Context, Result, bail};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::sync::{
-    Arc, Mutex,
+    Arc, Mutex, MutexGuard,
     atomic::{AtomicBool, Ordering},
 };
 use std::thread::JoinHandle;
@@ -22,6 +22,14 @@ pub struct Capture {
     abort: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
+impl std::fmt::Debug for Capture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Capture")
+            .field("running", &self.worker.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
 impl Capture {
     /// Called only in the disposable worker, after model and config validation.
     pub fn start(max_seconds: u64, stop: Arc<AtomicBool>, on_thread_start: fn()) -> Result<Self> {
@@ -40,12 +48,7 @@ impl Capture {
                     &stopped,
                     &aborted,
                 );
-                if let Ok(mut a) = shared.lock() {
-                    if let Err(e) = result {
-                        a.error = Some(format!("microphone: {e:#}"));
-                    }
-                    a.closed = true;
-                }
+                finish_capture(&shared, result);
             })?;
         Ok(Self {
             audio,
@@ -55,20 +58,14 @@ impl Capture {
         })
     }
     pub fn progress(&self) -> Result<(usize, bool)> {
-        let a = self
-            .audio
-            .lock()
-            .map_err(|_| anyhow::anyhow!("microphone buffer unavailable"))?;
+        let a = lock_audio(&self.audio)?;
         if let Some(e) = &a.error {
             bail!("{e}");
         }
         Ok((a.samples.len(), a.closed))
     }
     pub fn snapshot(&self, last: Option<usize>) -> Result<(usize, Vec<f32>, bool)> {
-        let a = self
-            .audio
-            .lock()
-            .map_err(|_| anyhow::anyhow!("microphone buffer unavailable"))?;
+        let a = lock_audio(&self.audio)?;
         if let Some(e) = &a.error {
             bail!("{e}");
         }
@@ -96,6 +93,44 @@ impl Capture {
         Ok(())
     }
 }
+
+fn finish_capture(audio: &Mutex<Audio>, result: Result<()>) {
+    let result_error = result.err().map(|error| format!("microphone: {error:#}"));
+    let (mut audio, poisoned) = match audio.lock() {
+        Ok(audio) => (audio, false),
+        Err(poisoned) => (poisoned.into_inner(), true),
+    };
+    if audio.error.is_none() {
+        audio.error = result_error;
+    }
+    if poisoned && audio.error.is_none() {
+        audio.error = Some("microphone buffer mutex poisoned".into());
+    }
+    audio.closed = true;
+}
+
+fn record_error(audio: &Mutex<Audio>, error: String) {
+    let mut audio = match audio.lock() {
+        Ok(audio) => audio,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if audio.error.is_none() {
+        audio.error = Some(error);
+    }
+}
+
+fn lock_audio(audio: &Mutex<Audio>) -> Result<MutexGuard<'_, Audio>> {
+    match audio.lock() {
+        Ok(audio) => Ok(audio),
+        Err(poisoned) => {
+            let audio = poisoned.into_inner();
+            if let Some(error) = &audio.error {
+                bail!("{error}");
+            }
+            bail!("microphone buffer mutex poisoned");
+        }
+    }
+}
 impl Drop for Capture {
     fn drop(&mut self) {
         self.abort.store(true, Ordering::Release);
@@ -115,6 +150,16 @@ const OPEN_HINT: &str = "could not open the microphone; allow Microphone for you
 const OPEN_HINT: &str =
     "could not open the microphone; another app may hold it or the default source is misconfigured";
 
+fn convert_samples<'a, T: Copy>(
+    scratch: &'a mut Vec<f32>,
+    samples: &[T],
+    convert: impl Fn(T) -> f32,
+) -> &'a [f32] {
+    scratch.clear();
+    scratch.extend(samples.iter().map(|&sample| convert(sample)));
+    scratch.as_slice()
+}
+
 fn run(
     audio: Arc<Mutex<Audio>>,
     max_seconds: u64,
@@ -130,53 +175,46 @@ fn run(
     let mut normalizer = Normalizer::new(config.sample_rate, config.channels as usize);
     let on_error = audio.clone();
     let input = audio.clone();
+    let mut converted: Vec<f32> = Vec::new();
     // Use CPAL's raw callback to handle all common hardware sample formats.
     let stream = device
         .build_input_stream_raw(
             config,
             format,
             move |data, _| {
-                let samples: Vec<f32> = match format {
-                    cpal::SampleFormat::F32 => data.as_slice::<f32>().unwrap_or_default().to_vec(),
-                    cpal::SampleFormat::F64 => data
-                        .as_slice::<f64>()
-                        .unwrap_or_default()
-                        .iter()
-                        .map(|v| *v as f32)
-                        .collect(),
-                    cpal::SampleFormat::I16 => data
-                        .as_slice::<i16>()
-                        .unwrap_or_default()
-                        .iter()
-                        .map(|v| *v as f32 / 32768.0)
-                        .collect(),
-                    cpal::SampleFormat::U16 => data
-                        .as_slice::<u16>()
-                        .unwrap_or_default()
-                        .iter()
-                        .map(|v| (*v as f32 - 32768.0) / 32768.0)
-                        .collect(),
-                    cpal::SampleFormat::I32 => data
-                        .as_slice::<i32>()
-                        .unwrap_or_default()
-                        .iter()
-                        .map(|v| *v as f32 / 2147483648.0)
-                        .collect(),
+                let samples: &[f32] = match format {
+                    cpal::SampleFormat::F32 => data.as_slice::<f32>().unwrap_or_default(),
+                    cpal::SampleFormat::F64 => convert_samples(
+                        &mut converted,
+                        data.as_slice::<f64>().unwrap_or_default(),
+                        |v| v as f32,
+                    ),
+                    cpal::SampleFormat::I16 => convert_samples(
+                        &mut converted,
+                        data.as_slice::<i16>().unwrap_or_default(),
+                        |v| v as f32 / 32768.0,
+                    ),
+                    cpal::SampleFormat::U16 => convert_samples(
+                        &mut converted,
+                        data.as_slice::<u16>().unwrap_or_default(),
+                        |v| (v as f32 - 32768.0) / 32768.0,
+                    ),
+                    cpal::SampleFormat::I32 => convert_samples(
+                        &mut converted,
+                        data.as_slice::<i32>().unwrap_or_default(),
+                        |v| v as f32 / 2147483648.0,
+                    ),
                     _ => {
-                        if let Ok(mut a) = input.lock() {
-                            a.error = Some("unsupported microphone sample format".into());
-                        }
+                        record_error(&input, "unsupported microphone sample format".into());
                         return;
                     }
                 };
                 if let Ok(mut a) = input.lock() {
-                    normalizer.push(&samples, &mut a.samples, limit);
+                    normalizer.push(samples, &mut a.samples, limit);
                 }
             },
             move |e| {
-                if let Ok(mut a) = on_error.lock() {
-                    a.error = Some(e.to_string());
-                }
+                record_error(&on_error, e.to_string());
             },
             Some(Duration::from_secs(5)),
         )
@@ -195,12 +233,7 @@ fn run(
         if tail_done(stop_seen, now, STOP_TAIL) {
             break;
         }
-        if audio
-            .lock()
-            .map_err(|_| anyhow::anyhow!("microphone buffer unavailable"))?
-            .error
-            .is_some()
-        {
+        if lock_audio(&audio)?.error.is_some() {
             break;
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -215,6 +248,69 @@ fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    fn capture(audio: Arc<Mutex<Audio>>) -> Capture {
+        Capture {
+            audio,
+            stop: Arc::new(AtomicBool::new(false)),
+            abort: Arc::new(AtomicBool::new(false)),
+            worker: None,
+        }
+    }
+
+    #[test]
+    fn healthy_capture_finalizes_samples_without_inventing_an_error() {
+        let audio = Arc::new(Mutex::new(Audio {
+            samples: vec![0.25, -0.5],
+            ..Audio::default()
+        }));
+        finish_capture(&audio, Ok(()));
+
+        let capture = capture(audio);
+        assert_eq!(capture.progress().expect("healthy progress"), (2, true));
+        assert_eq!(
+            capture.snapshot(None).expect("healthy snapshot"),
+            (0, vec![0.25, -0.5], true)
+        );
+    }
+
+    #[test]
+    fn poisoned_capture_preserves_the_callback_error_through_finalization() {
+        let audio = Arc::new(Mutex::new(Audio::default()));
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| {
+                let _guard = audio.lock().expect("mutex starts unpoisoned");
+                panic!("poison capture mutex");
+            }))
+            .is_err()
+        );
+
+        record_error(&audio, "device disappeared".into());
+        finish_capture(
+            &audio,
+            Err(anyhow::anyhow!("microphone buffer mutex poisoned")),
+        );
+
+        let error = match capture(audio).progress() {
+            Ok(_) => panic!("poisoned capture returns its callback error"),
+            Err(error) => error,
+        };
+        assert_eq!(error.to_string(), "device disappeared");
+    }
+
+    #[test]
+    fn sample_conversion_reuses_its_scratch_buffer() {
+        let mut scratch = Vec::new();
+        let first = convert_samples(&mut scratch, &[1_i16, -2], |v| v as f32 / 32768.0);
+        assert_eq!(first, &[1.0_f32 / 32768.0, -2.0_f32 / 32768.0][..]);
+        let capacity = scratch.capacity();
+        let pointer = scratch.as_ptr();
+        let second = convert_samples(&mut scratch, &[3_i16], |v| v as f32 / 32768.0);
+        assert_eq!(second, &[3.0_f32 / 32768.0][..]);
+        assert_eq!(scratch.capacity(), capacity);
+        assert_eq!(scratch.as_ptr(), pointer);
+    }
 
     #[test]
     fn device_failures_tell_the_user_where_to_look() {

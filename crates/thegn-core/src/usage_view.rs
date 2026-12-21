@@ -332,20 +332,26 @@ fn facts_for(a: &AccountUsage) -> String {
         }
     };
     let org = a.org.as_deref().map(collapse_whitespace).map(|org| {
-        if a.email
-            .as_deref()
-            .is_some_and(|email| org == format!("{email}'s Organization"))
-        {
+        let personal = trimmed(a.email.as_deref())
+            .is_some_and(|email| org == collapse_whitespace(&format!("{email}'s Organization")));
+        if personal {
             "personal".to_string()
         } else {
             org
         }
     });
     push("org", org.as_deref());
-    push("seat", a.seat_tier.as_deref().map(seat_label).as_deref());
+    // Trim before the lookup: a padded id would miss the table and fall
+    // through to the generic title-casing.
+    push(
+        "seat",
+        trimmed(a.seat_tier.as_deref()).map(seat_label).as_deref(),
+    );
     push(
         "tier",
-        a.rate_limit_tier.as_deref().map(tier_label).as_deref(),
+        trimmed(a.rate_limit_tier.as_deref())
+            .map(tier_label)
+            .as_deref(),
     );
     if let Some(home) = a.home.as_deref() {
         let tail = home_tail(home);
@@ -409,6 +415,11 @@ fn mapped_label(value: &str, mappings: &[(&str, &str)]) -> String {
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// The trimmed value, or `None` when absent or whitespace-only.
+fn trimmed(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|v| !v.is_empty())
 }
 
 fn collapse_whitespace(value: &str) -> String {
@@ -814,6 +825,43 @@ mod tests {
         };
         let identified = acct("b", "Claude", vec![]).with_identity(&identity);
         assert_eq!(identified.account_label, "person@example.com (personal)");
+    }
+
+    #[test]
+    fn facts_map_seat_and_tier_after_trimming() {
+        let account = AccountUsage {
+            seat_tier: Some(" team_standard ".into()),
+            rate_limit_tier: Some("\tdefault_claude_max_20x\n".into()),
+            ..acct("a", "Claude", vec![])
+        };
+        let view = build(&[account], &BTreeMap::new(), &opts(0));
+        assert_eq!(view.accounts[0].facts, "seat Standard seat · tier Max 20x");
+
+        let blank = AccountUsage {
+            seat_tier: Some("   ".into()),
+            rate_limit_tier: Some(String::new()),
+            ..acct("b", "Claude", vec![])
+        };
+        let view = build(&[blank], &BTreeMap::new(), &opts(0));
+        assert_eq!(view.accounts[0].facts, "");
+    }
+
+    #[test]
+    fn facts_detect_personal_org_despite_whitespace() {
+        let padded_email = AccountUsage {
+            email: Some("  person@example.com ".into()),
+            org: Some("person@example.com's Organization".into()),
+            ..acct("a", "Claude", vec![])
+        };
+        let doubled_inside = AccountUsage {
+            email: Some("Pat  Person".into()),
+            org: Some(" Pat  Person's   Organization ".into()),
+            ..acct("b", "Claude", vec![])
+        };
+        let view = build(&[padded_email, doubled_inside], &BTreeMap::new(), &opts(0));
+        for row in &view.accounts {
+            assert_eq!(row.facts, "org personal");
+        }
     }
 
     #[test]

@@ -4,7 +4,7 @@
 
 ### Requirement: Explicit optional dictation
 
-Voice SHALL remain opt-in and experimental. Disabled voice SHALL open no device,
+Voice SHALL remain stable and opt-in. Disabled voice SHALL open no device,
 start no worker and issue no network request. Native dependencies SHALL live in
 an optional leaf crate and SHALL be omitted from static remote bridge builds.
 
@@ -14,6 +14,11 @@ an optional leaf crate and SHALL be omitted from static remote bridge builds.
 - **THEN** allocate utterance identity before capture, display revisable partials,
   close the device on stop and replace partials with the complete-recording final
 - **AND** paste normalized final text through existing pane input without submission
+
+#### Scenario: Removed annotations preserve word boundaries
+
+- **WHEN** final transcript cleanup removes an annotation between word characters
+- **THEN** preserve a single separating space between the surrounding words
 
 #### Scenario: Cancel, stale results, focus and pane lifecycle
 
@@ -26,6 +31,7 @@ an optional leaf crate and SHALL be omitted from static remote bridge builds.
 
 Native capture and embedded inference SHALL run in a first-party worker process.
 Capture SHALL normalize to 16 kHz mono PCM in memory, bounded to 300 seconds.
+Capture SHALL preserve incomplete multichannel frames across device callbacks.
 Rolling windows SHALL overlap and at most one request SHALL be in flight, with
 pending work coalesced. Linux SHALL use CPU; macOS MAY use Metal with CPU fallback.
 Preview inference SHALL suppress non-speech and blank tokens, disable temperature
@@ -43,9 +49,13 @@ while retaining the default temperature fallback and full audio context.
 
 Setup SHALL ask language/model and show size before acquiring a missing model.
 Artifacts SHALL use immutable URLs, pinned SHA-256, bounded downloads, and atomic
-installation in the user data directory. Capture SHALL wait until acquisition
-completes. A local path SHALL be supported. CLI SHALL expose setup, status and
-model list/pull/rm.
+installation in the user data directory. An empty or relative `XDG_DATA_HOME`
+SHALL fall back to `$HOME/.local/share`. Capture SHALL wait until acquisition
+completes. A local path SHALL be supported; relative local paths SHALL be saved
+as absolute paths for the worker, and a `~/...` path SHALL be expanded against
+the home directory when resolved. Setup SHALL reject an English-only catalogue
+model when the selected language is not `en` or `english`. CLI SHALL expose
+setup, status and model list/pull/rm.
 
 #### Scenario: Corrupt or cancelled download
 
@@ -53,11 +63,19 @@ model list/pull/rm.
 - **THEN** remove its temporary artifact and preserve an existing installed model
 - **AND** allow explicit retry
 
+#### Scenario: Slow link and interrupt scope
+
+- **WHEN** a model download keeps receiving data on a slow link
+- **THEN** it is not failed by a whole-transfer deadline; only an idle
+  connection (no data within the read timeout) fails
+- **AND** Ctrl-C cancels the pull only while the download and verification run,
+  leaving later prompts interruptible as normal
+
 #### Scenario: Readiness verdict
 
 - **WHEN** a user runs voice status or doctor
 - **THEN** report whether configuration is complete, naming the first missing step
-  in order: experimental channel, enabled, native build, model or provider
+  in order: enabled, native build, model or provider
 - **AND** never open the microphone, so readiness does not prove device access
 
 ### Requirement: HTTP provider and command compatibility
@@ -65,6 +83,10 @@ model list/pull/rm.
 HTTP SHALL support configured endpoint/model/language and broker credential
 references, multipart WAV input and JSON text output. It SHALL bound deadlines,
 cancellation and response sizes, surface failures, and never silently fall back.
+When HTTP setup omits `--model`, it SHALL preserve an already configured model
+instead of replacing it with the embedded Whisper recommendation. Whenever setup
+receives `--endpoint`, it SHALL validate the URL before saving it, regardless of
+the selected provider kind.
 Setup SHALL disclose repeated audio billing for live requests and offer final-only.
 Existing argv WAV-in/text-out command adapters SHALL remain final-only and accept
 external or native capture.

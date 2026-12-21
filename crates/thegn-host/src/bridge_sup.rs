@@ -37,6 +37,39 @@ struct Inner {
     /// host worktree path → bridge_key, so the close thread (which only has the
     /// path, and runs *after* the DB row is deleted) can find what to drop.
     paths: Mutex<HashMap<String, String>>,
+    /// host worktree path → connects still spawning for it. A close that lands
+    /// while the agent is being spawned finds nothing in `conns`/`paths` yet;
+    /// it bumps the epoch here instead, so the late connect drops its client
+    /// rather than registering a bridge for a closed worktree.
+    connecting: Mutex<HashMap<String, Connecting>>,
+}
+
+struct Connecting {
+    in_flight: usize,
+    epoch: u64,
+}
+
+/// One in-flight [`BridgeSupervisor::connect`] for a host path; released on drop.
+pub(crate) struct ConnectTicket {
+    inner: Arc<Inner>,
+    host_path: String,
+    epoch: u64,
+}
+
+impl Drop for ConnectTicket {
+    fn drop(&mut self) {
+        let mut connecting = self
+            .inner
+            .connecting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = connecting.get_mut(&self.host_path) {
+            entry.in_flight = entry.in_flight.saturating_sub(1);
+            if entry.in_flight == 0 {
+                connecting.remove(&self.host_path);
+            }
+        }
+    }
 }
 
 impl BridgeSupervisor {
@@ -46,6 +79,7 @@ impl BridgeSupervisor {
                 on_event,
                 conns: Mutex::new(HashMap::new()),
                 paths: Mutex::new(HashMap::new()),
+                connecting: Mutex::new(HashMap::new()),
             }),
         }
     }
@@ -61,12 +95,21 @@ impl BridgeSupervisor {
     /// `host_path` is the local worktree path (the close thread's disconnect key).
     /// Best-effort: a spawn failure is logged and leaves the per-op git path as
     /// the fallback (no panic, never blocks — call off the event loop).
-    pub fn connect(&self, loc: &GitLoc, workdir: &str, host_path: &str, cmd: Command) {
+    pub(crate) fn connect_with_ticket(
+        &self,
+        loc: &GitLoc,
+        workdir: &str,
+        host_path: &str,
+        cmd: Command,
+        ticket: ConnectTicket,
+    ) {
         if bridge::bridge_key(loc).is_none() || self.is_connected(loc) {
             return;
         }
         match BridgeClient::spawn(cmd) {
-            Ok(client) => self.connect_client(loc, workdir, host_path, Arc::new(client)),
+            Ok(client) => {
+                self.register_client(loc, workdir, host_path, Arc::new(client), Some(&ticket));
+            }
             Err(e) => thegn_core::msg::warn(&format!("bridge connect failed: {e}")),
         }
     }
@@ -76,7 +119,7 @@ impl BridgeSupervisor {
     /// the resulting [`ExecSession`] channels. `rt` is the host runtime handle the
     /// session's driver task lives on. Best-effort: a failure leaves the per-op
     /// (CLI) git path as the fallback, same as [`connect`](Self::connect).
-    pub(crate) fn connect_native(&self, args: NativeBridgeArgs<'_>) {
+    pub(crate) fn connect_native(&self, args: NativeBridgeArgs<'_>, ticket: ConnectTicket) {
         let NativeBridgeArgs {
             loc,
             workdir,
@@ -90,13 +133,16 @@ impl BridgeSupervisor {
             return;
         }
         match open_bridge_native(&provider, &sandbox_id, bridge, &rt) {
-            Ok(client) => self.connect_client(loc, workdir, host_path, Arc::new(client)),
+            Ok(client) => {
+                self.register_client(loc, workdir, host_path, Arc::new(client), Some(&ticket));
+            }
             Err(e) => thegn_core::msg::warn(&format!("native bridge connect failed: {e}")),
         }
     }
 
-    /// The no-spawn core (also the test seam): register an already-connected
+    /// Test seam: register an already-connected
     /// client and forward its `fs.watch(workdir)` events through `on_event`.
+    #[cfg(test)]
     pub(crate) fn connect_client(
         &self,
         loc: &GitLoc,
@@ -104,22 +150,72 @@ impl BridgeSupervisor {
         host_path: &str,
         client: Arc<BridgeClient>,
     ) {
+        self.register_client(loc, workdir, host_path, client, None);
+    }
+
+    /// Mark a connect for `host_path` as in flight (see `Inner::connecting`).
+    pub(crate) fn begin_connect(&self, host_path: &str) -> ConnectTicket {
+        let mut connecting = self
+            .inner
+            .connecting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = connecting
+            .entry(host_path.to_string())
+            .or_insert(Connecting {
+                in_flight: 0,
+                epoch: 0,
+            });
+        entry.in_flight += 1;
+        ConnectTicket {
+            inner: self.inner.clone(),
+            host_path: host_path.to_string(),
+            epoch: entry.epoch,
+        }
+    }
+
+    /// Register `client` unless `ticket`'s worktree was disconnected while it
+    /// was being spawned. The check and the registration happen under the
+    /// `connecting` lock, so a concurrent [`disconnect_path`](Self::disconnect_path)
+    /// either cancels the ticket first or finds the registered bridge.
+    fn register_client(
+        &self,
+        loc: &GitLoc,
+        workdir: &str,
+        host_path: &str,
+        client: Arc<BridgeClient>,
+        ticket: Option<&ConnectTicket>,
+    ) {
         let Some(key) = bridge::bridge_key(loc) else {
             return;
         };
         {
+            let connecting = self
+                .inner
+                .connecting
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(ticket) = ticket
+                && connecting
+                    .get(&ticket.host_path)
+                    .is_none_or(|entry| entry.epoch != ticket.epoch)
+            {
+                tracing::debug!(target: "thegn::bridge", worktree = host_path, "worktree closed while its bridge connected; dropping the bridge");
+                return;
+            }
             let mut conns = self.inner.conns.lock().unwrap();
             if conns.contains_key(&key) {
                 return;
             }
             conns.insert(key.clone(), client.clone());
+            drop(conns);
+            self.inner
+                .paths
+                .lock()
+                .unwrap()
+                .insert(host_path.to_string(), key.clone());
+            bridge::register(&key, client.clone());
         }
-        self.inner
-            .paths
-            .lock()
-            .unwrap()
-            .insert(host_path.to_string(), key.clone());
-        bridge::register(&key, client.clone());
         if let Ok(rx) = client.watch(workdir) {
             let on_event = self.inner.on_event.clone();
             thegn_core::thread_name::try_spawn_named("thegn-brfswatch",
@@ -144,6 +240,16 @@ impl BridgeSupervisor {
     /// provider key) is gone. Unregisters + drops the client, which kills the
     /// agent and ends the forwarder thread (channel closes).
     pub fn disconnect_path(&self, host_path: &str) {
+        if let Some(entry) = self
+            .inner
+            .connecting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_mut(host_path)
+        {
+            // A connect still spawning for this worktree must not register.
+            entry.epoch = entry.epoch.wrapping_add(1);
+        }
         let key = self.inner.paths.lock().unwrap().remove(host_path);
         if let Some(key) = key {
             self.drop_by_key(&key);
@@ -451,9 +557,13 @@ fn is_ssh_program(program: &str) -> bool {
 }
 
 fn ssh_self_bridge(control_prefix: &[String]) -> bool {
-    let thegn_self_bridge = control_prefix.len() == 4
+    let thegn_self_bridge = (control_prefix.len() == 4
         && matches!(control_prefix[1].as_str(), "vps-ssh" | "machine0-ssh")
-        && control_prefix[3] == "--";
+        && control_prefix[3] == "--")
+        || (control_prefix.len() == 6
+            && control_prefix[1] == "vps-ssh"
+            && control_prefix[2] == "--provider-env"
+            && control_prefix[5] == "--");
     let ssh_program_prefix = control_prefix.len() >= 2 && is_ssh_program(&control_prefix[0]);
 
     thegn_self_bridge || ssh_program_prefix
@@ -485,6 +595,9 @@ pub fn bridge_command(placement: &Placement, bridge: Option<&ResidentBridge>) ->
             // ssh <ctrlmaster opts> <host> -- thegn bridge (remote has thegn).
             let mut argv = t.ssh_base(true);
             argv.push(t.host.clone());
+            // `--` ends ssh option parsing, as `SshPlacement::control_wrap` does
+            // for every other control-plane call.
+            argv.push("--".to_string());
             argv.push("thegn bridge".to_string());
             Some(argv_command(&argv))
         }
@@ -766,8 +879,11 @@ mod tests {
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
-        assert!(args.iter().any(|a| a == "user@box"));
-        assert!(args.iter().any(|a| a == "thegn bridge"));
+        assert_eq!(
+            &args[args.len() - 3..],
+            ["user@box", "--", "thegn bridge"],
+            "the remote command follows `--` after the host"
+        );
 
         // provider: control_prefix + remote thegn + bridge
         let prov = Placement::Provider(ProviderPlacement {
@@ -1039,6 +1155,23 @@ mod tests {
             assert_eq!(argv.len(), 5);
             assert_eq!(&argv[..4], prefix.as_slice());
             assert_eq!(argv.last(), Some(&thegn_core::util::sh_join(&verified)));
+
+            if kind == "vps-ssh" {
+                let scoped = vec![
+                    "/opt/thegn".to_string(),
+                    kind.to_string(),
+                    "--provider-env".to_string(),
+                    "work".to_string(),
+                    "tg-a-1".to_string(),
+                    "--".to_string(),
+                ];
+                let scoped_argv = provider_bridge_argv(&scoped, &bridge).expect("scoped ssh argv");
+                assert_eq!(scoped_argv.len(), scoped.len() + 1);
+                assert_eq!(
+                    scoped_argv.last(),
+                    Some(&thegn_core::util::sh_join(&verified))
+                );
+            }
         }
     }
 
@@ -1344,6 +1477,41 @@ mod tests {
         assert!(bridge::for_loc(&loc).is_none());
         assert!(!sup.is_connected(&loc));
         let _ = std::fs::remove_dir_all(&dir); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
+    }
+
+    #[test]
+    fn a_close_during_a_connect_never_registers_the_bridge() {
+        let sup = BridgeSupervisor::new(Arc::new(|| {}));
+        let d = std::env::temp_dir()
+            .join(format!("tg-sup-close-race-{}", std::process::id()))
+            .to_string_lossy()
+            .into_owned();
+        let loc = GitLoc::provider(vec!["sup-close-race".into(), d.clone()], d.clone());
+
+        // Location lookup has completed and the worker is paused during
+        // environment preparation, before either transport starts...
+        let ticket = sup.begin_connect(&d);
+        // ...the worktree is closed meanwhile (nothing is registered yet)...
+        sup.disconnect_path(&d);
+        // ...and only then does the spawned client come back.
+        sup.register_client(&loc, &d, &d, loopback_client(), Some(&ticket));
+        drop(ticket);
+
+        assert!(
+            !sup.is_connected(&loc),
+            "a closed worktree's late bridge was registered"
+        );
+        assert!(bridge::for_loc(&loc).is_none());
+        assert!(!sup.inner.paths.lock().unwrap().contains_key(&d));
+        assert!(sup.inner.connecting.lock().unwrap().is_empty());
+
+        // A connect that starts after the close registers normally.
+        let ticket = sup.begin_connect(&d);
+        sup.register_client(&loc, &d, &d, loopback_client(), Some(&ticket));
+        drop(ticket);
+        assert!(sup.is_connected(&loc));
+        sup.disconnect_path(&d);
+        assert!(!sup.is_connected(&loc));
     }
 
     #[test]

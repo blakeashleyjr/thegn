@@ -1,0 +1,46 @@
+# kind<TAB>arg<TAB>note (wait note is timeout milliseconds)
+# Hero shot list: open repo -> worktree tab -> split panes -> sandboxed agent -> review diff -> merge.
+# Beat 1: open a repository (thegn starts in the cloned OSS repo).
+wait	NORMAL	20000
+pause	1200	-
+snap	hero-01-open-repo	-
+# Beat 2: create a shell worktree tab with the picker's default selection.
+key	alt+s	-
+key	alt+w	-
+key	enter	-
+text	printf HERO-TAB-READY	-
+wait	HERO-TAB-READY	10000
+pause	2500	-
+snap	hero-02-worktree-tab	-
+# Beat 3: split panes.
+key	alt+p	-
+pause	900	-
+key	alt+n	-
+pause	900	-
+text	printf HERO-SPLIT-READY	-
+wait	HERO-SPLIT-READY	10000
+pause	1200	-
+snap	hero-03-split-panes	-
+# Beat 4: filter and launch the configured sandboxed demo agent.
+key	alt+s	-
+key	alt+w	-
+text	demo-agent	-
+wait	ready for review	20000
+assert-agent	-	-
+pause	1200	-
+snap	hero-04-sandboxed-agent	-
+# Beat 5: review the agent's diff.
+key	alt+/	-
+pause	2200	-
+snap	hero-05-review-diff	-
+key	escape	-
+pause	600	-
+# Beat 6: enqueue the changed worktree, then use the Integrate palette action.
+queue	-	-
+key	ctrl+space	-
+text	Integrate	-
+wait	Integrating	20000
+pause	1500	-
+assert-merge	-	-
+snap	hero-06-merge	-
+cleanup	-	-

@@ -50,13 +50,14 @@ pub struct NotifyState {
     /// startup ([`Self::set_toast_tx`]). `None` before wiring (or in headless tests),
     /// so an emit is a silent no-op rather than a panic.
     toast_tx: Mutex<Option<tokio::sync::mpsc::UnboundedSender<crate::hydrate::RefreshKind>>>,
-    /// Bounded sender to the push-to-phone publisher worker, installed with
-    /// the matching notification config only when `[notifications.push]` is
-    /// configured. `None` ⇒ push is unconfigured and every emit is a silent
-    /// no-op. Bounded so a stalled server can never grow this without limit;
-    /// overflow drops (best-effort delivery — the inbox row is the durable
-    /// record) and increments [`Self::push_dropped`].
-    push_tx: Mutex<Option<std::sync::mpsc::SyncSender<crate::push_notify::PushJob>>>,
+    /// Per-sink bounded senders to the push-to-phone publisher workers,
+    /// installed with the matching notification config only when
+    /// `[notifications.push]` is configured. `None` ⇒ push is unconfigured and
+    /// every emit is a silent no-op. Each sink has its own bounded queue so a
+    /// stalled server can never grow memory or stall another sink; overflow
+    /// drops (best-effort delivery — the inbox row is the durable record) and
+    /// increments [`Self::push_dropped`].
+    push_tx: Mutex<Option<crate::push_notify::PushRouter>>,
     /// Count of push jobs dropped because the worker's queue was full.
     push_dropped: std::sync::atomic::AtomicU64,
     /// Per-sink delivery counters shared with the loop-owned Monitor model.
@@ -153,7 +154,7 @@ impl NotifyState {
     pub(crate) fn replace_cfg_and_push(
         &self,
         cfg: NotificationsConfig,
-        tx: Option<std::sync::mpsc::SyncSender<crate::push_notify::PushJob>>,
+        tx: Option<crate::push_notify::PushRouter>,
     ) {
         self.sound_runtime.reload(cfg.sound.clone());
         {
@@ -231,10 +232,14 @@ impl NotifyState {
                 )),
             };
             match tx.try_send(job) {
-                Ok(()) => self
+                crate::push_notify::RouteOutcome::Queued => self
                     .delivery
                     .event(sink, crate::notification_delivery::DeliveryEvent::Queued),
-                Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                crate::push_notify::RouteOutcome::DeadLetter => self.delivery.event(
+                    sink,
+                    crate::notification_delivery::DeliveryEvent::DeadLetter,
+                ),
+                crate::push_notify::RouteOutcome::Full => {
                     self.delivery
                         .event(sink, crate::notification_delivery::DeliveryEvent::QueueDrop);
                     // best-effort delivery: the inbox row is the durable record. Surface
@@ -242,7 +247,7 @@ impl NotifyState {
                     let total = self.push_dropped.fetch_add(1, Ordering::Relaxed) + 1;
                     tracing::warn!(target: "thegn::push", sink = %sink, dropped_total = total, "push queue full — dropped a notification");
                 }
-                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => return,
+                crate::push_notify::RouteOutcome::Unknown => {}
             }
         }
     }
@@ -450,7 +455,7 @@ pub fn record(
     message: &str,
     worktree: &str,
 ) -> (RouteDecision, Option<i64>) {
-    record_with_facts(
+    record_with_facts_and_persistence(
         db,
         state,
         kind,
@@ -458,6 +463,49 @@ pub fn record(
         message,
         worktree,
         crate::automation_events::EventFacts::default(),
+        false,
+    )
+}
+
+/// Record a notification and emit its configured transient routes without
+/// depending on a compositor waker. Headless producers use this path; inbox
+/// clients observe the durable row through the normal notification store.
+pub(crate) fn record_headless(
+    db: &thegn_core::db::Db,
+    state: &NotifyState,
+    kind: &str,
+    source_ref: &str,
+    message: &str,
+    worktree: &str,
+) -> (RouteDecision, Option<i64>) {
+    let (decision, row) = record(db, state, kind, source_ref, message, worktree);
+    state.emit_sound(&decision);
+    if decision.toast {
+        state.emit_toast(message, decision.effective_priority);
+    }
+    state.emit_push(&decision, kind, source_ref, message, "", worktree);
+    (decision, row)
+}
+
+/// Record a notification whose retry state depends on a durable inbox row.
+/// Rules that deliberately select transient channels only still emit normally.
+pub(crate) fn record_inbox_required(
+    db: &thegn_core::db::Db,
+    state: &NotifyState,
+    kind: &str,
+    source_ref: &str,
+    message: &str,
+    worktree: &str,
+) -> (RouteDecision, Option<i64>) {
+    record_with_facts_and_persistence(
+        db,
+        state,
+        kind,
+        source_ref,
+        message,
+        worktree,
+        crate::automation_events::EventFacts::default(),
+        true,
     )
 }
 
@@ -472,7 +520,8 @@ fn suppressed_decision() -> RouteDecision {
     }
 }
 
-pub(crate) fn record_with_facts(
+#[allow(clippy::too_many_arguments)]
+fn record_with_facts_and_persistence(
     db: &thegn_core::db::Db,
     state: &NotifyState,
     kind: &str,
@@ -480,6 +529,7 @@ pub(crate) fn record_with_facts(
     message: &str,
     worktree: &str,
     facts: crate::automation_events::EventFacts,
+    require_inbox: bool,
 ) -> (RouteDecision, Option<i64>) {
     // Burst suppression for repeat failure alerts: a crash-respawning pane on
     // a flaky remote fires an identical process_failed every few seconds; one
@@ -503,11 +553,20 @@ pub(crate) fn record_with_facts(
         tracing::debug!(target: "thegn::notify", %error, "notification cache write failed");
         None
     });
-    emit_channels(state, &decision, kind, source_ref, message, worktree);
+    if !require_inbox || !decision.record || id.is_some() {
+        emit_channels(state, &decision, kind, source_ref, message, worktree);
+    }
     (decision, id)
 }
 
-pub(crate) fn record_once_with_facts(
+/// `record_with_facts` with an explicit event subscriber and the cache write's
+/// failure returned instead of logged, so `automation_events::emit` can report a failed write as a
+/// failure rather than as a routing drop. Transient channels still fire.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the notification recorder forwards the event subscriber to the canonical store seam"
+)]
+pub(crate) fn try_record_with_facts_using(
     db: &thegn_core::db::Db,
     state: &NotifyState,
     kind: &str,
@@ -515,17 +574,50 @@ pub(crate) fn record_once_with_facts(
     message: &str,
     worktree: &str,
     facts: crate::automation_events::EventFacts,
-) -> (RouteDecision, bool) {
+    submit: impl FnMut(thegn_core::automation::AutomationEvent),
+) -> (RouteDecision, anyhow::Result<Option<i64>>) {
+    // Burst suppression for repeat failure alerts: a crash-respawning pane on
+    // a flaky remote fires an identical process_failed every few seconds; one
+    // per window is signal, the rest are inbox noise.
+    if kind == "process_failed" {
+        // Identical repeats for the same worktree fold into the existing unread
+        // row ("×N", latest time) instead of adding rows, in or out of window.
+        if let Ok(Some(_)) = db.collapse_repeat_notification(kind, worktree, message) {
+            return (suppressed_decision(), Ok(None));
+        }
+        let now = chrono::Local::now().timestamp();
+        if !state.debounce.lock().unwrap().allow(worktree, kind, now) {
+            return (suppressed_decision(), Ok(None));
+        }
+    }
+    let decision = state.decide(kind, source_ref, message, worktree);
+    let id = crate::automation_events::insert_routed_using(
+        db, kind, source_ref, message, worktree, facts, &decision, false, submit,
+    );
+    emit_channels(state, &decision, kind, source_ref, message, worktree);
+    (decision, id)
+}
+
+/// Record an emit-once notification: route once, insert only if no row for
+/// the same identity exists, and fire transient channels only on insert. The
+/// cache write's failure is returned, never folded into `Ok(false)`: a failed
+/// write is not "already recorded", and callers that advance a cursor on
+/// `Ok(false)` (the inbox producer) must see it to retry.
+pub(crate) fn try_record_once_with_facts(
+    db: &thegn_core::db::Db,
+    state: &NotifyState,
+    kind: &str,
+    source_ref: &str,
+    message: &str,
+    worktree: &str,
+    facts: crate::automation_events::EventFacts,
+) -> (RouteDecision, anyhow::Result<bool>) {
     let decision = state.decide(kind, source_ref, message, worktree);
     let inserted = crate::automation_events::insert_routed(
         db, kind, source_ref, message, worktree, facts, &decision, true,
     )
-    .map(|id| id.is_some())
-    .unwrap_or_else(|error| {
-        tracing::debug!(target: "thegn::notify", %error, "emit-once notification cache write failed");
-        false
-    });
-    if inserted {
+    .map(|id| id.is_some());
+    if matches!(inserted, Ok(true)) {
         emit_channels(state, &decision, kind, source_ref, message, worktree);
     }
     (decision, inserted)
@@ -540,7 +632,7 @@ fn record_once(
     message: &str,
     worktree: &str,
 ) -> (RouteDecision, bool) {
-    record_once_with_facts(
+    let (decision, inserted) = try_record_once_with_facts(
         db,
         state,
         kind,
@@ -548,7 +640,8 @@ fn record_once(
         message,
         worktree,
         crate::automation_events::EventFacts::default(),
-    )
+    );
+    (decision, inserted.unwrap())
 }
 
 fn emit_channels(
@@ -733,6 +826,44 @@ mod tests {
         assert!(inserted);
         assert_eq!(decision.sound, None);
         assert!(!focused_state.take_bell());
+    }
+
+    /// With an explicit live route, failed writes through the production
+    /// automation emission path preserve the database error.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_write_is_an_error_not_a_dedupe_or_a_drop() {
+        let (state, _waker, _fixture) = test_state(NotificationsConfig::default());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notify.sqlite");
+        let db = thegn_core::db::Db::open_at(&path).unwrap();
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch("DROP TABLE notifications")
+            .unwrap();
+
+        let once = crate::automation_events::emit_once_with_route(
+            &db,
+            "mentioned",
+            "ghn:1",
+            "hi",
+            "/wt",
+            Default::default(),
+            Some(&state),
+        );
+        let once_error = once.expect_err("failed emit_once write must remain an error");
+        assert!(format!("{once_error:#}").contains("no such table: notifications"));
+        let emitted = crate::automation_events::emit_with_route(
+            &db,
+            "mentioned",
+            "ghn:2",
+            "hi",
+            "/wt",
+            Default::default(),
+            Some(&state),
+        );
+        let emit_error = emitted.expect_err("failed emit write must remain an error");
+        assert!(format!("{emit_error:#}").contains("no such table: notifications"));
     }
 
     #[cfg(unix)]

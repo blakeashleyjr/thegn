@@ -1,0 +1,2 @@
+- [ ] Add Linux collector recovery and bounded scope-selection behavior to the system-monitor contract.
+- [ ] Verify the thermal replacement, detector preservation, zram reopen, and scope-order regressions in the metrics crate.

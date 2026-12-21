@@ -32,59 +32,6 @@ pub(crate) struct HostModals {
 }
 
 impl HostModals {
-    pub(crate) fn from_flags(flags: [bool; 23]) -> Self {
-        let [
-            active_menu,
-            palette,
-            host_input,
-            git_input,
-            rollback,
-            wizard_ui,
-            env_wizard_ui,
-            terminal_wizard_ui,
-            workspace_picker,
-            help_overlay,
-            theme_builder,
-            monitor,
-            diff_view,
-            board,
-            pr_view,
-            bar_detail,
-            replay,
-            search,
-            search_replace,
-            onboarding,
-            which_key,
-            which_key_filter,
-            hover_popup,
-        ] = flags;
-        Self {
-            active_menu,
-            palette,
-            host_input,
-            git_input,
-            rollback,
-            wizard_ui,
-            env_wizard_ui,
-            terminal_wizard_ui,
-            workspace_picker,
-            help_overlay,
-            theme_builder,
-            monitor,
-            diff_view,
-            board,
-            pr_view,
-            bar_detail,
-            replay,
-            search,
-            search_replace,
-            onboarding,
-            which_key,
-            which_key_filter,
-            hover_popup,
-        }
-    }
-
     pub(crate) fn any(&self) -> bool {
         self.active_menu
             || self.palette
@@ -124,12 +71,11 @@ pub(crate) fn sync(
     let active_id = app_host.active_id().unwrap_or("work");
     plugins.update_app_context(active_id, modal);
     keymap.sync_app_context(mode, active_id, modal);
-    let changed = app_host.sync_plugins(
-        plugins.loading,
-        plugins.app_tabs(),
-        plugins.take_focus_request(),
-        cfg,
-    );
+    // A focus ticket's modal check happens here, after the host has applied
+    // refresh results and knows which overlays own input this turn. The
+    // request is consumed either way: a refused focus is never deferred.
+    let focus_request = plugins.take_focus_request().filter(|_| !modal);
+    let changed = app_host.sync_plugins(plugins.loading, plugins.app_tabs(), focus_request, cfg);
     let active_id = app_host.active_id().unwrap_or("work");
     plugins.update_app_context(active_id, modal);
     keymap.sync_app_context(mode, active_id, modal);
@@ -174,6 +120,107 @@ pub(crate) fn command_active(app_host: &mut crate::apps::AppHost, action: &Actio
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn every_host_overlay_marks_plugin_input_modal() {
+        let overlays = [
+            HostModals {
+                active_menu: true,
+                ..HostModals::default()
+            },
+            HostModals {
+                palette: true,
+                ..HostModals::default()
+            },
+            HostModals {
+                host_input: true,
+                ..HostModals::default()
+            },
+            HostModals {
+                git_input: true,
+                ..HostModals::default()
+            },
+            HostModals {
+                rollback: true,
+                ..HostModals::default()
+            },
+            HostModals {
+                wizard_ui: true,
+                ..HostModals::default()
+            },
+            HostModals {
+                env_wizard_ui: true,
+                ..HostModals::default()
+            },
+            HostModals {
+                terminal_wizard_ui: true,
+                ..HostModals::default()
+            },
+            HostModals {
+                workspace_picker: true,
+                ..HostModals::default()
+            },
+            HostModals {
+                help_overlay: true,
+                ..HostModals::default()
+            },
+            HostModals {
+                theme_builder: true,
+                ..HostModals::default()
+            },
+            HostModals {
+                monitor: true,
+                ..HostModals::default()
+            },
+            HostModals {
+                diff_view: true,
+                ..HostModals::default()
+            },
+            HostModals {
+                board: true,
+                ..HostModals::default()
+            },
+            HostModals {
+                pr_view: true,
+                ..HostModals::default()
+            },
+            HostModals {
+                bar_detail: true,
+                ..HostModals::default()
+            },
+            HostModals {
+                replay: true,
+                ..HostModals::default()
+            },
+            HostModals {
+                search: true,
+                ..HostModals::default()
+            },
+            HostModals {
+                search_replace: true,
+                ..HostModals::default()
+            },
+            HostModals {
+                onboarding: true,
+                ..HostModals::default()
+            },
+            HostModals {
+                which_key: true,
+                ..HostModals::default()
+            },
+            HostModals {
+                which_key_filter: true,
+                ..HostModals::default()
+            },
+            HostModals {
+                hover_popup: true,
+                ..HostModals::default()
+            },
+        ];
+
+        assert!(overlays.iter().all(HostModals::any));
+        assert!(!HostModals::default().any());
+    }
 
     // The fixture has one already-discovered resident AppTab, no outstanding
     // request, and no background-sync capability: steady sync must not arm a timer.
@@ -360,13 +407,78 @@ mod tests {
         drop(_channel_guard);
     }
 
+    // A focus ticket is checked when the plugin's update is drained, against
+    // the modal flag of the previous turn. A host overlay that opened since
+    // (e.g. a menu raised by an async result) must still deny the focus, and
+    // the refused request must not be deferred until the overlay closes.
     #[test]
-    fn sync_does_not_steal_observe_input_routing() {
-        let mut observe =
-            crate::apps::AppHost::new(vec![crate::apps::AppSlot::new("observe", "Observe")]);
-        observe.set_active(crate::apps::ActiveApp::Tile(0));
-        assert!(!observe.active_is_plugin());
-        let work = crate::apps::AppHost::new(Vec::new());
-        assert!(!work.active_is_plugin());
+    fn focus_request_is_refused_while_a_host_modal_owns_input() {
+        let _channel_guard =
+            crate::handlers::plugins::app_tests::channel_guard(thegn_core::channel::Channel::Dev);
+        let cfg = thegn_core::config::Config::default();
+        let mut plugins =
+            crate::handlers::plugins::app_tests::test_state_with_app("focus", "app", "focus/app");
+        plugins.loading = false;
+        let shared = plugins.plugins["focus"].apps["app"].clone();
+        let mut app_host = crate::apps::AppHost::from_config(&cfg);
+        let mut keymap = crate::keymap::default_keymap();
+        shared
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .focus_requested = true;
+
+        sync(
+            &mut app_host,
+            &mut plugins,
+            &mut keymap,
+            Mode::Normal,
+            true,
+            &cfg,
+        );
+        assert_eq!(
+            app_host.active_id(),
+            Some("work"),
+            "a host modal denies the plugin focus request"
+        );
+        assert!(
+            !shared
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .focus_requested,
+            "the refused request is consumed"
+        );
+        sync(
+            &mut app_host,
+            &mut plugins,
+            &mut keymap,
+            Mode::Normal,
+            false,
+            &cfg,
+        );
+        assert_eq!(
+            app_host.active_id(),
+            Some("work"),
+            "a refused focus request is never deferred"
+        );
+
+        shared
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .focus_requested = true;
+        sync(
+            &mut app_host,
+            &mut plugins,
+            &mut keymap,
+            Mode::Normal,
+            false,
+            &cfg,
+        );
+        assert_eq!(
+            app_host.active_id(),
+            Some("plugin:focus:app"),
+            "without a modal the focus request is applied"
+        );
+        drop(_channel_guard);
     }
+
 }

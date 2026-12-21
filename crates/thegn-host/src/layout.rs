@@ -440,10 +440,14 @@ pub fn compute_full_bars(
     // A full-width panel claims the whole band — the sidebar steps aside. The
     // slim rail (width ≤ RAIL_COLS) is cheap, so it survives below the
     // auto-hide width threshold that the full panel honors.
+    // Only a panel that is actually shown can claim the band: a Full width
+    // left over on a hidden (toggled-off or auto-hidden) panel must not take
+    // the sidebar down with it.
     let rail = sidebar_cols <= RAIL_COLS;
-    let show_sidebar =
-        want_sidebar && (rail || cols >= SIDEBAR_MIN_COLS) && panel_width != PanelWidth::Full;
     let show_panel = want_panel && (cols >= PANEL_MIN_COLS || panel_forced);
+    let show_sidebar = want_sidebar
+        && (rail || cols >= SIDEBAR_MIN_COLS)
+        && !(show_panel && panel_width == PanelWidth::Full);
 
     // The top/bottom bars are normally always up (1 row each). Pane fullscreen
     // can drop either — a 0-row bar collapses cleanly and the band below
@@ -509,14 +513,15 @@ pub fn compute_full_bars(
 
     // Clamp the surface widths so the center keeps ≥ 1 column after the
     // 1-col separators between sidebar|center and center|panel are reserved.
-    // No upper cap here: the fine-nudge path (`<` / `>`) is already clamped to
-    // SIDEBAR_MAX_WIDTH before it is stored, and the Wide expand intentionally
-    // asks for ~half the window. The `used()` shrink loop below trades width
-    // back so the center keeps its mandatory column.
+    // Bound restored or otherwise stale widths to the available terminal
+    // columns before the shrink loop. Fine nudges and drags are clamped too,
+    // but persisted values can come from older builds or manual edits.
     let mut left = if show_sidebar {
         // The full panel floors at SIDEBAR_MIN_WIDTH; the rail keeps its slim
         // RAIL_COLS (the user-facing nudge min is enforced before storage).
-        sidebar_cols.max(if rail { RAIL_COLS } else { SIDEBAR_MIN_WIDTH })
+        sidebar_cols
+            .max(if rail { RAIL_COLS } else { SIDEBAR_MIN_WIDTH })
+            .min(cols)
     } else {
         0
     };
@@ -536,10 +541,14 @@ pub fn compute_full_bars(
     } else {
         0
     };
-    let used = |l: usize, r: usize| {
-        l + r + usize::from(l > 0) + usize::from(r > 0) + 1 // + min center
+    let over_budget = |l: usize, r: usize| {
+        l.checked_add(r)
+            .and_then(|used| used.checked_add(usize::from(l > 0)))
+            .and_then(|used| used.checked_add(usize::from(r > 0)))
+            .and_then(|used| used.checked_add(1)) // + min center
+            .is_none_or(|used| used > cols)
     };
-    while used(left, right) > cols && (left > 0 || right > 0) {
+    while over_budget(left, right) && (left > 0 || right > 0) {
         if right >= left && right > 0 {
             right = right.saturating_sub(1);
         } else if left > 0 {
@@ -746,6 +755,9 @@ mod tests {
 
     #[test]
     fn sidebar_max_width_tracks_the_window_and_falls_back() {
+        let _env = crate::testenv::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let _g = SidebarCfgGuard::take();
         // Before the loop publishes a width, the fixed cap stands.
         set_window_cols(0);
@@ -764,6 +776,9 @@ mod tests {
 
     #[test]
     fn sidebar_width_cfg_clamps_and_defaults() {
+        let _env = crate::testenv::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let _g = SidebarCfgGuard::take();
         // Unset restores the built-ins.
         set_sidebar_width_cfg(None, None);
@@ -784,6 +799,9 @@ mod tests {
 
     #[test]
     fn configured_sidebar_width_reaches_the_layout() {
+        let _env = crate::testenv::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let _g = SidebarCfgGuard::take();
         set_sidebar_width_cfg(Some(40), None);
         // `compute_with_width` takes the resolved width, so feed it what the
@@ -891,6 +909,35 @@ mod tests {
         );
         assert!(tiny.panel.unwrap().cols >= PANEL_COLS);
         assert!(tiny.center.cols >= 1);
+    }
+
+    #[test]
+    fn hidden_full_width_panel_does_not_hide_the_sidebar() {
+        let full = |cols, want_panel| {
+            compute_full(
+                cols,
+                40,
+                true,
+                want_panel,
+                false,
+                PanelWidth::Full,
+                SIDEBAR_COLS,
+                false,
+                0.0,
+                0,
+                false,
+            )
+        };
+        // Panel toggled off while its accordion width is still Full.
+        let off = full(160, false);
+        assert!(off.panel.is_none());
+        assert_eq!(off.sidebar.map(|r| r.cols), Some(SIDEBAR_COLS));
+        // Panel auto-hidden by the width threshold (90 < PANEL_MIN_COLS).
+        let narrow = full(90, true);
+        assert!(narrow.panel.is_none());
+        assert_eq!(narrow.sidebar.map(|r| r.cols), Some(SIDEBAR_COLS));
+        // A shown Full panel still claims the band.
+        assert!(full(160, true).sidebar.is_none());
     }
 
     #[test]

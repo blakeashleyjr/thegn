@@ -150,13 +150,19 @@ shared resource ceiling; and `host-trust` means host execution on user trust.
 
 When `[[pipeline.stages]]` are configured, the text sandbox report ends with
 a `worker` row for the current worktree (or says there is nothing to probe
-outside a Git worktree). `ready` means the resolved sandbox lets stage workers
-write the worktree and Git metadata and reach the current `thegn` binary.
+outside a Git worktree). `ready` means static readiness classification finds
+that the resolved sandbox lets stage workers write the worktree and Git
+metadata and reach the current `thegn` binary; it is not a dynamic containment
+probe.
 `NOT READY` names the first failed prerequisite, such as a missing backend,
 unwritable mount or replaced binary. `NOT PROVEN` means the platform or
-backend is unsupported by this check; it is not a pass. The row is absent
-from `--json` and describes the current worktree's sandbox composition, not
-a live agent run. The check supports bwrap, podman and docker.
+backend is unsupported by this check; it is not a pass. `doctor --json` also
+includes the row as `stage_worker`, with `state`, `ready`, `proven`, `backend`,
+`provider_home` and `unsafe_full_access` fields. A statically classified
+`Ready` state currently reports `ready=true` and `proven=true`; dynamic
+containment evidence is not collected. The report describes the current
+worktree's sandbox composition, not a live agent run. The check supports
+bwrap, podman and docker.
 A stage whose agent relocates its credential home (for example `CODEX_HOME`) is also checked: a missing home directory reports
 `provider-home-unavailable`.
 
@@ -278,20 +284,34 @@ repository's git directory: `read-only`, `commit-only` (the default: the
 object store, the worktree's own metadata and the lane branch's ref directory
 such as `refs/heads/tg/`, with `main`, tags, hooks and config kept
 read-only), `push-lane` or `full`. `push_refs` and `deny_refs` take ref globs
-with a trailing `/*` (one level) or `/**` (any depth), and the merge target
-and default branches are always denied. Only `refs/heads/` branches are
-accepted back from a sandbox. Set it globally or per `[env.<name>.sandbox.git]`; a
+with a trailing `/*` (one level) or `/**` (any depth); the rest of a glob
+must be a valid git ref prefix (no spaces, `~^:?[\`, `@{`, or `.`-leading or
+`.lock` components). A ref pattern without a wildcard also cannot end in `.`;
+a wildcard may follow a component ending in `.`, as in
+`refs/heads/release./*`. Otherwise `config validate` reports the glob. The merge target
+and default branch are always denied, and a matching `deny_refs` entry is denied.
+When the repository sets `core.ignorecase` (case-insensitive filesystems such as
+default macOS APFS), those comparisons ignore ASCII case, since `MAIN` and
+`main` are then the same ref file. `push_refs` keeps its exact matching rules. Only
+`refs/heads/` branches are accepted back from a sandbox. Set it globally or per `[env.<name>.sandbox.git]`; a
 repository's `.thegn.toml` cannot set it. `mode = "full"` still lets a sandbox
 move refs.
 
 In every mode, in the `mode = "full"` fallback (main checkout, top-level or
 detached branch) and for remote placements, the git control files are read-only
 inside the sandbox on bwrap, OCI and systemd: `hooks/`, `config`, `info/`, the
-worktree's `.git` file, and its `commondir`, `gitdir` and `config.worktree`. On
-systemd a repository outside `$HOME` gets a read-only git directory with only the
-write policy's carve-outs writable. For profile `standard` and above, a local
+worktree's `.git` file, and its `commondir`, `gitdir` and `config.worktree`.
+Where the shared git directory is otherwise writable (the `full` fallback and
+remote placements), other worktrees' admin dirs (`worktrees/`) and submodule git
+dirs (`modules/`) are read-only too, with only the current worktree's admin dir
+writable. This protects the shared `<common>/worktrees` and `<common>/modules`
+trees; the current linked worktree's own `<admin>/modules/` remains writable.
+On systemd a repository outside `$HOME` gets a read-only git directory with
+only the write policy's carve-outs writable. For profile `standard` and above, a local
 worktree's existing `.claude/`, `.mcp.json`, `.envrc` and `.vscode/tasks.json`
-are read-only too, because the host later runs them. `standard` is an accident
+are read-only too, because the host later runs them. The `tasks.json` pin is
+included only when `.vscode` is a real directory; it is omitted when `.vscode`
+is a symlink, even if the target contains `tasks.json`. `standard` is an accident
 guard, not a boundary against a hostile agent: files the sandbox creates fresh
 are not pinned, and Landlock-only cannot pin.
 

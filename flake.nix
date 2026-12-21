@@ -11,6 +11,18 @@
     # independent of the user's system and of the main `nixpkgs`. Bump it
     # deliberately with `nix flake update nixpkgs-yazi`.
     nixpkgs-yazi.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
+    # The nixpkgs the native GUI (`.#thegn-gui`, nix/thegn-gui.nix) is built from,
+    # pinned to the revision of the desktop's NixOS system (ws-3:
+    # 26.11.20261106.4fe25e1) and NOT to the `nixpkgs` above. wgpu loads the GPU
+    # driver from /run/opengl-driver INTO the GUI process, so that driver
+    # (built against the system's glibc) must be loadable by the GUI's glibc;
+    # a GUI on this flake's older `nixpkgs` (glibc 2.42) dies loading a system
+    # Mesa built against 2.44 ("GLIBC_2.44 not found"). Also means the GUI's
+    # wayland/libxkbcommon/vulkan-loader closure is already in his store.
+    # Move it with the system: `nix flake update nixpkgs-gui --override-input
+    # nixpkgs-gui github:NixOS/nixpkgs/<system rev>`. Independent of every
+    # other input, so it never rebuilds the TUI.
+    nixpkgs-gui.url = "github:NixOS/nixpkgs/4fe25e12eb9f4c744966dd3de5a05246cf098601";
     # Splits dependency compilation into its own derivation, so a change to our
     # own crates reuses the ~600 already-compiled dependencies instead of
     # rebuilding them. With plain `buildRustPackage` everything lives in one
@@ -49,6 +61,7 @@
     flake-utils,
     rust-overlay,
     nixpkgs-yazi,
+    nixpkgs-gui,
     crane,
     muse,
     git-hooks,
@@ -70,6 +83,46 @@
         overlays = [(import rust-overlay)];
         config.allowUnfreePredicate = pkg: builtins.elem (pkgs.lib.getName pkg) ["claude-code"];
       };
+      # Android SDK/NDK (Google's unfree licence), enabled only in the mobile
+      # shell. Names match androidenv's derivations in the locked nixpkgs.
+      androidNdkVersion = "28.2.13676358";
+      androidPlatformVersion = "36";
+      androidBuildToolsVersion = "36.0.0";
+      androidUnfreeNames = [
+        "androidsdk"
+        "android-sdk-platform-tools"
+        "android-sdk-tools"
+        "android-sdk-build-tools"
+        "android-sdk-platforms"
+        "android-sdk-ndk"
+        "cmdline-tools"
+        "platform-tools"
+        "build-tools"
+        "platforms"
+        "ndk"
+        "tools"
+        "cmake"
+      ];
+      androidSupported = system == "x86_64-linux" || system == "aarch64-darwin";
+      androidPkgs = import nixpkgs {
+        inherit system;
+        overlays = [(import rust-overlay)];
+        config.android_sdk.accept_license = true;
+        config.allowUnfreePredicate = pkg: builtins.elem (pkgs.lib.getName pkg) androidUnfreeNames;
+      };
+      androidComposition = androidPkgs.androidenv.composeAndroidPackages {
+        platformVersions = [androidPlatformVersion];
+        buildToolsVersions = [androidBuildToolsVersion];
+        cmdLineToolsVersion = "19.0";
+        includeNDK = true;
+        ndkVersions = [androidNdkVersion];
+        includeEmulator = false;
+        includeSystemImages = false;
+        includeSources = false;
+      };
+      androidSdk = androidComposition.androidsdk;
+      androidSdkRoot = "${androidSdk}/libexec/android-sdk";
+      androidAapt2 = "${androidSdkRoot}/build-tools/${androidBuildToolsVersion}/aapt2";
       # Formatter binaries that treefmt.toml references. Bundled together so the
       # `formatter` wrapper, `checks.formatting` AND the treefmt git hook
       # (`preCommit` below) all use identical versions. This list is the single
@@ -160,8 +213,7 @@
 
       # The dev release channel (`nix build .#dev`): same source, built with the
       # host `dev` Cargo feature so experimental subsystems (remotes, AI/proxy,
-      # observe, placement, non-GitHub trackers) are enabled instead of clamped
-      # off. Installs as `thegn-dev`/`tg-dev`, so it coexists with a stable
+      # placement, non-GitHub trackers) are enabled instead of clamped off. Installs as `thegn-dev`/`tg-dev`, so it coexists with a stable
       # install. `THEGN_CHANNEL=stable` still forces either binary to stable.
       # On x86_64-linux the wrapper points THEGN_BRIDGE_BINARY at the musl
       # bridge (`thegnMusl`), the provider bridge this channel enables;
@@ -176,6 +228,21 @@
           if system == "x86_64-linux"
           then thegnMusl
           else null;
+      };
+
+      # The native GPU client (gui/, see nix/thegn-gui.nix). Its own nixpkgs
+      # (`nixpkgs-gui`, see the input) and its own source filter
+      # (nix/gui-source.nix), so a GUI edit never rebuilds `thegn` and a TUI-only
+      # edit never rebuilds the GUI. Deliberately NOT in `checks` or any devShell.
+      guiPkgs = import nixpkgs-gui {
+        inherit system;
+        overlays = [(import rust-overlay)];
+      };
+      guiCraneLib = (crane.mkLib guiPkgs).overrideToolchain guiPkgs.rust-bin.stable.latest.minimal;
+      thegnGui = guiPkgs.callPackage ./nix/thegn-gui.nix {
+        craneLib = guiCraneLib;
+        src = import ./nix/gui-source.nix {inherit (pkgs) lib;} ./.;
+        version = (builtins.fromTOML (builtins.readFile ./gui/Cargo.toml)).workspace.package.version;
       };
 
       # The OpenSpec CLI thegn uses for spec-driven development of itself.
@@ -197,9 +264,12 @@
         # this Linux box without a cross C toolchain (check never links). The
         # `windows` crate cross-checks fine on -gnu — no -msvc target needed.
         # This is the cross-platform regression gate.
+        # wasm32 is for `just check-wasm`: the crates shared with the graphical
+        # client (thegn-proto, …) must typecheck for a browser.
         targets = [
           "aarch64-apple-darwin"
           "x86_64-pc-windows-gnu"
+          "wasm32-unknown-unknown"
         ];
       };
       # Trimmed Linux-only toolchain for the `sprite-full` devShell. Same stable
@@ -226,6 +296,14 @@
         ++ pkgs.lib.optionals pkgs.stdenv.isLinux [pkgs.alsa-lib];
       spriteRustToolchain = pkgs.rust-bin.stable.latest.minimal.override {
         extensions = ["clippy" "rustfmt" "llvm-tools-preview"];
+      };
+      # Android targets for the dedicated mobile devShell. Keep this separate
+      # so the Android rust-std sets do not enlarge the default or CI shells.
+      mobileRustToolchain = pkgs.rust-bin.stable.latest.minimal.override {
+        targets = [
+          "aarch64-linux-android"
+          "x86_64-linux-android"
+        ];
       };
       # The muse e2e harness, built from the pinned source with the same stable
       # toolchain. Pure-Rust (no system libs / git deps), so a vendored
@@ -271,6 +349,14 @@
         # musl cannot link ALSA/whisper.cpp: build without the default voice feature.
         cargoBuildFlags = ["-p" "thegn-host" "--bin" "thegn" "--no-default-features" "--target" muslTarget];
         CARGO_BUILD_RUSTFLAGS = "-C target-feature=+crt-static";
+        # Nix's pkg-config setup can request system SQLite even though the
+        # workspace enables rusqlite's bundled feature. Force libsqlite3-sys
+        # to compile its bundled copy for both host and musl build scripts.
+        # cargoUseSystemLibs resets this in preConfigureHooks, so set it again
+        # in preBuild, which the Cargo hook runs immediately before Cargo.
+        preBuild = ''
+          export LIBSQLITE3_SYS_USE_PKG_CONFIG=0
+        '';
         CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER = muslCc;
         CC_x86_64_unknown_linux_musl = muslCc;
         nativeBuildInputs = [muslCross.stdenv.cc];
@@ -284,6 +370,13 @@
           runHook postInstall
         '';
         meta.license = with pkgs.lib.licenses; [mit asl20];
+      };
+
+      # Host-neutral Linux server image. The server image is x86_64 because its
+      # bundled static worker (`thegn-musl`) targets x86_64 Linux.
+      thegnServerImage = import ./nix/thegn-server-image.nix {
+        inherit pkgs thegn thegnMusl;
+        version = cargoVersion;
       };
 
       # `nix build .#default` / `nix profile install .#default` ships the host
@@ -347,10 +440,10 @@
       '';
 
       # ── git hooks ────────────────────────────────────────────────────────────
-      # The tiered local gate. Generates the gitignored `.pre-commit-config.yaml`
-      # store symlink and installs the prek stubs into the effective hooks dir;
-      # `preCommit.shellHook` (wired into devShells.default below) does both on
-      # shell entry. Ported from devenv.nix — same upstream module, one nixpkgs.
+      # The tiered local gate. Generates the pre-commit config in the Nix store
+      # and provides the prek stubs. Hook installation is explicit:
+      # `install.enable = false` prevents shell entry from mutating `.git/hooks`.
+      # Ported from devenv.nix — same upstream module, one nixpkgs.
       #
       # NOT exposed in `checks`: git-hooks.nix's `run` derivation copies the whole
       # source tree, which is exactly the rebuild-on-any-file-change cost
@@ -359,9 +452,13 @@
       # `just ci` gates via `nix-build` (= `nix build .#thegn-nobridge`).
       preCommit = git-hooks.lib.${system}.run {
         src = ./.;
+        # Keep the generated config and hook tools, but never let shell entry
+        # rewrite the repository's shared .git/hooks directory. Install the
+        # generated hooks explicitly with `prek install` after reviewing them.
+        install.enable = false;
         # prek, not the Python `pre-commit` (which is the module's default and
         # what upstream now recommends migrating off). devenv selected prek, the
-        # installed stubs in .git/hooks are prek's, and PREK_ALLOW_NO_CONFIG in
+        # generated hook config uses prek, and PREK_ALLOW_NO_CONFIG in
         # `hookExtras` / crates/thegn-core/src/sandbox.rs only means anything to
         # prek — so this keeps the hooks byte-comparable across the migration.
         package = pkgs.prek;
@@ -384,6 +481,15 @@
         default_stages = ["pre-commit" "pre-merge-commit"];
 
         hooks = {
+          "00-pre-push-notice" = {
+            enable = true;
+            name = "pre-push notice (local checks)";
+            entry = "echo 'thegn pre-push: running local workspace clippy, full tests, and smoke checks; this may take several minutes'";
+            language = "system";
+            pass_filenames = false;
+            stages = ["pre-push"];
+          };
+
           # formatting — delegate ALL formatters to treefmt via treefmt.toml, the
           # single formatter config shared with `nix fmt` (the flake formatter).
           # `fmtPackages` is that shared list, so the hook and `nix fmt` cannot
@@ -458,7 +564,7 @@
           cargo-test = {
             enable = true;
             name = "cargo test";
-            entry = "env -u GIT_DIR -u GIT_INDEX_FILE -u GIT_WORK_TREE -u GIT_COMMON_DIR -u GIT_NAMESPACE -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u THEGN_SANDBOX -u THEGN_CONFIG_DIR -u THEGN_DIR -u THEGN_CHANNEL -u THEGN_CONTROL_SOCKET -u THEGN_SESSION_ID -u THEGN_BIN -u THEGN_WORKTREE -u THEGN_NO_MIGRATE just test";
+            entry = "scripts/pre-push-test-gate.sh env -u GIT_DIR -u GIT_INDEX_FILE -u GIT_WORK_TREE -u GIT_COMMON_DIR -u GIT_NAMESPACE -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u THEGN_SANDBOX -u THEGN_CONFIG_DIR -u THEGN_DIR -u THEGN_CHANNEL -u THEGN_CONTROL_SOCKET -u THEGN_SESSION_ID -u THEGN_BIN -u THEGN_WORKTREE -u THEGN_NO_MIGRATE just test";
             language = "system";
             pass_filenames = false;
             stages = ["pre-push"];
@@ -521,6 +627,7 @@
       # CARGO_BUILD_JOBS headroom, pinned yazi, OpenSpec seeding). Used by BOTH the
       # full `default` shell and the trimmed `sprite-full` shell so they never drift.
       devShellHook = ''
+        export THEGN_PRE_COMMIT_CONFIG="${preCommit.config.configFile}"
         # NOTE: this puts the DEBUG build on PATH, while `just live` runs a
         # release build of the dev instance. The two age independently and both print the same
         # `thegn --version` (the crate version rarely moves), so "I rebuilt it"
@@ -669,12 +776,24 @@
           # Static musl bridge binary (`nix build .#thegn-musl`) — pushed into
           # provider microVMs as the resident agent (8-B.3).
           thegn-musl = thegnMusl;
+          # The native GPU client (`nix build .#thegn-gui`, `nix run .#thegn-gui
+          # -- --demo`). Linux only: nix/thegn-gui.nix wires the dlopened
+          # Wayland/X11/Vulkan libraries and the NixOS driver path.
+          thegn-gui = thegnGui;
           # The multi-arch base sandbox image (per-arch; `just image-build` loads
           # it locally, CI pushes both arches + a manifest list).
           sandbox-image = import ./nix/sandbox-image.nix {pkgs = imagePkgs;};
           # Fly.io boot image: sshd entrypoint + baked toolchain, so a Fly machine
           # boots straight into a reachable shell (`template = "image:<ref>"`).
           fly-sandbox-image = import ./nix/fly-sandbox-image.nix {inherit pkgs rustToolchain;};
+        }
+        // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
+          thegn-server-image = thegnServerImage;
+        }
+        // pkgs.lib.optionalAttrs (system == "aarch64-darwin") {
+          # The derivation is a Linux OCI archive, built by a configured remote
+          # x86_64-linux builder and loaded by native Podman on macOS.
+          thegn-server-image = self.packages.x86_64-linux.thegn-server-image;
         }
         # Wine for `just test-windows-wine` (test/wine-runner.sh), which RUNS the
         # x86_64-pc-windows-gnu test binaries rather than only typechecking them.
@@ -701,13 +820,21 @@
       # stable binary explicitly — README and docs/help document this command as
       # the zero-install try, and `test/nix_metadata_test.py` pins the path so a
       # rename cannot silently document a program that does not exist.
-      apps = {
-        default = {
-          type = "app";
-          # The stable host: same wrapper `nix profile install` would put on PATH.
-          program = "${defaultPkg}/bin/thegn";
+      apps =
+        {
+          default = {
+            type = "app";
+            # The stable host: same wrapper `nix profile install` would put on PATH.
+            program = "${defaultPkg}/bin/thegn";
+          };
+        }
+        # The native GPU client (the `gui/` workspace), Linux only.
+        // pkgs.lib.optionalAttrs pkgs.stdenv.isLinux {
+          thegn-gui = {
+            type = "app";
+            program = "${thegnGui}/bin/thegn-gui";
+          };
         };
-      };
 
       # `nix fmt` formats every tracked file via treefmt.toml.
       formatter = treefmtWrapper;
@@ -862,12 +989,11 @@
         '';
       };
 
-      # Lean shell for CI jobs that only build + test (today: the macOS gate).
+      # Lean shell for the macOS build/test and release flood gates.
       # The full devShell pulls openspec, whose `pnpm install` was OOM-killed on
       # the 7 GB macOS runner — that failure is the whole reason the macOS job
       # was disabled, and it was building a tool the job never invokes. This
-      # carries only what `just build` and `just test` actually use, so the job
-      # both passes and gets cheaper. Keep it in sync with those two recipes.
+      # includes the tools used by the build, test, and release flood recipes.
       devShells.ci = pkgs.mkShell {
         LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
         packages =
@@ -878,17 +1004,44 @@
             pkgs.cargo-nextest
             # `just test-packaging` runs the pure release-policy Python suite.
             (pkgs.python3.withPackages (ps: [ps.pyyaml]))
+            # The iroh-relay `check.sh` selftest in that suite drives curl.
+            pkgs.curl
+            # The perf harness uses associative arrays and a portable timeout.
+            pkgs.bashInteractive
+            pkgs.coreutils
             # Native SQLite/ring build scripts and optional Linux ALSA probing.
             pkgs.pkg-config
           ]
           ++ voiceNativeInputs;
       };
 
+      # Dedicated Android/mobile build shell. androidenv supplies the pinned
+      # SDK/NDK and accepts Google's licence here; aarch64-linux is excluded
+      # because Google does not provide an NDK host build for that platform.
+      devShells.mobile = pkgs.mkShell (
+        {
+          name = "thegn-mobile";
+          packages =
+            [mobileRustToolchain pkgs.cargo-ndk pkgs.jdk21_headless pkgs.just]
+            ++ pkgs.lib.optionals androidSupported [androidSdk];
+        }
+        // pkgs.lib.optionalAttrs androidSupported {
+          ANDROID_HOME = androidSdkRoot;
+          ANDROID_SDK_ROOT = androidSdkRoot;
+          ANDROID_NDK_ROOT = "${androidSdkRoot}/ndk/${androidNdkVersion}";
+          ANDROID_NDK_HOME = "${androidSdkRoot}/ndk/${androidNdkVersion}";
+        }
+        // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
+          # Maven's aapt2 is dynamically linked and cannot run on NixOS.
+          GRADLE_OPTS = "-Dorg.gradle.project.android.aapt2FromMavenOverride=${androidAapt2}";
+        }
+      );
+
       devShells.default = pkgs.mkShell {
         LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
         packages = with pkgs;
           [
-            # rust toolchain (clippy/rustfmt/rust-analyzer + wasm32-wasip1 target)
+            # rust toolchain (clippy/rustfmt/rust-analyzer + darwin/windows/wasm32 check targets)
             rustToolchain
             # `cargo-1.96`: the pinned MSRV toolchain behind `just check-msrv`
             msrvCargo
@@ -952,14 +1105,13 @@
           ++ pkgs.lib.optionals pkgs.stdenv.isLinux [pkgs.bubblewrap]
           # Exact idle child-process counting for the Linux soak harness.
           ++ pkgs.lib.optionals pkgs.stdenv.isLinux [pkgs.strace]
-          # prek + the hook binaries (see `preCommit` above). ONLY the default
-          # shell installs git hooks — sandbox/sprite panes run inside a
-          # read-only /nix with PREK_ALLOW_NO_CONFIG already injected, and must
-          # never reach out to install hooks in the host's shared hooks dir.
+          # prek + the hook binaries (see `preCommit` above). The shell provides
+          # hook setup tools; sandbox/sprite panes run inside a read-only /nix
+          # with PREK_ALLOW_NO_CONFIG already injected.
           ++ preCommit.enabledPackages;
         # hookExtras runs AFTER preCommit.shellHook so its read-only legacy
-        # diagnostic sees the final generated-hook configuration. It does not
-        # install a checkout hook or inspect custom/shared hooksPath targets.
+        # diagnostic sees the final generated-hook configuration. The upstream
+        # installer is disabled above; shell entry never writes `.git/hooks`.
         shellHook = devShellHook + mingwCrossEnv + preCommit.shellHook + hookExtras;
       };
 

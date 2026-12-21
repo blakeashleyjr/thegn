@@ -129,10 +129,20 @@ impl EditorTarget {
 
     /// Compatibility for callers that have not yet supplied a worktree. This
     /// is intentionally private: only [`OpenRequest`] can bypass target policy.
+    ///
+    /// Legacy paths skip worktree validation and reach programs as a bare
+    /// argument, so a relative path that starts with `-` (`-c:!cmd`,
+    /// `--cmd=...`) is anchored with `./`: quoting stops shell injection but
+    /// not option injection into vim, nano or code.
     fn legacy(req: &OpenRequest<'_>) -> Self {
+        let file = if req.path.starts_with('-') {
+            PathBuf::from(format!("./{}", req.path))
+        } else {
+            PathBuf::from(req.path)
+        };
         Self {
             worktree: PathBuf::new(),
-            file: Some(PathBuf::from(req.path)),
+            file: Some(file),
             line: req.line,
             col: req.col,
         }
@@ -402,13 +412,18 @@ fn custom_program_launch(
     let prog_word = program.split_whitespace().next().unwrap_or(program);
     let prof = program_profile(prog_word);
     let target_path = target.path();
-    let path = target_path.to_string_lossy();
-    let quoted = util::sh_quote(&path);
+    let target_path = if target_path.is_relative() && target_path.to_string_lossy().starts_with('-')
+    {
+        Path::new(".").join(&target_path)
+    } else {
+        target_path
+    };
+    let quoted = shell_path(&target_path, "");
     let located = |sep: &str| match (target.line, target.col) {
         (Some(line), Some(col)) if prof.column => {
-            util::sh_quote(&format!("{path}{sep}{line}{sep}{col}"))
+            shell_path(&target_path, &format!("{sep}{line}{sep}{col}"))
         }
-        (Some(line), _) => util::sh_quote(&format!("{path}{sep}{line}")),
+        (Some(line), _) => shell_path(&target_path, &format!("{sep}{line}")),
         _ => quoted.clone(),
     };
     let command = match (prof.jump, target.line) {
@@ -424,6 +439,32 @@ fn custom_program_launch(
         Placement::Pane
     };
     EditorLaunch::shell(id, command, target, forced_placement(open_in, inferred))
+}
+
+/// Quote a path for the legacy shell editor ladder without losing Unix path
+/// bytes. `printf` octal escapes are POSIX and the format contains no input
+/// supplied by the user.
+fn shell_path(path: &Path, suffix: &str) -> String {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let mut bytes = path.as_os_str().as_bytes().to_vec();
+        bytes.extend_from_slice(suffix.as_bytes());
+        if let Ok(text) = std::str::from_utf8(&bytes) {
+            return util::sh_quote(text);
+        }
+        let format = bytes
+            .iter()
+            .map(|byte| format!("\\{byte:03o}"))
+            .collect::<String>();
+        format!("$(p=$(printf '{format}X'); printf '%s' \"${{p%X}}\")")
+    }
+    #[cfg(not(unix))]
+    {
+        let mut text = path.to_string_lossy().into_owned();
+        text.push_str(suffix);
+        util::sh_quote(&text)
+    }
 }
 
 fn forced_placement(open_in: EditorOpenIn, inferred: Placement) -> Placement {
@@ -471,18 +512,13 @@ impl Editor for TemplateEditor {
 impl TemplateEditor {
     fn plan(&self, target: &EditorTarget) -> EditorLaunch {
         let target_path = target.path();
-        let path = target_path.to_string_lossy();
-        let command = self
-            .template
-            .replace("{path}", &util::sh_quote(&path))
-            .replace(
-                "{line}",
-                &target.line.map(|line| line.to_string()).unwrap_or_default(),
-            )
-            .replace(
-                "{col}",
-                &target.col.map(|col| col.to_string()).unwrap_or_default(),
-            );
+        let path = shell_path(&target_path, "");
+        let line = target.line.map(|line| line.to_string()).unwrap_or_default();
+        let col = target.col.map(|col| col.to_string()).unwrap_or_default();
+        let command = render_template(
+            &self.template,
+            &[("{path}", &path), ("{line}", &line), ("{col}", &col)],
+        );
         EditorLaunch::shell("template", command, target, self.placement())
     }
 
@@ -496,6 +532,28 @@ impl TemplateEditor {
             },
         )
     }
+}
+
+/// Substitute every placeholder in one left-to-right pass, so a substituted
+/// value (a path holding a literal `{line}`) is never re-expanded.
+fn render_template(template: &str, values: &[(&str, &str)]) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    'scan: while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let tail = &rest[open..];
+        for (placeholder, value) in values {
+            if let Some(after) = tail.strip_prefix(placeholder) {
+                out.push_str(value);
+                rest = after;
+                continue 'scan;
+            }
+        }
+        out.push('{');
+        rest = &tail[1..];
+    }
+    out.push_str(rest);
+    out
 }
 
 pub struct ProgramEditor {
@@ -706,6 +764,69 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn custom_editor_launch_preserves_non_utf8_target_bytes() {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        let target = EditorTarget::file(
+            "/work/tree",
+            PathBuf::from(std::ffi::OsString::from_vec(b"caf\xe9.txt".to_vec())),
+            Some(7),
+            None,
+        )
+        .unwrap();
+        let launch = custom_program_launch("code", "code", &target, EditorOpenIn::Auto);
+        assert!(launch.command.contains("\\351"), "{}", launch.command);
+        // The `:7` line suffix is octal-encoded with the path bytes.
+        assert!(launch.command.contains("\\072\\067"), "{}", launch.command);
+        assert!(!launch.command.contains('�'), "{}", launch.command);
+        assert_eq!(
+            target.path().as_os_str().as_bytes(),
+            b"/work/tree/caf\xe9.txt"
+        );
+    }
+
+    #[test]
+    fn legacy_dash_leading_path_is_not_read_as_an_option() {
+        let dashed = |path| OpenRequest {
+            path,
+            line: Some(3),
+            col: None,
+        };
+        assert_eq!(
+            launch_line("vim", &dashed("-c:!touch x")).command,
+            "vim +3 './-c:!touch x'"
+        );
+        assert_eq!(
+            launch_line("code", &dashed("--cmd=evil")).command,
+            "code -g ./--cmd=evil:3"
+        );
+        assert_eq!(launch_line("nano", &dashed("-x")).command, "nano +3 ./-x");
+        // Ordinary relative and absolute paths are untouched.
+        assert_eq!(
+            launch_line("vim", &dashed("src/-x.rs")).command,
+            "vim +3 src/-x.rs"
+        );
+        assert_eq!(
+            launch_line("vim", &dashed("/tmp/-x")).command,
+            "vim +3 /tmp/-x"
+        );
+    }
+
+    #[test]
+    fn legacy_launch_keeps_option_like_filename_as_path_operand() {
+        let request = OpenRequest {
+            path: "-dangerous name",
+            line: None,
+            col: None,
+        };
+        let normalized = Path::new(".").join(request.path);
+        assert_eq!(
+            launch_line("vim", &request).command,
+            format!("vim {}", util::sh_quote(&normalized.to_string_lossy()))
+        );
+    }
+
     #[test]
     fn precedence_is_template_workspace_global_then_auto_ladder() {
         let mut cfg = Config::default();
@@ -762,6 +883,8 @@ mod tests {
 
         cfg.tools.push(crate::config::NamedCommand {
             backends: Vec::new(),
+            failover: Default::default(),
+            params: Default::default(),
             name: "editor".into(),
             command: "hx .".into(),
             hints: Vec::new(),
@@ -794,6 +917,25 @@ mod tests {
         assert_eq!(launch.command, "myed --file /work/tree --at :");
         assert_eq!(launch.cwd, Path::new("/work/tree"));
         assert_eq!(launch.operation, EditorOperation::OpenDirectory);
+    }
+
+    #[test]
+    fn template_does_not_reexpand_placeholders_inside_the_path() {
+        let mut cfg = Config::default();
+        cfg.editor.command = "myed {path} +{line}:{col} {unknown} {".into();
+        let worktree = std::env::temp_dir().join("thegn-editor-template-test");
+        let target =
+            EditorTarget::file(worktree.clone(), "gen/{line}-{col}.rs", Some(7), Some(3)).unwrap();
+        let launch = editor_with_env(&cfg, |_| None)
+            .open_target(&target)
+            .unwrap();
+        assert_eq!(
+            launch.command,
+            format!(
+                "myed {} +7:3 {{unknown}} {{",
+                util::sh_quote(&target.path().to_string_lossy())
+            )
+        );
     }
 
     #[test]

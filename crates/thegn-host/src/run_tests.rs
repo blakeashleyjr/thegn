@@ -1,5 +1,328 @@
 use super::*;
 use crate::hydrate::load_or_seed_session;
+use thegn_svc::git::GitBackend;
+
+fn admitted_log_config(dir: &std::path::Path) -> thegn_core::config_admission::AdmittedConfig {
+    use thegn_core::config::{Config, EnvSource, PathExpansionContext};
+    use thegn_core::config_admission::{AdmissionInputs, SourceInput, admit};
+    use thegn_core::host_definition_snapshot::HostDefinitionsSnapshot;
+
+    let body = format!(
+        "[log]\nfile = true\ndir = {:?}\nrotation_size_mb = 1\nmax_files = 2\n",
+        dir.to_string_lossy()
+    );
+    struct EmptyEnv;
+    impl EnvSource for EmptyEnv {
+        fn get(&self, _key: &str) -> Option<String> {
+            None
+        }
+    }
+    let env = EmptyEnv;
+    let hosts = HostDefinitionsSnapshot::empty(thegn_core::db::SCHEMA_VERSION);
+    let paths = PathExpansionContext::from_home(std::env::temp_dir());
+    admit(AdmissionInputs {
+        defaults: Config::default(),
+        base: SourceInput::bytes("base", false, body.as_bytes()),
+        profile: None,
+        env: &env,
+        overrides: &[],
+        hosts: &hosts,
+        paths: &paths,
+    })
+    .expect("valid admitted logging configuration")
+}
+
+#[test]
+fn host_logging_preserves_admitted_file_sink_settings() {
+    let configured = thegn_core::config::LogConfig {
+        file: true,
+        dir: "/tmp/thegn-host-log-test".into(),
+        rotation_size_mb: 17,
+        max_files: 9,
+        ..thegn_core::config::LogConfig::default()
+    };
+
+    let resolved = super::host_log_config(&configured, false);
+    assert!(resolved.file);
+    assert_eq!(resolved.dir, configured.dir);
+    assert_eq!(resolved.rotation_size_mb, 17);
+    assert_eq!(resolved.max_files, 9);
+}
+
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the test re-runs its own test binary as a bounded child"
+)]
+fn host_logger_initialization_uses_admitted_settings_and_rotates() {
+    const CHILD_DIR: &str = "THEGN_HOST_LOG_TEST_DIR";
+    if let Some(dir) = std::env::var_os(CHILD_DIR) {
+        let admitted = admitted_log_config(std::path::Path::new(&dir));
+        super::install_host_logger(&admitted, false);
+        tracing::info!(target: "thegn::startup", "host logger integration marker");
+        return;
+    }
+
+    let compact_run: String = include_str!("run.rs").split_whitespace().collect();
+    assert!(compact_run.contains("install_host_logger(admitted.as_ref(),"));
+    let dir = tempfile::tempdir().unwrap();
+    let active = dir.path().join("thegn.log");
+    let mut oversized = std::fs::File::create(&active).unwrap();
+    use std::io::Write as _;
+    oversized.write_all(&vec![b'x'; 1024 * 1024 + 1]).unwrap();
+    drop(oversized);
+
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "run::tests::host_logger_initialization_uses_admitted_settings_and_rotates",
+            "--nocapture",
+        ])
+        .env(CHILD_DIR, dir.path())
+        .env_remove("THEGN_LOG")
+        .env_remove("THEGN_LOG_LEVEL")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "host logger child failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        std::fs::read_to_string(&active)
+            .unwrap()
+            .contains("host logger integration marker")
+    );
+    assert_eq!(
+        std::fs::metadata(dir.path().join("thegn.log.1"))
+            .unwrap()
+            .len(),
+        1024 * 1024 + 1
+    );
+}
+
+#[test]
+fn host_logging_filter_request_enables_file_sink() {
+    let configured = thegn_core::config::LogConfig::default();
+    assert!(!super::host_log_config(&configured, false).file);
+    assert!(super::host_log_config(&configured, true).file);
+}
+
+#[test]
+fn commit_page_acceptance_drops_in_flight_ref_changes_even_at_same_tip() {
+    let dir = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| {
+        #[expect(clippy::disallowed_methods, reason = "test fixture git")]
+        let output = thegn_core::util::git_cmd(dir.path())
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.test")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.test")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    };
+    git(&["init", "-q", "-b", "main"]);
+    std::fs::write(dir.path().join("history.txt"), "one\n").unwrap();
+    git(&["add", "history.txt"]);
+    git(&["commit", "-q", "-m", "one"]);
+    std::fs::write(dir.path().join("history.txt"), "two\n").unwrap();
+    git(&["commit", "-q", "-am", "two"]);
+    let captured_tip = git(&["rev-parse", "HEAD"]);
+    let loc = thegn_core::remote::GitLoc::for_worktree(dir.path());
+    let initial_checkout =
+        super::parse_commit_checkout(&git(&["status", "--porcelain=v2", "--branch"])).unwrap();
+    assert_eq!(initial_checkout, (captured_tip.clone(), "main".into()));
+    let in_flight_page = thegn_svc::git::CliGit
+        .log_commits_page(&loc, &captured_tip, 1, 80)
+        .unwrap();
+    assert_eq!(in_flight_page.len(), 1);
+
+    git(&["branch", "same-tip"]);
+    git(&["checkout", "-q", "same-tip"]);
+    let same_tip_other_branch =
+        super::parse_commit_checkout(&git(&["status", "--porcelain=v2", "--branch"])).unwrap();
+    assert_eq!(same_tip_other_branch.0, captured_tip);
+    assert!(!crate::panel::gitui::commit_page_is_current(
+        &initial_checkout.0,
+        Some(&same_tip_other_branch.0),
+        &initial_checkout.1,
+        &same_tip_other_branch.1,
+        1,
+        1,
+    ));
+
+    std::fs::write(dir.path().join("history.txt"), "three\n").unwrap();
+    git(&["commit", "-q", "-am", "three"]);
+    let moved_tip = git(&["rev-parse", "HEAD"]);
+    let moved_checkout =
+        super::parse_commit_checkout(&git(&["status", "--porcelain=v2", "--branch"])).unwrap();
+    assert_eq!(moved_checkout.0, moved_tip);
+    assert!(!crate::panel::gitui::commit_page_is_current(
+        &same_tip_other_branch.0,
+        Some(&moved_checkout.0),
+        &same_tip_other_branch.1,
+        &moved_checkout.1,
+        1,
+        1,
+    ));
+}
+
+#[test]
+fn selected_local_branch_template_vars_are_scoped_to_local_rows() {
+    let row = |kind| crate::panel::BranchRow {
+        kind,
+        full_ref: "refs/heads/release".into(),
+        name: "release".into(),
+        is_head: false,
+        held_by: Vec::new(),
+        upstream: Some("origin/release".into()),
+        ahead: 0,
+        behind: 0,
+        upstream_gone: false,
+        sha: "a".repeat(40),
+        date: 0,
+        subject: String::new(),
+        pr: None,
+    };
+    assert!(
+        super::selected_local_branch_vars(Some(row(thegn_svc::git::BranchRefKind::Tag))).is_none()
+    );
+    assert!(
+        super::selected_local_branch_vars(Some(row(thegn_svc::git::BranchRefKind::RemoteTracking)))
+            .is_none()
+    );
+    assert_eq!(
+        super::selected_local_branch_vars(Some(row(thegn_svc::git::BranchRefKind::Local)))
+            .map(|vars| vars.name),
+        Some("release".into())
+    );
+}
+
+#[test]
+#[expect(clippy::disallowed_methods, reason = "test fixture invokes git")]
+fn forget_worker_removes_only_confirmed_local_rows_and_preserves_branches() {
+    use thegn_core::store::WorkspaceStore;
+    let repo = tempfile::tempdir().expect("temporary repository");
+    let git = |args: &[&str]| {
+        let output = thegn_core::util::git_cmd(repo.path())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args([
+                "-c",
+                "user.name=fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+            ])
+            .args(args)
+            .output()
+            .expect("git fixture command starts");
+        assert!(
+            output.status.success(),
+            "git fixture failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    git(&["init", "-q", "-b", "main"]);
+    std::fs::write(repo.path().join("tracked"), "content\n").expect("write tracked file");
+    git(&["add", "tracked"]);
+    git(&["commit", "-q", "-m", "initial"]);
+    git(&["branch", "topic"]);
+
+    let remnant = repo.path().join(".worktrees/remnant");
+    git(&[
+        "worktree",
+        "add",
+        "--detach",
+        "--no-checkout",
+        remnant.to_str().expect("utf8 remnant"),
+        "HEAD",
+    ]);
+    std::fs::remove_file(remnant.join(".git")).expect("remove checkout marker");
+
+    let live = repo.path().join("live");
+    std::fs::create_dir(&live).expect("create live checkout");
+    std::fs::write(live.join(".git"), "gitdir: fixture").expect("write checkout marker");
+    let db = thegn_core::db::Db::open_memory().expect("open memory database");
+    let paths = [
+        remnant.to_string_lossy().into_owned(),
+        repo.path()
+            .join(".worktrees/absent")
+            .to_string_lossy()
+            .into_owned(),
+        live.to_string_lossy().into_owned(),
+        "/bad\0path".to_string(),
+        repo.path()
+            .join(".worktrees/provider")
+            .to_string_lossy()
+            .into_owned(),
+        repo.path()
+            .join(".worktrees/other-repo")
+            .to_string_lossy()
+            .into_owned(),
+    ];
+    for path in &paths[..5] {
+        db.put_worktree(
+            "tab",
+            repo.path().to_str().unwrap(),
+            path,
+            "topic",
+            None,
+            None,
+        )
+        .expect("register fixture row");
+    }
+    db.put_worktree("tab", "/other/repo", &paths[5], "topic", None, None)
+        .expect("register cross-repo fixture row");
+    db.set_worktree_location(&paths[4], "provider-location")
+        .expect("mark provider placement");
+
+    let removed = forget_confirmed_gone_worktrees(
+        &db,
+        repo.path().to_str().unwrap(),
+        &paths,
+        &thegn_core::config::Config::default(),
+    )
+    .expect("forget worker succeeds");
+
+    assert_eq!(removed, 2);
+    assert!(db.worktree_record(&paths[0]).unwrap().is_none());
+    assert!(db.worktree_record(&paths[1]).unwrap().is_none());
+    for retained in [&paths[2], &paths[3], &paths[4], &paths[5]] {
+        assert!(
+            db.worktree_record(retained).unwrap().is_some(),
+            "{retained}"
+        );
+    }
+    let branches = thegn_core::util::git_cmd(repo.path())
+        .args(["branch", "--list", "topic"])
+        .output()
+        .expect("git branch query starts");
+    assert!(branches.status.success());
+    assert!(String::from_utf8_lossy(&branches.stdout).contains("topic"));
+}
+
+#[test]
+fn rollback_confirmation_requires_the_bound_visible_worktree() {
+    let worktree_a = std::path::Path::new("/worktrees/a");
+    let worktree_b = std::path::Path::new("/worktrees/b");
+    let opened_for = Some(worktree_a);
+
+    // The modal's paths came from A, but the sidebar activated B before Enter.
+    assert!(!rollback_confirm_allowed(opened_for, worktree_b, false));
+    // Enter must also be inert when resizing hides the modal below its minimum.
+    let resized_cols = 19;
+    let resized_rows = 5;
+    let too_small = resized_cols < crate::layout::MIN_TERMINAL_COLS
+        || resized_rows < crate::layout::MIN_TERMINAL_ROWS;
+    assert!(!rollback_confirm_allowed(opened_for, worktree_a, too_small));
+    assert!(rollback_confirm_allowed(opened_for, worktree_a, false));
+}
 
 #[test]
 fn host_minimum_frame_survives_damage_and_normal_frame_returns_after_resize() {
@@ -86,62 +409,14 @@ fn submodule_scan_cancel_reset_raises_the_old_flag_and_installs_a_fresh_one() {
 }
 
 #[test]
-fn submodule_scan_cancel_skips_the_remaining_read_and_the_result() {
-    let cancel = std::sync::atomic::AtomicBool::new(false);
-    let second_ran = std::cell::Cell::new(false);
-    let out = read_submodule_scan(
-        &cancel,
-        || {
-            cancel.store(true, std::sync::atomic::Ordering::Release);
-            Some(1_u8)
-        },
-        || {
-            second_ran.set(true);
-            Some(2_u8)
-        },
-    );
-    assert!(out.is_none());
-    assert!(!second_ran.get());
+fn submodule_scan_unconfirmed_cleanup_keeps_capacity_across_reset() {
+    let mut scans = ScanCoalescer::default();
+    assert!(scans.request().is_some());
 
-    let already_cancelled = std::sync::atomic::AtomicBool::new(true);
-    let reads = std::cell::Cell::new(0);
-    let out = read_submodule_scan(
-        &already_cancelled,
-        || {
-            reads.set(reads.get() + 1);
-            Some(1_u8)
-        },
-        || {
-            reads.set(reads.get() + 1);
-            Some(2_u8)
-        },
-    );
-    assert!(out.is_none());
-    assert_eq!(reads.get(), 0);
+    scans.hold_for_unconfirmed_cleanup();
+    scans.reset();
 
-    let cancel_in_second_read = std::sync::atomic::AtomicBool::new(false);
-    let out = read_submodule_scan(
-        &cancel_in_second_read,
-        || Some(1_u8),
-        || {
-            cancel_in_second_read.store(true, std::sync::atomic::Ordering::Release);
-            Some(2_u8)
-        },
-    );
-    assert!(out.is_none());
-}
-
-#[test]
-fn submodule_scan_cancel_runs_both_reads_when_not_cancelled() {
-    let cancel = std::sync::atomic::AtomicBool::new(false);
-    assert_eq!(
-        read_submodule_scan(&cancel, || Some(1_u8), || Some(2_u8)),
-        Some((Some(1_u8), Some(2_u8)))
-    );
-    assert_eq!(
-        read_submodule_scan(&cancel, || None::<u8>, || Some(2_u8)),
-        Some((None, Some(2_u8)))
-    );
+    assert_eq!(scans.request(), None);
 }
 
 #[test]
@@ -463,29 +738,139 @@ fn issue_branch_tail_prefers_hint_then_slugifies() {
 
 #[test]
 fn test_cache_load_fence_rejects_old_switches_and_preserves_pending_sync() {
+    use super::run_test_cache::TestCacheLoadResult::Loaded;
+
     let mut fence = super::run_test_cache::TestCacheLoad::default();
     let mut ui = crate::panel::PanelUi::default();
 
     let a_first = fence.begin_switch("/wt/a");
     let b = fence.begin_switch("/wt/b");
-    assert!(!fence.accept("/wt/a", a_first, "/wt/b", &mut ui, None));
-    assert!(fence.accept("/wt/b", b, "/wt/b", &mut ui, None));
+    assert!(!fence.accept("/wt/a", a_first, "/wt/b", &mut ui, Loaded(None)));
+    assert!(fence.accept("/wt/b", b, "/wt/b", &mut ui, Loaded(None)));
 
     let a_old = fence.begin_switch("/wt/a");
     let b_again = fence.begin_switch("/wt/b");
     let a_last = fence.begin_switch("/wt/a");
-    assert!(!fence.accept("/wt/a", a_old, "/wt/a", &mut ui, None));
-    assert!(!fence.accept("/wt/b", b_again, "/wt/a", &mut ui, None));
-    assert!(fence.accept("/wt/a", a_last, "/wt/a", &mut ui, None));
+    assert!(!fence.accept("/wt/a", a_old, "/wt/a", &mut ui, Loaded(None)));
+    assert!(!fence.accept("/wt/b", b_again, "/wt/a", &mut ui, Loaded(None)));
+    assert!(fence.accept("/wt/a", a_last, "/wt/a", &mut ui, Loaded(None)));
 
     let late = fence.begin_switch("/wt/a");
-    assert!(!fence.begin_sync("/wt/a"));
-    assert!(fence.accept("/wt/a", late, "/wt/a", &mut ui, None));
-    assert!(!fence.begin_sync("/wt/a"));
+    assert!(!fence.begin_sync("/wt/a", true));
+    assert!(fence.accept("/wt/a", late, "/wt/a", &mut ui, Loaded(None)));
+    assert!(!fence.begin_sync("/wt/a", true));
+}
+
+#[test]
+fn dropped_test_cache_load_is_retried_by_the_next_sync() {
+    use super::run_test_cache::TestCacheLoadResult;
+
+    let mut fence = super::run_test_cache::TestCacheLoad::default();
+    let mut ui = crate::panel::PanelUi::default();
+
+    let dropped = fence.begin_switch("/wt/a");
+    assert!(fence.accept(
+        "/wt/a",
+        dropped,
+        "/wt/a",
+        &mut ui,
+        TestCacheLoadResult::Dropped
+    ));
+    assert!(!fence.is_pending("/wt/a"), "a dropped load stops deferring");
+    assert!(
+        fence.begin_sync("/wt/a", true),
+        "Tests entry retries the dropped load"
+    );
+
+    let retry = fence.begin_switch("/wt/a");
+    assert!(fence.accept(
+        "/wt/a",
+        retry,
+        "/wt/a",
+        &mut ui,
+        TestCacheLoadResult::Loaded(None)
+    ));
+    assert!(
+        !fence.begin_sync("/wt/a", true),
+        "a completed load is not re-read"
+    );
+}
+
+#[test]
+fn explicit_test_actions_do_not_retry_a_dropped_cache_read() {
+    use super::run_test_cache::TestCacheLoadResult::Dropped;
+
+    let mut fence = super::run_test_cache::TestCacheLoad::default();
+    let mut ui = crate::panel::PanelUi::default();
+    ui.tests.task = Some(crate::panel::TestTask::new(
+        "tests",
+        "cargo test",
+        "cargo-test",
+    ));
+
+    for _ in 0..2 {
+        let dropped = fence.begin_switch("/wt/a");
+        assert!(fence.accept("/wt/a", dropped, "/wt/a", &mut ui, Dropped));
+        assert!(!fence.begin_sync("/wt/a", false));
+        assert!(!fence.is_pending("/wt/a"));
+        assert!(
+            ui.tests.task.is_some(),
+            "known task remains available to run"
+        );
+    }
+}
+
+#[test]
+fn cache_retry_preserves_discovery_applied_after_a_dropped_read() {
+    use super::run_test_cache::TestCacheLoadResult::{Dropped, Loaded};
+    use crate::testkit::model::{TestNode, TestNodeKind, TestState};
+
+    let mut fence = super::run_test_cache::TestCacheLoad::default();
+    let mut ui = crate::panel::PanelUi::default();
+    let dropped = fence.begin_switch("/wt/a");
+    assert!(fence.accept("/wt/a", dropped, "/wt/a", &mut ui, Dropped));
+
+    let live = TestNode {
+        id: "live::case".into(),
+        label: "live case".into(),
+        depth: 0,
+        kind: TestNodeKind::Test,
+        state: TestState::Unknown,
+        location: None,
+        message: None,
+        placeholder: false,
+    };
+    ui.tests.merge_discovered(std::slice::from_ref(&live));
+    fence.mark_live_update("/wt/a");
+    assert!(fence.begin_sync("/wt/a", true));
+    let retry = fence.begin_switch("/wt/a");
+    let stale = crate::panel::TestCache {
+        nodes: vec![TestNode {
+            id: "stale::case".into(),
+            label: "stale case".into(),
+            depth: 0,
+            kind: TestNodeKind::Test,
+            state: TestState::Pass,
+            location: None,
+            message: None,
+            placeholder: false,
+        }],
+        ..Default::default()
+    };
+    assert!(fence.accept(
+        "/wt/a",
+        retry,
+        "/wt/a",
+        &mut ui,
+        Loaded(Some(Box::new(stale)))
+    ));
+    assert!(ui.tests.nodes.iter().any(|node| node.id == "live::case"));
+    assert!(!ui.tests.nodes.iter().any(|node| node.id == "stale::case"));
 }
 
 #[test]
 fn test_run_waits_for_pending_cache_then_overwrites_cached_status() {
+    use super::run_test_cache::TestCacheLoadResult::Loaded;
     use crate::testkit::model::{TestNode, TestNodeKind, TestRunRec, TestState};
 
     let mut fence = super::run_test_cache::TestCacheLoad::default();
@@ -528,7 +913,13 @@ fn test_run_waits_for_pending_cache_then_overwrites_cached_status() {
     assert!(ui.tests.nodes.is_empty());
     assert_eq!(deferred.len(), 1);
 
-    assert!(fence.accept("/wt/a", seq, "/wt/a", &mut ui, Some(cached)));
+    assert!(fence.accept(
+        "/wt/a",
+        seq,
+        "/wt/a",
+        &mut ui,
+        Loaded(Some(Box::new(cached)))
+    ));
     for result in deferred {
         ui.tests.merge_results(&[result]);
     }
@@ -609,38 +1000,56 @@ fn test_cache_load_roundtrips_and_rejects_corrupt_json() {
 }
 
 #[test]
-fn loop_startup_prefs_use_one_optional_db_connection() {
-    use thegn_core::store::WorktreeAuxStore as _;
-
-    let root = tempfile::Builder::new()
-        .prefix("thegn-startup-prefs-")
-        .tempdir()
-        .unwrap();
-    let db = thegn_core::db::Db::open_at(&root.path().join("thegn.db")).unwrap();
-    db.put_register('a', "saved register").unwrap();
+fn loop_startup_registers_come_from_the_client_prefs() {
     let mut cfg = thegn_core::config::Config::default();
 
-    // Default: yank retention is off; stale rows are not loaded and are deleted.
-    let (registers, _) = load_loop_startup_prefs(Some(&db), &cfg);
-    assert_eq!(registers.get('a'), None);
-    assert!(db.all_registers().unwrap().is_empty());
+    crate::client_prefs::reset_for_test();
+    crate::client_prefs::update(|prefs| {
+        prefs.registers.set('a', "saved register");
+    });
 
-    db.put_register('a', "saved register").unwrap();
+    // Default: yank retention is off; stale rows are not loaded and are dropped
+    // from the client preferences.
+    let (registers, _) = load_loop_startup_prefs(&cfg);
+    assert_eq!(registers.get('a'), None);
+    assert!(crate::client_prefs::snapshot().registers.pairs().is_empty());
+
+    crate::client_prefs::update(|prefs| {
+        prefs.registers.set('a', "saved register");
+    });
     cfg.clipboard.persist_registers = true;
-    let (registers, prefs) = load_loop_startup_prefs(Some(&db), &cfg);
+    let (registers, prefs) = load_loop_startup_prefs(&cfg);
     assert_eq!(registers.get('a'), Some("saved register"));
     assert_eq!(
         prefs,
         crate::monitor::MonitorPrefs::from_config(&cfg.monitor)
     );
 
-    let (registers, prefs) = load_loop_startup_prefs(None, &cfg);
+    crate::client_prefs::reset_for_test();
+    let (registers, _) = load_loop_startup_prefs(&cfg);
     assert_eq!(registers.get('a'), None);
     assert_eq!(registers.persistent().count(), 0);
-    assert_eq!(
-        prefs,
-        crate::monitor::MonitorPrefs::from_config(&cfg.monitor)
+}
+
+#[test]
+fn a_yank_is_remembered_by_the_client_prefs_but_the_clipboard_register_is_not() {
+    crate::client_prefs::reset_for_test();
+    let mut registers = thegn_core::registers::Registers::new();
+    store_yank(&mut registers, 'b', "named".into(), true);
+    store_yank(
+        &mut registers,
+        thegn_core::registers::CLIPBOARD,
+        "clip".into(),
+        true,
     );
+
+    let saved = crate::client_prefs::snapshot().registers;
+    assert_eq!(saved.get('b'), Some("named"));
+    // A named yank also lands in the default register (vim semantics), the
+    // volatile clipboard register never persists.
+    assert_eq!(saved.get(thegn_core::registers::DEFAULT), Some("clip"));
+    assert_eq!(saved.get(thegn_core::registers::CLIPBOARD), None);
+    crate::client_prefs::reset_for_test();
 }
 
 #[test]
@@ -883,7 +1292,113 @@ fn test_run_go_uses_run_flag() {
     let base = crate::panel::TestTask::new("go test", "go test ./...", "go-test");
     let task = test_task_for_run(&st, TestRun::Selected, base);
     assert!(
-        task.command.contains("-run 'mymod::test_a'"),
+        task.command.contains("-run '^mymod::test_a$'"),
+        "{}",
+        task.command
+    );
+}
+
+#[test]
+fn go_test_reruns_anchor_and_escape_test_ids() {
+    use crate::panel::{TestNodeKind, TestState};
+
+    let mut selected = tests_state(None, 1);
+    selected.nodes = vec![t_node(
+        "TestFoo/[case](1)",
+        "TestFoo/[case](1)",
+        0,
+        TestNodeKind::Test,
+        TestState::Pass,
+        None,
+    )];
+    selected.cursor = 0;
+    let task = test_task_for_run(
+        &selected,
+        TestRun::Selected,
+        crate::panel::TestTask::new("go test", "go test ./...", "go-test"),
+    );
+    assert!(
+        task.command
+            .contains("-run '^TestFoo$/^\\[case\\]\\(1\\)$'"),
+        "{}",
+        task.command
+    );
+
+    let mut failed = tests_state(None, 0);
+    failed.nodes = vec![
+        t_node(
+            "TestA",
+            "TestA",
+            0,
+            TestNodeKind::Test,
+            TestState::Fail,
+            None,
+        ),
+        t_node(
+            "TestB",
+            "TestB",
+            0,
+            TestNodeKind::Test,
+            TestState::Fail,
+            None,
+        ),
+    ];
+    let task = test_task_for_run(
+        &failed,
+        TestRun::Failed,
+        crate::panel::TestTask::new("go test", "go test ./...", "go-test"),
+    );
+    assert!(
+        task.command.ends_with("-run '^TestA$|^TestB$'"),
+        "{}",
+        task.command
+    );
+
+    failed.nodes = vec![
+        t_node(
+            "TestFoo/[case](1)",
+            "[case](1)",
+            1,
+            TestNodeKind::Test,
+            TestState::Fail,
+            None,
+        ),
+        t_node(
+            "TestOther/failed",
+            "failed",
+            1,
+            TestNodeKind::Test,
+            TestState::Fail,
+            None,
+        ),
+    ];
+    let task = test_task_for_run(
+        &failed,
+        TestRun::Failed,
+        crate::panel::TestTask::new("go test", "go test ./...", "go-test"),
+    );
+    assert!(
+        task.command
+            .ends_with("-run '^TestFoo$/^\\[case\\]\\(1\\)$|^TestOther$/^failed$'"),
+        "{}",
+        task.command
+    );
+
+    failed.nodes = vec![t_node(
+        "TestFoo",
+        "TestFoo",
+        0,
+        TestNodeKind::Test,
+        TestState::Fail,
+        None,
+    )];
+    let task = test_task_for_run(
+        &failed,
+        TestRun::Failed,
+        crate::panel::TestTask::new("go test", "go test ./...", "go-test"),
+    );
+    assert!(
+        task.command.ends_with("-run '^TestFoo$'"),
         "{}",
         task.command
     );
@@ -1916,6 +2431,53 @@ fn sidebar_multiselect_marks_and_bulk_delete_targets_marked() {
 }
 
 #[test]
+fn sidebar_delete_reports_skips_and_confirms_live_marked_worktree() {
+    use crate::session::{GroupKind, Session, WorktreeGroup};
+
+    let session = Session {
+        id: "s1".into(),
+        worktrees: vec![
+            WorktreeGroup::new("app/home", GroupKind::Home, "/tmp/app"),
+            WorktreeGroup::new("lib/live", GroupKind::Branch, "/tmp/lib-live"),
+        ],
+        active: 0,
+    };
+    let mut model = build_initial_model(&session, None);
+    model.sidebar_workspaces = vec![
+        ("app".into(), "app".into(), "repo-app".into(), String::new()),
+        ("lib".into(), "lib".into(), "repo-lib".into(), String::new()),
+    ];
+    let mut sb = focused_state(&mut model, &session);
+    let mut dormant =
+        crate::sidebar::SidebarRow::base(crate::sidebar::RowKind::Worktree, 1, "dormant", "app");
+    dormant.pin_key = "app/dormant".into();
+    dormant.tab_target = Some(crate::sidebar::RowTarget::Workspace {
+        repo_path: "/tmp/app".into(),
+        group: Some("app/dormant".into()),
+    });
+    model.sidebar_rows.push(dormant);
+
+    let live_idx = model
+        .sidebar_rows
+        .iter()
+        .position(|row| row.pin_key == "lib/live")
+        .expect("the live worktree row is present");
+    sb.cursor = live_idx;
+    sb.marked
+        .extend(["app".into(), "app/dormant".into(), "lib/live".into()]);
+
+    let outcome = sb.handle_key(&KeyCode::Char('d'), Modifiers::NONE, &mut model, &session);
+    assert!(
+        matches!(outcome, SidebarOutcome::ConfirmCloseOrDelete(groups) if groups == vec![1]),
+        "expected confirmation for only the marked live group"
+    );
+    assert_eq!(
+        model.status,
+        "1 project and 1 dormant worktree skipped — open projects first; select live worktrees to close/delete"
+    );
+}
+
+#[test]
 fn sidebar_destructive_actions_reanchor_cursor_to_active_row() {
     let mut session = two_worktree_session();
     let mut model = build_initial_model(&session, None);
@@ -1942,10 +2504,33 @@ fn sidebar_width_adjust_clamps_and_relayouts() {
     let state_home = std::env::temp_dir().join(format!("tg-host-width-{}", std::process::id()));
     // SAFETY: test is single-threaded; sets/clears an XDG var around calls.
     let _xdg = XdgGuard::set(&state_home);
+    let writer = crate::handlers::sidebar_persist::SidebarWriterTestGuard::new();
 
     let session = one_tab_session();
     let mut model = build_initial_model(&session, None);
     let mut sb = focused_state(&mut model, &session);
+    crate::layout::set_sidebar_width_cfg(Some(150), None);
+    crate::layout::set_window_cols(160);
+    let first_narrow = press(&mut sb, '<', &mut model, &session);
+    assert!(matches!(first_narrow, SidebarOutcome::Relayout));
+    assert_eq!(
+        sb.width,
+        Some(78),
+        "nudge starts from the clamped resting width"
+    );
+    sb.width = Some(150);
+    let first_narrow_after_resize = press(&mut sb, '<', &mut model, &session);
+    assert!(matches!(
+        first_narrow_after_resize,
+        SidebarOutcome::Relayout
+    ));
+    assert_eq!(
+        sb.width,
+        Some(78),
+        "nudge starts from the clamped stored width after a resize"
+    );
+    crate::layout::set_sidebar_width_cfg(None, None);
+    crate::layout::set_window_cols(0);
     // Narrow past the minimum: clamps at SIDEBAR_MIN_WIDTH.
     for _ in 0..20 {
         let _ = press(&mut sb, '<', &mut model, &session); // best-effort: test: the keypress effect is the point; the assert below checks it
@@ -1961,6 +2546,7 @@ fn sidebar_width_adjust_clamps_and_relayouts() {
         model.status
     );
 
+    writer.flush();
     // SAFETY: test is single-threaded.
     let _ = std::fs::remove_dir_all(&state_home); // best-effort: test cleanup: scratch removal must never fail the test
 }
@@ -1973,6 +2559,7 @@ fn sidebar_width_nudge_ceiling_is_half_the_window() {
     let state_home = std::env::temp_dir().join(format!("tg-host-wmax-{}", std::process::id()));
     // SAFETY: test is single-threaded; sets/clears an XDG var around calls.
     let _xdg = XdgGuard::set(&state_home);
+    let writer = crate::handlers::sidebar_persist::SidebarWriterTestGuard::new();
 
     let session = one_tab_session();
     let mut model = build_initial_model(&session, None);
@@ -1994,8 +2581,31 @@ fn sidebar_width_nudge_ceiling_is_half_the_window() {
     assert_eq!(sb.width, Some(50));
 
     crate::layout::set_window_cols(0);
+    writer.flush();
     // SAFETY: test is single-threaded.
     let _ = std::fs::remove_dir_all(&state_home); // best-effort: test cleanup: scratch removal must never fail the test
+}
+
+#[test]
+fn sidebar_width_nudge_safely_clamps_a_huge_restored_width() {
+    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let state_home = std::env::temp_dir().join(format!("tg-host-whuge-{}", std::process::id()));
+    // SAFETY: test is single-threaded; sets/clears an XDG var around calls.
+    let _xdg = XdgGuard::set(&state_home);
+    crate::layout::set_window_cols(80);
+
+    let mut sb = SidebarState {
+        width: Some(usize::MAX),
+        ..SidebarState::default()
+    };
+    let nudged = sb.adjust_width(2);
+    let width = sb.width;
+
+    crate::layout::set_window_cols(0);
+    // SAFETY: test is single-threaded.
+    let _ = std::fs::remove_dir_all(&state_home); // best-effort: test cleanup
+    assert_eq!(nudged, 40);
+    assert_eq!(width, Some(40));
 }
 
 #[test]
@@ -2025,7 +2635,19 @@ fn configured_sidebar_width_and_wide_ratio_drive_effective_cols() {
 }
 
 #[test]
+fn configured_resting_sidebar_width_is_capped_at_half_the_window() {
+    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    crate::layout::set_sidebar_width_cfg(Some(150), None);
+
+    let sb = SidebarState::default();
+    assert_eq!(sb.effective_cols(160), 80);
+
+    crate::layout::set_sidebar_width_cfg(None, None);
+}
+
+#[test]
 fn effective_cols_per_sidebar_mode() {
+    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use crate::layout::{RAIL_COLS, SIDEBAR_COLS, SidebarMode};
     let mut sb = SidebarState::default();
     // Full (default): the layout default width.
@@ -2059,10 +2681,12 @@ fn sidebar_sync_mirrors_mode_for_the_masthead_hidden_chip() {
 #[test]
 fn sidebar_e_toggles_wide_expand_and_persists() {
     let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    // Persisting the flag opens the global DB; redirect it to a temp dir.
+    // Persisting the flag writes the client preferences; redirect them to a temp dir.
+    crate::client_prefs::reset_for_test();
     let state_home = std::env::temp_dir().join(format!("tg-host-expand-{}", std::process::id()));
     // SAFETY: test is single-threaded; sets/clears an XDG var around calls.
     let _xdg = XdgGuard::set(&state_home);
+    let _writer = crate::handlers::sidebar_persist::SidebarWriterTestGuard::new();
 
     let session = one_tab_session();
     let mut model = build_initial_model(&session, None);
@@ -2082,23 +2706,19 @@ fn sidebar_e_toggles_wide_expand_and_persists() {
     let _ = press(&mut sb, 'e', &mut model, &session); // best-effort: test: the keypress effect is the point; the assert below checks it
     assert!(!sb.expanded);
 
-    // The flag round-trips through the DB: re-expand, then a fresh state
-    // loaded from the same scope comes back expanded.
+    // The flag round-trips through the client preferences: re-expand, then a
+    // fresh state loaded from them comes back expanded.
     let _ = press(&mut sb, 'e', &mut model, &session); // best-effort: test: the keypress effect is the point; the assert below checks it
-    let rows = crate::handlers::sidebar_persist::read_sidebar_state_from_writer().unwrap();
     let mut reloaded = SidebarState::default();
-    let db = thegn_core::db::Db::open_memory().unwrap();
-    for (key, value) in rows {
-        db.set_ui_state(SIDEBAR_SCOPE, &key, &value).unwrap();
-    }
-    reloaded.load(&db, SIDEBAR_SCOPE);
-    assert!(reloaded.expanded, "expanded state restored from the DB");
+    reloaded.load(&crate::client_prefs::snapshot().sidebar);
+    assert!(reloaded.expanded, "expanded state restored from the prefs");
 
     // A fine `<` nudge drops out of Wide so the change is visible.
     let _ = press(&mut sb, '<', &mut model, &session); // best-effort: test: the keypress effect is the point; the assert below checks it
     assert!(!sb.expanded);
 
     // SAFETY: test is single-threaded.
+    _writer.flush();
     let _ = std::fs::remove_dir_all(&state_home); // best-effort: test cleanup: scratch removal must never fail the test
 }
 
@@ -2109,9 +2729,11 @@ fn sidebar_e_toggles_wide_expand_and_persists() {
 fn sidebar_i_cycles_row_detail_and_persists() {
     use thegn_core::config::FocusDetail;
     let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    crate::client_prefs::reset_for_test();
     let state_home = std::env::temp_dir().join(format!("tg-host-detail-{}", std::process::id()));
     // SAFETY: test is single-threaded; sets/clears an XDG var around calls.
     let _xdg = XdgGuard::set(&state_home);
+    let _writer = crate::handlers::sidebar_persist::SidebarWriterTestGuard::new();
 
     let session = one_tab_session();
     let mut model = build_initial_model(&session, None);
@@ -2134,16 +2756,12 @@ fn sidebar_i_cycles_row_detail_and_persists() {
     }
     assert!(!model.status.is_empty(), "the mode change is announced");
 
-    // Round-trips through the DB.
-    let rows = crate::handlers::sidebar_persist::read_sidebar_state_from_writer().unwrap();
+    // Round-trips through the client preferences.
     let mut reloaded = SidebarState::default();
-    let db = thegn_core::db::Db::open_memory().unwrap();
-    for (key, value) in rows {
-        db.set_ui_state(SIDEBAR_SCOPE, &key, &value).unwrap();
-    }
-    reloaded.load(&db, SIDEBAR_SCOPE);
+    reloaded.load(&crate::client_prefs::snapshot().sidebar);
     assert_eq!(reloaded.focus_detail_override, Some(FocusDetail::Cursor));
 
+    _writer.flush();
     let _ = std::fs::remove_dir_all(&state_home); // best-effort: test cleanup: scratch removal must never fail the test
 }
 
@@ -2162,70 +2780,100 @@ fn workspace_pin_persists_globally_not_per_active_workspace() {
     // workspace's repo path), so a pin made while workspace A was active was
     // stranded under A's scope and never reloaded under any other workspace
     // — the sidebar rendered unpinned. Pins now live in the global
-    // SIDEBAR_SCOPE: they reload regardless of the active workspace.
+    // client preferences: they reload regardless of the active workspace.
+    crate::client_prefs::reset_for_test();
     let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let state_home = std::env::temp_dir().join(format!("tg-host-wspin-{}", std::process::id()));
     // SAFETY: test is single-threaded; sets/clears an XDG var around calls.
     let _xdg = XdgGuard::set(&state_home);
+    let _writer = crate::handlers::sidebar_persist::SidebarWriterTestGuard::new();
 
     // Two DB-backed workspaces; the active one is "/tmp/app" (session.id).
     let session = Session {
         id: "/tmp/app".into(),
         worktrees: vec![
             WorktreeGroup::new("app/home", GroupKind::Home, "/tmp/app"),
-            WorktreeGroup::new("lib/home", GroupKind::Home, "/tmp/lib"),
+            WorktreeGroup::new("zeta/home", GroupKind::Home, "/tmp/zeta"),
+            WorktreeGroup::new("alpha/home", GroupKind::Home, "/tmp/alpha"),
+            WorktreeGroup::new("beta/home", GroupKind::Home, "/tmp/beta"),
         ],
         active: 0,
     };
     let mut model = build_initial_model(&session, None);
     model.sidebar_workspaces = vec![
         ("app".into(), "app".into(), "repo".into(), "/tmp/app".into()),
-        ("lib".into(), "lib".into(), "repo".into(), "/tmp/lib".into()),
+        (
+            "zeta".into(),
+            "zeta".into(),
+            "repo".into(),
+            "/tmp/zeta".into(),
+        ),
+        (
+            "alpha".into(),
+            "alpha".into(),
+            "repo".into(),
+            "/tmp/alpha".into(),
+        ),
+        (
+            "beta".into(),
+            "beta".into(),
+            "repo".into(),
+            "/tmp/beta".into(),
+        ),
     ];
     let mut sb = focused_state(&mut model, &session);
 
-    // Put the cursor on the "lib" workspace row and pin it (`p`).
+    // Pin zeta, then alpha through the normal key action; the display order
+    // must survive the database's key-sorted readback.
+    for slug in ["zeta", "alpha"] {
+        sb.cursor = model
+            .sidebar_rows
+            .iter()
+            .filter(|r| r.visible)
+            .position(|r| r.kind == crate::sidebar::RowKind::Workspace && r.workspace_slug == slug)
+            .expect("workspace row is visible");
+        press(&mut sb, 'p', &mut model, &session);
+    }
+
+    assert_eq!(sb.view.pins, vec!["zeta", "alpha"]);
+    assert_eq!(
+        sidebar_workspace_order(&model.sidebar_rows),
+        vec![
+            "/tmp/zeta".to_string(),
+            "/tmp/alpha".to_string(),
+            "/tmp/app".to_string(),
+            "/tmp/beta".to_string(),
+        ],
+    );
+
+    // The pin is stored in the sidebar's one global preference group, which
+    // has no per-workspace key at all — the heart of the fix.
+    let global = crate::client_prefs::snapshot().sidebar;
+    assert_eq!(
+        global.pins,
+        vec!["zeta", "alpha"],
+        "pins saved, in order, in the global sidebar preferences",
+    );
+
+    // It reloads in pin order — independent of which workspace is active at
+    // startup (the cross-workspace failure mode).
+    let mut reloaded = SidebarState::default();
+    reloaded.load(&global);
+    assert_eq!(reloaded.view.pins, vec!["zeta", "alpha"]);
+
+    // Workspace removal clears this pin while the current in-memory vector
+    // may still contain zeta. A subsequent pin must not recreate it.
+    sb.unpersist("pin:zeta");
     sb.cursor = model
         .sidebar_rows
         .iter()
         .filter(|r| r.visible)
-        .position(|r| r.kind == crate::sidebar::RowKind::Workspace && r.workspace_slug == "lib")
-        .expect("lib workspace row is visible");
+        .position(|r| r.kind == crate::sidebar::RowKind::Workspace && r.workspace_slug == "beta")
+        .expect("beta workspace row is visible");
     press(&mut sb, 'p', &mut model, &session);
-
-    // Immediate: "lib" floats above the active "app".
-    assert!(sb.view.pins.contains(&"lib".to_string()));
-    assert_eq!(
-        sidebar_workspace_order(&model.sidebar_rows),
-        vec!["/tmp/lib".to_string(), "/tmp/app".to_string()],
-    );
-
-    // The pin is written to the GLOBAL scope, NOT the active workspace's
-    // (`/tmp/app`) scope — the heart of the fix.
-    let global = crate::handlers::sidebar_persist::read_sidebar_state_from_writer().unwrap();
-    assert!(
-        global.iter().any(|(k, v)| k == "pin:lib" && v == "1"),
-        "pin saved in the global sidebar scope",
-    );
-    let ws_scoped =
-        crate::handlers::sidebar_persist::read_ui_state_from_writer(session.id.clone()).unwrap();
-    assert!(
-        !ws_scoped.iter().any(|(k, _)| k == "pin:lib"),
-        "pin must NOT be saved under the active workspace's scope",
-    );
-
-    // It reloads from the global scope — independent of which workspace is
-    // active at startup (the cross-workspace failure mode).
     let mut reloaded = SidebarState::default();
-    let db = thegn_core::db::Db::open_memory().unwrap();
-    for (key, value) in global {
-        db.set_ui_state(SIDEBAR_SCOPE, &key, &value).unwrap();
-    }
-    reloaded.load(&db, SIDEBAR_SCOPE);
-    assert!(
-        reloaded.view.pins.contains(&"lib".to_string()),
-        "pin restored from the global scope on reload",
-    );
+    reloaded.load(&crate::client_prefs::snapshot().sidebar);
+    assert_eq!(reloaded.view.pins, vec!["alpha", "beta"]);
 
     // SAFETY: test is single-threaded.
     let _ = std::fs::remove_dir_all(&state_home); // best-effort: test cleanup: scratch removal must never fail the test
@@ -2428,9 +3076,14 @@ fn palette_worktree_switch_persists_active_tab_for_target_workspace() {
         "/tmp/repo-b",
         &db,
         &thegn_core::config::Config::default(),
+        false,
     )
     .unwrap();
-    session.apply_workspace_switch("/tmp/repo-b", prepared);
+    session.apply_workspace_switch(
+        "/tmp/repo-b",
+        prepared,
+        &thegn_core::config::Config::default(),
+    );
     assert!(session.land_on_group("repo-b/feature-x"));
 
     assert_eq!(session.id, "/tmp/repo-b");
@@ -2901,8 +3554,7 @@ fn drain_drag_keeps_only_the_latest_position() {
 
 #[test]
 fn drain_drag_empty_queue_returns_first() {
-    let (last, leftover, crossed_slop) =
-        drain_drag_events(first_drag(3, 4), Some((2, 3)), || None);
+    let (last, leftover, crossed_slop) = drain_drag_events(first_drag(3, 4), Some((2, 3)), || None);
     assert_eq!((last.x, last.y), (3, 4));
     assert!(leftover.is_none());
     assert!(!crossed_slop, "the press position stays within slop");
@@ -2970,13 +3622,35 @@ fn prune_vanished_group_lands_on_home_and_returns_pane_ids() {
     // Point the doomed group's tab at a known pane id.
     session.worktrees[1].tabs[0].center = crate::center::CenterTree::Leaf(7);
 
-    let ids = prune_vanished_group(&mut session, 1);
+    let mut counts = std::collections::HashMap::new();
+    let mut fired = std::collections::HashSet::new();
+    let mut extended = std::collections::HashSet::new();
+    let ids = prune_vanished_group(
+        &mut session,
+        1,
+        &mut crate::handlers::tab_keys::GroupIndexedState {
+            respawn_crash_count: &mut counts,
+            shell_watchdog_fired: &mut fired,
+            shell_watchdog_extended: &mut extended,
+        },
+    );
     assert_eq!(ids, vec![7]);
     assert_eq!(session.worktrees.len(), 1);
     assert_eq!(session.active_group().unwrap().name, "app/home");
 
     // Out of range is a no-op.
-    assert!(prune_vanished_group(&mut session, 9).is_empty());
+    assert!(
+        prune_vanished_group(
+            &mut session,
+            9,
+            &mut crate::handlers::tab_keys::GroupIndexedState {
+                respawn_crash_count: &mut counts,
+                shell_watchdog_fired: &mut fired,
+                shell_watchdog_extended: &mut extended,
+            },
+        )
+        .is_empty()
+    );
     assert_eq!(session.worktrees.len(), 1);
 }
 
@@ -4815,7 +5489,7 @@ fn test_run_failed_covers_every_failure() {
         crate::panel::TestTask::new("go", "go test ./...", "go-test"),
     );
     assert!(
-        go.command.ends_with("-run 'mod::a|mod::b|mod::c'"),
+        go.command.ends_with("-run '^mod::a$|^mod::b$|^mod::c$'"),
         "{}",
         go.command
     );
@@ -4920,31 +5594,6 @@ fn cold_request_changes_nothing_until_apply() {
     assert!(!clear_on_next_frame);
 }
 
-/// Removing the last project must leave thegn on the splash, not quit; only
-/// closing the last worktree of a still-present project quits.
-#[test]
-fn removing_the_last_project_does_not_quit() {
-    use crate::workspace_switch_prep::{AfterSwitch, PendingSwitch, SwitchRequestSpec};
-    let idle = PendingSwitch::default();
-    let mut loading = PendingSwitch::default();
-    loading.begin(SwitchRequestSpec {
-        target: "/r/next".into(),
-        group: None,
-        after: AfterSwitch::default(),
-    });
-    // Project removed (id cleared): splash, with or without a landing switch.
-    let removed = crate::session::Session::default();
-    assert!(!super::session_closed_last_worktree(&removed, &idle));
-    assert!(!super::session_closed_last_worktree(&removed, &loading));
-    // Last worktree closed inside a live project: quit.
-    let closed = crate::session::Session {
-        id: "/r/app".into(),
-        ..Default::default()
-    };
-    assert!(super::session_closed_last_worktree(&closed, &idle));
-    assert!(!super::session_closed_last_worktree(&closed, &loading));
-}
-
 #[test]
 fn quit_key_opens_prompt_when_confirm_quit_is_on_and_runs_at_once_when_off() {
     use crate::handlers::quit_confirm::{self, QuitKind};
@@ -4972,4 +5621,296 @@ fn quit_key_opens_prompt_when_confirm_quit_is_on_and_runs_at_once_when_off() {
         body_ran = true;
     }
     assert!(body_ran && off.is_none());
+}
+
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test-only: waits on a short harmless shell child, never on the event loop"
+)]
+fn custom_shell_action_never_writes_to_the_host_terminal() {
+    // `output()` captures stdout/stderr only when they were left at their
+    // default; a detached action must have them pinned to /dev/null, otherwise
+    // it inherits (and paints over) the TUI's raw-mode controlling terminal.
+    let Some(shell) = crate::platform::known_test_shell() else {
+        return;
+    };
+    let mut cmd = custom_shell_action_command_with_shell(shell, "echo out; echo err >&2", None);
+    let output = cmd.output().expect("run the custom action shell");
+    assert!(output.status.success());
+    assert!(
+        output.stdout.is_empty(),
+        "stdout leaked: {:?}",
+        output.stdout
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "stderr leaked: {:?}",
+        output.stderr
+    );
+}
+
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test-only: waits on a short harmless shell child, never on the event loop"
+)]
+fn custom_shell_action_runs_in_the_active_worktree() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("ran");
+    let Some(shell) = crate::platform::known_test_shell() else {
+        return;
+    };
+    let mut cmd =
+        custom_shell_action_command_with_shell(shell, "touch ran", Some(dir.path().to_path_buf()));
+    assert!(cmd.status().expect("run the custom action shell").success());
+    assert!(marker.exists());
+}
+
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test-only: a nested test process checks detached child stdin"
+)]
+fn custom_shell_action_detaches_stdin_from_the_parent() {
+    let Some(shell) = crate::platform::known_test_shell() else {
+        return;
+    };
+    if let Some(marker) = std::env::var_os("THEGN_TEST_DETACH_MARKER") {
+        let path = PathBuf::from(marker);
+        let script = format!("cat > {}", test_shell_quote(&path.display().to_string()));
+        let mut cmd = custom_shell_action_command_with_shell(shell, &script, None);
+        assert!(cmd.status().expect("run detached action").success());
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("stdin");
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("custom_shell_action_detaches_stdin_from_the_parent")
+        .env("THEGN_TEST_DETACH_MARKER", &marker)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn nested test process");
+    use std::io::Write;
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"parent input\n")
+        .unwrap();
+    assert!(
+        child
+            .wait()
+            .expect("wait for nested test process")
+            .success()
+    );
+    assert_eq!(std::fs::read(marker).unwrap(), b"");
+}
+
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test-only: a nested test process checks detached profile stdin"
+)]
+fn profile_window_launch_detaches_stdio() {
+    let Some(shell) = crate::platform::known_test_shell() else {
+        return;
+    };
+    if let Some(marker) = std::env::var_os("THEGN_TEST_PROFILE_MARKER") {
+        let script = format!(
+            "cat > {}; printf PROFILE_STDOUT_SENTINEL; printf PROFILE_STDERR_SENTINEL >&2",
+            test_shell_quote(&PathBuf::from(marker).display().to_string())
+        );
+        let argv = vec![shell.to_string(), "-c".into(), script];
+        let profile = thegn_core::profile::active();
+        let mut cmd = profile_window_command(&argv, &profile);
+        assert!(cmd.status().expect("run detached profile launch").success());
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("stdin");
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("profile_window_launch_detaches_stdio")
+        .env("THEGN_TEST_PROFILE_MARKER", &marker)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn nested test process");
+    use std::io::Write;
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"parent input\n")
+        .unwrap();
+    let output = child
+        .wait_with_output()
+        .expect("wait for nested test process");
+    assert!(output.status.success());
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("PROFILE_STDOUT_SENTINEL"));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("PROFILE_STDERR_SENTINEL"));
+    assert_eq!(std::fs::read(marker).unwrap(), b"");
+}
+
+#[test]
+fn container_logs_argv_keeps_free_form_oci_host_as_one_argument() {
+    let cfg = thegn_core::config::SandboxConfig {
+        oci_host: "ssh://core@build-host-1/run/podman.sock?secure=true&x=1".into(),
+        ..Default::default()
+    };
+    let argv = container_logs_argv(&cfg, thegn_core::sandbox::Backend::Podman, "thegn-wt");
+    assert_eq!(argv[0], "podman");
+    assert_eq!(argv[1], "--url");
+    assert_eq!(
+        argv[2],
+        "ssh://core@build-host-1/run/podman.sock?secure=true&x=1"
+    );
+    let expected_tail = vec![
+        "logs".to_string(),
+        "--tail".to_string(),
+        "200".to_string(),
+        "-f".to_string(),
+        "thegn-wt".to_string(),
+    ];
+    assert_eq!(&argv[3..], expected_tail.as_slice());
+}
+
+#[test]
+fn layout_file_path_expands_a_leading_tilde() {
+    let home = thegn_core::util::home();
+    assert_eq!(
+        layout_file_path("  ~/layouts/dev.json \n", &home),
+        home.join("layouts/dev.json")
+    );
+    assert_eq!(
+        layout_file_path("~//layouts/dev.json", &home),
+        home.join("layouts/dev.json")
+    );
+    assert_eq!(
+        layout_file_path("/tmp/a.json", &home),
+        PathBuf::from("/tmp/a.json")
+    );
+    assert_eq!(
+        layout_file_path("rel/a.json", &home),
+        PathBuf::from("rel/a.json")
+    );
+
+    if let Some(component) = crate::platform::non_utf8_path_component_for_test() {
+        let dir = tempfile::tempdir().unwrap();
+        let native_home = dir.path().join(component);
+        assert_eq!(
+            layout_file_path("~/layouts/dev.json", &native_home),
+            native_home.join("layouts/dev.json")
+        );
+    }
+}
+
+#[test]
+fn split_rotation_dispatch_ignores_alt_open_bracket_after_non_wheel_mouse_then_rotates_later() {
+    use crate::center::{Branch, CenterTree, Dir};
+    use crate::compositor::Rect;
+    use crate::keymap::Action;
+    use crate::sequence::MatchResult::Matched;
+    use termwiz::input::{InputEvent, Modifiers, MouseButtons, MouseEvent};
+
+    let t0 = std::time::Instant::now();
+    let soon = t0 + std::time::Duration::from_millis(100);
+    let later = t0 + std::time::Duration::from_millis(201);
+    let mut last_mouse = None;
+    let drag_motion = MouseEvent {
+        x: 12,
+        y: 8,
+        mouse_buttons: MouseButtons::LEFT,
+        modifiers: Modifiers::NONE,
+    };
+    crate::apps::note_mouse_event(&mut last_mouse, &drag_motion, t0);
+    assert_eq!(last_mouse, Some(t0));
+
+    let key_from_bytes = |bytes: &[u8]| {
+        let mut parser = termwiz::input::InputParser::new();
+        parser
+            .parse_as_vec(bytes, false)
+            .into_iter()
+            .find_map(|event| match event {
+                InputEvent::Key(key) => Some(normalize_key(key)),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no key event decoded from {bytes:?}"))
+    };
+
+    let mut center = CenterTree::Split {
+        dir: Dir::Row,
+        children: vec![
+            Branch {
+                weight: 0.5,
+                child: CenterTree::Leaf(1),
+            },
+            Branch {
+                weight: 0.5,
+                child: CenterTree::Leaf(2),
+            },
+        ],
+    };
+    let bounds = Rect {
+        x: 0,
+        y: 0,
+        cols: 80,
+        rows: 24,
+    };
+    let initial_layout = center.layout(bounds);
+    assert_eq!(initial_layout[0].1.cols, 40);
+    assert_eq!(initial_layout[0].1.rows, 24);
+
+    // CSI-u reports exercise the terminal parser, normalized key and default
+    // keymap before the host's mouse residue guard.
+    for (bytes, expected_action, at) in [
+        (b"\x1b[91;3u".as_slice(), Action::RotateSplitCcw, soon),
+        (
+            b"\x1b[93;3u".as_slice(),
+            Action::RotateSplitCw,
+            t0 + std::time::Duration::from_millis(150),
+        ),
+    ] {
+        let key = key_from_bytes(bytes);
+        let input = crate::sequence::Key::modified(key.key, key.modifiers);
+        let Matched(action) =
+            crate::keymap::default_keymap().dispatch(crate::keymap::Mode::Normal, input)
+        else {
+            panic!("terminal input did not dispatch an Alt bracket split action");
+        };
+        assert_eq!(action, expected_action);
+        if !(crate::apps::is_mouse_residue_chord(key.modifiers, &key.key)
+            && crate::apps::mouse_chord_is_residue(last_mouse, at))
+        {
+            assert_eq!(
+                super::dispatch_split_rotation(&mut center, 1, &action, last_mouse, at),
+                Some(true),
+                "an unguarded Alt bracket action should rotate the focused split"
+            );
+        }
+        assert_eq!(center.layout(bounds), initial_layout);
+    }
+
+    let alt_open_bracket = key_from_bytes(b"\x1b[91;3u");
+    let input = crate::sequence::Key::modified(alt_open_bracket.key, alt_open_bracket.modifiers);
+    let Matched(action) =
+        crate::keymap::default_keymap().dispatch(crate::keymap::Mode::Normal, input)
+    else {
+        panic!("Alt+[ should dispatch through the default keymap");
+    };
+    assert!(
+        !(crate::apps::is_mouse_residue_chord(alt_open_bracket.modifiers, &alt_open_bracket.key)
+            && crate::apps::mouse_chord_is_residue(last_mouse, later))
+    );
+    assert_eq!(
+        super::dispatch_split_rotation(&mut center, 1, &action, last_mouse, later),
+        Some(true),
+    );
+    let rotated_layout = center.layout(bounds);
+    assert_ne!(rotated_layout, initial_layout);
+    assert_eq!(rotated_layout[0].1.cols, 80);
+    assert_eq!(rotated_layout[0].1.rows, 12);
 }

@@ -1,5 +1,5 @@
 //! New-terminal creation glue extracted from `run.rs` (pinned by the file-size
-//! ratchet). The wizard UI lives in [`crate::terminal_wizard`]; on submit the
+//! ratchet). The wizard UI lives in `crate::terminal_wizard`; on submit the
 //! loop persists the row (tiny best-effort upsert) and stages a placeholder
 //! leaf via [`push_terminal_group`] — the actual spawn resolution (which can
 //! open SQLite, shell out to git, and probe sandbox backends) rides the
@@ -41,6 +41,22 @@ pub(crate) fn taken_names(
         }
     }
     taken
+}
+
+/// Choose a terminal name by exact equality. Git branch nesting rules do not
+/// apply to terminal registry names, where `ops` and `ops/shell` are distinct.
+pub(crate) fn unique_name(seed: &str, taken: &[String]) -> String {
+    if !taken.iter().any(|name| name == seed) {
+        return seed.to_string();
+    }
+    let mut suffix = 1;
+    loop {
+        let candidate = format!("{seed}-{suffix}");
+        if !taken.iter().any(|name| name == &candidate) {
+            return candidate;
+        }
+        suffix += 1;
+    }
 }
 
 /// Open the new-terminal wizard, seeding it with existing terminal names so its
@@ -101,7 +117,7 @@ pub(crate) fn record_observed(name: &str, backend: &str) {
 
 /// This session's wizard-submitted `(connection, sandbox)` choices, keyed by
 /// the unique terminal name. The off-thread materialize/prewarm workers consult
-/// this BEFORE the DB row ([`crate::run::terminal_launch_for`]) so a failed
+/// this BEFORE the DB row (`crate::run::terminal_launch_for`) so a failed
 /// best-effort [`persist`] can never silently downgrade what actually spawns in
 /// the live session (e.g. a remote-ssh or sandboxed terminal to a plain host
 /// shell). Process-wide for the same reason as `agent::request_force_host`: the
@@ -179,7 +195,7 @@ pub(crate) fn fresh_group(name: &str, panes: &mut Panes) -> crate::session::Work
 /// what every re-open used to do — throws both away.
 ///
 /// Ids are remapped onto a fresh disjoint range (with all four id-keyed side
-/// maps, via [`crate::workspace_pool::remap_group_ids`]) so a persisted id can't
+/// maps, via `crate::workspace_pool::remap_group_ids`) so a persisted id can't
 /// alias a live pane of some other resident workspace.
 ///
 /// The indexed SELECT runs on `spawn_blocking`; only the owned rows cross back
@@ -187,6 +203,7 @@ pub(crate) fn fresh_group(name: &str, panes: &mut Panes) -> crate::session::Work
 pub(crate) struct RestoreDone {
     pub workspace: String,
     pub name: String,
+    pub request_id: crate::perf_timing::PaneRequestId,
     pub restored: Result<
         Option<(
             String,
@@ -203,6 +220,7 @@ pub(crate) struct RestoreDone {
 pub(crate) fn request_restore(
     workspace: String,
     name: String,
+    request_id: crate::perf_timing::PaneRequestId,
     tx: tokio::sync::mpsc::UnboundedSender<RestoreDone>,
     waker: termwiz::terminal::TerminalWaker,
 ) {
@@ -213,6 +231,7 @@ pub(crate) fn request_restore(
         let _ = tx.send(RestoreDone {
             workspace,
             name,
+            request_id,
             restored,
         }); // best-effort: send: the UI may have exited
         let _ = waker.wake(); // best-effort: waker pulse: completion must wake the blocked loop
@@ -237,6 +256,7 @@ pub(crate) fn finish_restore(
         name: name.to_string(),
         kind: GroupKind::Terminal,
         path: String::new(),
+        git_identity: None,
         tabs,
         active_tab,
         epoch: crate::session::next_group_epoch(),
@@ -440,6 +460,56 @@ mod tests {
         assert!(
             !taken.contains(&"home".to_string()),
             "a worktree group is not a terminal name"
+        );
+    }
+
+    #[test]
+    fn submitting_a_nested_terminal_name_preserves_the_existing_row_and_group() {
+        use thegn_core::store::WorkspaceStore;
+
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        write_terminal_row(&db, &choice("ops", "local", "")).unwrap();
+        write_terminal_row(&db, &choice("ops/shell", "ssh", "bwrap")).unwrap();
+        let original = db
+            .terminals()
+            .unwrap()
+            .into_iter()
+            .find(|row| row.name == "ops/shell")
+            .unwrap();
+        let mut session = test_session();
+        session
+            .worktrees
+            .push(crate::session::WorktreeGroup::terminal("ops"));
+        session
+            .worktrees
+            .push(crate::session::WorktreeGroup::terminal("ops/shell"));
+        let names = taken_names(&session, &db.terminals().unwrap());
+        let mut submitted = choice("ops/shell", "local", "");
+        submitted.name = unique_name(&submitted.name, &names);
+        assert_eq!(submitted.name, "ops/shell-1");
+
+        write_terminal_row(&db, &submitted).unwrap();
+        let mut panes = test_panes();
+        push_terminal_group(&mut session, &mut panes, &submitted);
+
+        let rows = db.terminals().unwrap();
+        let preserved = rows.iter().find(|row| row.name == "ops/shell").unwrap();
+        assert_eq!(preserved.kind, original.kind);
+        assert_eq!(preserved.connection_string, original.connection_string);
+        assert!(rows.iter().any(|row| row.name == "ops/shell-1"));
+        assert_eq!(
+            session
+                .worktrees
+                .iter()
+                .filter(|group| group.kind == GroupKind::Terminal && group.name == "ops/shell")
+                .count(),
+            1
+        );
+        assert!(
+            session
+                .worktrees
+                .iter()
+                .any(|group| group.name == "ops/shell-1")
         );
     }
 

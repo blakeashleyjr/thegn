@@ -103,6 +103,21 @@ const NO_REDEEM: &str = "only the owner's phone answers approvals";
 const NO_HALT: &str = "only the operator halts automations";
 const NO_REMOTE_PROBE: &str =
     "a health probe runs a command inside a remote sandbox; ask the operator (`thegn env status`)";
+const NO_DAEMON_NETWORK: &str = "fetches a URL from the daemon host and can reach its loopback services (exec scope); never reachable by the Lead";
+
+const NO_ACTIONS: &str = "the native action palette dispatches host-UI, git and exec capabilities; the Lead uses the specific verbs it is allowed";
+const NO_VIEWS: &str = "view topics carry unredacted pane, notification and share bodies; the Lead reads through events and its own verbs";
+const NO_WS_TICKET: &str = "a WebSocket ticket is a browser credential; the Lead holds a bearer token and reads events over its listener";
+const NO_LAUNCH_MENU: &str = "the launch menu is the operator's; the Lead opens a configured agent by name with sessions.open";
+const NO_FORGE_WRITE: &str =
+    "acts on the forge with the operator's credentials, outside any sandbox";
+const NO_HOST_WORKTREES: &str =
+    "adds, removes or renames workspaces and worktrees on the host, outside any sandbox";
+const NO_OPERATOR_UI: &str = "operator UI state (sidebar order, tray read marks); the Lead acknowledges notifications with notifications.ack";
+const NO_BINDINGS: &str =
+    "account bindings choose which credentials a worktree uses; operator-only";
+const NO_POOL: &str = "resizes the remote pool the operator pays for";
+const NO_INFO: &str = "the Info report describes the effective sandbox, backend and overrides the Lead is confined by; the Lead reads worktrees.list and me";
 
 /// The confinement table: one explicit row per verb. No wildcard arm, so a new
 /// [`Verb`] fails to compile until someone decides its row.
@@ -145,7 +160,6 @@ pub fn rule(verb: Verb) -> Rule {
         | Verb::AutomationsList
         | Verb::AutomationsTest
         | Verb::SkillsList
-        | Verb::PreviewFetch
         | Verb::ModelProxyStatus
         | Verb::ModelProxyStats
         | Verb::AutopilotStatus
@@ -157,14 +171,26 @@ pub fn rule(verb: Verb) -> Rule {
         | Verb::ProducersStatus
         | Verb::ZonesList
         | Verb::LayoutRead
-        | Verb::Me => Rule::Allow,
+        | Verb::SessionModel
+        | Verb::SubscribeLayout
+        // THE-2878: the cloud-worker ledger and recorded (untrusted) events.
+        | Verb::WorkersList
+        | Verb::WorkersStatus
+        | Verb::WorkersTranscript
+        | Verb::Me
+        // Native-client verbs: read-only, the same data class as the reads
+        // above. `hello` is the greeting with the caller's own scopes (`me`);
+        // the PR queue is cached forge facts (`pr.status`, `merge.list`);
+        // the workspace list is the registry `worktrees.list` already shows.
+        | Verb::Hello
+        | Verb::PrQueueList
+        | Verb::WorkspacesList => Rule::Allow,
 
         // Data-only writes: thegn's own DB rows, tracker writes, owned
         // container lifecycle, the trusted-config MCP reload. None takes an
         // argv, env, hook or free path.
         Verb::KillSession
         | Verb::RecordSession
-        | Verb::CalendarIngest
         | Verb::NotifyPush
         | Verb::McpProxyReload
         | Verb::ProjectCreate
@@ -193,7 +219,18 @@ pub fn rule(verb: Verb) -> Rule {
         // `issues_*_confined` path, which needs an owner approval per call.
         // (THE-2222): a profile's env is returned only for the Lead's own
         // profile; the daemon checks the label and the profile.
-        Verb::IssuesUpdate | Verb::IssuesComment | Verb::McpProxyProfileEnv => Rule::AllowIf,
+        Verb::IssuesCreate
+        | Verb::IssuesUpdate
+        | Verb::IssuesComment
+        | Verb::McpProxyProfileEnv => Rule::AllowIf,
+        // THE-2878: the daemon's `workers_*_confined` path records the Lead as
+        // the owner on spawn and refuses to drive a worker it does not own.
+        Verb::WorkersSpawn | Verb::WorkersSend | Verb::WorkersInterrupt | Verb::WorkersCancel => {
+            Rule::AllowIf
+        }
+        // Collection is constrained to an owned worker and registered target
+        // worktree by the daemon; this does not grant general host Git.
+        Verb::WorkersCollect => Rule::AllowIf,
         // b155 (6a, 6f).
         Verb::ApprovalsRedeem => Rule::Refuse(NO_REDEEM),
         Verb::AutomationsHalt => Rule::Refuse(NO_HALT),
@@ -208,14 +245,47 @@ pub fn rule(verb: Verb) -> Rule {
         Verb::AgentDispatch | Verb::AgentRun => Rule::Refuse(NO_AGENT_DISPATCH),
         Verb::Split => Rule::Refuse(NO_SPLIT),
         Verb::Attach | Verb::Detach | Verb::Resize => Rule::Refuse(NO_ATTACH),
-        Verb::LayoutWrite => Rule::Refuse(NO_LAYOUT_WRITE),
+        // THE-111: applying a layout rewrites the operator's panes, like
+        // layout.write, so the Lead is refused it.
+        Verb::LayoutWrite | Verb::ApplyLayout => Rule::Refuse(NO_LAYOUT_WRITE),
         Verb::OpenWorktree | Verb::OpenEditor => Rule::Refuse(NO_HOST_UI),
-        Verb::GitStage | Verb::GitCommit | Verb::WorktreeCreate => Rule::Refuse(NO_HOST_GIT),
+        Verb::GitStage
+        | Verb::GitCommit
+        | Verb::WorktreeCreate
+        // Native-client git panel: all run git on the host (hooks, filters,
+        // textconv/external diff drivers) or mutate the index/worktree.
+        | Verb::GitDiff
+        | Verb::GitUnstage
+        | Verb::GitDiscard
+        | Verb::GitStageLines
+        | Verb::GitSync => Rule::Refuse(NO_HOST_GIT),
+        // Native-client verbs (WS tickets, action palette, view streams, CI
+        // control, launch menu, workspace and sidebar management, bindings,
+        // pool sizing): refused by default; none is needed by the Lead.
+        Verb::ActionsList | Verb::ActionsInvoke => Rule::Refuse(NO_ACTIONS),
+        Verb::ViewsSubscribe | Verb::ViewsGet => Rule::Refuse(NO_VIEWS),
+        Verb::WsTicket => Rule::Refuse(NO_WS_TICKET),
+        Verb::LaunchCatalog => Rule::Refuse(NO_LAUNCH_MENU),
+        Verb::LaunchOpen => Rule::Refuse(EXEC_ONLY),
+        Verb::CiRerun | Verb::CiCancel | Verb::CiTrigger | Verb::PrQueueAdd | Verb::PrQueueRefresh => {
+            Rule::Refuse(NO_FORGE_WRITE)
+        }
+        Verb::InfoGet => Rule::Refuse(NO_INFO),
+        Verb::WorkspacesAdd
+        | Verb::WorkspacesRemove
+        | Verb::WorktreeRemove
+        | Verb::WorktreeRename => Rule::Refuse(NO_HOST_WORKTREES),
+        Verb::SidebarReorder | Verb::NotifyMarkRead | Verb::NotifyMarkAllRead => {
+            Rule::Refuse(NO_OPERATOR_UI)
+        }
+        Verb::BindingsList | Verb::BindingsSet => Rule::Refuse(NO_BINDINGS),
+        Verb::PoolTargetAdjust => Rule::Refuse(NO_POOL),
         Verb::SearchReplace | Verb::SkillsSeed | Verb::ProjectNewFeature => {
             Rule::Refuse(NO_HOST_WRITE)
         }
         Verb::LaunchPreset | Verb::ToolsRun => Rule::Refuse(EXEC_ONLY),
-        Verb::EnvStatus => Rule::Refuse(NO_REMOTE_PROBE),
+        Verb::PreviewFetch => Rule::Refuse(NO_DAEMON_NETWORK),
+        Verb::EnvStatus | Verb::PlacementInspect => Rule::Refuse(NO_REMOTE_PROBE),
         Verb::IssuePairing
         | Verb::WorktreeSandboxProfileSet
         | Verb::ListPairings
@@ -233,7 +303,8 @@ pub fn rule(verb: Verb) -> Rule {
         | Verb::MigrateSession
         | Verb::ModelProxyStart
         | Verb::ModelProxyStop
-        | Verb::ApprovalsResolve => Rule::Refuse(ADMIN_ONLY),
+        | Verb::ApprovalsResolve
+        | Verb::WorkersApprove => Rule::Refuse(ADMIN_ONLY),
         // THE-2197: a Lead that paused automations can never restart them.
         Verb::AutomationsResume => Rule::Refuse(NO_RESUME),
     }
@@ -248,6 +319,10 @@ pub struct AgentShape<'a> {
     pub widen_permissions: bool,
     pub fork: bool,
     pub native_session_id: bool,
+    /// `AgentLaunch::resume` is set: resume a named harness session in place.
+    pub resume: bool,
+    /// `AgentLaunch::continue_last`: continue the harness's latest session.
+    pub continue_last: bool,
 }
 
 /// The parts of a `sessions.open` request the confinement looks at.
@@ -260,6 +335,10 @@ pub struct OpenShape<'a> {
     pub agent: Option<AgentShape<'a>>,
     pub already_capped: bool,
     pub automation_origin: bool,
+    /// `program` was set: a raw program (the TUI) instead of a named agent.
+    pub program_set: bool,
+    /// `parent_session` was set: a lineage hint the Lead does not supply.
+    pub parent_session_set: bool,
 }
 
 /// What a transport knows about a request when it checks confinement.
@@ -315,6 +394,8 @@ pub enum ConfineRefusal {
     /// `sessions.input` into a session the Lead did not open (or one that is
     /// gone, or no longer the session the Lead opened under that id).
     NotLeadWorker(String),
+    /// A worker verb on a cloud worker the Lead did not spawn (THE-2878).
+    NotLeadCloudWorker(String),
 }
 
 fn capability(verb: Verb) -> &'static str {
@@ -374,6 +455,10 @@ impl std::fmt::Display for ConfineRefusal {
                 "sessions.input into {session} is refused: the Lead may only answer a live \
                  worker it opened itself"
             ),
+            ConfineRefusal::NotLeadCloudWorker(worker) => write!(
+                f,
+                "cloud worker {worker} is refused: the Lead may only drive a worker it spawned"
+            ),
         }
     }
 }
@@ -400,7 +485,14 @@ pub fn check(verb: Verb, req: &RequestShape<'_>) -> Result<(), ConfineRefusal> {
                 crate::lead_input::check(bytes).map_err(ConfineRefusal::Input)
             }
             (
-                Verb::IssuesUpdate | Verb::IssuesComment | Verb::McpProxyProfileEnv,
+                Verb::IssuesCreate
+                | Verb::IssuesUpdate
+                | Verb::IssuesComment
+                | Verb::McpProxyProfileEnv
+                | Verb::WorkersSpawn
+                | Verb::WorkersSend
+                | Verb::WorkersInterrupt
+                | Verb::WorkersCancel,
                 RequestShape::DaemonGated,
             ) => Ok(()),
             _ => Err(ConfineRefusal::Unshaped(verb)),
@@ -414,6 +506,12 @@ fn check_open(open: &OpenShape<'_>) -> Result<(), ConfineRefusal> {
     }
     if open.env_len > 0 {
         return Err(ConfineRefusal::EnvOverride);
+    }
+    if open.program_set {
+        return Err(ConfineRefusal::Field("program"));
+    }
+    if open.parent_session_set {
+        return Err(ConfineRefusal::Field("parent_session"));
     }
     let Some(agent) = open.agent.filter(|a| !a.name.trim().is_empty()) else {
         return Err(ConfineRefusal::NoAgent);
@@ -429,6 +527,14 @@ fn check_open(open: &OpenShape<'_>) -> Result<(), ConfineRefusal> {
     }
     if agent.fork || agent.native_session_id {
         return Err(ConfineRefusal::Field("fork"));
+    }
+    // An in-place resume reattaches a harness transcript the Lead did not
+    // start: a stronger form of what the `fork` refusal blocks (THE-3417).
+    if agent.resume {
+        return Err(ConfineRefusal::Field("resume"));
+    }
+    if agent.continue_last {
+        return Err(ConfineRefusal::Field("continue_last"));
     }
     if agent.prompt_len > MAX_LEAD_PROMPT_BYTES {
         return Err(ConfineRefusal::PromptTooLarge {
@@ -499,19 +605,32 @@ pub const REDACTED_CREDENTIAL: &str = "[redacted credential]";
 /// [`crate::control::parse_token`] accepts, with [`REDACTED_CREDENTIAL`].
 /// Defense in depth for a Lead-confined `sessions.snapshot`; borrowed when
 /// nothing matched.
+///
+/// The snapshot is a repaint frame, so a token soft-wrapped across rows has
+/// the encoder's SGR reset and cursor move between its halves, and a coloured
+/// token holds SGR runs (THE-3389). Terminal sequences that print nothing
+/// (CSI, OSC, CR, LF) are skipped between token characters; OSC payloads are
+/// sanitized independently before the sequences are kept after the marker.
 pub fn redact_credentials(text: &str) -> Cow<'_, str> {
     let bytes = text.as_bytes();
-    let token_len = 5 + TOKEN_ID_HEX + 1 + TOKEN_SECRET_HEX;
     let mut out: Option<String> = None;
     let mut last = 0;
     let mut i = 0;
-    while i + token_len <= bytes.len() {
-        if credential_at(bytes, i) {
+    while i < bytes.len() {
+        if let Some((end, kept)) = credential_at(bytes, i) {
             let o = out.get_or_insert_with(|| String::with_capacity(text.len()));
-            // `i` and `last` sit on ASCII bytes, so both are char boundaries.
+            // `i`, `last`, `end` and every kept range sit on ASCII bytes, so
+            // all are char boundaries.
             o.push_str(&text[last..i]);
             o.push_str(REDACTED_CREDENTIAL);
-            i += token_len;
+            for (from, to) in kept {
+                // An OSC may carry printable payload text, including a second
+                // credential. Redact that payload independently before
+                // preserving its terminal sequence.
+                let sequence = &text[from..to];
+                o.push_str(&redact_credentials(sequence));
+            }
+            i = end;
             last = i;
         } else {
             i += 1;
@@ -526,17 +645,76 @@ pub fn redact_credentials(text: &str) -> Cow<'_, str> {
     }
 }
 
-fn credential_at(b: &[u8], i: usize) -> bool {
-    let lower_hex = |s: &[u8]| {
-        s.iter()
-            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(c))
-    };
-    let rest = &b[i..];
+/// The end of a non-printing terminal sequence starting at `i` (CR, LF, a
+/// CSI `ESC [ … final`, or an OSC `ESC ] … BEL|ESC \`), or `None`.
+fn invisible_seq_end(b: &[u8], i: usize) -> Option<usize> {
+    match b.get(i)? {
+        b'\r' | b'\n' => Some(i + 1),
+        0x1b => match b.get(i + 1)? {
+            b'[' => {
+                let mut j = i + 2;
+                while let Some(&c) = b.get(j) {
+                    match c {
+                        0x20..=0x3f => j += 1,
+                        0x40..=0x7e => return Some(j + 1),
+                        _ => return None,
+                    }
+                }
+                None
+            }
+            b']' => {
+                let mut j = i + 2;
+                while let Some(&c) = b.get(j) {
+                    match c {
+                        0x07 => return Some(j + 1),
+                        0x1b if b.get(j + 1) == Some(&b'\\') => return Some(j + 2),
+                        0x1b => return None,
+                        _ => j += 1,
+                    }
+                }
+                None
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Match a credential starting exactly at `i`, tolerating invisible terminal
+/// sequences between (never before or after) its characters. Returns the end
+/// of the match and the skipped sequences' byte ranges.
+fn credential_at(b: &[u8], i: usize) -> Option<(usize, Vec<(usize, usize)>)> {
+    let lower_hex = |c: u8| c.is_ascii_digit() || (b'a'..=b'f').contains(&c);
+    let token_len = 5 + TOKEN_ID_HEX + 1 + TOKEN_SECRET_HEX;
     let id_end = 5 + TOKEN_ID_HEX;
-    (rest.starts_with(b"tgc1_") || rest.starts_with(b"tgp1_"))
-        && lower_hex(&rest[5..id_end])
-        && rest[id_end] == b'_'
-        && lower_hex(&rest[id_end + 1..id_end + 1 + TOKEN_SECRET_HEX])
+    if b.get(i) != Some(&b't') {
+        return None;
+    }
+    let mut kept = Vec::new();
+    let mut j = i;
+    for k in 0..token_len {
+        if k > 0 {
+            while let Some(end) = invisible_seq_end(b, j) {
+                kept.push((j, end));
+                j = end;
+            }
+        }
+        let c = *b.get(j)?;
+        let ok = match k {
+            0 => c == b't',
+            1 => c == b'g',
+            2 => c == b'c' || c == b'p',
+            3 => c == b'1',
+            4 => c == b'_',
+            k if k == id_end => c == b'_',
+            _ => lower_hex(c),
+        };
+        if !ok {
+            return None;
+        }
+        j += 1;
+    }
+    Some((j, kept))
 }
 
 #[cfg(test)]
@@ -566,6 +744,7 @@ mod tests {
         (Verb::SearchSessions, Allow),
         (Verb::FleetList, Allow),
         (Verb::EnvStatus, Refuse),
+        (Verb::PlacementInspect, Refuse),
         (Verb::MigrateSession, Refuse),
         (Verb::ListWorktrees, Allow),
         (Verb::OpenSession, AllowIf),
@@ -578,7 +757,7 @@ mod tests {
         (Verb::KillSession, Allow),
         (Verb::OpenWorktree, Refuse),
         (Verb::OpenEditor, Refuse),
-        (Verb::PreviewFetch, Allow),
+        (Verb::PreviewFetch, Refuse),
         (Verb::Wait, Allow),
         (Verb::Split, Refuse),
         (Verb::LaunchPreset, Refuse),
@@ -591,7 +770,6 @@ mod tests {
         (Verb::MergeClear, Allow),
         (Verb::CalendarEvents, Allow),
         (Verb::CalendarClocks, Allow),
-        (Verb::CalendarIngest, Allow),
         (Verb::Events, Allow),
         (Verb::LeaseStatus, Allow),
         (Verb::Me, Allow),
@@ -622,6 +800,7 @@ mod tests {
         (Verb::ProjectNewFeature, Refuse),
         (Verb::IssuesList, Allow),
         (Verb::IssuesGet, Allow),
+        (Verb::IssuesCreate, AllowIf),
         (Verb::IssuesUpdate, AllowIf),
         (Verb::IssuesComment, AllowIf),
         (Verb::DispatchesList, Allow),
@@ -679,6 +858,49 @@ mod tests {
         (Verb::ZoneAssign, Allow),
         (Verb::LayoutRead, Allow),
         (Verb::LayoutWrite, Refuse),
+        (Verb::SessionModel, Allow),
+        (Verb::ApplyLayout, Refuse),
+        (Verb::SubscribeLayout, Allow),
+        (Verb::WorkersSpawn, AllowIf),
+        (Verb::WorkersList, Allow),
+        (Verb::WorkersStatus, Allow),
+        (Verb::WorkersTranscript, Allow),
+        (Verb::WorkersSend, AllowIf),
+        (Verb::WorkersInterrupt, AllowIf),
+        (Verb::WorkersCollect, AllowIf),
+        (Verb::WorkersCancel, AllowIf),
+        (Verb::WorkersApprove, Refuse),
+        (Verb::Hello, Allow),
+        (Verb::PrQueueList, Allow),
+        (Verb::WorkspacesList, Allow),
+        (Verb::LaunchCatalog, Refuse),
+        (Verb::LaunchOpen, Refuse),
+        (Verb::ViewsSubscribe, Refuse),
+        (Verb::ViewsGet, Refuse),
+        (Verb::ActionsList, Refuse),
+        (Verb::ActionsInvoke, Refuse),
+        (Verb::WsTicket, Refuse),
+        (Verb::CiRerun, Refuse),
+        (Verb::CiCancel, Refuse),
+        (Verb::CiTrigger, Refuse),
+        (Verb::GitSync, Refuse),
+        (Verb::GitDiff, Refuse),
+        (Verb::GitUnstage, Refuse),
+        (Verb::GitDiscard, Refuse),
+        (Verb::GitStageLines, Refuse),
+        (Verb::BindingsList, Refuse),
+        (Verb::BindingsSet, Refuse),
+        (Verb::WorkspacesAdd, Refuse),
+        (Verb::WorkspacesRemove, Refuse),
+        (Verb::WorktreeRemove, Refuse),
+        (Verb::WorktreeRename, Refuse),
+        (Verb::SidebarReorder, Refuse),
+        (Verb::PoolTargetAdjust, Refuse),
+        (Verb::NotifyMarkRead, Refuse),
+        (Verb::NotifyMarkAllRead, Refuse),
+        (Verb::InfoGet, Refuse),
+        (Verb::PrQueueAdd, Refuse),
+        (Verb::PrQueueRefresh, Refuse),
     ];
 
     fn kind(r: Rule) -> Kind {
@@ -807,6 +1029,89 @@ mod tests {
         }
     }
 
+    /// THE-3389: a Lead snapshot is a repaint frame, not plain text. A token
+    /// soft-wrapped across rows carries the encoder's reset + cursor move
+    /// between its halves, and a coloured token carries SGR runs; both must
+    /// still be redacted, keeping the interleaved sequences so the frame's
+    /// layout survives.
+    #[test]
+    fn redact_credentials_sees_through_wraps_and_sgr() {
+        use crate::term_snapshot::{ScreenSnapshot, SnapCell, encode_ansi};
+        let id = "0123abcd";
+        let secret = "e".repeat(64);
+        let token = format!("tgc1_{id}_{secret}");
+
+        // The real encoder: `token=` at column 0 of an 80-column pane puts
+        // the 78-byte token across the row boundary.
+        let line = format!("token={token}");
+        let cols = 80u16;
+        let rows = 3u16;
+        let mut cells = vec![SnapCell::default(); cols as usize * rows as usize];
+        for (cell, ch) in cells.iter_mut().zip(line.chars()) {
+            cell.text = ch.to_string();
+        }
+        let snap = ScreenSnapshot {
+            rows,
+            cols,
+            cursor: (0, 0),
+            cursor_visible: true,
+            alt_screen: false,
+            app_cursor: false,
+            bracketed_paste: false,
+            modify_other_keys: 0,
+            mouse: 0,
+            sgr_mouse: false,
+            utf8_mouse: false,
+            focus_reporting: false,
+            application_keypad: false,
+            alternate_scroll: false,
+            kitty_keyboard_flags: 0,
+            title: String::new(),
+            history_tail: String::new(),
+            cells,
+            seq: 0,
+        };
+        let frame = String::from_utf8(encode_ansi(&snap)).unwrap();
+        assert!(!frame.contains(&token), "the frame splits the token");
+        let got = redact_credentials(&frame);
+        assert!(!got.contains(&secret[..8]), "{got:?}");
+        assert!(got.contains(REDACTED_CREDENTIAL), "{got:?}");
+        // The second row's cursor move survives.
+        assert!(got.contains("\x1b[2;1H"), "{got:?}");
+
+        // Hand-built shapes: CR/LF wrap and SGR colouring.
+        let (head, tail) = token.split_at(40);
+        for (text, keep) in [
+            (format!("x{head}\r\n{tail}y"), "\r\n"),
+            (
+                format!("x\x1b[31m{head}\x1b[0;1m{tail}\x1b[0my"),
+                "\x1b[0;1m",
+            ),
+        ] {
+            let got = redact_credentials(&text);
+            assert!(!got.contains(&secret[..8]), "{text:?} -> {got:?}");
+            assert!(got.starts_with('x') && got.ends_with('y'), "{got:?}");
+            assert!(got.contains(REDACTED_CREDENTIAL), "{got:?}");
+            assert!(got.contains(keep), "{got:?}");
+        }
+
+        // An OSC payload can carry a second complete credential. Sanitizing
+        // the wrapped token must not pass the skipped payload through raw.
+        let second = format!("tgc1_0123abcd_{}", "f".repeat(64));
+        let nested = format!("x{head}\x1b]0;{second}\x07{tail}y");
+        let got = redact_credentials(&nested);
+        assert_eq!(got.matches(REDACTED_CREDENTIAL).count(), 2, "{got:?}");
+        assert!(!got.contains(&secret[..8]), "{got:?}");
+        assert!(!got.contains(&"f".repeat(8)), "{got:?}");
+
+        // A broken token stays untouched even with sequences in between.
+        let clean = format!("{head}\x1b[0m{}", &tail[1..]);
+        assert!(matches!(
+            redact_credentials(&clean),
+            std::borrow::Cow::Borrowed(_)
+        ));
+    }
+
     #[test]
     fn lead_may_pause_automations_but_never_resume_them() {
         // THE-2197: the kill switch is one-way for the Lead.
@@ -922,6 +1227,20 @@ mod tests {
     }
 
     #[test]
+    fn a_program_or_a_parent_session_is_refused() {
+        let program = OpenShape {
+            program_set: true,
+            ..good_open()
+        };
+        assert_eq!(open(program), Err(ConfineRefusal::Field("program")));
+        let parent = OpenShape {
+            parent_session_set: true,
+            ..good_open()
+        };
+        assert_eq!(open(parent), Err(ConfineRefusal::Field("parent_session")));
+    }
+
+    #[test]
     fn env_is_refused() {
         let shape = OpenShape {
             env_len: 1,
@@ -976,6 +1295,16 @@ mod tests {
             AgentShape {
                 name: "coder",
                 native_session_id: true,
+                ..AgentShape::default()
+            },
+            AgentShape {
+                name: "coder",
+                resume: true,
+                ..AgentShape::default()
+            },
+            AgentShape {
+                name: "coder",
+                continue_last: true,
                 ..AgentShape::default()
             },
         ] {

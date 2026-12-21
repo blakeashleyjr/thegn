@@ -7,13 +7,17 @@
 /// wire snapshot does not pin), or `—` (none). For query-string routes the
 /// request cell names the query type.
 pub static ROUTE_TYPES: &[(&str, &str, &str)] = &[
-    ("me", "—", "{pairing_id, label, scopes}"),
+    ("me", "—", "{pairing_id, label, scopes, expires_at?, hard_expires_at?}"),
     ("fleet.list", "—", "{generated_ms, view, cost, agents}"),
     (
         "env.status",
         "WorktreeQuery",
         "{generated_ms, worktree, env, provider, sandbox_id, state, cost, health}",
     ),
+    ("hello", "—", "{proto, server, features, scopes}"),
+    ("actions.list", "—", "ActionsListReply"),
+    ("actions.invoke", "ActionInvokeReq", "ActionInvokeReply"),
+    ("auth.ws_ticket", "—", "{ticket, protocols, expires_at}"),
     ("sessions.list", "—", "{sessions:[SessionInfo]}"),
     (
         "sessions.search",
@@ -21,6 +25,8 @@ pub static ROUTE_TYPES: &[(&str, &str, &str)] = &[
         "SessionSearchReply",
     ),
     ("sessions.open", "OpenSpec", "SessionInfo"),
+    ("launch.catalog", "—", "LaunchCatalogReply"),
+    ("launch.open", "LaunchOpenReq", "LaunchOpenReply"),
     ("sessions.fork", "ForkSpec", "SessionInfo"),
     (
         "sessions.snapshot",
@@ -29,6 +35,13 @@ pub static ROUTE_TYPES: &[(&str, &str, &str)] = &[
     ),
     ("sessions.layout", "—", "LayoutSnapshot"),
     ("sessions.layout_update", "LayoutUpdate", "LayoutSnapshot"),
+    ("session.model", "—", "SessionModel"),
+    (
+        "session.apply_layout",
+        "ApplyLayoutRequest",
+        "LayoutApplyReply",
+    ),
+    ("session.subscribe_layout", "—", "{stream}"),
     ("sessions.input", "InputBody", "{sent}"),
     ("sessions.resize", "ResizeBody", "{resized}"),
     ("sessions.wait", "WaitBody", "WaitOutcome"),
@@ -38,6 +51,8 @@ pub static ROUTE_TYPES: &[(&str, &str, &str)] = &[
     ("sessions.attach", "AttachQuery", "{stream}"),
     ("sessions.kill", "—", "{killed}"),
     ("events.subscribe", "EventsQuery", "{stream}"),
+    ("views.subscribe", "ViewCommand", "{stream}"),
+    ("views.get", "—", "ViewReply"),
     (
         "leases.list",
         "—",
@@ -46,6 +61,32 @@ pub static ROUTE_TYPES: &[(&str, &str, &str)] = &[
     ("worktrees.list", "—", "{worktrees:[WorktreeInfo]}"),
     ("worktrees.create", "WorktreeCreateReq", "WorktreeInfo"),
     ("folders.assign", "FolderAssignReq", "{ok}"),
+    (
+        "worktrees.remove",
+        "WorktreeRemoveReq",
+        "WorktreeRemoveReply",
+    ),
+    ("worktrees.rename", "WorktreeRenameReq", "WorktreeInfo"),
+    ("sidebar.reorder", "SidebarReorderReq", "{ok}"),
+    ("workspaces.list", "—", "{workspaces:[WorkspaceInfo]}"),
+    ("workspaces.add", "WorkspaceAddReq", "WorkspaceInfo"),
+    (
+        "workspaces.remove",
+        "WorkspaceRemoveReq",
+        "WorkspaceRemoveReply",
+    ),
+    ("bindings.list", "BindingsQuery", "BindingsReply"),
+    ("bindings.set", "BindingSetReq", "BindingsReply"),
+    ("pool.target_adjust", "PoolTargetReq", "PoolTargetReply"),
+    ("notify.mark_read", "NotifyMarkReadReq", "{ok}"),
+    ("notify.mark_all_read", "NotifyMarkAllReadReq", "{ok}"),
+    ("git.sync", "GitSyncReq", "GitSyncReply"),
+    ("git.diff", "GitDiffQuery", "GitDiffReply"),
+    ("git.unstage", "GitUnstageReq", "GitUnstageReply"),
+    ("git.discard", "GitDiscardReq", "GitDiscardReply"),
+    ("git.stage_lines", "GitStageLinesReq", "GitStageLinesReply"),
+    ("search.query", "SearchQueryReq", "SearchQueryReply"),
+    ("search.replace", "SearchReplaceReq", "SearchReplaceReply"),
     (
         "worktrees.sandbox_profile",
         "SandboxProfileQuery",
@@ -64,8 +105,9 @@ pub static ROUTE_TYPES: &[(&str, &str, &str)] = &[
     (
         "issues.list",
         "IssuesQuery",
-        "{issues, complete, incomplete}",
+        "{issues, cursor, complete, incomplete}",
     ),
+    ("issues.create", "{IssueDraft}", "{Issue}"),
     ("issues.get", "IssueRepoQuery", "{IssueDetail}"),
     ("issues.update", "{IssuePatch}", "{Issue}"),
     ("issues.comment", "CommentBody", "{commented}"),
@@ -98,8 +140,24 @@ pub static ROUTE_TYPES: &[(&str, &str, &str)] = &[
     ("merge.add", "MergeBody", "{queued, message}"),
     ("merge.clear", "MergeBody", "{cleared}"),
     ("pr.status", "—", "{prs:[PrStatusRow]}"),
+    ("pr_queue.list", "PrQueueQuery", "PrQueueListReply"),
+    ("pr_queue.add", "PrQueueAddReq", "PrQueueAddReply"),
+    (
+        "pr_queue.refresh",
+        "PrQueueRefreshReq",
+        "PrQueueRefreshReply",
+    ),
+    ("info.get", "InfoQuery", "InfoReply"),
+    (
+        "placement.inspect",
+        "PlacementInspectQuery",
+        "PlacementInspectReply",
+    ),
     ("ci.runs", "{worktree, limit}", "CiRunsReply"),
     ("ci.logs", "{worktree, run, job, tail_lines}", "CiLogsReply"),
+    ("ci.rerun", "CiRerunReq", "CiRerunReply"),
+    ("ci.cancel", "CiCancelReq", "CiCancelReply"),
+    ("ci.trigger", "CiTriggerReq", "CiTriggerReply"),
     (
         "agent.sessions",
         "AgentSessionsQuery",
@@ -153,6 +211,29 @@ pub static ROUTE_TYPES: &[(&str, &str, &str)] = &[
     // b155 Lead spine.
     ("approvals.redeem", "{nonce, decision}", "{resolved}"),
     ("automations.halt", "{keep_sessions}", "{paused, killed}"),
+    // Agent-only cloud worker requests (THE-2878) are registered below;
+    // response DTOs still need schema-backed snapshot coverage.
+    (
+        "workers.spawn",
+        "{env, worktree, prompt, billing, model, effort, budget_usd, issue_id}",
+        "{worker: WorkerView}",
+    ),
+    ("workers.list", "{env, active}", "{workers:[WorkerView]}"),
+    ("workers.status", "{id}", "{worker: WorkerView}"),
+    (
+        "workers.transcript",
+        "{id, after_seq, limit}",
+        "{id, events:[WorkerEventView], next_after_seq}",
+    ),
+    ("workers.send", "{id, message}", "{sent}"),
+    ("workers.interrupt", "{id}", "{interrupted}"),
+    (
+        "workers.collect",
+        "{id}",
+        "{id, artifacts, bundle, landed, landed_note}",
+    ),
+    ("workers.cancel", "{id}", "{cancelled, worker: WorkerView}"),
+    ("workers.approve", "{id, request_id, allow}", "{approved}"),
     ("mcp_proxy.profile_env", "{profile}", "{env}"),
     (
         "mcp_proxy.status",
@@ -167,7 +248,6 @@ pub static ROUTE_TYPES: &[(&str, &str, &str)] = &[
         "{events, skipped_rows, incomplete}",
     ),
     ("calendar.clocks", "—", "{clocks}"),
-    ("calendar.ingest", "CalendarIngestBody", "{stored}"),
     ("pairings.list", "—", "{pairings}"),
     (
         "pairings.issue",

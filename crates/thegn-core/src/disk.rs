@@ -365,28 +365,24 @@ pub fn net_root_bytes(root: &Path, root_total: u64, children: &[(&Path, u64)]) -
     root_total.saturating_sub(nested)
 }
 
-/// Grand total across cache entries, counting each byte once: an entry nested
-/// inside another is folded into its ancestor instead of summed alongside it.
+/// Grand total across cache entries, counting physical checkout bytes once.
 ///
-/// Each entry is `(path, total_bytes, target_bytes)`; the return is
-/// `(total, target)`. This is what the statusbar's disk-warning rollup reads —
-/// a naive `values().sum()` double-counts every `in_repo` worktree and can trip
-/// the warning threshold on a repo that is nowhere near it.
+/// Cache rows store each checkout's total net of registered nested checkouts
+/// already measured when that row was written. The return is `(total, target)`;
+/// both values are summed across rows because each registered checkout owns its
+/// share of the physical total and its direct `target/` directory. This is what
+/// the statusbar's disk-warning rollup reads.
 pub fn grand_total(entries: &[(&Path, u64, u64)]) -> (u64, u64) {
     entries
         .iter()
-        .filter(|(p, _, _)| {
-            // Skip any entry that has an ancestor in the same set — its bytes
-            // are already inside that ancestor's `du`.
-            !entries.iter().any(|(other, _, _)| is_under(other, p))
-        })
         .fold((0u64, 0u64), |(t, g), (_, total, target)| {
             (t.saturating_add(*total), g.saturating_add(*target))
         })
 }
 
-/// Human-readable byte count: `B`, `K`, `M`, `G`, `T` (binary units, one
-/// decimal place above bytes, trimmed of a trailing `.0`).
+/// Human-readable byte count: `B`, `KB`, `MB`, `GB`, `TB` (binary units, one
+/// decimal place above bytes, trimmed of a trailing `.0`). A value that would
+/// round up to `1024` of one unit is shown as `1` of the next.
 pub fn human(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
     if bytes < 1024 {
@@ -394,7 +390,8 @@ pub fn human(bytes: u64) -> String {
     }
     let mut value = bytes as f64;
     let mut unit = 0;
-    while value >= 1024.0 && unit < UNITS.len() - 1 {
+    // 1023.95 and above prints as "1024.0" at one decimal, so promote it.
+    while value >= 1023.95 && unit < UNITS.len() - 1 {
         value /= 1024.0;
         unit += 1;
     }
@@ -424,6 +421,18 @@ mod tests {
         assert_eq!(human(1024 * 1024), "1MB");
         assert_eq!(human(70 * 1024 * 1024 * 1024), "70GB");
         assert_eq!(human(1024_u64.pow(4)), "1TB");
+    }
+
+    #[test]
+    fn human_never_prints_1024_of_a_unit() {
+        // Just under a unit boundary used to round to "1024KB" / "1024MB".
+        assert_eq!(human(1024 * 1024 - 1), "1MB");
+        assert_eq!(human(1024 * 1024 * 1024 - 1), "1GB");
+        assert_eq!(human(1023 * 1024 + 1000), "1MB");
+        assert_eq!(human(1023 * 1024), "1023KB");
+        assert_eq!(human(1023), "1023B");
+        // The largest unit has nowhere to promote to.
+        assert_eq!(human(u64::MAX), "16777216TB");
     }
 
     #[test]
@@ -606,12 +615,22 @@ mod tests {
     #[test]
     fn grand_total_counts_nested_paths_once() {
         let entries = [
-            (p("/repo"), 1000u64, 400u64),
+            (p("/repo"), 700u64, 400u64),
             (p("/repo/.worktrees/feat"), 300, 100),
             (p("/other"), 50, 0),
         ];
-        // The nested worktree is already inside /repo's du: 1000 + 50, not 1350.
-        assert_eq!(grand_total(&entries), (1050, 400));
+        // /repo's cached row is net of its registered child, so both rows sum
+        // to the physical total and reclaimable target bytes.
+        assert_eq!(grand_total(&entries), (1050, 500));
+    }
+
+    #[test]
+    fn grand_total_counts_registered_in_repo_worktree_and_its_target() {
+        let entries = [
+            (p("/repo"), 700u64, 0u64),
+            (p("/repo/.worktrees/feature"), 300, 100),
+        ];
+        assert_eq!(grand_total(&entries), (1000, 100));
     }
 
     #[test]

@@ -163,10 +163,30 @@ mod tests {
         m.keyhints[0].1 = "a very long label that cannot fit in the panel".into();
         for (c, l) in rows(&m, 20, 20, &[]) {
             assert!(
-                1 + c.chars().count() + 1 + l.chars().count() <= 20,
+                1 + unicode_width::UnicodeWidthStr::width(c.as_str())
+                    + 1
+                    + unicode_width::UnicodeWidthStr::width(l.as_str())
+                    <= 20,
                 "{c} {l}"
             );
         }
         assert!(rows(&m, 10, 20, &[]).is_empty());
+    }
+
+    #[test]
+    fn wide_chords_and_labels_fit_the_available_columns() {
+        let mut m = pane_model(1);
+        m.keyhints[0] = ("界界界".into(), "界界界 label".into());
+        let rows = rows(&m, 20, 4, &[]);
+        assert_eq!(rows.len(), 1);
+        let (chord, label) = &rows[0];
+        assert!(unicode_width::UnicodeWidthStr::width(chord.as_str()) <= 14);
+        assert!(unicode_width::UnicodeWidthStr::width(label.as_str()) <= 10);
+        assert!(
+            1 + unicode_width::UnicodeWidthStr::width(chord.as_str())
+                + 1
+                + unicode_width::UnicodeWidthStr::width(label.as_str())
+                <= 20
+        );
     }
 }

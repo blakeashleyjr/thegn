@@ -43,6 +43,31 @@ pub(crate) const MIN_GRID_COLS: usize = 28;
 /// appear at any terminal size.
 pub(crate) const TODAY_CHIP_MIN_COLS: usize = 42;
 
+/// The header's right-hand label is painted only when the complete left
+/// navigation group and its separator fit beside it. The renderer and hit
+/// tester both use this result, so a hidden chip has no clickable rectangle.
+pub(crate) fn header_chip_width(
+    width: usize,
+    title_width: usize,
+    chip_width: usize,
+    is_status: bool,
+) -> usize {
+    let left_width = title_width.saturating_add(8);
+    let min_width = if is_status {
+        left_width.saturating_add(chip_width).saturating_add(1)
+    } else {
+        left_width
+            .saturating_add(chip_width)
+            .saturating_add(1)
+            .max(TODAY_CHIP_MIN_COLS)
+    };
+    if chip_width > 0 && width >= min_width {
+        chip_width
+    } else {
+        0
+    }
+}
+
 /// The widest grid that fits in `w`, in decreasing order of comfort.
 ///
 /// Returns `None` below the tightest option — the caller falls back to a plain
@@ -164,7 +189,27 @@ pub(crate) fn hit_rect(clip: Rect, r: Rect, px: usize, py: usize) -> bool {
 }
 
 /// Resolve a click against a laid-out grid.
-pub(crate) fn hit_grid(clip: Rect, g: &GridLayout, px: usize, py: usize) -> Option<CalHit> {
+pub(crate) fn hit_grid(
+    clip: Rect,
+    g: &GridLayout,
+    px: usize,
+    py: usize,
+    status_w: usize,
+) -> Option<CalHit> {
+    // Status text occupies the chip slot visually but is not a control. It can
+    // overlap the next-month keycap in a narrow grid, so exclude those painted
+    // cells before considering any navigation target.
+    if status_w > 0 {
+        let status = Rect {
+            x: clip.x + clip.cols.saturating_sub(status_w),
+            y: g.prev.y,
+            cols: status_w,
+            rows: 1,
+        };
+        if hit_rect(clip, status, px, py) {
+            return None;
+        }
+    }
     if hit_rect(clip, g.prev, px, py) {
         return Some(CalHit::PrevMonth);
     }
@@ -209,6 +254,49 @@ mod tests {
             "the chip should be dropped before the grid is"
         );
         const { assert!(MIN_GRID_COLS < TODAY_CHIP_MIN_COLS) };
+    }
+
+    #[test]
+    fn header_chip_never_overlaps_the_navigation_target() {
+        // The pseudo-localized September title and today chip expand beyond
+        // the left/right split available at the historical 42-column cutoff.
+        assert_eq!(header_chip_width(42, 25, 20, false), 0);
+        assert_eq!(header_chip_width(41, 16, 19, false), 0);
+        assert_eq!(header_chip_width(60, 25, 20, false), 20);
+        // Status remains visible below the today threshold when it fits.
+        assert_eq!(header_chip_width(30, 16, 10, true), 0);
+        assert_eq!(header_chip_width(36, 16, 10, true), 10);
+    }
+
+    #[test]
+    fn header_render_widths_and_hit_rects_share_the_same_geometry() {
+        let week = [NaiveDate::from_ymd_opt(2026, 9, 7).unwrap(); 7];
+        let title_width = 17;
+        let chip_width = 20;
+        for (width, expected_chip) in [(36, 0), (42, 0), (60, 20)] {
+            let fitted_chip = header_chip_width(width, title_width, chip_width, false);
+            assert_eq!(fitted_chip, expected_chip, "width {width}");
+            let layout =
+                grid_layout(4, 2, width, &[week], false, title_width, fitted_chip).unwrap();
+            let clip = Rect {
+                x: 4,
+                y: 2,
+                cols: width,
+                rows: 10,
+            };
+            assert_eq!(
+                hit_grid(clip, &layout, layout.next.x + 1, 2, 0),
+                Some(CalHit::NextMonth),
+                "next-month hit at width {width}"
+            );
+            if expected_chip > 0 {
+                assert_eq!(
+                    hit_grid(clip, &layout, layout.today.x, 2, 0),
+                    Some(CalHit::Today),
+                    "today hit at width {width}"
+                );
+            }
+        }
     }
 
     #[test]

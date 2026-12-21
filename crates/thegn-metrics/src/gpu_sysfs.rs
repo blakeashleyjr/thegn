@@ -58,8 +58,14 @@ struct Card {
     temp: Option<PathBuf>,
     power: Option<PathBuf>,
     resolved: bool,
+    /// Lookups tried so far; incomplete lookups are retried up to `RESOLVE_ATTEMPTS`.
+    resolve_attempts: u8,
     slow: Option<SlowReading>,
 }
+
+/// Slow-tier lookups a card may take to find hwmon and `mem_info_*` (the
+/// driver may still be probing at startup) before what was found is final.
+const RESOLVE_ATTEMPTS: u8 = 10;
 
 pub(crate) struct GpuSysfs {
     io: Arc<dyn SysRead>,
@@ -118,6 +124,7 @@ impl GpuSysfs {
                 temp: None,
                 power: None,
                 resolved: false,
+                resolve_attempts: 0,
                 slow: None,
             };
             if !suspended {
@@ -200,7 +207,9 @@ fn resolve(io: &dyn SysRead, card: &mut Card) {
     let hwmon = card.device.join("hwmon");
     let mut monitors = io.list(&hwmon);
     monitors.sort();
-    if let Some(monitor) = monitors.into_iter().find(|name| name.starts_with("hwmon")) {
+    let monitor = monitors.into_iter().find(|name| name.starts_with("hwmon"));
+    let has_monitor = monitor.is_some();
+    if let Some(monitor) = monitor {
         let directory = hwmon.join(monitor);
         let mut temps = io
             .list(&directory)
@@ -256,7 +265,13 @@ fn resolve(io: &dyn SysRead, card: &mut Card) {
             .or_else(|| powers.iter().find(|name| name.as_str() == "power1_input"))
             .map(|name| directory.join(name));
     }
-    card.resolved = true;
+    card.resolve_attempts = card.resolve_attempts.saturating_add(1);
+    let complete = has_monitor
+        && card.vram_total.is_some()
+        && (!card.apu || card.gtt_total.is_some())
+        && card.temp.is_some()
+        && card.power.is_some();
+    card.resolved = complete || card.resolve_attempts >= RESOLVE_ATTEMPTS;
 }
 
 fn bytes_mib(io: &dyn SysRead, path: &Path) -> Option<u64> {
@@ -474,5 +489,78 @@ mod tests {
         let cached = gpu.sample(false);
         assert_eq!(io.reads.load(Ordering::Relaxed) - reads_after_slow, 2);
         assert_eq!(cached.mem_mib, first.mem_mib);
+    }
+
+    #[test]
+    fn missing_hwmon_and_mem_info_are_retried_until_the_driver_publishes_them() {
+        let dir = fixture();
+        let device = dir.path().join("card0/device");
+        let hwmon = device.join("hwmon");
+        let parked = dir.path().join("parked-hwmon");
+        std::fs::rename(&hwmon, &parked).unwrap();
+        let vram_total = std::fs::read_to_string(device.join("mem_info_vram_total")).unwrap();
+        std::fs::remove_file(device.join("mem_info_vram_total")).unwrap();
+        let gpu = GpuSysfs::new(dir.path());
+        let early = gpu.sample(true);
+        assert_eq!(early.temp_c, None);
+        assert_eq!(early.mem_mib, None);
+        std::fs::rename(&parked, &hwmon).unwrap();
+        put(dir.path(), "card0/device/mem_info_vram_total", &vram_total);
+        let late = gpu.sample(true);
+        assert_eq!(late.temp_c, Some(80.0));
+        assert_eq!(late.power_w, Some(17.458));
+        assert_eq!(late.mem_mib, Some((1124, 48440)));
+    }
+
+    #[test]
+    fn missing_sensor_inputs_are_retried_inside_existing_hwmon() {
+        let dir = fixture();
+        let hwmon = dir.path().join("card0/device/hwmon/hwmon0");
+        std::fs::remove_file(hwmon.join("temp1_input")).unwrap();
+        std::fs::remove_file(hwmon.join("temp2_input")).unwrap();
+        std::fs::remove_file(hwmon.join("power1_input")).unwrap();
+        std::fs::remove_file(hwmon.join("power2_input")).unwrap();
+        let gpu = GpuSysfs::new(dir.path());
+        let early = gpu.sample(true);
+        assert_eq!(early.temp_c, None);
+        assert_eq!(early.power_w, None);
+        put(dir.path(), "card0/device/hwmon/hwmon0/temp2_input", "80000");
+        put(
+            dir.path(),
+            "card0/device/hwmon/hwmon0/power2_input",
+            "17458000",
+        );
+        let late = gpu.sample(true);
+        assert_eq!(late.temp_c, Some(80.0));
+        assert_eq!(late.power_w, Some(17.458));
+    }
+
+    #[test]
+    fn missing_gtt_total_is_retried_after_vram_total_for_apu() {
+        let dir = fixture();
+        let device = dir.path().join("card0/device");
+        let gtt_total = std::fs::read_to_string(device.join("mem_info_gtt_total")).unwrap();
+        std::fs::remove_file(device.join("mem_info_gtt_total")).unwrap();
+        let gpu = GpuSysfs::new(dir.path());
+        let early = gpu.sample(true);
+        assert!(!early.mem_shared);
+        assert_eq!(early.mem_mib, None);
+        put(dir.path(), "card0/device/mem_info_gtt_total", &gtt_total);
+        let late = gpu.sample(true);
+        assert!(late.mem_shared);
+        assert_eq!(late.mem_mib, Some((1124, 48440)));
+    }
+
+    #[test]
+    fn incomplete_lookups_stop_retrying_after_the_cap() {
+        let dir = fixture();
+        std::fs::remove_dir_all(dir.path().join("card0/device/hwmon")).unwrap();
+        let gpu = GpuSysfs::new(dir.path());
+        for _ in 0..u32::from(RESOLVE_ATTEMPTS) * 2 {
+            gpu.sample(true);
+        }
+        let cards = gpu.cards.lock().unwrap();
+        assert!(cards[0].resolved);
+        assert_eq!(cards[0].resolve_attempts, RESOLVE_ATTEMPTS);
     }
 }

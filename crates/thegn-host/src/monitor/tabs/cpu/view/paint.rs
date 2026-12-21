@@ -410,21 +410,27 @@ fn paint_core_heatmap(
     } else {
         0
     };
+    // `first_row` counts label rows; each holds `per_row` cores, so the
+    // heatmap must skip the same number of cores the labels do. Only the
+    // freshly copied rows are painted: the scratch rows past them still hold
+    // a previous paint's samples.
+    let skip = first_row.saturating_mul(per_row).min(count);
+    let shown = count - skip;
     for (history, row) in model
         .core_busy_history
         .iter()
-        .skip(first_row)
-        .zip(&mut scratch.heat_rows[..count])
+        .skip(skip)
+        .zip(&mut scratch.heat_rows[..shown])
     {
         history.copy_ordered_into(row);
     }
-    for (row, samples) in rows.iter_mut().zip(&scratch.heat_rows[..count]) {
+    for (row, samples) in rows.iter_mut().zip(&scratch.heat_rows[..shown]) {
         *row = &samples[samples.len().saturating_sub(graph_rect.cols)..];
     }
     crate::monitor::graphs::with_palette(|palette| {
         crate::monitor::graphs::paint_heatmap(
             &mut scratch.heat_out,
-            &rows[..count],
+            &rows[..shown],
             RampId::Util,
             palette,
         );
@@ -529,6 +535,10 @@ fn paint_core_detail(
     let selected = cursor
         .unwrap_or(0)
         .min(model.cpu_stat.cores.len().saturating_sub(1));
+    // `history` is thread-local scratch that `paint_core_history` draws after
+    // this returns; clear it first so an early return never repaints a
+    // previous model's samples.
+    history.clear();
     title.clear();
     if let Some(core) = model.cpu_stat.cores.get(selected) {
         write!(title, "Core {} busy %", core.id).expect("write CPU core title");
@@ -1005,7 +1015,9 @@ pub(super) fn paint_freq(grid: &mut CellGrid, rect: Rect, part: &CpuFreqPart, he
         if let (Some(min), Some(max), Some(current)) = (min, max, current) {
             let range = max.saturating_sub(min).max(1);
             let value = (current.saturating_sub(min) as f32 / range as f32).clamp(0.0, 1.0);
-            let x = label.len().min(area.cols);
+            // Columns, not bytes: a missing governor/EPP renders a multi-byte
+            // absent mark.
+            let x = crate::seg::cells(&label).min(area.cols);
             let width = area.cols.saturating_sub(x);
             let (filled, track) = caps::bar_track(value, width);
             body.put_str(

@@ -25,7 +25,7 @@ pub struct DiffArgs {
     /// Summary (--stat) only.
     #[arg(long)]
     pub stat: bool,
-    /// Full diff of a single file.
+    /// Limit the output to a single file.
     #[arg(long)]
     pub file: Option<String>,
     /// Render structurally (difftastic) instead of the internal unified view.
@@ -373,7 +373,10 @@ pub(crate) fn new_core(
         thegn_core::identity::validate_path_identity_name(env_name, "execution env name", false)
             .map_err(anyhow::Error::new)?;
     }
-    if from_issue.is_none()
+    // A blank `--from-issue` is ignored below (no issue is fetched and the
+    // positional name is used), so it must not skip the name validation.
+    let issue_id = from_issue.filter(|s| !s.trim().is_empty());
+    if issue_id.is_none()
         && let Some(raw_name) = name.as_deref()
     {
         thegn_core::identity::validate_path_identity_name(raw_name, "worktree name", true)
@@ -399,7 +402,6 @@ pub(crate) fn new_core(
     // `issue_branch_seed` rule the `D` key and `worktrees.create` use) and links
     // the issue after registration, so the three doors cannot drift. It ignores
     // any positional `name`.
-    let issue_id = from_issue.filter(|s| !s.trim().is_empty());
     let issue_resolution = match &issue_id {
         Some(id) => Some(resolve_issue_branch(
             cfg,
@@ -636,13 +638,32 @@ fn create_and_register(
     // non-interactive CLI path may do the bounded work synchronously.
     crate::skill_seed::seed_if_enabled(cfg, &path, thegn_core::skills::SeedPhase::Create);
 
-    // Register (git stays the source of truth; the DB row is what the sidebar
-    // + session resurrection read). put_worktree is the primary path; the env
-    // pin upserts after it.
+    // Register the row and isolation pin atomically. A failed pin must leave
+    // no row behind before Git rollback frees this deterministic path for a
+    // concurrent retry.
     let root_s = root.to_string_lossy().into_owned();
     let path_s = path.to_string_lossy().into_owned();
     let tab = thegn_core::repo::branch_tab(&workspace, branch);
-    if let Err(e) = db.put_worktree(&tab, &root_s, &path_s, branch, None, None) {
+    let registration = db.transaction(|db| {
+        db.put_worktree(&tab, &root_s, &path_s, branch, None, None)?;
+        if let Some(profile) = options.profile {
+            let ambient_env = options
+                .env
+                .map(str::to_string)
+                .unwrap_or_else(|| crate::wizard::ambient_env_name(Some(db), cfg, root));
+            let ambient_selection = thegn_core::sandbox_pin::EnvSelection::named(&ambient_env);
+            let location = thegn_core::remote::GitLoc::Local(root.to_path_buf());
+            let ambient_profile = cfg
+                .resolve_env(root, &location, root, &ambient_selection)
+                .sandbox
+                .profile;
+            if profile != ambient_profile {
+                db.set_worktree_sandbox_profile(&path_s, Some(profile))?;
+            }
+        }
+        Ok(())
+    });
+    if let Err(e) = registration {
         let message = match crate::worktree_lifecycle::rollback_remove(cfg, root, &path, branch) {
             Ok(()) => format!("db: {e}"),
             Err(cleanup) => format!("db: {e}; rollback failed: {cleanup}"),
@@ -657,28 +678,6 @@ fn create_and_register(
     {
         // best-effort: the worktree exists; a missed pin re-resolves ambient.
         let _ = db.set_worktree_env(&path_s, e);
-    }
-    if let Some(profile) = options.profile {
-        let ambient_env = options
-            .env
-            .map(str::to_string)
-            .unwrap_or_else(|| crate::wizard::ambient_env_name(Some(db), cfg, root));
-        let ambient_selection = thegn_core::sandbox_pin::EnvSelection::named(&ambient_env);
-        let location = thegn_core::remote::GitLoc::Local(root.to_path_buf());
-        let ambient_profile = cfg
-            .resolve_env(root, &location, root, &ambient_selection)
-            .sandbox
-            .profile;
-        if profile != ambient_profile
-            && let Err(error) = db.set_worktree_sandbox_profile(&path_s, Some(profile))
-        {
-            let message = match crate::worktree_lifecycle::rollback_remove(cfg, root, &path, branch)
-            {
-                Ok(()) => format!("db: {error}"),
-                Err(cleanup) => format!("db: {error}; rollback failed: {cleanup}"),
-            };
-            return Err(anyhow::anyhow!(message));
-        }
     }
     // A CLI has no compositor to keep alive, so it waits for post-create
     // completion before printing success and exiting. Warn-only failures are
@@ -1004,6 +1003,17 @@ fn not_worktree(target: &std::path::Path) -> anyhow::Error {
     )))
 }
 
+/// Folder persistence uses SQLite string keys, so reject native paths that
+/// cannot round-trip through that key format before any database access.
+fn folder_key(path: &std::path::Path) -> Result<String> {
+    path.to_str().map(str::to_owned).ok_or_else(|| {
+        anyhow::anyhow!(
+            "worktree path cannot be represented by the folder database key: {}",
+            path.display()
+        )
+    })
+}
+
 /// Resolve a path to its worktree root (git subprocesses; never call while
 /// holding the daemon DB lock).
 pub(crate) fn resolve_worktree_root(target: &std::path::Path) -> Result<std::path::PathBuf> {
@@ -1019,8 +1029,8 @@ pub(crate) fn resolve_folder_target(target: &std::path::Path) -> Result<FolderTa
     let branch = resolve_folder_branch(&worktree_root)
         .with_context(|| format!("resolving worktree identity in {}", worktree_root.display()))?;
     Ok(FolderTarget {
-        repo_path: repo_root.to_string_lossy().into_owned(),
-        worktree_path: worktree_root.to_string_lossy().into_owned(),
+        repo_path: folder_key(&repo_root)?,
+        worktree_path: folder_key(&worktree_root)?,
         branch,
     })
 }
@@ -1101,9 +1111,7 @@ fn folder(target: &str, name: Option<&str>, clear: bool) -> Result<()> {
         let worktree_path = file_folder_target(&db, &resolved, &folder_name)?;
         outln!("Filed {worktree_path} into folder \"{folder_name}\"");
     } else {
-        let worktree_path = resolve_worktree_root(&target)?
-            .to_string_lossy()
-            .into_owned();
+        let worktree_path = folder_key(&resolve_worktree_root(&target)?)?;
         let db = Db::open()?;
         // Never register on --clear: an unregistered worktree has no folder.
         if clear_folder_if_registered(&db, &worktree_path)? {
@@ -1167,6 +1175,25 @@ fn plan_member_probes(
     (plan, unreadable)
 }
 
+/// Parse `--repos a,b`. An explicit filter that names no member (`--repos ""`,
+/// `--repos ,`) is a usage error: it would otherwise select nothing and exit 0.
+fn parse_repos_filter(repos: Option<&str>) -> Result<Option<Vec<String>>> {
+    let Some(raw) = repos else {
+        return Ok(None);
+    };
+    let names: Vec<String> = raw
+        .split(',')
+        .map(|r| r.trim().to_string())
+        .filter(|r| !r.is_empty())
+        .collect();
+    if names.is_empty() {
+        return Err(crate::public_refusal(
+            "--repos needs at least one member name",
+        ));
+    }
+    Ok(Some(names))
+}
+
 /// `wt new --program <p>` — batched cross-repo feature creation. Resolves ONE
 /// linked branch name (prefix + slug, applied once — per-repo prefix overrides
 /// are NOT re-applied, so identity is literal) and creates that exact branch +
@@ -1191,6 +1218,7 @@ fn new_batched(
 ) -> Result<()> {
     use thegn_core::project::{self, MemberPlan};
     use thegn_core::store::ProjectStore;
+    let repos_filter = parse_repos_filter(repos.as_deref())?;
     let profile = profile
         .as_deref()
         .map(thegn_core::sandbox_pin::parse_pin)
@@ -1251,12 +1279,6 @@ fn new_batched(
         .map_err(|e| anyhow::anyhow!(e))?;
     let probes = member_branch_states(&members, &branch);
 
-    let repos_filter: Option<Vec<String>> = repos.map(|s| {
-        s.split(',')
-            .map(|r| r.trim().to_string())
-            .filter(|r| !r.is_empty())
-            .collect()
-    });
     let (plan, unreadable) = plan_member_probes(&branch, &probes, repos_filter.as_deref());
 
     if let Some(name) = folder.as_deref() {
@@ -1484,7 +1506,7 @@ fn resolve_issue_branch_lazy(
     let seed = thegn_core::issue::issue_branch_seed(
         detail.issue.branch_hint.as_deref(),
         &detail.issue.number,
-    );
+    )?;
     let taken = worktree::BranchSet::load_checked(root).map_err(anyhow::Error::msg)?;
     let issue_ref = thegn_core::issue::IssueRef::of(&detail.issue)
         .ok_or_else(|| anyhow::anyhow!("tracker did not identify the selected issue account"))?;
@@ -1679,6 +1701,32 @@ fn should_observe_remote_rows(force: bool, local_hit: bool) -> bool {
     !force && !local_hit
 }
 
+fn observe_remote_rows_if_needed<T>(
+    force: bool,
+    local_hit: bool,
+    rows: &[T],
+    mut observe: impl FnMut(&[T]),
+) {
+    if should_observe_remote_rows(force, local_hit) && !rows.is_empty() {
+        observe(rows);
+    }
+}
+
+/// Whether local rows already resolve `wt rm <target>`, so remote rows need no
+/// live read. A local live branch equal to `target` or to its prefixed short
+/// form (`fix-one` → `tg/fix-one`) both count: either is a match the user can
+/// see, and reading every remote row instead would stall on a dead host.
+fn local_rm_hit<'a>(
+    path_matched: bool,
+    mut local_live_branches: impl Iterator<Item = Option<&'a str>>,
+    target: &str,
+    prefixed_target: &str,
+) -> bool {
+    path_matched
+        || local_live_branches
+            .any(|branch| branch == Some(target) || branch == Some(prefixed_target))
+}
+
 fn recorded_remote_branch_matches(
     row: &thegn_core::models::WorktreeRow,
     target: &str,
@@ -1690,6 +1738,94 @@ fn recorded_remote_branch_matches(
         || (force
             && live_branch.is_none()
             && (row.branch == target || row.branch == prefixed_target))
+}
+
+fn rm_row_exact_match(
+    row: &thegn_core::models::WorktreeRow,
+    target: &str,
+    prefixed_target: &str,
+    live_branch: &mut impl FnMut(&thegn_core::models::WorktreeRow) -> Option<String>,
+    is_remote: &mut impl FnMut(&thegn_core::models::WorktreeRow) -> bool,
+    legacy_force: bool,
+) -> bool {
+    recorded_remote_branch_matches(
+        row,
+        target,
+        prefixed_target,
+        live_branch(row).as_deref(),
+        legacy_force && is_remote(row),
+    )
+}
+
+fn resolve_rm_matches<'a>(
+    rows: &'a [thegn_core::models::WorktreeRow],
+    target: &str,
+    prefixed_target: &str,
+    mut live_branch: impl FnMut(&thegn_core::models::WorktreeRow) -> Option<String>,
+    mut is_remote: impl FnMut(&thegn_core::models::WorktreeRow) -> bool,
+    legacy_force: bool,
+) -> Vec<&'a thegn_core::models::WorktreeRow> {
+    if legacy_force {
+        let exact_matches: Vec<_> = rows
+            .iter()
+            .filter(|row| {
+                rm_row_exact_match(
+                    row,
+                    target,
+                    prefixed_target,
+                    &mut live_branch,
+                    &mut is_remote,
+                    legacy_force,
+                )
+            })
+            .collect();
+        if !exact_matches.is_empty() {
+            return exact_matches;
+        }
+    } else {
+        let local_exact: Vec<_> = rows
+            .iter()
+            .filter(|row| !is_remote(row) && live_branch(row).as_deref() == Some(target))
+            .collect();
+        if !local_exact.is_empty() {
+            return local_exact;
+        }
+        let local_prefixed: Vec<_> = rows
+            .iter()
+            .filter(|row| !is_remote(row) && live_branch(row).as_deref() == Some(prefixed_target))
+            .collect();
+        if !local_prefixed.is_empty() {
+            return local_prefixed;
+        }
+    }
+    let exact_matches: Vec<_> = rows
+        .iter()
+        .filter(|row| {
+            rm_row_exact_match(
+                row,
+                target,
+                prefixed_target,
+                &mut live_branch,
+                &mut is_remote,
+                legacy_force,
+            )
+        })
+        .collect();
+    if !exact_matches.is_empty() {
+        return exact_matches;
+    }
+    rows.iter()
+        .filter(|row| live_branch(row).as_deref() == Some(prefixed_target))
+        .collect()
+}
+
+/// The control API's `worktrees.remove` (delete leg): the same transaction as
+/// `wt rm --yes`, never prompting and never printing. The caller has already
+/// confirmed; `force` keeps its `wt rm --force` meaning (through
+/// [`rm_action_policy`]: hooks may not block and a bound sandbox is discarded).
+pub(crate) fn rm_for_control(cfg: &Config, target: &str, force: bool) -> Result<()> {
+    let (yes, discard_sandbox, legacy_force) = rm_action_policy(true, false, force);
+    rm_with(cfg, target, false, yes, discard_sandbox, legacy_force, false)
 }
 
 /// `rm` with control over the stdout `removed <path>` line (`wt prune --json`
@@ -1768,48 +1904,44 @@ pub(super) fn rm_with(
     // weighed against the local match; that is acceptable because removal needs
     // an unambiguous match and a local one the user can see is still unique
     // among local rows (the ambiguity check below stays exact for those), while
-    // the remote row stays addressable by path.
-    let local_hit = path_match.is_some()
-        || candidates.iter().any(|row| {
-            !is_remote(row)
-                && observations.get(&row.worktree).and_then(|o| o.branch()) == Some(target)
-        });
-    if should_observe_remote_rows(legacy_force, local_hit) && !remote_rows.is_empty() {
+    // the remote row stays addressable by path. A local short-name match
+    // (`{branch_prefix}{target}`) counts too, so it beats a remote row whose
+    // live branch is literally `target`; among local rows exact still wins.
+    let local_hit = local_rm_hit(
+        path_match.is_some(),
+        candidates
+            .iter()
+            .filter(|row| !is_remote(row))
+            .map(|row| observations.get(&row.worktree).and_then(|o| o.branch())),
+        target,
+        &worktree::human_base(target, cfg),
+    );
+    observe_remote_rows_if_needed(legacy_force, local_hit, &remote_rows, |remote_rows| {
         observations.extend(crate::worktree_snapshot::observe_rows(
             &*crate::git_handle::get(),
-            &remote_rows,
+            remote_rows,
             crate::worktree_snapshot::RemoteRead::Live,
         ));
-    }
+    });
     let live_branch = |row: &thegn_core::models::WorktreeRow| {
         observations
             .get(&row.worktree)
             .and_then(|observation| observation.branch().map(str::to_owned))
     };
     let matches: Vec<_> = path_match.map(|row| vec![row]).unwrap_or_else(|| {
-        let prefixed_target = worktree::human_base(target, cfg);
-        let exact: Vec<_> = rows
-            .iter()
-            .filter(|row| {
-                recorded_remote_branch_matches(
-                    row,
-                    target,
-                    &prefixed_target,
-                    live_branch(row).as_deref(),
-                    legacy_force && is_remote(row),
-                )
-            })
-            .collect();
-        if !exact.is_empty() {
-            return exact;
-        }
         // `wt list` and the docs show the short name (`fix-one` for the branch
-        // `tg/fix-one`): accept `{branch_prefix}{target}` when no branch is
-        // literally `target`. Several hits still fall to the ambiguity error.
-        let prefixed = worktree::human_base(target, cfg);
-        rows.iter()
-            .filter(|row| live_branch(row).as_deref() == Some(prefixed.as_str()))
-            .collect()
+        // `tg/fix-one`). In ordinary mode a local exact or short match wins
+        // without remote reads. Legacy `--force` keeps its offline exception:
+        // recorded remote exact matches retain the historical exact-first pass.
+        let prefixed_target = worktree::human_base(target, cfg);
+        resolve_rm_matches(
+            &rows,
+            target,
+            &prefixed_target,
+            live_branch,
+            is_remote,
+            legacy_force,
+        )
     });
     // (path, live branch, repo root, the matched row's own tab, recorded branch)
     let (path, branch, repo_root, row_tab, recorded_branch) = match matches.as_slice() {
@@ -1830,9 +1962,7 @@ pub(super) fn rm_with(
                     BranchChoice::Live(b) => branch = Some(b),
                     BranchChoice::Skip => {
                         if remote {
-                            msg::warn(&format!(
-                                "branch unknown for {target_path}; sandbox torn down, branch kept"
-                            ));
+                            msg::warn(&rm_unknown_branch_warning(&w.worktree));
                             delete_branch = false;
                         } else {
                             anyhow::bail!(
@@ -1938,7 +2068,7 @@ pub(super) fn rm_with(
             .and_then(Option::as_deref)
             .map(|name| {
                 format!(
-                    "; discard sandbox {name} and lose any unpulled commits or uncommitted changes"
+                    "; discard sandbox {name} and lose any unpulled commits, synced files, or uncommitted changes"
                 )
             })
             .unwrap_or_default();
@@ -1985,7 +2115,7 @@ pub(super) fn rm_with(
     // `--yes` controls only confirmation. Legacy `--force` retains its former
     // hook policy while sandbox loss requires the explicit discard choice.
     let mode = crate::worktree_lifecycle::mode_for_user(legacy_force, false);
-    let (removed, message) = crate::worktree_lifecycle::destroy_one_with_loss(
+    let (removed, message) = crate::worktree_lifecycle::destroy_one_with_file_sync_discard(
         cfg,
         &root,
         std::path::Path::new(&path),
@@ -2020,6 +2150,11 @@ pub(super) fn rm_with(
     Ok(())
 }
 
+/// Printed before confirmation and teardown, so it must not claim either ran.
+fn rm_unknown_branch_warning(path: &str) -> String {
+    format!("branch unknown for {path}; the branch will be kept")
+}
+
 fn require_rm_confirmation_tty(has_tty: bool, prompt: &str) -> Result<()> {
     if !has_tty {
         anyhow::bail!("{prompt} refusing without a TTY — pass --yes to confirm");
@@ -2050,12 +2185,16 @@ fn rm_success_line(path: &str, teardown_message: &str) -> String {
 }
 
 fn rm_refusal_needs_discard(message: &str) -> bool {
-    message.contains("sandbox")
-        && (message.contains("pull")
-            || message.contains("uncommitted")
-            || message.contains("dirty-state")
-            || message.contains("cleanliness")
-            || message.contains("cannot tell whether"))
+    if message.contains("identity or presence is uncertain") {
+        return false;
+    }
+    message.contains("provider sync")
+        || (message.contains("sandbox")
+            && (message.contains("pull")
+                || message.contains("uncommitted")
+                || message.contains("dirty-state")
+                || message.contains("cleanliness")
+                || message.contains("cannot tell whether")))
 }
 
 fn removal_workspace_slug(db: &Db, root: &std::path::Path) -> Result<String> {
@@ -2125,6 +2264,54 @@ mod dev_env_daemon_tests {
 #[cfg(test)]
 mod rm_tests {
     use super::*;
+    use thegn_core::store::WorkspaceStore;
+
+    fn rm_fixture() -> (
+        crate::testenv::IsolatedState,
+        tempfile::TempDir,
+        Db,
+        Config,
+        std::path::PathBuf,
+        String,
+    ) {
+        let state = crate::testenv::IsolatedState::new();
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path().join("repo");
+        let worktree = base.path().join("feature");
+        std::fs::create_dir_all(&root).unwrap();
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["config", "user.name", "test"],
+            &["config", "user.email", "test@example.invalid"],
+            &["config", "commit.gpgsign", "false"],
+            &["commit", "--allow-empty", "-q", "-m", "base"],
+        ] {
+            assert!(thegn_core::util::git_ok(&root, args));
+        }
+        let worktree_s = worktree.to_string_lossy().into_owned();
+        assert!(thegn_core::util::git_ok(
+            &root,
+            &["worktree", "add", "-q", "-b", "feature", &worktree_s]
+        ));
+        let db = Db::open().unwrap();
+        let root_s = root.to_string_lossy().into_owned();
+        db.slug_for_repo(&root_s, "repo").unwrap();
+        db.put_worktree(
+            "repo/feature",
+            &root_s,
+            &worktree_s,
+            "feature",
+            Some("local"),
+            None,
+        )
+        .unwrap();
+        db.set_worktree_env(&worktree_s, "box").unwrap();
+        let cfg: Config = toml::from_str(
+            "[sandbox]\ndefault_env = 'box'\n[env.box]\nplacement = 'provider'\n[env.box.provider]\nprovider = 'sprites'\nid = 'tg-a'\nexec_command = ['true']\n",
+        )
+        .expect("provider config parses");
+        (state, base, db, cfg, worktree, worktree_s)
+    }
 
     #[test]
     fn rm_recovery_advice_preserves_the_refusal_and_matches_the_flags() {
@@ -2139,6 +2326,13 @@ mod rm_tests {
         );
         assert!(rm_recovery_suffix("pre-destroy hook failed", true, false).is_empty());
         assert!(rm_recovery_suffix(refusal, true, true).is_empty());
+        let file_sync = "provider sync box: provider sync journal baseline is unreadable";
+        assert_eq!(
+            rm_recovery_suffix(file_sync, true, false),
+            "; to accept sandbox loss, retry with --discard-sandbox"
+        );
+        let uncertain = "could not prove whether worktree's sandbox is present after the pull failed; nothing was destroyed because sandbox identity or presence is uncertain";
+        assert!(rm_recovery_suffix(uncertain, true, false).is_empty());
     }
 
     #[test]
@@ -2147,6 +2341,37 @@ mod rm_tests {
         assert_eq!(rm_action_policy(true, true, false), (true, true, true));
         assert_eq!(rm_action_policy(false, false, true), (true, true, true));
         assert!(rm_force_warning().contains("--yes --discard-sandbox"));
+    }
+
+    #[test]
+    fn program_new_empty_repo_filters_return_public_usage_refusal_before_db_access() {
+        for repos in ["", ","] {
+            let error = run_with_config(
+                &Config::default(),
+                Action::New {
+                    name: Some("feature".to_string()),
+                    batch: None,
+                    repo: None,
+                    base: None,
+                    env: None,
+                    profile: None,
+                    program: Some("example-program".to_string()),
+                    repos: Some(repos.to_string()),
+                    from_issue: None,
+                    account: None,
+                    exact_branch: false,
+                    json: false,
+                    folder: None,
+                },
+                std::path::Path::new("/tmp/thegn.toml"),
+            )
+            .expect_err("command dispatch must refuse before opening the project DB");
+
+            assert_eq!(
+                crate::user_error_message(&error),
+                "--repos needs at least one member name"
+            );
+        }
     }
 
     #[test]
@@ -2167,6 +2392,94 @@ mod rm_tests {
             "removed /wt/a; sandbox sprite-a is already gone; nothing was lost"
         );
         assert_eq!(rm_success_line("/wt/a", "removed"), "removed /wt/a");
+    }
+
+    #[test]
+    fn rm_yes_preserves_checkout_and_row_after_file_sync_failure() {
+        let (_state, _base, db, cfg, worktree, worktree_s) = rm_fixture();
+        let teardown =
+            crate::worktree_lifecycle::teardown_fixture::ProviderTeardownOverride::install(
+                &worktree,
+                Err("provider sync journal baseline is unreadable".into()),
+                Ok((Vec::new(), false)),
+                Ok(crate::agent_teardown::Teardown::Destroyed {
+                    name: "tg-a".into(),
+                }),
+            );
+
+        let error = rm_with(&cfg, &worktree_s, false, true, false, false, false)
+            .expect_err("--yes alone must refuse the failed provider file pull")
+            .to_string();
+
+        assert!(error.contains("provider sync box"), "{error}");
+        assert!(error.contains("--discard-sandbox"), "{error}");
+        assert_eq!(teardown.destroy_calls(), 0);
+        assert!(worktree.exists());
+        assert!(
+            db.worktrees()
+                .unwrap()
+                .iter()
+                .any(|row| row.worktree == worktree_s)
+        );
+    }
+
+    #[test]
+    fn rm_yes_discard_removes_checkout_and_row_after_file_sync_failure() {
+        let (_state, _base, db, cfg, worktree, worktree_s) = rm_fixture();
+        let teardown =
+            crate::worktree_lifecycle::teardown_fixture::ProviderTeardownOverride::install(
+                &worktree,
+                Err("provider sync journal baseline is unreadable".into()),
+                Ok((Vec::new(), false)),
+                Ok(crate::agent_teardown::Teardown::Destroyed {
+                    name: "tg-a".into(),
+                }),
+            );
+
+        rm_with(&cfg, &worktree_s, false, true, true, false, false)
+            .expect("explicit discard authorizes the completed file pull failure");
+
+        assert_eq!(teardown.destroy_calls(), 1);
+        assert!(!worktree.exists());
+        assert!(
+            !db.worktrees()
+                .unwrap()
+                .iter()
+                .any(|row| row.worktree == worktree_s)
+        );
+    }
+
+    #[test]
+    fn rm_yes_removes_confirmed_absence_without_destroying_sandbox() {
+        let (_state, _base, db, cfg, worktree, worktree_s) = rm_fixture();
+        let teardown =
+            crate::worktree_lifecycle::teardown_fixture::ProviderTeardownOverride::install(
+                &worktree,
+                Err("provider sync pull failed".into()),
+                Ok((vec!["sandbox tg-a is already gone".into()], true)),
+                Ok(crate::agent_teardown::Teardown::Destroyed {
+                    name: "tg-a".into(),
+                }),
+            );
+
+        rm_with(&cfg, &worktree_s, false, true, false, false, false)
+            .expect("confirmed provider absence permits cleanup under --yes");
+
+        assert_eq!(teardown.destroy_calls(), 0);
+        assert!(!worktree.exists());
+        assert!(
+            !db.worktrees()
+                .unwrap()
+                .iter()
+                .any(|row| row.worktree == worktree_s)
+        );
+        assert_eq!(
+            rm_success_line(
+                &worktree_s,
+                "removed; sandbox tg-a is already gone; nothing was lost"
+            ),
+            format!("removed {worktree_s}; sandbox tg-a is already gone; nothing was lost")
+        );
     }
 
     #[test]
@@ -2248,6 +2561,148 @@ mod rm_tests {
             Some("tg/feature"),
             false
         ));
+    }
+
+    fn rm_test_row(path: &str, branch: &str, remote: bool) -> thegn_core::models::WorktreeRow {
+        thegn_core::models::WorktreeRow {
+            worktree: path.into(),
+            branch: branch.into(),
+            agent: String::new(),
+            created_at: 0,
+            repo_root: "/tmp/repo".into(),
+            tab_name: String::new(),
+            session_name: String::new(),
+            location: if remote {
+                thegn_core::remote::GitLoc::remote_db_string("example-host", 22, false, path)
+            } else {
+                String::new()
+            },
+            position: 0,
+            sandbox_backend: None,
+            observed_backend: None,
+            folder_id: None,
+            env_name: None,
+            sandbox_profile: None,
+        }
+    }
+
+    #[test]
+    fn resolver_selects_local_short_match_over_remote_exact_and_skips_remote_reads() {
+        let local = rm_test_row("/tmp/local", "", false);
+        let remote = rm_test_row("/tmp/remote", "fix-one", true);
+        let rows = [local, remote];
+        let local_hit = local_rm_hit(
+            false,
+            [Some("tg/fix-one")].into_iter(),
+            "fix-one",
+            "tg/fix-one",
+        );
+        let mut remote_reads = 0;
+        let mut remote_observations = std::collections::HashMap::new();
+        observe_remote_rows_if_needed(false, local_hit, &["remote"], |_| {
+            remote_reads += 1;
+            remote_observations.insert("/tmp/remote", Some("fix-one"));
+        });
+        let selected = resolve_rm_matches(
+            &rows,
+            "fix-one",
+            "tg/fix-one",
+            |row| {
+                if row.worktree == "/tmp/local" {
+                    Some("tg/fix-one".to_string())
+                } else {
+                    remote_observations
+                        .get(row.worktree.as_str())
+                        .copied()
+                        .flatten()
+                        .map(str::to_string)
+                }
+            },
+            |row| !row.location.is_empty(),
+            false,
+        );
+
+        assert_eq!(remote_reads, 0);
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].worktree, "/tmp/local");
+    }
+
+    #[test]
+    fn legacy_force_keeps_offline_remote_exact_precedence_over_local_short_match() {
+        let local = rm_test_row("/tmp/local", "", false);
+        let remote = rm_test_row("/tmp/remote", "fix-one", true);
+        let rows = [local, remote];
+        let selected = resolve_rm_matches(
+            &rows,
+            "fix-one",
+            "tg/fix-one",
+            |_| None,
+            |row| !row.location.is_empty(),
+            true,
+        );
+
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].worktree, "/tmp/remote");
+    }
+
+    #[test]
+    fn local_short_name_match_skips_remote_reads() {
+        // `wt rm fix-one` matches local `tg/fix-one` via the branch_prefix
+        // fallback; that must short-circuit the live remote reads.
+        let local = [Some("main"), Some("tg/fix-one"), None];
+        assert!(local_rm_hit(
+            false,
+            local.iter().copied(),
+            "fix-one",
+            "tg/fix-one"
+        ));
+        assert!(!should_observe_remote_rows(
+            false,
+            local_rm_hit(false, local.iter().copied(), "fix-one", "tg/fix-one")
+        ));
+        assert!(local_rm_hit(
+            false,
+            [Some("fix-one")].into_iter(),
+            "fix-one",
+            "tg/fix-one"
+        ));
+        assert!(!local_rm_hit(
+            false,
+            [Some("main"), None].into_iter(),
+            "fix-one",
+            "tg/fix-one"
+        ));
+        assert!(local_rm_hit(true, std::iter::empty(), "x", "tg/x"));
+    }
+
+    #[test]
+    fn unknown_branch_warning_names_matched_path_and_leaves_sandbox_outcome_to_lifecycle() {
+        let warning = rm_unknown_branch_warning("/srv/work/feature");
+        assert_eq!(
+            warning,
+            "branch unknown for /srv/work/feature; the branch will be kept"
+        );
+        assert!(!warning.contains("torn down"));
+        assert!(!warning.contains("sandbox"));
+        let success = rm_success_line("/srv/work/feature", "removed");
+        assert_eq!(success, "removed /srv/work/feature");
+        assert!(!success.contains("sandbox"));
+    }
+
+    #[test]
+    fn empty_repos_filter_is_a_usage_error() {
+        for raw in ["", ",", " , ,"] {
+            let err = parse_repos_filter(Some(raw)).unwrap_err().to_string();
+            assert!(
+                err.contains("--repos needs at least one member name"),
+                "{raw:?}: {err}"
+            );
+        }
+        assert_eq!(parse_repos_filter(None).unwrap(), None);
+        assert_eq!(
+            parse_repos_filter(Some(" api, ,web ")).unwrap(),
+            Some(vec!["api".to_string(), "web".to_string()])
+        );
     }
 
     #[test]
@@ -2515,7 +2970,7 @@ mod folder_tests {
     use super::{
         FolderSource, NewOptions, WorktreeCreateOptions, check_folder_fileable,
         clear_folder_if_registered, create_and_register, effective_folder, exact_branch_name,
-        file_registered_worktree, new_core, register_and_file_worktree,
+        file_registered_worktree, folder_key, new_core, register_and_file_worktree,
         retry_creation_folder_filing, validate_folder_name,
     };
     use thegn_core::config::Config;
@@ -2529,6 +2984,45 @@ mod folder_tests {
 
     fn db() -> Db {
         Db::open_memory().unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn raw_worktree_path_cannot_clear_a_lossy_database_key_collision() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let base = tempfile::tempdir().unwrap();
+        let raw = base
+            .path()
+            .join(std::ffi::OsString::from_vec(b"wt-\xff".to_vec()));
+        let replacement = base.path().join("wt-\u{fffd}");
+        let raw_key = raw.to_string_lossy().into_owned();
+        let replacement_key = folder_key(&replacement).unwrap();
+        assert_eq!(raw_key, replacement_key);
+        assert!(folder_key(&raw).is_err());
+
+        let db = db();
+        db.put_workspace("/repo", "repo", "dir").unwrap();
+        let folder_id = db.ensure_folder("/repo", "Review", "repo", "dir").unwrap();
+        db.put_worktree(
+            "repo/wt",
+            "/repo",
+            &replacement_key,
+            "main",
+            None,
+            Some(folder_id),
+        )
+        .unwrap();
+
+        // The raw path is rejected before a caller can reach the string-keyed
+        // clear operation, leaving the other registered worktree filed.
+        assert_eq!(
+            db.worktree_record(&replacement_key)
+                .unwrap()
+                .unwrap()
+                .folder_id,
+            Some(folder_id)
+        );
     }
 
     fn temp_repo(parent: &std::path::Path, name: &str) -> std::path::PathBuf {
@@ -2683,6 +3177,145 @@ mod folder_tests {
                 "unexpected error: {error}"
             );
         }
+    }
+
+    #[test]
+    fn wt_new_blank_from_issue_still_validates_the_raw_name() {
+        // A blank `--from-issue` is ignored (the positional name is used), so
+        // it must not switch off the path-identity check for that name.
+        for blank in ["", "   "] {
+            let error = new_core(
+                &Config::default(),
+                NewOptions {
+                    name: Some("../topic".into()),
+                    repo: Some("/".into()),
+                    base: None,
+                    env: None,
+                    profile: None,
+                    from_issue: Some(blank.into()),
+                    account: None,
+                    exact_branch: false,
+                    folder: None,
+                },
+                std::path::Path::new("."),
+            )
+            .unwrap_err();
+            assert!(
+                error.to_string().contains("worktree name"),
+                "blank --from-issue {blank:?} skipped name validation: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn retry_during_failed_profile_pin_rollback_keeps_its_row_and_pin() {
+        let state = crate::testenv::IsolatedState::new();
+        let scratch = state.root().join("wt-profile-rollback");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let repo = temp_repo(&scratch, "repo");
+        let db = Db::open().unwrap();
+        db.put_workspace(&repo.to_string_lossy(), "repo", "repo")
+            .unwrap();
+        let hook_started = scratch.join("post-destroy-started");
+        let retry_done = scratch.join("retry-registered");
+        let cfg = Config {
+            worktrees_dir: scratch.join("checkouts").to_string_lossy().into_owned(),
+            hooks: thegn_core::hooks::HooksConfig {
+                post_destroy: vec![thegn_core::hooks::HookEntry::Command(format!(
+                    "touch {} && i=0; while [ ! -e {} ] && [ $i -lt 1000 ]; \
+                     do i=$((i + 1)); sleep 0.01; done; [ -e {} ]",
+                    thegn_core::util::sh_quote(&hook_started.to_string_lossy()),
+                    thegn_core::util::sh_quote(&retry_done.to_string_lossy()),
+                    thegn_core::util::sh_quote(&retry_done.to_string_lossy()),
+                ))],
+                ..Default::default()
+            },
+            ..Config::default()
+        };
+        let path = thegn_core::worktree::allocate_worktree_path(&repo, "tg/profile-rollback", &cfg)
+            .unwrap();
+        let retry_repo = repo.clone();
+        let retry_path = path.clone();
+        let retry_hook_started = hook_started.clone();
+        let retry_done_for_thread = retry_done.clone();
+        let retry = std::thread::spawn(move || -> anyhow::Result<()> {
+            let result = (|| {
+                for _ in 0..1000 {
+                    if retry_hook_started.exists() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                if !retry_hook_started.exists() {
+                    anyhow::bail!("rollback hook did not start");
+                }
+                let retry_cfg = Config {
+                    worktrees_dir: scratch.join("checkouts").to_string_lossy().into_owned(),
+                    ..Config::default()
+                };
+                thegn_core::worktree::add_checked_with_state(
+                    &retry_repo,
+                    "tg/profile-rollback",
+                    "main",
+                    &retry_path,
+                    &retry_cfg,
+                )?;
+                let retry_db = Db::open()?;
+                let root_s = retry_repo.to_string_lossy().into_owned();
+                let path_s = retry_path.to_string_lossy().into_owned();
+                let tab = thegn_core::repo::branch_tab("repo", "tg/profile-rollback");
+                retry_db.transaction(|db| {
+                    db.put_worktree(&tab, &root_s, &path_s, "tg/profile-rollback", None, None)?;
+                    db.set_worktree_sandbox_profile(
+                        &path_s,
+                        Some(thegn_core::config::SandboxProfile::Sealed),
+                    )?;
+                    Ok(())
+                })?;
+                Ok(())
+            })();
+            match (result, std::fs::write(&retry_done_for_thread, "done")) {
+                (Err(error), _) => Err(error),
+                (Ok(()), Err(error)) => Err(error.into()),
+                (Ok(()), Ok(())) => Ok(()),
+            }
+        });
+
+        // The store refuses to pin sealed-tunnel. During the resulting
+        // PostDestroy hook, a retry recreates and registers the same path.
+        let error = create_and_register(
+            &cfg,
+            &repo,
+            "tg/profile-rollback",
+            "main",
+            WorktreeCreateOptions {
+                env: None,
+                profile: Some(thegn_core::config::SandboxProfile::SealedTunnel),
+                folder: None,
+            },
+            &db,
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("only standard and sealed can be pinned"),
+            "expected injected sandbox profile pin failure: {error}"
+        );
+        retry.join().unwrap().unwrap();
+        let path_s = path.to_string_lossy().into_owned();
+        let row = db
+            .worktrees()
+            .unwrap()
+            .into_iter()
+            .find(|row| row.worktree == path_s)
+            .expect("retry registration was removed during the first create's rollback");
+        assert_eq!(row.sandbox_profile.as_deref(), Some("sealed"));
+        assert!(path.is_dir(), "retry checkout was removed during rollback");
+        assert!(thegn_core::worktree::branch_exists(
+            &repo,
+            "tg/profile-rollback"
+        ));
     }
 
     #[test]

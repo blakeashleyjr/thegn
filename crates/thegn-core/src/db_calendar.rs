@@ -103,33 +103,19 @@ impl CalendarStore for Db {
         if rows.is_empty() {
             return Ok(());
         }
-        let conn = self.conn();
         // One transaction for the batch: a 2000-event account is otherwise 2000
         // WAL commits on the background lane, competing for the write lock the
         // compositor's session persist needs.
-        conn.execute_batch("BEGIN")?;
-        let res = upsert_calendar_rows(conn, account, rows);
-        if res.is_ok() {
-            conn.execute_batch("COMMIT")?;
-        } else {
-            let _ = conn.execute_batch("ROLLBACK"); // best-effort: rollback after a failed statement; the original error is returned as `res`
-        }
-        res
+        in_calendar_tx(self.conn(), |tx| upsert_calendar_rows(tx, account, rows))
     }
 
     fn delete_calendar_events(&self, account: &str, uids: &[String]) -> Result<()> {
         if uids.is_empty() {
             return Ok(());
         }
-        let conn = self.conn();
-        conn.execute_batch("BEGIN")?;
-        let res = delete_calendar_tombstones(conn, account, &CalendarTombstones::Uids(uids));
-        if res.is_ok() {
-            conn.execute_batch("COMMIT")?;
-        } else {
-            let _ = conn.execute_batch("ROLLBACK"); // best-effort: rollback after a failed statement; the original error is returned as `res`
-        }
-        res
+        in_calendar_tx(self.conn(), |tx| {
+            delete_calendar_tombstones(tx, account, &CalendarTombstones::Uids(uids))
+        })
     }
 
     fn delete_calendar_events_by_href(
@@ -140,30 +126,17 @@ impl CalendarStore for Db {
         if resources.is_empty() {
             return Ok(());
         }
-        let conn = self.conn();
-        conn.execute_batch("BEGIN")?;
-        let res =
-            delete_calendar_tombstones(conn, account, &CalendarTombstones::Resources(resources));
-        if res.is_ok() {
-            conn.execute_batch("COMMIT")?;
-        } else {
-            let _ = conn.execute_batch("ROLLBACK"); // best-effort: rollback after a failed statement; the original error is returned as `res`
-        }
-        res
+        in_calendar_tx(self.conn(), |tx| {
+            delete_calendar_tombstones(tx, account, &CalendarTombstones::Resources(resources))
+        })
     }
 
     fn replace_calendar_account(&self, account: &str, rows: &[CalendarRow]) -> Result<()> {
-        let conn = self.conn();
         // Delete-then-insert inside ONE transaction: a crash between the two
         // would otherwise leave the account's calendar empty on disk.
-        conn.execute_batch("BEGIN")?;
-        let res = replace_calendar_rows(conn, account, rows).map(|_| ());
-        if res.is_ok() {
-            conn.execute_batch("COMMIT")?;
-        } else {
-            let _ = conn.execute_batch("ROLLBACK"); // best-effort: rollback after a failed statement; the original error is returned as `res`
-        }
-        res
+        in_calendar_tx(self.conn(), |tx| {
+            replace_calendar_rows(tx, account, rows).map(|_| ())
+        })
     }
 
     fn get_calendar_sync(&self, account: &str) -> Result<Option<CalendarSyncRow>> {
@@ -319,6 +292,18 @@ impl CalendarStore for Db {
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
+}
+
+/// Run `body` in one transaction that is rolled back on ANY failure —
+/// including a failed `COMMIT` (a deferred constraint, `SQLITE_BUSY` past the
+/// busy timeout). A hand-rolled `BEGIN`/`COMMIT` pair leaves the transaction
+/// open when `COMMIT` itself errors, so every later statement on the shared
+/// connection silently joins it and is lost when the handle closes.
+fn in_calendar_tx(conn: &Connection, body: impl FnOnce(&Connection) -> Result<()>) -> Result<()> {
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Deferred)?;
+    body(&tx)?;
+    tx.commit()?;
+    Ok(())
 }
 
 fn write_calendar_cursor(
@@ -761,6 +746,73 @@ mod tests {
         );
         let observed_token = token(&db, "acct");
         assert_eq!(observed_token, "old-token", "token: {observed_token}");
+    }
+
+    /// The legacy batch writers (`replace_calendar_account`,
+    /// `put_calendar_events`, the two tombstone deletes) must not leave their
+    /// transaction open when `COMMIT` itself fails: an open transaction would
+    /// swallow every later write on the shared connection.
+    #[test]
+    fn a_failed_commit_in_a_batch_writer_does_not_leave_the_transaction_open() {
+        let db = seeded();
+        db.conn()
+            .execute_batch(
+                "PRAGMA foreign_keys = ON; \
+                 CREATE TABLE calendar_commit_parent (id INTEGER PRIMARY KEY); \
+                 CREATE TABLE calendar_commit_child (parent_id INTEGER NOT NULL, \
+                   FOREIGN KEY(parent_id) REFERENCES calendar_commit_parent(id) \
+                   DEFERRABLE INITIALLY DEFERRED); \
+                 CREATE TRIGGER reject_calendar_commit AFTER INSERT ON calendar_events \
+                   WHEN NEW.uid = 'boom' \
+                   BEGIN INSERT INTO calendar_commit_child(parent_id) VALUES (999); END;",
+            )
+            .unwrap();
+        let boom = [row("boom")];
+        assert!(db.replace_calendar_account("acct", &boom).is_err());
+        assert!(
+            db.conn().is_autocommit(),
+            "replace_calendar_account left its transaction open"
+        );
+        assert_eq!(events(&db, "acct"), vec![r#"{"uid":"prior"}"#.to_owned()]);
+
+        assert!(db.put_calendar_events("acct", &boom).is_err());
+        assert!(
+            db.conn().is_autocommit(),
+            "put_calendar_events left its transaction open"
+        );
+        assert_eq!(events(&db, "acct"), vec![r#"{"uid":"prior"}"#.to_owned()]);
+    }
+
+    #[test]
+    fn tombstone_delete_entry_points_roll_back_deferred_commit_failures() {
+        let db = seeded();
+        db.conn()
+            .execute_batch(
+                "PRAGMA foreign_keys = ON; \
+                 CREATE TABLE calendar_delete_parent (id INTEGER PRIMARY KEY); \
+                 CREATE TABLE calendar_delete_child (parent_id INTEGER NOT NULL, \
+                   FOREIGN KEY(parent_id) REFERENCES calendar_delete_parent(id) \
+                   DEFERRABLE INITIALLY DEFERRED); \
+                 CREATE TRIGGER reject_calendar_delete_commit AFTER DELETE ON calendar_events \
+                   BEGIN INSERT INTO calendar_delete_child(parent_id) VALUES (999); END;",
+            )
+            .unwrap();
+
+        let uids = ["prior".to_owned()];
+        assert!(db.delete_calendar_events("acct", &uids).is_err());
+        assert!(db.conn().is_autocommit());
+        assert_eq!(events(&db, "acct"), vec![r#"{"uid":"prior"}"#.to_owned()]);
+
+        let resources = [(String::new(), "prior".to_owned())];
+        assert!(
+            db.delete_calendar_events_by_href("acct", &resources)
+                .is_err()
+        );
+        assert!(db.conn().is_autocommit());
+        assert_eq!(events(&db, "acct"), vec![r#"{"uid":"prior"}"#.to_owned()]);
+
+        db.put_calendar_sync("acct", "test-provider", "after-failure", 3, 4)
+            .unwrap();
     }
 
     #[test]

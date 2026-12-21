@@ -51,7 +51,10 @@ fn unknown_status_glyph() -> Seg {
 }
 
 pub(super) fn content(ctx: &SectionCtx) -> Vec<PanelRow> {
-    let rows = &ctx.model.panel.merge_queue;
+    let mut rows = ctx.model.panel.merge_queue.clone();
+    if let Some(paths) = super::pipeline::selected_worktree_paths(ctx) {
+        rows.retain(|row| paths.contains(&crate::sidebar_pipeline::path_identity(&row.worktree)));
+    }
     let scope_tail = if crate::panel::scope::merge_all() {
         "merge queue empty (all projects)"
     } else {
@@ -68,7 +71,7 @@ pub(super) fn content(ctx: &SectionCtx) -> Vec<PanelRow> {
         return out;
     }
     if ctx.full() {
-        return full_view(ctx, rows);
+        return full_view(ctx, &rows);
     }
     let mut out: Vec<PanelRow> = Vec::new();
     if crate::panel::scope::merge_all() {
@@ -125,7 +128,12 @@ pub(super) fn content(ctx: &SectionCtx) -> Vec<PanelRow> {
 }
 
 fn right_label(r: &thegn_core::db::MergeQueueRow) -> String {
-    expiry_label(r).unwrap_or_else(|| crate::merge_sweep::safe_display(&r.status))
+    expiry_label(
+        r,
+        crate::panel::scope::merged_ttl_secs(),
+        thegn_core::util::now(),
+    )
+    .unwrap_or_else(|| crate::merge_sweep::safe_display(&r.status))
 }
 
 fn held_reason(r: &thegn_core::db::MergeQueueRow) -> Option<(String, Hue)> {
@@ -148,7 +156,10 @@ fn held_reason(r: &thegn_core::db::MergeQueueRow) -> Option<(String, Hue)> {
         {
             crate::merge_sweep::safe_display(&headline)
         } else if status == MqStatus::AgentBlocked {
-            format!("environment/policy blocked — {reason}")
+            match r.headless_hold_code() {
+                Some(code) => format!("environment/policy blocked [{}] — {reason}", code.as_str()),
+                None => format!("environment/policy blocked — {reason}"),
+            }
         } else {
             reason.to_string()
         }
@@ -234,6 +245,13 @@ fn full_view(ctx: &SectionCtx, rows: &[thegn_core::db::MergeQueueRow]) -> Vec<Pa
             seg(d(), display_cell(&r.target_branch)),
         ],
     ];
+    if let Some(expiry) = expiry_label(
+        r,
+        crate::panel::scope::merged_ttl_secs(),
+        thegn_core::util::now(),
+    ) {
+        detail.push(vec![seg(g2(), "expiry  "), seg(g2(), expiry)]);
+    }
     if let Some(host) = host_label(&r.location) {
         detail.push(vec![
             seg(g2(), "host  "),
@@ -253,6 +271,12 @@ fn full_view(ctx: &SectionCtx, rows: &[thegn_core::db::MergeQueueRow]) -> Vec<Pa
             format!("agent attempts  {}", r.agent_attempts),
         )]);
     }
+    if let Some(code) = r.headless_hold_code() {
+        detail.push(vec![
+            seg(g2(), "capability  "),
+            seg(hue(Hue::Amber), code.as_str()),
+        ]);
+    }
     if let Some(paths) = r.conflict_paths.as_deref().filter(|s| !s.is_empty()) {
         detail.push(Vec::new());
         detail.push(vec![seg(hue(Hue::Red), "conflicts".to_string()).bold()]);
@@ -261,11 +285,15 @@ fn full_view(ctx: &SectionCtx, rows: &[thegn_core::db::MergeQueueRow]) -> Vec<Pa
         }
     }
     if let Some(err) = r.error_detail.as_deref().filter(|s| !s.is_empty()) {
+        let trusted_headless_hold = r.headless_hold_code().is_some();
         detail.push(Vec::new());
         detail.push(vec![seg(g2(), "detail".to_string()).bold()]);
         // The whole recorded detail (gate log tail), line by line, wrapped —
         // the Normal row shows only the first line.
         for line in err.lines() {
+            if trusted_headless_hold && line.starts_with("[thegn-headless-hold:v1:") {
+                continue;
+            }
             if line.is_empty() {
                 detail.push(Vec::new());
             } else {
@@ -372,20 +400,18 @@ fn claim_unavailable_notice(error: Option<&str>) -> Option<PanelRow> {
 /// waiting on the next sweep.
 ///
 /// `None` for anything that is not a landed row on a clock, so the caller falls
-/// back to the plain status text. Reads the mirrored TTL rather than a `Config`
-/// — the section builder has neither, and a zero there means "no expiry", which
-/// correctly yields no countdown.
-fn expiry_label(r: &thegn_core::db::MergeQueueRow) -> Option<String> {
+/// back to the plain status text. A zero TTL means "no expiry", which correctly
+/// yields no countdown.
+fn expiry_label(r: &thegn_core::db::MergeQueueRow, ttl: u64, now: i64) -> Option<String> {
     if MqStatus::parse(&r.status) != Some(MqStatus::Landed) {
         return None;
     }
-    let ttl = crate::panel::scope::merged_ttl_secs();
     if ttl == 0 {
         return None;
     }
     let gl = crate::caps::active_glyphs();
     Some(
-        match thegn_core::merge_sweep::remaining_secs(r.updated_at, thegn_core::util::now(), ttl) {
+        match thegn_core::merge_sweep::remaining_secs(r.updated_at, now, ttl) {
             Some(left) => format!(
                 "{} {}",
                 gl.check,
@@ -437,33 +463,146 @@ mod expiry_tests {
     /// Only a landed row is on a clock; everything else keeps its status text.
     #[test]
     fn only_landed_rows_get_a_countdown() {
-        crate::panel::scope::set_merged_ttl_secs(7 * 24 * 3600);
         let now = thegn_core::util::now();
         for s in ["queued", "deferred", "gate_failed", "ready", "needs_human"] {
-            assert_eq!(expiry_label(&row(s, now)), None, "{s}");
+            assert_eq!(expiry_label(&row(s, now), 7 * 24 * 3600, now), None, "{s}");
         }
-        assert!(expiry_label(&row("landed", now)).is_some());
+        assert!(expiry_label(&row("landed", now), 7 * 24 * 3600, now).is_some());
     }
 
     /// A zero mirror means no grace period at all (`move`/`remove`/ttl 0), so
     /// the row must not claim to be expiring.
     #[test]
     fn no_countdown_without_a_grace_period() {
-        crate::panel::scope::set_merged_ttl_secs(0);
-        assert_eq!(expiry_label(&row("landed", thegn_core::util::now())), None);
+        let now = thegn_core::util::now();
+        assert_eq!(expiry_label(&row("landed", now), 0, now), None);
+    }
+
+    #[test]
+    fn countdown_uses_explicit_ttl_without_shared_state() {
+        let now = thegn_core::util::now();
+        let landed = row("landed", now);
+        assert_eq!(expiry_label(&landed, 0, now), None);
+        assert!(expiry_label(&landed, 7 * 24 * 3600, now).is_some());
     }
 
     #[test]
     fn the_countdown_reads_down_then_says_due() {
         let ttl = 7 * 24 * 3600u64;
-        crate::panel::scope::set_merged_ttl_secs(ttl);
         let now = thegn_core::util::now();
         // Just landed ⇒ the full window, in days.
-        let fresh = expiry_label(&row("landed", now)).unwrap();
+        let fresh = expiry_label(&row("landed", now), ttl, now).unwrap();
         assert!(fresh.ends_with("7d"), "{fresh}");
         // Past the window ⇒ waiting on the next sweep.
-        let old = expiry_label(&row("landed", now - ttl as i64 - 1)).unwrap();
+        let old = expiry_label(&row("landed", now - ttl as i64 - 1), ttl, now).unwrap();
         assert!(old.ends_with("due"), "{old}");
+    }
+
+    #[test]
+    fn landed_countdown_is_visible_in_normal_half_and_full_details() {
+        crate::panel::scope::set_merged_ttl_secs(7 * 24 * 3600);
+        let landed = row("landed", thegn_core::util::now());
+        let expected = expiry_label(
+            &landed,
+            crate::panel::scope::merged_ttl_secs(),
+            thegn_core::util::now(),
+        )
+        .unwrap();
+        let model = crate::chrome::FrameModel {
+            panel: crate::panel::PanelData {
+                merge_queue: vec![landed],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let render_width = |width| {
+            let ui = crate::panel::PanelUi {
+                open: Section::MergeQueue,
+                width,
+                ..Default::default()
+            };
+            let ctx = SectionCtx {
+                pipeline_lane: None,
+                model: &model,
+                ui: &ui,
+                cols: 150,
+                rows: 30,
+            };
+            content(&ctx)
+                .iter()
+                .map(|row| match &row.line {
+                    Line::Blank => String::new(),
+                    Line::Fill { ch, .. } => ch.to_string(),
+                    Line::Segs(parts) => parts
+                        .iter()
+                        .map(|part| part.text.clone())
+                        .collect::<String>(),
+                    Line::Split { l, r } | Line::SplitMinLeft { l, r, .. } => format!(
+                        "{} {}",
+                        l.iter().map(|part| part.text.clone()).collect::<String>(),
+                        r.iter().map(|part| part.text.clone()).collect::<String>()
+                    ),
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        for width in [
+            crate::layout::PanelWidth::Normal,
+            crate::layout::PanelWidth::Half,
+            crate::layout::PanelWidth::Full,
+        ] {
+            let rendered = render_width(width);
+            assert!(rendered.contains(&expected), "{width:?}: {rendered}");
+        }
+    }
+
+    #[test]
+    fn full_view_shows_typed_headless_hold_code() {
+        let mut held = row("agent_blocked", thegn_core::util::now());
+        held.error_detail = Some(
+            thegn_core::agent_task::HeadlessCapabilityCode::UnsupportedHeadlessPlatform
+                .hold_detail("headless agent handoff is unsupported; held"),
+        );
+        let model = crate::chrome::FrameModel {
+            panel: crate::panel::PanelData {
+                merge_queue: vec![held],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let ui = crate::panel::PanelUi {
+            open: Section::MergeQueue,
+            width: crate::layout::PanelWidth::Full,
+            ..Default::default()
+        };
+        let ctx = SectionCtx {
+            pipeline_lane: None,
+            model: &model,
+            ui: &ui,
+            cols: 150,
+            rows: 30,
+        };
+
+        let rendered = content(&ctx)
+            .iter()
+            .filter_map(|row| match &row.line {
+                Line::Segs(parts) => Some(
+                    parts
+                        .iter()
+                        .map(|part| part.text.as_str())
+                        .collect::<String>(),
+                ),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        assert!(
+            rendered.contains("unsupported_headless_platform"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("[thegn-headless-hold:v1:"), "{rendered}");
     }
 
     #[test]

@@ -24,14 +24,19 @@ pub struct Args {
 }
 
 pub fn run(cfg: &Config, args: Args, config_path: PathBuf) -> Result<()> {
+    let db = Db::open()?;
+    run_with_db(cfg, args, config_path, &db)
+}
+
+pub(crate) fn run_with_db(cfg: &Config, args: Args, config_path: PathBuf, db: &Db) -> Result<()> {
     let here = super::resolve_worktree(None);
     let target = thegn_core::info_facts::resolve_target(
-        &Db::open()?,
+        db,
         args.workspace.as_deref(),
         args.worktree.as_deref(),
         &here,
     )?;
-    let (sessions, sessions_source, daemon_note) = daemon_sessions(cfg);
+    let (sessions, sessions_source, daemon_note) = daemon_sessions(cfg, db);
     let live = LiveFacts {
         read_git: true,
         git: None,
@@ -43,7 +48,7 @@ pub fn run(cfg: &Config, args: Args, config_path: PathBuf) -> Result<()> {
         sessions_source,
         workspace_ahead: None,
     };
-    let mut report = gather(cfg, Some(config_path), &target, live)?;
+    let mut report = gather_with_db(cfg, Some(config_path), &target, live, db)?;
     if let Some(note) = daemon_note {
         report.notes.push(note);
     }
@@ -62,17 +67,27 @@ pub(crate) fn gather(
     live: LiveFacts,
 ) -> Result<InfoReport> {
     let db = Db::open()?;
+    gather_with_db(cfg, config_path, target, live, &db)
+}
+
+fn gather_with_db(
+    cfg: &Config,
+    config_path: Option<PathBuf>,
+    target: &InfoTarget,
+    live: LiveFacts,
+    db: &Db,
+) -> Result<InfoReport> {
     let root = Path::new(&target.repo_root);
     let wt = target.worktree.as_deref().map(Path::new).unwrap_or(root);
     let wt_s = wt.to_string_lossy();
 
     let mut notes = Vec::new();
-    let workspace = thegn_core::info_facts::workspace_identity(cfg, &db, root);
+    let workspace = thegn_core::info_facts::workspace_identity(cfg, db, root);
     let workspace_stats =
-        thegn_core::info_facts::workspace_stats(&db, root, &live, thegn_core::util::now());
+        thegn_core::info_facts::workspace_stats(db, root, &live, thegn_core::util::now());
     let worktree = target.worktree.as_deref().map_or_else(Vec::new, |path| {
         thegn_core::info_facts::worktree_fields(
-            &db,
+            db,
             root,
             Path::new(path),
             &live,
@@ -80,7 +95,7 @@ pub(crate) fn gather(
         )
     });
 
-    let (environment_result, environment_notes) = resolve_environment(cfg, &db, root, wt);
+    let (environment_result, environment_notes) = resolve_environment(cfg, db, root, wt);
     notes.extend(environment_notes);
     let (environment, environment_error) = match environment_result {
         Ok(environment) => (Some(environment), None),
@@ -92,7 +107,7 @@ pub(crate) fn gather(
             let (settings, notes) = thegn_core::info_resolve::settings(
                 cfg,
                 config_path,
-                &db,
+                db,
                 root,
                 wt,
                 env,
@@ -185,7 +200,7 @@ pub(crate) fn gather(
         backends,
         overrides: thegn_core::info_facts::overrides(
             cfg,
-            &db,
+            db,
             root,
             target.worktree.as_deref().map(Path::new),
         ),
@@ -257,10 +272,17 @@ pub(crate) fn session_row(s: &thegn_svc::control::SessionInfo) -> SessionRow {
     }
 }
 
-fn daemon_sessions(cfg: &Config) -> (Option<Vec<SessionRow>>, Option<Source>, Option<String>) {
-    match crate::agent::block_on_provider(|| async {
+fn daemon_sessions(
+    cfg: &Config,
+    db: &Db,
+) -> (Option<Vec<SessionRow>>, Option<Source>, Option<String>) {
+    let (addr, scopes, explicit_control_addr) = super::session::route_in(cfg, db);
+    match crate::agent::block_on_provider(move || async move {
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            super::session::connect(cfg).await?.sessions().await
+            super::session::connect_routed(addr, scopes, explicit_control_addr)
+                .await?
+                .sessions()
+                .await
         })
         .await
         .map_err(|_| anyhow::anyhow!("daemon did not answer within 2 s"))?

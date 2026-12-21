@@ -277,10 +277,12 @@ fn plugin_soak_is_bounded_across_fixed_adversarial_iterations() {
         assert!(run.outcome.drained, "fast producer pipes must drain");
 
         for request_id in 0..REQUESTS_PER_ITERATION {
+            // Non-consecutive ids: consecutive ones collapse into one pending
+            // rejected run, so gaps are what exercise the bounded run cap.
             match inbox.push(
                 PLUGIN.to_owned(),
                 1,
-                request((iteration * REQUESTS_PER_ITERATION + request_id) as u64),
+                request(((iteration * REQUESTS_PER_ITERATION + request_id) * 2) as u64),
             ) {
                 PushOutcome::Rejected => rejected_requests += 1,
                 PushOutcome::Dropped => dropped_events += 1,

@@ -6,7 +6,19 @@ use std::time::{Duration, Instant};
 
 use tokio::process::Command;
 
-use super::{HelperError, Limits, clip_field, output, push_bounded, valid_id};
+use super::{HelperError, Limits, clip_field, exit_diagnostic, output, push_bounded, valid_id};
+
+#[test]
+fn silent_helper_failure_names_helper_and_exit_status() {
+    assert_eq!(
+        exit_diagnostic("osascript", Some(1), b" \n"),
+        "osascript exited with status 1"
+    );
+    assert_eq!(
+        exit_diagnostic("mediaremote adapter", Some(1), b""),
+        "mediaremote adapter exited with status 1"
+    );
+}
 
 #[test]
 fn decoded_text_clips_at_a_utf8_boundary() {

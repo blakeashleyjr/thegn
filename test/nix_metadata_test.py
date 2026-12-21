@@ -5,8 +5,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import posixpath
 import re
 import sys
+import tempfile
 import tomllib
 from pathlib import Path
 
@@ -48,6 +50,240 @@ def block_after(source: str, marker: str) -> str | None:
             if depth == 0:
                 return source[opening + 1 : index]
     return None
+
+
+def mask_rust_comments_and_strings(source: str) -> str:
+    """Replace Rust comments and string literals with spaces, preserving offsets."""
+    masked = list(source)
+    index = 0
+    while index < len(source):
+        if source.startswith("//", index):
+            end = source.find("\n", index)
+            end = len(source) if end < 0 else end
+        elif source.startswith("/*", index):
+            depth = 1
+            end = index + 2
+            while end < len(source) and depth:
+                if source.startswith("/*", end):
+                    depth += 1
+                    end += 2
+                elif source.startswith("*/", end):
+                    depth -= 1
+                    end += 2
+                else:
+                    end += 1
+        else:
+            raw = re.match(r"(?:br|r)(#*)\"", source[index:])
+            if raw:
+                terminator = '"' + raw.group(1)
+                found = source.find(terminator, index + raw.end())
+                end = len(source) if found < 0 else found + len(terminator)
+            elif source.startswith('b"', index) or source[index] == '"':
+                quote = index + 1 if source.startswith('b"', index) else index
+                end = quote + 1
+                escaped = False
+                while end < len(source):
+                    char = source[end]
+                    end += 1
+                    if escaped:
+                        escaped = False
+                    elif char == "\\":
+                        escaped = True
+                    elif char == '"':
+                        break
+            else:
+                index += 1
+                continue
+        for position in range(index, end):
+            if masked[position] != "\n":
+                masked[position] = " "
+        index = end
+    return "".join(masked)
+
+
+def strip_rust_comments(source: str) -> str:
+    """Remove Rust comments while leaving literals available to expression parsing."""
+    masked = list(source)
+    index = 0
+    while index < len(source):
+        if source.startswith("//", index):
+            end = source.find("\n", index)
+            end = len(source) if end < 0 else end
+        elif source.startswith("/*", index):
+            depth = 1
+            end = index + 2
+            while end < len(source) and depth:
+                if source.startswith("/*", end):
+                    depth += 1
+                    end += 2
+                elif source.startswith("*/", end):
+                    depth -= 1
+                    end += 2
+                else:
+                    end += 1
+        else:
+            raw = re.match(r"(?:br|r)(#*)\"", source[index:])
+            if raw:
+                terminator = '"' + raw.group(1)
+                found = source.find(terminator, index + raw.end())
+                index = len(source) if found < 0 else found + len(terminator)
+                continue
+            if source.startswith('b"', index) or source[index] == '"':
+                quote = index + 1 if source.startswith('b"', index) else index
+                end = quote + 1
+                escaped = False
+                while end < len(source):
+                    char = source[end]
+                    end += 1
+                    if escaped:
+                        escaped = False
+                    elif char == "\\":
+                        escaped = True
+                    elif char == '"':
+                        break
+                index = end
+                continue
+            index += 1
+            continue
+        for position in range(index, end):
+            if masked[position] != "\n":
+                masked[position] = " "
+        index = end
+    return "".join(masked)
+
+
+def rust_macro_arguments(source: str, macro_match: re.Match[str]) -> str | None:
+    """Return the contents of a balanced Rust macro delimiter after its bang."""
+    pairs = {"(": ")", "[": "]", "{": "}"}
+    opening = macro_match.group(1)
+    stack = [pairs[opening]]
+    start = macro_match.end()
+    index = start
+    while index < len(source):
+        if source.startswith("//", index):
+            end = source.find("\n", index)
+            index = len(source) if end < 0 else end
+            continue
+        if source.startswith("/*", index):
+            depth = 1
+            index += 2
+            while index < len(source) and depth:
+                if source.startswith("/*", index):
+                    depth += 1
+                    index += 2
+                elif source.startswith("*/", index):
+                    depth -= 1
+                    index += 2
+                else:
+                    index += 1
+            continue
+        raw = re.match(r"(?:br|r)(#*)\"", source[index:])
+        if raw:
+            terminator = '"' + raw.group(1)
+            found = source.find(terminator, index + raw.end())
+            index = len(source) if found < 0 else found + len(terminator)
+            continue
+        if source.startswith('b"', index) or source[index] == '"':
+            quote = index + 1 if source.startswith('b"', index) else index
+            index = quote + 1
+            escaped = False
+            while index < len(source):
+                char = source[index]
+                index += 1
+                if escaped:
+                    escaped = False
+                elif char == "\\":
+                    escaped = True
+                elif char == '"':
+                    break
+            continue
+        char = source[index]
+        if char in pairs:
+            stack.append(pairs[char])
+        elif char in ")]}":
+            if not stack or char != stack.pop():
+                return None
+            if not stack:
+                return source[start:index]
+        index += 1
+    return None
+
+
+def rust_string_literals(expression: str) -> list[str] | None:
+    """Decode ordinary Rust string literals in a deliberately small expression."""
+    values = re.findall(r'"((?:[^"\\]|\\.)*)"', expression)
+    if not values:
+        return None
+    decoded: list[str] = []
+    for value in values:
+        try:
+            decoded.append(json.loads(f'"{value}"'))
+        except json.JSONDecodeError:
+            return None
+    return decoded
+
+
+def manifest_dir_for(source_path: str) -> str | None:
+    parts = source_path.split("/")
+    if len(parts) >= 3 and parts[0] in {"crates", "vendor"}:
+        return "/".join(parts[:2])
+    return None
+
+
+def validate_include_source_roots(root: Path) -> list[str]:
+    """Ensure external Rust compile-time includes are present in nix/source.nix."""
+    source = (root / "nix/source.nix").read_text()
+    active_source = re.sub(r"(?m)#.*$", "", source)
+    roots_match = re.search(r"roots\s*=\s*\[(.*?)\];", active_source, re.DOTALL)
+    allowed = set(re.findall(r'"([^\"]+)"', roots_match.group(1))) if roots_match else set()
+    problems: list[str] = []
+    if roots_match is None:
+        problems.append("nix/source.nix has no readable roots list")
+    rust_sources = [*root.glob("crates/**/*.rs"), *root.glob("vendor/**/*.rs")]
+    for rust_file in rust_sources:
+        source_path = rust_file.relative_to(root).as_posix()
+        rust_text = rust_file.read_text(errors="replace")
+        code = mask_rust_comments_and_strings(rust_text)
+        pattern = re.compile(r"include_(?:str|bytes)\s*!\s*([\(\[\{])")
+        for include in pattern.finditer(code):
+            argument = rust_macro_arguments(rust_text, include)
+            if argument is None:
+                problems.append(f"{source_path} has an unterminated compile-time include")
+                continue
+            argument_code = strip_rust_comments(argument)
+            strings = rust_string_literals(argument_code)
+            normalized = re.sub(r"\s+", "", argument_code)
+            manifest_concat = 'concat!(env!("CARGO_MANIFEST_DIR"),'
+            if normalized.startswith(manifest_concat) and normalized.endswith(")"):
+                manifest_dir = manifest_dir_for(source_path)
+                if manifest_dir is None or strings is None or len(strings) != 2:
+                    problems.append(
+                        f"{source_path} has an unresolved compile-time include expression: "
+                        f"{argument.strip()}"
+                    )
+                    continue
+                target = posixpath.normpath(manifest_dir + strings[1])
+            elif re.fullmatch(r'"(?:[^"\\]|\\.)*"', normalized) and strings is not None:
+                target = posixpath.normpath(
+                    posixpath.join(posixpath.dirname(source_path), strings[0])
+                )
+            else:
+                problems.append(
+                    f"{source_path} has an unresolved compile-time include expression: "
+                    f"{argument.strip()}"
+                )
+                continue
+            if target.startswith("crates/"):
+                continue
+            if not any(
+                target == allowed_root or target.startswith(allowed_root + "/")
+                for allowed_root in allowed
+            ):
+                problems.append(
+                    f"{source_path} includes external path {target}, which nix/source.nix "
+                    "does not allowlist"
+                )
+    return problems
 
 
 def validate_topology(flake: str, docs: str) -> list[str]:
@@ -432,7 +668,7 @@ def validate(root: Path = ROOT) -> list[str]:
     }
     docs_path = root / "docs/nix-packages.md"
     docs = docs_path.read_text() if docs_path.is_file() else ""
-    return nix_problems + validate_release_texts(
+    return nix_problems + validate_include_source_roots(root) + validate_release_texts(
         cargo_text,
         (root / ".github/workflows/release.yml").read_text(),
         (root / "packaging/release.json").read_text(),
@@ -440,7 +676,54 @@ def validate(root: Path = ROOT) -> list[str]:
     ) + validate_topology(flake, docs) + validate_run_entrypoint(flake, package, docs)
 
 
+def include_source_roots_fixture_problem() -> str | None:
+    with tempfile.TemporaryDirectory() as temp:
+        fixture_root = Path(temp)
+        rust_file = fixture_root / "crates/demo/src/lib.rs"
+        rust_file.parent.mkdir(parents=True)
+        rust_file.write_text(
+            '// include_str!("../../../commented.txt")\n'
+            'const TEXT: &str = "include_bytes!(\\"../../../string.txt\\")";\n'
+            'const INPUT: &[u8] = include_bytes!["../../../layout.txt"];\n'
+            'const DYNAMIC: &str = include_str!(env!("SOURCE_FILE"));\n'
+        )
+        vendor_file = fixture_root / "vendor/termwiz/src/lib.rs"
+        vendor_file.parent.mkdir(parents=True)
+        vendor_file.write_text(
+            'const INPUT: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), '
+            '"/../../layout.txt"));\n'
+        )
+        source_file = fixture_root / "nix/source.nix"
+        source_file.parent.mkdir(parents=True)
+        source_file.write_text('roots = [ "crates" # "layout.txt"\n ];\n')
+        problems = validate_include_source_roots(fixture_root)
+        if not any(
+            "crates/demo/src/lib.rs includes external path layout.txt" in item
+            for item in problems
+        ):
+            return f"unallowlisted include was not reported: {problems}"
+        if not any(
+            "vendor/termwiz/src/lib.rs includes external path layout.txt" in item
+            for item in problems
+        ):
+            return f"vendor CARGO_MANIFEST_DIR include was not resolved: {problems}"
+        if not any("unresolved compile-time include expression" in item for item in problems):
+            return f"unresolved include expression was not reported: {problems}"
+        if any("commented.txt" in item or "string.txt" in item for item in problems):
+            return f"comment or string literal was treated as an include: {problems}"
+
+        source_file.write_text('roots = [ "crates"\n # "layout.txt"\n "layout.txt" ];\n')
+        problems = validate_include_source_roots(fixture_root)
+        if len(problems) != 1 or "unresolved compile-time include expression" not in problems[0]:
+            return f"allowlisted literal or vendor concat include was rejected: {problems}"
+    return None
+
+
 def main(root: Path = ROOT) -> int:
+    fixture_problem = include_source_roots_fixture_problem()
+    if fixture_problem:
+        print(f"FAIL: Nix source include check regression: {fixture_problem}")
+        return 1
     problems = validate(root)
     if problems:
         print("FAIL: Nix package metadata drift:")
@@ -610,6 +893,12 @@ def release_fixture() -> tuple[str, str, str, dict[str, str]]:
 
 
 def self_test() -> int:
+    fixture_problem = include_source_roots_fixture_problem()
+    if fixture_problem:
+        print(f"SELF-TEST FAIL: {fixture_problem}")
+        return 1
+    print("SELF-TEST OK: rejected external include missing from nix/source.nix roots")
+
     cases = [fixture("1.0.0"), fixture("1.0.0-alpha.2")]
     for cargo, flake, package, source, files in cases:
         problems = validate_texts(cargo, flake, package, source, files)

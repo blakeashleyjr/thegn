@@ -110,7 +110,9 @@ frozen the board also stops re-reading the roster at all.
 
 `x` hides rows whose work has finished (merged, done, abandoned, failed). The
 stage headers keep counting every row, so a stage never under-reports itself
-while you are looking at a filtered view. Roster reads retain every active row
+while you are looking at a filtered view. A visible same-stage child of a
+hidden finished row has no child connector to the missing parent; a cross-stage
+child keeps its inbound stage marker. Roster reads retain every active row
 and the newest 2048 finished rows; older finished lanes are dropped. When the
 board hits that limit, its footer says "newest 2048 finished".
 
@@ -187,7 +189,9 @@ Remote stage workers should treat the worktree and committed artifact as their
 handoff. They can report the commit, summary, validation status and any
 unverified checks in the stage artifact. The host-side Lead then reads that
 artifact and records the roster report with `thegn dispatch report <row>
---text 'verdict: ...\ngate: ...'`. A provider shell must not assume host paths
+--text $'verdict: ...\ngate: <cmd> -- <result>'`. The `$'...'` quoting matters:
+inside plain single quotes `\n` stays two literal characters, the report is
+stored as one line, and its `gate:` line is never found. A provider shell must not assume host paths
 such as `$THEGN_BIN` or the host's `CODEX_HOME` are mounted there; use the
 daemon-backed report route when the worker environment provides it, otherwise
 have the Lead submit the report from the host.
@@ -211,9 +215,25 @@ transitions. Retry parking and settling require the current `running` or
 run is checked against its session and run generation, and an illegal edge
 leaves the row untouched. Successful retry publication increments the
 generation.
-`thegn dispatch lease acquire` prints the lease generation,
+`thegn dispatch lease acquire --name <issue-id>` derives a repository-scoped
+canonical lease name and prints it with the lease generation,
 including as `generation` in `--json`. Each new acquisition gets a higher
-generation; a live same-owner reacquire returns the current generation.
+generation; a live same-owner reacquire returns the current generation. An
+unqualified id requires a unique provider and account in the roster; qualify
+the issue before its first roster row exists or when aliases are ambiguous.
+Linked worktrees share repository authority and distinct repositories do not.
+During upgrade, acquisition fails closed while a live legacy-key lease remains;
+existing dispatch rows retain their prior lease binding.
+
+If the daemon reaper parked an interrupted worker in `waiting_human`,
+`thegn dispatch reap --apply` closes that row as failed only after the daemon
+confirms its recorded session is gone. It uses the latest dispatch note as the
+park evidence and fences apply against the observed run and note, so a later
+parked replacement is left alone. Review the dry run first. Ordinary
+human-parked rows and rows whose session liveness is unknown remain open. If
+reap leaves a row open and you have confirmed its worker session is gone, close
+that specific row with
+`thegn dispatch set-status <id> abandoned --why 'worker session is gone'`.
 
 Progress notes are limited to 2,000 notes and 2 MiB of text per dispatch row.
 Further `thegn dispatch note` requests are refused with a pointer to
@@ -245,9 +265,31 @@ a reason.
 A pipeline row's handoff that contains a well-known credential format (a private
 key block, a URL with a password, a JWT, an AWS access key id or a provider
 token) is also refused; the reason names the kind and never echoes the value.
-The check does not prove a handoff is free of secrets.
+This is a bounded deny-list scan, not a redaction service or proof that a
+handoff is free of secrets. Workers must omit credentials and personal data;
+replace any necessary example with a clearly synthetic value or `[REDACTED]`.
+If the verifier recognizes a credential format, it refuses completion, but
+verification happens after the artifact is already committed. The verifier
+does not prevent `dispatch commit` from publishing the value. Remove or redact
+sensitive data before committing; if a credential was committed, treat it as
+exposed and follow the repository's credential-rotation and history-remediation
+process. Never use `--force` to mark a handoff containing known sensitive data
+as verified.
 Symlinked handoff files are not followed, and a handoff path reached through a
 symlinked or `..` parent directory is refused too.
+
+Handoffs are ordinary tracked files under `.thegn/pipeline`. The current tree
+retains them until a user removes them; there is no automatic compaction or
+external audit export. Removing a handoff from the current tree does not erase
+committed copies from Git history. Treat every committed handoff as durable
+repository data and follow the repository's normal history-retention policy.
+
+Stage prompts include a generated `thegn.pipeline-handoff/v1` YAML envelope
+with issue, stage, row, verdict, summary, changed-scope, validation, and
+provenance fields. The completion gate currently checks bounded text and
+credential patterns but does not validate those envelope fields or bind an
+envelope to the worker run generation. Review the committed handoff and report
+before advancing a stage.
 
 `thegn dispatch verify` reads the worktree's HEAD before and after it collects
 its facts and re-reads the handoff at the end. If HEAD or the handoff changed
@@ -265,7 +307,10 @@ files and fails the first attempt, the verb re-stages and retries exactly once;
 a second failure shows the hook output and exits non-zero. It never skips hooks.
 It refuses a row with no worktree, a missing worktree, or a worker that is still
 `spawning` or `running`. With nothing to commit it prints `nothing to commit` and
-exits 0. `--json` prints `{committed, sha, retried}`.
+exits 0. `--json` prints `{committed, sha, retried}`. This command publishes
+before the artifact verifier runs and does not scan or redact handoff contents.
+Review and redact sensitive content before invoking it; a refusal by the later
+completion gate cannot remove a credential from the new commit.
 
 A parent row must belong to the same issue as its child. Issue ids are compared
 case-insensitively and a missing provider prefix matches any provider, so

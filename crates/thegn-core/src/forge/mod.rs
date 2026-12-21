@@ -478,8 +478,11 @@ pub trait Forge: Probe + Send + Sync {
     /// threads and the issue list, or at `PrDepth::Threads` threads only.
     /// Extra fetches never fail the panel.
     fn pr_panel(&self, loc: &GitLoc, pr: PrRef, depth: PrDepth) -> PrPanel {
-        let branch = match loc.git_text(&["rev-parse", "--abbrev-ref", "HEAD"]) {
-            Ok(branch) => branch,
+        let branch = match loc.git_text(&["rev-parse", "--symbolic-full-name", "HEAD"]) {
+            Ok(branch) => branch
+                .strip_prefix("refs/heads/")
+                .unwrap_or(&branch)
+                .to_string(),
             Err(error) => {
                 tracing::debug!(
                     target: "thegn::forge",
@@ -669,6 +672,40 @@ mod tests {
         assert!(p.threads.is_empty() && p.issues.is_empty());
         let p = f.pr_panel(&loc(&root), PrRef::Number(7), PrDepth::Threads);
         assert!(matches!(&p.state, PanelState::Pr(pr) if pr.number == 7));
+    }
+
+    #[test]
+    fn pr_panel_uses_canonical_branch_when_tag_has_same_name() {
+        let root = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let status = crate::util::git_cmd(root.path())
+                .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed: {status}");
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.name", "forge-test"]);
+        git(&["config", "user.email", "forge@example.invalid"]);
+        std::fs::write(root.path().join("README"), "topic\n").unwrap();
+        git(&["add", "README"]);
+        git(&["commit", "-qm", "topic"]);
+        git(&["branch", "-M", "topic"]);
+        git(&["tag", "topic"]);
+
+        let panel = IssueCountingForge {
+            status_error: None,
+            issue_calls: std::sync::atomic::AtomicUsize::new(0),
+        }
+        .pr_panel(
+            &GitLoc::Local(root.path().to_path_buf()),
+            PrRef::Number(7),
+            PrDepth::Header,
+        );
+
+        assert_eq!(panel.branch, "topic");
+        assert!(matches!(panel.state, PanelState::Pr(pr) if pr.number == 7));
     }
 
     #[test]

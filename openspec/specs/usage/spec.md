@@ -30,10 +30,17 @@ undocumented legacy endpoint after the user explicitly accepts the overlay
 warning and enables `[usage] allow_network`. The warning SHALL identify the
 destination, polling cadence, and Anthropic's native-app restriction.
 
-Codex quota SHALL come from the documented `account/rateLimits/read` RPC of the
-user's local `codex app-server`, selected through that account's `CODEX_HOME`,
-and SHALL require `[usage] allow_network = true`. Gathering SHALL NOT read Codex
-credential files or contact OpenAI directly.
+Codex quota MAY come from the latest local `token_count` event in an admitted
+Codex home's `sessions/rollout-*.jsonl` file. The parser SHALL accept only
+windows with an explicit `used_percent`; absent or partial percentages SHALL
+remain unknown, never zero. Local rollout parsing SHALL work with
+`[usage] allow_network = false`, SHALL expose only quota windows and cumulative
+token counters, and SHALL NOT expose session prompts, responses, or other
+rollout contents. When local rollout data has no usable window, the documented
+`account/rateLimits/read` RPC of the user's local `codex app-server` MAY be used
+only when `[usage] allow_network = true`, selected through that account's
+`CODEX_HOME`. Gathering SHALL NOT read Codex credential files or contact
+OpenAI directly.
 The app-server authentication path SHALL be limited to local use and SHALL NOT
 be used for commercial or hosted services. Missing, signed-out, unsupported, or
 unavailable sources SHALL report unknown headroom.
@@ -42,6 +49,72 @@ Antigravity credential files SHALL be read only when
 `[usage] allow_network = true`. With consent disabled, no provider credential SHALL be read for a
 network request. Credential values SHALL NOT be written to logs or included in
 debug bundles.
+
+Usage history SHALL retain the first and latest observations of a steady run
+and prune expired samples before inserting a poll. Exhaustion forecasts SHALL
+estimate burn rate from the latest prior observation and the latest observation
+in the current run, so a preceding plateau does not dilute the climb.
+
+The Usage overlay SHALL keep ready-account reset countdowns readable at compact
+terminal widths, including when unavailable accounts have long notes. Compact
+account rows SHALL share their column sizing across ready and unavailable
+accounts. A refresh SHALL clamp the viewport only as far as the refreshed
+content requires.
+
+#### Scenario: A compact overlay mixes ready and unavailable accounts
+
+- **WHEN** Usage is shown at 40×8 with a ready account and an unavailable
+  account whose note is longer than the viewport
+- **THEN** the ready account's reset countdown remains visible
+
+#### Scenario: Retention preserves a fresh equal poll
+
+- **WHEN** equal usage samples straddle the history cutoff and a poll records
+  the same value
+- **THEN** the in-window sample remains and the poll adds a fresh history point
+
+#### Scenario: Plateau time does not dilute an exhaustion forecast
+
+- **WHEN** stored history has `(0h, 40%)`, `(10h, 40%)`, and `(11h, 60%)`
+- **AND** the reset deadline is later than the projected exhaustion
+- **THEN** the forecast uses the 10h plateau endpoint and projects exhaustion
+  two hours after the latest sample
+
+### Requirement: Transcript token rollups tolerate damaged and duplicate records
+
+When a transcript contains an undecodable line, the rollup SHALL skip that line
+and continue processing valid lines before and after it. A zero-count placeholder
+SHALL NOT claim a response identity, so a later nonzero record with the same
+identity SHALL contribute exactly once. Token sums SHALL saturate at `u64::MAX`
+rather than overflow or wrap. These host-wide totals SHALL be consistent across
+the rollup's total and its day, model, and project buckets, including CLI JSON.
+
+#### Scenario: Invalid UTF-8 is between valid records
+
+- **WHEN** a transcript has a valid record, an invalid UTF-8 line, and another
+  valid record
+- **THEN** both valid records contribute to the rollup
+
+#### Scenario: A zero-count placeholder precedes its response
+
+- **WHEN** a zero-count record and a nonzero record have the same response
+  identity
+- **THEN** the nonzero record is counted once
+
+#### Scenario: Transcript counters exceed the representable sum
+
+- **WHEN** valid transcript counters sum beyond `u64::MAX`
+- **THEN** the corresponding total saturates at `u64::MAX`
+
+Configured Antigravity homes SHALL provide their own OAuth token and remain
+distinct usage rows, including when quota fetching fails. The default
+`~/.gemini/antigravity-cli` home SHALL be used only when no enabled configured
+home is provided.
+
+The host-wide token rollup SHALL bound transcript line buffering. When a line
+exceeds the cap, or a transcript line contains invalid UTF-8, valid neighboring
+records SHALL still be counted and the affected transcript SHALL be reported as
+incomplete so displayed totals are identified as a floor.
 
 #### Scenario: Claude status-line data is absent or expired
 
@@ -55,6 +128,17 @@ debug bundles.
 - **THEN** Codex reports unknown without reading credentials or contacting
   OpenAI directly
 
+#### Scenario: Codex rollout has partial rate-limit data
+
+- **WHEN** a local rollout window omits `used_percent`
+- **THEN** that window is unknown and is not shown as zero usage
+
+#### Scenario: Codex rollout contains session content
+
+- **WHEN** local quota data is gathered from a rollout
+- **THEN** only quota windows and cumulative token counters enter the usage
+  model; prompts and responses are excluded
+
 #### Scenario: A debug bundle is created
 
 - **WHEN** a usage credential file contains a sentinel token
@@ -65,3 +149,56 @@ debug bundles.
 - **WHEN** a user accepts the overlay warning for the unsupported Claude path
 - **THEN** the confirmation explains the endpoint, polling cadence, and token use
 - **AND** the token is read and sent only after explicit confirmation
+
+### Requirement: Profile discovery stays within admitted roots
+
+The ambient credential home SHALL remain a candidate for usage gathering when
+its provider is enabled and no configured home replaces it. Its presence SHALL
+NOT implicitly authorize scanning sibling home directories. Profile discovery
+SHALL scan explicitly configured `[usage] profile_roots` and profile roots
+derived from active credential homes shaped like
+`<root>/<profile>/<provider-default-dir>`. An active credential home whose
+profile directory has the same filesystem identity as `HOME` SHALL NOT derive
+a profile root.
+
+#### Scenario: The ambient credential home is enabled
+
+- **WHEN** the provider's ambient credential home is active and
+  `[usage] profile_roots` is empty
+- **THEN** the ambient credential home remains a usage candidate
+- **AND** sibling home directories are not scanned for credentials
+
+#### Scenario: A profile home is active
+
+- **WHEN** an active credential home is under a profile root as
+  `<root>/<profile>/<provider-default-dir>`
+- **THEN** `<root>` is admitted for profile discovery
+- **AND** each explicitly configured profile root is also admitted
+
+### Requirement: Usage alert recovery follows reset evidence and preserves newer claims
+
+Usage alert latches SHALL retain their fired level when reset metadata first
+appears or changes without evidence that the prior reset deadline has elapsed.
+Recovery SHALL use the configured clear margin and sustain period in those
+cases. A reset rollover is authoritative only when both reset periods are
+known, the rounded period advances, and the prior reset deadline has elapsed.
+When an alert had fired and the new period is below every enabled threshold,
+the evaluator SHALL emit a clear immediately. The clear SHALL carry the ended
+period, and persistence SHALL retire claims and mark their inbox rows read only
+for that ended period, preserving claims already recorded for a later period.
+
+#### Scenario: Reset metadata appears without an elapsed prior deadline
+
+- **WHEN** an alert is active and reset metadata first appears or changes to a
+  later rounded period before the previously known reset deadline
+- **THEN** the alert remains latched and recovery follows its configured clear
+  margin and sustain period
+
+#### Scenario: A reset deadline has elapsed and usage is below threshold
+
+- **WHEN** an active alert observes a later rounded reset period after the
+  previous reset deadline has elapsed
+- **AND** usage is below every enabled alert threshold
+- **THEN** a clear is emitted without the ordinary sustain delay
+- **AND** only inbox claims for the ended period are retired
+- **AND** later-period inbox claims remain unread and deduplicated

@@ -41,6 +41,11 @@ pub(crate) fn headless_unsupported() -> Option<String> {
     None
 }
 
+/// Shared capability report for every task kind admitted by this runner.
+pub(crate) fn headless_capability() -> thegn_core::agent_task::HeadlessCapability {
+    thegn_core::agent_task::HeadlessCapability::new(headless_unsupported())
+}
+
 #[cfg(test)]
 pub(crate) fn force_headless_unsupported() -> impl Drop {
     struct Reset;
@@ -95,6 +100,52 @@ pub(crate) fn headless_settings_warnings(cfg: &thegn_core::config::Config) -> Ve
             ));
         }
     }
+
+    // Workspace overlays can turn a queue on while inheriting its command
+    // from the global configuration. Diagnose the resulting effective values.
+    for (slug, workspace) in &cfg.workspace {
+        let mut merge_queue = cfg.merge_queue.clone();
+        workspace.merge_queue.clone().apply(&mut merge_queue);
+        let mut pr_queue = cfg.pr_queue.clone();
+        workspace.pr_queue.clone().apply(&mut pr_queue);
+        let mut autopilot = cfg.autopilot.clone();
+        workspace.autopilot.clone().apply(&mut autopilot);
+
+        for (section, agent, agent_command, enabled) in [
+            (
+                format!("[workspace.{slug}.merge_queue]"),
+                merge_queue.agent.trim(),
+                merge_queue.agent_command.trim(),
+                true,
+            ),
+            (
+                format!("[workspace.{slug}.pr_queue]"),
+                pr_queue.agent.trim(),
+                pr_queue.agent_command.trim(),
+                true,
+            ),
+            (
+                format!("[workspace.{slug}.autopilot]"),
+                autopilot.agent.trim(),
+                autopilot.agent_command.trim(),
+                autopilot.enabled,
+            ),
+        ] {
+            let mut configured = Vec::new();
+            if enabled && !agent.is_empty() {
+                configured.push("agent");
+            }
+            if enabled && !agent_command.is_empty() {
+                configured.push("agent_command");
+            }
+            if !configured.is_empty() {
+                warnings.push(format!(
+                    "{section} agent settings are configured, but {reason}: the queue holds work for a human instead of running the agent (effective keys: {})",
+                    configured.join(", ")
+                ));
+            }
+        }
+    }
     warnings
 }
 
@@ -103,7 +154,7 @@ pub(crate) const MAX_RENDERED_COMMAND_BYTES: usize = 100 * 1024;
 
 /// Ceiling for an agent's task payload (the prompt itself), checked before any
 /// rendering or prompt-file write. A `{prompt}` launch is already bounded by
-/// [`MAX_RENDERED_COMMAND_BYTES`]; this bounds the `{prompt_file}` transport,
+/// `MAX_RENDERED_COMMAND_BYTES`; this bounds the `{prompt_file}` transport,
 /// which carries the prompt outside argv and had no ceiling of its own.
 pub(crate) const MAX_AGENT_PAYLOAD_BYTES: usize = 1024 * 1024;
 
@@ -198,14 +249,20 @@ pub(crate) fn prompt_file_dir(
     Ok(directory)
 }
 
-/// An owner-only prompt file, removed on drop unless [`PromptFile::persist`]
-/// hands it to a longer-lived owner (a daemon session).
+/// An owner-only prompt file, removed on drop. Whoever holds it (a queue run,
+/// or a daemon session for its whole life) owns the file's lifetime.
+///
+/// While held it keeps a shared advisory lock on the file, so the age sweep in
+/// any process (`sweep_stale_prompt_files`) leaves a live file alone however
+/// old it is. The lock dies with the holder, so a crash-left file is swept.
 #[cfg(unix)]
+#[derive(Debug)]
 pub(crate) struct PromptFile {
-    directory: thegn_core::fsperm::PrivateDir,
-    name: String,
+    directory: Option<thegn_core::fsperm::PrivateDir>,
+    name: Option<String>,
     path: std::path::PathBuf,
-    armed: bool,
+    /// The open handle carrying the shared lock.
+    _lease: std::fs::File,
 }
 
 #[cfg(unix)]
@@ -213,31 +270,30 @@ impl PromptFile {
     pub(crate) fn path(&self) -> &std::path::Path {
         &self.path
     }
-
-    /// Disarm the drop-time removal and return the path. The file then lives
-    /// until [`sweep_stale_prompt_files`] removes it once it is older than
-    /// `bounded::MAX_TIMEOUT` (on the next prepare in the same worktree).
-    pub(crate) fn persist(mut self) -> std::path::PathBuf {
-        self.armed = false;
-        std::mem::take(&mut self.path)
-    }
 }
 
 #[cfg(unix)]
 impl Drop for PromptFile {
     fn drop(&mut self) {
-        if !self.armed {
+        let (Some(directory), Some(name)) = (self.directory.take(), self.name.take()) else {
             return;
-        }
-        if let Err(error) = self.directory.remove_file(&self.name) {
-            tracing::debug!(%error, "unable to remove prompt file");
+        };
+        let remove = move || {
+            if let Err(error) = directory.remove_file(&name) {
+                tracing::debug!(%error, "unable to remove prompt file");
+            }
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => drop(runtime.spawn_blocking(remove)),
+            Err(_) => remove(),
         }
     }
 }
 
 /// Non-unix hosts cannot hold a prompt file: the type is uninhabited so the
-/// daemon path compiles and [`write_session_prompt_file`] refuses instead.
+/// daemon path compiles and `write_session_prompt_file` refuses instead.
 #[cfg(not(unix))]
+#[derive(Debug)]
 pub(crate) struct PromptFile {
     never: std::convert::Infallible,
 }
@@ -247,17 +303,13 @@ impl PromptFile {
     pub(crate) fn path(&self) -> &std::path::Path {
         match self.never {}
     }
-
-    pub(crate) fn persist(self) -> std::path::PathBuf {
-        match self.never {}
-    }
 }
 
 /// Write `prompt` to an owner-only prompt file under the local worktree's git
 /// dir for a daemon-owned session. The caller has already checked that the
-/// worktree's placement is local. The returned file is still armed: the caller
-/// [`PromptFile::persist`]s it once the launch is committed, so a refused
-/// launch leaves nothing behind.
+/// worktree's placement is local. The caller hands the returned file to the
+/// session it launches, which removes it when the session ends; a refused
+/// launch drops it, so nothing is left behind.
 #[cfg(unix)]
 pub(crate) fn write_session_prompt_file(
     worktree: &str,
@@ -279,9 +331,12 @@ pub(crate) fn write_session_prompt_file(
     )
 }
 
-/// Sweep crash-left prompt files older than `bounded::MAX_TIMEOUT`, the longest
-/// permitted agent deadline. Only regular `prompt-*` files are touched; links
-/// and other names are left alone. This runs in the agent worker, off the UI loop.
+/// Sweep crash-left lease-managed prompt files older than `bounded::MAX_TIMEOUT`,
+/// the longest permitted agent deadline. Only regular `prompt-lease-*` files
+/// are touched; legacy `prompt-*` files remain untouched because an old daemon
+/// may still own one. Links and other names are left alone, and so is a file
+/// whose `PromptFile` is still held (its shared lock refuses the sweep's
+/// exclusive one). This runs in the agent worker, off the UI loop.
 #[cfg(unix)]
 pub(crate) fn sweep_stale_prompt_files(
     directory: &thegn_core::fsperm::PrivateDir,
@@ -305,16 +360,25 @@ pub(crate) fn sweep_stale_prompt_files(
         let Some(name) = entry.to_str() else {
             continue;
         };
-        if !name.starts_with("prompt-") {
+        // Before leases existed, daemon sessions wrote `prompt-*` names and
+        // held no lock. An old daemon can still own one during an upgrade, so
+        // only the lease-managed namespace is eligible for cleanup.
+        if !name.starts_with("prompt-lease-") {
             continue;
         }
         let result = (|| {
-            let file = directory.open_regular_nofollow(name)?;
+            let file = directory.open_regular_nofollow_read_write(name)?;
             let modified = file.metadata()?.modified()?;
-            if now.duration_since(modified).is_ok_and(|age| age >= max_age) {
-                directory.remove_file(name)
-            } else {
-                Ok(false)
+            if !now.duration_since(modified).is_ok_and(|age| age >= max_age) {
+                return Ok(false);
+            }
+            match lock_prompt_exclusive(&file) {
+                // No holder: crash-left. The lock is released when `file` drops.
+                Ok(()) => directory.remove_file(name),
+                // A live holder (a running session) still owns it.
+                Err(std::fs::TryLockError::WouldBlock) => Ok(false),
+                // An inconclusive probe is never authority to unlink.
+                Err(std::fs::TryLockError::Error(error)) => Err(error),
             }
         })();
         match result {
@@ -340,18 +404,35 @@ pub(crate) fn write_prompt_file(
     prompt: &str,
 ) -> Result<PromptFile, String> {
     let (name, path) = directory
-        .create_owner_only_temp(prompt.as_bytes())
+        .create_owner_only_temp_with_prefix("prompt-lease-", prompt.as_bytes())
         .map_err(|error| {
             format!(
                 "{{prompt_file}}: create prompt file in {}: {error}",
                 directory.path().display()
             )
         })?;
+    // The lease: a separate open file description with a shared lock, so the
+    // sweep's exclusive `try_lock` on its own handle fails while this lives,
+    // even in the same process.
+    let lease = directory
+        .open_regular_nofollow(&name)
+        .and_then(lock_prompt_shared);
+    let lease = match lease {
+        Ok(file) => file,
+        Err(error) => {
+            if let Err(cleanup_error) = directory.remove_file(&name) {
+                tracing::debug!(target: "thegn::agent", %cleanup_error, "unable to remove prompt file after lease failure");
+            }
+            return Err(format!(
+                "{{prompt_file}}: unable to protect prompt file: {error}"
+            ));
+        }
+    };
     Ok(PromptFile {
-        directory,
-        name,
+        directory: Some(directory),
+        name: Some(name),
         path,
-        armed: true,
+        _lease: lease,
     })
 }
 
@@ -380,7 +461,7 @@ pub(crate) struct AgentTaskRun<'a> {
     pub timeout_secs: u64,
     /// When `Some`, run the agent command INSIDE this resolved sandbox. `None`
     /// is reserved for an explicit, audited host opt-out. The floor decision
-    /// itself is made by [`agent_floor_gate`] before this run — a fail-closed
+    /// itself is made by `agent_floor_gate` before this run — a fail-closed
     /// miss never reaches here.
     pub sandbox: Option<thegn_core::sandbox::SandboxSpec>,
     /// Run with a credential-free environment. Every autonomous handoff
@@ -440,13 +521,16 @@ impl AgentRunVerdict {
     }
 }
 
-/// Give each queue agent a thegn-owned OCI name derived from its full worktree
-/// path, so same-basename worktrees cannot collide.
+/// Give each queue agent a distinct role-bound OCI name derived from its exact
+/// worktree path, so it cannot collide with the main sandbox or another queue agent.
 fn scope_agent_spec(
     mut spec: thegn_core::sandbox::SandboxSpec,
     worktree: &str,
 ) -> thegn_core::sandbox::SandboxSpec {
-    spec.name = thegn_core::sandbox::container_name(&format!("agent-{worktree}"));
+    spec.name = thegn_core::sandbox::container_name_for_path_with_profile(
+        std::path::Path::new(worktree),
+        Some("queue-agent"),
+    );
     credential_free_spec(spec)
 }
 
@@ -642,12 +726,12 @@ pub(crate) fn check_dispatch_before_provision(
     }
 }
 
-/// The git common dir to require writable for a queue agent, or `None` when a
-/// main checkout's worktree mount already covers it.
+/// The git common dir to require writable for a queue agent, including when it
+/// is nested under the main checkout's writable worktree mount.
 fn queue_git_common_dir(worktree: &std::path::Path) -> Option<std::path::PathBuf> {
     let common = thegn_core::util::git_common_dir(worktree);
     let common = std::fs::canonicalize(&common).unwrap_or(common);
-    (!common.starts_with(worktree)).then_some(common)
+    Some(common)
 }
 
 /// Why a queue agent must be held because its composed sandbox cannot write
@@ -752,6 +836,39 @@ pub(crate) fn agent_floor_gate(
     agent_floor_gate_with_effective_check(full, worktree, floor, on_miss, effective, |_| None)
 }
 
+/// Resolve a queue agent dispatch using the caller's already-open state DB.
+/// CI log ingestion uses this so its fixture and dispatch gate share a private
+/// database without changing process-global state paths.
+pub(crate) fn agent_floor_gate_with_db(
+    full: &thegn_core::config::Config,
+    db: &thegn_core::db::Db,
+    worktree: &str,
+    sandbox_on: bool,
+    floor: thegn_core::config::IsolationFloor,
+    on_miss: thegn_core::config::OnFloorMiss,
+) -> AgentDispatch {
+    if !sandbox_on {
+        return match effective_uncontained_agent_sandbox_with_db(full, worktree, db) {
+            Ok((effective, profile_known)) => {
+                uncontained_agent_gate(&effective, Some(worktree), profile_known)
+            }
+            Err(reason) => AgentDispatch::InfraHold(reason),
+        };
+    }
+    let effective = effective_queue_fixer_sandbox_with_db(full, worktree, db).map(|sandbox| {
+        require_sandbox_profile(sandbox, Some(thegn_core::config::SandboxProfile::Sealed))
+    });
+    agent_floor_gate_with_effective_check_and_db(
+        full,
+        db,
+        worktree,
+        floor,
+        on_miss,
+        effective,
+        |_| None,
+    )
+}
+
 /// Resolve a queued agent sandbox while requiring a particular profile. Used
 /// by merge gates, whose isolation policy is independent of the worktree's
 /// ordinary sandbox profile.
@@ -821,6 +938,14 @@ fn effective_uncontained_agent_sandbox(
 ) -> Result<(thegn_core::config::SandboxConfig, bool), String> {
     let db = thegn_core::db::Db::open()
         .map_err(|error| format!("could not read the worktree isolation pin: {error:#}"))?;
+    effective_uncontained_agent_sandbox_with_db(full, worktree, &db)
+}
+
+fn effective_uncontained_agent_sandbox_with_db(
+    full: &thegn_core::config::Config,
+    worktree: &str,
+    db: &thegn_core::db::Db,
+) -> Result<(thegn_core::config::SandboxConfig, bool), String> {
     let selection = db
         .worktree_sandbox_profile(worktree)
         .map_err(|error| format!("could not read the worktree isolation pin: {error:#}"))?;
@@ -845,16 +970,27 @@ fn effective_uncontained_agent_sandbox(
         )
         .map_err(|error| format!("could not read the worktree environment selection: {error:#}"))?;
     let environment = full.resolve_env(&repo_root, &location, &worktree_path, &selected);
+    if !full.zone.is_empty() {
+        use thegn_core::store::ZoneStore as _;
+        db.zone_of_worktree(&worktree_path.to_string_lossy())
+            .map_err(|error| {
+                format!(
+                    "thegn cannot read the zone membership of {}: {error:#}; refusing the agent without its zone policy",
+                    worktree_path.display()
+                )
+            })?;
+    }
     if environment.unresolved_selection || environment.is_remote() {
         return Ok((sandbox, pin_known));
     }
     let mut environment = environment;
     crate::handlers::repo_trust::apply_zone(
-        &db,
+        db,
         full,
         &worktree_path.to_string_lossy(),
         &mut environment,
-    );
+    )
+    .map_err(|error| format!("{error:#}; refusing the agent without its zone policy"))?;
     sandbox.profile = environment.sandbox.profile;
     Ok((sandbox, true))
 }
@@ -919,6 +1055,23 @@ fn effective_agent_sandbox_at(
     repo_root: &std::path::Path,
     worktree: &std::path::Path,
 ) -> Result<thegn_core::config::SandboxConfig, String> {
+    let db = thegn_core::db::Db::open().map_err(|error| {
+        format!("could not read the worktree sandbox selection; refusing queued agent: {error:#}")
+    })?;
+    effective_agent_sandbox_at_with_db(full, repo_root, worktree, &db)
+}
+
+fn effective_agent_sandbox_at_with_db(
+    full: &thegn_core::config::Config,
+    repo_root: &std::path::Path,
+    worktree: &std::path::Path,
+    db: &thegn_core::db::Db,
+) -> Result<thegn_core::config::SandboxConfig, String> {
+    if let Some(conflict) = thegn_core::config::repo_overlay_conflict(repo_root) {
+        return Err(format!(
+            "refusing to run the queued agent without the repo's sandbox policy: {conflict}"
+        ));
+    }
     if let Some(parse_error) = thegn_core::config::repo_overlay_parse_error(repo_root) {
         return Err(format!(
             "{} failed to parse; refusing to run the queued agent without the repo's sandbox policy",
@@ -926,9 +1079,6 @@ fn effective_agent_sandbox_at(
         ));
     }
     let loc = thegn_core::remote::GitLoc::Local(worktree.to_path_buf());
-    let db = thegn_core::db::Db::open().map_err(|error| {
-        format!("could not read the worktree sandbox selection; refusing queued agent: {error:#}")
-    })?;
     let selected = db
         .effective_env_selection(&worktree.to_string_lossy(), &repo_root.to_string_lossy())
         .map_err(|error| {
@@ -943,7 +1093,8 @@ fn effective_agent_sandbox_at(
             env.name
         ));
     }
-    crate::handlers::repo_trust::apply_zone(&db, full, &worktree.to_string_lossy(), &mut env);
+    crate::handlers::repo_trust::apply_zone(db, full, &worktree.to_string_lossy(), &mut env)
+        .map_err(|error| format!("{error:#}; refusing queued agent without its zone policy"))?;
     Ok(env.sandbox)
 }
 
@@ -957,6 +1108,21 @@ fn effective_queue_fixer_sandbox(
     let repo_root = crate::merge_ops::repo_root_of(worktree_path)
         .ok_or_else(|| format!("could not resolve the repository root for {worktree}"))?;
     effective_queue_fixer_sandbox_at(full, &repo_root, worktree_path)
+}
+
+fn effective_queue_fixer_sandbox_with_db(
+    full: &thegn_core::config::Config,
+    worktree: &str,
+    db: &thegn_core::db::Db,
+) -> Result<thegn_core::config::SandboxConfig, String> {
+    let worktree_path = std::path::Path::new(worktree);
+    let repo_root = crate::merge_ops::repo_root_of(worktree_path)
+        .ok_or_else(|| format!("could not resolve the repository root for {worktree}"))?;
+    let mut sandbox = effective_agent_sandbox_at_with_db(full, &repo_root, worktree_path, db)?;
+    sandbox.git.mode = thegn_core::config::SandboxGitMode::Full;
+    sandbox.git.credential = thegn_core::config::GitCredential::None;
+    sandbox.git.deploy_key.clear();
+    Ok(sandbox)
 }
 
 fn effective_queue_fixer_sandbox_at(
@@ -993,6 +1159,38 @@ fn agent_floor_gate_with_effective_check(
     effective: Result<thegn_core::config::SandboxConfig, String>,
     check: impl FnOnce(&thegn_core::sandbox::SandboxSpec) -> Option<String>,
 ) -> AgentDispatch {
+    let effective = match effective {
+        Ok(effective) => effective,
+        Err(reason) => return AgentDispatch::InfraHold(reason),
+    };
+    let db = match thegn_core::db::Db::open() {
+        Ok(db) => db,
+        Err(error) => {
+            return AgentDispatch::InfraHold(format!(
+                "could not read the worktree isolation pin; refusing queued agent: {error:#}"
+            ));
+        }
+    };
+    agent_floor_gate_with_effective_check_and_db(
+        full,
+        &db,
+        worktree,
+        floor,
+        on_miss,
+        Ok(effective),
+        check,
+    )
+}
+
+fn agent_floor_gate_with_effective_check_and_db(
+    full: &thegn_core::config::Config,
+    db: &thegn_core::db::Db,
+    worktree: &str,
+    floor: thegn_core::config::IsolationFloor,
+    on_miss: thegn_core::config::OnFloorMiss,
+    effective: Result<thegn_core::config::SandboxConfig, String>,
+    check: impl FnOnce(&thegn_core::sandbox::SandboxSpec) -> Option<String>,
+) -> AgentDispatch {
     use thegn_core::sandbox_floor::{AgentGate, queue_agent_gate};
     let effective = match effective {
         Ok(effective) => effective,
@@ -1004,15 +1202,14 @@ fn agent_floor_gate_with_effective_check(
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("agent-task");
-    let pinned_profile =
-        match thegn_core::db::Db::open().and_then(|db| db.worktree_sandbox_profile(worktree)) {
-            Ok(profile) => profile,
-            Err(error) => {
-                return AgentDispatch::InfraHold(format!(
-                    "could not read the worktree isolation pin; refusing queued agent: {error:#}"
-                ));
-            }
-        };
+    let pinned_profile = match db.worktree_sandbox_profile(worktree) {
+        Ok(profile) => profile,
+        Err(error) => {
+            return AgentDispatch::InfraHold(format!(
+                "could not read the worktree isolation pin; refusing queued agent: {error:#}"
+            ));
+        }
+    };
     let global = thegn_core::config::SandboxConfig {
         profile: pinned_profile.unwrap_or(full.sandbox.profile),
         ..full.sandbox.clone()
@@ -1047,7 +1244,7 @@ fn agent_floor_gate_with_effective_check(
     if let Some(miss) = thegn_core::sandbox_floor::home_gate(&spec) {
         return AgentDispatch::InfraHold(miss);
     }
-    let best = spec.capabilities().isolation;
+    let best = thegn_core::sandbox_compose::compose_admission_isolation(&spec);
     let resolved = Some(best);
     let global_gate = queue_agent_gate(&global, floor, on_miss, resolved, best);
     let effective_gate = queue_agent_gate(&effective, floor, on_miss, resolved, best);
@@ -1244,7 +1441,7 @@ pub(crate) fn run_outcome_cancellable(
     }
     if task.credential_free {
         cmd.env_clear();
-        for (key, value) in credential_free_env(std::env::vars()) {
+        for (key, value) in credential_free_env_os(std::env::vars_os()) {
             cmd.env(key, value);
         }
         for (key, value) in AGENT_GIT_CONFIG {
@@ -1349,7 +1546,11 @@ pub(crate) fn run_command_bounded(
     #[cfg(unix)]
     {
         let run = bounded::run_bounded(cmd, bounded::effective_timeout(timeout_secs), cancel);
-        match bounded::verdict(&run.outcome, true) {
+        // Not sandboxed in the exit-code sense: no container engine sits in
+        // front of this command (the headless Lead's bwrap/seatbelt wrapper
+        // reports its own setup failures as exit 1), so an exit 125 is the
+        // command's own and must not read as a sandbox-engine refusal.
+        match bounded::verdict(&run.outcome, false) {
             AgentRunVerdict::Exited(Some(0)) => Ok(()),
             other => {
                 let tail = &run.stderr.bytes[run.stderr.bytes.len().saturating_sub(2048)..];
@@ -2135,6 +2336,18 @@ where
         .collect()
 }
 
+/// Keep allowlisted inherited environment names while preserving their original
+/// values, including non-UTF-8 bytes accepted by `Command::env`.
+#[cfg(unix)]
+fn credential_free_env_os<I>(vars: I) -> Vec<(std::ffi::OsString, std::ffi::OsString)>
+where
+    I: IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+{
+    vars.into_iter()
+        .filter(|(key, _)| key.to_str().is_some_and(credential_free_key))
+        .collect()
+}
+
 fn credential_free_sandbox(
     mut sb: thegn_core::config::SandboxConfig,
 ) -> thegn_core::config::SandboxConfig {
@@ -2257,6 +2470,50 @@ pub(crate) fn run_outcome_cancellable(
     )
 }
 
+#[cfg(all(test, unix))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PromptLockFault {
+    Shared,
+    Exclusive,
+}
+
+#[cfg(all(test, unix))]
+thread_local! {
+    static PROMPT_LOCK_FAULT: std::cell::Cell<Option<PromptLockFault>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(all(test, unix))]
+fn take_prompt_lock_fault(expected: PromptLockFault) -> bool {
+    PROMPT_LOCK_FAULT.with(|fault| {
+        if fault.get() == Some(expected) {
+            fault.set(None);
+            true
+        } else {
+            false
+        }
+    })
+}
+
+#[cfg(unix)]
+fn lock_prompt_shared(file: std::fs::File) -> std::io::Result<std::fs::File> {
+    #[cfg(all(test, unix))]
+    if take_prompt_lock_fault(PromptLockFault::Shared) {
+        return Err(std::io::Error::other("injected shared-lock failure"));
+    }
+    file.try_lock_shared().map(|()| file).map_err(Into::into)
+}
+
+#[cfg(unix)]
+fn lock_prompt_exclusive(file: &std::fs::File) -> Result<(), std::fs::TryLockError> {
+    #[cfg(all(test, unix))]
+    if take_prompt_lock_fault(PromptLockFault::Exclusive) {
+        return Err(std::fs::TryLockError::Error(std::io::Error::other(
+            "injected exclusive-lock failure",
+        )));
+    }
+    file.try_lock()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2367,6 +2624,68 @@ mod tests {
             dispatch,
             AgentDispatch::InfraHold(reason) if reason.contains("requires a sandbox that hides $HOME")
         ));
+    }
+
+    #[test]
+    fn uncontained_queue_agent_holds_when_zone_membership_is_unreadable() {
+        use thegn_core::store::{WorkspaceStore, ZoneStore};
+
+        let state = crate::testenv::IsolatedState::new();
+        let worktree = std::env::current_dir().unwrap();
+        let worktree_s = worktree.to_string_lossy().into_owned();
+        let db = thegn_core::db::Db::open().unwrap();
+        db.put_worktree("agent/wt", &worktree_s, &worktree_s, "tg/wt", None, None)
+            .unwrap();
+        db.set_worktree_env(&worktree_s, "missing-env").unwrap();
+        db.create_zone("corp", 0).unwrap();
+        drop(db);
+        rusqlite::Connection::open(state.state_home().join("thegn/thegn.db"))
+            .unwrap()
+            .execute_batch("ALTER TABLE zones RENAME TO zones_unreadable;")
+            .unwrap();
+
+        let full = thegn_core::config::Config {
+            zone: std::collections::BTreeMap::from([(
+                "corp".into(),
+                thegn_core::zone::ZoneConfig::default(),
+            )]),
+            ..Default::default()
+        };
+        let dispatch = agent_floor_gate_with_profile(
+            &full,
+            &worktree_s,
+            false,
+            thegn_core::config::IsolationFloor::Off,
+            thegn_core::config::OnFloorMiss::Degrade,
+            None,
+        );
+        assert!(
+            matches!(dispatch, AgentDispatch::InfraHold(reason) if reason.contains("zone membership")),
+            "dispatch must be an InfraHold naming zone membership"
+        );
+    }
+
+    #[test]
+    fn queue_agent_holds_for_conflicting_repo_overlay_formats() {
+        let _state = crate::testenv::IsolatedState::new();
+        let repo = tempfile::tempdir().unwrap();
+        let toml_path = repo.path().join(".thegn.toml");
+        let yaml_path = repo.path().join(".thegn.yaml");
+        std::fs::write(&toml_path, "[sandbox]\nnetwork = \"none\"\n").unwrap();
+        std::fs::write(&yaml_path, "sandbox:\n  network: none\n").unwrap();
+        let full = thegn_core::config::Config::default();
+
+        let effective = effective_agent_sandbox_at(&full, repo.path(), repo.path());
+        let dispatch = agent_floor_gate_with_effective(
+            &full,
+            repo.path().to_str().unwrap(),
+            thegn_core::config::IsolationFloor::Off,
+            thegn_core::config::OnFloorMiss::Degrade,
+            effective,
+        );
+        assert!(matches!(dispatch, AgentDispatch::InfraHold(reason)
+            if reason.contains(&toml_path.display().to_string())
+                && reason.contains(&yaml_path.display().to_string())));
     }
 
     #[test]
@@ -2498,6 +2817,23 @@ mod tests {
     }
 
     #[test]
+    fn oversized_high_priority_repo_overlay_holds_queue_agent_with_lower_candidate() {
+        let _state = crate::testenv::IsolatedState::new();
+        let repo = tempfile::tempdir().unwrap();
+        let mut body = String::from("[sandbox\n");
+        body.push_str(&format!(
+            "#{}\n",
+            "x".repeat(thegn_core::config_budget::MAX_SOURCE_BYTES)
+        ));
+        std::fs::write(repo.path().join(".thegn.toml"), body).unwrap();
+        std::fs::write(repo.path().join(".thegn.json"), "{}").unwrap();
+        let full = thegn_core::config::Config::default();
+
+        let effective = effective_agent_sandbox_at(&full, repo.path(), repo.path());
+        assert!(matches!(effective, Err(reason) if reason.contains(".thegn.toml")));
+    }
+
+    #[test]
     fn stricter_of_global_and_effective_floor_wins() {
         use thegn_core::sandbox_floor::AgentGate;
 
@@ -2515,6 +2851,48 @@ mod tests {
                 AgentGate::RunDegraded("effective".into())
             ),
             AgentGate::RunDegraded(reason) if reason == "global"
+        ));
+    }
+
+    #[test]
+    fn compose_open_class_is_refused_or_degraded_by_the_queue_floor_policy() {
+        use thegn_core::sandbox_floor::{AgentGate, queue_agent_gate};
+
+        let spec = thegn_core::sandbox::SandboxSpec {
+            compose: Some("compose.yml".into()),
+            ..thegn_core::sandbox::SandboxSpec::default()
+        };
+        let effective = thegn_core::sandbox_compose::compose_admission_isolation(&spec);
+        assert_eq!(
+            effective,
+            thegn_core::capabilities::IsolationClass::HostProcess
+        );
+        let fail = thegn_core::config::SandboxConfig::default();
+        assert!(matches!(
+            queue_agent_gate(
+                &fail,
+                thegn_core::config::IsolationFloor::SharedKernel,
+                thegn_core::config::OnFloorMiss::Fail,
+                Some(effective),
+                effective,
+            ),
+            AgentGate::InfraHold(_)
+        ));
+        // The default [sandbox] floor is inherited and would still hold, so
+        // the degrade case opts the sandbox floor out explicitly.
+        let degrade = thegn_core::config::SandboxConfig {
+            isolation_floor: Some(thegn_core::config::IsolationFloor::Off),
+            ..thegn_core::config::SandboxConfig::default()
+        };
+        assert!(matches!(
+            queue_agent_gate(
+                &degrade,
+                thegn_core::config::IsolationFloor::SharedKernel,
+                thegn_core::config::OnFloorMiss::Degrade,
+                Some(effective),
+                effective,
+            ),
+            AgentGate::RunDegraded(_)
         ));
     }
 
@@ -2761,7 +3139,10 @@ mod tests {
         assert!(spec.name.starts_with(thegn_core::sandbox::CONTAINER_PREFIX));
         assert_eq!(
             spec.name,
-            thegn_core::sandbox::container_name("agent-/wt/api")
+            thegn_core::sandbox::container_name_for_path_with_profile(
+                std::path::Path::new("/wt/api"),
+                Some("queue-agent")
+            )
         );
     }
 
@@ -2853,7 +3234,7 @@ mod tests {
     }
 
     #[test]
-    fn queue_git_common_dir_normalizes_a_linked_worktree() {
+    fn queue_git_common_dir_preserves_main_and_normalizes_linked_worktree() {
         let root = tempfile::tempdir().unwrap();
         let repo = root.path().join("repo");
         let worktree = root.path().join("worktree");
@@ -2867,6 +3248,11 @@ mod tests {
         .unwrap();
         std::fs::write(gitdir.join("commondir"), "../..\n").unwrap();
 
+        let main_common = queue_git_common_dir(&repo).expect("main checkout has a common dir");
+        assert_eq!(
+            main_common,
+            std::fs::canonicalize(repo.join(".git")).unwrap()
+        );
         let common = queue_git_common_dir(&worktree).expect("linked worktree has a common dir");
         assert!(
             !common
@@ -3085,7 +3471,7 @@ mod tests {
         assert_eq!(std::fs::read_dir(target.path()).unwrap().count(), 0);
         assert_eq!(std::fs::read_dir(&moved_path).unwrap().count(), 1);
         assert_eq!(
-            std::fs::read(moved_path.join(&file.name)).unwrap(),
+            std::fs::read(moved_path.join(file.name.as_deref().unwrap())).unwrap(),
             b"PINNED-PROMPT"
         );
         drop(file);
@@ -3095,23 +3481,63 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn persist_disarms_the_prompt_file_drop() {
+    fn prompt_file_lives_exactly_as_long_as_its_holder() {
         let worktree = tempfile::tempdir().unwrap();
         std::fs::create_dir(worktree.path().join(".git")).unwrap();
         let directory = prompt_file_dir(worktree.path().to_str().unwrap(), None).unwrap();
-        let file = write_prompt_file(directory, "KEPT-PROMPT").unwrap();
-        let expected = file.path().to_path_buf();
-        let path = file.persist();
-        assert_eq!(path, expected);
-        assert_eq!(std::fs::read(&path).unwrap(), b"KEPT-PROMPT");
+        let file = write_prompt_file(directory, "HELD-PROMPT").unwrap();
+        let path = file.path().to_path_buf();
+        assert_eq!(std::fs::read(&path).unwrap(), b"HELD-PROMPT");
+        drop(file);
+        assert!(!path.exists(), "dropping the holder removes the file");
+    }
 
-        // An armed file still removes itself on drop.
-        let directory = prompt_file_dir(worktree.path().to_str().unwrap(), None).unwrap();
-        let armed = write_prompt_file(directory, "DROPPED-PROMPT").unwrap();
-        let armed_path = armed.path().to_path_buf();
-        drop(armed);
-        assert!(!armed_path.exists());
-        assert!(path.exists(), "the persisted file outlives its guard");
+    /// THE-3302: a daemon session holds its prompt file for its whole life,
+    /// which can exceed `bounded::MAX_TIMEOUT`; the age sweep must not remove
+    /// it while it is held, and must once the holder is gone (crash-left).
+    #[cfg(unix)]
+    #[test]
+    fn prompt_file_sweep_keeps_an_aged_file_whose_holder_is_alive() {
+        let worktree = tempfile::tempdir().unwrap();
+        std::fs::create_dir(worktree.path().join(".git")).unwrap();
+        let held = write_session_prompt_file(worktree.path().to_str().unwrap(), "LIVE").unwrap();
+        let path = held.path().to_path_buf();
+        let aged = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(60);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(aged)
+            .unwrap();
+
+        // The next prepare in the same worktree sweeps; the live file stays.
+        let _directory = prompt_file_dir(worktree.path().to_str().unwrap(), None).unwrap();
+        assert!(
+            path.exists(),
+            "a held prompt file must survive the age sweep"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"LIVE");
+
+        drop(held);
+        assert!(!path.exists(), "dropping the guard removes its own file");
+    }
+
+    /// THE-3302: `run_command_bounded` runs a plain host command (a headless
+    /// Lead turn), with no container engine in front of it, so an exit 125 is
+    /// the command's own exit, never "sandbox engine refused".
+    #[cfg(unix)]
+    #[test]
+    fn run_command_bounded_reports_exit_125_as_the_commands_own() {
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.args(["-c", "exit 125"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        assert_eq!(
+            run_command_bounded(&mut cmd, 30, &cancel),
+            Err("exited 125".to_string())
+        );
     }
 
     #[test]
@@ -3167,8 +3593,10 @@ mod tests {
         let worktree = tempfile::tempdir().unwrap();
         std::fs::create_dir(worktree.path().join(".git")).unwrap();
         let directory = prompt_file_dir(worktree.path().to_str().unwrap(), None).unwrap();
-        let (name, path) = directory.create_owner_only_temp(b"OLD-PROMPT").unwrap();
-        assert!(name.starts_with("prompt-"));
+        let (name, path) = directory
+            .create_owner_only_temp_with_prefix("prompt-lease-", b"OLD-PROMPT")
+            .unwrap();
+        let (legacy_name, legacy_path) = directory.create_owner_only_temp(b"LEGACY").unwrap();
         drop(directory);
         std::fs::OpenOptions::new()
             .write(true)
@@ -3176,12 +3604,64 @@ mod tests {
             .unwrap()
             .set_modified(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(60))
             .unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&legacy_path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(60))
+            .unwrap();
 
         let _directory = prompt_file_dir(worktree.path().to_str().unwrap(), None).unwrap();
         assert!(
             !path.exists(),
-            "stale prompt file should be removed on prepare"
+            "stale lease-managed prompt file should be removed on prepare"
         );
+        assert!(name.starts_with("prompt-lease-"));
+        assert!(legacy_name.starts_with("prompt-"));
+        assert!(legacy_path.exists(), "pre-lease names remain protected");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prompt_file_sweep_keeps_candidate_when_exclusive_probe_errors() {
+        let worktree = tempfile::tempdir().unwrap();
+        std::fs::create_dir(worktree.path().join(".git")).unwrap();
+        let directory = prompt_file_dir(worktree.path().to_str().unwrap(), None).unwrap();
+        let (_name, path) = directory
+            .create_owner_only_temp_with_prefix("prompt-lease-", b"PROTECTED")
+            .unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(60))
+            .unwrap();
+        PROMPT_LOCK_FAULT.with(|fault| fault.set(Some(PromptLockFault::Exclusive)));
+
+        assert_eq!(
+            sweep_stale_prompt_files(
+                &directory,
+                std::time::SystemTime::now(),
+                bounded::MAX_TIMEOUT,
+            ),
+            0
+        );
+        assert!(
+            path.exists(),
+            "an inconclusive writable lock probe must keep the file"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prompt_file_launch_refuses_when_shared_lease_lock_fails() {
+        let worktree = tempfile::tempdir().unwrap();
+        std::fs::create_dir(worktree.path().join(".git")).unwrap();
+        PROMPT_LOCK_FAULT.with(|fault| fault.set(Some(PromptLockFault::Shared)));
+
+        assert!(write_session_prompt_file(worktree.path().to_str().unwrap(), "PROMPT").is_err());
+        let task_dir = worktree.path().join(".git/thegn-task");
+        assert_eq!(std::fs::read_dir(task_dir).unwrap().count(), 0);
     }
 
     #[cfg(unix)]
@@ -3192,7 +3672,9 @@ mod tests {
         let worktree = tempfile::tempdir().unwrap();
         std::fs::create_dir(worktree.path().join(".git")).unwrap();
         let directory = prompt_file_dir(worktree.path().to_str().unwrap(), None).unwrap();
-        let (fresh_name, fresh_path) = directory.create_owner_only_temp(b"FRESH").unwrap();
+        let (fresh_name, fresh_path) = directory
+            .create_owner_only_temp_with_prefix("prompt-lease-", b"FRESH")
+            .unwrap();
         let notes_path = directory.path().join("notes.txt");
         std::fs::write(&notes_path, b"KEEP").unwrap();
         std::fs::OpenOptions::new()
@@ -3235,7 +3717,7 @@ mod tests {
         );
         assert!(
             !fresh_path.exists(),
-            "only the aged prompt-* file is removed"
+            "only the aged lease-managed prompt file is removed"
         );
         assert!(directory.path().join("notes.txt").exists());
         assert!(
@@ -3256,8 +3738,9 @@ mod tests {
         let worktree = tempfile::tempdir().unwrap();
         std::fs::create_dir(worktree.path().join(".git")).unwrap();
         let directory = prompt_file_dir(worktree.path().to_str().unwrap(), None).unwrap();
-        let (name, path) = directory.create_owner_only_temp(b"BOUNDARY").unwrap();
-        assert!(name.starts_with("prompt-"));
+        let (_name, path) = directory
+            .create_owner_only_temp_with_prefix("prompt-lease-", b"BOUNDARY")
+            .unwrap();
         let now =
             std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(100 * 24 * 60 * 60);
         let modified = now - (max_age - std::time::Duration::from_secs(1));
@@ -3543,6 +4026,71 @@ mod tests {
             .expect("bounded rendered prompt should fit the command transport");
         assert!(command.len() <= MAX_RENDERED_COMMAND_BYTES);
         const { assert!(MAX_RENDERED_COMMAND_BYTES < 128 * 1024) };
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn credential_free_environment_preserves_raw_allowlisted_values() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        let raw_path = OsString::from_vec(b"/usr/bin:/tmp/\xff-bin".to_vec());
+        let vars = vec![
+            (OsString::from("PATH"), raw_path.clone()),
+            (OsString::from_vec(vec![b'B', 0xff]), OsString::from("x")),
+            (OsString::from("GH_TOKEN"), OsString::from("secret")),
+        ];
+        let kept = credential_free_env_os(vars);
+        assert_eq!(kept, vec![(OsString::from("PATH"), raw_path)]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "re-exec this test to supply a non-UTF-8 environment entry without mutating the parent"
+    )]
+    fn credential_free_run_starts_with_non_utf8_inherited_environment() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        const TEST_PATH: &str =
+            "agent_run::tests::credential_free_run_starts_with_non_utf8_inherited_environment";
+        const CHILD_MARKER: &str = "THEGN_CREDENTIAL_FREE_ENV_CHILD";
+        if std::env::var_os(CHILD_MARKER).is_none() {
+            let mut raw_path = std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin".into());
+            raw_path.push(OsString::from_vec(b":/tmp/\xff-bin".to_vec()));
+            let output =
+                std::process::Command::new(std::env::current_exe().expect("test executable path"))
+                    .args(["--exact", TEST_PATH, "--test-threads=1", "--nocapture"])
+                    .env(CHILD_MARKER, "1")
+                    .env("PATH", raw_path)
+                    .env("GH_TOKEN", "must-not-reach-agent")
+                    .output()
+                    .expect("re-exec isolated credential-free environment test");
+            assert!(
+                output.status.success(),
+                "isolated test failed\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let worktree = tempfile::tempdir().expect("agent working directory");
+        let vars = vars();
+        let task = AgentTaskRun {
+            worktree: worktree.path().to_str().expect("temporary path is UTF-8"),
+            // `{...}` is template syntax, so test the value rather than `${VAR+x}`.
+            command_template: "test -z \"$GH_TOKEN\" && printf started > agent-started",
+            credential_free: true,
+            ..task(TaskKind::MergeConflict, &vars)
+        };
+        assert_eq!(run_outcome(&task), AgentRunVerdict::Exited(Some(0)));
+        assert_eq!(
+            std::fs::read_to_string(worktree.path().join("agent-started"))
+                .expect("agent start marker"),
+            "started"
+        );
     }
 
     #[test]
@@ -3997,6 +4545,7 @@ mod tests {
             &spec,
             &thegn_core::sandbox_compose::EnsureReport {
                 compose_unverified: Some("timed out".into()),
+                ..thegn_core::sandbox_compose::EnsureReport::default()
             },
         )
         .unwrap();

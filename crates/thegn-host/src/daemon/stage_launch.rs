@@ -1,6 +1,6 @@
 //! Stage launch identity and response reconciliation for THE-272.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::Mutex;
 
@@ -11,6 +11,7 @@ use thegn_svc::control::{OpenSpec, SessionInfo};
 use super::tombstone::{MAX_TOMBSTONES, TOMBSTONE_TTL_MS};
 
 pub(crate) const STAGE_LAUNCH_ENV: &str = "THEGN_STAGE_LAUNCH";
+pub(crate) const STAGE_RUN_GEN_ENV: &str = "THEGN_STAGE_RUN_GEN";
 
 pub(crate) fn should_reconcile_existing_run(
     status: thegn_core::issue::AgentDispatchStatus,
@@ -89,12 +90,15 @@ pub(crate) fn request_fingerprint(
     caller: Option<&thegn_svc::control::LeadCaller>,
 ) -> Result<[u8; 32], serde_json::Error> {
     let authority = caller.map(|caller| (caller.pairing_id.as_str(), caller.label.as_str()));
-    Ok(Sha256::digest(serde_json::to_vec(&(spec, authority))?).into())
+    let mut semantic_spec = spec.clone();
+    semantic_spec.pane_request_id = None;
+    Ok(Sha256::digest(serde_json::to_vec(&(semantic_spec, authority))?).into())
 }
 
 #[derive(Default)]
 pub(crate) struct LaunchRegistry {
     entries: HashMap<String, LaunchEntry>,
+    reservations: HashSet<String>,
 }
 
 struct LaunchEntry {
@@ -128,6 +132,31 @@ pub(crate) enum LaunchAdmit {
 }
 
 impl LaunchRegistry {
+    /// Reserve one registry slot before an automatic stage inserts its child
+    /// dispatch row. The reservation is consumed by `begin` for that id.
+    pub(crate) fn reserve(&mut self, id: &str, now_ms: i64) -> bool {
+        self.expire(now_ms);
+        if self.entries.contains_key(id) || self.reservations.contains(id) {
+            return false;
+        }
+        if self.entries.len() + self.reservations.len() >= MAX_TOMBSTONES {
+            return false;
+        }
+        self.reservations.insert(id.to_string());
+        true
+    }
+
+    pub(crate) fn release_reservation(&mut self, id: &str) {
+        self.reservations.remove(id);
+    }
+
+    fn expire(&mut self, now_ms: i64) {
+        self.entries.retain(|_, entry| {
+            matches!(&entry.state, LaunchState::Opening)
+                || now_ms.saturating_sub(entry.at_ms) <= TOMBSTONE_TTL_MS
+        });
+    }
+
     pub(crate) fn begin(
         &mut self,
         id: &str,
@@ -136,10 +165,7 @@ impl LaunchRegistry {
         request_fingerprint: [u8; 32],
         now_ms: i64,
     ) -> LaunchAdmit {
-        self.entries.retain(|_, entry| {
-            matches!(&entry.state, LaunchState::Opening)
-                || now_ms.saturating_sub(entry.at_ms) <= TOMBSTONE_TTL_MS
-        });
+        self.expire(now_ms);
         if let Some(entry) = self.entries.get(id) {
             if entry.row != row
                 || entry.worktree.as_deref() != worktree
@@ -153,18 +179,13 @@ impl LaunchRegistry {
                 LaunchState::Refused(message) => LaunchAdmit::Refused(message.clone()),
             };
         }
-        if self.entries.len() >= MAX_TOMBSTONES {
-            let oldest = self
-                .entries
-                .iter()
-                .filter(|(_, entry)| !matches!(&entry.state, LaunchState::Opening))
-                .min_by_key(|(_, entry)| entry.at_ms)
-                .map(|(id, _)| id.clone());
-            if let Some(oldest) = oldest {
-                self.entries.remove(&oldest);
-            } else {
-                return LaunchAdmit::Refused("too many stage launches in flight".into());
-            }
+        // Every entry left is inside its TTL, so evicting one would forget a
+        // launch whose client may still retry it and be admitted as Fresh,
+        // opening a second worker. Refuse the new launch instead; it frees
+        // once the oldest entry ages out.
+        let reserved = self.reservations.remove(id);
+        if !reserved && self.entries.len() + self.reservations.len() >= MAX_TOMBSTONES {
+            return LaunchAdmit::Refused("too many recent stage launches; retry shortly".into());
         }
         self.entries.insert(
             id.to_string(),

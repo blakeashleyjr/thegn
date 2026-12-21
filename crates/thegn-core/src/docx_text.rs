@@ -108,7 +108,7 @@ fn push_text(out: &mut Out, text: &str) {
 
 /// Extract paragraph text from `word/document.xml` bytes.
 ///
-/// `<w:t>` text is accumulated; `</w:p>`, `<w:br/>` and `<w:cr/>` end a line;
+/// `<w:t>` text is accumulated; `</w:p>`, `<w:p/>`, `<w:br/>` and `<w:cr/>` end a line;
 /// `<w:tab/>` adds four spaces. Non-UTF-8 input is decoded lossily.
 pub fn document_xml_lines(
     xml: &[u8],
@@ -158,7 +158,9 @@ pub fn document_xml_lines(
         match (tag.starts_with('/'), name) {
             (false, "w:t") => in_t = !self_closing,
             (true, "w:t") => in_t = false,
-            (true, "w:p") => {
+            // `<w:p/>` is an empty paragraph (Word writes blank lines this
+            // way), so it ends a line just like `</w:p>`.
+            (closing, "w:p") if closing || self_closing => {
                 in_t = false;
                 if !out.end_line() {
                     break 'scan;
@@ -199,6 +201,17 @@ mod tests {
             ),
             ["x"]
         );
+    }
+
+    #[test]
+    fn self_closing_paragraph_is_a_blank_line() {
+        let x = "<w:body><w:p><w:r><w:t>a</w:t></w:r></w:p><w:p/>\
+                 <w:p w:rsidR=\"00A1\"/><w:p><w:r><w:t>b</w:t></w:r></w:p></w:body>";
+        assert_eq!(lines(x), ["a", "", "", "b"]);
+        // A self-closing paragraph spends the line budget like any other.
+        let t = document_xml_lines(b"<w:p/><w:p/><w:p><w:t>x</w:t></w:p>", 2, 10).unwrap();
+        assert_eq!(t.lines, ["", ""]);
+        assert!(t.truncated);
     }
 
     #[test]

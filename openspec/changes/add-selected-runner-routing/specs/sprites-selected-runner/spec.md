@@ -39,11 +39,34 @@ of the ledger's own proof, because the route cannot tell what the runner did.
   reserved cap stays committed, outputs are fenced, and no second dispatch
   occurs
 
+#### Scenario: A declared output cannot be read after a proven exit
+
+- **WHEN** reading a declared output fails with anything other than a provider
+  404 (a 5xx or a timeout), even after one retry
+- **THEN** the receipt reports that output as unreadable with its error, never
+  as missing; only a 404 reports an output as missing
+
+#### Scenario: The owner writes while a recovery settles the row
+
+- **WHEN** a recovery's compare-and-swap and the owning run's own ledger write
+  race on one attempt row
+- **THEN** both take the ledger lock (the owner waits briefly and boundedly
+  rather than failing on contention), so the recovery's check and write never
+  straddle the owner's write; confirming cleanup likewise reads and writes the
+  row under the lock
+
 #### Scenario: Provider rejects the dispatch
 
 - **WHEN** the provider answers the upgrade with an HTTP 4xx such as failed
   authorization
 - **THEN** the ledger records the attempt as rejected with no spend committed
+
+#### Scenario: Cancellation during transfer
+
+- **WHEN** the user cancels while snapshot files are being transferred
+- **THEN** no recipe is dispatched, the ledger attempt is rejected, and
+  cleanup stays pending until accepted writes have settled and the checkout
+  has been removed
 
 ### Requirement: The Sprite checkout is the pinned source and nothing more
 
@@ -53,7 +76,10 @@ list the checkout, and run only when the REAPI root `Directory` digest of what
 the Sprite holds equals the pinned source digest. Snapshot capture MUST follow
 the worktree's ignore rules (tracked and non-ignored untracked files), MUST deny
 version control, thegn state and credential paths at every depth, MUST preserve
-the executable bit, and MUST refuse symlinks rather than drop them. After the
+Unix executable mode bits, and MUST refuse symlinks and non-UTF-8 names rather
+than drop them. On
+Windows, where source files have no Unix executable mode bits, capture MUST mark
+only shebang scripts and ELF binaries executable for the Linux Sprite. After the
 attempt settles with no pending cleanup, the runner MUST delete the checkout,
 the per-attempt home and the control file; only the project-scoped build cache
 MAY remain between attempts. The cache is runner policy and not a job-spec
@@ -70,9 +96,11 @@ MAY remain between attempts. The cache is runner policy and not a job-spec
 #### Scenario: Stray or secret content
 
 - **WHEN** the checkout holds an entry the snapshot does not, or the worktree
-  holds `services/api/.env`, an ignored `target/`, or a symlink
+  holds `services/api/.env`, an ignored `target/`, a symlink or a non-UTF-8
+  name
 - **THEN** a stray entry refuses the attempt before dispatch, secrets and
-  ignored output are never captured, and a symlink fails capture explicitly
+  ignored output are never captured, and a symlink or a non-UTF-8 name fails
+  capture explicitly
 
 ### Requirement: One project per Sprite, scrubbed environment
 

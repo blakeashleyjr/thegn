@@ -273,6 +273,14 @@ pub fn parse_secs(s: &str) -> Option<u64> {
     if let Ok(n) = s.parse::<u64>() {
         return Some(n);
     }
+    // A run of ASCII digits can only fail `parse` by overflowing, which
+    // saturates like every other overflow here.
+    if s.strip_prefix('+')
+        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+        || s.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Some(u64::MAX);
+    }
     let mut total: u64 = 0;
     let mut digits = String::new();
     let mut saw_unit = false;
@@ -291,7 +299,8 @@ pub fn parse_secs(s: &str) -> Option<u64> {
         if digits.is_empty() {
             return None;
         }
-        let n: u64 = digits.parse().ok()?;
+        // `digits` is non-empty ASCII digits, so the only failure is overflow.
+        let n: u64 = digits.parse().unwrap_or(u64::MAX);
         total = total.saturating_add(n.saturating_mul(mult));
         digits.clear();
         saw_unit = true;
@@ -373,12 +382,22 @@ mod tests {
         let huge = format!("{}d", u64::MAX);
         assert_eq!(parse_secs(&huge), Some(u64::MAX));
         assert_eq!(Window::parse(&huge), Some(w(u32::MAX)));
+        // Regression: a digit run wider than u64 used to fail `parse` and
+        // return `None`, contradicting the documented saturation.
+        let wider = "99999999999999999999999";
+        assert_eq!(parse_secs(wider), Some(u64::MAX));
+        assert_eq!(parse_secs("+18446744073709551615"), Some(u64::MAX));
+        assert_eq!(parse_secs("+18446744073709551616"), Some(u64::MAX));
+        assert_eq!(parse_secs("+"), None);
+        assert_eq!(parse_secs("+18446744073709551616x"), None);
+        assert_eq!(parse_secs(&format!("{wider}s")), Some(u64::MAX));
+        assert_eq!(parse_secs(&format!("1h{wider}m")), Some(u64::MAX));
+        assert_eq!(Window::parse(wider), Some(w(u32::MAX)));
     }
 
     #[test]
     fn parse_secs_matches_the_replay_expressions() {
-        // The host's `replay::parse_duration` is now a wrapper over this; these
-        // are its table-test cases verbatim, so the move cannot regress it.
+        // These examples also appear in the host replay parser's table tests.
         assert_eq!(parse_secs("90s"), Some(90));
         assert_eq!(parse_secs("5m"), Some(300));
         assert_eq!(parse_secs("1h30s"), Some(3_630));

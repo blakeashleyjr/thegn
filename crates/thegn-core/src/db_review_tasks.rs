@@ -6,7 +6,9 @@
 
 use crate::db::Db;
 use crate::issue::{AgentDispatchStatus, ReviewTaskRecord};
-use crate::pr_review_tasks::{REVIEW_TASK_KIND, ReviewTaskResolution, ReviewTaskUpsert};
+use crate::pr_review_tasks::{
+    REVIEW_TASK_KIND, ReviewTaskPendingClear, ReviewTaskResolution, ReviewTaskUpsert,
+};
 use crate::util;
 use anyhow::Result;
 use rusqlite::{OptionalExtension, params};
@@ -21,6 +23,12 @@ impl Db {
     /// Insert or revise one durable task, admitting new active rows only below
     /// [`Db::ROSTER_ACTIVE_LIMIT`]; revising an active row is always allowed.
     pub fn upsert_review_task(&self, task: &ReviewTaskUpsert) -> Result<i64> {
+        Ok(self.upsert_review_task_with_change(task)?.0)
+    }
+
+    /// Insert or revise a task and report whether this snapshot changed its
+    /// durable revision. The check runs under the same write lock as the upsert.
+    pub fn upsert_review_task_with_change(&self, task: &ReviewTaskUpsert) -> Result<(i64, bool)> {
         let base = self.conn();
         let tx = if base.is_autocommit() {
             Some(rusqlite::Transaction::new_unchecked(
@@ -38,17 +46,44 @@ impl Db {
             AgentDispatchStatus::WaitingHuman,
             AgentDispatchStatus::PrOpen,
         ];
-        let existing_status: Option<String> = conn
+        let existing: Option<(i64, String, Option<String>, Option<String>)> = conn
             .query_row(
-                "SELECT status FROM agent_dispatches WHERE task_kind=?1 AND source_key=?2",
+                "SELECT id,status,source_revision,pending_source_revision FROM agent_dispatches \
+                 WHERE task_kind=?1 AND source_key=?2",
                 params![REVIEW_TASK_KIND, task.source_key],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .optional()?;
+        if let Some((id, _, Some(source_revision), pending_source_revision)) = &existing
+            && (source_revision == &task.source_revision
+                || pending_source_revision.as_deref() == Some(task.source_revision.as_str()))
+        {
+            if let Some(tx) = tx {
+                tx.commit()?;
+            }
+            return Ok((*id, false));
+        }
+        let existing_status = existing.map(|(_, status, _, _)| status);
+        let existing_status = existing_status.map(|stored| AgentDispatchStatus::parse(&stored));
         let existing_is_active = existing_status
             .as_ref()
-            .is_some_and(|stored| active_statuses.contains(&AgentDispatchStatus::parse(stored)));
-        let task_is_active = active_statuses.contains(&task.status);
+            .is_some_and(|stored| active_statuses.contains(stored));
+        // The planner carries `Spawning`/`Running` forward from its roster
+        // snapshot, but the handoff may have parked or finished the row since.
+        // Only a row that is still in flight may stay in flight; anything else
+        // takes the new revision as queued work, never as a phantom run that
+        // no worker owns and `claim_review_task` can never claim.
+        let existing_in_flight = matches!(
+            existing_status,
+            Some(AgentDispatchStatus::Spawning | AgentDispatchStatus::Running)
+        );
+        let status = match task.status {
+            AgentDispatchStatus::Spawning | AgentDispatchStatus::Running if !existing_in_flight => {
+                AgentDispatchStatus::Queued
+            }
+            status => status,
+        };
+        let task_is_active = active_statuses.contains(&status);
         if task_is_active && !existing_is_active {
             let active: i64 = conn.query_row(
                 "SELECT COUNT(*) FROM agent_dispatches WHERE status IN (?1, ?2, ?3, ?4, ?5)",
@@ -118,7 +153,7 @@ impl Db {
                 task.worktree_path,
                 task.role,
                 util::now_ms(),
-                task.status.as_str(),
+                status.as_str(),
                 REVIEW_TASK_KIND,
                 task.source_key,
                 task.source_revision,
@@ -131,7 +166,7 @@ impl Db {
         if let Some(tx) = tx {
             tx.commit()?;
         }
-        Ok(id)
+        Ok((id, true))
     }
 
     pub fn list_review_tasks(&self) -> Result<Vec<ReviewTaskRecord>> {
@@ -177,15 +212,18 @@ impl Db {
     /// and the active revision. A refresh may write pending feedback while a
     /// handoff is doing its provider call; reject that transition unless the
     /// pending snapshot is only the same-content/head-only refresh that the
-    /// handoff is expected to verify.
+    /// handoff is expected to verify. A `resolved_revision` replaces the
+    /// stored revision so a later reopen of the same thread is new work.
     pub fn resolve_review_task(&self, transition: &ReviewTaskResolution) -> Result<bool> {
         let changed = self.conn().execute(
             "UPDATE agent_dispatches SET status=?1, forge_action_attempts=0, \
+             source_revision=COALESCE(?6, source_revision), \
              next_forge_action_at_ms=NULL, pending_source_revision=NULL, \
              pending_content_revision=NULL, pending_prompt=NULL, \
              pending_expected_head_oid=NULL, pending_role=NULL, \
              pending_worktree_path=NULL \
-             WHERE id=?2 AND task_kind=?3 AND source_key=?4 AND status<>?1 \
+             WHERE id=?2 AND task_kind=?3 AND source_key=?4 \
+               AND (status<>?1 OR (?6 IS NOT NULL AND source_revision<>?6)) \
                AND source_revision=?5 \
                AND (status NOT IN ('spawning','running') OR (\
                     (pending_source_revision IS NULL \
@@ -196,6 +234,31 @@ impl Db {
                 REVIEW_TASK_KIND,
                 transition.source_key,
                 transition.source_revision,
+                transition.resolved_revision,
+            ],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Discard a pending snapshot that the provider no longer reports, so the
+    /// end of the active run does not promote it. Scoped by the active and the
+    /// stale pending revision: a newer pending snapshot written since the plan
+    /// was derived is kept.
+    pub fn clear_review_task_pending(&self, clear: &ReviewTaskPendingClear) -> Result<bool> {
+        let changed = self.conn().execute(
+            "UPDATE agent_dispatches SET pending_source_revision=NULL, \
+             pending_content_revision=NULL, pending_prompt=NULL, \
+             pending_expected_head_oid=NULL, pending_role=NULL, \
+             pending_worktree_path=NULL \
+             WHERE id=?1 AND task_kind=?2 AND source_key=?3 \
+               AND status IN ('spawning','running') \
+               AND source_revision=?4 AND pending_source_revision=?5",
+            params![
+                clear.dispatch_id,
+                REVIEW_TASK_KIND,
+                clear.source_key,
+                clear.source_revision,
+                clear.pending_source_revision,
             ],
         )?;
         Ok(changed > 0)
@@ -206,6 +269,23 @@ impl Db {
             "UPDATE agent_dispatches SET status=?1 \
              WHERE id=?2 AND task_kind=?3 AND source_key IS NOT NULL",
             params![status.as_str(), id, REVIEW_TASK_KIND],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Change the lifecycle state only while the invocation still owns the
+    /// claimed revision. A refresh may have resolved or replaced the row.
+    pub fn update_review_task_status_if_running(
+        &self,
+        id: i64,
+        source_revision: &str,
+        status: AgentDispatchStatus,
+    ) -> Result<bool> {
+        let changed = self.conn().execute(
+            "UPDATE agent_dispatches SET status=?1 \
+             WHERE id=?2 AND task_kind=?3 AND source_key IS NOT NULL \
+               AND status='running' AND source_revision=?4",
+            params![status.as_str(), id, REVIEW_TASK_KIND, source_revision],
         )?;
         Ok(changed > 0)
     }
@@ -268,6 +348,26 @@ impl Db {
                  next_forge_action_at_ms=?1, status=?2 \
              WHERE id=?3 AND task_kind=?4 AND source_key IS NOT NULL",
             params![next_action_at_ms, status.as_str(), id, REVIEW_TASK_KIND],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Persist provider backoff only while the handoff still owns its claimed
+    /// revision; in particular, never overwrite a concurrent Done transition.
+    pub fn record_review_forge_attempt_if_running(
+        &self,
+        id: i64,
+        source_revision: &str,
+        next_action_at_ms: Option<i64>,
+        status: AgentDispatchStatus,
+    ) -> Result<bool> {
+        let changed = self.conn().execute(
+            "UPDATE agent_dispatches \
+             SET forge_action_attempts=forge_action_attempts+1, \
+                 next_forge_action_at_ms=?1, status=?2 \
+             WHERE id=?3 AND task_kind=?4 AND source_key IS NOT NULL \
+               AND status='running' AND source_revision=?5",
+            params![next_action_at_ms, status.as_str(), id, REVIEW_TASK_KIND, source_revision],
         )?;
         Ok(changed > 0)
     }
@@ -382,6 +482,7 @@ mod tests {
             dispatch_id: id,
             source_key: row.source_key,
             source_revision: row.source_revision,
+            resolved_revision: None,
             forge: "github".into(),
             repository: "acme/widget".into(),
             pr_number: 22,
@@ -435,6 +536,108 @@ mod tests {
     }
 
     #[test]
+    fn observed_resolution_stores_the_resolved_revision() {
+        let db = Db::open_memory().unwrap();
+        let id = db.upsert_review_task(&task("r1", "first")).unwrap();
+        let row = db.get_review_task(id).unwrap().unwrap();
+        let mut transition = ReviewTaskResolution {
+            dispatch_id: id,
+            source_key: row.source_key,
+            source_revision: "r1".into(),
+            resolved_revision: Some("r1-resolved".into()),
+            forge: "github".into(),
+            repository: "acme/widget".into(),
+            pr_number: 22,
+            thread_id: "thread".into(),
+            path: "src/lib.rs".into(),
+            line: Some(1),
+            head_oid: "head".into(),
+            worktree_path: "/wt/review".into(),
+        };
+        assert!(db.resolve_review_task(&transition).unwrap());
+        let done = db.get_review_task(id).unwrap().unwrap();
+        assert_eq!(done.status, AgentDispatchStatus::Done);
+        assert_eq!(done.source_revision, "r1-resolved");
+
+        // A handoff's own resolve keeps the active revision.
+        let id = db.upsert_review_task(&task("r9", "again")).unwrap();
+        transition.source_revision = "r9".into();
+        transition.resolved_revision = None;
+        assert!(db.resolve_review_task(&transition).unwrap());
+        assert_eq!(
+            db.get_review_task(id).unwrap().unwrap().source_revision,
+            "r9"
+        );
+    }
+
+    #[test]
+    fn stale_pending_revision_is_cleared_and_never_promoted() {
+        let db = Db::open_memory().unwrap();
+        let id = db.upsert_review_task(&task("r1", "first")).unwrap();
+        db.update_review_task_status(id, AgentDispatchStatus::Running)
+            .unwrap();
+        db.upsert_review_task(&task("r2", "stale")).unwrap();
+        let row = db.get_review_task(id).unwrap().unwrap();
+        assert_eq!(row.pending_source_revision.as_deref(), Some("r2"));
+
+        let mut clear = ReviewTaskPendingClear {
+            dispatch_id: id,
+            source_key: row.source_key,
+            source_revision: "r1".into(),
+            pending_source_revision: "r-other".into(),
+        };
+        // A pending revision other than the one the plan saw is kept.
+        assert!(!db.clear_review_task_pending(&clear).unwrap());
+        clear.pending_source_revision = "r2".into();
+        assert!(db.clear_review_task_pending(&clear).unwrap());
+        let row = db.get_review_task(id).unwrap().unwrap();
+        assert!(row.pending_source_revision.is_none());
+        assert!(row.pending_prompt.is_none());
+        assert_eq!(row.status, AgentDispatchStatus::Running);
+        assert!(!db.promote_review_task_pending(id).unwrap());
+        assert_eq!(db.get_review_task(id).unwrap().unwrap().prompt, "first");
+    }
+
+    #[test]
+    fn pending_clear_and_promotion_write_orders_are_conditional() {
+        let db = Db::open_memory().unwrap();
+        let id = db.upsert_review_task(&task("r1", "first")).unwrap();
+        db.claim_review_task(id, "r1").unwrap();
+        db.upsert_review_task(&task("r2", "stale")).unwrap();
+        let row = db.get_review_task(id).unwrap().unwrap();
+        let clear = ReviewTaskPendingClear {
+            dispatch_id: id,
+            source_key: row.source_key.clone(),
+            source_revision: "r1".into(),
+            pending_source_revision: "r2".into(),
+        };
+
+        // Refresh clears first; the handoff's promotion then misses and must
+        // continue from the still-Running active row.
+        assert!(db.clear_review_task_pending(&clear).unwrap());
+        assert!(!db.promote_review_task_pending(id).unwrap());
+        let active = db.get_review_task(id).unwrap().unwrap();
+        assert_eq!(active.status, AgentDispatchStatus::Running);
+        assert!(active.pending_source_revision.is_none());
+
+        // A second pending revision demonstrates the reverse ordering: the
+        // handoff promotes first and refresh's stale conditional clear misses.
+        db.upsert_review_task(&task("r3", "stale again")).unwrap();
+        let row = db.get_review_task(id).unwrap().unwrap();
+        let clear = ReviewTaskPendingClear {
+            dispatch_id: id,
+            source_key: row.source_key.clone(),
+            source_revision: row.source_revision.clone(),
+            pending_source_revision: row.pending_source_revision.clone().unwrap(),
+        };
+        assert!(db.promote_review_task_pending(id).unwrap());
+        assert!(!db.clear_review_task_pending(&clear).unwrap());
+        let queued = db.get_review_task(id).unwrap().unwrap();
+        assert_eq!(queued.status, AgentDispatchStatus::Queued);
+        assert_eq!(queued.source_revision, "r3");
+    }
+
+    #[test]
     fn claim_review_task_requires_the_selected_queued_revision() {
         let db = Db::open_memory().unwrap();
         let id = db.upsert_review_task(&task("r1", "first")).unwrap();
@@ -463,6 +666,7 @@ mod tests {
             dispatch_id: id,
             source_key: row.source_key.clone(),
             source_revision: row.source_revision.clone(),
+            resolved_revision: None,
             forge: "github".into(),
             repository: "acme/widget".into(),
             pr_number: 22,
@@ -491,6 +695,7 @@ mod tests {
             dispatch_id: id,
             source_key: row.source_key,
             source_revision: "r1".into(),
+            resolved_revision: None,
             forge: "github".into(),
             repository: "acme/widget".into(),
             pr_number: 22,
@@ -532,6 +737,83 @@ mod tests {
             row.message.chars().count() <= crate::notification::MAX_REVIEW_NOTIFICATION_CHARS
                 && !row.message.chars().any(char::is_control)
         }));
+    }
+
+    #[test]
+    fn stale_running_upsert_requeues_a_row_the_handoff_already_parked() {
+        let db = Db::open_memory().unwrap();
+        let id = db.upsert_review_task(&task("r1", "first")).unwrap();
+        assert!(db.claim_review_task(id, "r1").unwrap());
+        // The refresh snapshots the row while it is running...
+        let mut stale = task("r2", "second");
+        stale.status = AgentDispatchStatus::Running;
+        // ...then the handoff parks it before the refresh writes.
+        db.update_review_task_status(id, AgentDispatchStatus::WaitingHuman)
+            .unwrap();
+        db.upsert_review_task(&stale).unwrap();
+
+        let row = db.get_review_task(id).unwrap().unwrap();
+        assert_eq!(row.status, AgentDispatchStatus::Queued);
+        assert_eq!(row.source_revision, "r2");
+        assert!(row.pending_source_revision.is_none());
+        assert!(
+            db.claim_review_task(id, "r2").unwrap(),
+            "the new revision must be claimable, not stuck as a phantom run"
+        );
+    }
+
+    #[test]
+    fn stale_running_upsert_requeues_a_finished_row() {
+        let db = Db::open_memory().unwrap();
+        let id = db.upsert_review_task(&task("r1", "first")).unwrap();
+        db.update_review_task_status(id, AgentDispatchStatus::Done)
+            .unwrap();
+        let mut stale = task("r2", "second");
+        stale.status = AgentDispatchStatus::Spawning;
+        db.upsert_review_task(&stale).unwrap();
+        assert_eq!(
+            db.get_review_task(id).unwrap().unwrap().status,
+            AgentDispatchStatus::Queued
+        );
+    }
+
+    #[test]
+    fn running_upsert_on_a_running_row_still_freezes_it() {
+        let db = Db::open_memory().unwrap();
+        let id = db.upsert_review_task(&task("r1", "first")).unwrap();
+        assert!(db.claim_review_task(id, "r1").unwrap());
+        let mut revised = task("r2", "second");
+        revised.status = AgentDispatchStatus::Running;
+        db.upsert_review_task(&revised).unwrap();
+        let row = db.get_review_task(id).unwrap().unwrap();
+        assert_eq!(row.status, AgentDispatchStatus::Running);
+        assert_eq!(row.source_revision, "r1");
+        assert_eq!(row.pending_source_revision.as_deref(), Some("r2"));
+    }
+
+    #[test]
+    fn replayed_revision_preserves_parked_status_and_forge_retry_state() {
+        let db = Db::open_memory().unwrap();
+        let id = db.upsert_review_task(&task("r1", "first")).unwrap();
+        assert!(db.claim_review_task(id, "r1").unwrap());
+
+        let mut stale_plan = task("r2", "second");
+        stale_plan.status = AgentDispatchStatus::Running;
+        db.upsert_review_task(&stale_plan).unwrap();
+        assert!(db.promote_review_task_pending(id).unwrap());
+        assert!(db.claim_review_task(id, "r2").unwrap());
+        assert!(db
+            .record_review_forge_attempt(id, Some(1_234), AgentDispatchStatus::WaitingHuman)
+            .unwrap());
+
+        let (replayed_id, changed) = db.upsert_review_task_with_change(&stale_plan).unwrap();
+        assert_eq!(replayed_id, id);
+        assert!(!changed);
+        let row = db.get_review_task(id).unwrap().unwrap();
+        assert_eq!(row.source_revision, "r2");
+        assert_eq!(row.status, AgentDispatchStatus::WaitingHuman);
+        assert_eq!(row.forge_action_attempts, 1);
+        assert_eq!(row.next_forge_action_at_ms, Some(1_234));
     }
 
     fn seed_active(db: &Db, count: usize) {

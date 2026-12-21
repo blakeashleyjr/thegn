@@ -6,10 +6,19 @@
 
 A chrome element SHALL be declared as data through one shared contract: a stable element id, its zone (the same zone vocabulary the help system's `zone:*` / `panel:*` context keys use), its content as rows of the `Line`/`Tok` segment model (generalizing `PanelRow`: line + optional row background + optional hit), its hit spans, its zone-local key table, and its placement id. Native and plugin elements MUST use the same contract; a plugin element's id SHALL be `plugin:<plugin>:<contribution>` in the same namespace native ids occupy. The contract is declarative data consumed by the existing compositor — it SHALL NOT introduce a per-element paint callback, a layout engine, or any change to the pure render decision: an element change composes as chrome (a `Full` frame) exactly as chrome changes do today.
 
+The plugin id constructor SHALL reject either part when it is empty or
+contains `:`, the separator between plugin and contribution names.
+
 #### Scenario: A native badge is declared once
 
 - **WHEN** a statusbar badge is expressed as an element
 - **THEN** its rows, hit spans, keys and placement id come from one declaration, and no separate hit table, hint list, or draw routine exists for it
+
+#### Scenario: Plugin element id parts cannot collide
+
+- **WHEN** a plugin or contribution name is empty or contains `:`
+- **THEN** the plugin element id constructor rejects the id instead of
+  producing an ambiguous identifier
 
 #### Scenario: Elements do not perturb the render decision
 

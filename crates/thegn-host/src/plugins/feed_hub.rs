@@ -231,8 +231,10 @@ impl Drop for FeedSubscription {
             && let Some(tx) = &shared.tx
             && tx.send(Cmd::Remove(self.id)).is_err()
         {
-            shared.alive = false;
-            shared.tx = None;
+            // The hub thread is gone without clearing its subscribers (for
+            // example a sink panicked). Release every remaining slot so the
+            // others stop reporting active and the cap is not leaked.
+            deactivate_all(&mut shared);
         }
     }
 }
@@ -520,7 +522,10 @@ mod tests {
         frame_tx
             .blocking_send(EventFrame::Hello(thegn_core::control_wire::Hello {
                 proto: 1,
+                proto_min: 0,
+                proto_max: 0,
                 server: "test".into(),
+                features: Vec::new(),
                 scopes: Vec::new(),
             }))
             .unwrap();
@@ -670,6 +675,26 @@ mod tests {
         wait_inactive(&first);
         wait_inactive(&second);
         assert_eq!(hub.subscribers(), 0);
+    }
+
+    #[test]
+    fn dropping_a_subscription_after_the_hub_thread_died_releases_every_slot() {
+        let (frame_tx, feed, _drop_rx) = test_feed();
+        let mut hub = FeedHub::new(test_source(vec![feed], Arc::new(AtomicUsize::new(0))));
+        let panicking = hub
+            .subscribe(Box::new(|_| panic!("injected sink panic")))
+            .unwrap();
+        let survivor = hub.subscribe(Box::new(|_| true)).unwrap();
+        frame_tx.blocking_send(activity("boom")).unwrap();
+        wait_thread_ended(&hub);
+        // Drop first, before any subscribe/subscribers call can notice the
+        // finished handle: the failed Remove send must clear all accounting.
+        drop(panicking);
+        assert!(
+            !survivor.is_active(),
+            "a subscription of a dead hub is not active"
+        );
+        assert_eq!(hub.subscribers(), 0, "dead hub slots are released");
     }
 
     #[test]

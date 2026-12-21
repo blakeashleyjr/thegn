@@ -19,7 +19,8 @@ expected_workflow_sha=${EXPECTED_WORKFLOW_SHA:-${GITHUB_SHA:-}}
 
 run_id="$(jq -er '.run_id | select(type == "string" and test("^[0-9]{1,20}$"))' "$manifest")"
 workflow_run="$RUNNER_TEMP/release-workflow-run.json"
-gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id" >"$workflow_run"
+retry_helper="$GITHUB_WORKSPACE/.github/scripts/gh-retry.sh"
+bash "$retry_helper" gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id" >"$workflow_run"
 run_head_sha="$(jq -er \
   --arg run_id "$run_id" --arg repo "$GITHUB_REPOSITORY" \
   'select((.id | tostring) == $run_id

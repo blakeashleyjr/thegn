@@ -119,8 +119,14 @@ pub fn parse_fs_target(target: &str) -> Result<FsGrant, String> {
         None => (false, target),
     };
     let path = Path::new(raw);
+    // `Path::components()` normalizes away interior `.` components, so inspect
+    // the spelling too. Parent components remain rejected by the check below.
+    let has_dot_component = raw
+        .split(|c| c == '/' || (cfg!(windows) && c == '\\'))
+        .any(|component| component == "." || component == "..");
     let normal = path.is_absolute()
         && path.components().count() > 1
+        && !has_dot_component
         && path
             .components()
             .all(|c| matches!(c, Component::RootDir | Component::Normal(_)));
@@ -258,7 +264,8 @@ impl SandboxHost {
 #[derive(Clone)]
 pub struct PluginLaunch {
     pub argv: Vec<String>,
-    /// The resolved environment; values may be resolved secrets.
+    /// The outer process environment; sandboxed manifest values are applied
+    /// only after the sandbox boundary starts.
     pub env: BTreeMap<String, String>,
     pub cwd: Option<PathBuf>,
     /// [`CONTAINMENT_BWRAP`], [`CONTAINMENT_SANDBOX_EXEC`] or [`CONTAINMENT_NONE`].
@@ -280,6 +287,38 @@ impl std::fmt::Debug for PluginLaunch {
 /// Canonicalize an existing path; `None` when it does not exist.
 fn existing(path: &Path) -> Option<PathBuf> {
     std::fs::canonicalize(path).ok()
+}
+
+/// Resolve the directory entry for `path`, even when its final component is
+/// missing or is itself a symlink. The deepest existing parent is canonicalized
+/// so missing components below a symlinked parent are checked at their target.
+fn protected_entry_path(path: &Path) -> Option<PathBuf> {
+    let mut parent = path.parent()?;
+    loop {
+        if let Some(resolved_parent) = existing(parent) {
+            let suffix = path.strip_prefix(parent).ok()?;
+            return Some(resolved_parent.join(suffix));
+        }
+        parent = parent.parent()?;
+    }
+}
+
+/// Resolve the existing part of a path and append any missing components.
+/// This keeps configured masked paths comparable when a socket is created
+/// after the sandbox starts, while resolving aliases in existing parents.
+fn existing_parent_path(path: &Path) -> Option<PathBuf> {
+    let mut missing = Vec::new();
+    let mut ancestor = path;
+    loop {
+        if let Some(mut resolved) = existing(ancestor) {
+            for component in missing.iter().rev() {
+                resolved.push(component);
+            }
+            return Some(resolved);
+        }
+        missing.push(ancestor.file_name()?.to_os_string());
+        ancestor = ancestor.parent()?;
+    }
 }
 
 fn existing_dirs(paths: &[PathBuf]) -> Vec<PathBuf> {
@@ -325,6 +364,37 @@ pub fn mount_plan(
     state_dir: &Path,
     chdir: &Path,
 ) -> Result<LeadMountPlan, String> {
+    mount_plan_with_plugin_dir(host, needs, own, state_dir, chdir, None)
+}
+
+fn mount_plan_with_plugin_dir(
+    host: &SandboxHost,
+    needs: &SandboxNeeds,
+    own: &[PathBuf],
+    state_dir: &Path,
+    chdir: &Path,
+    plugin_dir: Option<&Path>,
+) -> Result<LeadMountPlan, String> {
+    mount_plan_with_plugin_dir_and_config(
+        host,
+        needs,
+        own,
+        state_dir,
+        chdir,
+        plugin_dir,
+        &thegn_core::util::thegn_config_dir(),
+    )
+}
+
+fn mount_plan_with_plugin_dir_and_config(
+    host: &SandboxHost,
+    needs: &SandboxNeeds,
+    own: &[PathBuf],
+    state_dir: &Path,
+    chdir: &Path,
+    plugin_dir: Option<&Path>,
+    configured_config_dir: &Path,
+) -> Result<LeadMountPlan, String> {
     let home = match existing(&host.home) {
         Some(home) if home.parent().is_some() => home,
         _ => {
@@ -336,22 +406,54 @@ pub fn mount_plan(
     };
     let control = existing_dirs(&host.control);
     let private = existing_dirs(&host.private);
+    let masked_files: Vec<PathBuf> = host
+        .masked_files
+        .iter()
+        .filter_map(|p| existing_parent_path(p))
+        .collect();
     let mut tmpfs_roots = vec![PathBuf::from("/tmp"), host.home.clone(), home.clone()];
     tmpfs_roots.extend(host.control.iter().chain(&host.private).cloned());
     tmpfs_roots.extend(control.iter().chain(&private).cloned());
+
+    // Directory plugins are stored directly below the otherwise-private
+    // config/plugins dir. A redirected plugins root must not grant an
+    // exception elsewhere in the private config tree.
+    let config_dir = existing(configured_config_dir);
+    let plugin_root = config_dir.as_ref().and_then(|config| {
+        existing(&config.join("plugins")).filter(|root| {
+            root.parent() == Some(config.as_path())
+                && root.file_name().is_some_and(|name| {
+                    name == std::ffi::OsStr::new("plugins")
+                })
+        })
+    });
+    let plugin_dir = plugin_dir
+        .and_then(existing)
+        .filter(|dir| {
+            plugin_root
+                .as_ref()
+                .is_some_and(|root| dir.parent() == Some(root.as_path()))
+        });
 
     let mut readable: Vec<PathBuf> = Vec::new();
     for given in own {
         let Some(path) = existing(given) else {
             return Err(format!("plugin path {} does not exist", given.display()));
         };
-        let hidden = control.iter().find(|c| path.starts_with(c)).or_else(|| {
-            control
-                .iter()
-                .chain(&private)
-                .chain(std::iter::once(&home))
-                .find(|c| c.starts_with(&path))
-        });
+        let hidden = control
+            .iter()
+            .find(|c| overlaps(&path, c))
+            .or_else(|| {
+                private.iter().find(|c| {
+                    overlaps(&path, c)
+                        && !(Some(*c) == config_dir.as_ref()
+                            && plugin_dir
+                                .as_ref()
+                                .is_some_and(|dir| path.starts_with(dir)))
+                })
+            })
+            .or_else(|| masked_files.iter().find(|m| overlaps(&path, m)))
+            .or_else(|| home.starts_with(&path).then_some(&home));
         if let Some(hidden) = hidden {
             return Err(format!(
                 "plugin path {} would expose {}, which the plugin sandbox hides",
@@ -375,11 +477,30 @@ pub fn mount_plan(
                 grant.path.display()
             ));
         };
-        let hidden = control
+        // The protected dirs as configured, too: one that does not exist yet
+        // (or whose configured path is a symlink) has no canonical form to
+        // compare, yet a writable grant over its parent could create or
+        // replace it on the host.
+        let mut protected: Vec<PathBuf> = control.iter().chain(&private).cloned().collect();
+        for configured in host.control.iter().chain(&host.private) {
+            if configured.is_absolute() {
+                // Keep both the configured spelling and resolved directory
+                // entry. The full canonical target is covered by `control` / `private`
+                // when it exists; the entry path also protects a symlink leaf.
+                protected.push(configured.clone());
+                if let Some(entry) = protected_entry_path(configured) {
+                    protected.push(entry);
+                }
+                if let Some(target) = existing(configured) {
+                    protected.push(target);
+                }
+            }
+        }
+        let hidden = protected
             .iter()
-            .chain(&private)
-            .find(|c| overlaps(&path, c))
-            .or_else(|| home.starts_with(&path).then_some(&home));
+            .find(|c| overlaps(&path, c) || overlaps(&grant.path, c))
+            .or_else(|| home.starts_with(&path).then_some(&home))
+            .or_else(|| masked_files.iter().find(|m| overlaps(&path, m)));
         if let Some(hidden) = hidden {
             return Err(format!(
                 "capability fs: path {} would expose {}, which the plugin sandbox always hides",
@@ -429,10 +550,14 @@ pub fn mount_plan(
 }
 
 /// The bwrap argv for `plan`, launched through the probed absolute binary.
-pub fn wrap_argv(bwrap: &Path, plan: &LeadMountPlan, inner: &[String]) -> Vec<String> {
-    let mut argv = lead_sandbox::bwrap_argv(plan, inner);
+pub fn wrap_argv(
+    bwrap: &Path,
+    plan: &LeadMountPlan,
+    inner: &[String],
+) -> Result<Vec<String>, String> {
+    let mut argv = lead_sandbox::bwrap_argv(plan, inner)?;
     argv[0] = bwrap.display().to_string();
-    argv
+    Ok(argv)
 }
 
 /// Read-only, executable system paths of a macOS plugin sandbox: what a
@@ -590,6 +715,7 @@ fn sandbox_exec_argv(
     executable: &Path,
     profile: &str,
     program: Option<&Path>,
+    env: &BTreeMap<String, String>,
     inner: &[String],
 ) -> Vec<String> {
     let mut argv = vec![
@@ -597,12 +723,43 @@ fn sandbox_exec_argv(
         "-p".to_string(),
         profile.to_string(),
     ];
-    let mut inner = inner.iter().cloned();
-    if let Some(given) = inner.next() {
-        argv.push(program.map_or(given, |path| path.display().to_string()));
-    }
-    argv.extend(inner);
+    argv.extend(inner_env_command(
+        env,
+        program.map_or_else(
+            || inner.first().cloned(),
+            |path| Some(path.display().to_string()),
+        ),
+        inner.get(1..).unwrap_or_default(),
+    ));
     argv
+}
+
+/// Start a small shell inside the sandbox to apply manifest values after
+/// containment. Values are passed as positional data and exported without
+/// shell evaluation; the command path and arguments follow a separate marker.
+fn inner_env_command(
+    env: &BTreeMap<String, String>,
+    program: Option<String>,
+    args: &[String],
+) -> Vec<String> {
+    let mut command = vec![
+        "/bin/sh".to_string(),
+        "-c".to_string(),
+        concat!(
+            "count=$1; shift; while [ \"$count\" -gt 0 ]; do export \"$1\"; ",
+            "shift; count=$((count - 1)); done; shift; exec \"$@\""
+        )
+        .to_string(),
+        "plugin-env".to_string(),
+        env.len().to_string(),
+    ];
+    command.extend(env.iter().map(|(key, value)| format!("{key}={value}")));
+    command.push("--".to_string());
+    if let Some(program) = program {
+        command.push(program);
+        command.extend(args.iter().cloned());
+    }
+    command
 }
 
 /// The plugin program as an absolute path: as given when it contains a `/`
@@ -621,23 +778,31 @@ fn resolve_program(plugin: &LoadedPlugin, cwd: Option<&Path>) -> Option<PathBuf>
     }
 }
 
-/// The plugin's own paths: its directory or effective cwd, and its program
-/// when that is a path or resolves on `PATH`.
-fn own_paths(plugin: &LoadedPlugin) -> Vec<PathBuf> {
+/// The plugin's own paths: its directory, an absolute effective cwd, and its
+/// program when that is a path or resolves on `PATH`.
+fn own_paths(plugin: &LoadedPlugin, cwd: Option<&Path>) -> Vec<PathBuf> {
     let mut own = Vec::new();
-    let cwd = plugin.effective_cwd();
     if let Some(dir) = &plugin.dir {
         own.push(dir.clone());
     }
-    if let Some(cwd) = &cwd
-        && cwd.is_absolute()
-    {
-        own.push(cwd.clone());
+    if let Some(cwd) = cwd.filter(|cwd| cwd.is_absolute()) {
+        own.push(cwd.to_path_buf());
     }
-    if let Some(path) = resolve_program(plugin, cwd.as_deref()) {
+    if let Some(path) = resolve_program(plugin, cwd) {
         own.push(path);
     }
     own
+}
+
+/// Resolve the plugin's effective cwd against the host working directory for
+/// bwrap. Relative paths follow the loader's command check and unsandboxed
+/// spawn; callers canonicalize existing directories for bwrap's mount plan.
+fn absolute_cwd(plugin: &LoadedPlugin) -> Option<PathBuf> {
+    let cwd = plugin.effective_cwd()?;
+    if cwd.is_absolute() {
+        return Some(cwd);
+    }
+    std::path::absolute(&cwd).ok().or(Some(cwd))
 }
 
 /// Resolve a plugin's launch: its environment and private state directory
@@ -663,6 +828,12 @@ pub fn resolve_launch_in(
     backend: &Backend,
     host: &SandboxHost,
 ) -> Result<PluginLaunch, SpecProblem> {
+    if let Some(problem) = super::loader::directory_cwd_problem(plugin) {
+        return Err(SpecProblem {
+            plugin: plugin.spec.manifest.id.as_str().to_string(),
+            problem: format!("refused: {problem}; plugin not started"),
+        });
+    }
     let env = super::resolve_launch_env(plugin, state_anchor)?;
     let cwd = plugin.effective_cwd();
     if plugin.spec.trusted_native {
@@ -673,6 +844,12 @@ pub fn resolve_launch_in(
             containment: CONTAINMENT_NONE,
         });
     }
+    let bwrap_cwd = if matches!(backend, Backend::Bwrap(_)) {
+        absolute_cwd(plugin).map(|cwd| std::fs::canonicalize(&cwd).unwrap_or(cwd))
+    } else {
+        None
+    };
+    let resolved_cwd = bwrap_cwd.as_ref().or(cwd.as_ref());
     let refuse = |why: String| SpecProblem {
         plugin: plugin.spec.manifest.id.as_str().to_string(),
         problem: format!(
@@ -680,6 +857,14 @@ pub fn resolve_launch_in(
              entry to run it unsandboxed with your full user authority)"
         ),
     };
+    if let Some(dir) = &cwd
+        && !dir.is_dir()
+    {
+        return Err(refuse(format!(
+            "working directory {} does not exist",
+            dir.display()
+        )));
+    }
     let launcher = match backend {
         Backend::Bwrap(path) | Backend::SandboxExec(path) => path,
         Backend::Missing(why) => {
@@ -691,14 +876,51 @@ pub fn resolve_launch_in(
         .get(PLUGIN_STATE_DIR_ENV)
         .map(PathBuf::from)
         .ok_or_else(|| refuse("the plugin state directory was not resolved".to_string()))?;
-    let chdir = cwd
-        .clone()
+    let chdir = resolved_cwd
+        .cloned()
         .filter(|dir| dir.is_absolute() && dir.is_dir())
         .unwrap_or_else(|| state_dir.clone());
-    let plan = mount_plan(host, &needs, &own_paths(plugin), &state_dir, &chdir).map_err(refuse)?;
+    let mut plan = mount_plan_with_plugin_dir(
+        host,
+        &needs,
+        &own_paths(plugin, resolved_cwd.map(PathBuf::as_path)),
+        &state_dir,
+        &chdir,
+        plugin.dir.as_deref(),
+    )
+    .map_err(refuse)?;
+    // These names are deliberately removed from plugin environments by the
+    // spawn sites. Do not let a manifest reintroduce them inside the sandbox.
+    plan.unset_env = [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "SSH_AUTH_SOCK",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    let scrubbed = [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "SSH_AUTH_SOCK",
+    ];
+    let inner_env: BTreeMap<String, String> = env
+        .iter()
+        .filter(|(key, _)| !scrubbed.contains(&key.as_str()))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    let inner = inner_env_command(
+        &inner_env,
+        plugin.spec.command.first().cloned(),
+        &plugin.spec.command[1..],
+    );
     let (argv, containment) = match backend {
         Backend::Bwrap(_) => (
-            wrap_argv(launcher, &plan, &plugin.spec.command),
+            wrap_argv(launcher, &plan, &inner).map_err(refuse)?,
             CONTAINMENT_BWRAP,
         ),
         Backend::SandboxExec(_) => (
@@ -707,6 +929,7 @@ pub fn resolve_launch_in(
                 &sandbox_exec_profile(&plan.readable, &plan.writable, needs.network)
                     .map_err(refuse)?,
                 resolve_program(plugin, cwd.as_deref()).as_deref(),
+                &inner_env,
                 &plugin.spec.command,
             ),
             CONTAINMENT_SANDBOX_EXEC,
@@ -716,11 +939,14 @@ pub fn resolve_launch_in(
     let launch_cwd = if matches!(backend, Backend::SandboxExec(_)) {
         Some(chdir)
     } else {
-        cwd
+        bwrap_cwd
     };
     Ok(PluginLaunch {
         argv,
-        env,
+        // Manifest variables belong to the inner process. Applying them to
+        // bwrap or sandbox-exec would let loader variables affect the host
+        // launcher before containment starts.
+        env: BTreeMap::new(),
         cwd: launch_cwd,
         containment,
     })

@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Gateway callback error v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "code",
+    "message"
+  ],
+  "properties": {
+    "code": {
+      "enum": [
+        "invalid-request",
+        "unsupported-api-major",
+        "capability-denied",
+        "field-not-granted",
+        "deadline-exceeded",
+        "resource-limit",
+        "internal"
+      ]
+    },
+    "message": {
+      "type": "string"
+    }
+  }
+}

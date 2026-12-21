@@ -114,6 +114,13 @@ fn order_by_frecency_at(
 /// Maximum visible rows in the palette list at one time.
 const MAX_ITEMS: usize = 10;
 
+/// Rows the live palette layer (`PaletteSession::render`) draws at once. The
+/// keyboard scroll window must match it, or the selection walks off-screen.
+pub(crate) const LIVE_VISIBLE_ROWS: usize = 8;
+
+/// Recently opened files surfaced as Files rows in the main palette.
+const MAX_RECENT_FILES: usize = 10;
+
 #[derive(Debug)]
 struct PaletteLabels {
     title: String,
@@ -297,14 +304,15 @@ impl Palette {
         if !self.matches.is_empty() {
             self.selected = (self.selected + 1).min(self.matches.len() - 1);
             // Keep the cursor visible: scroll down when it passes the bottom.
-            self.clamp_scroll(if self.rank_actions { 8 } else { MAX_ITEMS });
+            // Main and picker palettes share the live layer's row budget.
+            self.clamp_scroll(LIVE_VISIBLE_ROWS);
         }
     }
 
     pub fn move_up(&mut self) {
         self.selected = self.selected.saturating_sub(1);
         // Keep the cursor visible: scroll up when it passes the top.
-        self.clamp_scroll(if self.rank_actions { 8 } else { MAX_ITEMS });
+        self.clamp_scroll(LIVE_VISIBLE_ROWS);
     }
 
     /// Adjust scroll_offset so `selected` stays within [offset, offset+visible).
@@ -689,7 +697,7 @@ pub(crate) fn build_workspace_switch_palette(
             }
         }
     }
-    let usage = db.palette_usage().unwrap_or_default();
+    let usage = crate::client_prefs::read(|prefs| prefs.palette.ranked());
     crate::palette::order_by_frecency(items, &usage)
 }
 
@@ -766,7 +774,12 @@ pub(crate) fn build_palette(
     // directly to a worktree and persist that target workspace's active tab.
     if let Ok(worktrees) = db.worktrees() {
         for wt in worktrees {
-            if session.worktrees.iter().any(|g| g.name == wt.tab_name) {
+            // Tab names are unique only within one workspace, so a same-named
+            // worktree in another workspace is still a distinct jump target.
+            if session.worktrees.iter().any(|g| {
+                (!g.path.is_empty() && g.path == wt.worktree)
+                    || (wt.repo_root == session.id && g.name == wt.tab_name)
+            }) {
                 continue;
             }
             let label = if wt.branch.trim().is_empty() {
@@ -784,6 +797,12 @@ pub(crate) fn build_palette(
     // Terminals: jump directly to an existing terminal session.
     if let Ok(terms) = db.terminals() {
         for t in terms {
+            // An open terminal is already listed as a session group row with
+            // the same `tab:` key; a second row would be a duplicate target.
+            let key = format!("tab:{}", t.name);
+            if items.iter().any(|item| item.key == key) {
+                continue;
+            }
             let label = if t.connection_string.starts_with("ssh") {
                 format!("🌐 {}", t.name)
             } else if t.connection_string.starts_with("mosh") {
@@ -791,7 +810,7 @@ pub(crate) fn build_palette(
             } else {
                 format!("💻 {}", t.name)
             };
-            items.push(PaletteItem::new(format!("tab:{}", t.name), label));
+            items.push(PaletteItem::new(key, label));
         }
     }
 
@@ -829,17 +848,36 @@ pub(crate) fn build_palette(
 
     // Recent files surfaced in All mode via frecency. Keys: "open-file:{path}:1".
     // We surface up to 10 recently opened files so they appear immediately.
-    let usage = db.palette_usage().unwrap_or_default();
-    for (key, _count, _last) in &usage {
-        if let Some(payload) = key.strip_prefix("open-file:") {
-            // payload = "{rel_path}:{line_no}"
-            if let Some((rel_path, _)) = payload.rsplit_once(':') {
-                // Avoid duplicates (the key itself is unique, but the path label might overlap).
-                let full_key = key.clone();
-                if !items.iter().any(|i| i.key == full_key) {
-                    items.push(PaletteItem::new(full_key, format!("📄 {rel_path}")));
-                }
-            }
+    let usage = crate::client_prefs::read(|prefs| prefs.palette.ranked());
+    let now = thegn_core::util::now();
+    let recent_files = thegn_core::frecency::rank(
+        usage
+            .iter()
+            .filter(|(key, _, _)| key.starts_with("open-file:"))
+            .map(|(key, count, last)| (key, *count, *last))
+            .collect(),
+        now,
+    );
+    // One file may have many persisted locations (content and symbol results
+    // retain their line numbers). Count distinct usable paths toward the cap,
+    // and keep that file's highest-ranked location as its dispatch target.
+    let mut recent_paths = HashSet::new();
+    for key in recent_files {
+        let Some(payload) = key.strip_prefix("open-file:") else {
+            continue;
+        };
+        // payload = "{rel_path}:{line_no}"
+        let Some((rel_path, _line_no)) = payload.rsplit_once(':') else {
+            continue;
+        };
+        if rel_path.is_empty() || !recent_paths.insert(rel_path.to_string()) {
+            continue;
+        }
+        if !items.iter().any(|item| item.key == *key) {
+            items.push(PaletteItem::new(key.clone(), format!("📄 {rel_path}")));
+        }
+        if recent_paths.len() >= MAX_RECENT_FILES {
+            break;
         }
     }
     append_help_topics(&mut items, cfg);
@@ -907,11 +945,74 @@ pub(crate) fn build_palette_seed(
 
 fn append_help_topics(items: &mut Vec<PaletteItem>, cfg: &thegn_core::config::Config) {
     let (registry, _) = crate::help::pages::build_registry(cfg);
-    items.extend(registry.pages().iter().map(|page| {
-        PaletteItem::new(format!("help:{}", page.meta.id), page.meta.title.clone())
-            .with_search(page.body.clone())
-            .with_source(thegn_core::palette_search::Source::Help)
-    }));
+    for page in registry.pages() {
+        if page.meta.id == thegn_core::help::config_ref::PAGE_ID {
+            let source = thegn_core::palette_search::Source::Settings;
+            let key = format!("help:{}", thegn_core::help::config_ref::PAGE_ID);
+            items.push(
+                PaletteItem::new(key.clone(), page.meta.title.clone())
+                    .with_search("configuration config reference")
+                    .with_identity("setting:config-reference")
+                    .with_source(source),
+            );
+            for (section, setting) in config_reference_settings(&page.body) {
+                items.push(
+                    PaletteItem::new(key.clone(), setting.clone())
+                        .with_search(section.clone())
+                        .with_identity(format!("setting:{section}:{setting}"))
+                        .with_source(source),
+                );
+            }
+        } else {
+            items.push(
+                PaletteItem::new(format!("help:{}", page.meta.id), page.meta.title.clone())
+                    .with_search(page.body.clone())
+                    .with_source(thegn_core::palette_search::Source::Help),
+            );
+        }
+    }
+}
+
+/// Extract only documented setting names and section names from the generated
+/// config reference. Prose stays in the help page and does not become a fuzzy
+/// alias for every setting.
+fn config_reference_settings(body: &str) -> Vec<(String, String)> {
+    let mut section = String::new();
+    let mut in_toml = false;
+    let mut settings = Vec::new();
+    for line in body.lines() {
+        let line = line.trim();
+        if let Some(title) = line
+            .strip_prefix("## `")
+            .and_then(|line| line.strip_suffix('`'))
+        {
+            section = title.trim_matches('`').to_string();
+            continue;
+        }
+        if line.starts_with("```toml") {
+            in_toml = true;
+            continue;
+        }
+        if line.starts_with("```") {
+            in_toml = false;
+            continue;
+        }
+        if !in_toml || line.is_empty() || line.starts_with('[') {
+            continue;
+        }
+        let candidate = line.strip_prefix('#').unwrap_or(line).trim();
+        if let Some((key, _)) = candidate.split_once('=') {
+            let key = key.trim();
+            if !key.is_empty()
+                && key
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+            {
+                settings.push((section.clone(), key.to_string()));
+            }
+        }
+    }
+    settings
 }
 
 pub(crate) fn build_account_palette_seed(cfg: &thegn_core::config::Config) -> Vec<PaletteItem> {
@@ -1114,16 +1215,21 @@ pub(crate) fn build_agent_palette_for(
         .collect()
 }
 
-/// Build the runtime **launch menu** palette: every `[[presets]]` entry (name +
-/// description) first, then the agent picker's choices (agents, tools, `shell`).
-/// Preset rows key on `launch-preset:<name>` and choice rows on `launch:<name>`,
-/// so the Enter handler's pending-selection gate routes them to a launch rather
-/// than an action dispatch — the main command palette's rows-are-actions
-/// invariant is untouched.
+/// Build the runtime **launch menu** palette: the theme-builder action first,
+/// then every `[[presets]]` entry (name + description), then the agent picker's
+/// choices (agents, tools, `shell`). Preset rows key on `launch-preset:<name>`
+/// and choice rows on `launch:<name>`, so the Enter handler's pending-selection
+/// gate routes them to a launch rather than an action dispatch — the main
+/// command palette's rows-are-actions invariant is untouched.
 pub(crate) fn build_launch_palette(
     cfg: &thegn_core::config::Config,
 ) -> Vec<crate::palette::PaletteItem> {
-    let mut items = Vec::new();
+    // Keep the builder reachable from the launch menu and route it through the
+    // same action dispatcher as the command palette.
+    let mut items = vec![
+        crate::palette::PaletteItem::new("theme-builder-open", "Theme…")
+            .with_search("appearance colors palette customize"),
+    ];
     for p in &cfg.presets {
         let name = p.name.trim();
         if name.is_empty() {
@@ -1202,12 +1308,20 @@ pub(crate) fn build_account_palette(
     use thegn_core::account;
     let mut items = Vec::new();
     for p in account::providers() {
-        for a in account::list(cfg, db, p.id) {
-            let mark = if a.authed { "✓" } else { "• needs login" };
-            items.push(PaletteItem::new(
-                format!("account:{}:{}", p.id, a.name),
-                format!("◈ {} · {} {mark}", p.id, a.name),
-            ));
+        match account::list_checked(cfg, db, p.id) {
+            Ok(accounts) => {
+                for a in accounts {
+                    let mark = if a.authed { "✓" } else { "• needs login" };
+                    items.push(PaletteItem::new(
+                        format!("account:{}:{}", p.id, a.name),
+                        format!("◈ {} · {} {mark}", p.id, a.name),
+                    ));
+                }
+            }
+            Err(error) => items.push(PaletteItem::new(
+                format!("account-error:{}", p.id),
+                format!("◈ {} accounts unavailable: {error:#}", p.id),
+            )),
         }
         items.push(PaletteItem::new(
             format!("account-add:{}", p.id),
@@ -1376,6 +1490,19 @@ mod tests {
             assert_eq!(rows[0].key, key);
             assert!(rows[0].label.ends_with("default"));
         }
+    }
+
+    #[test]
+    fn launch_menu_theme_entry_dispatches_to_the_theme_builder() {
+        let items = build_launch_palette(&thegn_core::config::Config::default());
+        let theme = items.first().expect("launch menu theme entry");
+
+        assert_eq!(theme.key, "theme-builder-open");
+        assert_eq!(theme.label, "Theme…");
+        assert_eq!(
+            crate::keymap::Action::from_key(&theme.key),
+            Some(crate::keymap::Action::ThemeBuilderOpen)
+        );
     }
 
     #[test]
@@ -1562,6 +1689,7 @@ mod tests {
             EnvConfig {
                 placement: PlacementMode::Provider,
                 provider: EnvProviderConfig {
+                    api_version: None,
                     provider: "sprites".into(),
                     id: "s-123".into(),
                     ..Default::default()
@@ -1587,6 +1715,7 @@ mod tests {
             EnvConfig {
                 placement: PlacementMode::Provider,
                 provider: EnvProviderConfig {
+                    api_version: None,
                     provider: "sprites".into(),
                     ..Default::default()
                 },
@@ -1789,6 +1918,89 @@ mod tests {
     }
 
     #[test]
+    fn generated_config_reference_is_searchable_in_settings_mode() {
+        use thegn_core::palette_search::Source;
+
+        let mut rows = Vec::new();
+        append_help_topics(&mut rows, &thegn_core::config::Config::default());
+        let mut palette = Palette::new(rows);
+
+        palette.set_source_query(Source::Settings, "file_max_results");
+        let selected = palette.selected_item().expect("setting key matches");
+        assert_eq!(selected.key, "help:config-reference");
+        assert_eq!(selected.label, "file_max_results");
+        assert_eq!(
+            selected.identity.as_deref(),
+            Some("setting:[palette]:file_max_results")
+        );
+
+        palette.set_source_query(Source::Settings, "palette");
+        assert!(palette.matches().iter().any(|item| {
+            item.identity
+                .as_deref()
+                .is_some_and(|identity| identity.starts_with("setting:[palette]:"))
+        }));
+        palette.set_source_query(Source::Settings, "config reference");
+        assert_eq!(
+            palette.selected_item().map(|item| item.label.as_str()),
+            Some("Config reference")
+        );
+
+        palette.set_source_query(Source::Help, "file_max_results");
+        assert!(
+            palette
+                .matches()
+                .iter()
+                .all(|item| item.key != format!("help:{}", thegn_core::help::config_ref::PAGE_ID))
+        );
+
+        let mut session = crate::search_everywhere::PaletteSession::new_main({
+            let mut rows = Vec::new();
+            append_help_topics(&mut rows, &thegn_core::config::Config::default());
+            rows
+        });
+        for ch in "=file_max_results".chars() {
+            session.push_char(ch);
+        }
+        assert_eq!(
+            session.mode,
+            crate::search_everywhere::PaletteMode::Settings
+        );
+        assert_eq!(
+            session.selected_key().as_deref(),
+            Some("help:config-reference")
+        );
+        assert_eq!(
+            session
+                .palette
+                .selected_item()
+                .map(|item| item.label.as_str()),
+            Some("file_max_results")
+        );
+    }
+
+    #[test]
+    fn settings_search_does_not_fuzz_unrelated_reference_prose() {
+        let mut rows = Vec::new();
+        append_help_topics(&mut rows, &thegn_core::config::Config::default());
+        let mut palette = Palette::new(rows);
+        palette.set_query("banana astronaut");
+        assert!(
+            palette
+                .matches()
+                .iter()
+                .all(|item| item.source != Some(thegn_core::palette_search::Source::Settings))
+        );
+        palette.set_query("new pane");
+        assert!(
+            palette
+                .matches()
+                .iter()
+                .all(|item| item.source != Some(thegn_core::palette_search::Source::Settings))
+        );
+    }
+
+    #[test]
     fn late_section_insert_keeps_selected_identity_and_viewport_row() {
         use thegn_core::palette_search::Source;
         let mut items = (0..5)
@@ -1932,6 +2144,33 @@ mod tests {
         }
     }
 
+    #[test]
+    fn command_palette_search_terms_include_cli_aliases_for_mapped_actions() {
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.merge_queue.enabled = true;
+        cfg.pr_queue.enabled = true;
+        let items = build_command_palette_items(&cfg);
+        for (key, alias) in [
+            ("open-ci", "thegn ci"),
+            ("open-merge-queue", "thegn merge list"),
+            ("open-pr-queue", "pr queue"),
+            ("show-diff", "thegn diff"),
+        ] {
+            let item = items
+                .iter()
+                .find(|item| item.key == key)
+                .unwrap_or_else(|| panic!("palette missing mapped action {key}"));
+            assert!(item.search.contains(alias), "{key} missing {alias}");
+        }
+        let mut palette = crate::palette::Palette::new(items);
+        palette.set_query("thegn diff");
+        assert_eq!(
+            palette.selected_item().map(|item| item.key.as_str()),
+            Some("show-diff"),
+            "a CLI path filters to the mapped action"
+        );
+    }
+
     /// Every palette row is either an `Action` (by `ACTION_SPECS` id) or a
     /// user `[[actions]]` entry — no string-keyed back door that bypasses the
     /// keymap registry, `thegn keys list`, the help ratchet and rebinding.
@@ -1972,6 +2211,8 @@ mod tests {
         let mut cfg = thegn_core::config::Config::default();
         cfg.tools.push(thegn_core::config::NamedCommand {
             backends: Vec::new(),
+            failover: Default::default(),
+            params: Default::default(),
             name: "atac".into(),
             command: "atac".into(),
             hints: Vec::new(),
@@ -1987,6 +2228,8 @@ mod tests {
         });
         cfg.tools.push(thegn_core::config::NamedCommand {
             backends: Vec::new(),
+            failover: Default::default(),
+            params: Default::default(),
             name: "db".into(),
             command: "psql".into(),
             hints: Vec::new(),
@@ -2037,8 +2280,6 @@ mod tests {
             params: Default::default(),
             menu: true,
             hint: Some("tests".into()),
-            floating: true,
-            close_on_exit: true,
         });
         let items = build_command_palette_items(&cfg);
         let custom = items
@@ -2065,8 +2306,6 @@ mod tests {
                     .collect(),
                 menu: false,
                 hint: None,
-                floating: true,
-                close_on_exit: true,
             });
         }
         cfg
@@ -2089,8 +2328,6 @@ mod tests {
             params: Default::default(),
             menu: true,
             hint: None,
-            floating: true,
-            close_on_exit: true,
         });
         assert_eq!(
             configured_file_worktree_folders(&cfg),
@@ -2265,6 +2502,171 @@ mod tests {
                 "DB-backed palette omitted its immediate row: {row:?}"
             );
         }
+    }
+
+    fn group(
+        name: &str,
+        kind: crate::session::GroupKind,
+        path: &str,
+    ) -> crate::session::WorktreeGroup {
+        crate::session::WorktreeGroup {
+            name: name.into(),
+            kind,
+            path: path.into(),
+            tabs: Vec::new(),
+            active_tab: 0,
+            epoch: 0,
+            git_identity: None,
+        }
+    }
+
+    #[test]
+    fn picker_scroll_keeps_selection_inside_the_live_layer_rows() {
+        let rows = (0..12)
+            .map(|index| PaletteItem::new(format!("pick-{index}"), format!("Pick {index:02}")))
+            .collect::<Vec<_>>();
+        let mut session = crate::search_everywhere::PaletteSession::new(rows.clone());
+        for _ in 0..9 {
+            session.move_down();
+        }
+        assert_eq!(session.selected_key(), Some("pick-9".to_string()));
+        let mut surface = Surface::new(90, 30);
+        session.render(&mut surface, Rect::full(90, 30));
+        let text = surface.screen_chars_to_string();
+        assert!(
+            text.contains("Pick 09"),
+            "the selected picker row is drawn: {text}"
+        );
+
+        let mut short_session = crate::search_everywhere::PaletteSession::new(rows);
+        for _ in 0..5 {
+            short_session.move_down();
+        }
+        assert_eq!(short_session.selected_key(), Some("pick-5".to_string()));
+        let mut short_surface = Surface::new(90, 12);
+        short_session.render(&mut short_surface, Rect::full(90, 12));
+        let short_text = short_surface.screen_chars_to_string();
+        assert!(
+            short_text.contains("Pick 05"),
+            "the selected row remains visible in a short layer: {short_text}"
+        );
+    }
+
+    #[test]
+    fn same_named_worktree_in_another_workspace_stays_a_jump_target() {
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        db.put_workspace("/repo/app", "app", "repo").unwrap();
+        db.put_workspace("/repo/svc", "svc", "repo").unwrap();
+        db.put_worktree("feat", "/repo/app", "/wt/app-feat", "feat", None, None)
+            .unwrap();
+        db.put_worktree("feat", "/repo/svc", "/wt/svc-feat", "feat", None, None)
+            .unwrap();
+        let session = crate::session::Session {
+            id: "/repo/app".into(),
+            worktrees: vec![group(
+                "feat",
+                crate::session::GroupKind::Branch,
+                "/wt/app-feat",
+            )],
+            active: 0,
+        };
+        let items = build_palette(
+            &session,
+            &db,
+            &thegn_core::config::Config::default(),
+            &[],
+            &[],
+        );
+        let keys = items.iter().map(|i| i.key.as_str()).collect::<Vec<_>>();
+        assert!(keys.contains(&"wt:/repo/svc\tfeat"), "{keys:?}");
+        assert!(!keys.contains(&"wt:/repo/app\tfeat"), "{keys:?}");
+        assert!(keys.contains(&"tab:feat"), "{keys:?}");
+    }
+
+    #[test]
+    fn open_terminal_is_listed_once() {
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        db.put_terminal("prod", "ssh", "ssh build-host-1", None)
+            .unwrap();
+        db.put_terminal("idle", "local", "", None).unwrap();
+        let session = crate::session::Session {
+            id: String::new(),
+            worktrees: vec![group("prod", crate::session::GroupKind::Terminal, "")],
+            active: 0,
+        };
+        let items = build_palette(
+            &session,
+            &db,
+            &thegn_core::config::Config::default(),
+            &[],
+            &[],
+        );
+        let count = |key: &str| items.iter().filter(|i| i.key == key).count();
+        assert_eq!(count("tab:prod"), 1, "{items:?}");
+        assert_eq!(count("tab:idle"), 1, "{items:?}");
+    }
+
+    #[test]
+    fn recent_files_are_capped_to_ten() {
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        for index in 0..25 {
+            crate::client_prefs::update(|prefs| prefs.palette.bump(&format!("open-file:src/f{index}.rs:1"), thegn_core::util::now()));
+        }
+        // The heaviest-used file must survive the cap.
+        for _ in 0..3 {
+            crate::client_prefs::update(|prefs| prefs.palette.bump("open-file:src/f24.rs:1", thegn_core::util::now()));
+        }
+        let items = build_palette(
+            &crate::session::Session::default(),
+            &db,
+            &thegn_core::config::Config::default(),
+            &[],
+            &[],
+        );
+        let files = items
+            .iter()
+            .filter(|i| i.key.starts_with("open-file:"))
+            .collect::<Vec<_>>();
+        assert_eq!(files.len(), MAX_RECENT_FILES, "{files:?}");
+        assert!(files.iter().any(|i| i.key == "open-file:src/f24.rs:1"));
+    }
+
+    #[test]
+    fn recent_file_cap_counts_distinct_paths_not_locations() {
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        for line in 1..=10 {
+            for _ in 0..3 {
+                crate::client_prefs::update(|prefs| prefs.palette.bump(&format!("open-file:src/lib.rs:{line}"), thegn_core::util::now()));
+            }
+        }
+        crate::client_prefs::update(|prefs| prefs.palette.bump("open-file:src/main.rs:1", thegn_core::util::now()));
+
+        let items = build_palette(
+            &crate::session::Session::default(),
+            &db,
+            &thegn_core::config::Config::default(),
+            &[],
+            &[],
+        );
+        let files = items
+            .iter()
+            .filter(|item| item.key.starts_with("open-file:"))
+            .collect::<Vec<_>>();
+        assert_eq!(files.len(), 2, "{files:?}");
+        assert_eq!(
+            files
+                .iter()
+                .filter(|item| item.label == "📄 src/lib.rs")
+                .count(),
+            1,
+            "{files:?}"
+        );
+        assert!(
+            files
+                .iter()
+                .any(|item| item.key == "open-file:src/main.rs:1"),
+            "the lower-ranked second file survives: {files:?}"
+        );
     }
 
     #[test]

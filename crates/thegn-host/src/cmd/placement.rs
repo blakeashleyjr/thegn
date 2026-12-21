@@ -31,9 +31,10 @@ pub enum Action {
     //
     // Bespoke `--worktree` (not the shared `super::target::WorktreeTarget`):
     // its no-arg default is "the most recent decision overall", NOT the
-    // current worktree, so it must never be resolved against the cwd.
+    // current worktree, so only an explicit filter is resolved against cwd.
     Explain {
-        /// Worktree path (defaults to the most recent decision overall).
+        /// Worktree path (defaults to the newest decision overall). An explicit relative path is
+        /// resolved from cwd.
         #[arg(long)]
         worktree: Option<String>,
         /// Hidden legacy spelling: the trailing positional worktree.
@@ -53,15 +54,37 @@ pub enum Action {
         #[arg(long, default_value = "global")]
         scope: String,
         /// Set the monthly USD cap for the scope (0 clears it).
-        #[arg(long)]
+        #[arg(long, value_parser = budget_limit)]
         set_limit: Option<f64>,
         /// Kill-switch: refuse ALL paid lanes for the scope.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "unkill")]
         kill: bool,
         /// Release the kill-switch.
         #[arg(long)]
         unkill: bool,
+        /// Change a scope that is neither `global`, a configured zone nor
+        /// provider. Every unknown scope mutation requires this flag.
+        #[arg(long)]
+        force: bool,
     },
+}
+
+/// `--set-limit` parser: a finite, non-negative USD amount. Only an explicit
+/// zero clears the cap; a nonzero amount that underflows to zero must not
+/// silently clear it, and an infinite one must not pose as a cap.
+fn budget_limit(value: &str) -> std::result::Result<f64, String> {
+    let limit = value
+        .parse::<f64>()
+        .map_err(|_| format!("invalid USD amount {value:?}"))?;
+    let significand = value.split(['e', 'E']).next().unwrap_or(value);
+    let explicitly_zero = significand
+        .bytes()
+        .filter(|byte| byte.is_ascii_digit())
+        .all(|byte| byte == b'0');
+    if !limit.is_finite() || limit < 0.0 || (limit == 0.0 && !explicitly_zero) {
+        return Err("the cap must be a finite USD amount >= 0 (0 clears it)".into());
+    }
+    Ok(limit)
 }
 
 pub fn run(cfg: &Config, action: Action) -> Result<()> {
@@ -72,15 +95,54 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
             worktree,
             worktree_pos,
             json,
-        } => explain(worktree.or(worktree_pos), json),
+        } => {
+            let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+            explain(explain_filter(worktree.or(worktree_pos), &cwd), json)
+        }
         Action::Events { limit } => events(limit),
         Action::Budget {
             scope,
             set_limit,
             kill,
             unkill,
-        } => budget(cfg, &scope, set_limit, kill, unkill),
+            force,
+        } => budget(cfg, &scope, set_limit, kill, unkill, force),
     }
+}
+
+/// `placement explain`'s worktree filter in the form `placement_events` rows
+/// are keyed by, so `--worktree .` matches the recorded absolute path.
+fn explain_filter(worktree: Option<String>, cwd: &std::path::Path) -> Option<String> {
+    worktree.map(|w| {
+        super::absolute_worktree_arg(&w, cwd)
+            .to_string_lossy()
+            .into_owned()
+    })
+}
+
+/// Whether anything can charge `scope`: `global`, `zone:<configured zone>`, or
+/// `provider:<provider>` of an autoscale lane or a cloud host.
+fn budget_scope_configured(cfg: &Config, scope: &str) -> bool {
+    if scope == "global" {
+        return true;
+    }
+    if let Some(zone) = scope.strip_prefix("zone:") {
+        return cfg.zone.contains_key(zone);
+    }
+    if let Some(provider) = scope.strip_prefix("provider:") {
+        return !provider.trim().is_empty()
+            && (cfg
+                .placement
+                .autoscale
+                .managed
+                .iter()
+                .any(|t| t.provider.trim() == provider)
+                || cfg
+                    .host
+                    .values()
+                    .any(|h| h.cloud.provider.trim() == provider));
+    }
+    false
 }
 
 fn budget(
@@ -89,9 +151,18 @@ fn budget(
     set_limit: Option<f64>,
     kill: bool,
     unkill: bool,
+    force: bool,
 ) -> Result<()> {
     use thegn_core::store::ComputeLedgerStore;
+    let mutating = set_limit.is_some() || kill || unkill;
+    if mutating && !force && !budget_scope_configured(cfg, scope) {
+        let safe_scope = thegn_svc::lsp::sanitize_for_terminal(&format!("{scope:?}"));
+        return Err(crate::public_refusal(format!(
+            "placement: unknown budget scope {safe_scope}; expected `global`, `zone:<configured zone>` or `provider:<configured provider>`; pass --force to change it"
+        )));
+    }
     let db = Db::open()?;
+    let now_ms = thegn_core::util::now_ms();
     // Config-declared caps land first (the zone-CLI idiom), so `show` is live.
     thegn_core::zone::sync_compute_budget_caps(cfg, &db);
     if let Some(limit) = set_limit {
@@ -111,11 +182,12 @@ fn budget(
         db.set_compute_kill_switch(scope, false)?;
         outln!("{scope}: kill-switch off");
     }
+    db.recover_compute_budget_window(scope, now_ms)?;
     match db.compute_budget(scope)? {
         Some(b) => outln!(
-            "{}: spent {:.2} USD / cap {}  killed: {}",
+            "{}: spent {} USD / cap {}  killed: {}",
             b.scope,
-            b.spent_cost,
+            budget_spend_for_display(&b, now_ms),
             b.limit_cost
                 .map(|l| format!("{l:.2}"))
                 .unwrap_or("none".into()),
@@ -138,6 +210,13 @@ fn budget(
         );
     }
     Ok(())
+}
+
+fn budget_spend_for_display(budget: &thegn_core::store::ComputeBudgetRow, now_ms: i64) -> String {
+    format!(
+        "{:.2}",
+        thegn_core::db_compute::current_compute_spend(budget, now_ms)
+    )
 }
 
 /// One row of the unified resource view, JSON-shaped for scripting.
@@ -345,6 +424,26 @@ fn explain(worktree: Option<String>, json: bool) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+mod tests {
+    use super::budget_spend_for_display;
+    use thegn_core::store::ComputeBudgetRow;
+
+    #[test]
+    fn budget_display_uses_zero_spend_after_an_expired_breach() {
+        let budget = ComputeBudgetRow {
+            scope: "global".into(),
+            period: "monthly".into(),
+            spent_cost: 12.0,
+            limit_cost: Some(10.0),
+            reset_ms: 100,
+            killed: false,
+        };
+
+        assert_eq!(budget_spend_for_display(&budget, 100), "0.00");
+    }
+}
+
 fn events(limit: usize) -> Result<()> {
     let db = Db::open()?;
     let events = db.placement_events(None, limit)?;
@@ -361,4 +460,177 @@ fn events(limit: usize) -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod explain_tests {
+    use super::{budget_scope_configured, explain_filter};
+    use thegn_core::config::Config;
+
+    #[test]
+    fn explain_filter_makes_a_relative_worktree_absolute() {
+        let t = tempfile::tempdir().unwrap();
+        let repo = t.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        #[expect(clippy::disallowed_methods)]
+        let output = thegn_core::util::git_cmd(&repo)
+            .args(["-c", "commit.gpgsign=false", "init", "-q"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let sub = repo.join("src");
+        std::fs::create_dir(&sub).unwrap();
+        let canon = repo.canonicalize().unwrap();
+        assert_eq!(
+            explain_filter(Some(".".into()), &sub),
+            Some(canon.to_string_lossy().into_owned())
+        );
+        assert_eq!(
+            explain_filter(Some("/wt/a".into()), t.path()),
+            Some("/wt/a".into())
+        );
+        assert_eq!(explain_filter(None, t.path()), None);
+    }
+
+    #[test]
+    fn budget_scope_must_name_something_that_is_charged() {
+        let cfg: Config = toml::from_str(
+            r#"
+            [zone.clientA]
+            [[placement.autoscale.managed]]
+            provider = "hetzner"
+            size = "cx32"
+            "#,
+        )
+        .unwrap();
+        assert!(budget_scope_configured(&cfg, "global"));
+        assert!(budget_scope_configured(&cfg, "zone:clientA"));
+        assert!(budget_scope_configured(&cfg, "provider:hetzner"));
+        assert!(!budget_scope_configured(&cfg, "zone:typo"));
+        assert!(!budget_scope_configured(&cfg, "provider:typo"));
+        assert!(!budget_scope_configured(&cfg, "provider:"));
+        assert!(!budget_scope_configured(&cfg, "globl"));
+    }
+}
+
+#[cfg(test)]
+mod budget_parse_tests {
+    use clap::Parser as _;
+
+    fn parse(args: &[&str]) -> Result<crate::Cli, clap::Error> {
+        let mut argv = vec!["thegn", "placement", "budget"];
+        argv.extend_from_slice(args);
+        crate::Cli::try_parse_from(argv)
+    }
+
+    fn set_limit(args: &[&str]) -> Option<f64> {
+        match parse(args).expect("budget arguments parse").command {
+            Some(crate::Command::Placement {
+                action: super::Action::Budget { set_limit, .. },
+            }) => set_limit,
+            _ => panic!("expected placement budget"),
+        }
+    }
+
+    #[test]
+    fn budget_refuses_kill_and_unkill_together() {
+        assert!(parse(&["--kill", "--unkill"]).is_err());
+        assert!(parse(&["--kill"]).is_ok());
+        assert!(parse(&["--unkill"]).is_ok());
+    }
+
+    #[test]
+    fn budget_set_limit_refuses_negative_and_non_finite_amounts() {
+        for bad in ["-5", "NaN", "inf", "-inf", "abc", "1e-400", "-1e-400"] {
+            assert!(
+                parse(&[&format!("--set-limit={bad}")]).is_err(),
+                "{bad} must not parse"
+            );
+        }
+        assert_eq!(set_limit(&["--set-limit", "0"]), Some(0.0));
+        assert_eq!(set_limit(&["--set-limit=-0"]), Some(-0.0));
+        assert_eq!(set_limit(&["--set-limit", "12.5"]), Some(12.5));
+    }
+}
+
+#[cfg(test)]
+mod budget_config_precedence_tests {
+    use super::budget;
+    use thegn_core::store::ComputeLedgerStore;
+
+    #[test]
+    fn next_budget_sync_restores_configured_global_and_zone_caps_after_cli_override() {
+        let _state = crate::testenv::IsolatedState::new();
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.placement.max_monthly_spend = 10.0;
+        cfg.zone.insert(
+            "clientA".into(),
+            thegn_core::zone::ZoneConfig {
+                budget: Some(thegn_core::zone::ZoneBudget {
+                    limit_compute_cost: Some(15.0),
+                }),
+                ..thegn_core::zone::ZoneConfig::default()
+            },
+        );
+
+        budget(&cfg, "global", Some(99.0), false, false, false).unwrap();
+        let db = thegn_core::db::Db::open().unwrap();
+        assert_eq!(
+            db.compute_budget("global").unwrap().unwrap().limit_cost,
+            Some(99.0)
+        );
+
+        budget(&cfg, "global", None, false, false, false).unwrap();
+        assert_eq!(
+            db.compute_budget("global").unwrap().unwrap().limit_cost,
+            Some(10.0)
+        );
+
+        budget(&cfg, "zone:clientA", Some(99.0), false, false, false).unwrap();
+        assert_eq!(
+            db.compute_budget("zone:clientA")
+                .unwrap()
+                .unwrap()
+                .limit_cost,
+            Some(99.0)
+        );
+        budget(&cfg, "zone:clientA", None, false, false, false).unwrap();
+        assert_eq!(
+            db.compute_budget("zone:clientA")
+                .unwrap()
+                .unwrap()
+                .limit_cost,
+            Some(15.0)
+        );
+
+        cfg.placement.max_monthly_spend = 0.0;
+        budget(&cfg, "global", Some(99.0), false, false, false).unwrap();
+        assert_eq!(
+            db.compute_budget("global").unwrap().unwrap().limit_cost,
+            Some(99.0)
+        );
+        budget(&cfg, "global", None, false, false, false).unwrap();
+        assert_eq!(
+            db.compute_budget("global").unwrap().unwrap().limit_cost,
+            None
+        );
+
+        cfg.zone.get_mut("clientA").unwrap().budget = None;
+        budget(&cfg, "zone:clientA", Some(99.0), false, false, false).unwrap();
+        assert_eq!(
+            db.compute_budget("zone:clientA")
+                .unwrap()
+                .unwrap()
+                .limit_cost,
+            Some(99.0)
+        );
+        budget(&cfg, "zone:clientA", None, false, false, false).unwrap();
+        assert_eq!(
+            db.compute_budget("zone:clientA")
+                .unwrap()
+                .unwrap()
+                .limit_cost,
+            None
+        );
+    }
 }

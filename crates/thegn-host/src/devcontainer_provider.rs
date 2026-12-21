@@ -9,11 +9,13 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use sha2::{Digest as Sha2Digest, Sha256};
 
 const CLI_NAME: &str = "devcontainer";
+const SUPPORTED_CLI_VERSION: &str = "0.70.0";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const START_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const MAX_DEVCONTAINER_CONFIG_BYTES: u64 = 1024 * 1024;
@@ -27,6 +29,148 @@ pub(crate) mod startup;
 pub(crate) struct PreparedStartup {
     command: Command,
     handle: DevcontainerHandle,
+}
+
+/// A concrete local OCI endpoint that both the devcontainer CLI and later
+/// host-side inspection/removal can address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OciEndpoint {
+    pub executable: PathBuf,
+    pub context: OciEndpointContext,
+}
+
+/// Endpoint context carried with the selected executable. This lane supports
+/// only the local daemon; remote daemon contexts remain on native OCI startup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OciEndpointContext {
+    Local,
+}
+
+impl OciEndpointContext {
+    fn apply_to_command(self, command: &mut Command, endpoint: &OciEndpoint) {
+        if self == Self::Local
+            && endpoint
+                .executable
+                .file_name()
+                .is_some_and(|name| name == std::ffi::OsStr::new("docker"))
+        {
+            // Pin Docker CLI calls to its local default context. This also
+            // overrides a pane's ambient DOCKER_HOST/DOCKER_CONTEXT values.
+            command.env("DOCKER_CONTEXT", "default");
+        }
+    }
+
+    fn env_for(self, endpoint: &OciEndpoint) -> Vec<(String, String)> {
+        if self == Self::Local
+            && endpoint
+                .executable
+                .file_name()
+                .is_some_and(|name| name == std::ffi::OsStr::new("docker"))
+        {
+            vec![("DOCKER_CONTEXT".into(), "default".into())]
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+/// Borrowed arguments for one provider startup.
+pub(crate) struct ProviderStartInput<'a> {
+    pub endpoint: &'a OciEndpoint,
+    pub workspace_folder: &'a Path,
+    pub config_path: &'a Path,
+    pub config_identity: &'a thegn_core::devcontainer_select::SelectedIdentity,
+    pub config_digest: &'a [u8; 32],
+    pub config_content: &'a [u8],
+    pub env: &'a [(String, String)],
+}
+
+fn resolve_oci_endpoint_with(
+    backend_chain: &[String],
+    mut which: impl FnMut(&str) -> Option<PathBuf>,
+) -> Option<OciEndpoint> {
+    let mut selected = None;
+    for backend in backend_chain {
+        let binary = match backend.as_str() {
+            "podman-rootless" => "podman",
+            "docker" => "docker",
+            // The native resolver tries rootful Podman before Docker. If it is
+            // available, this provider cannot preserve its sudo invocation.
+            "podman-rootful" | "rootful-podman" => {
+                if selected.is_none() && which("podman").is_some() {
+                    return None;
+                }
+                continue;
+            }
+            _ => {
+                // Native selection walks every configured backend in order.
+                // If an earlier usable backend is outside the CLI contract,
+                // do not skip it and silently choose a later OCI engine.
+                if let Some(native) = thegn_core::sandbox::Backend::parse(backend)
+                    && !native.binary().is_empty()
+                    && which(native.binary()).is_some()
+                {
+                    return None;
+                }
+                continue;
+            }
+        };
+        let Some(executable) = which(binary) else {
+            continue;
+        };
+        if selected.is_some() {
+            return None;
+        }
+        selected = Some(OciEndpoint {
+            executable,
+            context: OciEndpointContext::Local,
+        });
+    }
+    selected
+}
+
+pub(crate) fn resolve_oci_endpoint(sb: &thegn_core::config::SandboxConfig) -> Option<OciEndpoint> {
+    if !sb.oci_host.trim().is_empty() || !sb.oci_runtime.trim().is_empty() {
+        return None;
+    }
+    resolve_oci_endpoint_with(&sb.backend_chain, |binary| {
+        if binary == "docker" && !docker_context_is_default() {
+            return None;
+        }
+        let path = thegn_core::util::which_path(binary).map(PathBuf::from)?;
+        let path = path.canonicalize().ok()?;
+        if !path.is_file() {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if path.metadata().ok()?.permissions().mode() & 0o111 == 0 {
+                return None;
+            }
+        }
+        Some(path)
+    })
+}
+
+fn docker_context_is_default() -> bool {
+    if std::env::var_os("DOCKER_HOST").is_some() || std::env::var_os("DOCKER_CONTEXT").is_some() {
+        return false;
+    }
+    let config_dir = std::env::var_os("DOCKER_CONFIG")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".docker")));
+    let Some(config_path) = config_dir.map(|dir| dir.join("config.json")) else {
+        return true;
+    };
+    match std::fs::read_to_string(config_path) {
+        Ok(contents) => serde_json::from_str::<serde_json::Value>(&contents)
+            .ok()
+            .and_then(|value| value.get("currentContext")?.as_str().map(str::to_owned))
+            .is_none_or(|context| context == "default"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    }
 }
 
 /// The provider's bounded capability result, suitable for doctor and status.
@@ -150,6 +294,7 @@ pub(crate) fn can_honor_sandbox(sb: &thegn_core::config::SandboxConfig) -> bool 
 #[derive(Clone)]
 pub(crate) struct DevcontainerHandle {
     executable: PathBuf,
+    endpoint: OciEndpoint,
     workspace_folder: PathBuf,
     config_path: PathBuf,
     config_identity: thegn_core::devcontainer_select::SelectedIdentity,
@@ -169,6 +314,7 @@ impl std::fmt::Debug for DevcontainerHandle {
         f.debug_struct("DevcontainerHandle")
             .field("workspace_folder", &self.workspace_folder)
             .field("config_path", &self.config_path)
+            .field("endpoint", &self.endpoint)
             .finish_non_exhaustive()
     }
 }
@@ -177,15 +323,7 @@ impl std::fmt::Debug for DevcontainerHandle {
 /// implementation can replace the CLI without changing launch call sites.
 pub(crate) trait DevcontainerProvider: Send + Sync {
     fn probe(&self) -> ProbeReport;
-    fn prepare_start(
-        &self,
-        workspace_folder: &Path,
-        config_path: &Path,
-        config_identity: &thegn_core::devcontainer_select::SelectedIdentity,
-        config_digest: &[u8; 32],
-        config_content: &[u8],
-        env: &[(String, String)],
-    ) -> anyhow::Result<PreparedStartup>;
+    fn prepare_start(&self, input: ProviderStartInput<'_>) -> anyhow::Result<PreparedStartup>;
     fn exec_argv(&self, handle: &DevcontainerHandle, command: &str) -> anyhow::Result<Vec<String>>;
 }
 
@@ -293,15 +431,7 @@ pub(crate) fn install_failing_test_session(
             ProbeReport::unavailable("test provider")
         }
 
-        fn prepare_start(
-            &self,
-            _workspace_folder: &Path,
-            _config_path: &Path,
-            _config_identity: &thegn_core::devcontainer_select::SelectedIdentity,
-            _config_digest: &[u8; 32],
-            _config_content: &[u8],
-            _env: &[(String, String)],
-        ) -> anyhow::Result<PreparedStartup> {
+        fn prepare_start(&self, _input: ProviderStartInput<'_>) -> anyhow::Result<PreparedStartup> {
             anyhow::bail!("test provider cannot start")
         }
 
@@ -319,6 +449,10 @@ pub(crate) fn install_failing_test_session(
     let snapshot = snapshot_config(config_path, &digest, &content)?;
     let handle = DevcontainerHandle {
         executable: "fake-devcontainer".into(),
+        endpoint: OciEndpoint {
+            executable: "fake-engine".into(),
+            context: OciEndpointContext::Local,
+        },
         workspace_folder: worktree.into(),
         config_path: config_path.to_path_buf(),
         config_identity: thegn_core::devcontainer_select::capture_selected_identity(
@@ -373,6 +507,26 @@ fn status_for_selected_with_probe(
     approvals: &thegn_core::config_resolve::Approvals,
     probe: impl FnOnce() -> ProbeReport,
 ) -> DevcontainerStatus {
+    status_for_selected_with_probe_and_endpoint(
+        config,
+        selection,
+        worktree,
+        sandbox,
+        approvals,
+        resolve_oci_endpoint(sandbox).is_some(),
+        probe,
+    )
+}
+
+fn status_for_selected_with_probe_and_endpoint(
+    config: &thegn_core::devcontainer::DevContainer,
+    selection: &thegn_core::devcontainer_select::SelectionResult,
+    worktree: &Path,
+    sandbox: &thegn_core::config::SandboxConfig,
+    approvals: &thegn_core::config_resolve::Approvals,
+    endpoint_available: bool,
+    probe: impl FnOnce() -> ProbeReport,
+) -> DevcontainerStatus {
     let variant = selection
         .selected
         .as_deref()
@@ -392,11 +546,12 @@ fn status_for_selected_with_probe(
     };
     let allow_local_env =
         |key: &str| allowed.iter().any(|allowed_key| allowed_key == key) && firewall.admits(key);
+    let workspace_folder = worktree.to_string_lossy().into_owned();
     let ctx = thegn_core::devcontainer::SubstCtx {
-        local_workspace_folder: String::new(),
-        container_workspace_folder: String::new(),
+        local_workspace_folder: workspace_folder.clone(),
+        container_workspace_folder: workspace_folder,
         local_env: &local_env,
-        container_env: &|_| None,
+        container_env: &|key| config.container_env.get(key).cloned(),
     };
     let outcome = thegn_core::devcontainer_overlay::apply_gated_with_policy(
         config,
@@ -421,12 +576,23 @@ fn status_for_selected_with_probe(
         !sandbox.image.is_empty() || sandbox.build.is_some() || sandbox.compose.is_some();
     let provider_eligible = source_present
         && can_honor_sandbox(&folded)
+        && endpoint_available
+        && !matches!(
+            &config.source,
+            thegn_core::devcontainer::ImageSource::Compose(_)
+        )
         && !user_source_pinned
         && source_approved
         && outcome.substitution.blocked_local_env.is_empty()
+        && outcome.raw_cli_mount_eligibility.is_eligible()
         && inventory.refused.is_empty()
         && inventory.reserved.is_empty()
-        && inventory.unknown.is_empty();
+        && inventory.unknown.is_empty()
+        // Status does not run `read-configuration`, so it cannot see privilege
+        // requests merged from image labels or feature metadata. Until that
+        // effective config is checked, retain the native OCI path.
+        && !has_unchecked_cli_metadata(config)
+        && !outcome.warnings.iter().any(|warning| warning.starts_with("refused:"));
     // Eligibility and every pending request settle before executable discovery.
     // This is the same classifier doctor uses with its already-supplied report.
     let refusal = if !source_present {
@@ -441,10 +607,23 @@ fn status_for_selected_with_probe(
             DevcontainerState::Pending,
             "devcontainer requests await trust approval",
         ))
+    } else if !endpoint_available {
+        Some((
+            DevcontainerState::Degraded,
+            "no unambiguous supported OCI endpoint is available for the CLI provider",
+        ))
+    } else if matches!(
+        &config.source,
+        thegn_core::devcontainer::ImageSource::Compose(_)
+    ) {
+        Some((
+            DevcontainerState::Degraded,
+            "Compose projects use native OCI to keep the engine endpoint consistent",
+        ))
     } else if !provider_eligible {
         Some((
             DevcontainerState::Degraded,
-            "config contains fields the CLI provider cannot safely apply",
+            "config contains fields or merged metadata the CLI provider cannot safely apply",
         ))
     } else {
         None
@@ -466,6 +645,15 @@ fn status_for_selected_with_probe(
         },
         reason: probe.reason,
     }
+}
+
+fn has_unchecked_cli_metadata(config: &thegn_core::devcontainer::DevContainer) -> bool {
+    !config.features.is_empty()
+        || match &config.source {
+            thegn_core::devcontainer::ImageSource::Image(image) => !image.is_empty(),
+            thegn_core::devcontainer::ImageSource::Build(_)
+            | thegn_core::devcontainer::ImageSource::Compose(_) => true,
+        }
 }
 
 /// Discover and classify the repo config for read-only surfaces. Selection
@@ -534,7 +722,7 @@ struct CliProvider {
 impl CliProvider {
     fn discover() -> Self {
         Self {
-            executable: thegn_core::util::which_path(CLI_NAME).map(PathBuf::from),
+            executable: thegn_core::util::which_pathbuf(CLI_NAME),
         }
     }
 
@@ -562,22 +750,65 @@ impl DevcontainerProvider for CliProvider {
         probe_command(executable, command, PROBE_TIMEOUT)
     }
 
-    fn prepare_start(
-        &self,
-        workspace_folder: &Path,
-        config_path: &Path,
-        config_identity: &thegn_core::devcontainer_select::SelectedIdentity,
-        config_digest: &[u8; 32],
-        config_content: &[u8],
-        env: &[(String, String)],
-    ) -> anyhow::Result<PreparedStartup> {
+    fn prepare_start(&self, input: ProviderStartInput<'_>) -> anyhow::Result<PreparedStartup> {
+        let ProviderStartInput {
+            endpoint,
+            workspace_folder,
+            config_path,
+            config_identity,
+            config_digest,
+            config_content,
+            env,
+        } = input;
+        if endpoint.executable.is_file() {
+            let mut engine_probe = Command::new(&endpoint.executable);
+            engine_probe.arg("info");
+            endpoint
+                .context
+                .apply_to_command(&mut engine_probe, endpoint);
+            let engine_probe = crate::bounded_git_probe::capture_capability(
+                engine_probe,
+                PROBE_TIMEOUT,
+                16 * 1024,
+            )?;
+            anyhow::ensure!(
+                engine_probe.status.success(),
+                "selected OCI engine is unavailable; using native OCI fallback"
+            );
+        }
         let executable = self.executable()?.to_path_buf();
+        // Local config checks first, so a stale or swapped config is named as
+        // such whatever CLI is installed; the CLI pin still precedes every
+        // provider command (preflight and `up`).
         ensure_config_identity(workspace_folder, config_path, config_identity)?;
         let snapshot = snapshot_config(config_path, config_digest, config_content)?;
         let provider_config_path = snapshot.path().to_path_buf();
+        // Later provider operations pass these paths through UTF-8 argv, so
+        // reject unrepresentable paths before the `up` command can start.
+        cli_path_string(&executable)?;
+        cli_path_string(workspace_folder)?;
+        cli_path_string(&provider_config_path)?;
+        let mut version_command = Command::new(&executable);
+        version_command.arg("--version");
+        let version = probe_command(&executable, version_command, PROBE_TIMEOUT);
+        anyhow::ensure!(
+            version.ready() && version.version.as_deref() == Some(SUPPORTED_CLI_VERSION),
+            "unsupported `{CLI_NAME}` version; expected {SUPPORTED_CLI_VERSION}"
+        );
+        let allowlisted_env = env.to_vec();
+        let provider_env = provider_env(env);
+        preflight_merged_configuration(
+            &executable,
+            endpoint,
+            workspace_folder,
+            &provider_config_path,
+            &provider_env,
+        )?;
         let mut command = Command::new(&executable);
         command
-            .args(["up", "--workspace-folder"])
+            .args(["up", "--docker-path"])
+            .arg(&endpoint.executable)
+            .args(["--workspace-folder"])
             .arg(workspace_folder)
             .args(["--config"])
             .arg(&provider_config_path)
@@ -589,12 +820,11 @@ impl DevcontainerProvider for CliProvider {
         // before restoring only safe runtime plumbing and the effective
         // sandbox allowlist, so vendor parsing cannot read an arbitrary host
         // secret.
-        let allowlisted_env = env.to_vec();
-        let provider_env = provider_env(env);
         command.env_clear();
         for (key, value) in &provider_env {
             command.env(key, value);
         }
+        endpoint.context.apply_to_command(&mut command, endpoint);
         // Keep the final check adjacent to the child spawn. The earlier check
         // rejects a stale path before any provider setup; this one closes the
         // setup window immediately before the CLI reads the config.
@@ -607,12 +837,17 @@ impl DevcontainerProvider for CliProvider {
             command,
             handle: DevcontainerHandle {
                 executable,
+                endpoint: endpoint.clone(),
                 workspace_folder: workspace_folder.to_path_buf(),
                 config_path: config_path.to_path_buf(),
                 config_identity: config_identity.clone(),
                 config_digest: *config_digest,
                 config_snapshot: snapshot,
-                env: allowlisted_env,
+                env: {
+                    let mut env = allowlisted_env;
+                    env.extend(endpoint.context.env_for(endpoint));
+                    env
+                },
             },
         })
     }
@@ -625,21 +860,34 @@ impl DevcontainerProvider for CliProvider {
         )?;
         ensure_config_contained(&handle.workspace_folder, handle.config_snapshot.path())?;
         verify_config_digest(&handle.config_path, &handle.config_digest)?;
+        // argv is a Vec<String>: a lossy conversion would replace non-UTF-8
+        // bytes and point the provider at a different path, so refuse instead.
         // The CLI accepts the command after the workspace/config options. Keep
         // it as one shell command so the core's normalized command semantics
         // and init hooks remain unchanged.
         Ok(vec![
-            handle.executable.display().to_string(),
+            cli_path_string(&handle.executable)?,
             "exec".into(),
+            "--docker-path".into(),
+            handle.endpoint.executable.display().to_string(),
             "--workspace-folder".into(),
-            handle.workspace_folder.display().to_string(),
+            cli_path_string(&handle.workspace_folder)?,
             "--config".into(),
-            handle.config_snapshot.path().display().to_string(),
+            cli_path_string(handle.config_snapshot.path())?,
             "sh".into(),
             "-lc".into(),
             command.into(),
         ])
     }
+}
+
+fn cli_path_string(path: &Path) -> anyhow::Result<String> {
+    path.to_str().map(str::to_string).ok_or_else(|| {
+        anyhow::anyhow!(
+            "devcontainer path {} is not valid UTF-8; refusing provider use",
+            path.display()
+        )
+    })
 }
 
 fn ensure_config_contained(workspace_folder: &Path, config_path: &Path) -> anyhow::Result<()> {
@@ -867,7 +1115,9 @@ fn closure_digest(config_dir: &Path, config_bytes: &[u8]) -> anyhow::Result<[u8;
 }
 
 fn read_bounded(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
-    let file = std::fs::File::open(path)?;
+    // A plain open of a FIFO blocks until a writer appears. Open without
+    // blocking and refuse any nonregular file before reading.
+    let file = crate::platform::open_nofollow(path)?;
     let metadata = file.metadata()?;
     if !metadata.is_file() || metadata.len() > limit {
         return Err(std::io::Error::new(
@@ -936,12 +1186,20 @@ fn verify_config_digest(path: &Path, expected: &[u8; 32]) -> anyhow::Result<()> 
 /// The capture layer returns the actual exit status and both bounded streams.
 fn probe_command(executable: &Path, command: Command, timeout: Duration) -> ProbeReport {
     match crate::bounded_git_probe::capture_capability(command, timeout, 16 * 1024) {
-        Ok(output) if output.status.success() => ProbeReport {
-            state: ProbeState::Ready,
-            executable: Some(executable.display().to_string()),
-            version: first_line(&output.stdout).or_else(|| first_line(&output.stderr)),
-            reason: None,
-        },
+        Ok(output)
+            if output.status.success()
+                && first_line(&output.stdout)
+                    .or_else(|| first_line(&output.stderr))
+                    .as_deref()
+                    == Some(SUPPORTED_CLI_VERSION) =>
+        {
+            ProbeReport {
+                state: ProbeState::Ready,
+                executable: Some(executable.display().to_string()),
+                version: first_line(&output.stdout).or_else(|| first_line(&output.stderr)),
+                reason: None,
+            }
+        }
         Ok(output) => ProbeReport {
             state: ProbeState::Degraded,
             executable: Some(executable.display().to_string()),
@@ -960,6 +1218,74 @@ fn probe_command(executable: &Path, command: Command, timeout: Duration) -> Prob
     }
 }
 
+fn preflight_merged_configuration(
+    executable: &Path,
+    endpoint: &OciEndpoint,
+    workspace_folder: &Path,
+    config_path: &Path,
+    env: &[(std::ffi::OsString, std::ffi::OsString)],
+) -> anyhow::Result<()> {
+    let mut command = Command::new(executable);
+    command
+        .args([
+            "read-configuration",
+            "--include-merged-configuration",
+            "--docker-path",
+        ])
+        .arg(&endpoint.executable)
+        .args(["--workspace-folder"])
+        .arg(workspace_folder)
+        .args(["--config"])
+        .arg(config_path)
+        .stdin(Stdio::null());
+    command.env_clear();
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    endpoint.context.apply_to_command(&mut command, endpoint);
+    let limits = thegn_proc::Limits {
+        stdout: thegn_proc::Stream::HeadOrFail { cap: 1024 * 1024 },
+        stderr: thegn_proc::Stream::Head { cap: 16 * 1024 },
+        ..thegn_proc::Limits::silent(START_TIMEOUT)
+    };
+    let output = thegn_proc::run(&mut command, &limits, &AtomicBool::new(false));
+    anyhow::ensure!(
+        output.success(),
+        "devcontainer merged-configuration preflight failed"
+    );
+    anyhow::ensure!(
+        !output.stdout.truncated,
+        "devcontainer merged-configuration output exceeded 1 MiB"
+    );
+    let merged: serde_json::Value = serde_json::from_slice(&output.stdout.bytes).map_err(|_| {
+        anyhow::anyhow!("devcontainer merged-configuration output was invalid JSON")
+    })?;
+    let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+    let mut sockets = thegn_core::sandbox_runtime_escape::engine_socket_paths(
+        std::env::var_os("HOME").as_deref().map(Path::new),
+        runtime_dir.as_deref(),
+    );
+    let state_dir = thegn_core::util::xdg_state_home().join("thegn");
+    sockets.push(state_dir);
+    if let Some(runtime_dir) = runtime_dir {
+        sockets.push(runtime_dir.join("thegn"));
+    }
+    let requests = thegn_core::devcontainer_privilege::requests_from_merged(&merged, &sockets)
+        .map_err(|_| {
+            anyhow::anyhow!("devcontainer merged configuration was incomplete or invalid")
+        })?;
+    let requests: Vec<_> = requests
+        .into_iter()
+        .map(|(request, _origin)| request)
+        .collect();
+    anyhow::ensure!(
+        thegn_core::devcontainer_privilege::compare(&requests, &[])
+            == thegn_core::devcontainer_privilege::PrivilegeVerdict::Allowed,
+        "devcontainer merged configuration requested disallowed privileges"
+    );
+    Ok(())
+}
+
 fn first_line(bytes: &[u8]) -> Option<String> {
     String::from_utf8_lossy(bytes)
         .lines()
@@ -973,12 +1299,26 @@ fn first_line(bytes: &[u8]) -> Option<String> {
 /// pane processes, then append the effective local-env allowlist. The latter
 /// wins if a caller explicitly admits an infrastructure key with a different
 /// value.
-fn provider_env(allowlisted: &[(String, String)]) -> Vec<(String, String)> {
+fn provider_env(allowlisted: &[(String, String)]) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
     // Do not use `host_base_env` here: its optional process-wide extras are
     // intended for ordinary panes, while raw devcontainer substitution is
     // constrained specifically by this sandbox's `env_passthrough` list.
-    let mut env = thegn_core::util::filter_host_env(std::env::vars(), &[]);
-    env.extend(allowlisted.iter().cloned());
+    provider_env_from(std::env::vars_os(), allowlisted)
+}
+
+fn provider_env_from<I>(
+    host_env: I,
+    allowlisted: &[(String, String)],
+) -> Vec<(std::ffi::OsString, std::ffi::OsString)>
+where
+    I: IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+{
+    let mut env = thegn_core::util::filter_host_env_os(host_env, &[]);
+    env.extend(
+        allowlisted
+            .iter()
+            .map(|(key, value)| (key.into(), value.into())),
+    );
     env
 }
 
@@ -987,6 +1327,136 @@ mod tests {
     use super::*;
     use std::fmt::Write as _;
 
+    fn endpoint() -> OciEndpoint {
+        OciEndpoint {
+            executable: "/fake/engine".into(),
+            context: OciEndpointContext::Local,
+        }
+    }
+
+    #[test]
+    fn endpoint_resolution_carries_the_selected_engine_and_local_context() {
+        let chain = vec!["podman-rootless".into(), "docker".into()];
+        let endpoint = resolve_oci_endpoint_with(&chain, |binary| match binary {
+            "podman" => Some(PathBuf::from("/fixtures/podman")),
+            _ => None,
+        })
+        .expect("one available supported engine is unambiguous");
+        assert_eq!(endpoint.executable, PathBuf::from("/fixtures/podman"));
+        assert_eq!(endpoint.context, OciEndpointContext::Local);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_probe_requires_the_pinned_version() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let script = directory.path().join("devcontainer");
+        std::fs::write(&script, "#!/bin/sh\nprintf '0.71.0\\n'\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut command = Command::new(&script);
+        command.arg("--version");
+        let report = probe_command(&script, command, PROBE_TIMEOUT);
+        assert_eq!(report.state, ProbeState::Degraded);
+        assert_eq!(report.version.as_deref(), Some("0.71.0"));
+    }
+
+    #[test]
+    fn endpoint_resolution_rejects_ambiguous_or_unavailable_engines() {
+        let chain = vec!["podman-rootless".into(), "docker".into()];
+        assert!(
+            resolve_oci_endpoint_with(&chain, |binary| {
+                Some(PathBuf::from(format!("/fixtures/{binary}")))
+            })
+            .is_none()
+        );
+        assert!(resolve_oci_endpoint_with(&chain, |_| None).is_none());
+        let unsupported_chain = vec!["podman-rootful".into(), "docker".into()];
+        assert!(
+            resolve_oci_endpoint_with(&unsupported_chain, |binary| {
+                Some(PathBuf::from(format!("/fixtures/{binary}")))
+            })
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn endpoint_resolution_skips_absent_rootful_alias_for_docker_only_hosts() {
+        let chain = vec![
+            "podman-rootless".into(),
+            "podman-rootful".into(),
+            "docker".into(),
+            "apple".into(),
+            "bwrap".into(),
+        ];
+        let endpoint = resolve_oci_endpoint_with(&chain, |binary| {
+            (binary == "docker").then(|| PathBuf::from("/fixtures/docker"))
+        })
+        .expect("absent Podman entries do not reject an available Docker endpoint");
+        assert_eq!(endpoint.executable, PathBuf::from("/fixtures/docker"));
+    }
+
+    #[test]
+    fn endpoint_resolution_declines_an_earlier_usable_unsupported_backend() {
+        let chain = vec!["bwrap".into(), "docker".into()];
+        assert!(
+            resolve_oci_endpoint_with(&chain, |binary| match binary {
+                "bwrap" => Some(PathBuf::from("/fixtures/bwrap")),
+                "docker" => Some(PathBuf::from("/fixtures/docker")),
+                _ => None,
+            })
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn docker_context_is_bound_for_provider_commands_and_pane_exec() {
+        let endpoint = OciEndpoint {
+            executable: PathBuf::from("/fixtures/docker"),
+            context: OciEndpointContext::Local,
+        };
+        let mut command = Command::new("/fixtures/devcontainer");
+        endpoint.context.apply_to_command(&mut command, &endpoint);
+        assert!(command.get_envs().any(|(key, value)| {
+            key == std::ffi::OsStr::new("DOCKER_CONTEXT")
+                && value.is_some_and(|v| v == std::ffi::OsStr::new("default"))
+        }));
+        assert_eq!(
+            endpoint.context.env_for(&endpoint),
+            vec![("DOCKER_CONTEXT".into(), "default".into())]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unavailable_engine_is_refused_before_cli_preparation() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let engine = dir.path().join("docker");
+        std::fs::write(&engine, "#!/bin/sh\nexit 42\n").unwrap();
+        std::fs::set_permissions(&engine, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let config = dir.path().join("devcontainer.json");
+        std::fs::write(&config, "{}\n").unwrap();
+        let identity = identity(dir.path(), &config);
+        let endpoint = OciEndpoint {
+            executable: engine,
+            context: OciEndpointContext::Local,
+        };
+        let error = CliProvider::with_executable("/missing/devcontainer")
+            .prepare_start(ProviderStartInput {
+                endpoint: &endpoint,
+                workspace_folder: dir.path(),
+                config_path: &config,
+                config_identity: &identity,
+                config_digest: &[0; 32],
+                config_content: b"{}",
+                env: &[],
+            })
+            .expect_err("a stopped daemon must decline CLI startup before up");
+        assert!(error.to_string().contains("engine is unavailable"));
+    }
     fn identity(
         workspace: &Path,
         config: &Path,
@@ -1005,6 +1475,7 @@ mod tests {
         let provider = CliProvider::with_executable("/bin/devcontainer");
         let handle = DevcontainerHandle {
             executable: "/bin/devcontainer".into(),
+            endpoint: endpoint(),
             workspace_folder: dir.path().into(),
             config_path: config_path.clone(),
             config_identity: identity(dir.path(), &config_path),
@@ -1017,6 +1488,8 @@ mod tests {
             vec![
                 "/bin/devcontainer".into(),
                 "exec".into(),
+                "--docker-path".into(),
+                "/fake/engine".into(),
                 "--workspace-folder".into(),
                 dir.path().display().to_string(),
                 "--config".into(),
@@ -1040,16 +1513,49 @@ mod tests {
 
         let provider = CliProvider::with_executable("/bin/devcontainer");
         let error = provider
-            .prepare_start(
-                dir.path(),
-                &config_path,
-                &config_identity,
-                &digest,
-                content,
-                &[],
-            )
+            .prepare_start(ProviderStartInput {
+                endpoint: &endpoint(),
+                workspace_folder: dir.path(),
+                config_path: &config_path,
+                config_identity: &config_identity,
+                config_digest: &digest,
+                config_content: content,
+                env: &[],
+            })
             .expect_err("changed config must not reach the provider");
         assert!(error.to_string().contains("changed after trust approval"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn provider_refuses_non_utf8_snapshot_parent_during_preparation() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let config_dir = workspace
+            .join(".devcontainer")
+            .join(std::ffi::OsStr::from_bytes(b"variant-\xff"));
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let config_path = config_dir.join("devcontainer.json");
+        let content = b"{\"image\":\"approved\"}";
+        std::fs::write(&config_path, content).unwrap();
+        let digest = config_digest(&config_path).unwrap();
+        let config_identity = identity(&workspace, &config_path);
+
+        let error = CliProvider::with_executable("/bin/devcontainer")
+            .prepare_start(ProviderStartInput {
+                endpoint: &endpoint(),
+                workspace_folder: &workspace,
+                config_path: &config_path,
+                config_identity: &config_identity,
+                config_digest: &digest,
+                config_content: content,
+                env: &[],
+            })
+            .expect_err("non-UTF-8 snapshot path must be rejected before startup");
+        assert!(error.to_string().contains("not valid UTF-8"), "{error}");
     }
 
     #[cfg(unix)]
@@ -1067,7 +1573,15 @@ mod tests {
         std::fs::write(&config_path, content).unwrap();
 
         let error = CliProvider::with_executable("/bin/devcontainer")
-            .prepare_start(dir.path(), &config_path, &identity, &digest, content, &[])
+            .prepare_start(ProviderStartInput {
+                endpoint: &endpoint(),
+                workspace_folder: dir.path(),
+                config_path: &config_path,
+                config_identity: &identity,
+                config_digest: &digest,
+                config_content: content,
+                env: &[],
+            })
             .expect_err("same-content replacement must not reach provider preparation");
         assert!(error.to_string().contains("identity changed"));
         assert!(!std::fs::read_dir(dir.path()).unwrap().any(|entry| {
@@ -1098,7 +1612,15 @@ mod tests {
         symlink(&outside, ws.join(".devcontainer")).unwrap();
 
         let error = CliProvider::with_executable("/bin/devcontainer")
-            .prepare_start(&ws, &config_path, &config_identity, &digest, content, &[])
+            .prepare_start(ProviderStartInput {
+                endpoint: &endpoint(),
+                workspace_folder: &ws,
+                config_path: &config_path,
+                config_identity: &config_identity,
+                config_digest: &digest,
+                config_content: content,
+                env: &[],
+            })
             .expect_err("a replaced config directory must refuse provider use");
         assert!(error.to_string().contains("InvalidInput"));
         assert!(!std::fs::read_dir(&outside).unwrap().any(|entry| {
@@ -1121,17 +1643,36 @@ mod tests {
         std::fs::write(&config_path, content).unwrap();
         let digest = config_digest(&config_path).unwrap();
         let config_identity = identity(&ws, &config_path);
+        // A pinned fake CLI: preparation probes `--version` and runs the
+        // merged-configuration preflight before building the `up` command.
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.path().join("devcontainer");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then printf '0.70.0\\n'; exit 0; fi\nif [ \"$1\" = read-configuration ]; then printf '{\"configuration\":{\"image\":\"approved\"},\"mergedConfiguration\":{\"image\":\"approved\"}}'; exit 0; fi\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
 
-        let prepared = CliProvider::with_executable("/bin/devcontainer").prepare_start(
-            &ws,
-            &config_path,
-            &config_identity,
-            &digest,
-            content,
-            &[],
+        let prepared = CliProvider::with_executable(&script).prepare_start(ProviderStartInput {
+            endpoint: &endpoint(),
+            workspace_folder: &ws,
+            config_path: &config_path,
+            config_identity: &config_identity,
+            config_digest: &digest,
+            config_content: content,
+            env: &[],
+        });
+        let prepared = prepared.expect("an unchanged in-workspace config prepares");
+        let args: Vec<String> = prepared
+            .command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "--docker-path" && pair[1] == "/fake/engine")
         );
-
-        assert!(prepared.is_ok());
     }
 
     #[test]
@@ -1144,6 +1685,7 @@ mod tests {
         let snapshot = snapshot_config(&config_path, &digest, content).unwrap();
         let handle = DevcontainerHandle {
             executable: "/bin/devcontainer".into(),
+            endpoint: endpoint(),
             workspace_folder: dir.path().into(),
             config_path: config_path.clone(),
             config_identity: identity(dir.path(), &config_path),
@@ -1174,6 +1716,7 @@ mod tests {
         let snapshot = snapshot_config(&config_path, &digest, content).unwrap();
         let handle = DevcontainerHandle {
             executable: "/bin/devcontainer".into(),
+            endpoint: endpoint(),
             workspace_folder: ws.clone(),
             config_path: config_path.clone(),
             config_identity: identity(&ws, &config_path),
@@ -1206,6 +1749,7 @@ mod tests {
         let snapshot = snapshot_config(&config_path, &digest, content).unwrap();
         let handle = DevcontainerHandle {
             executable: "/bin/devcontainer".into(),
+            endpoint: endpoint(),
             workspace_folder: ws.clone(),
             config_path: config_path.clone(),
             config_identity: identity(&ws, &config_path),
@@ -1261,7 +1805,8 @@ mod tests {
         std::fs::write(
             &script,
             format!(
-                "#!/bin/sh\nprintf '{{\"image\":\"changed\"}}' > '{}'\ncat \"$5\" > '{}'\n",
+                "#!/bin/sh\nif [ \"$1\" = --version ]; then printf '0.70.0\\n'; exit 0; fi\nif [ \"$1\" = read-configuration ]; then printf '{{\"configuration\":{{\"image\":\"repo\"}},\"mergedConfiguration\":{{\"image\":\"repo\"}}}}'; exit 0; fi\nprintf '{{\"image\":\"changed\"}}' > '{}'\n\
+                 while [ $# -gt 1 ]; do [ \"$1\" = --config ] && cat \"$2\" > '{}'; shift; done\n",
                 config_path.display(),
                 report.display()
             ),
@@ -1320,11 +1865,40 @@ mod tests {
         let env = provider_env(&[("DC_ALLOWED".into(), "yes".into())]);
         assert_eq!(
             env.iter()
-                .find(|(key, _)| key == "DC_ALLOWED")
-                .map(|(_, value)| value.as_str()),
+                .find(|(key, _)| key == std::ffi::OsStr::new("DC_ALLOWED"))
+                .and_then(|(_, value)| value.to_str()),
             Some("yes")
         );
-        assert!(!env.iter().any(|(key, _)| key == "DC_NOT_ALLOWLISTED"));
+        assert!(
+            !env.iter()
+                .any(|(key, _)| key == std::ffi::OsStr::new("DC_NOT_ALLOWLISTED"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn provider_env_preserves_non_utf8_path_and_explicit_allowlist() {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+        let path = std::ffi::OsString::from_vec(b"/tmp/bin-\xff".to_vec());
+        let env = provider_env_from(
+            [
+                ("PATH".into(), path.clone()),
+                ("DC_SECRET".into(), "blocked".into()),
+            ],
+            &[("DC_ALLOWED".into(), "yes".into())],
+        );
+        assert!(env.iter().any(|(key, value)| {
+            key == std::ffi::OsStr::new("PATH")
+                && value.as_os_str().as_bytes() == path.as_os_str().as_bytes()
+        }));
+        assert!(env.iter().any(|(key, value)| {
+            key == std::ffi::OsStr::new("DC_ALLOWED") && value == std::ffi::OsStr::new("yes")
+        }));
+        assert!(
+            !env.iter()
+                .any(|(key, _)| key == std::ffi::OsStr::new("DC_SECRET"))
+        );
     }
 
     #[cfg(unix)]
@@ -1337,7 +1911,10 @@ mod tests {
         let script = dir.path().join("devcontainer");
         std::fs::write(
             &script,
-            format!("#!/bin/sh\n/usr/bin/env > '{}'\n", report.display()),
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = --version ]; then printf '0.70.0\\n'; exit 0; fi\nif [ \"$1\" = read-configuration ]; then printf '{{\"configuration\":{{\"image\":\"repo\"}},\"mergedConfiguration\":{{\"image\":\"repo\"}}}}'; exit 0; fi\n/usr/bin/env > '{}'\n",
+                report.display()
+            ),
         )
         .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -1390,7 +1967,7 @@ mod tests {
         let script = dir.path().join("devcontainer");
         std::fs::write(
             &script,
-            "#!/bin/sh\nprintf 'provider broke\\n' >&2\nexit 23\n",
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then printf '0.70.0\\n'; exit 0; fi\nif [ \"$1\" = read-configuration ]; then printf '{\"configuration\":{\"image\":\"repo\"},\"mergedConfiguration\":{\"image\":\"repo\"}}'; exit 0; fi\nprintf 'provider broke\\n' >&2\nexit 23\n",
         )
         .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -1898,6 +2475,82 @@ mod tests {
     }
 
     #[test]
+    fn skipped_bind_keeps_raw_cli_ineligible_and_native_fallback_omits_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_dir = dir.path().join(".devcontainer");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let config_path = config_dir.join("devcontainer.json");
+        std::fs::write(
+            &config_path,
+            r#"{
+                "image": "repo",
+                "mounts": [{
+                    "source": "/workspace/cache",
+                    "target": "/cache:ro",
+                    "type": "bind"
+                }]
+            }"#,
+        )
+        .unwrap();
+        let selection = thegn_core::devcontainer_select::select_and_parse(dir.path(), None);
+        let config = selection.config.as_ref().unwrap();
+        let approvals = thegn_core::config_resolve::Approvals::from_canonical(
+            thegn_core::devcontainer_overlay::gate_requests(config)
+                .into_iter()
+                .map(|request| request.canonical()),
+        );
+        let sandbox = thegn_core::config::SandboxConfig {
+            profile: thegn_core::config::SandboxProfile::Open,
+            network: thegn_core::config::Network::Nat,
+            ..Default::default()
+        };
+        let status = status_for_selected(
+            config,
+            &selection,
+            dir.path(),
+            &sandbox,
+            &approvals,
+            &ProbeReport {
+                state: ProbeState::Ready,
+                executable: Some("devcontainer".into()),
+                version: Some("1".into()),
+                reason: None,
+            },
+        );
+        assert_eq!(status.state, DevcontainerState::Degraded);
+
+        let allowed = |_: &str| false;
+        let local_env = |_: &str| None;
+        let container_env = |_: &str| None;
+        let worktree = dir.path().to_string_lossy().into_owned();
+        let ctx = thegn_core::devcontainer::SubstCtx {
+            local_workspace_folder: worktree.clone(),
+            container_workspace_folder: worktree.clone(),
+            local_env: &local_env,
+            container_env: &container_env,
+        };
+        let mut native = sandbox.clone();
+        let outcome = thegn_core::devcontainer_overlay::apply_gated_with_policy(
+            config,
+            &mut native,
+            &ctx,
+            &worktree,
+            &approvals,
+            &allowed,
+        );
+        assert!(!outcome.raw_cli_mount_eligibility.is_eligible());
+        assert_eq!(
+            outcome.raw_cli_mount_eligibility.issues,
+            vec![thegn_core::devcontainer_overlay::RawCliMountIssue {
+                index: 0,
+                disposition: thegn_core::devcontainer_overlay::RawCliMountDisposition::Skipped,
+            }]
+        );
+        // Only the sandbox's own mounts remain; the skipped bind is not added.
+        assert_eq!(native.mounts, sandbox.mounts);
+    }
+
+    #[test]
     fn status_is_hidden_for_an_explicitly_uncontained_local_environment() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(".devcontainer.json"), r#"{"image":"repo"}"#).unwrap();
@@ -1991,11 +2644,32 @@ mod tests {
                 DevcontainerState::Degraded,
             ),
             (
+                r#"{"name":"named image","image":"repo"}"#,
+                2,
+                false,
+                false,
+                DevcontainerState::Degraded,
+            ),
+            (
+                r#"{"name":"named socket","image":"repo","mounts":[{"source":"/var/run/docker.sock","target":"/run/docker.sock","type":"bind"}]}"#,
+                2,
+                false,
+                false,
+                DevcontainerState::Degraded,
+            ),
+            (
+                r#"{"dockerComposeFile":"compose.yml","service":"app"}"#,
+                2,
+                false,
+                false,
+                DevcontainerState::Degraded,
+            ),
+            (
                 r#"{"image":"repo"}"#,
                 2,
                 false,
                 false,
-                DevcontainerState::Ready,
+                DevcontainerState::Degraded,
             ),
         ] {
             std::fs::write(&path, body).unwrap();
@@ -2032,12 +2706,13 @@ mod tests {
                 version: Some("1".into()),
                 reason: None,
             };
-            let actual = status_for_selected_with_probe(
+            let actual = status_for_selected_with_probe_and_endpoint(
                 config,
                 &selection,
                 dir.path(),
                 &sandbox,
                 &approvals,
+                true,
                 || {
                     calls.set(calls.get() + 1);
                     report.clone()
@@ -2051,13 +2726,14 @@ mod tests {
             );
             assert_eq!(
                 actual,
-                status_for_selected(
+                status_for_selected_with_probe_and_endpoint(
                     config,
                     &selection,
                     dir.path(),
                     &sandbox,
                     &approvals,
-                    &report
+                    true,
+                    || report.clone(),
                 )
             );
         }
@@ -2109,5 +2785,76 @@ mod tests {
         );
         environment.sandbox.enabled = false;
         assert!(status(&environment).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn closure_digest_refuses_a_fifo_reference_without_blocking() {
+        // Opening a FIFO for reading blocks until a writer appears; the digest
+        // must reject the special file instead of hanging the caller.
+        let dir = tempfile::tempdir().unwrap();
+        let config_dir = dir.path().join(".devcontainer");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let config_path = config_dir.join("devcontainer.json");
+        std::fs::write(&config_path, r#"{ "build": { "dockerfile": "pipe" } }"#).unwrap();
+        let fifo = config_dir.join("pipe");
+        crate::platform::test_fifo(&fifo).unwrap();
+
+        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        let path = config_path.clone();
+        let worker = std::thread::spawn(move || {
+            send.send(config_digest(&path).map_err(|error| error.to_string()))
+                .unwrap();
+        });
+        let result = receive.recv_timeout(Duration::from_secs(1));
+        let rescue = if result.is_err() {
+            use std::os::unix::fs::OpenOptionsExt;
+            Some(
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&fifo)
+                    .unwrap(),
+            )
+        } else {
+            None
+        };
+        worker.join().unwrap();
+        drop(rescue);
+        let result = result.expect("config_digest blocked on a FIFO reference");
+        let error = result.expect_err("a FIFO reference must be refused");
+        assert!(error.contains("pipe"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exec_argv_refuses_non_utf8_paths_instead_of_mangling_them() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join(std::ffi::OsStr::from_bytes(b"ws-\xff"));
+        std::fs::create_dir_all(&ws).unwrap();
+        let config_path = ws.join(".devcontainer.json");
+        let content = b"{\"image\":\"approved\"}";
+        std::fs::write(&config_path, content).unwrap();
+        let digest = config_digest(&config_path).unwrap();
+        let snapshot = snapshot_config(&config_path, &digest, content).unwrap();
+        let handle = DevcontainerHandle {
+            executable: "/bin/devcontainer".into(),
+            endpoint: endpoint(),
+            workspace_folder: ws.clone(),
+            config_path: config_path.clone(),
+            config_identity: identity(&ws, &config_path),
+            config_digest: digest,
+            config_snapshot: snapshot,
+            env: Vec::new(),
+        };
+        let result =
+            CliProvider::with_executable("/bin/devcontainer").exec_argv(&handle, "printf ok");
+        // A lossy `display()` would replace the 0xFF byte with U+FFFD and
+        // point the provider at a different workspace.
+        let error = result.expect_err("a non-UTF-8 workspace must not be mangled into argv");
+        assert!(error.to_string().contains("UTF-8"), "{error}");
     }
 }

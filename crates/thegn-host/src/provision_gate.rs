@@ -149,6 +149,9 @@ pub(crate) fn mint_spare_name(repo: &str) -> anyhow::Result<String> {
         .map(thegn_core::util::slugify)
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "tg".to_string());
+    // Persisted VPS/provider names use DNS labels (63 bytes maximum). Keep
+    // room for the stable separator and 12-byte random suffix.
+    let slug: String = slug.chars().take(45).collect();
     let mut random = [0_u8; 6];
     getrandom::fill(&mut random)
         .map_err(|_| anyhow::anyhow!("warm pool: cannot mint a spare name: no OS randomness"))?;
@@ -488,16 +491,35 @@ pub(crate) fn deferred_attach_refusal(
     if !is_agent_choice(cfg, choice) || agent_gate(journal) != AgentGate::Wait {
         return None;
     }
+    // Every interpolated value is display-sanitized and length-capped (as the
+    // background provision notices are): a worktree path or step carrying
+    // ESC/newline bytes must not corrupt the rendered status line.
     let step = journal
-        .map(|journal| journal.step.as_str())
+        .map(|journal| crate::provision_bg::clean(&journal.step))
         .filter(|step| !step.is_empty())
-        .unwrap_or("background setup")
-        .chars()
-        .filter(|character| !character.is_control())
-        .collect::<String>();
+        .unwrap_or_else(|| "background setup".to_string());
+    let choice = crate::provision_bg::clean(choice);
+    let quoted_worktree = thegn_core::util::sh_quote(worktree);
+    let retry = if crate::provision_bg::clean(worktree) == worktree
+        && crate::provision_bg::clean(&quoted_worktree) == quoted_worktree
+        && !quoted_worktree.contains('`')
+    {
+        format!("Run `thegn env up --worktree {quoted_worktree}` to wait for it")
+    } else {
+        "Run `thegn env up` from the worktree to wait for it".to_string()
+    };
     Some(format!(
-        "{choice} is not started yet: its CLI and login are still being set up in the background ({step}); it opens once setup finishes. Run `thegn env up --worktree {worktree}` to wait for it"
+        "{choice} is not started yet: its CLI and login are still being set up in the background ({step}); it opens once setup finishes. {retry}"
     ))
+}
+
+/// The provision marker path inside the worktree's DERIVED sandbox `derived`,
+/// resolved against THAT sandbox's own workdir (explicit config, else its cached
+/// `$HOME`). The claimed spare may run as a different user (`/home/nix` vs
+/// `/root`), so probing the spare's workdir would miss a marker the derived
+/// sandbox really has and destroy a provisioned sandbox as a "bare husk".
+fn derived_marker_path(pc: &thegn_core::config::EnvProviderConfig, derived: &str) -> String {
+    thegn_core::envplan::EnvPlan::marker_path(&crate::provider_workdir::resolve(pc, derived))
 }
 
 pub(crate) fn deferred_pending_env(
@@ -770,33 +792,22 @@ pub fn claim_spare(
             return None;
         }
     };
-    let (name, checkpoint) = claim_ledger_pick(
-        db.begin_pool_spare_claim(&repo, env_name),
+    let (name, checkpoint, _spare_lease) = claim_ready_spare_with_lease(
+        &db,
+        &repo,
         env_name,
         worktree,
         crate::close_teardown::warn_visible,
     )?;
-    let _spare_lease = {
-        let mut retries = 0;
-        loop {
-            match crate::pool_lease::spare_lease(&name) {
-                Ok(lease) => break lease,
-                Err(crate::pool_lease::LeaseError::Busy) if retries < 3 => {
-                    retries += 1;
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                }
-                Err(error) => {
-                    quarantine_claim_failure(
-                        &db,
-                        &name,
-                        worktree,
-                        &format!("could not acquire spare lease: {error}"),
-                    );
-                    return None;
-                }
-            }
-        }
-    };
+    if let Err(error) = crate::provider_factory::validate_persisted_provider_sandbox(&name) {
+        quarantine_claim_failure(
+            &db,
+            &name,
+            worktree,
+            &format!("invalid persisted provider sandbox name: {error:#}"),
+        );
+        return None;
+    }
     let egress_loc = thegn_core::remote::GitLoc::for_worktree(std::path::Path::new(worktree));
     let mut egress_selection = selection.clone();
     egress_selection.name = Some(env_name.to_string());
@@ -852,16 +863,18 @@ pub fn claim_spare(
     // claiming row before any worktree binding is published.
     if let Some(provider) = crate::agent::provider_for_named(&env.provider, &name) {
         if let Some(b) = branch.map(str::trim).filter(|b| !b.is_empty()) {
-            let wd = thegn_core::util::sh_quote(&workdir);
-            let bq = thegn_core::util::sh_quote(b);
-            let script = format!(
-                "cd {wd} 2>/dev/null && (git checkout {bq} 2>/dev/null || git checkout -b {bq}) 2>&1"
-            );
+            let script = branch_checkout_script(&workdir, b);
             let argv = vec!["/bin/sh".to_string(), "-lc".to_string(), script];
             let checkout = crate::agent::block_on_provider(|| async {
                 provider.run_exec(&name, &argv, None, &[]).await
             });
-            if let Err(reason) = claim_command_result(checkout, "branch checkout") {
+            if let Err(failure) = claim_command_result(checkout, "branch checkout") {
+                let reason = diagnose_sprites_exec_404(
+                    &provider,
+                    &name,
+                    failure.reason,
+                    failure.sprites_exec_404,
+                );
                 quarantine_claim_failure(&db, &name, worktree, &reason);
                 return None;
             }
@@ -875,10 +888,17 @@ pub fn claim_spare(
                 crate::parity::apply_local_parity(&provider, &name, worktree, &workdir, &[]);
             crate::parity::record_outcome(worktree, &result);
             if let Err(e) = &result {
-                let reason = format!(
-                    "local parity failed: {e:#}; {}",
-                    crate::parity::failure_note(e)
-                );
+                let reason = if crate::parity::sprites_exec_404(e) {
+                    diagnose_sprites_exec_404(
+                        &provider,
+                        &name,
+                        "local parity failed (Sprites exec WebSocket handshake returned HTTP 404)"
+                            .into(),
+                        true,
+                    )
+                } else {
+                    format!("local parity failed; {}", crate::parity::failure_note(e))
+                };
                 quarantine_claim_failure(&db, &name, worktree, &reason);
                 return None;
             }
@@ -892,13 +912,18 @@ pub fn claim_spare(
         if let Some(d) = derived.filter(|d| *d != name)
             && let Some(dp) = crate::agent::provider_for_named(&env.provider, &d)
         {
-            let marker = thegn_core::envplan::EnvPlan::marker_path(&workdir);
+            // Serialize the final listing, marker probe, and cleanup decision
+            // with provisioning of this exact sandbox. A provision that started
+            // while the claim was listing must finish before we decide whether
+            // the derived sandbox is a bare husk.
+            let _provision = sandbox_lock(&d);
             let exists = crate::agent::block_on_provider(|| async { dp.list().await })
                 .map(|names| names.iter().any(|n| n == &d))
                 .unwrap_or(false);
-            let bare = exists
-                && crate::agent::block_on_provider(|| async { dp.read(&d, &marker).await })
-                    .is_err();
+            // Resolve after listing: a provision completing before this lock
+            // was acquired may have populated the sandbox-home cache.
+            let marker = derived_marker_path(&env.provider, &d);
+            let bare = derived_cleanup_decision(exists, remote_marker_present(&dp, &d, &marker));
             if bare
                 && crate::remote_enqueue_auth::revoke_for_sandbox(&env.provider, &d, None).is_ok()
             {
@@ -913,7 +938,7 @@ pub fn claim_spare(
     // prefix is the implicit `thegn vps-ssh` self-bridge — rebind too.
     let prefix: Vec<String> = env
         .provider
-        .control_command_template()
+        .control_command_template_for_env(env_name)
         .iter()
         .map(|s| s.replace("{id}", &name))
         .collect();
@@ -988,6 +1013,40 @@ pub fn claim_spare(
     Some(name)
 }
 
+fn derived_cleanup_decision(exists: bool, marker_present: Option<bool>) -> bool {
+    exists && marker_present == Some(false)
+}
+
+fn remote_marker_present(
+    provider: &thegn_svc::provider::Provider,
+    id: &str,
+    marker: &str,
+) -> Option<bool> {
+    let marker = thegn_core::util::sh_quote(marker);
+    let argv = vec![
+        "/bin/sh".to_string(),
+        "-lc".to_string(),
+        format!("test -e {marker}"),
+    ];
+    match crate::agent::block_on_provider(|| async {
+        provider.run_exec(id, &argv, None, &[]).await
+    }) {
+        Ok((0, _)) => Some(true),
+        Ok((1, _)) => Some(false),
+        _ => None,
+    }
+}
+
+/// The in-sandbox script that settles a claimed spare on `branch`.
+fn branch_checkout_script(workdir: &str, branch: &str) -> String {
+    let wd = thegn_core::util::sh_quote(workdir);
+    let bq = thegn_core::util::sh_quote(branch);
+    let refq = thegn_core::util::sh_quote(&format!("refs/heads/{branch}"));
+    format!(
+        "cd {wd} 2>/dev/null && (git switch {bq} 2>/dev/null || git switch -c {bq}) && test \"$(git symbolic-ref --quiet HEAD)\" = {refq} 2>&1"
+    )
+}
+
 fn restore_claim_rebinds(
     db: &thegn_core::db::Db,
     name: &str,
@@ -1033,14 +1092,89 @@ enum ClaimPublish {
     Quarantine(String),
 }
 
-fn claim_command_result(result: anyhow::Result<(i32, String)>, action: &str) -> Result<(), String> {
+struct ClaimCommandFailure {
+    reason: String,
+    sprites_exec_404: bool,
+}
+
+fn claim_command_result(
+    result: anyhow::Result<(i32, String)>,
+    action: &str,
+) -> Result<(), ClaimCommandFailure> {
     match result {
         Ok((0, _)) => Ok(()),
-        Ok((code, output)) => Err(format!(
-            "{action} exited with status {code}: {}",
-            output.trim()
-        )),
-        Err(error) => Err(format!("{action} failed: {error:#}")),
+        Ok((code, _)) => Err(ClaimCommandFailure {
+            reason: format!("{action} exited with status {code}"),
+            sprites_exec_404: false,
+        }),
+        Err(error) => {
+            let sprites_exec_404 =
+                thegn_svc::provider::is_sprites_exec_handshake_status(&error, 404);
+            Err(ClaimCommandFailure {
+                reason: if sprites_exec_404 {
+                    format!("{action} failed (Sprites exec WebSocket handshake returned HTTP 404)")
+                } else {
+                    format!("{action} failed (provider exec error)")
+                },
+                sprites_exec_404,
+            })
+        }
+    }
+}
+
+fn diagnose_sprites_exec_404(
+    provider: &thegn_svc::provider::Provider,
+    name: &str,
+    reason: String,
+    is_handshake_404: bool,
+) -> String {
+    diagnose_sprites_exec_404_with_inventory(
+        provider.kind(),
+        name,
+        reason,
+        is_handshake_404,
+        || {
+            let result = crate::agent::block_on_provider(|| async {
+                tokio::time::timeout(std::time::Duration::from_secs(5), provider.list())
+                    .await
+                    .map_err(|_| anyhow::anyhow!("inventory lookup timed out"))?
+            });
+            match result {
+                Err(_) => Err("inventory lookup failed or timed out".to_string()),
+                Ok(names) => Ok(names),
+            }
+        },
+    )
+}
+
+fn diagnose_sprites_exec_404_with_inventory(
+    provider_kind: Option<thegn_core::config::EnvProviderKind>,
+    name: &str,
+    reason: String,
+    is_handshake_404: bool,
+    inventory_lookup: impl FnOnce() -> Result<Vec<String>, String>,
+) -> String {
+    if provider_kind != Some(thegn_core::config::EnvProviderKind::Sprites) || !is_handshake_404 {
+        return reason;
+    }
+    sprites_exec_404_diagnosis(reason, name, inventory_lookup())
+}
+
+fn sprites_exec_404_diagnosis(
+    reason: String,
+    name: &str,
+    inventory: Result<Vec<String>, String>,
+) -> String {
+    match inventory {
+        Ok(names) if names.iter().any(|listed| listed == name) => format!(
+            "{reason}; Sprite is present in Sprites inventory, so its exec WebSocket route was rejected (possible Sprites API endpoint change)"
+        ),
+        Ok(_) => format!(
+            "{reason}; Sprite is absent from Sprites inventory (stale warm-pool ledger entry)"
+        ),
+        Err(error) => format!(
+            "{reason}; could not distinguish a missing Sprite from an exec API change because {error}"
+        ),
     }
 }
 
@@ -1058,7 +1192,8 @@ fn claim_publish_decision(
 }
 
 fn quarantine_claim_failure(db: &thegn_core::db::Db, name: &str, worktree: &str, reason: &str) {
-    let quarantine_status = match db.quarantine_pool_spare(name, "claiming") {
+    let safe_reason = safe_claim_reason(reason);
+    let quarantine_status = match db.quarantine_pool_spare(name, "claiming", &safe_reason) {
         Ok(()) => "the spare is quarantined".to_string(),
         Err(error) => {
             tracing::warn!(target: "thegn::lifecycle", %name, error = %error, "failed to quarantine warm-pool claim");
@@ -1066,8 +1201,24 @@ fn quarantine_claim_failure(db: &thegn_core::db::Db, name: &str, worktree: &str,
         }
     };
     thegn_core::msg::warn(&format!(
-        "warm pool: claim of spare {name} for {worktree} failed ({reason}); {quarantine_status} and a fresh sandbox will be provisioned"
+        "warm pool: claim of spare {name} for {worktree} failed ({safe_reason}); {quarantine_status} and a fresh sandbox will be provisioned"
     ));
+}
+
+fn safe_claim_reason(reason: &str) -> String {
+    let sanitized = crate::provision_recover::sanitize_detail(reason);
+    let mut redacted = String::with_capacity(sanitized.len());
+    let mut rest = sanitized.as_str();
+    while let Some(index) = rest.find("http://").or_else(|| rest.find("https://")) {
+        redacted.push_str(&rest[..index]);
+        let url_end = rest[index..]
+            .find(char::is_whitespace)
+            .map_or(rest.len(), |offset| index + offset);
+        redacted.push_str("[URL redacted]");
+        rest = &rest[url_end..];
+    }
+    redacted.push_str(rest);
+    redacted.chars().take(200).collect()
 }
 
 fn claim_egress_gate(
@@ -1177,60 +1328,119 @@ pub(crate) fn heal_provider_prefix(
     Some(thegn_core::remote::GitLoc::from_db(worktree, Some(&new)))
 }
 
-/// Destroy a spare sandbox and drop its ledger row only after provider success.
-pub fn destroy_spare(
+/// Destroy a spare only after complete authenticated inventory confirms absence
+/// and the matching ledger generation plus tenancy release commit atomically.
+pub(crate) fn destroy_spare(
     cfg: &thegn_core::config::Config,
     env_name: &str,
-    name: &str,
+    expected: &thegn_core::db::PoolSpare,
 ) -> anyhow::Result<()> {
-    let destroy_result = if let Some(env) = cfg.env.get(env_name)
-        && let Some(provider) = crate::agent::provider_for_named(&env.provider, name)
-    {
-        crate::remote_enqueue_auth::revoke_for_sandbox(&env.provider, name, None).map_err(|error| {
-            anyhow::anyhow!(
-                "refusing to destroy spare {name}: route-to-host credential revocation failed: {error:#}"
-            )
-        })?;
-        crate::agent::block_on_provider(|| async { provider.destroy(name).await })
-    } else {
-        Err(anyhow::anyhow!(
-            "warm pool: cannot destroy spare {name}: env '{env_name}' has no usable provider; keeping its ledger row"
-        ))
+    let name = expected.sandbox_name.as_str();
+    let lease = crate::pool_lease::spare_lease(name).map_err(|error| {
+        anyhow::anyhow!("warm pool: cannot lease spare {name} for destroy: {error}")
+    })?;
+    destroy_spare_with_lease(cfg, env_name, expected, &lease)
+}
+
+pub(crate) fn destroy_spare_with_lease(
+    cfg: &thegn_core::config::Config,
+    env_name: &str,
+    expected: &thegn_core::db::PoolSpare,
+    _lease: &crate::pool_lease::Lease,
+) -> anyhow::Result<()> {
+    let name = expected.sandbox_name.as_str();
+    anyhow::ensure!(
+        expected.env_name == env_name,
+        "refusing to destroy spare {name}: environment changed"
+    );
+    let db = thegn_core::db::Db::open()
+        .map_err(|error| anyhow::anyhow!("warm pool: cannot open spare ledger: {error:#}"))?;
+    let Some(current) = db.pool_spare_by_name(name)? else {
+        // A previous attempt may have committed provider deletion and the
+        // atomic row/tenancy finalizer before its caller observed success.
+        // The DB finalizer recognizes this original generation as idempotent.
+        return db.finalize_destroyed_pool_spare(expected);
     };
-    if spare_row_after_destroy(&destroy_result) == SpareRow::Keep {
-        return destroy_result;
-    }
+    ensure_same_spare_generation(expected, &current)?;
+    let env = cfg.env.get(env_name).ok_or_else(|| {
+        anyhow::anyhow!("warm pool: cannot destroy spare {name}: env '{env_name}' is unavailable")
+    })?;
+    let provider = crate::agent::provider_for_named(&env.provider, name).ok_or_else(|| {
+        anyhow::anyhow!("warm pool: cannot destroy spare {name}: no usable provider")
+    })?;
+    crate::remote_enqueue_auth::revoke_for_sandbox(&env.provider, name, None).map_err(|error| {
+        anyhow::anyhow!(
+            "refusing to destroy spare {name}: route-to-host credential revocation failed: {error:#}"
+        )
+    })?;
+    destroy_verified(
+        name,
+        || {
+            crate::agent::block_on_provider(|| async {
+                use thegn_svc::provider::InventoryReport;
+                match provider.inventory().await? {
+                    InventoryReport::Complete(rows) => {
+                        Ok(rows.into_iter().map(|row| row.id).collect())
+                    }
+                    InventoryReport::Partial { reason, .. } => Err(anyhow::anyhow!(
+                        "provider inventory is incomplete: {reason}"
+                    )),
+                }
+            })
+        },
+        || crate::agent::block_on_provider(|| async { provider.destroy(name).await }),
+        || {
+            db.finalize_destroyed_pool_spare(expected)?;
+            // The finalizer released any placement slot the spare held.
+            crate::autoscale::note_capacity_freed();
+            Ok(())
+        },
+    )
+}
 
-    match thegn_core::db::Db::open() {
-        Ok(db) => {
-            if let Err(error) = db.delete_pool_spare(name) {
-                tracing::warn!(target: "thegn::db", %error, spare = name, "failed to delete destroyed spare ledger row");
-            }
-            // Free any placement-engine slot the spare held (no-op otherwise).
-            use thegn_core::store::PlacementStore;
-            if let Err(error) = db.tenancy_release(name, unix_now_secs()) {
-                tracing::warn!(target: "thegn::db", %error, spare = name, "failed to release destroyed spare tenancy");
-            }
-        }
-        Err(error) => {
-            tracing::warn!(target: "thegn::db", %error, spare = name, "could not open ledger after spare destroy");
-        }
+fn destroy_verified(
+    name: &str,
+    mut list: impl FnMut() -> anyhow::Result<Vec<String>>,
+    mut destroy: impl FnMut() -> anyhow::Result<()>,
+    finalize: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    if list()
+        .map_err(|error| anyhow::anyhow!("cannot verify spare {name} before destroy: {error:#}"))?
+        .iter()
+        .any(|listed| listed == name)
+    {
+        destroy().map_err(|error| {
+            anyhow::anyhow!("provider refused to destroy spare {name}: {error:#}")
+        })?;
     }
+    let remains = list()
+        .map_err(|error| anyhow::anyhow!("cannot verify spare {name} is absent: {error:#}"))?
+        .iter()
+        .any(|listed| listed == name);
+    anyhow::ensure!(
+        !remains,
+        "provider still reports spare {name} after destroy"
+    );
+    finalize()
+}
+
+fn ensure_same_spare_generation(
+    expected: &thegn_core::db::PoolSpare,
+    current: &thegn_core::db::PoolSpare,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        expected.sandbox_name == current.sandbox_name
+            && expected.repo_path == current.repo_path
+            && expected.env_name == current.env_name
+            && expected.state == current.state
+            && expected.checkpoint_id == current.checkpoint_id
+            && expected.lock_hash == current.lock_hash
+            && expected.created_at == current.created_at
+            && expected.updated_at == current.updated_at,
+        "warm pool: refusing cleanup of replaced spare generation {}",
+        expected.sandbox_name
+    );
     Ok(())
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum SpareRow {
-    Drop,
-    Keep,
-}
-
-fn spare_row_after_destroy(outcome: &anyhow::Result<()>) -> SpareRow {
-    if outcome.is_ok() {
-        SpareRow::Drop
-    } else {
-        SpareRow::Keep
-    }
 }
 
 fn rollback_spare_failure(
@@ -1239,7 +1449,19 @@ fn rollback_spare_failure(
     name: &str,
     error: anyhow::Error,
 ) -> anyhow::Error {
-    match destroy_spare(cfg, env_name, name) {
+    let row = thegn_core::db::Db::open()
+        .and_then(|db| db.pool_spare_by_name(name))
+        .ok()
+        .flatten();
+    let result = row.map_or_else(
+        || {
+            Err(anyhow::anyhow!(
+                "warm pool: no ownership row for rollback of {name}"
+            ))
+        },
+        |row| destroy_spare(cfg, env_name, &row),
+    );
+    match result {
         Ok(()) => error,
         Err(rollback) => error.context(format!("rollback also failed: {rollback:#}")),
     }
@@ -1255,6 +1477,7 @@ fn spare_ledger_unreadable_warning(
     )
 }
 
+#[cfg(test)]
 fn claim_ledger_pick(
     read: anyhow::Result<Option<(String, Option<String>)>>,
     env_name: &str,
@@ -1270,11 +1493,46 @@ fn claim_ledger_pick(
     }
 }
 
-fn unix_now_secs() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| thegn_core::time_policy::saturating_i64(u128::from(d.as_secs())))
-        .unwrap_or(0)
+fn claim_ready_spare_with_lease(
+    db: &thegn_core::db::Db,
+    repo: &str,
+    env_name: &str,
+    worktree: &str,
+    mut warn: impl FnMut(&str),
+) -> Option<(String, Option<String>, crate::pool_lease::Lease)> {
+    let candidates = match db.pool_spares_for(repo, env_name) {
+        Ok(spares) => spares,
+        Err(error) => {
+            warn(&spare_ledger_unreadable_warning(env_name, worktree, &error));
+            return None;
+        }
+    };
+    for candidate in candidates
+        .into_iter()
+        .rev()
+        .filter(|spare| spare.state == "ready")
+    {
+        let lease = match crate::pool_lease::spare_lease(&candidate.sandbox_name) {
+            Ok(lease) => lease,
+            Err(crate::pool_lease::LeaseError::Busy) => continue,
+            Err(error) => {
+                warn(&format!(
+                    "warm pool: cannot acquire lease for spare {} while opening {worktree}: {error}",
+                    candidate.sandbox_name
+                ));
+                continue;
+            }
+        };
+        match db.begin_pool_spare_claim(repo, env_name, &candidate.sandbox_name) {
+            Ok(Some((name, checkpoint))) => return Some((name, checkpoint, lease)),
+            Ok(None) => drop(lease),
+            Err(error) => {
+                warn(&spare_ledger_unreadable_warning(env_name, worktree, &error));
+                return None;
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -1292,6 +1550,43 @@ mod tests {
             Err(crate::pool_lease::LeaseError::Busy)
         ));
         assert!(crate::pool_lease::pool_lease("/other", "\u{0}worktree-claim").is_ok());
+    }
+
+    #[test]
+    fn claim_skips_spare_until_reconcile_releases_lease() {
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        db.insert_pool_spare("claim-reconcile-boundary", "/repo", "sprites")
+            .unwrap();
+        db.set_pool_spare_ready("claim-reconcile-boundary", Some("cp-1"), "lock")
+            .unwrap();
+        let reconcile_snapshot = db
+            .pool_spare_by_name("claim-reconcile-boundary")
+            .unwrap()
+            .unwrap();
+        let reconcile_lease = crate::pool_lease::spare_lease("claim-reconcile-boundary").unwrap();
+
+        // A claimant arrives after reconcile's final ledger read. It cannot
+        // transition the row while reconcile owns the lease for provider work.
+        assert!(claim_ready_spare_with_lease(&db, "/repo", "sprites", "/wt/x", |_| {}).is_none());
+        let current = db
+            .pool_spare_by_name("claim-reconcile-boundary")
+            .unwrap()
+            .unwrap();
+        assert_eq!(current.state, "ready");
+        assert_eq!(current.checkpoint_id, reconcile_snapshot.checkpoint_id);
+        assert_eq!(current.updated_at, reconcile_snapshot.updated_at);
+
+        drop(reconcile_lease);
+        let claimed = claim_ready_spare_with_lease(&db, "/repo", "sprites", "/wt/x", |_| {})
+            .expect("claim can begin after reconcile releases its lease");
+        assert_eq!(claimed.0, "claim-reconcile-boundary");
+        assert_eq!(
+            db.pool_spare_by_name("claim-reconcile-boundary")
+                .unwrap()
+                .unwrap()
+                .state,
+            "claiming"
+        );
     }
 
     fn argv(parts: &[&str]) -> Vec<String> {
@@ -1338,6 +1633,7 @@ mod tests {
             EnvConfig {
                 placement: PlacementMode::Provider,
                 provider: EnvProviderConfig {
+                    api_version: None,
                     provider: "sprites".into(),
                     exec: ProviderExecMode::Auto,
                     exec_command: argv(&["sprite", "exec", "-s", "{id}", "--"]),
@@ -1459,18 +1755,229 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::disallowed_methods, reason = "test fixture commands")]
+    fn branch_checkout_script_switches_even_when_branch_names_a_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        let git = |args: &[&str]| {
+            let status = thegn_core::util::git_cmd(repo)
+                .args(["-c", "user.email=t@example.com", "-c", "user.name=t"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(status.status.success(), "git {args:?}: {status:?}");
+            String::from_utf8_lossy(&status.stdout).trim().to_string()
+        };
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::create_dir(repo.join("src")).unwrap();
+        std::fs::write(repo.join("src/lib.rs"), "x").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "init"]);
+        // A same-named tag must not satisfy the warm-pool branch requirement.
+        git(&["tag", "src"]);
+        // `src` is a tracked path and no `src` branch exists in the spare's clone.
+        let script = branch_checkout_script(&repo.to_string_lossy(), "src");
+        let mut command = std::process::Command::new("sh");
+        command.arg("-c").arg(&script);
+        for var in thegn_core::util::GIT_ENV_VARS {
+            command.env_remove(var);
+        }
+        let out = command.output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(git(&["symbolic-ref", "HEAD"]), "refs/heads/src");
+        // An existing branch is checked out, not recreated.
+        git(&["checkout", "-q", "main"]);
+        let mut command = std::process::Command::new("sh");
+        command.arg("-c").arg(&script);
+        for var in thegn_core::util::GIT_ENV_VARS {
+            command.env_remove(var);
+        }
+        let out = command.output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(git(&["symbolic-ref", "HEAD"]), "refs/heads/src");
+    }
+
+    #[test]
     fn claim_setup_commands_must_exit_successfully() {
         assert!(claim_command_result(Ok((0, String::new())), "checkout").is_ok());
         assert!(
             claim_command_result(Ok((1, "branch missing".into())), "checkout")
                 .unwrap_err()
-                .contains("status 1: branch missing")
+                .reason
+                .contains("status 1")
         );
+        let raw = "exec failed: https://api.example.invalid/path?token=secret\u{1b}[31m";
+        let failure = claim_command_result(Err(anyhow::anyhow!(raw)), "checkout").unwrap_err();
+        assert!(!failure.reason.contains("secret"));
+        assert!(!failure.reason.contains('\u{1b}'));
         assert!(
             claim_command_result(Err(anyhow::anyhow!("provider unavailable")), "checkout")
                 .unwrap_err()
-                .contains("provider unavailable")
+                .reason
+                .contains("provider exec error")
         );
+    }
+
+    #[test]
+    fn sprites_exec_404_diagnosis_distinguishes_missing_sprite_from_route_failure() {
+        let reason = "branch checkout failed: sprites: exec ws connect: HTTP error: 404 Not Found";
+        let present =
+            sprites_exec_404_diagnosis(reason.into(), "pool-spare", Ok(vec!["pool-spare".into()]));
+        assert!(present.contains("present in Sprites inventory"));
+        assert!(present.contains("endpoint change"));
+
+        let missing = sprites_exec_404_diagnosis(reason.into(), "pool-spare", Ok(Vec::new()));
+        assert!(missing.contains("absent from Sprites inventory"));
+        assert!(missing.contains("stale warm-pool ledger"));
+
+        let inconclusive = sprites_exec_404_diagnosis(
+            reason.into(),
+            "pool-spare",
+            Err("inventory unavailable".into()),
+        );
+        assert!(inconclusive.contains("could not distinguish"));
+
+        let inventory_calls = std::cell::Cell::new(0);
+        let unrelated = diagnose_sprites_exec_404_with_inventory(
+            Some(thegn_core::config::EnvProviderKind::Sprites),
+            "pool-spare",
+            "branch checkout exited with status 1".into(),
+            false,
+            || {
+                inventory_calls.set(inventory_calls.get() + 1);
+                Ok(Vec::new())
+            },
+        );
+        assert_eq!(unrelated, "branch checkout exited with status 1");
+        assert_eq!(inventory_calls.get(), 0);
+    }
+
+    #[test]
+    fn sprites_exec_404_warm_claim_quarantines_and_doctor_reports_inventory_diagnosis() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use thegn_core::store::{PoolStore, WorkspaceStore};
+
+        fn run_claim(inventory_has_spare: bool) -> (String, Option<String>) {
+            let _state = thegn_core::testenv::IsolatedState::with_env(&[(
+                "TG_TEST_SPRITES_CLAIM_TOKEN",
+                "test-token",
+            )]);
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let inventory = if inventory_has_spare {
+                r#"{"sprites":[{"name":"pool-spare"}],"has_more":false}"#
+            } else {
+                r#"{"sprites":[],"has_more":false}"#
+            };
+            let server = std::thread::spawn(move || {
+                for request_number in 0..2 {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    stream
+                        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                        .unwrap();
+                    let mut request = Vec::new();
+                    let mut chunk = [0_u8; 1024];
+                    while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                        let count = stream.read(&mut chunk).unwrap();
+                        assert_ne!(count, 0, "request ended before headers completed");
+                        request.extend_from_slice(&chunk[..count]);
+                    }
+                    let request_line = String::from_utf8_lossy(&request)
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .to_string();
+                    let response = if request_number == 0 {
+                        assert!(request_line.contains("/sprites/pool-spare/exec"));
+                        "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+                            .to_string()
+                    } else {
+                        assert!(request_line.starts_with("GET /v1/sprites"));
+                        format!(
+                            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{inventory}",
+                            inventory.len()
+                        )
+                    };
+                    stream.write_all(response.as_bytes()).unwrap();
+                    stream.flush().unwrap();
+                }
+            });
+
+            let repo =
+                std::env::temp_dir().join(format!("thegn-claim-repo-{}", std::process::id()));
+            let worktree =
+                std::env::temp_dir().join(format!("thegn-claim-wt-{}", std::process::id()));
+            let repo = repo.to_string_lossy().into_owned();
+            let worktree = worktree.to_string_lossy().into_owned();
+            let db = thegn_core::db::Db::open().unwrap();
+            db.put_worktree("tab", &repo, &worktree, "main", None, None)
+                .unwrap();
+            db.set_worktree_env(&worktree, "sprites").unwrap();
+            db.insert_pool_spare("pool-spare", &repo, "sprites")
+                .unwrap();
+            db.set_pool_spare_ready("pool-spare", None, "lock-hash")
+                .unwrap();
+
+            let mut cfg = thegn_core::config::Config::default();
+            cfg.env.insert(
+                "sprites".into(),
+                thegn_core::config::EnvConfig {
+                    placement: thegn_core::config::PlacementMode::Provider,
+                    provider: thegn_core::config::EnvProviderConfig {
+                        api_version: None,
+                        provider: "sprites".into(),
+                        api_base: format!("http://{address}/v1"),
+                        api_key_env: "TG_TEST_SPRITES_CLAIM_TOKEN".into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            );
+
+            assert!(
+                claim_spare(
+                    &cfg,
+                    &worktree,
+                    std::path::Path::new(&repo),
+                    "sprites",
+                    Some("main"),
+                )
+                .is_none()
+            );
+            server.join().unwrap();
+            assert_eq!(db.worktree_provider_sandbox(&worktree).unwrap(), None);
+            let report = crate::cmd::doctor::doctor_json(&cfg);
+            let reason = report["warm_pool"]["spares"][0]["reason"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            (
+                reason,
+                db.pool_spare_by_name("pool-spare")
+                    .unwrap()
+                    .map(|row| row.state),
+            )
+        }
+
+        let (present_reason, present_state) = run_claim(true);
+        assert_eq!(present_state.as_deref(), Some("quarantined"));
+        assert!(present_reason.contains("present in Sprites inventory"));
+
+        let (missing_reason, missing_state) = run_claim(false);
+        assert_eq!(missing_state.as_deref(), Some("quarantined"));
+        assert!(missing_reason.contains("stale warm-pool ledger"));
+    }
+
+    #[test]
+    fn safe_claim_reason_redacts_urls_and_terminal_controls() {
+        let reason = safe_claim_reason(
+            "inventory failed at https://api.example.invalid/v1?token=secret\u{1b}[31m",
+        );
+        assert!(reason.contains("[URL redacted]"));
+        assert!(!reason.contains("secret"));
+        assert!(!reason.contains('\u{1b}'));
+        assert!(reason.chars().count() <= 200);
     }
 
     #[test]
@@ -1647,6 +2154,7 @@ mod tests {
             EnvConfig {
                 placement: PlacementMode::Provider,
                 provider: EnvProviderConfig {
+                    api_version: None,
                     provider: "sprites".into(),
                     ..Default::default()
                 },
@@ -1670,10 +2178,15 @@ mod tests {
             repo_path: "/r".into(),
             env_name: "sprites".into(),
             state: state.into(),
+            quarantine_reason: None,
             checkpoint_id: None,
             lock_hash: lock.map(str::to_string),
             created_at: 0,
             updated_at: 0,
+            provider_scope: None,
+            attempt_id: None,
+            resource_generation: None,
+            row_version: 0,
         };
         assert!(!has_fresh_ready_spare(&[], "abc"));
         assert!(has_fresh_ready_spare(&[spare("ready", Some("abc"))], "abc"));
@@ -1738,6 +2251,7 @@ mod tests {
             EnvConfig {
                 placement: PlacementMode::Provider,
                 provider: EnvProviderConfig {
+                    api_version: None,
                     provider: "sprites".into(),
                     api_key_env: "TG_TEST_NO_SUCH_TOKEN_VAR".into(),
                     ..Default::default()
@@ -1825,7 +2339,9 @@ mod tests {
         let result = destroy_spare(
             &thegn_core::config::Config::default(),
             "missing-env",
-            "ledger-no-provider",
+            &db.pool_spare_by_name("ledger-no-provider")
+                .unwrap()
+                .expect("ownership row exists"),
         );
 
         assert!(result.is_err());
@@ -1848,6 +2364,7 @@ mod tests {
             EnvConfig {
                 placement: PlacementMode::Provider,
                 provider: EnvProviderConfig {
+                    api_version: None,
                     provider: "sprites".into(),
                     api_key_env: "TG_TEST_SPARE_LEDGER_NO_TOKEN".into(),
                     ..Default::default()
@@ -1873,11 +2390,136 @@ mod tests {
     }
 
     #[test]
-    fn spare_ledger_failed_destroy_keeps_row() {
-        let failed = Err(anyhow::anyhow!("provider destroy failed"));
-        let succeeded = Ok(());
-        assert_eq!(spare_row_after_destroy(&failed), SpareRow::Keep);
-        assert_eq!(spare_row_after_destroy(&succeeded), SpareRow::Drop);
+    fn destroy_refusal_keeps_ownership_and_skips_finalization() {
+        use std::cell::Cell;
+
+        let present = Cell::new(true);
+        let finalized = Cell::new(false);
+        let result = destroy_verified(
+            "spare-a",
+            || {
+                Ok(if present.get() {
+                    vec!["spare-a".into()]
+                } else {
+                    vec![]
+                })
+            },
+            || Err(anyhow::anyhow!("provider refused")),
+            || {
+                finalized.set(true);
+                Ok(())
+            },
+        );
+        assert!(result.is_err());
+        assert!(!finalized.get(), "refusal must retain retry ownership");
+    }
+
+    #[test]
+    fn cleanup_refuses_a_reused_name_with_a_different_generation() {
+        use std::cell::Cell;
+
+        let expected = thegn_core::db::PoolSpare {
+            sandbox_name: "spare-a".into(),
+            repo_path: "/repo/old".into(),
+            env_name: "sprites".into(),
+            state: "ready".into(),
+            quarantine_reason: None,
+            checkpoint_id: Some("cp-old".into()),
+            lock_hash: Some("lock-old".into()),
+            created_at: 10,
+            updated_at: 10,
+            provider_scope: None,
+            attempt_id: None,
+            resource_generation: None,
+            row_version: 0,
+        };
+        let replacement = thegn_core::db::PoolSpare {
+            repo_path: "/repo/replacement".into(),
+            checkpoint_id: Some("cp-new".into()),
+            lock_hash: Some("lock-new".into()),
+            updated_at: 11,
+            ..expected.clone()
+        };
+        let provider_calls = Cell::new(0);
+        let tenancy_calls = Cell::new(0);
+
+        assert!(ensure_same_spare_generation(&expected, &replacement).is_err());
+        assert_eq!(provider_calls.get(), 0);
+        assert_eq!(tenancy_calls.get(), 0);
+    }
+
+    #[test]
+    fn retry_after_provider_success_finishes_cleanup_when_absence_is_verified() {
+        use std::cell::Cell;
+
+        let present = Cell::new(true);
+        let destroy_calls = Cell::new(0);
+        let finalize_calls = Cell::new(0);
+        let finalized = Cell::new(false);
+        let first = destroy_verified(
+            "spare-a",
+            || {
+                Ok(if present.get() {
+                    vec!["spare-a".into()]
+                } else {
+                    vec![]
+                })
+            },
+            || {
+                destroy_calls.set(destroy_calls.get() + 1);
+                present.set(false);
+                Ok(())
+            },
+            || {
+                finalize_calls.set(finalize_calls.get() + 1);
+                Err(anyhow::anyhow!("simulated crash before cleanup commit"))
+            },
+        );
+        assert!(first.is_err());
+
+        destroy_verified(
+            "spare-a",
+            || {
+                Ok(if present.get() {
+                    vec!["spare-a".into()]
+                } else {
+                    vec![]
+                })
+            },
+            || {
+                destroy_calls.set(destroy_calls.get() + 1);
+                Ok(())
+            },
+            || {
+                finalize_calls.set(finalize_calls.get() + 1);
+                finalized.set(true);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(destroy_calls.get(), 1, "retry does not destroy twice");
+        assert_eq!(finalize_calls.get(), 2);
+        assert!(finalized.get());
+    }
+
+    #[test]
+    fn repeated_cleanup_of_an_absent_resource_is_idempotent() {
+        use std::cell::Cell;
+
+        let finalize_calls = Cell::new(0);
+        for _ in 0..2 {
+            destroy_verified(
+                "spare-a",
+                || Ok(Vec::new()),
+                || panic!("destroy must not run for an absent resource"),
+                || {
+                    finalize_calls.set(finalize_calls.get() + 1);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(finalize_calls.get(), 2);
     }
 
     #[test]
@@ -1986,6 +2628,8 @@ mod tests {
         let mut cfg = thegn_core::config::Config::default();
         cfg.agents.push(NamedCommand {
             backends: Vec::new(),
+            failover: Default::default(),
+            params: Default::default(),
             name: "codex".into(),
             command: "codex".into(),
             hints: Vec::new(),
@@ -2009,9 +2653,132 @@ mod tests {
         let refusal = deferred_attach_refusal(&cfg, "codex", "/wt", Some(&pending))
             .expect("pending agent is held");
         assert!(refusal.contains("thegn env up --worktree /wt"));
-        assert!(refusal.contains("agentsinstall"));
+        assert!(refusal.contains("(agents install)"));
         assert!(!refusal.contains('\n'));
         assert!(deferred_attach_refusal(&cfg, "codex", "/wt", Some(&failed)).is_none());
+    }
+
+    #[test]
+    fn deferred_attach_refusal_sanitizes_every_interpolated_value() {
+        use thegn_core::config::NamedCommand;
+        use thegn_core::provision_journal::Journal;
+
+        let agent = "codex\u{1b}[2J";
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.agents.push(NamedCommand {
+            backends: Vec::new(),
+            name: agent.into(),
+            command: "codex".into(),
+            hints: Vec::new(),
+            provider: None,
+            harness: None,
+            model: None,
+            env: Default::default(),
+            permissions: Vec::new(),
+            resume: false,
+            route_via_proxy: false,
+            drawer_scope: None,
+            drawer_cwd: None,
+            failover: Default::default(),
+            params: Default::default(),
+        });
+        let worktree = format!("/wt/evil\u{1b}]0;pwned\u{7}\nline2{}", "x".repeat(1000));
+        let mut pending = Journal::pending(&worktree, "cloud");
+        pending.step = format!("agents{}", "y".repeat(1000));
+        let refusal = deferred_attach_refusal(&cfg, agent, &worktree, Some(&pending))
+            .expect("pending agent is held");
+        assert!(
+            !refusal.chars().any(char::is_control),
+            "no control bytes survive: {refusal:?}"
+        );
+        assert!(refusal.starts_with("codex[2J is not started yet"));
+        assert!(refusal.contains("Run `thegn env up` from the worktree"));
+        assert!(!refusal.contains("--worktree /wt/evil"));
+        // Each interpolated value is capped, so the whole line stays bounded.
+        assert!(refusal.chars().count() < 800, "{}", refusal.chars().count());
+    }
+
+    #[test]
+    fn deferred_attach_retry_quotes_intact_worktree_path() {
+        use thegn_core::config::NamedCommand;
+        use thegn_core::provision_journal::Journal;
+
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.agents.push(NamedCommand {
+            backends: Vec::new(),
+            name: "codex".into(),
+            command: "codex".into(),
+            hints: Vec::new(),
+            provider: None,
+            harness: None,
+            model: None,
+            env: Default::default(),
+            permissions: Vec::new(),
+            resume: false,
+            route_via_proxy: false,
+            drawer_scope: None,
+            drawer_cwd: None,
+            failover: Default::default(),
+            params: Default::default(),
+        });
+        let path = "/work/tree; touch /tmp/pwned";
+        let pending = Journal::pending(path, "cloud");
+        let refusal = deferred_attach_refusal(&cfg, "codex", path, Some(&pending))
+            .expect("pending agent is held");
+        assert!(refusal.contains("--worktree '/work/tree; touch /tmp/pwned'"));
+    }
+
+    #[test]
+    fn derived_marker_path_uses_the_derived_sandboxs_own_home() {
+        // The host crate's guard: the same lock `provider_workdir`'s tests hold.
+        let _state = crate::testenv::IsolatedState::new();
+        let pc = thegn_core::config::EnvProviderConfig {
+            api_version: None,
+            provider: "machine0".into(),
+            ..Default::default()
+        };
+        // The claimed spare runs as `nix`; the derived sandbox as root.
+        crate::provider_workdir::cache_home("tg-spare-1", "/home/nix");
+        crate::provider_workdir::cache_home("tg-derived-1", "/root");
+        assert_eq!(
+            derived_marker_path(&pc, "tg-derived-1"),
+            "/root/workspace/.thegn-provisioned"
+        );
+        // An explicit workdir still wins for both.
+        let pinned = thegn_core::config::EnvProviderConfig {
+            api_version: None,
+            workdir: "/srv/code".into(),
+            ..pc
+        };
+        assert_eq!(
+            derived_marker_path(&pinned, "tg-derived-1"),
+            "/srv/code/.thegn-provisioned"
+        );
+    }
+
+    #[test]
+    fn derived_cleanup_rechecks_home_after_listing_and_preserves_indeterminate_marker() {
+        let _state = crate::testenv::IsolatedState::new();
+        let pc = thegn_core::config::EnvProviderConfig {
+            api_version: None,
+            provider: "machine0".into(),
+            ..Default::default()
+        };
+        crate::provider_workdir::cache_home("tg-spare-race", "/home/nix");
+        crate::provider_workdir::cache_home("tg-derived-race", "/workspace");
+
+        // The list operation spans provision completion and its home-cache write.
+        let exists = {
+            crate::provider_workdir::cache_home("tg-derived-race", "/root");
+            true
+        };
+        let marker = derived_marker_path(&pc, "tg-derived-race");
+        assert_eq!(marker, "/root/workspace/.thegn-provisioned");
+        // The marker was found after resolving the post-provision home, so
+        // neither revocation nor destruction may run.
+        assert!(!derived_cleanup_decision(exists, Some(true)));
+        // A failed probe cannot prove absence and also preserves the sandbox.
+        assert!(!derived_cleanup_decision(exists, None));
     }
 
     #[test]

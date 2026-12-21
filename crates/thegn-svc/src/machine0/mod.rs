@@ -5,7 +5,7 @@
 //! - **Control plane → MCP** (`mcp::Mcp0Client`): lifecycle (`vm_create` /
 //!   `vm_get_by_name` / `vm_list` / `vm_destroy` / `vm_start` / `vm_suspend`),
 //!   snapshots (`image_create` / `image_list`), and ssh-key import
-//!   (`ssh_key_create` / `ssh_key_list`).
+//!   (`ssh_key_create_public` / `ssh_key_list`).
 //! - **Data plane → ssh** (`crate::vps::ssh_shim::SshShim`): the interactive
 //!   pane (`ExecKind::Ssh`), one-shot `run_exec`, file sync, and the NixOS
 //!   `nixos-rebuild switch --flake` apply. machine0's MCP `ssh_exec` tool is
@@ -18,11 +18,8 @@
 //! `parse_vm`, `parse_vm_list`, `parse_image_list`, …) so the wire mapping is
 //! unit-tested without a live endpoint.
 //!
-//! NOTE: the machines/ssh-exec tool names (`vm_*`, `ssh_exec`) are confirmed
-//! from machine0's MCP docs; the keys/images tool names (`ssh_key_create`,
-//! `ssh_key_list`, `image_create`, `image_list`) are the documented category
-//! verbs and should be validated against a live `tools/list` — they are isolated
-//! in the `tool` consts below for a one-line fix if a name differs.
+//! Tool names are centralized in [`tools`] and checked against the live server
+//! by `thegn env test`.
 
 pub mod attest;
 pub mod mcp;
@@ -89,9 +86,8 @@ async fn create_lock() -> Result<std::fs::File> {
     acquire_create_lock(file, CREATE_LOCK_WAIT).await
 }
 
-/// MCP tool names (verified against a live machine0 `tools/list`), isolated so a
-/// future rename is a one-liner.
-mod tool {
+/// MCP tool names used by this provider.
+pub mod tools {
     pub const VM_CREATE: &str = "vm_create";
     pub const VM_GET_BY_NAME: &str = "vm_get_by_name";
     pub const VM_LIST: &str = "vm_list";
@@ -106,6 +102,31 @@ mod tool {
     pub const IMAGE_CREATE: &str = "image_create";
     pub const IMAGE_LIST: &str = "image_list";
     pub const SIZE_LIST: &str = "size_list";
+
+    /// Every MCP tool name called by this provider.
+    pub const ALL: &[&str] = &[
+        VM_CREATE,
+        VM_GET_BY_NAME,
+        VM_LIST,
+        VM_DESTROY,
+        VM_START,
+        VM_STOP,
+        VM_SUSPEND,
+        SSH_KEY_CREATE_PUBLIC,
+        SSH_KEY_LIST,
+        IMAGE_CREATE,
+        IMAGE_LIST,
+        SIZE_LIST,
+    ];
+}
+
+/// Return provider tool names absent from the server's `tools/list` response.
+pub fn tool_drift(listed: &[String]) -> Vec<&'static str> {
+    tools::ALL
+        .iter()
+        .copied()
+        .filter(|expected| !listed.iter().any(|name| name.as_str() == *expected))
+        .collect()
 }
 
 /// The remote user provisioning + attach run as (stock machine0 images — incl.
@@ -183,6 +204,9 @@ pub struct Machine0Spec {
     pub endpoint: String,
     /// The resolved `x-api-key` (never logged / never on an argv).
     pub api_key: String,
+    /// Stable configured credential reference used for local account identity;
+    /// this is never the resolved credential value.
+    pub account_identity: String,
     /// The VM name to manage (the resolved sandbox id).
     pub name: String,
     /// `imageName` at create, e.g. `"nixos-25-11-loaded"` (empty ⇒ machine0's
@@ -331,6 +355,23 @@ impl Machine0Provider {
         &self.spec
     }
 
+    /// List the MCP tool names currently advertised by machine0.
+    pub async fn list_tools(&self) -> Result<Vec<String>> {
+        self.mcp.list_tools().await
+    }
+
+    fn pending_scope(&self) -> String {
+        let material = match crate::provider::authority_key(self.mcp.endpoint()) {
+            Ok(endpoint) if !self.spec.account_identity.is_empty() => {
+                format!("machine0\0{endpoint}\0{}", self.spec.account_identity)
+            }
+            // Invalid authority or missing stable account identity cannot be
+            // safely separated. Put these unresolved intents in one bucket.
+            _ => "machine0\0unknown-authority\0unknown-account".to_string(),
+        };
+        sha256_hex(material.as_bytes())
+    }
+
     // --- control plane (MCP) ------------------------------------------------
 
     /// Call an MCP tool, surfacing machine0's **business errors** — which arrive
@@ -339,6 +380,23 @@ impl Machine0Provider {
     /// failed `vm_start`/`vm_stop` would look like success.
     async fn call(&self, name: &str, args: Value) -> Result<Value> {
         let v = self.mcp.call_tool(name, args).await?;
+        if let Some(err) = v.get("error").and_then(Value::as_str) {
+            let msg = v.get("message").and_then(Value::as_str).unwrap_or(err);
+            return Err(mcp::DefiniteRefusal::new(format!("machine0 {name}: {err}: {msg}")).into());
+        }
+        Ok(v)
+    }
+
+    async fn call_with_request_id(
+        &self,
+        name: &str,
+        args: Value,
+        request_id: u64,
+    ) -> Result<Value> {
+        let v = self
+            .mcp
+            .call_tool_with_request_id(name, args, request_id)
+            .await?;
         if let Some(err) = v.get("error").and_then(Value::as_str) {
             let msg = v.get("message").and_then(Value::as_str).unwrap_or(err);
             return Err(mcp::DefiniteRefusal::new(format!("machine0 {name}: {err}: {msg}")).into());
@@ -359,11 +417,11 @@ impl Machine0Provider {
     /// destroy / existence checks). A genuine transport/API failure propagates.
     async fn vm_by_name(&self, name: &str) -> Result<Option<Machine0Vm>> {
         match self
-            .call(tool::VM_GET_BY_NAME, json!({ "name": name }))
+            .call(tools::VM_GET_BY_NAME, json!({ "name": name }))
             .await
         {
             Ok(v) => Ok(parse_vm(&v)),
-            Err(e) if is_not_found(&e.to_string()) => Ok(None),
+            Err(e) if names_absent_vm(&e) => Ok(None),
             Err(e) => Err(e),
         }
     }
@@ -372,11 +430,11 @@ impl Machine0Provider {
     /// unrecognized or ambiguous response must never be treated as absence.
     async fn vm_by_name_for_destroy(&self, name: &str) -> Result<Option<Machine0Vm>> {
         match self
-            .call_priority(tool::VM_GET_BY_NAME, json!({ "name": name }))
+            .call_priority(tools::VM_GET_BY_NAME, json!({ "name": name }))
             .await
         {
             Ok(v) => vm_for_destroy_response(&v, name),
-            Err(e) if is_not_found(&e.to_string()) => Ok(None),
+            Err(e) if names_absent_vm(&e) => Ok(None),
             Err(e) => Err(e),
         }
     }
@@ -386,7 +444,7 @@ impl Machine0Provider {
     /// `ssh_key_create_public` (import — we hold the private half) so our own ssh
     /// works; `ssh_key_create_managed` would keep the private key server-side.
     async fn ensure_ssh_key(&self) -> Result<String> {
-        let listed = self.call(tool::SSH_KEY_LIST, json!({})).await?;
+        let listed = self.call(tools::SSH_KEY_LIST, json!({})).await?;
         if let Some((id, _)) = parse_ssh_key_list(&listed)?
             .into_iter()
             .find(|(_, pk)| same_pubkey(pk, &self.spec.pubkey))
@@ -405,7 +463,7 @@ impl Machine0Provider {
         .context("machine0: the managed public key is not a valid OpenSSH key")?;
         let created = self
             .call(
-                tool::SSH_KEY_CREATE_PUBLIC,
+                tools::SSH_KEY_CREATE_PUBLIC,
                 json!({
                     "name": name,
                     "fileName": format!("{name}.pub"),
@@ -430,7 +488,7 @@ impl Machine0Provider {
         if self.spec.size_req.is_empty() {
             return Ok(DEFAULT_SIZE.to_string());
         }
-        let v = self.call(tool::SIZE_LIST, json!({})).await?;
+        let v = self.call(tools::SIZE_LIST, json!({})).await?;
         let sizes = parse_size_list(&v);
         pick_size(&sizes, &self.spec.size_req).ok_or_else(|| {
             anyhow!(
@@ -444,7 +502,12 @@ impl Machine0Provider {
     /// reachable. Returns the live VM (with its address + ssh user). Empty
     /// `image` ⇒ [`DEFAULT_IMAGE`]; the size is resolved (dynamic, per
     /// [`Self::resolve_size`]).
-    async fn spawn(&self, name: &str, image: &str) -> Result<Machine0Vm> {
+    async fn spawn(
+        &self,
+        name: &str,
+        image: &str,
+        create_guard: &std::fs::File,
+    ) -> Result<(Machine0Vm, pending::PendingCreate)> {
         let key_id = self.ensure_ssh_key().await?;
         let image = {
             let i = image.trim();
@@ -456,19 +519,43 @@ impl Machine0Provider {
             if r.is_empty() { DEFAULT_REGION } else { r }
         };
         let args = vm_create_args(name, image, &size, region, &key_id);
-        tokio::task::spawn_blocking({
+        let scope = self.pending_scope();
+        let pending = tokio::task::spawn_blocking({
             let name = name.to_string();
-            move || pending::record_at(&crate::vps::registry::dir(), &name)
+            let scope = scope.clone();
+            let lock_guard = create_guard
+                .try_clone()
+                .context("machine0: duplicate create lock for intent publication")?;
+            move || {
+                let _lock_guard = lock_guard;
+                pending::record_at(&crate::vps::registry::dir(), &scope, &name)
+            }
         })
         .await
         .context("machine0: pending create record worker failed")??;
 
-        if let Err(error) = self.call(tool::VM_CREATE, args).await {
-            if mcp::is_definite_refusal(&error) {
+        if let Err(error) = self
+            .call_with_request_id(tools::VM_CREATE, args, pending.request_id)
+            .await
+        {
+            if mcp::is_definite_refusal(&error) || crate::provider::is_provider_auth_expired(&error)
+            {
                 let registry = crate::vps::registry::dir();
                 let name = name.to_string();
+                let scope = scope.clone();
+                let generation = pending.generation.clone();
+                let lock_guard = create_guard
+                    .try_clone()
+                    .context("machine0: duplicate create lock for refusal retirement")?;
                 match tokio::task::spawn_blocking(move || {
-                    retire_pending_after_create_error_at(&registry, &name, true)
+                    let _lock_guard = lock_guard;
+                    retire_pending_after_create_error_at(
+                        &registry,
+                        &scope,
+                        &name,
+                        &generation,
+                        true,
+                    )
                 })
                 .await
                 {
@@ -486,12 +573,29 @@ impl Machine0Provider {
             }
             return Err(error).with_context(|| pending_outcome_unknown(name));
         }
+        let registry = crate::vps::registry::dir();
+        let scope = pending.scope.clone();
+        let record_name = name.to_string();
+        let generation = pending.generation.clone();
+        let lock_guard = create_guard
+            .try_clone()
+            .context("machine0: duplicate create lock for acceptance publication")?;
+        let accepted = tokio::task::spawn_blocking(move || {
+            let _lock_guard = lock_guard;
+            pending::mark_accepted_at(&registry, &scope, &record_name, &generation)
+        })
+        .await
+        .context("machine0: accepted create record worker failed")??;
+        anyhow::ensure!(
+            accepted,
+            "machine0: create intent generation changed before acceptance was recorded"
+        );
+        self.ensure_inventory_contains(name).await?;
         let vm = self
             .await_created_vm(name)
             .await
             .with_context(|| pending_outcome_unknown(name))?;
-        self.remove_pending_record(name).await;
-        Ok(vm)
+        Ok((vm, pending))
     }
 
     async fn await_created_vm(&self, name: &str) -> Result<Machine0Vm> {
@@ -518,18 +622,55 @@ impl Machine0Provider {
         .await
     }
 
-    async fn adopt(&self, name: &str) -> Result<Machine0Vm> {
+    async fn adopt(&self, name: &str) -> Result<(Machine0Vm, pending::PendingCreate)> {
+        let scope = self.pending_scope();
+        let record = tokio::task::spawn_blocking({
+            let name = name.to_string();
+            move || pending::read_at(&crate::vps::registry::dir(), &scope, &name)
+        })
+        .await
+        .context("machine0: pending create record worker failed")??
+        .ok_or_else(|| anyhow!("machine0: listed VM has no validated pending create intent"))?;
+        validate_adoption_record(&record)?;
+        self.ensure_inventory_contains(name).await?;
         let vm = self
             .await_created_vm(name)
             .await
             .with_context(|| pending_outcome_unknown(name))?;
-        Ok(vm)
+        Ok((vm, record))
     }
 
-    async fn pending_names() -> Result<Result<Vec<String>>> {
-        tokio::task::spawn_blocking(|| pending::names_at(&crate::vps::registry::dir()))
+    async fn ensure_inventory_contains(&self, name: &str) -> Result<()> {
+        let inventory = self.list().await?;
+        anyhow::ensure!(
+            inventory.iter().any(|listed| listed == name),
+            "machine0: inventory has not accounted for VM {name}; keeping its create reservation"
+        );
+        Ok(())
+    }
+
+    async fn pending_names(&self) -> Result<Result<Vec<String>>> {
+        let scope = self.pending_scope();
+        tokio::task::spawn_blocking(move || pending::names_at(&crate::vps::registry::dir(), &scope))
             .await
             .context("machine0: pending create listing worker failed")
+    }
+
+    async fn pending_record(
+        &self,
+        name: &str,
+        create_guard: &std::fs::File,
+    ) -> Result<Option<pending::PendingCreate>> {
+        let root = crate::vps::registry::dir();
+        let scope = self.pending_scope();
+        let name = name.to_string();
+        let lock_guard = create_guard.try_clone()?;
+        tokio::task::spawn_blocking(move || {
+            let _lock_guard = lock_guard;
+            pending::read_at(&root, &scope, &name)
+        })
+        .await
+        .context("machine0: pending create record worker failed")?
     }
 
     fn warn_pending_names_unknown(name: &str) {
@@ -540,11 +681,30 @@ impl Machine0Provider {
         );
     }
 
-    async fn remove_pending_record(&self, name: &str) {
+    async fn remove_pending_record(
+        &self,
+        name: &str,
+        generation: &str,
+        create_guard: &std::fs::File,
+    ) {
         let root = crate::vps::registry::dir();
         let name = name.to_string();
-        match tokio::task::spawn_blocking(move || pending::remove_at(&root, &name)).await {
-            Ok(Ok(())) => {}
+        let scope = self.pending_scope();
+        let generation = generation.to_string();
+        let lock_guard = match create_guard.try_clone() {
+            Ok(lock_guard) => lock_guard,
+            Err(error) => {
+                tracing::warn!(%error, "machine0: failed to duplicate create lock for intent retirement");
+                return;
+            }
+        };
+        match tokio::task::spawn_blocking(move || {
+            let _lock_guard = lock_guard;
+            pending::remove_generation_at(&root, &scope, &name, &generation)
+        })
+        .await
+        {
+            Ok(Ok(_)) => {}
             Ok(Err(error)) => {
                 // best-effort: readiness succeeded, so a stale record only over-counts until destroy.
                 tracing::warn!(%error, "machine0: failed to remove ready pending create record");
@@ -558,22 +718,34 @@ impl Machine0Provider {
     async fn finish_ready(&self, name: &str, vm: Machine0Vm) -> Result<SandboxHandle> {
         self.ensure_provisioned(name).await?;
         let host = vm.address.unwrap_or_default();
-        thegn_core::managed_ssh::record_authorized(
-            "machine0",
-            &thegn_core::managed_ssh::account_label(&self.spec.key_path),
-            name,
-            &self.spec.key_path,
-            &self.spec.pubkey,
-        )
-        .context("machine0: record managed SSH key custody")?;
+        self.record_ssh_custody(name).await?;
         Ok(SandboxHandle {
             id: name.to_string(),
             exec: ExecKind::Ssh(SshTarget::plain(host, 22, false)),
         })
     }
 
+    async fn record_ssh_custody(&self, name: &str) -> Result<()> {
+        let account = thegn_core::managed_ssh::account_label(&self.spec.key_path);
+        let key_path = self.spec.key_path.clone();
+        let public_key = self.spec.pubkey.clone();
+        let name = name.to_string();
+        tokio::task::spawn_blocking(move || {
+            thegn_core::managed_ssh::record_authorized(
+                "machine0",
+                &account,
+                &name,
+                &key_path,
+                &public_key,
+            )
+        })
+        .await
+        .context("machine0: managed SSH custody worker failed")?
+        .context("machine0: record managed SSH key custody")
+    }
+
     pub(crate) async fn adopt_listed_pending(&self, name: &str) -> Result<()> {
-        let names = Self::pending_names().await?;
+        let names = self.pending_names().await?;
         match listed_pending_action(&names, name) {
             ListedPending::Settled => return Ok(()),
             ListedPending::Unknown => {
@@ -584,7 +756,7 @@ impl Machine0Provider {
         }
 
         let guard = create_lock().await?;
-        let names = Self::pending_names().await?;
+        let names = self.pending_names().await?;
         let action = listed_pending_action(&names, name);
         if action != ListedPending::Adopt {
             drop(guard);
@@ -594,11 +766,36 @@ impl Machine0Provider {
             return Ok(());
         }
 
-        let vm = self.adopt(name).await;
-        drop(guard);
-        let vm = vm?;
+        let (vm, record) = self.adopt(name).await?;
         self.finish_ready(name, vm).await?;
-        self.remove_pending_record(name).await;
+        if self.list().await?.iter().any(|listed| listed == name) {
+            self.remove_pending_record(name, &record.generation, &guard)
+                .await;
+        }
+        drop(guard);
+        Ok(())
+    }
+
+    /// Explicitly reconcile a legacy unscoped intent after a complete provider
+    /// inventory confirms that its name is absent. Ordinary create and destroy
+    /// paths never remove a legacy file because it has no account or generation.
+    pub async fn reconcile_legacy_pending(&self, name: &str) -> Result<()> {
+        let guard = create_lock().await?;
+        let inventory = self.list().await?;
+        anyhow::ensure!(
+            !inventory.iter().any(|listed| listed == name),
+            "machine0: cannot reconcile legacy intent for visible VM {name}"
+        );
+        let registry = crate::vps::registry::dir();
+        let name = name.to_string();
+        let lock_guard = guard.try_clone()?;
+        tokio::task::spawn_blocking(move || {
+            let _lock_guard = lock_guard;
+            pending::reconcile_legacy_at(&registry, &name)
+        })
+        .await
+        .context("machine0: legacy pending reconciliation worker failed")??;
+        drop(guard);
         Ok(())
     }
 
@@ -656,7 +853,7 @@ impl Machine0Provider {
                     // not spam vm_start while the VM is booting.
                     if should_attempt_start(vm.id.is_empty(), &vm.status) {
                         match budget
-                            .within(self.call(tool::VM_START, json!({ "id": vm.id })))
+                            .within(self.call(tools::VM_START, json!({ "id": vm.id })))
                             .await
                         {
                             Some(Ok(_)) => {}
@@ -736,6 +933,7 @@ impl Machine0Provider {
             ip: ip.to_string(),
             user: user.to_string(),
             key_path: self.spec.key_path.clone(),
+            scope: None,
         };
         let budget = crate::op_budget::OpBudget::start(AUTH_BUDGET);
         loop {
@@ -827,6 +1025,7 @@ impl Machine0Provider {
             ip,
             user,
             key_path: self.spec.key_path.clone(),
+            scope: None,
         })
     }
 
@@ -876,19 +1075,39 @@ impl Machine0Provider {
             .await?
             .filter(|vm| !vm.id.is_empty())
             .ok_or_else(|| anyhow!("machine0: vm {name} vanished before provisioning"))?;
+        let endpoint = self.spec.endpoint.trim();
+        let endpoint = if endpoint.is_empty() {
+            mcp::DEFAULT_ENDPOINT
+        } else {
+            endpoint
+        };
+        let provider_authority = crate::provider::authority_key(endpoint)
+            .context("machine0: canonicalize provisioning provider authority")?;
+        let controller_id = tokio::task::spawn_blocking(crate::vps::controller::controller_id)
+            .await
+            .context("machine0: controller identity worker failed")?
+            .context("machine0: load controller identity for provisioning attestation")?;
         let vm_name = name.to_string();
         let record =
             tokio::task::spawn_blocking(move || attest::load_in(&attest::state_root(), &vm_name))
                 .await
                 .context("machine0: attestation read worker failed")?;
-        if attest::attested(record.as_ref(), &vm.id, &plan.identity) {
+        if attest::attested(
+            record.as_ref(),
+            &vm.id,
+            &controller_id,
+            &provider_authority,
+            &plan.identity,
+        ) {
             return Ok(());
         }
         self.provision_nixos_with(name, &plan).await?;
         let attestation = attest::Attestation {
-            version: 1,
+            version: 2,
             vm_name: name.to_string(),
             vm_id: vm.id,
+            controller_id,
+            provider_authority,
             flake_identity: plan.identity,
             attested_at: match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
                 Ok(duration) => duration.as_secs() as i64,
@@ -1043,7 +1262,7 @@ impl Machine0Provider {
             return Ok(()); // already parked / transitioning
         }
         *self.endpoint.lock().unwrap() = None;
-        self.call(tool::VM_SUSPEND, json!({ "id": vm.id }))
+        self.call(tools::VM_SUSPEND, json!({ "id": vm.id }))
             .await
             .map(|_| ())
     }
@@ -1061,9 +1280,11 @@ impl Machine0Provider {
         self.ensure_provisioned(name).await
     }
 
-    async fn retire_local_state(&self, name: &str) -> Result<()> {
+    async fn retire_local_state(&self, name: &str, create_guard: &std::fs::File) -> Result<()> {
         let name = name.to_string();
+        let lock_guard = create_guard.try_clone()?;
         match tokio::task::spawn_blocking(move || {
+            let _lock_guard = lock_guard;
             retire_local_state_in(&attest::state_root(), &crate::vps::registry::dir(), &name)
         })
         .await
@@ -1074,19 +1295,20 @@ impl Machine0Provider {
     }
 }
 
+fn sha256_hex(bytes: &[u8]) -> String {
+    thegn_core::util::hex_lower(Sha256::digest(bytes))
+}
+
 fn retire_local_state_in(thegn_root: &Path, registry: &Path, name: &str) -> Result<()> {
     let attestation_result = attest::remove_in(thegn_root, name)
         .context("machine0: failed to remove the local provisioning attestation");
     let pin_result = crate::vps::registry::remove_known_hosts_pin_at(registry, name)
         .context("machine0: failed to remove the local known_hosts pin");
-    let pending_result = pending::remove_at(registry, name)
-        .context("machine0: failed to remove the local pending create record");
-
     match attestation_result {
         Err(error) => Err(error),
         Ok(()) => match pin_result {
             Err(error) => Err(error),
-            Ok(()) => pending_result,
+            Ok(()) => Ok(()),
         },
     }
 }
@@ -1124,11 +1346,13 @@ fn pending_outcome_unknown(name: &str) -> PendingOutcomeUnknown {
 
 fn retire_pending_after_create_error_at(
     registry: &Path,
+    scope: &str,
     name: &str,
+    generation: &str,
     definite_refusal: bool,
 ) -> Result<()> {
     if definite_refusal {
-        pending::remove_at(registry, name)
+        pending::remove_generation_at(registry, scope, name, generation).map(|_| ())
     } else {
         Ok(())
     }
@@ -1153,6 +1377,14 @@ fn listed_pending_action(pending_names: &Result<Vec<String>>, name: &str) -> Lis
     }
 }
 
+fn validate_adoption_record(record: &pending::PendingCreate) -> Result<()> {
+    anyhow::ensure!(
+        record.accepted,
+        "machine0: pending create has no correlated provider acceptance; refusing adoption"
+    );
+    Ok(())
+}
+
 /// Refuse creation when live or pending capacity is unknown or already at the cap.
 /// Provider error text is intentionally excluded because it may contain a
 /// credential or endpoint.
@@ -1164,6 +1396,11 @@ fn admit_create(
 ) -> Result<pending::Admission> {
     let listed = match listed {
         Ok(listed) => listed,
+        Err(error) if crate::provider::is_provider_auth_expired(&error) => {
+            return Err(error.context(
+                "machine0: cannot count existing VMs before create; refusing to create past max_instances",
+            ));
+        }
         Err(_) => {
             return Err(anyhow!(
                 "machine0: cannot count existing VMs before create (provider/API list error); refusing to create past max_instances"
@@ -1229,58 +1466,104 @@ impl RemoteProvider for Machine0Provider {
                 return Err(anyhow!("machine0: the sandbox name is empty"));
             }
             let create_guard = create_lock().await?;
-            let pending_names = Self::pending_names().await?;
+            let pending_names = self.pending_names().await?;
             let admission = admit_create(
                 self.list().await,
                 pending_names,
                 &name,
                 self.spec.max_instances(),
             )?;
-            let adopted = admission != pending::Admission::Create;
-            let spawned = match admission {
-                pending::Admission::Create => self.spawn(&name, &self.spec.image).await,
+            let (vm, record) = match admission {
+                pending::Admission::Create => {
+                    self.spawn(&name, &self.spec.image, &create_guard).await
+                }
                 pending::Admission::Adopt => self.adopt(&name).await,
                 pending::Admission::Unresolved => match self.vm_by_name(&name).await {
                     Ok(Some(_)) => self.adopt(&name).await,
-                    Ok(None) | Err(_) => Err(pending_outcome_unknown(&name).into()),
+                    Ok(None) => Err(pending_outcome_unknown(&name).into()),
+                    Err(error) if crate::provider::is_provider_auth_expired(&error) => Err(error
+                        .context(format!(
+                            "machine0: cannot resolve pending create for {name}"
+                        ))),
+                    Err(_) => Err(pending_outcome_unknown(&name).into()),
                 },
-            };
-            drop(create_guard);
-            let vm = spawned?;
+            }?;
             // NixOS flake apply (no-op unless `provision_flake` is set). Attestation-gated
             // so a failed apply here is re-attempted on the next wake rather than
             // leaving a permanently half-provisioned VM.
             let handle = self.finish_ready(&name, vm).await?;
-            if adopted {
-                self.remove_pending_record(&name).await;
+            // Point lookup/readiness can lead the complete admission inventory.
+            // Keep the reservation until a fresh list accounts for the VM.
+            if self.list().await?.iter().any(|listed| listed == &name) {
+                self.remove_pending_record(&name, &record.generation, &create_guard)
+                    .await;
             }
+            drop(create_guard);
             Ok(handle)
         })
     }
 
     fn destroy<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
+            let create_guard = create_lock().await?;
             let custody_account = thegn_core::managed_ssh::account_label(&self.spec.key_path);
             thegn_core::managed_ssh::read("machine0", &custody_account, id)
                 .context("machine0: validate managed SSH custody before destroy")?;
             let Some(vm) = self.vm_by_name_for_destroy(id).await? else {
-                self.retire_local_state(id).await?;
+                let inventory = self.list().await?;
+                anyhow::ensure!(
+                    !inventory.iter().any(|name| name == id),
+                    "machine0: vm {id} is visible in inventory; refusing to retire local state"
+                );
+                let record = self.pending_record(id, &create_guard).await?;
+                anyhow::ensure!(
+                    record.is_none(),
+                    "machine0: vm {id} is absent from inventory but its create outcome remains unresolved; keeping its reservation"
+                );
+                self.retire_local_state(id, &create_guard).await?;
                 thegn_core::managed_ssh::record_revoked("machine0", &custody_account, id)
                     .context("machine0: retire managed SSH custody")?;
                 return Ok(()); // already gone
             };
             *self.endpoint.lock().unwrap() = None;
             match self
-                .call_priority(tool::VM_DESTROY, json!({ "id": vm.id }))
+                .call_priority(tools::VM_DESTROY, json!({ "id": vm.id }))
                 .await
             {
                 Ok(_) => {
-                    self.retire_local_state(id).await?;
+                    let inventory = self.list().await?;
+                    anyhow::ensure!(
+                        !inventory.iter().any(|name| name == id),
+                        "machine0: destroy returned but vm {id} remains in inventory; keeping its reservation"
+                    );
+                    if let Some(record) = self.pending_record(id, &create_guard).await? {
+                        let registry = crate::vps::registry::dir();
+                        let scope = self.pending_scope();
+                        let name = id.to_string();
+                        let generation = record.generation;
+                        let lock_guard = create_guard.try_clone()?;
+                        tokio::task::spawn_blocking(move || {
+                            let _lock_guard = lock_guard;
+                            pending::remove_generation_at(&registry, &scope, &name, &generation)
+                        })
+                        .await
+                        .context("machine0: destroy reservation retirement worker failed")??;
+                    }
+                    self.retire_local_state(id, &create_guard).await?;
                     thegn_core::managed_ssh::record_revoked("machine0", &custody_account, id)
                         .context("machine0: retire managed SSH custody")
                 }
                 Err(e) if is_not_found(&e.to_string()) => {
-                    self.retire_local_state(id).await?;
+                    let inventory = self.list().await?;
+                    anyhow::ensure!(
+                        !inventory.iter().any(|name| name == id),
+                        "machine0: destroy reported not-found but vm {id} remains in inventory; keeping its reservation"
+                    );
+                    anyhow::ensure!(
+                        self.pending_record(id, &create_guard).await?.is_none(),
+                        "machine0: destroy reported not-found while a create intent remains unresolved; keeping its reservation"
+                    );
+                    self.retire_local_state(id, &create_guard).await?;
                     thegn_core::managed_ssh::record_revoked("machine0", &custody_account, id)
                         .context("machine0: retire managed SSH custody")
                 }
@@ -1291,7 +1574,7 @@ impl RemoteProvider for Machine0Provider {
 
     fn list<'a>(&'a self) -> BoxFuture<'a, Result<Vec<String>>> {
         Box::pin(async move {
-            let v = self.call(tool::VM_LIST, json!({})).await?;
+            let v = self.call(tools::VM_LIST, json!({})).await?;
             parse_vm_list(&v)
         })
     }
@@ -1301,7 +1584,7 @@ impl Machine0Provider {
     /// The typed `thegn fleet` inventory: one unpaged `vm_list` call, parsed
     /// by [`parse_vm_infos`] (complete or an error, like [`RemoteProvider::list`]).
     pub async fn sandbox_inventory(&self) -> Result<crate::provider::InventoryReport> {
-        let v = self.call(tool::VM_LIST, json!({})).await?;
+        let v = self.call(tools::VM_LIST, json!({})).await?;
         Ok(crate::provider::InventoryReport::Complete(parse_vm_infos(
             &v,
         )?))
@@ -1311,6 +1594,15 @@ impl Machine0Provider {
 impl ProviderFiles for Machine0Provider {
     fn read<'a>(&'a self, id: &'a str, path: &'a str) -> BoxFuture<'a, Result<Vec<u8>>> {
         Box::pin(async move { self.shim(id).await?.read(path).await })
+    }
+
+    fn read_limited<'a>(
+        &'a self,
+        id: &'a str,
+        path: &'a str,
+        max: usize,
+    ) -> BoxFuture<'a, Result<Vec<u8>>> {
+        Box::pin(async move { self.shim(id).await?.read_limited(path, max).await })
     }
 
     fn write<'a>(
@@ -1363,13 +1655,22 @@ impl ProviderCheckpoints for Machine0Provider {
             // from whatever state it's in — not just RUNNING. A SUSPENDED spare (the
             // normal warm-pool parked state) or a mid-transition VM would otherwise
             // be imaged in an inconsistent state (or the image_create is rejected).
-            if !vm.id.is_empty() && !status_stopped(&vm.status) {
+            // Without an id the stop cannot be issued, and imaging a live disk gives
+            // an inconsistent image (THE-3328): refuse rather than skip the stop.
+            if !status_stopped(&vm.status) {
+                if vm.id.is_empty() {
+                    return Err(anyhow!(
+                        "machine0: vm {id} is {} but has no id — cannot stop it to image, \
+                         refusing the checkpoint",
+                        vm.status
+                    ));
+                }
                 *self.endpoint.lock().unwrap() = None;
                 self.stop_to_imageable(id, &vm).await?;
             }
             let created = self
                 .call(
-                    tool::IMAGE_CREATE,
+                    tools::IMAGE_CREATE,
                     json!({ "instanceName": id, "imageName": image_name }),
                 )
                 .await?;
@@ -1379,7 +1680,7 @@ impl ProviderCheckpoints for Machine0Provider {
 
     fn list_checkpoints<'a>(&'a self, _id: &'a str) -> BoxFuture<'a, Result<Vec<CheckpointInfo>>> {
         Box::pin(async move {
-            let v = self.call(tool::IMAGE_LIST, json!({})).await?;
+            let v = self.call(tools::IMAGE_LIST, json!({})).await?;
             parse_image_list(&v)
         })
     }
@@ -1399,12 +1700,26 @@ impl ProviderCheckpoints for Machine0Provider {
                      restore that cannot succeed (run `thegn env checkpoints` to list valid images)"
                 ));
             }
-            let restore_guard = create_lock().await?;
             self.destroy(id).await?;
+            let restore_guard = create_lock().await?;
+            let admission = admit_create(
+                self.list().await,
+                self.pending_names().await?,
+                id,
+                self.spec.max_instances(),
+            )?;
+            anyhow::ensure!(
+                admission == pending::Admission::Create,
+                "machine0: restore cannot replace {id} while another create intent is unresolved"
+            );
             *self.endpoint.lock().unwrap() = None;
-            let spawned = self.spawn(id, checkpoint).await;
+            let (vm, record) = self.spawn(id, checkpoint, &restore_guard).await?;
+            self.finish_ready(id, vm).await?;
+            if self.list().await?.iter().any(|listed| listed == id) {
+                self.remove_pending_record(id, &record.generation, &restore_guard)
+                    .await;
+            }
             drop(restore_guard);
-            spawned?;
             Ok(())
         })
     }
@@ -1426,9 +1741,11 @@ impl Machine0Provider {
             running.id
         };
         if vm_id.is_empty() {
-            return Ok(());
+            return Err(anyhow!(
+                "machine0: vm {id} has no id after starting — cannot stop it to image"
+            ));
         }
-        self.call(tool::VM_STOP, json!({ "id": vm_id })).await?;
+        self.call(tools::VM_STOP, json!({ "id": vm_id })).await?;
         self.wait_status(id, status_stopped, "STOPPED").await
     }
 }
@@ -1508,16 +1825,32 @@ fn restore_checkpoint_present(available: &[CheckpointInfo], checkpoint: &str) ->
     !want.is_empty() && available.iter().any(|c| c.id.trim() == want)
 }
 
+/// Whether a control-plane error says the named VM does not exist. A
+/// non-success HTTP status of the MCP endpoint itself never does: a stateful
+/// server answers an expired session with 404 Not Found, and so does a wrong
+/// endpoint path, while the VM may still be live and billing.
+fn names_absent_vm(error: &anyhow::Error) -> bool {
+    mcp::is_vm_absence(error)
+}
+
 /// Whether an error string names a "does not exist" condition (idempotent
 /// destroy / existence checks). Pure.
 fn is_not_found(msg: &str) -> bool {
-    let m = msg.to_ascii_lowercase();
+    // A transport-level `HTTP 404 Not Found` is a session/route miss, not a
+    // provider statement that the machine is absent.
+    let m = msg.to_ascii_lowercase().replace("http 404 not found", "");
     m.contains("not found")
-        || m.contains("http 404")
         || m.contains("does not exist")
         || m.contains("no such")
         || m.contains("no machine")
         || m.contains("unknown machine")
+        || m.contains("unknown vm")
+}
+
+fn explicit_vm_absence(msg: &str) -> bool {
+    let m = msg.to_ascii_lowercase();
+    let names_vm = m.contains("vm") || m.contains("machine") || m.contains("instance");
+    names_vm && is_not_found(&m)
 }
 
 /// Pull a usable address out of a VM object, tolerating the many field names a
@@ -1625,7 +1958,7 @@ fn vm_for_destroy(v: &Value, name: &str) -> Result<Machine0Vm> {
 /// unrecognized response fail-closed for destroy.
 fn vm_for_destroy_response(v: &Value, name: &str) -> Result<Option<Machine0Vm>> {
     if let Value::String(message) = v
-        && is_not_found(message)
+        && explicit_vm_absence(message)
     {
         return Ok(None);
     }
@@ -1723,7 +2056,8 @@ pub fn parse_image_list(v: &Value) -> Result<Vec<CheckpointInfo>> {
 }
 
 /// Parse a `size_list` response into sizes. A size is NVMe-backed when its name
-/// carries the `-nvme` suffix; GPU when the `gpu` field is non-null. Pure.
+/// carries the `-nvme` suffix; GPU when the `gpu` field is non-null. Rows with
+/// unsigned `vcpu`/`ramGb`/`diskGb` values above `u32::MAX` are skipped. Pure.
 pub fn parse_size_list(v: &Value) -> Vec<Machine0Size> {
     array_field(v, &["sizes", "items"])
         .iter()
@@ -1732,11 +2066,14 @@ pub fn parse_size_list(v: &Value) -> Vec<Machine0Size> {
                 .get("size")
                 .or_else(|| e.get("name"))
                 .and_then(Value::as_str)?;
+            // A dimension that does not fit u32 is bogus: drop the row rather than
+            // wrap it into a plausible value pick_size would rank (THE-3328).
+            let dim = |key: &str| u32::try_from(e.get(key).and_then(Value::as_u64).unwrap_or(0));
             Some(Machine0Size {
                 name: name.to_string(),
-                vcpu: e.get("vcpu").and_then(Value::as_u64).unwrap_or(0) as u32,
-                ram_gb: e.get("ramGb").and_then(Value::as_u64).unwrap_or(0) as u32,
-                disk_gb: e.get("diskGb").and_then(Value::as_u64).unwrap_or(0) as u32,
+                vcpu: dim("vcpu").ok()?,
+                ram_gb: dim("ramGb").ok()?,
+                disk_gb: dim("diskGb").ok()?,
                 gpu: e.get("gpu").map(|g| !g.is_null()).unwrap_or(false),
                 nvme: name.to_ascii_lowercase().contains("nvme"),
                 price_micro: e
@@ -2198,6 +2535,82 @@ mod wait_budget_tests {
 mod tests {
     use super::*;
 
+    const TEST_SCOPE: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn tool_drift_reports_missing() {
+        let listed = tools::ALL
+            .iter()
+            .filter(|name| **name != tools::VM_STOP)
+            .map(|name| (*name).to_string())
+            .collect::<Vec<_>>();
+
+        assert_eq!(tool_drift(&listed), vec!["vm_stop"]);
+    }
+
+    #[test]
+    fn tool_drift_empty_when_all_present() {
+        let listed = tools::ALL
+            .iter()
+            .map(|name| (*name).to_string())
+            .collect::<Vec<_>>();
+
+        assert!(tool_drift(&listed).is_empty());
+    }
+
+    fn provider_for_scope(
+        endpoint: &str,
+        api_key: &str,
+        account_identity: &str,
+    ) -> Machine0Provider {
+        Machine0Provider::new(Machine0Spec {
+            endpoint: endpoint.to_string(),
+            api_key: api_key.to_string(),
+            account_identity: account_identity.to_string(),
+            name: "dev".to_string(),
+            image: String::new(),
+            size: String::new(),
+            size_req: SizeReq::default(),
+            region: String::new(),
+            provision_flake: String::new(),
+            ssh_user: String::new(),
+            key_path: "/tmp/test-key".into(),
+            pubkey: String::new(),
+            max_instances: 1,
+            max_lifetime_secs: 0,
+            skip_ready_wait: true,
+        })
+    }
+
+    #[test]
+    fn pending_scope_survives_credential_rotation_and_default_port_spelling() {
+        let old_key = provider_for_scope(
+            "https://example-host.test/mcp",
+            "credential-a",
+            "MACHINE0_API_KEY",
+        );
+        let rotated_key = provider_for_scope(
+            "https://example-host.test:443/mcp",
+            "credential-b",
+            "MACHINE0_API_KEY",
+        );
+        assert_eq!(old_key.pending_scope(), rotated_key.pending_scope());
+
+        let root = tempfile::tempdir().unwrap();
+        let registry = root.path().join("vps");
+        pending::record_at(&registry, &old_key.pending_scope(), "accepted").unwrap();
+        let admission = admit_create(
+            Ok(vec![]),
+            pending::names_at(&registry, &rotated_key.pending_scope()),
+            "next",
+            1,
+        );
+        assert!(
+            admission.is_err(),
+            "the unresolved slot must count after rotation"
+        );
+    }
+
     #[test]
     fn create_admission_fails_closed_when_the_list_errors() {
         let secret_error = "https://secret.example/token=abc";
@@ -2205,6 +2618,18 @@ mod tests {
             (
                 "provider failure",
                 Err(anyhow!("{secret_error}")),
+                false,
+                true,
+            ),
+            (
+                "authentication failure",
+                Err(anyhow!("HTTP 401 unauthorized")),
+                false,
+                true,
+            ),
+            (
+                "list timeout",
+                Err(anyhow!("request timed out")),
                 false,
                 true,
             ),
@@ -2302,6 +2727,23 @@ mod tests {
     }
 
     #[test]
+    fn stale_or_unaccepted_intent_cannot_authorize_adoption() {
+        let root = tempfile::tempdir().unwrap();
+        let record = pending::record_at(&root.path().join("vps"), TEST_SCOPE, "dev").unwrap();
+
+        let error = validate_adoption_record(&record).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("no correlated provider acceptance")
+        );
+        assert_eq!(
+            pending::read_at(&root.path().join("vps"), TEST_SCOPE, "dev").unwrap(),
+            Some(record)
+        );
+    }
+
+    #[test]
     fn an_unlisted_pending_create_is_unresolved_not_created_again() {
         assert_eq!(
             admit_create(Ok(vec![]), Ok(vec!["dev".to_string()]), "dev", 5,).unwrap(),
@@ -2313,33 +2755,60 @@ mod tests {
     }
 
     #[test]
-    fn definite_create_refusal_retires_the_reservation_but_ambiguous_error_keeps_it() {
+    fn definite_refusal_retires_but_mismatched_reply_keeps_the_generation_counted() {
         let root = tempfile::tempdir().unwrap();
         let registry = root.path().join("vps");
-        pending::record_at(&registry, "definite").unwrap();
+        let definite_record = pending::record_at(&registry, TEST_SCOPE, "definite").unwrap();
         let refusal = mcp::DefiniteRefusal::new("machine0 vm_create: invalid image".to_string());
         let refusal: anyhow::Error = refusal.into();
         assert!(mcp::is_definite_refusal(&refusal));
         retire_pending_after_create_error_at(
             &registry,
+            TEST_SCOPE,
             "definite",
+            &definite_record.generation,
             mcp::is_definite_refusal(&refusal),
         )
         .unwrap();
-        assert!(pending::names_at(&registry).unwrap().is_empty());
+        assert!(pending::names_at(&registry, TEST_SCOPE).unwrap().is_empty());
 
-        pending::record_at(&registry, "ambiguous").unwrap();
-        let ambiguous = anyhow!("machine0 vm_create: transport timeout");
+        let auth_record = pending::record_at(&registry, TEST_SCOPE, "auth-refused").unwrap();
+        let auth_refusal = crate::provider::lifecycle_status_error(
+            "machine0",
+            "mcp vm_create",
+            reqwest::StatusCode::UNAUTHORIZED,
+        );
+        assert!(crate::provider::is_provider_auth_expired(&auth_refusal));
+        retire_pending_after_create_error_at(
+            &registry,
+            TEST_SCOPE,
+            "auth-refused",
+            &auth_record.generation,
+            mcp::is_definite_refusal(&auth_refusal)
+                || crate::provider::is_provider_auth_expired(&auth_refusal),
+        )
+        .unwrap();
+        assert!(pending::names_at(&registry, TEST_SCOPE).unwrap().is_empty());
+
+        let ambiguous_record = pending::record_at(&registry, TEST_SCOPE, "ambiguous").unwrap();
+        let ambiguous =
+            anyhow!("machine0 mcp vm_create: response id did not match persisted request id");
         assert!(!mcp::is_definite_refusal(&ambiguous));
         retire_pending_after_create_error_at(
             &registry,
+            TEST_SCOPE,
             "ambiguous",
+            &ambiguous_record.generation,
             mcp::is_definite_refusal(&ambiguous),
         )
         .unwrap();
         assert_eq!(
-            pending::names_at(&registry).unwrap(),
+            pending::names_at(&registry, TEST_SCOPE).unwrap(),
             vec!["ambiguous".to_string()]
+        );
+        assert_eq!(
+            pending::read_at(&registry, TEST_SCOPE, "ambiguous").unwrap(),
+            Some(ambiguous_record)
         );
     }
 
@@ -2666,6 +3135,29 @@ mod tests {
     }
 
     #[test]
+    fn parse_size_list_skips_rows_whose_dims_overflow_u32() {
+        // THE-3328: `as u32` wrapped 2^32 + 1 to 1, so a bogus row could be
+        // ranked by pick_size on a wrapped dimension.
+        let over = u64::from(u32::MAX) + 2;
+        for field in ["vcpu", "ramGb", "diskGb"] {
+            let mut row =
+                json!({"size":"bogus","vcpu":4,"ramGb":8,"diskGb":80,"pricePerHourMicro":1});
+            row[field] = json!(over);
+            let sizes = parse_size_list(&json!({ "sizes": [
+                row,
+                {"size":"ok","vcpu":2,"ramGb":4,"diskGb":40,"pricePerHourMicro":10}
+            ]}));
+            let names: Vec<&str> = sizes.iter().map(|s| s.name.as_str()).collect();
+            assert_eq!(names, vec!["ok"], "{field} overflow must drop the row");
+        }
+        // u32::MAX itself still fits.
+        let max = parse_size_list(&json!({ "sizes": [
+            {"size":"max","vcpu":u32::MAX,"ramGb":1,"diskGb":1}
+        ]}));
+        assert_eq!(max[0].vcpu, u32::MAX);
+    }
+
+    #[test]
     fn pick_size_cheapest_meeting_all_dims() {
         let s = sample_sizes();
         // ≥2 cpu / ≥4 GB ⇒ cheapest is "large" (not the pricier nvme/xl).
@@ -2934,9 +3426,198 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn destroy_keeps_local_state_when_the_mcp_endpoint_answers_404() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        const PUBKEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIgVgF3FLyN2aHUalBpkk3cMVfTgD+7TrbdfTAcSvLvB thegn";
+        // A stateful MCP server answers an expired session with HTTP 404 Not
+        // Found; that says nothing about whether the VM still exists.
+        let (endpoint, _server) = mcp::tests::fault_server(|_| {
+            b"HTTP/1.1 404 Not Found\r\nContent-Length: 15\r\nConnection: close\r\n\r\nsession expired"
+                .to_vec()
+        })
+        .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let key_path = tmp.path().join("id_ed25519");
+        let name = "tg-m0-session";
+        let provider = Machine0Provider::new(Machine0Spec {
+            endpoint,
+            api_key: "k".into(),
+            name: name.into(),
+            image: String::new(),
+            size: String::new(),
+            size_req: SizeReq::default(),
+            region: String::new(),
+            provision_flake: String::new(),
+            ssh_user: String::new(),
+            key_path: key_path.clone(),
+            pubkey: PUBKEY.into(),
+            max_instances: 0,
+            max_lifetime_secs: 0,
+            skip_ready_wait: true,
+            account_identity: String::new(),
+        });
+        let account = thegn_core::managed_ssh::account_label(&key_path);
+        thegn_core::managed_ssh::record_authorized("machine0", &account, name, &key_path, PUBKEY)
+            .unwrap();
+        pending::record_at(
+            &crate::vps::registry::dir(),
+            &provider.pending_scope(),
+            name,
+        )
+        .unwrap();
+
+        let error = provider
+            .destroy(name)
+            .await
+            .expect_err("a transport 404 must not read as an already-destroyed VM");
+
+        assert!(format!("{error:#}").contains("404"), "{error:#}");
+        assert!(
+            thegn_core::managed_ssh::read("machine0", &account, name)
+                .unwrap()
+                .is_some(),
+            "SSH custody must survive a refused destroy"
+        );
+        assert_eq!(
+            pending::names_at(&crate::vps::registry::dir(), &provider.pending_scope()).unwrap(),
+            vec![name.to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn destroy_does_not_treat_json_rpc_method_not_found_as_vm_absence() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        const PUBKEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIgVgF3FLyN2aHUalBpkk3cMVfTgD+7TrbdfTAcSvLvB thegn";
+        let (endpoint, _server) = mcp::tests::fault_server(|request| {
+            let id = mcp::tests::request_rpc_id(request);
+            let body = format!(
+                r#"{{"jsonrpc":"2.0","id":{id},"error":{{"code":-32601,"message":"Method not found"}}}}"#
+            );
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .into_bytes()
+        })
+        .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let key_path = tmp.path().join("id_ed25519");
+        let name = "tg-m0-rpc-error";
+        let provider = Machine0Provider::new(Machine0Spec {
+            endpoint,
+            api_key: "k".into(),
+            name: name.into(),
+            image: String::new(),
+            size: String::new(),
+            size_req: SizeReq::default(),
+            region: String::new(),
+            provision_flake: String::new(),
+            ssh_user: String::new(),
+            key_path: key_path.clone(),
+            pubkey: PUBKEY.into(),
+            max_instances: 0,
+            max_lifetime_secs: 0,
+            skip_ready_wait: true,
+            account_identity: String::new(),
+        });
+        let account = thegn_core::managed_ssh::account_label(&key_path);
+        thegn_core::managed_ssh::record_authorized("machine0", &account, name, &key_path, PUBKEY)
+            .unwrap();
+        pending::record_at(
+            &crate::vps::registry::dir(),
+            &provider.pending_scope(),
+            name,
+        )
+        .unwrap();
+
+        let error = provider
+            .destroy(name)
+            .await
+            .expect_err("JSON-RPC Method not found is not proof the VM is absent");
+
+        assert!(format!("{error:#}").contains("Method not found"));
+        assert!(
+            thegn_core::managed_ssh::read("machine0", &account, name)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            pending::names_at(&crate::vps::registry::dir(), &provider.pending_scope()).unwrap(),
+            vec![name]
+        );
+    }
+
+    #[tokio::test]
+    async fn destroy_keeps_local_state_when_vm_destroy_transport_is_404() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        const PUBKEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIgVgF3FLyN2aHUalBpkk3cMVfTgD+7TrbdfTAcSvLvB thegn";
+        let (endpoint, _server) = mcp::tests::fault_server(|request| {
+            if request.contains("vm_get_by_name") {
+                let id = mcp::tests::request_rpc_id(request);
+                let body = format!(
+                    r#"{{"jsonrpc":"2.0","id":{id},"result":{{"structuredContent":{{"id":"vm-1","name":"tg-m0-destroy-404","status":"RUNNING"}}}}}}"#
+                );
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .into_bytes()
+            } else {
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 15\r\nConnection: close\r\n\r\nsession expired".to_vec()
+            }
+        })
+        .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let key_path = tmp.path().join("id_ed25519");
+        let name = "tg-m0-destroy-404";
+        let provider = Machine0Provider::new(Machine0Spec {
+            endpoint,
+            api_key: "k".into(),
+            name: name.into(),
+            image: String::new(),
+            size: String::new(),
+            size_req: SizeReq::default(),
+            region: String::new(),
+            provision_flake: String::new(),
+            ssh_user: String::new(),
+            key_path: key_path.clone(),
+            pubkey: PUBKEY.into(),
+            max_instances: 0,
+            max_lifetime_secs: 0,
+            skip_ready_wait: true,
+            account_identity: String::new(),
+        });
+        let account = thegn_core::managed_ssh::account_label(&key_path);
+        thegn_core::managed_ssh::record_authorized("machine0", &account, name, &key_path, PUBKEY)
+            .unwrap();
+        pending::record_at(
+            &crate::vps::registry::dir(),
+            &provider.pending_scope(),
+            name,
+        )
+        .unwrap();
+
+        let error = provider
+            .destroy(name)
+            .await
+            .expect_err("transport 404 after a successful lookup is not VM absence");
+
+        assert!(format!("{error:#}").contains("404"));
+        assert!(
+            thegn_core::managed_ssh::read("machine0", &account, name)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            pending::names_at(&crate::vps::registry::dir(), &provider.pending_scope()).unwrap(),
+            vec![name]
+        );
+    }
+
     #[test]
     fn not_found_detection() {
-        assert!(is_not_found(
+        assert!(!is_not_found(
             "machine0 mcp vm_get_by_name: HTTP 404 Not Found"
         ));
         assert!(is_not_found("machine not found"));
@@ -3035,9 +3716,11 @@ mod tests {
         attest::store_in(
             root.path(),
             &attest::Attestation {
-                version: 1,
+                version: 2,
                 vm_name: "dev".into(),
                 vm_id: "vm-1".into(),
+                controller_id: "controller-1".into(),
+                provider_authority: "https://app.machine0.io:443".into(),
                 flake_identity: "ref:x".into(),
                 attested_at: 1,
             },
@@ -3056,17 +3739,17 @@ mod tests {
     }
 
     #[test]
-    fn retire_local_state_retires_the_pending_create() {
+    fn local_state_retirement_keeps_pending_create_until_explicit_resolution() {
         let root = tempfile::tempdir().unwrap();
         let registry = root.path().join("vps");
-        pending::record_at(&registry, "dev").unwrap();
-        pending::record_at(&registry, "other").unwrap();
+        pending::record_at(&registry, TEST_SCOPE, "dev").unwrap();
+        pending::record_at(&registry, TEST_SCOPE, "other").unwrap();
 
         retire_local_state_in(root.path(), &root.path().join("vps"), "dev").unwrap();
 
         assert_eq!(
-            pending::names_at(&registry).unwrap(),
-            vec!["other".to_string()]
+            pending::names_at(&registry, TEST_SCOPE).unwrap(),
+            vec!["dev".to_string(), "other".to_string()]
         );
     }
 
@@ -3098,13 +3781,13 @@ mod tests {
                     if matches!(
                         admit_create(
                             Ok(listed),
-                            pending::names_at(&registry),
+                            pending::names_at(&registry, TEST_SCOPE),
                             &format!("vm-{index}"),
                             3,
                         ),
                         Ok(pending::Admission::Create)
                     ) {
-                        pending::record_at(&registry, &format!("vm-{index}")).unwrap();
+                        pending::record_at(&registry, TEST_SCOPE, &format!("vm-{index}")).unwrap();
                         created.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     }
                 });
@@ -3116,6 +3799,54 @@ mod tests {
             3,
             "pending reservations must cap lost-response creates at three"
         );
+    }
+
+    #[test]
+    fn multi_process_admission_worker() {
+        let Ok(registry) = std::env::var("THEGN_M0_ADMISSION_WORKER") else {
+            return;
+        };
+        let registry = PathBuf::from(registry);
+        let index = std::env::var("THEGN_M0_ADMISSION_INDEX").unwrap();
+        let lock = crate::vps::registry::open_lock_at(
+            &registry,
+            crate::vps::registry::MACHINE0_CREATE_LOCK,
+        )
+        .unwrap();
+        lock.lock().unwrap();
+        let admitted = matches!(
+            admit_create(
+                Ok(vec![]),
+                pending::names_at(&registry, TEST_SCOPE),
+                &format!("process-{index}"),
+                3,
+            ),
+            Ok(pending::Admission::Create)
+        );
+        if admitted {
+            pending::record_at(&registry, TEST_SCOPE, &format!("process-{index}")).unwrap();
+        }
+    }
+
+    #[test]
+    fn separate_processes_share_the_admission_reservation_lock() {
+        let root = tempfile::tempdir().unwrap();
+        let executable = std::env::current_exe().unwrap();
+        let mut children = Vec::new();
+        for index in 0..8 {
+            children.push(
+                std::process::Command::new(&executable)
+                    .arg("multi_process_admission_worker")
+                    .env("THEGN_M0_ADMISSION_WORKER", root.path())
+                    .env("THEGN_M0_ADMISSION_INDEX", index.to_string())
+                    .spawn()
+                    .unwrap(),
+            );
+        }
+        for mut child in children {
+            assert!(child.wait().unwrap().success());
+        }
+        assert_eq!(pending::names_at(root.path(), TEST_SCOPE).unwrap().len(), 3);
     }
 
     #[test]
@@ -3131,6 +3862,7 @@ mod tests {
                 instance_id: "instance-1".into(),
                 ip: "192.0.2.1".into(),
                 created_at: 1,
+                intent_id: None,
                 owner: String::new(),
                 account: String::new(),
                 worktree: String::new(),
@@ -3326,6 +4058,20 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn vm_for_destroy_only_accepts_explicit_vm_absence_messages() {
+        assert!(
+            vm_for_destroy_response(&Value::String("VM not found".into()), "dev")
+                .unwrap()
+                .is_none()
+        );
+        assert!(vm_for_destroy_response(&Value::String("Method not found".into()), "dev").is_err());
+        let business: anyhow::Error =
+            mcp::DefiniteRefusal::new("machine0 vm_get_by_name: not_found: VM not found".into())
+                .into();
+        assert!(names_absent_vm(&business));
     }
 
     #[test]

@@ -99,7 +99,7 @@ fn an_unfocused_settle_preserves_a_scrolled_window() {
 
     // Simulate the snap `rebuild` performs while unfocused.
     sb.cursor = 0;
-    sb.settle_scroll(&mut model, rect);
+    sb.settle_scroll(&mut model, rect, true);
     assert_eq!(sb.scroll, parked, "an unfocused settle only clamps");
 }
 
@@ -110,7 +110,7 @@ fn a_focused_settle_follows_the_cursor() {
     let (mut model, rect, mut sb) = fixture();
     sb.focused = true;
     sb.cursor = 20;
-    sb.settle_scroll(&mut model, rect);
+    sb.settle_scroll(&mut model, rect, true);
     let frame = build_sidebar(&model, rect, sb.scroll);
     assert!(
         frame.rows.iter().any(|p| p.visible_index == 20),
@@ -129,7 +129,7 @@ fn settle_clamps_a_window_left_past_a_shrunken_list() {
     sb.scroll_by(&mut model, rect, 99);
     model.sidebar_rows.truncate(3);
     sb.cursor = 0;
-    sb.settle_scroll(&mut model, rect);
+    sb.settle_scroll(&mut model, rect, true);
     assert_eq!(sb.scroll, 0, "a list that now fits scrolls back to the top");
 }
 
@@ -169,7 +169,7 @@ fn reanchor_is_a_no_op_before_anything_is_laid_out() {
 fn page_step_follows_the_window_height() {
     let (mut model, rect, mut sb) = fixture();
     assert_eq!(sb.page_step(), 10, "fixed fallback before the first layout");
-    sb.settle_scroll(&mut model, rect);
+    sb.settle_scroll(&mut model, rect, true);
     let geom = sidebar_geom(&model, rect);
     assert_eq!(sb.page_step(), geom.list_rows);
 }

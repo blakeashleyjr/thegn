@@ -19,7 +19,8 @@ fn decode_attributes(attributes: &Properties) -> DecodedSmart {
     let temperature_c = attributes
         .get("temp_sensors")
         .and_then(u16_array_value)
-        .and_then(|sensors| sensors.first().copied())
+        // NVMe reports 0 K for an unimplemented sensor; skip it, never -273 °C.
+        .and_then(|sensors| sensors.into_iter().find(|kelvin| *kelvin > 0))
         .map(|kelvin| i64::from(kelvin) - 273);
     DecodedSmart {
         percent_used: number("percent_used"),
@@ -161,6 +162,12 @@ fn numeric_value(value: &OwnedValue) -> Option<u64> {
     }
 }
 
+/// UDisks2 documents `SmartPowerOnSeconds`/`SmartPowerOnHours` as "0 if
+/// unknown", so zero must not be reported (or shadow another interface's value).
+fn known_power_on_value(value: &OwnedValue) -> Option<u64> {
+    numeric_value(value).filter(|&n| n != 0)
+}
+
 fn float_value(value: &OwnedValue) -> Option<f64> {
     match &**value {
         Value::F64(n) => Some(*n),
@@ -168,11 +175,18 @@ fn float_value(value: &OwnedValue) -> Option<f64> {
     }
 }
 
+/// UDisks2 documents `SmartTemperature` as Kelvin "or 0 if unknown" on both
+/// the ATA and NVMe interfaces, so a non-positive reading is absent.
 fn temperature_value(value: &OwnedValue) -> Option<i64> {
     numeric_value(value)
+        .filter(|kelvin| *kelvin > 0)
         .and_then(|kelvin| i64::try_from(kelvin).ok())
         .map(|kelvin| kelvin - 273)
-        .or_else(|| float_value(value).map(kelvin_to_celsius))
+        .or_else(|| {
+            float_value(value)
+                .filter(|kelvin| *kelvin > 0.0)
+                .map(kelvin_to_celsius)
+        })
 }
 
 fn kelvin_to_celsius(kelvin: f64) -> i64 {
@@ -209,8 +223,8 @@ fn drive_properties(properties: &HashMap<String, OwnedValue>) -> DriveProperties
         serial: property(properties, "Serial", string_value),
         smart_failing: property(properties, "SmartFailing", bool_value),
         bad_sectors: property(properties, "SmartNumBadSectors", numeric_value),
-        power_on_hours: property(properties, "SmartPowerOnHours", numeric_value),
-        power_on_seconds: property(properties, "SmartPowerOnSeconds", numeric_value),
+        power_on_hours: property(properties, "SmartPowerOnHours", known_power_on_value),
+        power_on_seconds: property(properties, "SmartPowerOnSeconds", known_power_on_value),
         temperature_c: properties
             .get("SmartTemperature")
             .and_then(temperature_value),

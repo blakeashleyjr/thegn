@@ -29,8 +29,11 @@ adapter-selection config key or debugger-specific feature flag SHALL be added.
 
 `path`, `run`, and `attach` SHALL resolve the executable in the order
 `[managed_tools.bugstalker].path` → `PATH` → managed BugStalker pin. `setup`
-SHALL take no config and install or verify the managed copy regardless of an
-override or PATH executable. The debugger SHALL be built without a
+SHALL take no config and reuse a verified managed copy regardless of an
+override or PATH executable. A fresh registry-backed install SHALL be documented
+as unavailable in contained mode because its private Cargo cache is unseeded;
+`debug setup` has no unsafe host install option, so users install `bs` separately
+and resolve it from PATH. The debugger SHALL be built without a
 debugger-specific feature flag. BugStalker sessions SHALL be supported only
 on Linux x86-64: `setup`, `run`, and `attach` refuse elsewhere, while `path`
 prints the selected path and tier with a platform note and succeeds.

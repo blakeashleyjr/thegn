@@ -441,8 +441,12 @@ impl DiagnosticsSender {
         if state.closed {
             return Err(LspError::NotAvailable);
         }
-        if let Some(previous) = state.stream(root, identity).map(|s| s.generation) {
-            retire_locked(&mut state, root, identity, previous);
+        if let Some(previous) = state.stream(root, identity).map(|s| s.generation)
+            && retire_locked(&mut state, root, identity, previous)
+        {
+            // The host must reconcile its store against the retirement even
+            // if this registration fails below or the new stream stays quiet.
+            state.signal(&self.shared.notify);
         }
         let root_known = state.active.contains_key(root);
         if !root_known && state.active.len() >= limits::MAX_ROOTS {
@@ -509,7 +513,7 @@ impl DiagnosticsSender {
     /// pending value for it is superseded and the document is marked lost;
     /// without it, the whole stream is marked lost. Either way the host never
     /// presents the previous state as current.
-    pub fn mark_lost(&self, root: &Path, identity: &str, generation: u64, path: Option<&str>) {
+    pub fn mark_lost(&self, root: &Path, identity: &str, generation: u64, path: Option<&Path>) {
         let Some(mut state) = self.shared.lock() else {
             return;
         };
@@ -521,13 +525,15 @@ impl DiagnosticsSender {
             return;
         }
         state.health.dropped = state.health.dropped.saturating_add(1);
-        match path.filter(|path| !path.is_empty() && path.len() <= limits::MAX_IDENTITY_BYTES) {
+        match path.filter(|path| {
+            !path.as_os_str().is_empty() && path_bytes(path) <= limits::MAX_IDENTITY_BYTES
+        }) {
             Some(path) => {
                 let key = DiagnosticKey {
                     root: root.to_path_buf(),
                     server_identity: identity.to_string(),
                     generation,
-                    path: PathBuf::from(path),
+                    path: path.to_path_buf(),
                 };
                 state.remove_pending(&key); // superseded by the lost publication
                 state.mark_loss(key);
@@ -1546,7 +1552,12 @@ mod tests {
         fn counts_stale_lost_publications_and_defensive_delivery_rejection() {
             let (tx, rx) = diagnostics_channel();
             let generation = tx.register(Path::new("/r"), "rust").unwrap();
-            tx.mark_lost(Path::new("/r"), "rust", generation + 1, Some("/r/a.rs"));
+            tx.mark_lost(
+                Path::new("/r"),
+                "rust",
+                generation + 1,
+                Some(Path::new("/r/a.rs")),
+            );
             assert_eq!(rx.queue_stats().unwrap().counters.stale_rejected, 1);
 
             tx.publish(pd("/r", "rust", generation, 1, "/r/a.rs", vec![]));
@@ -1556,16 +1567,70 @@ mod tests {
         }
 
         #[test]
+        fn register_over_a_live_stream_wakes_the_host_to_reconcile() {
+            let (tx, rx) = diagnostics_channel();
+            let old = tx.register(Path::new("/r"), "rust").unwrap();
+            tx.publish(pd("/r", "rust", old, 1, "/r/a.rs", vec![diag("old")]));
+            assert!(rx.wait());
+            assert!(!rx.wake_pending());
+
+            let new = tx.register(Path::new("/r"), "rust").unwrap();
+            assert_ne!(old, new);
+            assert!(
+                rx.wake_pending(),
+                "an implicit retirement must wake the host to drop retired data"
+            );
+            let active = rx.take_retirements().expect("retirement recorded");
+            assert!(!active.iter().any(|stream| stream.generation == old));
+            assert_conserved(&rx);
+        }
+
+        #[test]
         fn lost_publication_supersession_is_not_a_capacity_rejection() {
             let (tx, rx) = diagnostics_channel();
             let generation = tx.register(Path::new("/r"), "rust").unwrap();
             tx.publish(pd("/r", "rust", generation, 1, "/r/a.rs", vec![]));
-            tx.mark_lost(Path::new("/r"), "rust", generation, Some("/r/a.rs"));
+            tx.mark_lost(
+                Path::new("/r"),
+                "rust",
+                generation,
+                Some(Path::new("/r/a.rs")),
+            );
 
             let stats = rx.queue_stats().unwrap();
             assert_eq!(stats.pending_documents, 0);
             assert_eq!(stats.counters.admitted, 1);
             assert_eq!(stats.counters.rejected_capacity, 0);
+        }
+
+        #[test]
+        fn lost_publication_keeps_non_utf8_document_identity() {
+            let root = Path::new("/tmp/proj");
+            let Some(path) = crate::plugin::platform::non_utf8_path_for_test(root) else {
+                return;
+            };
+            let (tx, rx) = diagnostics_channel();
+            let generation = tx.register(root, "rust").unwrap();
+            tx.publish(PublishedDiagnostics {
+                root: root.to_path_buf(),
+                path: path.clone(),
+                scope: crate::lsp::classify_location(root, &path),
+                diagnostics: vec![diag("old")],
+                server_identity: "rust".into(),
+                generation,
+                sequence: 1,
+                complete: true,
+            });
+
+            tx.mark_lost(root, "rust", generation, Some(&path));
+
+            let marks = rx.take_loss_marks();
+            assert_eq!(marks.documents.len(), 1);
+            assert_eq!(
+                marks.documents[0].path.as_os_str().as_encoded_bytes(),
+                path.as_os_str().as_encoded_bytes()
+            );
+            assert_eq!(rx.queue_stats().unwrap().pending_documents, 0);
         }
 
         #[test]

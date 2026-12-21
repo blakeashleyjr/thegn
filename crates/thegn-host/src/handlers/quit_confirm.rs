@@ -88,7 +88,7 @@ pub(crate) fn second_press(open: Option<QuitKind>, action: Option<&Action>) -> O
 /// picker, ...) is open. Those menus swallow every Ctrl chord, so without this
 /// the documented quit key was dead until the menu was dismissed. Only a Ctrl
 /// chord counts: plain keys belong to the menu (`q` cancels it). Returns the
-/// quit to request, which still goes through [`request`] and so honours
+/// quit to request, which still goes through `request` and so honours
 /// `ui.confirm_quit`. Pure.
 pub(crate) fn modal_quit_request(
     open: Option<QuitKind>,
@@ -114,7 +114,7 @@ pub(crate) fn request(
     kind: QuitKind,
     counts: impl FnOnce() -> (usize, usize),
 ) -> bool {
-    let open = active_menu.as_ref().and_then(is_quit_prompt).is_some();
+    let open = active_menu.as_ref().and_then(is_quit_prompt) == Some(kind);
     if should_prompt(confirm_quit, open) {
         let (kept, closed) = counts();
         *active_menu = Some(menu(kind, kept, closed));
@@ -163,6 +163,40 @@ mod tests {
     }
 
     #[test]
+    fn detach_prompt_keys_match_the_documented_contract() {
+        // Enter accepts the highlighted row; Down selects Cancel from the
+        // default Confirm row. Ctrl-c and Ctrl-g cancel directly.
+        use crate::menu::MenuOutcome;
+        use termwiz::input::{KeyCode, Modifiers};
+        let confirm = MenuChoice::Confirm {
+            tag: TAG,
+            arg: "detach".into(),
+        };
+        let mut prompt = menu(QuitKind::Detach, 1, 0);
+        assert!(matches!(
+            prompt.handle_key(&KeyCode::DownArrow, Modifiers::NONE),
+            MenuOutcome::Pending
+        ));
+        assert!(matches!(
+            prompt.handle_key(&KeyCode::Enter, Modifiers::NONE),
+            MenuOutcome::Pick(MenuChoice::Dismiss)
+        ));
+        let mut prompt = menu(QuitKind::Detach, 1, 0);
+        assert!(matches!(
+            prompt.handle_key(&KeyCode::Enter, Modifiers::NONE),
+            MenuOutcome::Pick(c) if c == confirm
+        ));
+        assert!(matches!(
+            menu(QuitKind::Detach, 1, 0).handle_key(&KeyCode::Char('c'), Modifiers::CTRL),
+            MenuOutcome::Cancel
+        ));
+        assert!(matches!(
+            menu(QuitKind::Detach, 1, 0).handle_key(&KeyCode::Char('g'), Modifiers::CTRL),
+            MenuOutcome::Cancel
+        ));
+    }
+
+    #[test]
     fn second_press_table() {
         let d = Some(QuitKind::Detach);
         assert_eq!(second_press(d, Some(&Action::Quit)), Some(QuitKind::Detach));
@@ -191,6 +225,16 @@ mod tests {
         let mut off = None;
         assert!(request(false, &mut off, QuitKind::Detach, || (1, 0)));
         assert!(off.is_none());
+    }
+
+    #[test]
+    fn request_reprompts_when_the_open_quit_prompt_is_for_another_kind() {
+        let mut menu_slot = Some(menu(QuitKind::Detach, 1, 0));
+        assert!(!request(true, &mut menu_slot, QuitKind::Kill, || (2, 1)));
+        assert_eq!(
+            menu_slot.as_ref().and_then(is_quit_prompt),
+            Some(QuitKind::Kill)
+        );
     }
 
     #[test]

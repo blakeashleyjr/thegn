@@ -59,6 +59,15 @@ commands. Re-running it also repairs an instance whose daemon still runs a
 replaced binary, and `just update` (status) lists such daemons. Only processes of
 that instance (same state dir and binary) are stopped. See `docs/just-recipes.md`.
 
+Release archives that pass checksum and, unless `--no-attest` is used,
+provenance verification are cached in
+`~/.cache/thegn/update-artifacts` by release tag and SHA-256. Updating stable
+and dev to the same release reuses the cached archive. If a download fails, save
+the complete archive and its `.sha256` sidecar, then pass the archive path with
+`--from-file` to `just update stable TAG` or `just update dev release=TAG`.
+Downloads use a per-read timeout, so a transfer can continue beyond 600 seconds
+while it makes progress, and report the bytes received when they fail.
+
 ## Launching the dev instance from a desktop entry
 
 `just devel-desktop` prints a `.desktop` entry to stdout and writes nothing. Install it yourself:
@@ -84,6 +93,9 @@ instance finds the dev `thegn`. NixOS login shells reset `PATH`, so a pane's
 shell may still resolve the stable `thegn`; run `$THEGN_BIN` there.
 `thegn doctor` names that mismatch ("`thegn` on PATH is X, not this binary
 (Y)") and a pane that belongs to the other instance.
+Local `thegn api call` commands also verify the daemon's channel before making
+the request, and include the daemon's channel and state-scope identity in their
+JSON reply.
 
 The live scripts and the first-run net trace no longer override
 `XDG_RUNTIME_DIR` either. Daemon sockets are hashed per state dir, so a fresh

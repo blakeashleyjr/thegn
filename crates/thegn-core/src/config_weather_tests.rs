@@ -27,8 +27,9 @@ fn a_missing_provider_key_defaults_to_wttr_in_but_a_reserved_one_disables() {
     assert!(c.is_active());
 
     // Key present but reserved ⇒ the enum's infallible `Deserialize` warns and
-    // yields the ENUM default (`none`) ⇒ inert. Emphatically NOT a silent
-    // fallback to wttr.in, which would be egress the user never chose.
+    // keeps the reserved kind (THE-3351), which `poll_secs` treats as inert.
+    // Emphatically NOT a silent fallback to wttr.in, which would be egress the
+    // user never chose.
     for body in [
         "enabled = true\nprovider = \"open_meteo\"",
         "enabled = true\nprovider = \"openweathermap\"",
@@ -36,7 +37,7 @@ fn a_missing_provider_key_defaults_to_wttr_in_but_a_reserved_one_disables() {
         "enabled = true\nprovider = \"owm\"",
     ] {
         let c = parse(body);
-        assert_eq!(c.provider, WeatherProviderKind::None, "{body}");
+        assert!(c.provider.is_reserved(), "{body}");
         assert_eq!(c.poll_secs(), None, "{body}");
     }
 }

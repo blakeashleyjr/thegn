@@ -18,6 +18,21 @@ use thegn_svc::fly::{FlyProvider, FlySpec};
 use thegn_svc::provider::RemoteProvider;
 use thegn_svc::vps::registry;
 
+fn scoped_key(token: &str, name: &str) -> registry::ScopedKey {
+    let authority =
+        thegn_svc::provider::authority_key(thegn_svc::fly::machines::DEFAULT_API_BASE).unwrap();
+    let account = registry::account_fingerprint("fly", &authority, token);
+    let controller = thegn_svc::vps::controller::controller_id().unwrap();
+    registry::ScopedKey::new(
+        "fly",
+        &authority,
+        &account,
+        &controller,
+        &thegn_svc::fly::app_name(name),
+    )
+    .unwrap()
+}
+
 fn ephemeral_key(dir: &Path) -> (std::path::PathBuf, String) {
     let key = dir.join("id_ed25519");
     let out = Command::new("ssh-keygen")
@@ -44,6 +59,7 @@ fn live_shell_and_docker() {
     unsafe { std::env::set_var("THEGN_DIR", tmp.path()) };
     let (key_path, pubkey) = ephemeral_key(tmp.path());
     let name = format!("tg-live-{}", std::process::id());
+    let ledger_key = scoped_key(&token, &name);
     let spec = FlySpec {
         api_base: String::new(),
         graphql_url: String::new(),
@@ -71,7 +87,8 @@ fn live_shell_and_docker() {
         let result = async {
             let handle = created?;
             eprintln!("[{name}] created: {:?}", handle.exec);
-            let rec = registry::read(&name).ok_or_else(|| anyhow::anyhow!("no ledger record"))?;
+            let rec = registry::read_scoped_at(&registry::dir(), &ledger_key)?
+                .ok_or_else(|| anyhow::anyhow!("no scoped ledger record"))?.record;
             anyhow::ensure!(rec.state == "ready" && rec.provider == "fly", "ledger not finalized");
             anyhow::ensure!(!rec.ip.is_empty(), "dedicated IPv4 recorded");
             eprintln!("[{name}] ip={}", rec.ip);
@@ -109,7 +126,7 @@ fn live_shell_and_docker() {
 
         eprintln!("[{name}] destroying (deletes app, releases IPv4)…");
         prov.destroy(&name).await.expect("destroy");
-        assert!(registry::read(&name).is_none(), "ledger cleared");
+        assert!(registry::read_scoped_at(&registry::dir(), &ledger_key).unwrap().is_none(), "ledger cleared");
         prov.destroy(&name).await.expect("idempotent destroy");
 
         result.expect("lifecycle assertions");

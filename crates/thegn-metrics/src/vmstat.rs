@@ -50,9 +50,16 @@ impl VmstatReader {
             self.file = Some(File::open(&self.path).ok()?);
         }
         let file = self.file.as_ref()?;
+        // Read to EOF, doubling the buffer whenever it fills. Growing only
+        // once per call would parse a truncated file whose last line could be
+        // a cut-off counter ("pgsteal_direct 12" of "12345"), yielding a bogus
+        // value and a reclaim-rate spike on the next tick.
         let mut filled = 0;
         let mut failed = false;
         loop {
+            if filled == self.buf.len() {
+                self.buf.resize(self.buf.len() * 2, 0);
+            }
             match file.read_at(&mut self.buf[filled..], filled as u64) {
                 Ok(0) => break,
                 Ok(read) => filled += read,
@@ -60,24 +67,6 @@ impl VmstatReader {
                     failed = true;
                     break;
                 }
-            }
-            if filled == self.buf.len() {
-                self.buf.resize(self.buf.len() * 2, 0);
-                filled = 0;
-                loop {
-                    match file.read_at(&mut self.buf[filled..], filled as u64) {
-                        Ok(0) => break,
-                        Ok(read) => filled += read,
-                        Err(_) => {
-                            failed = true;
-                            break;
-                        }
-                    }
-                    if filled == self.buf.len() {
-                        break;
-                    }
-                }
-                break;
             }
         }
         if failed || filled == 0 {
@@ -155,5 +144,25 @@ mod tests {
         assert_eq!(reader.pgsteal_direct(), Some(11));
         assert_eq!(reader.buf.as_ptr(), grown_ptr);
         assert_eq!(reader.buf.capacity(), grown_capacity);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reader_never_parses_a_truncated_counter_past_two_buffer_lengths() {
+        use super::VmstatReader;
+        use std::fs;
+
+        let dir = tempfile::tempdir().expect("private fixture directory");
+        let path = dir.path().join("vmstat");
+        // Place the counter so the 16 KiB boundary (one growth past the
+        // initial 8 KiB) cuts its value after "pgsteal_direct 12".
+        let prefix = b"pgsteal_direct 12";
+        let mut contents = vec![b'x'; 16 * 1024 - prefix.len() - 1];
+        contents.push(b'\n');
+        contents.extend_from_slice(b"pgsteal_direct 12345\n");
+        fs::write(&path, &contents).unwrap();
+
+        let mut reader = VmstatReader::at(path);
+        assert_eq!(reader.pgsteal_direct(), Some(12345));
     }
 }

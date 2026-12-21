@@ -277,6 +277,16 @@ impl GpuModel {
                             (watts_mw as f32 / (cap_w as f32 * 1000.0)).clamp(0.0, 1.0)
                         })
                 }));
+            } else {
+                history.busy.push_optional(None);
+                history.vcn.push_optional(None);
+                history.memory.push_optional(None);
+                history.gtt.push_optional(None);
+                history.clocks.push_optional(None);
+                history.power.push_optional(None);
+                for ring in &mut history.activity {
+                    ring.push_optional(None);
+                }
             }
         }
     }

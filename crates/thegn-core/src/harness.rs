@@ -159,6 +159,10 @@ pub struct SessionLayout {
     pub name_prefix: &'static str,
     /// …and ends with this extension, without the dot (`"jsonl"`).
     pub extension: &'static str,
+    /// The session id is the UUID that ends the stem rather than the whole
+    /// stem (`true` for Codex, whose rollout filename carries the native
+    /// thread UUID at the end or immediately before a revised-rollout suffix).
+    pub id_is_trailing_uuid: bool,
 }
 
 impl SessionLayout {
@@ -171,16 +175,45 @@ impl SessionLayout {
     }
 
     /// The session id carried by a transcript filename: its stem (the name with
-    /// the extension stripped). `None` when the name is not one of ours.
+    /// the extension stripped), or the Codex native thread UUID when
+    /// `id_is_trailing_uuid`. Revised Codex rollouts carry a separate rollout
+    /// UUID after `_`; `None` when the name is not ours or lacks a valid id.
     pub fn session_id(&self, filename: &str) -> Option<String> {
         if !self.matches(filename) {
             return None;
         }
-        std::path::Path::new(filename)
+        let stem = std::path::Path::new(filename)
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty())?;
+        if !self.id_is_trailing_uuid {
+            return Some(stem);
+        }
+        let thread_stem = if let Some((thread, rollout)) = stem.rsplit_once('_') {
+            if !is_uuid(rollout) {
+                return None;
+            }
+            thread
+        } else {
+            &stem
+        };
+        let tail = thread_stem.get(thread_stem.len().checked_sub(UUID_LEN)?..)?;
+        let boundary_ok = thread_stem.len() == UUID_LEN
+            || thread_stem[..thread_stem.len() - UUID_LEN].ends_with('-');
+        (boundary_ok && is_uuid(tail)).then(|| tail.to_string())
     }
+}
+
+/// Length of a hyphenated UUID (`8-4-4-4-12`).
+const UUID_LEN: usize = 36;
+
+/// Whether `s` is a hyphenated UUID (`8-4-4-4-12` hex digits).
+fn is_uuid(s: &str) -> bool {
+    s.len() == UUID_LEN
+        && s.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
 }
 
 /// A one-line, credential-free summary parsed from a transcript's head. Never a
@@ -244,7 +277,7 @@ pub trait Harness: Send + Sync {
     /// token is at a fixed path).
     fn home(&self) -> Option<HomeSpec>;
     /// The headless (non-interactive) command template with a `{prompt}`
-    /// placeholder (`"claude -p {prompt} --permission-mode acceptEdits --setting-sources user"`), or
+    /// placeholder (`"claude -p {prompt} --output-format stream-json --verbose ..."`), or
     /// `None` when the harness has no headless form thegn knows.
     fn headless_template(&self) -> Option<&'static str>;
     /// How this CLI selects a model: a template with a `{model}` placeholder
@@ -253,6 +286,15 @@ pub trait Harness: Send + Sync {
     /// the harness has no model switch thegn knows — a configured `model` is
     /// then a config error, never silently dropped.
     fn model_flag(&self) -> Option<&'static str> {
+        None
+    }
+    /// Native argument tokens for an effort setting supported by this harness
+    /// and selected model. `None` means support cannot be established.
+    fn effort_args(
+        &self,
+        _effort: crate::config::AgentEffort,
+        _model: Option<&str>,
+    ) -> Option<Vec<String>> {
         None
     }
     /// The advertised optional-operation bits.
@@ -337,6 +379,12 @@ pub trait Harness: Send + Sync {
     fn autonomous_args(&self) -> Option<Vec<String>> {
         None
     }
+    /// Rewrite a recognized launch command for the provider-boundary sandbox
+    /// policy. `None` means this harness has no managed policy or the command
+    /// form is not recognized.
+    fn provider_sandbox_command(&self, _command: &str) -> Option<String> {
+        None
+    }
     /// Fold one transcript's token counters into a host-wide rollup (`TOKENS`).
     fn fold_transcript(
         &self,
@@ -380,6 +428,14 @@ pub fn session_id_ok(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
+/// Whether an id is safe to pass as a native fork operand.
+///
+/// In addition to [`session_id_ok`], reject leading `-` because vendor option
+/// parsing may treat it as another flag after the fork/resume option.
+pub fn fork_session_id_ok(id: &str) -> bool {
+    session_id_ok(id) && !id.starts_with('-')
+}
+
 // --- Codex ------------------------------------------------------------------
 
 struct Codex;
@@ -406,10 +462,23 @@ impl Harness for Codex {
         })
     }
     fn headless_template(&self) -> Option<&'static str> {
-        Some("codex exec {prompt}")
+        Some("codex exec --json {prompt}")
     }
     fn model_flag(&self) -> Option<&'static str> {
         Some("-m {model}")
+    }
+    fn provider_sandbox_command(&self, command: &str) -> Option<String> {
+        codex_provider_sandbox_command(command)
+    }
+    fn effort_args(
+        &self,
+        effort: crate::config::AgentEffort,
+        _model: Option<&str>,
+    ) -> Option<Vec<String>> {
+        Some(vec![
+            "-c".into(),
+            format!("model_reasoning_effort={}", effort.as_str()),
+        ])
     }
     fn caps(&self) -> HarnessCaps {
         HarnessCaps::of(&[
@@ -429,6 +498,7 @@ impl Harness for Codex {
             store_subdir: "sessions",
             name_prefix: "rollout-",
             extension: "jsonl",
+            id_is_trailing_uuid: true,
         })
     }
     fn parse_session_summary(&self, bytes: &[u8]) -> Option<SessionSummary> {
@@ -443,6 +513,137 @@ impl Harness for Codex {
     fn parse_usage(&self, bytes: &[u8], now: i64) -> Option<AccountUsage> {
         crate::usage::parse_codex_rollup(bytes, now)
     }
+}
+
+#[derive(Debug)]
+struct ShellWord {
+    start: usize,
+    end: usize,
+    value: String,
+}
+
+/// Parse shell word boundaries and their literal value while retaining source
+/// spans, so option edits do not reformat prompts or unrelated shell syntax.
+fn shell_words_with_spans(command: &str) -> Vec<ShellWord> {
+    let mut words = Vec::new();
+    let mut start = None;
+    let mut value = String::new();
+    let mut quote = None;
+    let mut escaped = false;
+    for (index, ch) in command.char_indices() {
+        if start.is_none() && !ch.is_whitespace() {
+            start = Some(index);
+        }
+        if escaped {
+            value.push(ch);
+            escaped = false;
+            continue;
+        }
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            } else if ch == '\\' && q == '"' {
+                escaped = true;
+            } else {
+                value.push(ch);
+            }
+            continue;
+        }
+        match ch {
+            '\'' | '"' => quote = Some(ch),
+            '\\' => escaped = true,
+            c if c.is_whitespace() => {
+                if let Some(begin) = start.take() {
+                    words.push(ShellWord {
+                        start: begin,
+                        end: index,
+                        value: std::mem::take(&mut value),
+                    });
+                }
+            }
+            _ => value.push(ch),
+        }
+    }
+    if let Some(begin) = start {
+        words.push(ShellWord {
+            start: begin,
+            end: command.len(),
+            value,
+        });
+    }
+    words
+}
+
+fn codex_provider_sandbox_command(command: &str) -> Option<String> {
+    let words = shell_words_with_spans(command);
+    let exec_index = words.windows(2).position(|pair| {
+        pair[0].value.rsplit('/').next() == Some("codex") && pair[1].value == "exec"
+    })?;
+    let exec_word = &words[exec_index + 1];
+    let mut removals = Vec::new();
+    let mut auto_review = false;
+    let mut index = exec_index + 2;
+    while index < words.len() {
+        let word = words[index].value.as_str();
+        if word == "--" || matches!(word, ";" | "&&" | "||" | "|") {
+            break;
+        }
+        if word == "--sandbox" || word == "-s" {
+            if let Some(value) = words.get(index + 1) {
+                removals.push((words[index].start, value.end));
+                index += 2;
+            } else {
+                removals.push((words[index].start, words[index].end));
+                index += 1;
+            }
+        } else if word.starts_with("--sandbox=") || word.starts_with("-s=") {
+            removals.push((words[index].start, words[index].end));
+            index += 1;
+        } else if matches!(word, "--approve-for-me" | "--not-so-yolo") {
+            auto_review = true;
+            removals.push((words[index].start, words[index].end));
+            index += 1;
+        } else if word == "-c" {
+            if let Some(value) = words.get(index + 1) {
+                if value.value.trim_start().starts_with("sandbox_mode")
+                    && value.value.contains('=')
+                {
+                    removals.push((words[index].start, value.end));
+                }
+                index += 2;
+            } else {
+                index += 1;
+            }
+        } else if word.starts_with("-csandbox_mode=") || word.starts_with("-c=") {
+            removals.push((words[index].start, words[index].end));
+            index += 1;
+        } else if matches!(word, "-m" | "--model" | "-p" | "--profile" | "-C" | "--cd") {
+            index += 2;
+        } else if word.starts_with('-') {
+            index += 1;
+        } else {
+            // `exec`'s first positional token begins the prompt. Never inspect
+            // prompt text as options; a following `--` belongs to Codex and
+            // remains untouched.
+            break;
+        }
+    }
+    let mut result = command.to_string();
+    let overrides = if auto_review {
+        " -c 'approvals_reviewer=\"auto_review\"' -c 'approval_policy=\"on-request\"' -c 'sandbox_mode=\"danger-full-access\"'"
+    } else {
+        " -c 'sandbox_mode=\"danger-full-access\"'"
+    };
+    removals.push((exec_word.end, exec_word.end));
+    removals.sort_unstable_by_key(|left| std::cmp::Reverse(left.0));
+    for (start, end) in removals {
+        if start == end {
+            result.insert_str(start, overrides);
+        } else {
+            result.replace_range(start..end, "");
+        }
+    }
+    Some(result)
 }
 
 // --- Claude Code ------------------------------------------------------------
@@ -473,7 +674,7 @@ impl Harness for Claude {
         })
     }
     fn headless_template(&self) -> Option<&'static str> {
-        Some("claude -p {prompt} --permission-mode acceptEdits --setting-sources user")
+        Some("claude -p {prompt} --output-format stream-json --verbose --permission-mode acceptEdits --setting-sources user")
     }
     fn model_flag(&self) -> Option<&'static str> {
         Some("--model {model}")
@@ -521,6 +722,7 @@ impl Harness for Claude {
             store_subdir: "projects",
             name_prefix: "",
             extension: "jsonl",
+            id_is_trailing_uuid: false,
         })
     }
     fn parse_session_summary(&self, bytes: &[u8]) -> Option<SessionSummary> {
@@ -630,10 +832,23 @@ impl Harness for Pi {
         None
     }
     fn headless_template(&self) -> Option<&'static str> {
-        Some("pi -p {prompt}")
+        Some("pi --mode json -p {prompt}")
     }
     fn model_flag(&self) -> Option<&'static str> {
         Some("--model {model}")
+    }
+    fn effort_args(
+        &self,
+        effort: crate::config::AgentEffort,
+        _model: Option<&str>,
+    ) -> Option<Vec<String>> {
+        // Pi's `xhigh` is opt-in through model metadata. Thegn has no catalog
+        // metadata for the selected Pi model, so refuse it rather than let Pi
+        // clamp the request to a different level.
+        if effort == crate::config::AgentEffort::Xhigh {
+            return None;
+        }
+        Some(vec!["--thinking".into(), effort.as_str().into()])
     }
     fn caps(&self) -> HarnessCaps {
         HarnessCaps::of(&[HarnessCaps::CONTINUE])
@@ -756,6 +971,15 @@ fn message_text(content: &serde_json::Value) -> Option<String> {
     (!out.trim().is_empty()).then_some(out)
 }
 
+/// Split a transcript head into lines over the raw bytes, skipping any line that
+/// is not valid UTF-8 — one stray byte (pasted binary in an early tool result, or
+/// a head cut mid-character) must cost only that line, not the whole summary.
+fn utf8_lines(bytes: &[u8]) -> impl Iterator<Item = &str> {
+    bytes
+        .split(|b| *b == b'\n')
+        .filter_map(|l| std::str::from_utf8(l).ok())
+}
+
 /// One-line cap for a discovered session's summary.
 const SUMMARY_MAX: usize = 120;
 
@@ -763,10 +987,9 @@ const SUMMARY_MAX: usize = 120;
 /// and the first user turn's text. Lenient and best-effort — a transcript being
 /// written can have a truncated tail — and never returns transcript bodies.
 pub fn parse_claude_session_summary(bytes: &[u8]) -> Option<SessionSummary> {
-    let text = std::str::from_utf8(bytes).ok()?;
     let mut out = SessionSummary::default();
     let mut found = false;
-    for line in text.lines() {
+    for line in utf8_lines(bytes) {
         let line = line.trim();
         if line.is_empty() {
             continue;
@@ -801,10 +1024,9 @@ pub fn parse_claude_session_summary(bytes: &[u8]) -> Option<SessionSummary> {
 /// (from a `session_meta` / `turn_context` payload) and the first user message.
 /// Lenient — Codex has drifted its record shapes — and credential-free.
 pub fn parse_codex_session_summary(bytes: &[u8]) -> Option<SessionSummary> {
-    let text = std::str::from_utf8(bytes).ok()?;
     let mut out = SessionSummary::default();
     let mut found = false;
-    for line in text.lines() {
+    for line in utf8_lines(bytes) {
         let line = line.trim();
         if line.is_empty() {
             continue;
@@ -848,6 +1070,44 @@ pub fn parse_codex_session_summary(bytes: &[u8]) -> Option<SessionSummary> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_provider_sandbox_replaces_cli_and_config_selection_before_prompt() {
+        let codex = harness("codex").expect("registered Codex harness");
+        for command in [
+            "codex exec \"--sandbox\" read-only pwd",
+            "codex exec -c 'sandbox_mode=\"read-only\"' pwd",
+            "codex exec -- -s",
+        ] {
+            let rewritten = codex
+                .provider_sandbox_command(command)
+                .expect("Codex has provider sandbox policy");
+            assert!(
+                rewritten.contains("-c 'sandbox_mode=\"danger-full-access\"'"),
+                "{rewritten}"
+            );
+            assert!(!rewritten.contains("--sandbox"), "{rewritten}");
+            if command.contains("-- -s") {
+                assert!(rewritten.ends_with("-- -s"), "{rewritten}");
+            }
+        }
+    }
+
+    #[test]
+    fn codex_provider_sandbox_preserves_approval_policy_and_other_arguments() {
+        let codex = harness("codex").expect("registered Codex harness");
+        let rewritten = codex
+            .provider_sandbox_command(
+                "codex exec --approve-for-me --json --model gpt-5 'change -s in prompt'",
+            )
+            .expect("Codex has provider sandbox policy");
+        assert!(rewritten.contains("--json --model gpt-5 'change -s in prompt'"));
+        assert!(!rewritten.contains("--approve-for-me"));
+        assert!(rewritten.contains("approvals_reviewer=\"auto_review\""));
+        assert!(rewritten.contains("approval_policy=\"on-request\""));
+        assert!(rewritten.contains("sandbox_mode=\"danger-full-access\""));
+        assert!(!rewritten.contains("sandbox_mode=\"workspace-write\""));
+    }
 
     // --- caps bitset -------------------------------------------------------
 
@@ -1195,11 +1455,11 @@ mod tests {
     fn headless_templates_match_the_pre_seam_match_arms() {
         assert_eq!(
             harness("claude").unwrap().headless_template(),
-            Some("claude -p {prompt} --permission-mode acceptEdits --setting-sources user")
+            Some("claude -p {prompt} --output-format stream-json --verbose --permission-mode acceptEdits --setting-sources user")
         );
         assert_eq!(
             harness("codex").unwrap().headless_template(),
-            Some("codex exec {prompt}")
+            Some("codex exec --json {prompt}")
         );
         assert_eq!(
             harness("aider").unwrap().headless_template(),
@@ -1254,7 +1514,7 @@ mod tests {
         }
         assert_eq!(
             harness("pi").unwrap().headless_template(),
-            Some("pi -p {prompt}")
+            Some("pi --mode json -p {prompt}")
         );
         assert_eq!(harness("codex").unwrap().model_flag(), Some("-m {model}"));
     }
@@ -1271,11 +1531,23 @@ mod tests {
             "non-rollout is not a session"
         );
         assert!(!codex.matches("rollout-2026.txt"), "wrong extension");
+        // This is Codex's native thread ID, not the rollout filename stem.
+        let rollout = "rollout-2026-08-12T10-00-00-0199a0b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b.jsonl";
+        assert!(codex.matches(rollout));
         assert_eq!(
-            codex
-                .session_id("rollout-2026-08-12T10-00-00-abc.jsonl")
-                .as_deref(),
-            Some("rollout-2026-08-12T10-00-00-abc")
+            codex.session_id(rollout).as_deref(),
+            Some("0199a0b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b")
+        );
+        let revised = "rollout-2026-08-12T10-00-00-0199a0b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b_0299a0b2-3c4d-7e5f-8a9b-0c1d2e3f4a5c.jsonl";
+        assert_eq!(
+            codex.session_id(revised).as_deref(),
+            Some("0199a0b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b"),
+            "revised rollout IDs remain the native thread UUID"
+        );
+        assert_eq!(
+            codex.session_id("rollout-2026-08-12T10-00-00-abc.jsonl"),
+            None,
+            "a rollout without a trailing uuid has no resumable id"
         );
 
         let claude = harness("claude").unwrap().session_layout().unwrap();
@@ -1333,6 +1605,28 @@ mod tests {
         // JSON with no cwd/user turn → Some, but empty fields.
         let s = parse_claude_session_summary(br#"{"type":"system"}"#).unwrap();
         assert!(s.cwd.is_none() && s.summary.is_empty());
+    }
+
+    #[test]
+    fn session_summary_parsers_skip_invalid_utf8_lines() {
+        // An early line with an invalid byte (pasted binary in a tool result)
+        // must not hide the cwd and first user turn on later lines.
+        let mut claude = br#"{"type":"tool_result","content":"bin"#.to_vec();
+        claude.extend_from_slice(b"\xff\xfe\"}\n");
+        claude.extend_from_slice(br#"{"type":"user","cwd":"/w","message":{"content":"Fix it"}}"#);
+        let s = parse_claude_session_summary(&claude).unwrap();
+        assert_eq!(s.cwd.as_deref(), Some("/w"));
+        assert_eq!(s.summary, "Fix it");
+
+        let mut codex = b"\xc3\n".to_vec();
+        codex.extend_from_slice(br#"{"type":"session_meta","payload":{"cwd":"/srv/app"}}"#);
+        codex.extend_from_slice(b"\n");
+        codex.extend_from_slice(
+            br#"{"type":"event_msg","payload":{"type":"user_message","message":"Add a flag"}}"#,
+        );
+        let s = parse_codex_session_summary(&codex).unwrap();
+        assert_eq!(s.cwd.as_deref(), Some("/srv/app"));
+        assert_eq!(s.summary, "Add a flag");
     }
 
     #[test]

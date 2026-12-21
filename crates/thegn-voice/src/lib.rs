@@ -1,5 +1,10 @@
 //! Native audio/inference leaf. No core, host, terminal, or database dependency.
 //! Native handles belong exclusively to the disposable voice worker process.
+// Every public type implements Debug (Rust API Guidelines C-DEBUG).
+#![warn(missing_debug_implementations)]
+#[cfg(all(test, unix))]
+#[path = "build_support.rs"]
+mod build_support;
 #[cfg(all(
     feature = "native",
     any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))
@@ -50,11 +55,13 @@ pub fn preview_snippet(text: &str) -> &str {
 /// Streaming area resampler. Carries fractional frames across callbacks;
 /// averages channels and integrates each input frame over 16 kHz output bins.
 /// Memory and output rate are independent of the hardware sample rate.
+#[derive(Debug)]
 pub struct Normalizer {
     rate: u32,
     channels: usize,
     filled: u32,
     sum: f64,
+    partial_frame: Vec<f32>,
 }
 impl Normalizer {
     pub fn new(rate: u32, channels: usize) -> Self {
@@ -64,34 +71,57 @@ impl Normalizer {
             channels,
             filled: 0,
             sum: 0.0,
+            partial_frame: Vec::with_capacity(channels),
         }
     }
     pub fn push(&mut self, input: &[f32], output: &mut Vec<f32>, limit: usize) {
-        for frame in input.chunks_exact(self.channels) {
-            let value = frame
-                .iter()
-                .map(|x| {
-                    if x.is_finite() {
-                        x.clamp(-1.0, 1.0) as f64
-                    } else {
-                        0.0
-                    }
-                })
-                .sum::<f64>()
-                / self.channels as f64;
-            let mut remaining = SAMPLE_RATE as u32;
-            while remaining > 0 {
-                let n = remaining.min(self.rate - self.filled);
-                self.sum += value * n as f64;
-                self.filled += n;
-                remaining -= n;
-                if self.filled == self.rate {
-                    if output.len() < limit {
-                        output.push((self.sum / self.rate as f64) as f32);
-                    }
-                    self.filled = 0;
-                    self.sum = 0.0;
+        let mut offset = 0;
+        if !self.partial_frame.is_empty() {
+            let needed = self.channels - self.partial_frame.len();
+            let take = needed.min(input.len());
+            self.partial_frame.extend_from_slice(&input[..take]);
+            offset = take;
+            if self.partial_frame.len() == self.channels {
+                let partial_frame = std::mem::take(&mut self.partial_frame);
+                self.push_frame(&partial_frame, output, limit);
+                self.partial_frame = partial_frame;
+                self.partial_frame.clear();
+            } else {
+                return;
+            }
+        }
+        let complete_len = (input.len() - offset) / self.channels * self.channels;
+        for frame in input[offset..offset + complete_len].chunks_exact(self.channels) {
+            self.push_frame(frame, output, limit);
+        }
+        self.partial_frame
+            .extend_from_slice(&input[offset + complete_len..]);
+    }
+
+    fn push_frame(&mut self, frame: &[f32], output: &mut Vec<f32>, limit: usize) {
+        let value = frame
+            .iter()
+            .map(|x| {
+                if x.is_finite() {
+                    x.clamp(-1.0, 1.0) as f64
+                } else {
+                    0.0
                 }
+            })
+            .sum::<f64>()
+            / self.channels as f64;
+        let mut remaining = SAMPLE_RATE as u32;
+        while remaining > 0 {
+            let n = remaining.min(self.rate - self.filled);
+            self.sum += value * n as f64;
+            self.filled += n;
+            remaining -= n;
+            if self.filled == self.rate {
+                if output.len() < limit {
+                    output.push((self.sum / self.rate as f64) as f32);
+                }
+                self.filled = 0;
+                self.sum = 0.0;
             }
         }
     }
@@ -121,7 +151,7 @@ pub fn wav(samples: &[f32]) -> Vec<u8> {
 
 /// Revisions to the same window replace its tail. When a window advances,
 /// merge the longest word overlap, preserving the committed prefix.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct RollingTranscript {
     prefix: String,
     tail: String,
@@ -129,22 +159,22 @@ pub struct RollingTranscript {
 }
 impl RollingTranscript {
     pub fn update(&mut self, start: usize, text: &str) -> String {
-        let text = preview_tail(text);
+        let text = preview_tail(text).trim();
+        let words: Vec<_> = text.split_whitespace().collect();
         if start != self.start {
             let old: Vec<_> = self.tail.split_whitespace().collect();
-            let new: Vec<_> = text.split_whitespace().collect();
-            let overlap = (1..=old.len().min(new.len()).min(256))
+            let overlap = (1..=old.len().min(words.len()).min(256))
                 .rev()
                 .find(|&n| {
                     old[old.len() - n..]
                         .iter()
-                        .zip(&new[..n])
+                        .zip(&words[..n])
                         .all(|(a, b)| a.eq_ignore_ascii_case(b))
                 })
                 .unwrap_or(0);
             // Languages without word separators need character overlap. Keep
             // the search finite even when a remote provider returns huge text.
-            if overlap == 0 && old.len() == 1 && new.len() == 1 && !self.tail.is_ascii() {
+            if overlap == 0 && old.len() == 1 && words.len() == 1 && !self.tail.is_ascii() {
                 let keep = self
                     .tail
                     .char_indices()
@@ -172,7 +202,7 @@ impl RollingTranscript {
             self.prefix = preview_tail(&self.prefix).into();
             self.start = start;
         }
-        self.tail = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        self.tail = words.join(" ");
         format!("{}{}", self.prefix, self.tail).trim().into()
     }
 }
@@ -223,6 +253,19 @@ mod tests {
         }
     }
     #[test]
+    fn resampling_carries_partial_channel_frames_across_callbacks() {
+        let mut normalizer = Normalizer::new(16_000, 2);
+        let mut output = Vec::new();
+
+        normalizer.push(&[0.2], &mut output, 10);
+        assert!(output.is_empty());
+        normalizer.push(&[0.4, 0.6, 0.8, 1.0], &mut output, 10);
+
+        let mut unsplit = Vec::new();
+        Normalizer::new(16_000, 2).push(&[0.2, 0.4, 0.6, 0.8, 1.0], &mut unsplit, 10);
+        assert_eq!(output, unsplit);
+    }
+    #[test]
     fn wav_has_exact_pcm_header() {
         let w = wav(&[0.0, 1.0, -1.0]);
         assert_eq!(w.len(), 50);
@@ -245,5 +288,21 @@ mod tests {
         assert_eq!(r.update(1, "世界另见"), "你好世界另见");
         let huge = "界".repeat(100_000);
         assert!(r.update(2, &huge).len() <= 64 * 1024 + 1);
+    }
+
+    #[test]
+    fn rolling_transcript_normalizes_whitespace_without_resplitting() {
+        let mut r = RollingTranscript::default();
+        assert_eq!(r.update(0, "  one   two\nthree  "), "one two three");
+        assert_eq!(r.update(0, "one\t two   four"), "one two four");
+        assert_eq!(r.update(1, "two   four   five"), "one two four five");
+    }
+
+    #[test]
+    fn rolling_transcript_trims_window_edges_for_character_overlap() {
+        let mut r = RollingTranscript::default();
+        assert_eq!(r.update(0, "你好世界"), "你好世界");
+        assert_eq!(r.update(1, "世界再见 "), "你好世界再见");
+        assert_eq!(r.update(2, "再见朋友"), "你好世界再见朋友");
     }
 }

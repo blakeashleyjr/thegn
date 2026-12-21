@@ -150,6 +150,15 @@ pub fn create_symlink(_target: &Path, _link: &Path, _is_dir: bool) -> std::io::R
     }
 }
 
+/// True when `mode`'s whole file-format field (`S_IFMT`) equals `kind`. A
+/// `contains` test is wrong here: `S_IFSOCK` and `S_IFLNK` include the
+/// `S_IFREG` bit and `S_IFBLK` includes the `S_IFDIR` bit.
+#[cfg(unix)]
+fn mode_is_file_type(mode: nix::sys::stat::mode_t, kind: nix::sys::stat::SFlag) -> bool {
+    use nix::sys::stat::SFlag;
+    SFlag::from_bits_truncate(mode) & SFlag::S_IFMT == kind
+}
+
 /// Open an existing regular file without following its final path component.
 ///
 /// The returned descriptor is checked after opening, so callers can safely
@@ -160,8 +169,170 @@ pub fn open_regular_file_nofollow(path: &Path) -> std::io::Result<std::fs::File>
     open_regular_file(path, true)
 }
 
+/// Open or create a private append log without following its final component.
+/// Unix opens write-only and nonblocking so write-only files remain usable and
+/// a raced FIFO is rejected without waiting for a peer.
+pub fn open_log_append(path: &Path) -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use nix::fcntl::{OFlag, open};
+        use nix::sys::stat::{Mode, SFlag, fchmod, fstat};
+        use nix::unistd::geteuid;
+        let fd = open(
+            path,
+            OFlag::O_WRONLY
+                | OFlag::O_APPEND
+                | OFlag::O_CREAT
+                | OFlag::O_NOFOLLOW
+                | OFlag::O_NONBLOCK
+                | OFlag::O_CLOEXEC,
+            Mode::from_bits_truncate(0o600),
+        )
+        .map_err(nix_io_error)?;
+        let stat = fstat(&fd).map_err(nix_io_error)?;
+        if SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT != SFlag::S_IFREG
+            || stat.st_uid != geteuid().as_raw()
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "log entry is not an owned regular file",
+            ));
+        }
+        if stat.st_mode & 0o7777 != 0o600 {
+            fchmod(&fd, Mode::from_bits_truncate(0o600)).map_err(nix_io_error)?;
+        }
+        Ok(std::fs::File::from(fd))
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+    }
+}
+
+/// Rotate an oversized owned log through a pinned parent directory and only
+/// when the active entry still names the descriptor whose size was checked.
+pub fn rotate_log_if_over(path: &Path, cap_bytes: u64) -> std::io::Result<bool> {
+    rotate_log_if_over_checked(path, cap_bytes, || {})
+}
+
+#[cfg(test)]
+pub(crate) fn rotate_log_if_over_with_hook(
+    path: &Path,
+    cap_bytes: u64,
+    before_identity_check: impl FnOnce(),
+) -> std::io::Result<bool> {
+    rotate_log_if_over_checked(path, cap_bytes, before_identity_check)
+}
+
+fn rotate_log_if_over_checked(
+    path: &Path,
+    cap_bytes: u64,
+    before_identity_check: impl FnOnce(),
+) -> std::io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use nix::fcntl::{AtFlags, OFlag, open, openat, renameat};
+        #[cfg(not(target_os = "solaris"))]
+        use nix::fcntl::{Flock, FlockArg};
+        use nix::sys::stat::{Mode, SFlag, fchmod, fstat, fstatat};
+        use nix::unistd::geteuid;
+        use std::fs::File;
+        use std::os::unix::ffi::OsStrExt;
+        let parent = path.parent().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "log path has no parent")
+        })?;
+        let name = path.file_name().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "log path has no name")
+        })?;
+        let parent_fd = open(
+            parent,
+            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(nix_io_error)?;
+        let fd = match openat(
+            &parent_fd,
+            name,
+            OFlag::O_WRONLY
+                | OFlag::O_APPEND
+                | OFlag::O_NONBLOCK
+                | OFlag::O_NOFOLLOW
+                | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(nix::errno::Errno::EACCES) => openat(
+                &parent_fd,
+                name,
+                OFlag::O_RDONLY | OFlag::O_NONBLOCK | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(nix_io_error)?,
+            Err(error) => return Err(nix_io_error(error)),
+        };
+        let opened = fstat(&fd).map_err(nix_io_error)?;
+        if SFlag::from_bits_truncate(opened.st_mode) & SFlag::S_IFMT != SFlag::S_IFREG
+            || opened.st_uid != geteuid().as_raw()
+        {
+            return Ok(false);
+        }
+        #[cfg(not(target_os = "solaris"))]
+        let locked = Flock::lock(File::from(fd), FlockArg::LockExclusive)
+            .map_err(|(_, error)| nix_io_error(error))?;
+        #[cfg(not(target_os = "solaris"))]
+        let fd = &*locked;
+        #[cfg(target_os = "solaris")]
+        let file = File::from(fd);
+        #[cfg(target_os = "solaris")]
+        let fd = &file;
+        let stat = fstat(fd).map_err(nix_io_error)?;
+        if SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT != SFlag::S_IFREG
+            || stat.st_uid != geteuid().as_raw()
+        {
+            return Ok(false);
+        }
+        if stat.st_size as u64 <= cap_bytes {
+            return Ok(false);
+        }
+        let mut rotated = name.as_bytes().to_vec();
+        rotated.extend_from_slice(b".1");
+        let rotated = std::ffi::CString::new(rotated).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid log name")
+        })?;
+        let name = std::ffi::CString::new(name.as_bytes()).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid log name")
+        })?;
+        before_identity_check();
+        let current = fstatat(&parent_fd, name.as_c_str(), AtFlags::AT_SYMLINK_NOFOLLOW)
+            .map_err(nix_io_error)?;
+        if current.st_dev != stat.st_dev
+            || current.st_ino != stat.st_ino
+            || current.st_uid != stat.st_uid
+        {
+            return Ok(false);
+        }
+        if stat.st_mode & 0o7777 != 0o600 {
+            fchmod(fd, Mode::from_bits_truncate(0o600)).map_err(nix_io_error)?;
+        }
+        // Advisory lock on the checked descriptor serializes competing startup
+        // rotators; after acquiring it, recheck the current name above.
+        renameat(&parent_fd, name.as_c_str(), &parent_fd, rotated.as_c_str())
+            .map_err(nix_io_error)?;
+        Ok(true)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = before_identity_check;
+        let _ = (path, cap_bytes);
+        Ok(false)
+    }
+}
+
 /// Open a regular file while following a final-component symlink.
-fn open_regular_file_following(path: &Path) -> std::io::Result<std::fs::File> {
+pub(crate) fn open_regular_file_following(path: &Path) -> std::io::Result<std::fs::File> {
     open_regular_file(path, false)
 }
 
@@ -184,27 +355,32 @@ fn open_regular_file(path: &Path, nofollow: bool) -> std::io::Result<std::fs::Fi
             Mode::empty(),
         )
         .map_err(|error| {
-            if error == nix::errno::Errno::ELOOP {
+            // ELOOP is ambiguous for a no-follow open: the leaf may be a
+            // symlink, or an intermediate symlink may form a loop.
+            if nofollow && error == nix::errno::Errno::ELOOP {
                 std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
-                    format!("{} is a symlink, not a regular file", path.display()),
+                    format!(
+                        "could not resolve {} without following symlinks",
+                        path.display()
+                    ),
                 )
             } else {
                 std::io::Error::from_raw_os_error(error as i32)
             }
         })?;
         let stat = fstat(&fd).map_err(|error| std::io::Error::from_raw_os_error(error as i32))?;
-        let file_type = SFlag::from_bits_truncate(stat.st_mode);
-        if !file_type.contains(SFlag::S_IFREG) {
-            let kind = if file_type.contains(SFlag::S_IFIFO) {
+        if !mode_is_file_type(stat.st_mode, SFlag::S_IFREG) {
+            let file_type = SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT;
+            let kind = if file_type == SFlag::S_IFIFO {
                 "FIFO"
-            } else if file_type.contains(SFlag::S_IFSOCK) {
+            } else if file_type == SFlag::S_IFSOCK {
                 "socket"
-            } else if file_type.contains(SFlag::S_IFBLK) {
+            } else if file_type == SFlag::S_IFBLK {
                 "block device"
-            } else if file_type.contains(SFlag::S_IFCHR) {
+            } else if file_type == SFlag::S_IFCHR {
                 "character device"
-            } else if file_type.contains(SFlag::S_IFDIR) {
+            } else if file_type == SFlag::S_IFDIR {
                 "directory"
             } else {
                 "non-regular file"
@@ -274,6 +450,20 @@ impl std::error::Error for SecretFileError {}
 /// are refused. The managed store uses the separate stricter no-follow checks above.
 /// The returned string is trimmed; callers treat an empty value as missing.
 pub fn read_owner_only_secret_file(path: &Path, max_bytes: u64) -> Result<String, SecretFileError> {
+    read_secret_file(path, max_bytes, true)
+}
+
+/// Read a host credential from one open handle and refuse all group or world access.
+/// The returned string is trimmed; callers validate its format after trimming.
+pub fn read_private_secret_file(path: &Path, max_bytes: u64) -> Result<String, SecretFileError> {
+    read_secret_file(path, max_bytes, false)
+}
+
+fn read_secret_file(
+    path: &Path,
+    max_bytes: u64,
+    allow_group_access: bool,
+) -> Result<String, SecretFileError> {
     let file = open_regular_file_following(path).map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
             match std::fs::symlink_metadata(path) {
@@ -304,7 +494,13 @@ pub fn read_owner_only_secret_file(path: &Path, max_bytes: u64) -> Result<String
                 path.display()
             )));
         }
-        if mode & 0o070 != 0 {
+        if !allow_group_access && mode & 0o070 != 0 {
+            return Err(SecretFileError::Refused(format!(
+                "secret file {} is group-accessible (mode {mode:o}); refusing to read it (remove group permission bits)",
+                path.display()
+            )));
+        }
+        if allow_group_access && mode & 0o070 != 0 {
             warn_group_access_once(path);
         }
     }
@@ -323,6 +519,60 @@ pub fn read_owner_only_secret_file(path: &Path, max_bytes: u64) -> Result<String
         .map_err(|_| {
             SecretFileError::Refused(format!("secret file {} is not valid UTF-8", path.display()))
         })
+}
+
+/// Read a worker credential only when the resolved file has exact mode `0600`.
+/// Metadata and content are taken from the same open handle to avoid a second
+/// path lookup between the permission check and the read.
+pub fn read_worker_secret_file(path: &Path, max_bytes: u64) -> Result<String, SecretFileError> {
+    let file = open_regular_file_following(path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            SecretFileError::NotFound
+        } else {
+            SecretFileError::Refused(format!("secret file {}: {error}", path.display()))
+        }
+    })?;
+    let metadata = secret_metadata(path, file.metadata())?;
+    check_secret_owner(path, owned_by_current_user_or_root(&metadata))?;
+    if ensure_single_link_regular_file(&metadata).is_err() {
+        return Err(SecretFileError::Refused(format!(
+            "secret file {} has other hard links; refusing to read it",
+            path.display()
+        )));
+    }
+    if full_mode_bits_from_metadata(&metadata) != Some(0o600) {
+        return Err(SecretFileError::Refused(format!(
+            "worker credential file {} must have exact mode 600; refusing to read it",
+            path.display()
+        )));
+    }
+    let bytes = read_secret_bytes(file, max_bytes).map_err(|error| {
+        SecretFileError::Refused(format!("secret file {}: {error}", path.display()))
+    })?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(SecretFileError::Refused(format!(
+            "secret file {} exceeds size limit ({max_bytes} bytes); refusing to read it",
+            path.display()
+        )));
+    }
+    String::from_utf8(bytes)
+        .map(|value| value.trim().to_string())
+        .map_err(|_| {
+            SecretFileError::Refused(format!("secret file {} is not valid UTF-8", path.display()))
+        })
+}
+
+fn full_mode_bits_from_metadata(metadata: &std::fs::Metadata) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        Some(metadata.permissions().mode() & 0o7777)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        None
+    }
 }
 
 fn owned_by_current_user_or_root(metadata: &std::fs::Metadata) -> bool {
@@ -536,6 +786,32 @@ pub fn create_owner_only_exclusive(path: &Path) -> std::io::Result<std::fs::File
         return Err(error);
     }
     Ok(file)
+}
+
+/// Exclusively create an owner-only file while preventing other processes
+/// from opening it for reading until the returned handle closes. Windows
+/// allows rename sharing but denies read and write sharing during the brief
+/// interval in which the inherited DACL is replaced.
+pub fn create_owner_only_exclusive_unreadable(path: &Path) -> std::io::Result<std::fs::File> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_DELETE;
+        let mut options = std::fs::OpenOptions::new();
+        options
+            .write(true)
+            .create_new(true)
+            .share_mode(FILE_SHARE_DELETE);
+        let file = options.open(path)?;
+        if let Err(error) = restrict_to_owner(path) {
+            return Err(error);
+        }
+        Ok(file)
+    }
+    #[cfg(not(windows))]
+    {
+        create_owner_only_exclusive(path)
+    }
 }
 
 #[cfg(unix)]
@@ -759,18 +1035,36 @@ pub fn hard_linked_files(dir: &Path) -> std::io::Result<Vec<(PathBuf, u64)>> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error),
     };
+    let paths = entries
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    hard_linked_paths(paths, hard_link_entry_extra)
+}
+
+fn hard_linked_paths(
+    paths: impl IntoIterator<Item = PathBuf>,
+    mut entry_extra: impl FnMut(&Path) -> std::io::Result<Option<u64>>,
+) -> std::io::Result<Vec<(PathBuf, u64)>> {
     let mut linked = Vec::new();
-    for entry in entries {
-        let entry = entry?;
-        let path = entry.path();
-        let metadata = std::fs::symlink_metadata(&path)?;
-        let extra = extra_hard_links(&metadata);
-        if extra > 0 {
+    for path in paths {
+        if let Some(extra) = entry_extra(&path)?
+            && extra > 0
+        {
             linked.push((path, extra));
         }
     }
     linked.sort_by(|left, right| left.0.cmp(&right.0));
     Ok(linked)
+}
+
+/// Extra hard links of one scanned directory entry, read without following
+/// symlinks. An entry unlinked between the listing and this read is `None`.
+fn hard_link_entry_extra(path: &Path) -> std::io::Result<Option<u64>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(Some(extra_hard_links(&metadata))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 /// Carry an existing config's permissions to its replacement while limiting
@@ -868,10 +1162,39 @@ pub struct PrivateDir {
 const PRIVATE_TEMP_PREFIX: &str = ".secret.tmp-";
 
 impl PrivateDir {
+    /// Capture the identity of the directory held by this handle.
+    pub(crate) fn identity_handle(&self) -> std::io::Result<same_file::Handle> {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsFd as _;
+            same_file::Handle::from_file(std::fs::File::from(self.fd.as_fd().try_clone_to_owned()?))
+        }
+        #[cfg(not(unix))]
+        {
+            same_file::Handle::from_path(&self.path)
+        }
+    }
+
     /// Return the path used to open this directory. The held handle remains
     /// authoritative if that path is later renamed or replaced.
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Restrict this held directory to owner-only access.
+    pub fn restrict_to_owner(&self) -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            use nix::sys::stat::{Mode, fchmod};
+            fchmod(&self.fd, Mode::from_bits_truncate(0o700)).map_err(nix_io_error)
+        }
+        #[cfg(not(unix))]
+        {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "cannot establish owner-only directory permissions on this platform",
+            ))
+        }
     }
 
     /// Read an existing owner-owned regular child file without following a
@@ -983,14 +1306,26 @@ impl PrivateDir {
     /// The returned name can be passed to [`Self::remove_file`] for cleanup.
     #[cfg(unix)]
     pub fn create_owner_only_temp(&self, bytes: &[u8]) -> std::io::Result<(String, PathBuf)> {
+        self.create_owner_only_temp_with_prefix("prompt-", bytes)
+    }
+
+    /// Create an owner-only temporary file with a caller-selected filename
+    /// prefix beneath this pinned directory.
+    #[cfg(unix)]
+    pub fn create_owner_only_temp_with_prefix(
+        &self,
+        prefix: &str,
+        bytes: &[u8],
+    ) -> std::io::Result<(String, PathBuf)> {
         use nix::fcntl::{OFlag, openat};
         use nix::sys::stat::Mode;
 
         for _ in 0..8 {
-            let name = format!("prompt-{}", temp_token());
+            let name = format!("{prefix}{}", temp_token());
+            let name_path = single_component(&name)?;
             let fd = match openat(
                 &self.fd,
-                name.as_str(),
+                name_path,
                 OFlag::O_CREAT
                     | OFlag::O_EXCL
                     | OFlag::O_NOFOLLOW
@@ -1047,6 +1382,31 @@ impl PrivateDir {
         }
     }
 
+    /// Open an existing regular child for read and write without following a
+    /// leaf symlink, relative to this held directory handle. The file is not
+    /// created or truncated.
+    #[cfg(unix)]
+    pub fn open_regular_nofollow_read_write(&self, name: &str) -> std::io::Result<std::fs::File> {
+        let name_path = single_component(name)?;
+        use nix::fcntl::{OFlag, openat};
+        use nix::sys::stat::{SFlag, fstat};
+        let fd = openat(
+            &self.fd,
+            name_path,
+            OFlag::O_RDWR | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC | OFlag::O_NONBLOCK,
+            nix::sys::stat::Mode::empty(),
+        )
+        .map_err(nix_io_error)?;
+        let stat = fstat(&fd).map_err(nix_io_error)?;
+        if SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT != SFlag::S_IFREG {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "private directory entry is not a regular file",
+            ));
+        }
+        Ok(std::fs::File::from(fd))
+    }
+
     /// Check for an entry without following a leaf symlink.
     pub fn entry_exists_nofollow(&self, name: &str) -> std::io::Result<bool> {
         let name_path = single_component(name)?;
@@ -1067,6 +1427,36 @@ impl PrivateDir {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
                 Err(error) => Err(error),
             }
+        }
+    }
+
+    /// Check that `name` still refers to the same directory inode held by
+    /// `child`, without following a replacement symlink.
+    pub fn child_is_same_directory(&self, name: &str, child: &PrivateDir) -> std::io::Result<bool> {
+        #[cfg(unix)]
+        let name_path = single_component(name)?;
+        #[cfg(unix)]
+        {
+            use nix::fcntl::AtFlags;
+            use nix::sys::stat::{SFlag, fstat, fstatat};
+            let held = fstat(&child.fd).map_err(nix_io_error)?;
+            let named = match fstatat(&self.fd, name_path, AtFlags::AT_SYMLINK_NOFOLLOW) {
+                Ok(named) => named,
+                Err(nix::errno::Errno::ENOENT) => return Ok(false),
+                Err(error) => return Err(nix_io_error(error)),
+            };
+            Ok(
+                SFlag::from_bits_truncate(named.st_mode).contains(SFlag::S_IFDIR)
+                    && held.st_dev == named.st_dev
+                    && held.st_ino == named.st_ino,
+            )
+        }
+        #[cfg(not(unix))]
+        {
+            let Some(current) = self.open_child_nofollow(name)? else {
+                return Ok(false);
+            };
+            Ok(current.identity_handle()? == child.identity_handle()?)
         }
     }
 
@@ -1107,6 +1497,66 @@ impl PrivateDir {
         #[cfg(not(unix))]
         {
             rename_replace(&self.path.join(from_path), &self.path.join(to_path))
+        }
+    }
+
+    /// Rename one child without replacing an existing destination, relative
+    /// to this held directory handle.
+    pub fn rename_child_noreplace(&self, from: &str, to: &str) -> std::io::Result<()> {
+        let from_path = single_component(from)?;
+        let to_path = single_component(to)?;
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        {
+            use nix::fcntl::{RenameFlags, renameat2};
+            match renameat2(
+                &self.fd,
+                from_path,
+                &self.fd,
+                to_path,
+                RenameFlags::RENAME_NOREPLACE,
+            ) {
+                Ok(()) => return Ok(()),
+                Err(nix::errno::Errno::EEXIST) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        "rename destination already exists",
+                    ));
+                }
+                Err(nix::errno::Errno::EINVAL | nix::errno::Errno::ENOSYS) => {}
+                Err(error) => return Err(nix_io_error(error)),
+            }
+        }
+        #[cfg(unix)]
+        {
+            use nix::fcntl::{AtFlags, renameat};
+            use nix::sys::stat::fstatat;
+            match fstatat(&self.fd, to_path, AtFlags::AT_SYMLINK_NOFOLLOW) {
+                Ok(_) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        "rename destination already exists",
+                    ));
+                }
+                Err(nix::errno::Errno::ENOENT) => {}
+                Err(error) => return Err(nix_io_error(error)),
+            }
+            renameat(&self.fd, from_path, &self.fd, to_path).map_err(nix_io_error)
+        }
+        #[cfg(not(unix))]
+        {
+            let from_path = self.path.join(from_path);
+            let to_path = self.path.join(to_path);
+            match std::fs::symlink_metadata(&to_path) {
+                Ok(_) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        "rename destination already exists",
+                    ));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+            std::fs::rename(from_path, to_path)
         }
     }
 
@@ -1156,6 +1606,99 @@ impl PrivateDir {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
                 Err(error) => Err(error),
             }
+        }
+    }
+
+    /// Exclusively create a private child directory relative to this held
+    /// directory, then open it without following a replacement symlink.
+    pub(crate) fn create_private_child_dir_exclusive(
+        &self,
+        name: &str,
+    ) -> std::io::Result<PrivateDir> {
+        let name_path = single_component(name)?;
+        #[cfg(unix)]
+        {
+            use nix::sys::stat::{Mode, mkdirat};
+            mkdirat(&self.fd, name_path, Mode::from_bits_truncate(0o700)).map_err(nix_io_error)?;
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::create_dir(self.path.join(name_path))?;
+            restrict_dir_to_owner(&self.path.join(name_path))?;
+        }
+        self.open_child_nofollow(name)?.ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "new private child directory could not be opened without following links",
+            )
+        })
+    }
+
+    /// Open or create one private child directory relative to this held handle.
+    /// A newly created entry is followed by a sync of this directory so its
+    /// name is durable before callers publish data beneath it.
+    pub fn ensure_private_child_dir(&self, name: &str) -> std::io::Result<PrivateDir> {
+        let name_path = single_component(name)?;
+        #[cfg(unix)]
+        {
+            use nix::fcntl::{OFlag, openat};
+            use nix::sys::stat::{Mode, SFlag, fstat, mkdirat};
+            let fd = match openat(
+                &self.fd,
+                name_path,
+                OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+                Mode::empty(),
+            ) {
+                Ok(fd) => fd,
+                Err(nix::errno::Errno::ENOENT) => {
+                    match mkdirat(&self.fd, name_path, Mode::from_bits_truncate(0o700)) {
+                        Ok(()) => {}
+                        Err(nix::errno::Errno::EEXIST) => {}
+                        Err(error) => return Err(nix_io_error(error)),
+                    }
+                    openat(
+                        &self.fd,
+                        name_path,
+                        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+                        Mode::empty(),
+                    )
+                    .map_err(map_directory_open_error)?
+                }
+                Err(error) => return Err(map_directory_open_error(error)),
+            };
+            let stat = fstat(&fd).map_err(nix_io_error)?;
+            if SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT != SFlag::S_IFDIR {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "private child entry is not a directory",
+                ));
+            }
+            check_private_child_dir(stat.st_uid, stat.st_mode & 0o022 != 0)?;
+            self.sync()?;
+            Ok(PrivateDir {
+                path: self.path.join(name_path),
+                fd,
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let path = self.path.join(name_path);
+            match std::fs::symlink_metadata(&path) {
+                Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "private child entry is a symlink or not a directory",
+                    ));
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    std::fs::create_dir(&path)?;
+                    restrict_dir_to_owner(&path)?;
+                }
+                Err(error) => return Err(error),
+            }
+            self.sync()?;
+            open_private_dir(&path)
         }
     }
 
@@ -1265,9 +1808,14 @@ impl PrivateDir {
         {
             use nix::fcntl::{OFlag, openat};
             use nix::sys::stat::{SFlag, fstat};
-            let mut flags = OFlag::O_RDWR | OFlag::O_CREAT | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+            let access = if append {
+                OFlag::O_WRONLY
+            } else {
+                OFlag::O_RDWR
+            };
+            let mut flags = access | OFlag::O_CREAT | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
             if append {
-                flags |= OFlag::O_APPEND;
+                flags |= OFlag::O_APPEND | OFlag::O_NONBLOCK;
             }
             // APFS can fail one of two racing O_CREAT opens of the same new
             // name with ENOENT (macOS: two threads creating one lock or log
@@ -1312,6 +1860,10 @@ impl PrivateDir {
                     std::io::ErrorKind::PermissionDenied,
                     "private directory entry is owned by another user",
                 ));
+            }
+            if append && stat.st_mode & 0o7777 != 0o600 {
+                use nix::sys::stat::{Mode, fchmod};
+                fchmod(&fd, Mode::from_bits_truncate(0o600)).map_err(nix_io_error)?;
             }
             Ok(std::fs::File::from(fd))
         }
@@ -1557,10 +2109,17 @@ impl PrivateDir {
 }
 
 fn single_component(name: &str) -> std::io::Result<&Path> {
+    single_component_os(std::ffi::OsStr::new(name))
+}
+
+fn single_component_os(name: &std::ffi::OsStr) -> std::io::Result<&Path> {
     let path = Path::new(name);
+    // `components()` silently drops a trailing separator or `/.`, but the
+    // kernel resolves `link/` and `link/.` through a leaf symlink even with
+    // O_NOFOLLOW / AT_SYMLINK_NOFOLLOW, so the component must be the whole name.
     if matches!(
         path.components().collect::<Vec<_>>().as_slice(),
-        [Component::Normal(_)]
+        [Component::Normal(component)] if *component == path.as_os_str()
     ) {
         Ok(path)
     } else {
@@ -1628,6 +2187,46 @@ pub fn open_private_dir(path: &Path) -> std::io::Result<PrivateDir> {
     }
 }
 
+/// Open a real directory for configured log destinations without changing or
+/// requiring private parent permissions. Child log files remain owner checked.
+pub fn open_log_dir(path: &Path) -> std::io::Result<PrivateDir> {
+    #[cfg(unix)]
+    {
+        use nix::fcntl::{OFlag, open};
+        use nix::sys::stat::{Mode, SFlag, fstat};
+        let fd = open(
+            path,
+            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(nix_io_error)?;
+        let stat = fstat(&fd).map_err(nix_io_error)?;
+        if SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT != SFlag::S_IFDIR {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "log parent is not a directory",
+            ));
+        }
+        Ok(PrivateDir {
+            path: path.to_path_buf(),
+            fd,
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let metadata = std::fs::symlink_metadata(path)?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "log parent is not a directory",
+            ));
+        }
+        Ok(PrivateDir {
+            path: path.to_path_buf(),
+        })
+    }
+}
+
 /// Create and open a private directory by walking `rel` beneath `anchor`.
 /// The anchor is trusted and may itself resolve through a symlink; each
 /// component below it is opened without following links and remains pinned.
@@ -1678,7 +2277,7 @@ pub fn ensure_private_dir_beneath(anchor: &Path, rel: &Path) -> std::io::Result<
                 Err(error) => return Err(map_directory_open_error(error)),
             };
             let stat = fstat(&opened).map_err(nix_io_error)?;
-            if !SFlag::from_bits_truncate(stat.st_mode).contains(SFlag::S_IFDIR) {
+            if !mode_is_file_type(stat.st_mode, SFlag::S_IFDIR) {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
                     format!("{} is not a directory", name.to_string_lossy()),
@@ -1711,6 +2310,97 @@ pub fn ensure_private_dir_beneath(anchor: &Path, rel: &Path) -> std::io::Result<
         let path = anchor.join(rel);
         ensure_private_dir(&path)?;
         Ok(PrivateDir { path })
+    }
+}
+
+/// Open an existing directory by walking `rel` beneath `anchor` without
+/// creating components or changing their permissions. Missing components are
+/// returned as `None`; every existing component is opened without following a
+/// symlink.
+pub fn open_existing_dir_beneath(anchor: &Path, rel: &Path) -> std::io::Result<Option<PrivateDir>> {
+    validate_relative_directory(rel)?;
+    #[cfg(unix)]
+    {
+        use nix::fcntl::{OFlag, open, openat};
+        use nix::sys::stat::{Mode, SFlag, fstat};
+        use nix::unistd::geteuid;
+        use std::os::fd::OwnedFd;
+
+        let components = rel
+            .components()
+            .filter_map(|component| match component {
+                Component::Normal(name) => Some(name),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let mut current: OwnedFd = match open(
+            anchor,
+            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(nix::errno::Errno::ENOENT) => return Ok(None),
+            Err(error) => return Err(nix_io_error(error)),
+        };
+        for (index, name) in components.iter().enumerate() {
+            let name_path = Path::new(name);
+            let opened = match openat(
+                &current,
+                name_path,
+                OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+                Mode::empty(),
+            ) {
+                Ok(fd) => fd,
+                Err(nix::errno::Errno::ENOENT) => return Ok(None),
+                Err(error) => return Err(map_directory_open_error(error)),
+            };
+            let stat = fstat(&opened).map_err(nix_io_error)?;
+            if SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT != SFlag::S_IFDIR {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("{} is not a directory", name.to_string_lossy()),
+                ));
+            }
+            if stat.st_uid != geteuid().as_raw() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("{} is owned by another user", name.to_string_lossy()),
+                ));
+            }
+            if index + 1 < components.len() && stat.st_mode & 0o022 != 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("{} is group/other writable", name.to_string_lossy()),
+                ));
+            }
+            current = opened;
+        }
+        Ok(Some(PrivateDir {
+            path: anchor.join(rel),
+            fd: current,
+        }))
+    }
+    #[cfg(not(unix))]
+    {
+        let mut path = anchor.to_path_buf();
+        for component in rel.components() {
+            let Component::Normal(name) = component else {
+                continue;
+            };
+            path.push(name);
+            let metadata = match std::fs::symlink_metadata(&path) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(error),
+            };
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "path component is a symlink or not a directory",
+                ));
+            }
+        }
+        Ok(Some(PrivateDir { path }))
     }
 }
 
@@ -1748,6 +2438,49 @@ pub fn open_rooted_dir(path: &Path) -> std::io::Result<RootedDir> {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 "directory is owned by another user",
+            ));
+        }
+        Ok(RootedDir {
+            path: path.to_path_buf(),
+            fd,
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let metadata = std::fs::symlink_metadata(path)?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "path is a symlink or not a directory",
+            ));
+        }
+        Ok(RootedDir {
+            path: path.to_path_buf(),
+        })
+    }
+}
+
+/// Open a directory for pinned file publication without requiring the
+/// directory itself to be owned by the current user. This is for destinations
+/// such as shared temporary directories; individual entries are still checked
+/// and staged relative to the held directory handle.
+pub fn open_rooted_dir_for_publication(path: &Path) -> std::io::Result<RootedDir> {
+    #[cfg(unix)]
+    {
+        use nix::fcntl::{OFlag, open};
+        use nix::sys::stat::{Mode, SFlag, fstat};
+
+        let fd = open(
+            path,
+            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(map_directory_open_error)?;
+        let stat = fstat(&fd).map_err(nix_io_error)?;
+        if SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT != SFlag::S_IFDIR {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "path is not a directory",
             ));
         }
         Ok(RootedDir {
@@ -2040,6 +2773,130 @@ impl RootedDir {
         }
     }
 
+    /// Atomically publish one regular file relative to this pinned directory,
+    /// applying owner-only permissions before writing its contents.
+    #[allow(
+        clippy::unnecessary_cast,
+        reason = "stat device and inode fields vary in width across Unix targets"
+    )]
+    pub fn publish_owner_only_file(
+        &self,
+        name: &std::ffi::OsStr,
+        bytes: &[u8],
+    ) -> std::io::Result<()> {
+        let name_path = single_component_os(name)?;
+        #[cfg(unix)]
+        {
+            use nix::fcntl::{AtFlags, OFlag, openat, renameat};
+            use nix::sys::stat::{Mode, SFlag, fchmod, fstatat};
+            use nix::unistd::{UnlinkatFlags, unlinkat};
+
+            match fstatat(&self.fd, name_path, AtFlags::AT_SYMLINK_NOFOLLOW) {
+                Ok(stat)
+                    if SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT
+                        == SFlag::S_IFREG => {}
+                Ok(_) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "destination is not a regular file",
+                    ));
+                }
+                Err(nix::errno::Errno::ENOENT) => {}
+                Err(error) => return Err(nix_io_error(error)),
+            }
+
+            for _ in 0..8 {
+                let temporary = format!(".thegn-private-{}.tmp", temp_token());
+                let fd = match openat(
+                    &self.fd,
+                    temporary.as_str(),
+                    OFlag::O_CREAT
+                        | OFlag::O_EXCL
+                        | OFlag::O_NOFOLLOW
+                        | OFlag::O_WRONLY
+                        | OFlag::O_CLOEXEC,
+                    Mode::from_bits_truncate(0o600),
+                ) {
+                    Ok(fd) => fd,
+                    Err(nix::errno::Errno::EEXIST) => continue,
+                    Err(error) => return Err(nix_io_error(error)),
+                };
+                let mut file = std::fs::File::from(fd);
+                use std::os::unix::fs::MetadataExt;
+                let stat = file.metadata()?;
+                let identity = (stat.dev(), stat.ino());
+                let staged = fchmod(&file, Mode::from_bits_truncate(0o600))
+                    .map_err(nix_io_error)
+                    .and_then(|()| file.write_all(bytes))
+                    .and_then(|()| file.sync_all());
+                let result = match staged {
+                    Ok(()) => renameat(&self.fd, temporary.as_str(), &self.fd, name_path)
+                        .map_err(nix_io_error),
+                    Err(error) => Err(error),
+                };
+                if let Err(error) = result {
+                    let cleanup =
+                        match fstatat(&self.fd, temporary.as_str(), AtFlags::AT_SYMLINK_NOFOLLOW) {
+                            Ok(current)
+                                if (current.st_dev as u64, current.st_ino as u64) == identity =>
+                            {
+                                unlinkat(&self.fd, temporary.as_str(), UnlinkatFlags::NoRemoveDir)
+                                    .map_err(nix_io_error)
+                            }
+                            Ok(_) | Err(nix::errno::Errno::ENOENT) => Ok(()),
+                            Err(cleanup_error) => Err(nix_io_error(cleanup_error)),
+                        };
+                    return match cleanup {
+                        Ok(()) => Err(error),
+                        Err(cleanup_error) => Err(std::io::Error::new(
+                            error.kind(),
+                            format!("{error}; staging cleanup failed: {cleanup_error}"),
+                        )),
+                    };
+                }
+                nix::unistd::fsync(&self.fd).map_err(nix_io_error)?;
+                return Ok(());
+            }
+            Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "could not allocate a unique private temporary file",
+            ))
+        }
+        #[cfg(not(unix))]
+        {
+            let path = self.path.join(name_path);
+            match std::fs::symlink_metadata(&path) {
+                Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "destination is not a regular file",
+                    ));
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+            let temporary = self
+                .path
+                .join(format!(".thegn-private-{}.tmp", temp_token()));
+            let mut file = create_owner_only_exclusive(&temporary)?;
+            if let Err(error) = file.write_all(bytes) {
+                cleanup_path_if_same(&temporary, file);
+                return Err(error);
+            }
+            if let Err(error) = file.sync_all() {
+                cleanup_path_if_same(&temporary, file);
+                return Err(error);
+            }
+            drop(file);
+            if let Err(error) = rename_replace(&temporary, &path) {
+                cleanup_path(&temporary);
+                return Err(error);
+            }
+            Ok(())
+        }
+    }
+
     /// Open an existing child directory without creating it or following a
     /// symlink. A missing child is reported as `None`.
     pub fn open_child_dir(&self, name: &str) -> std::io::Result<Option<RootedDir>> {
@@ -2232,6 +3089,23 @@ impl RootedDir {
                 return Ok(false);
             }
             Ok(std::fs::canonicalize(path)? == std::fs::canonicalize(&self.path)?)
+        }
+    }
+
+    /// Rename one child over another relative to the held directory handle.
+    /// The destination is replaced atomically and no path component is
+    /// resolved outside this directory.
+    pub fn rename_child(&self, from: &str, to: &str) -> std::io::Result<()> {
+        let from_path = single_component(from)?;
+        let to_path = single_component(to)?;
+        #[cfg(unix)]
+        {
+            use nix::fcntl::renameat;
+            renameat(&self.fd, from_path, &self.fd, to_path).map_err(nix_io_error)
+        }
+        #[cfg(not(unix))]
+        {
+            rename_replace(&self.path.join(from_path), &self.path.join(to_path))
         }
     }
 
@@ -2557,24 +3431,31 @@ fn map_directory_open_error(error: nix::errno::Errno) -> std::io::Error {
 /// file or the new private file, never a normal-umask intermediate. Windows
 /// uses `MoveFileExW` with replace-existing semantics because Rust's standard
 /// `rename` does not replace there.
+///
+/// The parent directory's mode is left unchanged: it may be shared (a
+/// repository's git common dir, for example). A caller that needs a private
+/// directory makes it one first with [`ensure_private_dir`].
 pub fn write_owner_only_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let parent = path.parent().ok_or_else(|| {
+    let parent = match path.parent() {
+        Some(parent) if parent.as_os_str().is_empty() => Path::new("."),
+        Some(parent) => parent,
+        None => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("{} has no parent directory", path.display()),
+            ));
+        }
+    };
+    // Reject a destination without a file name before creating a temporary.
+    path.file_name().ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            format!("{} has no parent directory", path.display()),
+            format!("{} has no file name", path.display()),
         )
     })?;
-    restrict_dir_to_owner(parent)?;
-    let name = path
-        .file_name()
-        .ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("{} has no file name", path.display()),
-            )
-        })?
-        .to_string_lossy();
-    let temporary = parent.join(format!(".{name}.tmp-{}", temp_token()));
+    // Keep the temporary basename short regardless of the destination's valid
+    // filesystem-specific name limit.
+    let temporary = parent.join(format!(".thegn-tmp-{}", temp_token()));
     let file = write_owner_only_new_handle(&temporary, bytes)?;
 
     match std::fs::symlink_metadata(path) {
@@ -2653,6 +3534,12 @@ pub fn mode_bits(path: &Path) -> std::io::Result<Option<u32>> {
     Ok(mode_bits_from_metadata(&std::fs::metadata(path)?))
 }
 
+/// The file's Unix permission bits including setuid/setgid/sticky (`mode &
+/// 0o7777`), or `None` on platforms without Unix mode bits.
+pub fn full_mode_bits(path: &Path) -> std::io::Result<Option<u32>> {
+    Ok(full_mode_bits_from_metadata(&std::fs::metadata(path)?))
+}
+
 /// The permission bits from already-open file metadata, or `None` on
 /// platforms with no mode bits.
 pub fn mode_bits_from_metadata(_metadata: &std::fs::Metadata) -> Option<u32> {
@@ -2687,7 +3574,10 @@ pub fn restore_normal_directory_mode(path: &Path) -> std::io::Result<()> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let probe = parent.join(format!(".thegn-dir-mode-{}", temp_token()));
     std::fs::create_dir(&probe)?;
-    let mode_result = mode_bits(&probe);
+    // Keep setuid/setgid/sticky too (`mode & 0o7777`): under a setgid parent a
+    // normal mkdir inherits S_ISGID, and later files need the shared group.
+    let mode_result = std::fs::metadata(&probe)
+        .map(|metadata| full_mode_bits_from_metadata(&metadata));
     let remove_result = std::fs::remove_dir(&probe);
     remove_result?;
     let mode = mode_result?;
@@ -3467,6 +4357,105 @@ mod tests {
     }
 
     #[test]
+    fn owner_only_atomic_leaves_the_parent_directory_mode_alone() {
+        // THE-3379: the worktree rename intent lives in the git common dir; the
+        // path-based writer must not chmod that (possibly shared) `.git` to 0700.
+        let temp = tempfile::tempdir().unwrap();
+        let shared = temp.path().join("shared-git-dir");
+        std::fs::create_dir(&shared).unwrap();
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o2775)).unwrap();
+        let before = std::fs::metadata(&shared).unwrap().permissions().mode() & 0o7777;
+        write_owner_only_atomic(&shared.join("intent.json"), b"{}").unwrap();
+        let after = std::fs::metadata(&shared).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(
+            after, before,
+            "parent mode changed: {before:o} -> {after:o}"
+        );
+        assert_eq!(mode_bits(&shared.join("intent.json")).unwrap(), Some(0o600));
+    }
+
+    #[test]
+    fn owner_only_atomic_accepts_long_destination_names() {
+        // THE-3379: keep within eCryptfs's 143-byte limit while ensuring the
+        // old destination-derived temporary name would exceed that limit.
+        let temp = tempfile::tempdir().unwrap();
+        for name in ["a".repeat(128), "é".repeat(60)] {
+            let destination = temp.path().join(&name);
+            write_owner_only_atomic(&destination, b"long").unwrap();
+            assert_eq!(std::fs::read(&destination).unwrap(), b"long");
+            std::fs::remove_file(&destination).unwrap();
+        }
+        assert!(std::fs::read_dir(temp.path()).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn restore_normal_directory_mode_keeps_inherited_setgid() {
+        // THE-3379: under a setgid (group-shared) parent a normal mkdir keeps
+        // S_ISGID; restoring the normal mode must not strip it.
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().join("group-shared");
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o2775)).unwrap();
+        let full_mode =
+            |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            full_mode(&parent) & 0o2000,
+            0o2000,
+            "Linux must allow the setgid test fixture"
+        );
+        let normal = parent.join("normal");
+        let staging = parent.join("staging");
+        std::fs::create_dir(&normal).unwrap();
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            full_mode(&normal) & 0o2000,
+            0o2000,
+            "Linux mkdir under a setgid directory must inherit setgid"
+        );
+        ensure_private_dir(&staging).unwrap();
+        restore_normal_directory_mode(&staging).unwrap();
+        assert_eq!(full_mode(&staging), full_mode(&normal));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_only_atomic_publishes_bare_relative_name_and_syncs_current_dir() {
+        // THE-3379: `Path::parent()` for a bare filename is an empty path.
+        let name = format!(
+            "thegn-relative-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        );
+        let destination = Path::new(&name);
+        write_owner_only_atomic(destination, b"relative").unwrap();
+        assert_eq!(std::fs::read(destination).unwrap(), b"relative");
+        assert_eq!(mode_bits(destination).unwrap(), Some(0o600));
+        std::fs::remove_file(destination).unwrap();
+    }
+
+    #[test]
+    fn file_type_checks_compare_the_whole_format_field() {
+        // THE-3379: S_IFSOCK and S_IFLNK share bits with S_IFREG, and S_IFBLK
+        // with S_IFDIR, so a `contains` test misclassifies them.
+        use nix::sys::stat::SFlag;
+        let sock = SFlag::S_IFSOCK.bits() | 0o600;
+        let link = SFlag::S_IFLNK.bits() | 0o777;
+        let blk = SFlag::S_IFBLK.bits() | 0o600;
+        assert!(!mode_is_file_type(sock, SFlag::S_IFREG));
+        assert!(!mode_is_file_type(link, SFlag::S_IFREG));
+        assert!(!mode_is_file_type(blk, SFlag::S_IFDIR));
+        assert!(mode_is_file_type(
+            SFlag::S_IFREG.bits() | 0o644,
+            SFlag::S_IFREG
+        ));
+        assert!(mode_is_file_type(
+            SFlag::S_IFDIR.bits() | 0o700,
+            SFlag::S_IFDIR
+        ));
+    }
+
+    #[test]
     fn owner_only_atomic_rejects_paths_without_a_destination_name() {
         let error = write_owner_only_atomic(Path::new("/"), b"secret").unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
@@ -4149,6 +5138,32 @@ mod tests {
         assert_eq!(read_owner_only_secret_file(&path, 4), Ok("1234".into()));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn worker_secret_file_requires_exact_0600_on_the_open_handle() {
+        let temp = tempfile::tempdir().unwrap();
+        restrict_dir_to_owner(temp.path()).unwrap();
+        let path = temp.path().join("worker-secret");
+        std::fs::write(&path, b"worker-token").unwrap();
+        set_mode_for_test(&path, 0o600).unwrap();
+        assert_eq!(
+            read_worker_secret_file(&path, 64),
+            Ok("worker-token".into())
+        );
+
+        set_mode_for_test(&path, 0o640).unwrap();
+        assert!(matches!(
+            read_worker_secret_file(&path, 64),
+            Err(SecretFileError::Refused(reason)) if reason.contains("exact mode 600")
+        ));
+
+        set_mode_for_test(&path, 0o4600).unwrap();
+        assert!(matches!(
+            read_worker_secret_file(&path, 64),
+            Err(SecretFileError::Refused(reason)) if reason.contains("exact mode 600")
+        ));
+    }
+
     #[test]
     fn secret_file_read_error_and_foreign_owner_branches_are_covered() {
         let path = Path::new("fixture-token");
@@ -4552,5 +5567,102 @@ mod tests {
             rooted.open_child_dir("link"),
             Err(error) if error.kind() == std::io::ErrorKind::InvalidInput
         ));
+    }
+
+    #[test]
+    fn single_component_names_with_a_trailing_separator_or_dot_never_follow_a_leaf_symlink() {
+        // `Path::components` drops a trailing `/` or `/.`, but the kernel
+        // resolves `link/` and `link/.` THROUGH the symlink, defeating
+        // O_NOFOLLOW / AT_SYMLINK_NOFOLLOW.
+        let (root, private, pinned) = pinned_private_fixture();
+        let victim = root.path().join("victim");
+        std::fs::create_dir(&victim).unwrap();
+        std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let sentinel = victim.join("sentinel");
+        std::fs::write(&sentinel, b"keep me").unwrap();
+        create_symlink(&victim, &private.join("link"), true).unwrap();
+        for name in ["link/", "link/.", "link//", "link/./"] {
+            assert!(single_component(name).is_err(), "{name:?} accepted");
+            assert!(pinned.open_child_nofollow(name).is_err(), "{name:?} opened");
+            assert!(pinned.metadata_nofollow(name).is_err(), "{name:?} stat");
+            assert!(
+                pinned.entry_exists_nofollow(name).is_err(),
+                "{name:?} exists"
+            );
+        }
+        let rooted = open_rooted_dir(&private).unwrap();
+        assert!(rooted.open_child_dir("link/").is_err());
+        assert!(rooted.ensure_child_dir("link/.").is_err());
+        assert!(rooted.remove_child_tree("link/").is_err());
+        assert!(victim.is_dir());
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"keep me");
+        // Plain single names keep working.
+        assert!(single_component("link").is_ok());
+        assert!(single_component(".hidden").is_ok());
+    }
+
+    #[test]
+    fn following_secret_open_reports_a_symlink_loop_not_a_symlink() {
+        let root = tempfile::tempdir().unwrap();
+        let a = root.path().join("a");
+        let b = root.path().join("b");
+        create_symlink(&b, &a, false).unwrap();
+        create_symlink(&a, &b, false).unwrap();
+        let error = open_regular_file_following(&a).unwrap_err();
+        assert!(
+            !error
+                .to_string()
+                .contains("is a symlink, not a regular file"),
+            "{error}"
+        );
+        assert_eq!(error.raw_os_error(), Some(nix::libc::ELOOP));
+        let SecretFileError::Refused(reason) = read_owner_only_secret_file(&a, 64).unwrap_err()
+        else {
+            panic!("a symlink loop is not a missing file");
+        };
+        assert!(
+            !reason.contains("is a symlink, not a regular file"),
+            "{reason}"
+        );
+        // The no-follow open still names the leaf symlink.
+        let error = open_regular_file_nofollow(&a).unwrap_err();
+        assert!(error.to_string().contains("could not resolve"));
+    }
+
+    #[test]
+    fn nofollow_open_reports_intermediate_symlink_loop_as_path_resolution_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let loop_dir = root.path().join("loop");
+        create_symlink(&loop_dir, &loop_dir, false).unwrap();
+
+        let path = loop_dir.join("config");
+        let error = open_regular_file_nofollow(&path).unwrap_err();
+
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("could not resolve"), "{error}");
+        assert!(
+            !error
+                .to_string()
+                .contains("is a symlink, not a regular file")
+        );
+    }
+
+    #[test]
+    fn hard_link_scan_skips_an_entry_removed_mid_scan() {
+        let root = tempfile::tempdir().unwrap();
+        let gone = root.path().join("gone");
+        let linked = root.path().join("linked");
+        let outside = root.path().join("outside");
+        std::fs::write(&gone, b"vanished").unwrap();
+        std::fs::write(&linked, b"still here").unwrap();
+        std::fs::hard_link(&linked, &outside).unwrap();
+        // The scan has listed both names, then the first disappears before
+        // its metadata lookup. The later hard-linked entry must still report.
+        std::fs::remove_file(&gone).unwrap();
+
+        assert_eq!(
+            hard_linked_paths(vec![gone, linked.clone()], hard_link_entry_extra).unwrap(),
+            vec![(linked, 1)]
+        );
     }
 }

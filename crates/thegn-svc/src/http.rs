@@ -155,7 +155,7 @@ fn build_client_with_resolver_and_read_timeout(
     resolver: impl reqwest::dns::Resolve + 'static,
     read_timeout: Duration,
 ) -> Result<Client, CalendarHttpError> {
-    Client::builder()
+    crate::reqwest_client_builder()
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         // Compressed bodies are rejected by validate_encoding before reading.
@@ -169,7 +169,7 @@ fn build_client_with_resolver_and_read_timeout(
         .pool_max_idle_per_host(MAX_IDLE_CONNECTIONS_PER_HOST)
         .pool_idle_timeout(IDLE_CONNECTION_TIMEOUT)
         .read_timeout(read_timeout)
-        .dns_resolver2(resolver)
+        .dns_resolver(resolver)
         .build()
         .map_err(|_| CalendarHttpError::ClientConfiguration)
 }
@@ -321,7 +321,7 @@ fn public_ipv4(ip: Ipv4Addr) -> bool {
         && !in_ipv4_prefix(ip, [198, 51, 100, 0], 24) // TEST-NET-2
         && !in_ipv4_prefix(ip, [203, 0, 113, 0], 24) // TEST-NET-3
         && !(a == 192 && b == 168)
-        && !(a == 0)
+        && a != 0
         && !(a == 255 && b == 255 && c == 255 && d == 255)
 }
 

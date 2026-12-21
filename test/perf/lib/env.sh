@@ -287,7 +287,27 @@ perf_cleanup() {
       wait "$PERF_OWNED_DAEMON_PID" 2>/dev/null || true
     fi
   fi
-  local pgid ppid pidfile
+  local pgid ppid pidfile job tick
+  for job in "${PERF_COLLECTORS[@]:-}"; do
+    [ -n "$job" ] || continue
+    if kill -0 "$job" 2>/dev/null; then
+      kill -TERM "$job" 2>/dev/null || true
+      for ((tick = 0; tick < 120; tick++)); do
+        kill -0 "$job" 2>/dev/null || break
+        sleep 0.1
+      done
+      if kill -0 "$job" 2>/dev/null; then kill -KILL "$job" 2>/dev/null || true; fi
+    fi
+    wait "$job" 2>/dev/null || true
+  done
+  for job in "${RSS_HOST_JOB:-}" "${RSS_DAEMON_JOB:-}" \
+    "${DARWIN_HOST_JOB:-}" "${DARWIN_DAEMON_JOB:-}"; do
+    if [ -n "$job" ]; then
+      if kill -0 "$job" 2>/dev/null; then kill "$job" 2>/dev/null || true; fi
+      wait "$job" 2>/dev/null || true
+    fi
+  done
+
   if [ "${#PERF_PROCESS_GROUPS[@]}" -gt 0 ]; then
     for pgid in "${PERF_PROCESS_GROUPS[@]}"; do
       ppid="$(ps -o ppid= -p "$pgid" 2>/dev/null | tr -d ' ' || true)"
@@ -324,6 +344,11 @@ perf_cleanup() {
 perf_forget_sampler_job() {
   PERF_SAMPLER_JOBS="${PERF_SAMPLER_JOBS// $1/}"
 }
+PERF_COLLECTORS=()
+perf_register_collector() {
+  PERF_COLLECTORS+=("$1")
+}
+
 
 # Kill only pause processes whose environment belongs to this fixture. The
 # first cleanup pass waits briefly for the namespace mount to be released;

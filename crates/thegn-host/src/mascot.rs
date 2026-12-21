@@ -1,6 +1,6 @@
 //! The loading-splash mascot: a Sutton Hoo-style helmeted warrior bust,
 //! hand-authored as an indexed-palette pixel sprite and rendered with the same
-//! half-block mosaic trick as [`crate::media_art`] — each cell is a `▀` whose
+//! half-block mosaic trick as `crate::media_art` — each cell is a `▀` whose
 //! fg is the upper pixel and bg the lower pixel, so one cell carries two
 //! vertical pixels. Colors go on the wire as `Tok::Rgb` and quantize to
 //! 256/16/mono at the usual seg color layer; ASCII terminals never reach this

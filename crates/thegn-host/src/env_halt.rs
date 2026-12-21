@@ -9,33 +9,74 @@ use thegn_core::channel::Feature;
 use thegn_core::config::Config;
 use thegn_core::db::Db;
 use thegn_core::remote::GitLoc;
-use thegn_core::repo;
 use thegn_core::store::WorkspaceStore;
 
 use crate::agent::{SandboxHalt, force_host_requested, native_exec_healthy};
 
-/// Cheap, **loop-safe** (no network/subprocess) check made right before a
-/// worktree pane spawns: should this worktree HALT with a warning instead of
+/// Cheap, **loop-safe** (no network, subprocess, or secret backend I/O) check
+/// made right before a worktree pane spawns: should this worktree HALT with a warning instead of
 /// opening a (host-degraded) pane? Returns `Some` for unreadable worktree
-/// isolation, or for a NON-LOCAL env whose
-/// failover mode blocks (`halt`/`ask`) and whose bring-up is already known to be
-/// impossible — its API token is unset, or its native exec is in the
+/// isolation, or for a NON-LOCAL env (every failover mode blocks — `auto`
+/// halts like `halt`, THE-418) whose bring-up is already known to be
+/// impossible — its API token is known to be unset, or its native exec is in the
 /// post-failure cooldown (the live signal a recent connect/auth attempt failed,
-/// e.g. the sprites 401). `None` (proceed normally) for local envs, when the mode
-/// is `auto` (or the worktree was pinned to the host), or when there's no cheap
-/// evidence of failure yet — in which case a later bring-up failure is caught in
+/// e.g. the sprites 401). `None` (proceed normally) for local envs, when the
+/// worktree was pinned to the host, or when there's no cheap evidence of failure
+/// yet — in which case a later bring-up failure is caught in
 /// `prepare_sandbox_env` / the native relay, which flip the health flag so the
 /// next spawn halts here. An unreadable selection always halts rather than
 /// resolving a default environment.
+///
+/// The repo root comes from the worktree's DB row; without one it falls back to
+/// the MEMOISED `repo::main_worktree` answer only (never a `git` subprocess),
+/// and to the worktree path itself on a memo miss. Worker threads that can
+/// afford a `git rev-parse` call [`env_halt_reason_off_loop`] instead.
 pub fn env_halt_reason(cfg: &Config, worktree: &str) -> Option<SandboxHalt> {
+    env_halt_reason_with(cfg, worktree, Db::open, true, |dir| {
+        thegn_core::repo::main_worktree_memoised(dir).flatten()
+    })
+}
+
+/// [`env_halt_reason`] for callers OFF the event loop (`spawn_blocking`, the
+/// materialize/prewarm workers): a worktree with no `repo_root` row may resolve
+/// its repo through `git rev-parse --git-common-dir` on a memo miss.
+pub fn env_halt_reason_off_loop(cfg: &Config, worktree: &str) -> Option<SandboxHalt> {
+    env_halt_reason_with(
+        cfg,
+        worktree,
+        Db::open,
+        false,
+        thegn_core::repo::main_worktree,
+    )
+}
+
+fn env_halt_reason_with(
+    cfg: &Config,
+    worktree: &str,
+    open_db: impl FnOnce() -> anyhow::Result<Db>,
+    loop_safe: bool,
+    main_worktree: impl FnOnce(&Path) -> Option<PathBuf>,
+) -> Option<SandboxHalt> {
     use thegn_core::config::ProviderExecMode;
-    let loc = GitLoc::for_worktree(Path::new(worktree));
-    let repo_root: PathBuf = Db::open()
-        .ok()
-        .and_then(|db| db.repo_root_for(worktree).ok().flatten())
-        .filter(|s| !s.is_empty())
+    // One DB open serves the location, repo-root, and selection reads below.
+    let db = open_db();
+    let loc = match &db {
+        Ok(db) => match db.location_for(worktree) {
+            Ok(Some(location)) => GitLoc::from_db(worktree, Some(&location)),
+            Ok(None) | Err(_) => GitLoc::from_db(worktree, None),
+        },
+        Err(_) => GitLoc::from_db(worktree, None),
+    };
+    let recorded_root = match &db {
+        Ok(db) => match db.repo_root_for(worktree) {
+            Ok(root) => root.filter(|root| !root.is_empty()),
+            Err(_) => None,
+        },
+        Err(_) => None,
+    };
+    let repo_root: PathBuf = recorded_root
         .map(PathBuf::from)
-        .or_else(|| repo::main_worktree(Path::new(worktree)))
+        .or_else(|| main_worktree(Path::new(worktree)))
         .unwrap_or_else(|| PathBuf::from(worktree));
     // Refuse to silently ignore a malformed repo `.thegn.*` overlay that was
     // SELECTING a non-local env: `load_repo_overlay` drops a file that fails to
@@ -56,8 +97,26 @@ pub fn env_halt_reason(cfg: &Config, worktree: &str) -> Option<SandboxHalt> {
     for w in cfg.repo_automation_warnings(&repo_root) {
         tracing::warn!(target: "thegn::config", path = %repo_root.display(), "{w}");
     }
+    if let Some(conflict) = thegn_core::config::repo_overlay_conflict(&repo_root) {
+        tracing::warn!(
+            target: "thegn::sandbox",
+            path = %repo_root.display(),
+            "HALT: {conflict}"
+        );
+        return Some(SandboxHalt {
+            env_name: "ambiguous repo overlay".to_string(),
+            placement: "unknown".to_string(),
+            reason: conflict,
+            ask: false,
+            dormant: None,
+            sealed_home: false,
+        });
+    }
+    // A worktree the user pinned to the host ("run on host" in this very
+    // modal) must not re-block, as with the other halts below.
     if let Some(pe) = thegn_core::config::repo_overlay_parse_error(&repo_root)
         && !pe.selected_env.is_empty()
+        && !force_host_requested(worktree)
         && let Some(envc) = cfg.env.get(&pe.selected_env)
         && !matches!(envc.placement, thegn_core::config::PlacementMode::Local)
         && cfg.env_failover_mode(&repo_root, &pe.selected_env).blocks()
@@ -83,7 +142,7 @@ pub fn env_halt_reason(cfg: &Config, worktree: &str) -> Option<SandboxHalt> {
             sealed_home: false,
         });
     }
-    let selection = match Db::open()
+    let selection = match db
         .and_then(|db| db.effective_env_selection(worktree, &repo_root.to_string_lossy()))
     {
         Ok(selection) => selection,
@@ -98,7 +157,11 @@ pub fn env_halt_reason(cfg: &Config, worktree: &str) -> Option<SandboxHalt> {
             return Some(halt);
         }
     };
-    let environment = cfg.resolve_env(&repo_root, &loc, Path::new(worktree), &selection);
+    let environment = if loop_safe {
+        cfg.resolve_env_loop_safe(&repo_root, &loc, Path::new(worktree), &selection)
+    } else {
+        cfg.resolve_env(&repo_root, &loc, Path::new(worktree), &selection)
+    };
     // A non-default env was SELECTED (per-worktree pin, repo `.thegn.*` overlay, or
     // `default_env`) but didn't resolve to an `[env.<name>]` table, so resolution
     // fell back to Local carrying the requested name (`unresolved_selection`). That
@@ -117,7 +180,7 @@ pub fn env_halt_reason(cfg: &Config, worktree: &str) -> Option<SandboxHalt> {
             return Some(SandboxHalt {
                 env_name: environment.name.clone(),
                 placement: format!("env {}", environment.name),
-                reason: unresolved_env_reason(&environment.name, remote_features_clamped()),
+                reason: unresolved_env_reason(&environment.name),
                 ask: matches!(mode, thegn_core::config::FailoverMode::Ask),
                 dormant: None,
                 sealed_home: false,
@@ -142,9 +205,9 @@ pub fn env_halt_reason(cfg: &Config, worktree: &str) -> Option<SandboxHalt> {
             sealed_home: environment.sandbox.profile.hides_home(),
         });
     }
-    // Local envs never halt; `auto` degrades silently (no block); a worktree the
-    // user pinned to the host ("run on host") must not re-block. Only `halt`/`ask`
-    // surface a modal.
+    // Local envs never halt; a worktree the user pinned to the host ("run on
+    // host") must not re-block. Every failover mode surfaces a modal — `auto`
+    // halts like `halt` (THE-418); only `ask` adds the run-on-host choice.
     let mode = cfg.env_failover_mode(&repo_root, &environment.name);
     if environment.placement.is_local() || !mode.blocks() || force_host_requested(worktree) {
         return None;
@@ -153,26 +216,44 @@ pub fn env_halt_reason(cfg: &Config, worktree: &str) -> Option<SandboxHalt> {
     let placement = environment.placement.label();
     if let thegn_core::placement::Placement::Provider(_) = &environment.placement {
         let pc = &cfg.env.get(&environment.name)?.provider;
-        // Token check: explicit `api_key_env`, else the provider's built-in default
-        // (machine0 ⇒ MACHINE0_API_KEY). Resolve it exactly as the provider does
-        // (`secret::resolve` — keyring:/file:/env:/bare env var), NOT a raw
-        // `std::env::var` (which would read a `file:` ref as a bogus env-var name).
+        // Token check: explicit `api_key_env`, else the provider's built-in
+        // default (machine0 ⇒ MACHINE0_API_KEY). `effective_token_env` preserves
+        // the SecretRef scheme; this pre-spawn check must not resolve backends.
         let var = crate::env_ui::effective_token_env(pc);
-        let token_present = crate::secret::resolve(&var).is_some();
+        // Never resolve `file:` or `keyring:` refs on the event loop. Those
+        // backends may block, so only use direct env/literal values and an
+        // already-warm presence memo here. An unknown memo does not make this
+        // pre-spawn check claim the token is missing; the launch path continues
+        // with its existing provider resolution behavior.
+        let token_present = crate::secret::resolve_present_nonblocking(&var);
         let healthy = native_exec_healthy(&pc.provider);
-        tracing::debug!(
-            target: "thegn::sandbox",
-            env = %environment.name, %placement, provider = %pc.provider,
-            token_var = %var, token_present, native_exec_healthy = healthy,
-            exec = ?pc.exec,
-            "env_halt_reason: evaluating provider env"
-        );
-        if !token_present {
-            tracing::warn!(target: "thegn::sandbox", env = %environment.name, token_var = %var, "HALT: API token not set");
+        if var.is_empty() {
+            tracing::debug!(
+                target: "thegn::sandbox",
+                env = %environment.name, %placement, provider = %pc.provider,
+                token_setting = "missing", token_present, native_exec_healthy = healthy,
+                exec = ?pc.exec,
+                "env_halt_reason: evaluating provider env"
+            );
+        } else {
+            tracing::debug!(
+                target: "thegn::sandbox",
+                env = %environment.name, %placement, provider = %pc.provider,
+                token_var = %var, token_present, native_exec_healthy = healthy,
+                exec = ?pc.exec,
+                "env_halt_reason: evaluating provider env"
+            );
+        }
+        if token_present == Some(false) {
+            if var.is_empty() {
+                tracing::warn!(target: "thegn::sandbox", env = %environment.name, "HALT: API token setting is missing");
+            } else {
+                tracing::warn!(target: "thegn::sandbox", env = %environment.name, token_var = %var, "HALT: API token not set");
+            }
             return Some(SandboxHalt {
                 env_name: environment.name.clone(),
                 placement,
-                reason: format!("API token {var} could not be resolved"),
+                reason: missing_token_reason(&environment.name, &pc.provider, &var),
                 ask,
                 dormant: None,
                 sealed_home: false,
@@ -205,6 +286,20 @@ pub fn env_halt_reason(cfg: &Config, worktree: &str) -> Option<SandboxHalt> {
     None
 }
 
+/// The halt reason for a provider env whose API token is unavailable. An empty
+/// `var` means there is nothing to resolve at all: no `api_key_env` and no
+/// built-in default for the provider, so name the missing setting instead of a
+/// blank variable.
+fn missing_token_reason(env_name: &str, provider: &str, var: &str) -> String {
+    if var.is_empty() {
+        format!(
+            "no api_key_env set in [env.{env_name}.provider] and provider '{provider}' has no default token variable"
+        )
+    } else {
+        format!("API token {var} could not be resolved")
+    }
+}
+
 /// An unreadable worktree selection is a typed halt: the sandbox pin cannot be
 /// inferred safely, even for a local shell.
 fn unreadable_selection_halt(worktree: &str, error: &anyhow::Error) -> SandboxHalt {
@@ -225,12 +320,13 @@ fn unreadable_selection_halt(worktree: &str, error: &anyhow::Error) -> SandboxHa
 pub(crate) fn remote_features_clamped() -> bool {
     crate::channel_state::clamped(Feature::Remote)
         || crate::channel_state::clamped(Feature::Providers)
+        || crate::channel_state::clamped(Feature::CloudWorkers)
 }
 
-pub(crate) fn unresolved_env_reason(name: &str, channel_clamped: bool) -> String {
-    if channel_clamped {
+pub(crate) fn unresolved_env_reason(name: &str) -> String {
+    if remote_features_clamped() {
         format!(
-            "env '{name}' is not available on the stable channel: Kubernetes ([env.{name}] placement = \"k8s\") and cloud-provider environments other than Sprites and Vercel are dev-channel only, so thegn dropped it (ssh and mosh environments are stable; to use this one set THEGN_CHANNEL=dev), or [env.{name}] is missing; its selection was dropped"
+            "env '{name}' is not available on the stable channel: Kubernetes ([env.{name}] placement = \"k8s\"), cloud-provider environments other than Sprites and Vercel, and agent-only cloud workers are dev-channel only, so thegn dropped it (ssh and mosh environments are stable; to use this one set THEGN_CHANNEL=dev), or [env.{name}] is missing; its selection was dropped"
         )
     } else {
         format!("env '{name}' is not defined ([env.{name}] missing); its selection was dropped")
@@ -248,7 +344,7 @@ pub(crate) fn mosh_server_hint(reason: &str) -> Option<&'static str> {
     )
 }
 
-/// [`remedy_text`] plus a `mosh-server` install hint when the halt reason names it.
+/// remedy_text plus a `mosh-server` install hint when the halt reason names it.
 pub(crate) fn remedy_text_for(class: HaltClass, env_name: &str, reason: &str) -> String {
     let base = remedy_text(class, env_name);
     match mosh_server_hint(reason) {
@@ -265,9 +361,15 @@ pub(crate) enum HaltClass {
     Unprovisioned,
     Remote,
     LocalRuntime,
+    /// The selected env has no `[env.<name>]` table (or the channel dropped it).
+    UndefinedEnv,
 }
 
 pub(crate) fn classify_halt(placement: &str, reason: &str) -> HaltClass {
+    // `unresolved_env_reason`: the selection named an env that does not resolve.
+    if reason.contains("its selection was dropped") {
+        return HaltClass::UndefinedEnv;
+    }
     let placement = placement.to_ascii_lowercase();
     // `Placement::label()` shapes: `local`, `ssh:<host>`, `mosh:<host>`,
     // `k8s:<pod>`, `<provider>:<id>`; some gates use a bare `provider`/`ssh`/`k8s`.
@@ -288,6 +390,9 @@ pub(crate) fn classify_halt(placement: &str, reason: &str) -> HaltClass {
         return HaltClass::LocalRuntime;
     }
     let r = reason.to_ascii_lowercase();
+    if r.contains("no api_key_env set in [env.") {
+        return HaltClass::ProviderAuth;
+    }
     let has = |keys: &[&str]| keys.iter().any(|k| r.contains(k));
     if has(&["insufficient_funds", "available: $", "balance"]) {
         HaltClass::ProviderFunds
@@ -317,13 +422,17 @@ pub(crate) fn remedy_text(class: HaltClass, env_name: &str) -> String {
         HaltClass::LocalRuntime => {
             "install/start a container runtime (`thegn doctor` shows which)".to_string()
         }
+        HaltClass::UndefinedEnv => format!(
+            "define it (`thegn env create {env_name} …` or [env.{env_name}] in config.toml), or choose another env (`thegn env set`)"
+        ),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        HaltClass, classify_halt, remedy_text, unreadable_selection_halt, unresolved_env_reason,
+        HaltClass, classify_halt, env_halt_reason, missing_token_reason, remedy_text,
+        remedy_text_for, unreadable_selection_halt, unresolved_env_reason,
     };
     use crate::agent::SandboxHalt;
 
@@ -336,6 +445,22 @@ mod tests {
             dormant: None,
             sealed_home: false,
         }
+    }
+
+    #[test]
+    fn pane_halts_and_names_conflicting_repo_overlay_formats() {
+        let _state = crate::testenv::IsolatedState::new();
+        let repo = tempfile::tempdir().unwrap();
+        let toml_path = repo.path().join(".thegn.toml");
+        let yaml_path = repo.path().join(".thegn.yaml");
+        std::fs::write(&toml_path, "env = \"remote\"\n").unwrap();
+        std::fs::write(&yaml_path, "env: remote\n").unwrap();
+
+        let worktree = repo.path().to_string_lossy();
+        let halt = env_halt_reason(&thegn_core::config::Config::default(), worktree.as_ref())
+            .expect("ambiguous repo placement must halt pane admission");
+        assert!(halt.reason.contains(&toml_path.display().to_string()));
+        assert!(halt.reason.contains(&yaml_path.display().to_string()));
     }
 
     #[test]
@@ -386,11 +511,43 @@ mod tests {
     }
 
     #[test]
+    fn halt_resolution_opens_the_state_database_once_for_location_root_and_selection() {
+        use std::cell::Cell;
+
+        let opens = Cell::new(0);
+        let cfg = thegn_core::config::Config::default();
+        assert!(
+            super::env_halt_reason_with(
+                &cfg,
+                "/wt/check",
+                || {
+                    opens.set(opens.get() + 1);
+                    thegn_core::db::Db::open_memory()
+                },
+                true,
+                |_| None,
+            )
+            .is_none()
+        );
+        assert_eq!(opens.get(), 1);
+    }
+
+    #[test]
     fn provider_funds_halt_display_has_no_container_runtime() {
         let text = halt("sprites:sb-1", "INSUFFICIENT_FUNDS", false).to_string();
         assert!(!text.contains("container runtime"), "{text}");
         assert!(text.contains("top up the provider account"));
         assert!(!text.contains("backend = \"none\""));
+    }
+
+    #[test]
+    fn missing_token_setting_stays_auth_even_when_env_name_contains_balance() {
+        let reason = missing_token_reason("balance", "custom", "");
+        let class = classify_halt("custom:instance", &reason);
+        assert_eq!(class, HaltClass::ProviderAuth);
+        let remedy = remedy_text_for(class, "balance", &reason);
+        assert!(remedy.contains("check the provider token"), "{remedy}");
+        assert!(!remedy.contains("top up the provider account"), "{remedy}");
     }
 
     #[test]
@@ -404,6 +561,19 @@ mod tests {
              or install/start a container runtime (`thegn doctor` shows which) ([sandbox] or \
              [env.box]) to allow it."
         );
+    }
+
+    #[test]
+    fn undefined_env_halt_names_the_env_fix_not_a_container_runtime() {
+        // Regression: a selection naming a missing `[env.<name>]` (placement
+        // label `env <name>`) was classed as a local-runtime halt, so the modal
+        // told the user to install a container runtime.
+        let reason = unresolved_env_reason("box");
+        for ask in [false, true] {
+            let text = halt("env box", &reason, ask).to_string();
+            assert!(!text.contains("container runtime"), "{text}");
+            assert!(text.contains("thegn env create box"), "{text}");
+        }
     }
 
     #[test]
@@ -451,15 +621,18 @@ mod tests {
     }
 
     #[test]
-    fn unresolved_reason_names_the_stable_channel_when_clamped() {
-        let stable = unresolved_env_reason("box", true);
+    fn cloud_worker_clamp_reaches_selected_env_diagnostic() {
+        crate::channel_state::record_clamped(&[thegn_core::channel::Feature::CloudWorkers]);
+        let stable = unresolved_env_reason("worker");
         assert!(stable.contains("stable channel"));
         assert!(stable.contains("THEGN_CHANNEL=dev"));
         assert!(stable.contains("Kubernetes"));
+        assert!(stable.contains("agent-only cloud workers"));
         assert!(stable.contains("dev-channel only"));
+        assert!(!stable.contains("beta"));
         assert_eq!(
-            unresolved_env_reason("box", false),
-            "env 'box' is not defined ([env.box] missing); its selection was dropped"
+            stable,
+            "env 'worker' is not available on the stable channel: Kubernetes ([env.worker] placement = \"k8s\"), cloud-provider environments other than Sprites and Vercel, and agent-only cloud workers are dev-channel only, so thegn dropped it (ssh and mosh environments are stable; to use this one set THEGN_CHANNEL=dev), or [env.worker] is missing; its selection was dropped"
         );
     }
 }

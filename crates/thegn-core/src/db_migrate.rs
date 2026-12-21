@@ -42,7 +42,7 @@ impl crate::db::Db {
 /// Classify the on-disk `user_version` against `current` (this build's
 /// [`crate::db::SCHEMA_VERSION`]): `Some(on_disk)` when the DB was written by a
 /// newer-schema build (a different branch sharing the file), else `None`.
-/// Pure classifier — the caller (e.g. [`crate::db::Db::init`]) is responsible
+/// Pure classifier — the caller (e.g. `crate::db::Db::init`) is responsible
 /// for emitting the once-per-process warning.
 pub(crate) fn detect_newer_schema(on_disk: i64, current: i64) -> Option<i64> {
     (on_disk > current).then_some(on_disk)
@@ -105,7 +105,10 @@ pub(crate) fn migrate_tab_layout_v6(conn: &Connection) {
                     focused: r.get::<_, Option<i64>>(5)?.unwrap_or(0),
                 })
             })?;
-            rows.filter_map(|r| r.ok()).collect()
+            // A row that fails to decode aborts the transaction (keeping the
+            // legacy table via the warn path below) rather than being silently
+            // skipped and then lost to `DROP TABLE tab_layout`.
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
 
         // Group rows by (session, base name) preserving first-seen order; track
@@ -147,11 +150,17 @@ pub(crate) fn migrate_tab_layout_v6(conn: &Connection) {
         }
 
         let mut ordinal_in: std::collections::HashMap<String, i64> = Default::default();
+        // Each session's recorded active TAB name, read once before any remap:
+        // the loop below rewrites `session_state.active_tab` to a GROUP name,
+        // and re-reading it per group would match that group name against a
+        // later group's tab names (`"a ·2"` is both a group and a tab of `"a"`).
+        let mut active_names: std::collections::HashMap<String, Option<String>> =
+            Default::default();
         for g in &groups {
-            let ord = ordinal_in.entry(g.session.clone()).or_insert(0);
-            // The group's active tab: the session's recorded active tab name if
-            // it lives in this group, else the first tab.
-            let active_name: Option<String> = tx
+            if active_names.contains_key(&g.session) {
+                continue;
+            }
+            let name: Option<String> = tx
                 .query_row(
                     "SELECT active_tab FROM session_state WHERE session_name=?1",
                     params![g.session],
@@ -159,6 +168,13 @@ pub(crate) fn migrate_tab_layout_v6(conn: &Connection) {
                 )
                 .optional()?
                 .flatten();
+            active_names.insert(g.session.clone(), name);
+        }
+        for g in &groups {
+            let ord = ordinal_in.entry(g.session.clone()).or_insert(0);
+            // The group's active tab: the session's recorded active tab name if
+            // it lives in this group, else the first tab.
+            let active_name: Option<String> = active_names.get(&g.session).cloned().flatten();
             let active_idx = active_name
                 .as_deref()
                 .and_then(|an| g.tabs.iter().position(|(orig, _, _)| orig == an))
@@ -209,6 +225,63 @@ pub(crate) fn migrate_tab_layout_v6(conn: &Connection) {
 /// already applied), so upgrades never reset user data. Called from
 /// `Db::init` after the base CREATEs.
 pub(crate) fn additive_schema(conn: &Connection) -> Result<()> {
+    // v144: value-free credential inventory, lease metadata, and audit history.
+    // Secret material has no column in any of these tables.
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS credentials (
+           id TEXT PRIMARY KEY,
+           kind TEXT NOT NULL,
+           label TEXT NOT NULL,
+           secret_ref TEXT,
+           scope_json TEXT NOT NULL DEFAULT '{}',
+           expires_at INTEGER,
+           verified_at INTEGER,
+           health TEXT NOT NULL DEFAULT 'unknown',
+           origin TEXT NOT NULL DEFAULT 'projection'
+         );
+         CREATE TABLE IF NOT EXISTS credential_leases (
+           id TEXT PRIMARY KEY,
+           credential_id TEXT NOT NULL,
+           worktree TEXT,
+           sandbox TEXT,
+           scope_json TEXT NOT NULL DEFAULT '{}',
+           issued_at INTEGER NOT NULL,
+           expires_at INTEGER,
+           revoked_at INTEGER
+         );
+         CREATE INDEX IF NOT EXISTS idx_credential_leases_live
+           ON credential_leases(credential_id, expires_at) WHERE revoked_at IS NULL;
+         CREATE TABLE IF NOT EXISTS credential_audit (
+           id INTEGER PRIMARY KEY AUTOINCREMENT,
+           at INTEGER NOT NULL,
+           actor TEXT NOT NULL,
+           action TEXT NOT NULL,
+           credential_id TEXT,
+           worktree TEXT,
+           sandbox TEXT,
+           outcome TEXT NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_credential_audit_time
+           ON credential_audit(at DESC, id DESC);",
+    )?;
+    // v131: `has_notification` checks this exact pair when deduplicating a
+    // source notification. The base schema only runs on full initialization;
+    // keep this in the additive migration for existing state databases.
+    conn.execute_batch(
+        r#"CREATE INDEX IF NOT EXISTS idx_notifications_kind_issue_id
+           ON notifications (kind, issue_id)"#,
+    )?;
+    // v134: local cache of PR file review progress. GitHub remains the shared
+    // authority when available; an empty table preserves the pre-feature view.
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS pr_file_views (
+           worktree TEXT NOT NULL,
+           pr_number INTEGER NOT NULL CHECK(pr_number > 0),
+           file_path TEXT NOT NULL,
+           viewed_at INTEGER NOT NULL,
+           PRIMARY KEY (worktree, pr_number, file_path)
+         );",
+    )?;
     // Additive: a pre-existing v3 worktrees table predates the remote-worktree
     // `location` column. Add it in place (ignored if already present) so local
     // worktree history survives — no full migration/reset needed.
@@ -294,6 +367,10 @@ pub(crate) fn additive_schema(conn: &Connection) -> Result<()> {
          )",
         [],
     );
+    // v139: keep provider snapshot records distinct from live-pane suspension
+    // intents. Existing rows become snapshots via the column default; propagate
+    // failures so init cannot stamp a schema missing the identity fence.
+    migrate_hibernations_v139(conn)?;
     // best-effort: idempotent additive migration: the ignore is the already-applied no-op
     let _ = conn.execute(
         "ALTER TABLE worktrees ADD COLUMN provider_sandbox_id TEXT",
@@ -500,25 +577,37 @@ pub(crate) fn additive_schema(conn: &Connection) -> Result<()> {
     // Pre-v50 rows carry `episode = 0`, which still matches their (reason, since)
     // exactly — cache-derived signals gain a real episode on their next ack.
     if !has_column(conn, "attention_acks", "episode") {
-        // best-effort: idempotent additive migration: the ignore is the already-applied no-op
-        let _ = conn.execute_batch(
-            "BEGIN;
-             CREATE TABLE IF NOT EXISTS attention_acks_v50 (
-               worktree_path TEXT    NOT NULL,
-               reason        TEXT    NOT NULL,
-               since         INTEGER,
-               episode       INTEGER NOT NULL DEFAULT 0,
-               acked_at      INTEGER NOT NULL DEFAULT 0,
-               PRIMARY KEY (worktree_path, reason)
-             );
-             INSERT OR IGNORE INTO attention_acks_v50
-               (worktree_path, reason, since, episode, acked_at)
-               SELECT worktree_path, reason, since, 0, COALESCE(acked_at, 0)
-               FROM attention_acks;
-             DROP TABLE attention_acks;
-             ALTER TABLE attention_acks_v50 RENAME TO attention_acks;
-             COMMIT;",
-        );
+        // The rebuild runs in a guarded transaction: a raw `BEGIN … COMMIT`
+        // batch that fails part-way stops before its `COMMIT` and leaves the
+        // connection inside an open transaction, so every later init step would
+        // run (and fail with "cannot start a transaction within a transaction")
+        // inside it. Dropping the guard on error rolls the rebuild back.
+        let rebuild = || -> Result<()> {
+            let tx = conn.unchecked_transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS attention_acks_v50 (
+                   worktree_path TEXT    NOT NULL,
+                   reason        TEXT    NOT NULL,
+                   since         INTEGER,
+                   episode       INTEGER NOT NULL DEFAULT 0,
+                   acked_at      INTEGER NOT NULL DEFAULT 0,
+                   PRIMARY KEY (worktree_path, reason)
+                 );
+                 INSERT OR IGNORE INTO attention_acks_v50
+                   (worktree_path, reason, since, episode, acked_at)
+                   SELECT worktree_path, reason, since, 0, COALESCE(acked_at, 0)
+                   FROM attention_acks;
+                 DROP TABLE attention_acks;
+                 ALTER TABLE attention_acks_v50 RENAME TO attention_acks;",
+            )?;
+            tx.commit()?;
+            Ok(())
+        };
+        // Do not stamp the current schema version when this required rebuild
+        // fails: later opens trust that stamp and would skip the migration.
+        rebuild().map_err(|error| {
+            anyhow::anyhow!("schema v50 attention_acks rebuild failed: {error}")
+        })?;
     }
     // v51: the PR queue. Purely additive — a `CREATE TABLE IF NOT EXISTS` here
     // (rather than an ALTER) so an older DB gains the table on open with every
@@ -759,6 +848,35 @@ pub(crate) fn additive_schema(conn: &Connection) -> Result<()> {
             [],
         );
     }
+    Ok(())
+}
+
+/// Add the pane identity fence to the v39 snapshot table. The default keeps
+/// rows created before v139 visible to provider snapshot readers.
+pub(crate) fn migrate_hibernations_v139(conn: &Connection) -> Result<()> {
+    for (column, definition) in [
+        ("record_kind", "TEXT NOT NULL DEFAULT 'snapshot'"),
+        ("session_id", "TEXT"),
+        ("daemon_id", "TEXT"),
+        ("generation", "INTEGER"),
+    ] {
+        if !has_column(conn, "worktree_hibernations", column) {
+            conn.execute(
+                &format!("ALTER TABLE worktree_hibernations ADD COLUMN {column} {definition}"),
+                [],
+            )?;
+        }
+    }
+    verify_hibernations_v139_schema(conn)
+}
+
+pub(crate) fn verify_hibernations_v139_schema(conn: &Connection) -> Result<()> {
+    conn.prepare(
+        "SELECT record_kind, session_id, daemon_id, generation FROM worktree_hibernations LIMIT 0",
+    )
+    .map_err(|error| {
+        anyhow::anyhow!("schema v139 worktree_hibernations is incomplete ({error})")
+    })?;
     Ok(())
 }
 
@@ -1190,15 +1308,21 @@ pub(crate) fn verify_v74_schema(conn: &Connection) -> Result<()> {
 /// Existing cache rows keep their event data with `href = NULL`; clearing
 /// CalDAV sync tokens forces a full snapshot to repopulate those rows with hrefs.
 pub(crate) fn migrate_v75(conn: &Connection) -> Result<()> {
+    // The cursor reset is a one-time need of the rows that predate `href`, so it
+    // commits together with the column: running it on every full init would
+    // throw away valid CalDAV cursors (and force a full re-snapshot) on each
+    // later schema upgrade.
     if !has_column(conn, "calendar_events", "href") {
-        conn.execute("ALTER TABLE calendar_events ADD COLUMN href TEXT", [])?;
+        let tx = conn.unchecked_transaction()?;
+        tx.execute("ALTER TABLE calendar_events ADD COLUMN href TEXT", [])?;
+        tx.execute(
+            "UPDATE calendar_sync SET sync_token = '' WHERE provider = 'caldav'",
+            [],
+        )?;
+        tx.commit()?;
     }
     conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS calendar_events_href ON calendar_events(account, href)",
-    )?;
-    conn.execute(
-        "UPDATE calendar_sync SET sync_token = '' WHERE provider = 'caldav'",
-        [],
     )?;
     Ok(())
 }
@@ -1475,6 +1599,86 @@ pub(crate) fn migrate_v82(conn: &Connection) -> Result<()> {
                 Some(&identity),
                 number.max(0) as u64,
             );
+            let occupying_row = if new_key != old_key {
+                tx.query_row(
+                    "SELECT repo_root,number,forge,forge_host,project,pr_url
+                       FROM pr_queue WHERE key=?1",
+                    params![new_key],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, Option<String>>(3)?,
+                            row.get::<_, Option<String>>(4)?,
+                            row.get::<_, Option<String>>(5)?,
+                        ))
+                    },
+                )
+                .optional()?
+            } else {
+                None
+            };
+            if let Some((
+                occupied_root,
+                occupied_number,
+                occupied_forge,
+                occupied_host,
+                occupied_project,
+                occupied_url,
+            )) = occupying_row
+            {
+                let occupied_identity_matches = occupied_url.as_deref().map_or_else(
+                    || {
+                        occupied_host
+                            .as_deref()
+                            .is_some_and(|stored_host| stored_host.eq_ignore_ascii_case(&host))
+                            && occupied_project
+                                .as_deref()
+                                .is_some_and(|path| path.eq_ignore_ascii_case(&project))
+                    },
+                    |url| {
+                        crate::pr_queue::pr_url_number_matches(url, number.max(0) as u64)
+                            && crate::forge::model::repo_identity_from_pr_url(url)
+                                .is_some_and(|occupied| occupied.matches(&identity))
+                    },
+                );
+                let is_same_pr = occupied_root == root
+                    && occupied_number == number
+                    && occupied_forge.eq_ignore_ascii_case(&forge)
+                    && occupied_identity_matches;
+                if is_same_pr {
+                    // The identity-key row already tracks this verified PR;
+                    // discard only the verified legacy duplicate.
+                    tracing::warn!(
+                        target: "thegn::db",
+                        legacy_key = %old_key,
+                        key = %new_key,
+                        "v82: dropping legacy pr_queue row that duplicates an identity-keyed row"
+                    );
+                    tx.execute("DELETE FROM pr_queue WHERE key=?1", params![old_key])?;
+                    continue;
+                }
+
+                // The primary-key occupant belongs to another checkout or PR.
+                // Preserve the source row under its legacy key for explicit
+                // human review rather than deleting data or failing init.
+                let detail = format!(
+                    "legacy PR key collides with a different repository or pull request; run `thegn pr queue rebind --pr {}`",
+                    number.max(0)
+                );
+                tracing::warn!(
+                    target: "thegn::db",
+                    legacy_key = %old_key,
+                    key = %new_key,
+                    "v82: preserving legacy pr_queue row after an unrelated key collision"
+                );
+                tx.execute(
+                    "UPDATE pr_queue SET status='needs_human',blocker='needs_human',detail=?2 WHERE key=?1",
+                    params![old_key, detail],
+                )?;
+                continue;
+            }
             tx.execute(
                 "UPDATE pr_queue SET key=?2,forge_host=?3,project=?4 WHERE key=?1",
                 params![old_key, new_key, host, project],
@@ -2865,6 +3069,57 @@ pub(crate) fn verify_v121_schema(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// v141: persist the immutable client intent for a stage launch on its roster row.
+pub(crate) fn migrate_v141(conn: &Connection) -> Result<()> {
+    for (column, definition) in [
+        ("stage_launch_id", "TEXT"),
+        ("stage_launch_run_gen", "INTEGER"),
+        ("stage_launch_config_digest", "TEXT"),
+        ("stage_launch_issuer", "TEXT"),
+    ] {
+        if !has_column(conn, "agent_dispatches", column) {
+            conn.execute(
+                &format!("ALTER TABLE agent_dispatches ADD COLUMN {column} {definition}"),
+                [],
+            )?;
+        }
+    }
+    conn.execute_batch(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_dispatch_stage_launch_id \
+         ON agent_dispatches(stage_launch_id) WHERE stage_launch_id IS NOT NULL;",
+    )?;
+    Ok(())
+}
+
+pub(crate) fn verify_v141_schema(conn: &Connection) -> Result<()> {
+    for column in [
+        "stage_launch_id",
+        "stage_launch_run_gen",
+        "stage_launch_config_digest",
+        "stage_launch_issuer",
+    ] {
+        if !has_column(conn, "agent_dispatches", column) {
+            bail!("schema v141 migration did not add agent_dispatches.{column}");
+        }
+    }
+    let index_sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type='index' \
+             AND name='idx_agent_dispatch_stage_launch_id'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let normalized_index = index_sql.unwrap_or_default().to_ascii_lowercase();
+    if !normalized_index.contains("create unique index")
+        || !normalized_index.contains("on agent_dispatches(stage_launch_id)")
+        || !normalized_index.contains("where stage_launch_id is not null")
+    {
+        bail!("schema v141 migration did not add the unique stage launch id index");
+    }
+    Ok(())
+}
+
 /// v123: quarantine legacy lease rows whose identity cannot pass the DB API's
 /// printable non-whitespace ASCII and 128-byte contract, then enforce it in
 /// SQLite as well. Quarantine stores the original identity bytes so malformed
@@ -3041,6 +3296,794 @@ pub(crate) fn verify_v124_schema(conn: &Connection) -> Result<()> {
     if !has_attempt_key {
         anyhow::bail!("schema v124 lanes table is missing UNIQUE(queue, issue, attempt)");
     }
+    Ok(())
+}
+
+/// v125: retain verified failed-job names after the bounded CI-log cache evicts them.
+pub(crate) fn migrate_v125(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS ci_run_failed_jobs (
+           worktree TEXT NOT NULL,
+           run_id   TEXT NOT NULL,
+           job_id   TEXT NOT NULL,
+           job_name TEXT NOT NULL,
+           PRIMARY KEY (worktree, run_id, job_id)
+         );",
+    )?;
+    Ok(())
+}
+
+pub(crate) fn verify_v125_schema(conn: &Connection) -> Result<()> {
+    conn.prepare("SELECT worktree, run_id, job_id, job_name FROM ci_run_failed_jobs LIMIT 0")
+        .map_err(|error| {
+            anyhow::anyhow!("schema v125 ci_run_failed_jobs table is unusable ({error})")
+        })?;
+    Ok(())
+}
+
+/// v126: cloud worker ledger and its append-only provider event log (THE-2877).
+/// Purely additive new tables.
+pub(crate) fn migrate_v126(conn: &Connection) -> Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS cloud_workers (
+           id TEXT PRIMARY KEY,
+           env TEXT NOT NULL,
+           provider TEXT NOT NULL,
+           provider_account TEXT NOT NULL DEFAULT 'default',
+           provider_ref TEXT,
+           worktree TEXT NOT NULL DEFAULT '',
+           base_sha TEXT NOT NULL DEFAULT '',
+           state TEXT NOT NULL CHECK(state IN
+             ('queued','starting','running','completed','failed','cancelled')),
+           waiting_approval INTEGER NOT NULL DEFAULT 0,
+           roster_id INTEGER,
+           cost_usd REAL NOT NULL DEFAULT 0,
+           events_cursor TEXT,
+           collected INTEGER NOT NULL DEFAULT 0,
+           archived INTEGER NOT NULL DEFAULT 0,
+           cancel_pending INTEGER NOT NULL DEFAULT 0,
+           note TEXT,
+           created_ms INTEGER NOT NULL,
+           updated_ms INTEGER NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS cloud_worker_events (
+           seq INTEGER PRIMARY KEY AUTOINCREMENT,
+           worker_id TEXT NOT NULL REFERENCES cloud_workers(id) ON DELETE CASCADE,
+           provider_event_id TEXT NOT NULL,
+           at_ms INTEGER NOT NULL,
+           kind TEXT NOT NULL,
+           detail TEXT NOT NULL DEFAULT '',
+           approval_id TEXT,
+           approval_summary TEXT,
+           UNIQUE(worker_id, provider_event_id)
+         );
+         CREATE TABLE IF NOT EXISTS cloud_worker_event_ids (
+           worker_id TEXT NOT NULL REFERENCES cloud_workers(id) ON DELETE CASCADE,
+           provider_event_id TEXT NOT NULL,
+           PRIMARY KEY(worker_id, provider_event_id)
+         );
+         CREATE TABLE IF NOT EXISTS cloud_worker_approvals (
+           worker_id TEXT NOT NULL REFERENCES cloud_workers(id) ON DELETE CASCADE,
+           request_id TEXT NOT NULL,
+           summary TEXT NOT NULL DEFAULT '',
+           resolved INTEGER NOT NULL DEFAULT 0,
+           PRIMARY KEY(worker_id, request_id)
+         );",
+    )?;
+    for (table, column, definition) in [
+        (
+            "cloud_workers",
+            "provider_account",
+            "TEXT NOT NULL DEFAULT 'default'",
+        ),
+        (
+            "cloud_workers",
+            "cancel_pending",
+            "INTEGER NOT NULL DEFAULT 0",
+        ),
+        ("cloud_worker_events", "approval_id", "TEXT"),
+        ("cloud_worker_events", "approval_summary", "TEXT"),
+    ] {
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name=?2)",
+            rusqlite::params![table, column],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            tx.execute_batch(&format!(
+                "ALTER TABLE {table} ADD COLUMN {column} {definition}"
+            ))?;
+        }
+    }
+    tx.execute_batch(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_cloud_workers_provider_scope_ref
+           ON cloud_workers(env, provider, provider_account, provider_ref) WHERE provider_ref IS NOT NULL;",
+    )?;
+    tx.execute_batch(
+        "INSERT OR IGNORE INTO cloud_worker_event_ids(worker_id, provider_event_id)
+           SELECT worker_id, provider_event_id FROM cloud_worker_events;
+         INSERT OR IGNORE INTO cloud_worker_approvals(worker_id, request_id, summary, resolved)
+           SELECT worker_id,
+                  COALESCE(approval_id, substr(detail, 1, instr(detail, char(10)) - 1)),
+                  COALESCE(approval_summary, substr(detail, instr(detail, char(10)) + 1)), 0
+             FROM cloud_worker_events WHERE kind='approval_requested';
+         UPDATE cloud_worker_approvals SET resolved=1 WHERE EXISTS (
+           SELECT 1 FROM cloud_worker_events e WHERE e.worker_id=cloud_worker_approvals.worker_id
+             AND e.kind='approval_resolved' AND COALESCE(e.approval_id,e.detail)=cloud_worker_approvals.request_id);",
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub(crate) fn verify_v126_schema(conn: &Connection) -> Result<()> {
+    conn.prepare(
+        "SELECT id, env, provider, provider_account, provider_ref, worktree, base_sha, state,
+                waiting_approval, roster_id, cost_usd, events_cursor, collected,
+                archived, cancel_pending, note, created_ms, updated_ms FROM cloud_workers LIMIT 0",
+    )
+    .map_err(|e| anyhow::anyhow!("schema v126 cloud_workers table is unusable ({e})"))?;
+    conn.prepare(
+        "SELECT seq, worker_id, provider_event_id, at_ms, kind, detail
+         FROM cloud_worker_events LIMIT 0",
+    )
+    .map_err(|e| anyhow::anyhow!("schema v126 cloud_worker_events table is unusable ({e})"))?;
+    conn.prepare("SELECT worker_id, provider_event_id, approval_id, approval_summary FROM cloud_worker_events LIMIT 0")
+        .map_err(|e| anyhow::anyhow!("schema v126 cloud_worker_events projection is unusable ({e})"))?;
+    conn.prepare("SELECT worker_id, provider_event_id FROM cloud_worker_event_ids LIMIT 0")
+        .map_err(|e| {
+            anyhow::anyhow!("schema v126 cloud_worker_event_ids table is unusable ({e})")
+        })?;
+    conn.prepare(
+        "SELECT worker_id, request_id, summary, resolved FROM cloud_worker_approvals LIMIT 0",
+    )
+    .map_err(|e| anyhow::anyhow!("schema v126 cloud_worker_approvals table is unusable ({e})"))?;
+    let unique_indexes = {
+        let mut statement = conn.prepare(
+            "SELECT name FROM pragma_index_list('cloud_worker_events') WHERE \"unique\"=1",
+        )?;
+        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let mut has_event_key = false;
+    for name in unique_indexes {
+        let mut statement =
+            conn.prepare("SELECT name FROM pragma_index_info(?1) ORDER BY seqno")?;
+        let rows = statement.query_map([name], |row| row.get::<_, String>(0))?;
+        if rows.collect::<rusqlite::Result<Vec<_>>>()? == ["worker_id", "provider_event_id"] {
+            has_event_key = true;
+            break;
+        }
+    }
+    if !has_event_key {
+        anyhow::bail!(
+            "schema v126 cloud_worker_events is missing UNIQUE(worker_id, provider_event_id)"
+        );
+    }
+    Ok(())
+}
+
+/// v127: a bounded cache of the last successful sandbox backend per local
+/// host/config/runtime identity.
+pub(crate) fn migrate_v127(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS sandbox_backend_hints (
+           host_identity TEXT NOT NULL
+             CHECK(length(CAST(host_identity AS BLOB)) BETWEEN 1 AND 256),
+           config_fingerprint TEXT NOT NULL
+             CHECK(length(CAST(config_fingerprint AS BLOB)) BETWEEN 1 AND 128),
+           binary_identity TEXT NOT NULL
+             CHECK(length(CAST(binary_identity AS BLOB)) BETWEEN 1 AND 256),
+           backend TEXT NOT NULL
+             CHECK(length(CAST(backend AS BLOB)) BETWEEN 1 AND 32),
+           succeeded_at_ms INTEGER NOT NULL CHECK(succeeded_at_ms >= 0),
+           generation INTEGER NOT NULL CHECK(generation > 0),
+           PRIMARY KEY(host_identity, config_fingerprint, binary_identity)
+         );
+         CREATE INDEX IF NOT EXISTS idx_sandbox_backend_hints_age
+           ON sandbox_backend_hints(succeeded_at_ms DESC, generation DESC);",
+    )?;
+    Ok(())
+}
+
+pub(crate) fn verify_v127_schema(conn: &Connection) -> Result<()> {
+    conn.prepare(
+        "SELECT host_identity, config_fingerprint, binary_identity, backend,
+                succeeded_at_ms, generation FROM sandbox_backend_hints LIMIT 0",
+    )
+    .map_err(|error| anyhow::anyhow!("schema v127 sandbox_backend_hints is unusable ({error})"))?;
+    conn.query_row(
+        "SELECT 1 FROM sqlite_master
+         WHERE type='index' AND name='idx_sandbox_backend_hints_age'",
+        [],
+        |_| Ok(()),
+    )?;
+    let mut has_primary_key = false;
+    for (index_name, origin) in {
+        let mut statement = conn.prepare(
+            "SELECT name, origin FROM pragma_index_list('sandbox_backend_hints') ORDER BY seq",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    } {
+        if origin != "pk" {
+            continue;
+        }
+        let columns = {
+            let mut statement =
+                conn.prepare("SELECT name FROM pragma_index_info(?1) ORDER BY seqno")?;
+            let rows = statement.query_map([index_name], |row| row.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        if columns
+            == vec![
+                "host_identity".to_string(),
+                "config_fingerprint".to_string(),
+                "binary_identity".to_string(),
+            ]
+        {
+            has_primary_key = true;
+            break;
+        }
+    }
+    if !has_primary_key {
+        bail!("schema v127 sandbox_backend_hints is missing its composite primary key");
+    }
+    Ok(())
+}
+
+/// v128: retain the global sandbox hint generation fence after bounded-row
+/// eviction.
+pub(crate) fn migrate_v128(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS sandbox_backend_hint_fence (
+           id INTEGER PRIMARY KEY CHECK(id=1),
+           last_generation INTEGER NOT NULL CHECK(last_generation >= 0)
+         );
+         INSERT OR IGNORE INTO sandbox_backend_hint_fence (id, last_generation)
+           SELECT 1, COALESCE(MAX(generation), 0) FROM sandbox_backend_hints;",
+    )?;
+    Ok(())
+}
+
+pub(crate) fn verify_v128_schema(conn: &Connection) -> Result<()> {
+    let generation: i64 = conn
+        .query_row(
+            "SELECT last_generation FROM sandbox_backend_hint_fence WHERE id=1",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| {
+            anyhow::anyhow!("schema v128 sandbox backend hint fence is unusable ({error})")
+        })?;
+    if generation < 0 {
+        bail!("schema v128 sandbox backend hint fence has a negative generation");
+    }
+    Ok(())
+}
+
+/// v129: persist exact-head lane review eligibility and verifier leases/results.
+pub(crate) fn migrate_v129(conn: &Connection) -> Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS lane_verifications (
+           lane_id INTEGER PRIMARY KEY REFERENCES lanes(id) ON DELETE CASCADE,
+           head_sha TEXT NOT NULL,
+           reviewed_head_sha TEXT NOT NULL,
+           commits_ahead INTEGER NOT NULL CHECK(commits_ahead >= 0),
+           review_verdict TEXT NOT NULL,
+           state TEXT NOT NULL CHECK(state IN ('reviewed','verifying','verified','verify-failed')),
+           verifier_owner TEXT,
+           claim_generation INTEGER NOT NULL DEFAULT 0 CHECK(claim_generation >= 0),
+           lease_until_ms INTEGER,
+           claimed_head_sha TEXT,
+           result_exit_code INTEGER,
+           diagnostic TEXT,
+           completed_ms INTEGER
+         );
+         CREATE INDEX IF NOT EXISTS idx_lane_verifications_reviewed
+           ON lane_verifications(state, lane_id DESC);
+         CREATE INDEX IF NOT EXISTS idx_lane_verifications_lease
+           ON lane_verifications(state, lease_until_ms);",
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub(crate) fn verify_v129_schema(conn: &Connection) -> Result<()> {
+    conn.prepare(
+        "SELECT lane_id, head_sha, reviewed_head_sha, commits_ahead, review_verdict, state,
+                verifier_owner, claim_generation, lease_until_ms, claimed_head_sha, result_exit_code,
+                diagnostic, completed_ms FROM lane_verifications LIMIT 0",
+    )
+    .map_err(|error| anyhow::anyhow!("schema v129 lane_verifications is unusable ({error})"))?;
+    for (name, columns) in [
+        ("idx_lane_verifications_reviewed", vec!["state", "lane_id"]),
+        (
+            "idx_lane_verifications_lease",
+            vec!["state", "lease_until_ms"],
+        ),
+    ] {
+        let actual = {
+            let mut statement =
+                conn.prepare("SELECT name FROM pragma_index_info(?1) ORDER BY seqno")?;
+            let rows = statement.query_map([name], |row| row.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        anyhow::ensure!(
+            actual.iter().map(String::as_str).collect::<Vec<_>>() == columns,
+            "schema v129 index {name} has unexpected columns"
+        );
+    }
+    Ok(())
+}
+
+/// Add attempt, provider generation and row version to warm-pool rows.
+/// Existing rows remain readable for reconciliation, but NULL identity fields
+/// ensure they cannot be treated as generation-authoritative ownership.
+pub(crate) fn migrate_v130(conn: &Connection) -> Result<()> {
+    for (column, definition) in [
+        ("provider_scope", "TEXT"),
+        ("attempt_id", "TEXT"),
+        ("resource_generation", "INTEGER"),
+        ("row_version", "INTEGER NOT NULL DEFAULT 0"),
+    ] {
+        if !has_column(conn, "pool_spares", column) {
+            conn.execute(
+                &format!("ALTER TABLE pool_spares ADD COLUMN {column} {definition}"),
+                [],
+            )?;
+        }
+    }
+    conn.execute_batch(
+        "DROP TRIGGER IF EXISTS pool_spares_validate_owner_insert;
+         DROP TRIGGER IF EXISTS pool_spares_preserve_legacy_authority;
+         DROP TRIGGER IF EXISTS pool_spares_require_versioned_update;
+         DROP TRIGGER IF EXISTS pool_spares_require_versioned_delete;
+         DROP TRIGGER IF EXISTS pool_spares_prevent_replacement;
+         DROP TRIGGER IF EXISTS pool_spares_reject_reused_attempt;
+         DROP TRIGGER IF EXISTS pool_spares_record_attempt;
+         DROP TRIGGER IF EXISTS pool_spares_validate_delete_authorization;
+         DROP TRIGGER IF EXISTS pool_spares_clear_delete_authorization;",
+    )?;
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS pool_spare_attempt_history (
+             attempt_id TEXT PRIMARY KEY
+           );
+         CREATE TABLE IF NOT EXISTS pool_spare_delete_authorizations (
+             sandbox_name TEXT PRIMARY KEY, attempt_id TEXT NOT NULL,
+             resource_generation INTEGER NOT NULL, row_version INTEGER NOT NULL
+         );
+         INSERT OR IGNORE INTO pool_spare_attempt_history(attempt_id)
+           SELECT attempt_id FROM pool_spares WHERE attempt_id IS NOT NULL;
+         CREATE TRIGGER IF NOT EXISTS pool_spares_prevent_replacement
+           BEFORE INSERT ON pool_spares
+           WHEN EXISTS (SELECT 1 FROM pool_spares WHERE sandbox_name=NEW.sandbox_name)
+           BEGIN SELECT RAISE(ABORT, 'warm pool: existing spare row cannot be replaced'); END;
+         CREATE TRIGGER IF NOT EXISTS pool_spares_record_attempt
+           AFTER INSERT ON pool_spares
+           WHEN NEW.attempt_id IS NOT NULL
+           BEGIN
+             INSERT INTO pool_spare_attempt_history(attempt_id) VALUES(NEW.attempt_id);
+           END;
+         CREATE TRIGGER IF NOT EXISTS pool_spares_reject_reused_attempt
+           BEFORE INSERT ON pool_spares
+           WHEN NEW.attempt_id IS NOT NULL AND EXISTS (
+             SELECT 1 FROM pool_spare_attempt_history WHERE attempt_id=NEW.attempt_id
+           )
+           BEGIN SELECT RAISE(ABORT, 'warm pool: attempt ID was already used'); END;
+         CREATE TRIGGER IF NOT EXISTS pool_spares_validate_owner_insert
+           BEFORE INSERT ON pool_spares
+           WHEN NOT (
+             (NEW.provider_scope IS NULL AND NEW.attempt_id IS NULL
+                AND NEW.resource_generation IS NULL AND NEW.row_version=0) OR
+             (typeof(NEW.provider_scope)='text'
+                AND NEW.provider_scope=trim(NEW.provider_scope)
+                AND NEW.provider_scope=replace(replace(replace(replace(
+                    NEW.provider_scope,' ',''),char(9),''),char(10),''),char(13),'')
+                AND instr(NEW.provider_scope, ':') > 1
+                AND instr(substr(NEW.provider_scope, instr(NEW.provider_scope, ':') + 1), ':') > 1
+                AND instr(substr(NEW.provider_scope,
+                    instr(NEW.provider_scope, ':') +
+                    instr(substr(NEW.provider_scope, instr(NEW.provider_scope, ':') + 1), ':') + 1), ':') = 0
+                AND length(trim(substr(NEW.provider_scope, 1,
+                    instr(NEW.provider_scope, ':') - 1))) > 0
+                AND length(trim(substr(NEW.provider_scope,
+                    instr(NEW.provider_scope, ':') + 1,
+                    instr(substr(NEW.provider_scope, instr(NEW.provider_scope, ':') + 1), ':') - 1))) > 0
+                AND length(trim(substr(NEW.provider_scope,
+                    instr(NEW.provider_scope, ':') +
+                    instr(substr(NEW.provider_scope, instr(NEW.provider_scope, ':') + 1), ':') + 1))) > 0
+                AND typeof(NEW.attempt_id)='text' AND length(trim(NEW.attempt_id)) > 0
+                AND typeof(NEW.resource_generation)='integer' AND NEW.resource_generation >= 0
+                AND NEW.row_version=0)
+           )
+           BEGIN SELECT RAISE(ABORT, 'warm pool: incomplete ownership identity'); END;
+         CREATE TRIGGER IF NOT EXISTS pool_spares_preserve_legacy_authority
+           BEFORE UPDATE ON pool_spares
+           WHEN OLD.attempt_id IS NULL AND NEW.attempt_id IS NOT NULL
+           BEGIN SELECT RAISE(ABORT, 'warm pool: legacy row cannot gain generation authority'); END;
+         CREATE TRIGGER IF NOT EXISTS pool_spares_require_versioned_update
+           BEFORE UPDATE ON pool_spares
+           WHEN OLD.attempt_id IS NOT NULL AND (
+             NEW.attempt_id IS NOT OLD.attempt_id OR
+             NEW.provider_scope IS NOT OLD.provider_scope OR
+             NEW.resource_generation IS NOT OLD.resource_generation OR
+             NEW.row_version != OLD.row_version + 1
+           )
+           BEGIN SELECT RAISE(ABORT, 'warm pool: owned spare requires exact versioned mutation'); END;
+         CREATE TRIGGER IF NOT EXISTS pool_spares_require_versioned_delete
+           BEFORE DELETE ON pool_spares
+           WHEN OLD.attempt_id IS NOT NULL AND NOT EXISTS (
+             SELECT 1 FROM pool_spare_delete_authorizations
+              WHERE sandbox_name=OLD.sandbox_name AND attempt_id=OLD.attempt_id
+                AND resource_generation=OLD.resource_generation AND row_version=OLD.row_version
+           )
+           BEGIN SELECT RAISE(ABORT, 'warm pool: owned spare requires versioned delete'); END;
+         CREATE TRIGGER IF NOT EXISTS pool_spares_validate_delete_authorization
+           BEFORE INSERT ON pool_spare_delete_authorizations
+           WHEN NOT EXISTS (
+             SELECT 1 FROM pool_spares
+              WHERE sandbox_name=NEW.sandbox_name AND attempt_id=NEW.attempt_id
+                AND resource_generation=NEW.resource_generation
+                AND row_version=NEW.row_version AND state='deleting'
+           )
+           BEGIN SELECT RAISE(ABORT, 'warm pool: delete authorization does not match deleting row'); END;
+         CREATE TRIGGER IF NOT EXISTS pool_spares_clear_delete_authorization
+           AFTER DELETE ON pool_spares
+           WHEN OLD.attempt_id IS NOT NULL
+           BEGIN DELETE FROM pool_spare_delete_authorizations WHERE sandbox_name=OLD.sandbox_name; END;",
+    )?;
+    Ok(())
+}
+
+pub(crate) fn verify_v130_schema(conn: &Connection) -> Result<()> {
+    conn.prepare(
+        "SELECT sandbox_name, repo_path, env_name, state, checkpoint_id, lock_hash,
+                created_at, updated_at, provider_scope, attempt_id,
+                resource_generation, row_version FROM pool_spares LIMIT 0",
+    )
+    .map_err(|error| anyhow::anyhow!("warm-spare ownership schema is unusable ({error})"))?;
+    let history_table: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='pool_spare_attempt_history'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if history_table.is_none() {
+        bail!("warm-spare migration did not add durable attempt history");
+    }
+    for trigger in [
+        "pool_spares_validate_owner_insert",
+        "pool_spares_preserve_legacy_authority",
+        "pool_spares_require_versioned_update",
+        "pool_spares_require_versioned_delete",
+        "pool_spares_prevent_replacement",
+        "pool_spares_reject_reused_attempt",
+        "pool_spares_record_attempt",
+        "pool_spares_validate_delete_authorization",
+        "pool_spares_clear_delete_authorization",
+    ] {
+        let present: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type='trigger' AND name=?1",
+                [trigger],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if present.is_none() {
+            bail!("warm-spare migration did not add {trigger}");
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn verify_v134_schema(conn: &Connection) -> Result<()> {
+    let columns = {
+        let mut statement = conn.prepare("PRAGMA table_info(pr_file_views)")?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, i64>(5)?,
+            ))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let expected = [
+        ("worktree", "TEXT", 1, 1),
+        ("pr_number", "INTEGER", 1, 2),
+        ("file_path", "TEXT", 1, 3),
+        ("viewed_at", "INTEGER", 1, 0),
+    ];
+    if columns.len() != expected.len()
+        || columns.iter().zip(expected).any(|(actual, expected)| {
+            actual.0.as_str() != expected.0
+                || !actual.1.eq_ignore_ascii_case(expected.1)
+                || actual.2 != expected.2
+                || actual.3 != expected.3
+        })
+    {
+        anyhow::bail!("schema v134 pr_file_views table has an incompatible shape or primary key");
+    }
+    Ok(())
+}
+
+/// v132: retain why a warm-pool spare was quarantined so `thegn doctor` can
+/// distinguish a missing provider resource from a provider/API failure.
+pub(crate) fn migrate_v132(conn: &Connection) -> Result<()> {
+    if !has_column(conn, "pool_spares", "quarantine_reason") {
+        conn.execute(
+            "ALTER TABLE pool_spares ADD COLUMN quarantine_reason TEXT",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn verify_v132_schema(conn: &Connection) -> Result<()> {
+    if !has_column(conn, "pool_spares", "quarantine_reason") {
+        bail!("pool_spares.quarantine_reason is missing");
+    }
+    Ok(())
+}
+
+/// v135: physical root/common/admin directory identities for local merge enqueue snapshots.
+pub(crate) fn migrate_v135(conn: &Connection) -> Result<()> {
+    for column in [
+        "enqueue_root_identity",
+        "enqueue_common_identity",
+        "enqueue_admin_identity",
+    ] {
+        if !has_column(conn, "merge_queue", column) {
+            conn.execute(
+                &format!("ALTER TABLE merge_queue ADD COLUMN {column} TEXT"),
+                [],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn verify_v135_schema(conn: &Connection) -> Result<()> {
+    for column in [
+        "enqueue_root_identity",
+        "enqueue_common_identity",
+        "enqueue_admin_identity",
+    ] {
+        if !has_column(conn, "merge_queue", column) {
+            bail!("schema v135 migration did not add merge_queue.{column}");
+        }
+    }
+    Ok(())
+}
+
+/// v137: worker budgets and slots (THE-2879). Rebuilds `cloud_workers` so its
+/// state CHECK admits `paused_budget` and adds the per-worker budget columns,
+/// then adds the slot-lease and per-day spend tables. Idempotent.
+pub(crate) fn migrate_v137(conn: &Connection) -> Result<()> {
+    let sql = table_sql(conn, "cloud_workers")?.unwrap_or_default();
+    if !sql.contains("paused_budget") {
+        // The rebuild drops the parent of the event, approval and id tables.
+        // With foreign keys on (the bundled default) that DROP would cascade
+        // and delete every worker's event log, so switch them off for the
+        // rebuild. The pragma is a no-op inside a transaction: refuse rather
+        // than lose rows.
+        let enforced: bool = conn.query_row("PRAGMA foreign_keys", [], |row| row.get(0))?;
+        conn.pragma_update(None, "foreign_keys", false)?;
+        let still_enforced: bool = conn.query_row("PRAGMA foreign_keys", [], |row| row.get(0))?;
+        let rebuilt = if !still_enforced {
+            rebuild_cloud_workers_v137(conn)
+        } else {
+            Err(anyhow::anyhow!(
+                "schema v137 cannot rebuild cloud_workers inside a transaction"
+            ))
+        };
+        conn.pragma_update(None, "foreign_keys", enforced)?;
+        rebuilt?;
+    }
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_cloud_workers_provider_scope_ref
+           ON cloud_workers(env, provider, provider_account, provider_ref) WHERE provider_ref IS NOT NULL;
+         CREATE TABLE IF NOT EXISTS cloud_worker_slots (
+           worker_id TEXT PRIMARY KEY REFERENCES cloud_workers(id) ON DELETE CASCADE,
+           env TEXT NOT NULL,
+           acquired_ms INTEGER NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_cloud_worker_slots_env ON cloud_worker_slots(env);
+         CREATE TABLE IF NOT EXISTS cloud_worker_spend (
+           day INTEGER NOT NULL,
+           worker_id TEXT NOT NULL,
+           billing TEXT NOT NULL CHECK(billing IN ('included','metered')),
+           usd REAL NOT NULL DEFAULT 0,
+           PRIMARY KEY(day, worker_id)
+         );
+         INSERT OR IGNORE INTO cloud_worker_slots(worker_id, env, acquired_ms)
+           SELECT id, env, created_ms FROM cloud_workers
+            WHERE state IN ('queued','starting','running','paused_budget');",
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn rebuild_cloud_workers_v137(conn: &Connection) -> Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    {
+        tx.execute_batch(
+            "CREATE TABLE cloud_workers_v137 (
+               id TEXT PRIMARY KEY,
+               env TEXT NOT NULL,
+               provider TEXT NOT NULL,
+               provider_account TEXT NOT NULL DEFAULT 'default',
+               provider_ref TEXT,
+               worktree TEXT NOT NULL DEFAULT '',
+               base_sha TEXT NOT NULL DEFAULT '',
+               state TEXT NOT NULL CHECK(state IN
+                 ('queued','starting','running','paused_budget','completed','failed','cancelled')),
+               waiting_approval INTEGER NOT NULL DEFAULT 0,
+               roster_id INTEGER,
+               cost_usd REAL NOT NULL DEFAULT 0,
+               events_cursor TEXT,
+               collected INTEGER NOT NULL DEFAULT 0,
+               archived INTEGER NOT NULL DEFAULT 0,
+               cancel_pending INTEGER NOT NULL DEFAULT 0,
+               note TEXT,
+               created_ms INTEGER NOT NULL,
+               updated_ms INTEGER NOT NULL,
+               billing TEXT NOT NULL DEFAULT 'included' CHECK(billing IN ('included','metered')),
+               budget_usd REAL,
+               max_turns INTEGER,
+               timeout_ms INTEGER,
+               cost_reported_ms INTEGER
+             );
+             INSERT INTO cloud_workers_v137
+               (id, env, provider, provider_account, provider_ref, worktree, base_sha, state,
+                waiting_approval, roster_id, cost_usd, events_cursor, collected, archived,
+                cancel_pending, note, created_ms, updated_ms)
+             SELECT id, env, provider, provider_account, provider_ref, worktree, base_sha, state,
+                waiting_approval, roster_id, cost_usd, events_cursor, collected, archived,
+                cancel_pending, note, created_ms, updated_ms
+             FROM cloud_workers;
+             DROP TABLE cloud_workers;
+             ALTER TABLE cloud_workers_v137 RENAME TO cloud_workers;",
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+pub(crate) fn verify_v137_schema(conn: &Connection) -> Result<()> {
+    conn.prepare(
+        "SELECT billing, budget_usd, max_turns, timeout_ms, cost_reported_ms FROM cloud_workers LIMIT 0",
+    )
+    .map_err(|e| anyhow::anyhow!("schema v137 cloud_workers budget columns are unusable ({e})"))?;
+    if !table_sql(conn, "cloud_workers")?
+        .unwrap_or_default()
+        .contains("paused_budget")
+    {
+        bail!("schema v137 cloud_workers does not admit the paused_budget state");
+    }
+    conn.prepare("SELECT worker_id, env, acquired_ms FROM cloud_worker_slots LIMIT 0")
+        .map_err(|e| anyhow::anyhow!("schema v137 cloud_worker_slots is unusable ({e})"))?;
+    conn.prepare("SELECT day, worker_id, billing, usd FROM cloud_worker_spend LIMIT 0")
+        .map_err(|e| anyhow::anyhow!("schema v137 cloud_worker_spend is unusable ({e})"))?;
+    Ok(())
+}
+
+/// v138: shared invalidation epoch for sandbox backend hints (THE-3109).
+pub(crate) fn migrate_v138(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS sandbox_backend_recheck_epoch (
+           id INTEGER PRIMARY KEY CHECK(id=1),
+           epoch INTEGER NOT NULL CHECK(epoch >= 0)
+         );
+         INSERT OR IGNORE INTO sandbox_backend_recheck_epoch (id, epoch) VALUES (1, 0);",
+    )?;
+    Ok(())
+}
+
+pub(crate) fn verify_v138_schema(conn: &Connection) -> Result<()> {
+    let epoch: i64 = conn
+        .query_row(
+            "SELECT epoch FROM sandbox_backend_recheck_epoch WHERE id=1",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| {
+            anyhow::anyhow!("schema v138 sandbox backend recheck epoch is unusable ({error})")
+        })?;
+    if epoch < 0 {
+        bail!("schema v138 sandbox backend recheck epoch is negative");
+    }
+    Ok(())
+}
+
+/// v140: preserve separate CI log rows for each provider run attempt.
+pub(crate) fn migrate_v140(conn: &Connection) -> Result<()> {
+    if has_column(conn, "ci_log_cache", "attempt_key") {
+        return Ok(());
+    }
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(
+        "CREATE TABLE ci_log_cache_v140 (
+           worktree TEXT NOT NULL,
+           run_id TEXT NOT NULL,
+           job_id TEXT NOT NULL,
+           job_name TEXT NOT NULL,
+           head_sha TEXT NOT NULL DEFAULT '',
+           text TEXT NOT NULL,
+           truncated INTEGER NOT NULL DEFAULT 0,
+           redacted INTEGER NOT NULL DEFAULT 1,
+           fetched_at INTEGER NOT NULL,
+           context TEXT NOT NULL DEFAULT '',
+           attempt INTEGER,
+           redaction_changed INTEGER,
+           attempt_key INTEGER NOT NULL DEFAULT -1,
+           PRIMARY KEY (worktree, run_id, job_id, attempt_key)
+         );
+         INSERT INTO ci_log_cache_v140
+           (worktree, run_id, job_id, job_name, head_sha, text, truncated, redacted,
+            fetched_at, context, attempt, redaction_changed, attempt_key)
+         SELECT worktree, run_id, job_id, job_name, head_sha, text, truncated, redacted,
+                fetched_at, context, attempt, redaction_changed, COALESCE(attempt, -1)
+         FROM ci_log_cache;
+         DROP TABLE ci_log_cache;
+         ALTER TABLE ci_log_cache_v140 RENAME TO ci_log_cache;
+         CREATE INDEX IF NOT EXISTS idx_ci_log_cache_worktree
+           ON ci_log_cache(worktree, fetched_at);",
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub(crate) fn verify_v140_schema(conn: &Connection) -> Result<()> {
+    conn.prepare(
+        "SELECT worktree, run_id, job_id, job_name, head_sha, text, truncated, redacted,
+                fetched_at, context, attempt, redaction_changed, attempt_key
+         FROM ci_log_cache LIMIT 0",
+    )
+    .map_err(|error| anyhow::anyhow!("schema v140 ci_log_cache is unusable ({error})"))?;
+    let mut statement = conn.prepare("PRAGMA table_info('ci_log_cache')")?;
+    let rows = statement.query_map([], |row| {
+        Ok((row.get::<_, String>(1)?, row.get::<_, i64>(5)?))
+    })?;
+    let primary_key = rows
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .into_iter()
+        .filter(|(_, position)| *position > 0)
+        .collect::<Vec<_>>();
+    if primary_key
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect::<Vec<_>>()
+        != ["worktree", "run_id", "job_id", "attempt_key"]
+    {
+        anyhow::bail!("schema v140 ci_log_cache is missing its attempt-qualified primary key");
+    }
+    Ok(())
+}
+
+pub(crate) fn verify_v144_schema(conn: &Connection) -> Result<()> {
+    conn.prepare(
+        "SELECT id, kind, label, secret_ref, scope_json, expires_at, verified_at, health, origin
+         FROM credentials LIMIT 0",
+    )
+    .map_err(|error| anyhow::anyhow!("schema v144 credentials is unusable ({error})"))?;
+    conn.prepare(
+        "SELECT id, credential_id, worktree, sandbox, scope_json, issued_at, expires_at, revoked_at
+         FROM credential_leases LIMIT 0",
+    )
+    .map_err(|error| anyhow::anyhow!("schema v144 credential_leases is unusable ({error})"))?;
+    conn.prepare(
+        "SELECT id, at, actor, action, credential_id, worktree, sandbox, outcome
+         FROM credential_audit LIMIT 0",
+    )
+    .map_err(|error| anyhow::anyhow!("schema v144 credential_audit is unusable ({error})"))?;
     Ok(())
 }
 
@@ -4320,6 +5363,110 @@ mod tests {
     }
 
     #[test]
+    fn v135_adds_physical_merge_enqueue_identities_idempotently() {
+        let fresh = Db::open_memory().unwrap();
+        super::verify_v135_schema(fresh.conn()).unwrap();
+
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE merge_queue (worktree TEXT PRIMARY KEY, branch TEXT NOT NULL);
+             PRAGMA user_version = 134;",
+        )
+        .unwrap();
+        let columns = [
+            "enqueue_root_identity",
+            "enqueue_common_identity",
+            "enqueue_admin_identity",
+        ];
+        for column in columns {
+            assert!(!has_column(&conn, "merge_queue", column));
+        }
+        assert!(super::verify_v135_schema(&conn).is_err());
+        super::migrate_v135(&conn).unwrap();
+        super::migrate_v135(&conn).unwrap();
+        super::verify_v135_schema(&conn).unwrap();
+        for column in columns {
+            assert!(has_column(&conn, "merge_queue", column));
+        }
+    }
+
+    #[test]
+    fn populated_v124_path_only_enqueue_remains_legacy_until_reenqueue() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v124.db");
+        {
+            let db = Db::open_at(&path).unwrap();
+            db.enqueue_merge_candidate(
+                "/legacy/repo/feature",
+                "feature",
+                "main",
+                &crate::store::MergeCandidate {
+                    branch_ref: "refs/heads/feature".into(),
+                    candidate_oid: "a".repeat(40),
+                },
+            )
+            .unwrap();
+            db.conn()
+                .execute(
+                    "UPDATE merge_queue SET enqueue_common_dir='/legacy/repo/.git', \
+                     enqueue_admin_dir='/legacy/repo/.git/worktrees/feature' \
+                     WHERE worktree='/legacy/repo/feature'",
+                    [],
+                )
+                .unwrap();
+            db.conn()
+                .execute_batch(
+                    "ALTER TABLE merge_queue DROP COLUMN enqueue_root_identity;
+                     ALTER TABLE merge_queue DROP COLUMN enqueue_common_identity;
+                     ALTER TABLE merge_queue DROP COLUMN enqueue_admin_identity;
+                     PRAGMA user_version=134;",
+                )
+                .unwrap();
+        }
+        {
+            let upgraded = Db::open_at(&path).unwrap();
+            assert_eq!(
+                upgraded
+                    .merge_enqueue_identity("/legacy/repo/feature")
+                    .unwrap(),
+                None
+            );
+            let identity = crate::store::MergeEnqueueIdentity {
+                common_dir: "/legacy/repo/.git".into(),
+                common_dir_identity: "common-instance".into(),
+                admin_dir: "/legacy/repo/.git/worktrees/feature".into(),
+                admin_dir_identity: "admin-instance".into(),
+                worktree_root_identity: "root-instance".into(),
+            };
+            upgraded
+                .enqueue_merge_candidate_with_identity(
+                    "/legacy/repo/feature",
+                    "feature",
+                    "main",
+                    &crate::store::MergeCandidate {
+                        branch_ref: "refs/heads/feature".into(),
+                        candidate_oid: "b".repeat(40),
+                    },
+                    &identity,
+                )
+                .unwrap();
+        }
+        let reopened = Db::open_at(&path).unwrap();
+        assert_eq!(
+            reopened
+                .merge_enqueue_identity("/legacy/repo/feature")
+                .unwrap(),
+            Some(crate::store::MergeEnqueueIdentity {
+                common_dir: "/legacy/repo/.git".into(),
+                common_dir_identity: "common-instance".into(),
+                admin_dir: "/legacy/repo/.git/worktrees/feature".into(),
+                admin_dir_identity: "admin-instance".into(),
+                worktree_root_identity: "root-instance".into(),
+            })
+        );
+    }
+
+    #[test]
     fn v95_compacts_duplicate_usage_rows() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("v94.db");
@@ -4845,10 +5992,18 @@ mod tests {
         current.attempt = Some(2);
         current.redaction_changed = Some(false);
         upgraded.put_ci_log(&current).unwrap();
-        let stored = upgraded.get_ci_log("/wt/v102", "7", "9").unwrap().unwrap();
+        let stored = upgraded
+            .get_ci_log_for_attempt("/wt/v102", "7", "9", Some(2))
+            .unwrap()
+            .unwrap();
         assert_eq!(stored.attempt, Some(2));
         assert_eq!(stored.redaction_changed, Some(false));
-        assert_eq!(upgraded.list_ci_logs("/wt/v102").unwrap().len(), 1);
+        let legacy = upgraded
+            .get_ci_log_for_attempt("/wt/v102", "7", "9", None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(legacy.attempt, None);
+        assert_eq!(upgraded.list_ci_logs("/wt/v102").unwrap().len(), 2);
         super::verify_v103_schema(upgraded.conn()).unwrap();
     }
 
@@ -5277,7 +6432,7 @@ mod tests {
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
         assert_eq!(version, crate::db::SCHEMA_VERSION);
-        assert!(version >= 110);
+        assert!(version >= 110, "v110 is part of every current schema");
         let conn = Connection::open_in_memory().unwrap();
         assert!(super::verify_v110_schema(&conn).is_err());
         conn.execute_batch(
@@ -6451,6 +7606,36 @@ mod tests {
             )
             .unwrap();
         assert_eq!(tables, 1);
+    }
+
+    #[test]
+    fn v131_adds_notification_identity_index_to_existing_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("thegn.db");
+        {
+            let db = Db::open_at(&path).unwrap();
+            db.conn()
+                .execute_batch(
+                    "DROP INDEX idx_notifications_kind_issue_id;\nPRAGMA user_version=130;",
+                )
+                .unwrap();
+        }
+
+        let migrated = Db::open_at(&path).unwrap();
+        let indexes: i64 = migrated
+            .conn()
+            .query_row(
+                r#"SELECT COUNT(*) FROM sqlite_master
+                   WHERE type='index' AND name='idx_notifications_kind_issue_id'"#,
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(indexes, 1);
+        assert_eq!(
+            migrated.schema_version().unwrap(),
+            crate::db::SCHEMA_VERSION
+        );
     }
 
     #[test]
@@ -7662,6 +8847,36 @@ mod tests {
     }
 
     #[test]
+    fn v82_drops_legacy_row_that_collides_with_identity_key() {
+        // THE-3457: an older build (allow-old-build override) wrote a legacy
+        // "{root}#{n}" row for a PR that already has an identity-keyed row.
+        // Re-keying it used to hit the PRIMARY KEY and fail every init.
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE pr_queue(key TEXT PRIMARY KEY,repo_root TEXT NOT NULL,number INTEGER NOT NULL,forge TEXT,status TEXT NOT NULL,blocker TEXT,detail TEXT,pr_url TEXT);
+            INSERT INTO pr_queue VALUES('r#github:github.com/acme/repo#7','r',7,'github','watching',NULL,'identity','https://github.com/acme/repo/pull/7');
+            INSERT INTO pr_queue VALUES('r#7','r',7,'github','watching',NULL,'legacy','https://github.com/acme/repo/pull/7');").unwrap();
+        super::migrate_v82(&conn).unwrap();
+        super::migrate_v82(&conn).unwrap();
+        super::verify_v82_schema(&conn).unwrap();
+        let rows: Vec<(String, Option<String>)> = {
+            let mut stmt = conn
+                .prepare("SELECT key,detail FROM pr_queue WHERE number=7")
+                .unwrap();
+            stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        assert_eq!(
+            rows,
+            vec![(
+                "r#github:github.com/acme/repo#7".to_string(),
+                Some("identity".to_string())
+            )]
+        );
+    }
+
+    #[test]
     fn v83_adds_claim_columns_once_and_keeps_rows_unclaimed() {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch("CREATE TABLE merge_queue(worktree TEXT PRIMARY KEY,branch TEXT NOT NULL,target_branch TEXT NOT NULL,status TEXT NOT NULL,queued_at INTEGER NOT NULL,updated_at INTEGER NOT NULL,result_oid TEXT,conflict_paths TEXT,error_detail TEXT,location TEXT,agent_attempts INTEGER NOT NULL DEFAULT 0);
@@ -7676,6 +8891,89 @@ mod tests {
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         ).unwrap();
         assert_eq!(claim, (None, 0, "unclaimed".into()));
+    }
+
+    #[test]
+    fn v126_creates_cloud_worker_tables_idempotently() {
+        let conn = Connection::open_in_memory().unwrap();
+        super::migrate_v126(&conn).unwrap();
+        super::migrate_v126(&conn).unwrap();
+        super::verify_v126_schema(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO cloud_workers (id, env, provider, state, created_ms, updated_ms)
+             VALUES ('w1', 'build-host-1', 'fake-worker', 'queued', 1, 1)",
+            [],
+        )
+        .unwrap();
+        assert!(
+            conn.execute(
+                "INSERT INTO cloud_workers (id, env, provider, state, created_ms, updated_ms)
+                 VALUES ('w2', 'e', 'p', 'bogus', 1, 1)",
+                [],
+            )
+            .is_err(),
+            "state is a closed set"
+        );
+    }
+
+    #[test]
+    fn v137_rebuild_keeps_worker_events_and_admits_paused_budget() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        super::migrate_v126(&conn).unwrap();
+        conn.execute_batch(
+            "INSERT INTO cloud_workers (id, env, provider, state, created_ms, updated_ms)
+               VALUES ('live', 'build-host-1', 'fake-worker', 'running', 1, 1),
+                      ('done', 'build-host-1', 'fake-worker', 'completed', 2, 2);
+             INSERT INTO cloud_worker_events (worker_id, provider_event_id, at_ms, kind)
+               VALUES ('live', 'e1', 1, 'output');
+             INSERT INTO cloud_worker_event_ids (worker_id, provider_event_id) VALUES ('live', 'e1');
+             INSERT INTO cloud_worker_approvals (worker_id, request_id) VALUES ('live', 'a1');",
+        )
+        .unwrap();
+        assert!(super::verify_v137_schema(&conn).is_err());
+        super::migrate_v137(&conn).unwrap();
+        super::migrate_v137(&conn).unwrap();
+        super::verify_v137_schema(&conn).unwrap();
+        super::verify_v126_schema(&conn).unwrap();
+        let count = |table: &str| -> i64 {
+            conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .unwrap()
+        };
+        assert_eq!(
+            count("cloud_worker_events"),
+            1,
+            "the rebuild must not cascade"
+        );
+        assert_eq!(count("cloud_worker_event_ids"), 1);
+        assert_eq!(count("cloud_worker_approvals"), 1);
+        let enforced: bool = conn
+            .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
+            .unwrap();
+        assert!(enforced, "foreign keys are restored after the rebuild");
+        let slots: Vec<String> = conn
+            .prepare("SELECT worker_id FROM cloud_worker_slots")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(slots, ["live"], "live workers keep a slot lease");
+        conn.execute(
+            "UPDATE cloud_workers SET state='paused_budget' WHERE id='live'",
+            [],
+        )
+        .unwrap();
+        let billing: String = conn
+            .query_row(
+                "SELECT billing FROM cloud_workers WHERE id='done'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(billing, "included");
     }
 
     #[test]
@@ -7711,5 +9009,562 @@ mod tests {
             [],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn v129_creates_exact_head_lane_verification_state_idempotently() {
+        let conn = Connection::open_in_memory().unwrap();
+        super::migrate_v124(&conn).unwrap();
+        super::migrate_v129(&conn).unwrap();
+        super::migrate_v129(&conn).unwrap();
+        super::verify_v129_schema(&conn).unwrap();
+        let columns = {
+            let mut statement = conn
+                .prepare("SELECT name FROM pragma_table_info('lane_verifications') ORDER BY cid")
+                .unwrap();
+            statement
+                .query_map([], |row| row.get::<_, String>(0))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+        assert!(columns.contains(&"claim_generation".to_owned()));
+        assert!(columns.contains(&"claimed_head_sha".to_owned()));
+        assert!(columns.contains(&"diagnostic".to_owned()));
+    }
+
+    #[test]
+    fn v130_preserves_legacy_spares_without_generation_authority() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE pool_spares (
+               sandbox_name TEXT PRIMARY KEY, repo_path TEXT NOT NULL,
+               env_name TEXT NOT NULL, state TEXT NOT NULL, checkpoint_id TEXT,
+               lock_hash TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+             );
+             INSERT INTO pool_spares
+               VALUES ('legacy-spare', '/repo', 'sprites', 'ready', 'cp-legacy',
+                       'lock-legacy', 10, 20);",
+        )
+        .unwrap();
+
+        super::migrate_v130(&conn).unwrap();
+        super::migrate_v130(&conn).unwrap();
+        super::verify_v130_schema(&conn).unwrap();
+
+        let legacy: (String, Option<String>, Option<String>, Option<i64>, i64) = conn
+            .query_row(
+                "SELECT state, provider_scope, attempt_id, resource_generation, row_version
+                   FROM pool_spares WHERE sandbox_name='legacy-spare'",
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(legacy, ("ready".into(), None, None, None, 0));
+        let checkpoint: Option<String> = conn
+            .query_row(
+                "SELECT checkpoint_id FROM pool_spares WHERE sandbox_name='legacy-spare'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(checkpoint.as_deref(), Some("cp-legacy"));
+
+        conn.execute(
+            "INSERT INTO pool_spares
+               (sandbox_name,repo_path,env_name,state,created_at,updated_at,
+                provider_scope,attempt_id,resource_generation,row_version)
+             VALUES ('owned-spare','/repo','sprites','provisioning',30,30,
+                     'sprites:account-fp:identity-template','attempt-125',9,0)",
+            [],
+        )
+        .unwrap();
+        assert!(
+            conn.execute(
+                "INSERT INTO pool_spares
+               (sandbox_name,repo_path,env_name,state,created_at,updated_at,
+                provider_scope,attempt_id,resource_generation,row_version)
+             VALUES ('bad-scope','/repo','sprites','provisioning',30,30,'scope','attempt-bad',9,0)",
+                [],
+            )
+            .is_err(),
+            "the database rejects noncanonical scope labels"
+        );
+        assert!(
+            conn.execute(
+                "INSERT OR REPLACE INTO pool_spares
+               (sandbox_name,repo_path,env_name,state,created_at,updated_at)
+             VALUES ('owned-spare','/repo','sprites','ready',40,40)",
+                [],
+            )
+            .is_err(),
+            "the historical writer cannot replace an owned row"
+        );
+        let preserved: (String, Option<String>, Option<String>, Option<i64>, i64) = conn
+            .query_row(
+                "SELECT state,provider_scope,attempt_id,resource_generation,row_version
+                   FROM pool_spares WHERE sandbox_name='owned-spare'",
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            preserved,
+            (
+                "provisioning".into(),
+                Some("sprites:account-fp:identity-template".into()),
+                Some("attempt-125".into()),
+                Some(9),
+                0,
+            )
+        );
+        assert!(
+            conn.execute(
+                "DELETE FROM pool_spares WHERE sandbox_name='owned-spare'",
+                [],
+            )
+            .is_err(),
+            "name-only delete is refused for an owned row"
+        );
+        let after_legacy_delete: (Option<String>, Option<String>, Option<i64>, i64) = conn
+            .query_row(
+                "SELECT provider_scope,attempt_id,resource_generation,row_version
+                   FROM pool_spares WHERE sandbox_name='owned-spare'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            after_legacy_delete,
+            (
+                Some("sprites:account-fp:identity-template".into()),
+                Some("attempt-125".into()),
+                Some(9),
+                0,
+            ),
+            "a refused legacy delete preserves ownership identity"
+        );
+        assert!(
+            conn.execute(
+                "UPDATE pool_spares SET state='ready' WHERE sandbox_name='owned-spare'",
+                [],
+            )
+            .is_err(),
+            "a legacy name-only writer is fenced by the migrated schema"
+        );
+        assert_eq!(
+            conn.execute(
+                "UPDATE pool_spares SET state='ready',row_version=row_version+1
+                   WHERE sandbox_name='owned-spare' AND attempt_id='attempt-125'
+                     AND resource_generation=10 AND row_version=0 AND state='provisioning'",
+                [],
+            )
+            .unwrap(),
+            0,
+            "wrong provider generation cannot transition the row"
+        );
+        assert_eq!(
+            conn.execute(
+                "UPDATE pool_spares SET state='ready',row_version=row_version+1
+                   WHERE sandbox_name='owned-spare' AND attempt_id='attempt-125'
+                     AND resource_generation=9 AND row_version=1 AND state='provisioning'",
+                [],
+            )
+            .unwrap(),
+            0,
+            "stale row version cannot transition the row"
+        );
+        assert_eq!(
+            conn.execute(
+                "UPDATE pool_spares SET state='ready',row_version=row_version+1
+                   WHERE sandbox_name='owned-spare' AND attempt_id='attempt-125'
+                     AND resource_generation=9 AND row_version=0 AND state='provisioning'",
+                [],
+            )
+            .unwrap(),
+            1,
+            "the exact attempt, generation, state and version can transition"
+        );
+        conn.execute(
+            "UPDATE pool_spares SET state='deleting',row_version=row_version+1
+               WHERE sandbox_name='owned-spare' AND attempt_id='attempt-125'
+                 AND resource_generation=9 AND row_version=1 AND state='ready'",
+            [],
+        )
+        .unwrap();
+        assert!(
+            conn.execute(
+                "DELETE FROM pool_spares WHERE sandbox_name='owned-spare'",
+                [],
+            )
+            .is_err(),
+            "name-only delete is refused even in deleting state"
+        );
+        let deleting_identity: (String, Option<String>, Option<i64>, i64) = conn
+            .query_row(
+                "SELECT state,attempt_id,resource_generation,row_version
+                   FROM pool_spares WHERE sandbox_name='owned-spare'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            deleting_identity,
+            ("deleting".into(), Some("attempt-125".into()), Some(9), 2)
+        );
+        conn.execute(
+            "INSERT INTO pool_spare_delete_authorizations
+               (sandbox_name,attempt_id,resource_generation,row_version)
+             SELECT sandbox_name,attempt_id,resource_generation,row_version
+               FROM pool_spares WHERE sandbox_name='owned-spare'
+                 AND attempt_id='attempt-125' AND resource_generation=9 AND row_version=2",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            conn.execute(
+                "DELETE FROM pool_spares WHERE sandbox_name='owned-spare'
+                   AND attempt_id='attempt-125' AND resource_generation=9 AND row_version=2",
+                [],
+            )
+            .unwrap(),
+            1,
+            "the exact-match delete authorization removes the owned row"
+        );
+    }
+
+    #[test]
+    fn v50_failed_attention_acks_rebuild_leaves_no_open_transaction() {
+        // A legacy attention_acks the rebuild's copy cannot read (no
+        // `acked_at`): the copy fails part-way. It must report the migration
+        // failure and roll back rather than leave the connection in a transaction.
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE merge_queue (worktree TEXT PRIMARY KEY);
+             CREATE TABLE notifications (kind TEXT, issue_id TEXT);
+             CREATE TABLE attention_acks (
+                 worktree_path TEXT PRIMARY KEY, reason TEXT NOT NULL, since INTEGER);
+             INSERT INTO attention_acks VALUES ('/wt/a', 'ci', NULL);",
+        )
+        .unwrap();
+        let error = super::additive_schema(&conn).unwrap_err();
+        assert!(error.to_string().contains("schema v50"));
+        assert!(
+            conn.is_autocommit(),
+            "a failed v50 rebuild must not leave a transaction open"
+        );
+        assert!(!has_column(&conn, "attention_acks", "episode"));
+        let kept: i64 = conn
+            .query_row("SELECT COUNT(*) FROM attention_acks", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            kept, 1,
+            "the legacy table and its rows survive the rollback"
+        );
+        let leftover: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name='attention_acks_v50'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(leftover, 0, "no half-built rebuild table survives");
+        // Later ladder steps can still open their own transactions.
+        conn.unchecked_transaction().unwrap().commit().unwrap();
+    }
+
+    #[test]
+    fn v50_failed_attention_acks_rebuild_does_not_advance_file_schema_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.sqlite");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE attention_acks (
+                 worktree_path TEXT PRIMARY KEY, reason TEXT NOT NULL, since INTEGER);
+             INSERT INTO attention_acks VALUES ('/wt/a', 'ci', 42);
+             PRAGMA user_version = 123;",
+        )
+        .unwrap();
+        drop(conn);
+
+        let error = Db::open_at(&path)
+            .err()
+            .expect("a failed v50 migration must fail database open");
+        assert!(error.to_string().contains("schema v50"));
+
+        let conn = Connection::open(&path).unwrap();
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 123, "failed migrations must remain retryable");
+        let row: (String, String, Option<i64>) = conn
+            .query_row(
+                "SELECT worktree_path, reason, since FROM attention_acks",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(row, ("/wt/a".into(), "ci".into(), Some(42)));
+    }
+
+    #[test]
+    fn v75_rerun_keeps_caldav_cursors_written_after_the_upgrade() {
+        // Full init re-runs every migration on each schema bump. The v75
+        // cursor reset belongs to the rows that predate `href`; a later
+        // upgrade must not discard a cursor the sync wrote since then.
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE calendar_events (
+                 account TEXT NOT NULL, uid TEXT NOT NULL, calendar TEXT NOT NULL,
+                 start_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL,
+                 recurring INTEGER NOT NULL, json TEXT NOT NULL, fetched_at INTEGER NOT NULL,
+                 PRIMARY KEY(account, uid));
+             CREATE TABLE calendar_sync (
+                 account TEXT PRIMARY KEY, provider TEXT NOT NULL,
+                 sync_token TEXT NOT NULL DEFAULT '');
+             INSERT INTO calendar_sync VALUES ('caldav-account','caldav','token-1');",
+        )
+        .unwrap();
+        super::migrate_v75(&conn).unwrap();
+        let token = |conn: &Connection| -> String {
+            conn.query_row(
+                "SELECT sync_token FROM calendar_sync WHERE account='caldav-account'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(token(&conn), "", "the first v75 pass forces a snapshot");
+        conn.execute(
+            "UPDATE calendar_sync SET sync_token='token-2' WHERE account='caldav-account'",
+            [],
+        )
+        .unwrap();
+        super::migrate_v75(&conn).unwrap();
+        super::verify_v75_schema(&conn).unwrap();
+        assert_eq!(
+            token(&conn),
+            "token-2",
+            "a re-run on a later upgrade keeps the post-v75 cursor"
+        );
+    }
+
+    #[test]
+    fn v6_active_tab_remap_reads_the_original_tab_name_once() {
+        // Legacy tab names can themselves carry a " ·N" suffix: tab "a ·2 ·3"
+        // belongs to group "a ·2", while tab "a ·2" belongs to group "a".
+        // With "a ·2 ·3" active, group "a ·2" is the active group. The remap
+        // must not re-read session_state after rewriting it to "a ·2" and then
+        // match that group name against group "a"'s tab "a ·2".
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            r#"CREATE TABLE tab_layout (
+                 session_name TEXT, tab_name TEXT, kind TEXT, worktree TEXT,
+                 pane_tree TEXT, ordinal INTEGER, focused_pane INTEGER);
+               CREATE TABLE session_state (
+                 session_name TEXT PRIMARY KEY, active_tab TEXT, updated_at INTEGER);
+               CREATE TABLE tab_groups (
+                 session_name TEXT NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL,
+                 worktree TEXT NOT NULL, ordinal INTEGER NOT NULL,
+                 active_tab INTEGER NOT NULL DEFAULT 0,
+                 PRIMARY KEY (session_name, name));
+               CREATE TABLE group_tabs (
+                 session_name TEXT NOT NULL, group_name TEXT NOT NULL,
+                 ordinal INTEGER NOT NULL, title TEXT NOT NULL, pane_tree TEXT NOT NULL,
+                 focused_pane INTEGER NOT NULL DEFAULT 0,
+                 PRIMARY KEY (session_name, group_name, ordinal));
+               INSERT INTO tab_layout VALUES
+                 ('/r', 'a ·2 ·3', 'branch', '/r/a2', '{"leaf":0}', 0, 0),
+                 ('/r', 'a',       'branch', '/r/a',  '{"leaf":1}', 1, 0),
+                 ('/r', 'a ·2',    'branch', '/r/a',  '{"leaf":2}', 2, 0);
+               INSERT INTO session_state VALUES ('/r', 'a ·2 ·3', 0);"#,
+        )
+        .unwrap();
+        super::migrate_tab_layout_v6(&conn);
+        let active: String = conn
+            .query_row(
+                "SELECT active_tab FROM session_state WHERE session_name='/r'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            active, "a ·2",
+            "the active marker names the active tab's group"
+        );
+        let group_a_active: i64 = conn
+            .query_row(
+                "SELECT active_tab FROM tab_groups WHERE session_name='/r' AND name='a'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(group_a_active, 0, "group a's active tab is its first tab");
+    }
+
+    #[test]
+    fn v132_adds_pool_quarantine_reason_idempotently() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute(
+            "CREATE TABLE pool_spares (sandbox_name TEXT PRIMARY KEY)",
+            [],
+        )
+        .unwrap();
+
+        assert!(super::verify_v132_schema(&conn).is_err());
+        super::migrate_v132(&conn).unwrap();
+        super::migrate_v132(&conn).unwrap();
+        super::verify_v132_schema(&conn).unwrap();
+    }
+
+    #[test]
+    fn v140_preserves_ci_log_attempt_and_rekeys_cache_rows() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE ci_log_cache (
+               worktree TEXT NOT NULL, run_id TEXT NOT NULL, job_id TEXT NOT NULL,
+               job_name TEXT NOT NULL, head_sha TEXT NOT NULL DEFAULT '', text TEXT NOT NULL,
+               truncated INTEGER NOT NULL DEFAULT 0, redacted INTEGER NOT NULL DEFAULT 1,
+               fetched_at INTEGER NOT NULL, context TEXT NOT NULL DEFAULT '', attempt INTEGER,
+               redaction_changed INTEGER, PRIMARY KEY (worktree, run_id, job_id)
+             );
+             CREATE INDEX idx_ci_log_cache_worktree ON ci_log_cache(worktree, fetched_at);
+             INSERT INTO ci_log_cache
+               (worktree, run_id, job_id, job_name, text, fetched_at, attempt)
+             VALUES ('/wt/ci', 'run', 'job', 'tests', 'attempt three', 1, 3);",
+        )
+        .unwrap();
+
+        super::migrate_v140(&conn).unwrap();
+        super::migrate_v140(&conn).unwrap();
+        super::verify_v140_schema(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO ci_log_cache
+             (worktree, run_id, job_id, job_name, text, fetched_at, attempt, attempt_key)
+             VALUES ('/wt/ci', 'run', 'job', 'tests', 'attempt four', 2, 4, 4)",
+            [],
+        )
+        .unwrap();
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM ci_log_cache WHERE worktree='/wt/ci' AND run_id='run' AND job_id='job'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 2);
+        let legacy_attempt_key: i64 = conn
+            .query_row(
+                "SELECT attempt_key FROM ci_log_cache WHERE attempt=3",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(legacy_attempt_key, 3);
+    }
+
+    #[test]
+    fn v141_adds_immutable_stage_launch_identity_columns_and_unique_id() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE agent_dispatches (id INTEGER PRIMARY KEY);")
+            .unwrap();
+        assert!(super::verify_v141_schema(&conn).is_err());
+        super::migrate_v141(&conn).unwrap();
+        super::migrate_v141(&conn).unwrap();
+        super::verify_v141_schema(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO agent_dispatches (id, stage_launch_id) VALUES (1, 'launch-1')",
+            [],
+        )
+        .unwrap();
+        assert!(
+            conn.execute(
+                "INSERT INTO agent_dispatches (id, stage_launch_id) VALUES (2, 'launch-1')",
+                [],
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn open_at_upgrades_populated_v124_database_and_enforces_unique_launch_id() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("thegn.db");
+        let db = Db::open_at(&path).unwrap();
+        let row_id = db
+            .put_agent_dispatch(crate::issue::NewDispatch::new(
+                "linear:THE-272",
+                "/wt/legacy",
+                "claude",
+            ))
+            .unwrap();
+        db.conn()
+            .execute_batch(
+                "DROP INDEX idx_agent_dispatch_stage_launch_id;
+                 ALTER TABLE agent_dispatches DROP COLUMN stage_launch_issuer;
+                 ALTER TABLE agent_dispatches DROP COLUMN stage_launch_config_digest;
+                 ALTER TABLE agent_dispatches DROP COLUMN stage_launch_run_gen;
+                 ALTER TABLE agent_dispatches DROP COLUMN stage_launch_id;
+                 PRAGMA user_version=124;",
+            )
+            .unwrap();
+        drop(db);
+
+        let upgraded = Db::open_at(&path).unwrap();
+        let version: i64 = upgraded
+            .conn()
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, crate::db::SCHEMA_VERSION);
+        let legacy: (String, String, String) = upgraded
+            .conn()
+            .query_row(
+                "SELECT issue_id, worktree_path, agent_name FROM agent_dispatches WHERE id=?1",
+                [row_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            legacy,
+            (
+                "linear:THE-272".into(),
+                "/wt/legacy".into(),
+                "claude".into()
+            )
+        );
+        upgraded
+            .conn()
+            .execute(
+                "UPDATE agent_dispatches SET stage_launch_id='launch-1' WHERE id=?1",
+                [row_id],
+            )
+            .unwrap();
+        assert!(
+            upgraded
+                .conn()
+                .execute(
+                    "INSERT INTO agent_dispatches (issue_id, worktree_path, agent_name, \
+                 dispatched_at_ms, status, stage_launch_id) \
+                 VALUES ('linear:THE-273', '/wt/other', 'codex', 1, 'queued', 'launch-1')",
+                    [],
+                )
+                .is_err()
+        );
     }
 }

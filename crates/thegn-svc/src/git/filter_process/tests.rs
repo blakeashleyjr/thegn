@@ -99,6 +99,68 @@ fn a_stalled_filter_is_killed_and_reaped_at_the_deadline() {
     assert!(matches!(process.shutdown(), Reap::Killed(_)));
 }
 
+/// Whether `pid` is gone or a zombie, polled for up to five seconds.
+fn pid_dies(pid: u32) -> bool {
+    let stat = std::path::PathBuf::from(format!("/proc/{pid}/stat"));
+    for _ in 0..100 {
+        match fs::read_to_string(&stat) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
+            Ok(stat) => {
+                let state = stat
+                    .rsplit_once(')')
+                    .and_then(|(_, fields)| fields.split_whitespace().next());
+                if state == Some("Z") {
+                    return true;
+                }
+            }
+            Err(_) => {}
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    false
+}
+
+/// THE-3430: a shell-wrapped driver whose real filter is NOT exec'd. Killing
+/// only `sh` left the grandchild holding the stdout pipe (and the I/O thread
+/// blocked reading it); the timeout must kill the whole process group.
+#[test]
+fn a_stalled_non_exec_grandchild_is_killed_with_the_group() {
+    if !thegn_core::util::have("sh") || !std::path::Path::new("/proc/self/stat").exists() {
+        return;
+    }
+    let dir = fixture_dir();
+    let input = dir.path().join("server-bytes");
+    let pid_file = dir.path().join("grandchild.pid");
+    fs::write(
+        &input,
+        b"0016git-filter-server\n000eversion=2\n00000015capability=clean\n0000",
+    )
+    .unwrap();
+    let input_s = input.to_string_lossy().into_owned();
+    let pid_s = pid_file.to_string_lossy().into_owned();
+    let script = "cat \"$1\"; sh -c 'echo $$ > \"$1\"; exec sleep 30' sh \"$2\"; :";
+    let mut process = FilterProcess::spawn(
+        shell_command(script, &[&input_s, &pid_s]),
+        Capabilities::new(true, false),
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    assert!(matches!(
+        process.request(Command::Clean, "x", Vec::new(), 8),
+        Err(FilterProcessError::TimedOut { .. })
+    ));
+    let grandchild = fs::read_to_string(&pid_file)
+        .expect("the grandchild records its pid before the 1 s deadline")
+        .trim()
+        .parse::<u32>()
+        .expect("numeric pid");
+    assert!(
+        pid_dies(grandchild),
+        "a timed-out filter must not leave its grandchild running"
+    );
+    assert!(matches!(process.shutdown(), Reap::Killed(_)));
+}
+
 #[test]
 fn handshake_rejection_is_reaped() {
     if !thegn_core::util::have("sh") {

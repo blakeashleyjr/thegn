@@ -9,6 +9,31 @@ tab switch within the single session, never a session teleport.
 
 ## Requirements
 
+### Requirement: Worktree name emphasis explains unread agent state
+
+Worktree-name bolding SHALL default to unread agent turns that have finished
+and are waiting for the next prompt, or requests for user input. Merge-queue
+and gate states SHALL NOT bold a worktree name in the default mode. The
+`[sidebar] emphasize` setting SHALL accept `ready`, `attention`, `activity`,
+and `off`, with `ready` as the default. The cursor row SHALL display a short
+reason beside the worktree name when it is emphasized.
+
+#### Scenario: Finished unread agent turn is emphasized
+
+- **WHEN** an agent finishes and the user has not visited its worktree since
+- **THEN** the worktree name is bold and its row says `agent ready`
+
+#### Scenario: Gate state does not look like agent readiness
+
+- **WHEN** a merge gate errors without an unread agent turn
+- **THEN** the worktree name is not bold in the default mode and its queue
+  status remains visible
+
+#### Scenario: Emphasis mode can be changed
+
+- **WHEN** `[sidebar] emphasize` is `off`
+- **THEN** no worktree name is bold because of activity or attention
+
 ### Requirement: Workspace/worktree tree model
 
 The sidebar SHALL render workspaces and, under each, their worktrees from a
@@ -42,6 +67,48 @@ live rendering: same folders, sort order, pin behavior, and gutter alignment.
 - **THEN** no worktree row appears for that checkout while the creation is in
   flight, and cancelling leaves no row behind
 
+#### Scenario: A terminal creation failure retires its worktree row after cleanup
+
+- **WHEN** registration or launch-spec composition fails after the checkout
+  was registered
+- **THEN** the wizard removes its registry row after successful checkout
+  rollback, preserves the row if rollback is refused before removal so the live
+  checkout retains its selected environment, backend, isolation profile, and
+  agent, and reports a registry cleanup failure if row deletion fails after
+  successful checkout rollback
+
+#### Scenario: A stale create preview does not remove its registered workspace
+
+- **WHEN** workspace creation is superseded after its preview row is shown and
+  hydration replaces that row with the registered workspace
+- **THEN** the stale create result leaves the registered workspace visible
+
+#### Scenario: A different cold switch removes an outstanding create preview
+
+- **WHEN** a cold workspace switch lands while a different create preview is
+  still pending
+- **THEN** the unrelated preview row is removed from the sidebar
+
+### Requirement: Bulk close/delete explains skipped marks by row kind
+
+Bulk close/delete SHALL report marked workspace rows separately from dormant
+worktree rows that cannot be acted on until their workspace is open. Live
+worktree marks SHALL continue into the close/delete confirmation.
+
+#### Scenario: A marked dormant worktree is skipped beside a live worktree
+
+- **WHEN** the user marks a dormant worktree and a live worktree, then invokes
+  close/delete
+- **THEN** the live worktree enters confirmation and the status identifies a
+  dormant worktree was skipped and says to open its project first
+
+#### Scenario: Marked workspace and dormant worktree rows are distinct beside an actionable worktree
+
+- **WHEN** the user marks a workspace row, a dormant worktree row, and a live
+  worktree, then invokes close/delete
+- **THEN** the live worktree enters confirmation, and the status reports the
+  project and dormant worktree separately
+
 ### Requirement: Missing local worktree folders remain recoverable
 
 Sidebar hydration SHALL retain a local worktree registry row when its checkout
@@ -63,6 +130,54 @@ local filesystem check.
 - **WHEN** a registered worktree has a remote location or an effective remote
   environment
 - **THEN** its missing local path does not mark it `folder_gone`
+
+### Requirement: Restored linked worktrees are discovered after hydration
+
+Add-only worktree discovery SHALL notice when a previously prunable linked
+worktree's checkout-side Git metadata is restored, even when the shared Git
+administrative directory did not change, and SHALL add the eligible worktree
+to its registered workspace.
+
+#### Scenario: A prunable worktree is restored
+
+- **WHEN** a linked worktree excluded as prunable becomes usable without any
+  change to the shared worktree administration directory
+- **THEN** a later hydration relists it and adds its row to the sidebar
+
+### Requirement: Worktree lifecycle actions are discoverable from context
+
+The sidebar and selected-worktree action catalogs SHALL expose typed folder,
+reopen, and remove operations searchable by their task names and CLI aliases
+(`wt folder`, `wt reopen`, and `wt rm`). Folder assignment and clearing SHALL
+use the existing repo-scoped folder mutation path. Reopen SHALL be scoped to
+the selected repository and identify registered closed worktrees that are
+absent from the active worktree list. Remove SHALL preserve the existing
+destructive-choice confirmation and transaction. Every operation SHALL carry
+the exact repository and worktree identity from its selected context.
+
+#### Scenario: Folder actions assign and clear in the selected repo
+
+- **WHEN** the user invokes the folder action from a selected worktree and
+  assigns or clears a folder
+- **THEN** only that exact worktree in its owning repository is changed
+
+#### Scenario: Reopen finds a closed worktree
+
+- **WHEN** the user invokes reopen from a repository with a registered closed
+  worktree
+- **THEN** the closed worktree is offered despite being absent from the active
+  worktree list, and a successful reopen refreshes the sidebar
+
+#### Scenario: Remove cancellation preserves the checkout
+
+- **WHEN** the user cancels the remove confirmation
+- **THEN** the checkout and its registration remain intact
+
+#### Scenario: Cleanup failure preserves the row and explains the reason
+
+- **WHEN** worktree cleanup fails after the user confirms removal
+- **THEN** the exact worktree row is preserved or restored and the UI reports
+  the failure reason
 
 ### Requirement: Manual ordering independent of recency
 
@@ -204,13 +319,23 @@ urgent worktree needing the user (tiers blocked/failure/waiting), cycling
 through that set on repeat with wrap-around. It MUST work regardless of the
 active sort mode and MUST cross workspaces (switching workspace when the
 target lives in a dormant one). When nothing needs the user it MUST be a
-harmless no-op with a status message.
+harmless no-op with a status message. By default, the cycle SHALL include only
+worktrees in the active worktree's repository; a terminal tab uses its session
+repository. The System ▸ Notifications `g` toggle SHALL widen the cycle to all
+worktrees, and toggling it back SHALL restore the repository scope.
 
 #### Scenario: Jump cycles the needs-you set
 
 - **WHEN** the user presses the jump key repeatedly with three worktrees
   needing attention
 - **THEN** focus visits them most-urgent-first and wraps back to the first
+
+#### Scenario: Jump defaults to the active repo and the all-worktrees toggle widens it
+
+- **WHEN** the user presses `Alt a` while a worktree in repo A is active and a
+  sibling repo B also has a worktree needing attention
+- **THEN** the cycle stays within repo A by default, and includes repo B only
+  while the System ▸ Notifications `g` toggle is enabled
 
 ### Requirement: Statusbar needs-you chip with drill-down
 
@@ -234,9 +359,13 @@ from any zone, and dragging the sidebar's separator with the mouse.
 `[ui] sidebar_width` SHALL set the resting width a fresh install starts at,
 and `[ui] sidebar_wide_ratio` the fraction of the window the wide expand
 (`e`) claims; a stored runtime width MUST take precedence over the config
-key. Every route MUST clamp to a floor of 12 columns and a ceiling of ~half
-the window, and MUST report the width it settled on so a nudge that reaches
-the clamp is distinguishable from a dead key.
+key. A resting or stored runtime width MUST clamp to a floor of 12 columns
+and a ceiling of ~half the window. The wide expand uses its configured ratio,
+with the configured resting width as a floor. For example,
+`sidebar_width = 150` and the default ratio on a 160-column window requests
+150 columns in Wide mode before the layout fits the other panes.
+Every width adjustment route MUST report the width it settled on so a nudge
+that reaches the clamp is distinguishable from a dead key.
 
 The drag's grab target SHALL be a two-column band — the separator column plus
 the adjacent pane frame cell, the second vertical rule at that boundary —
@@ -333,6 +462,39 @@ unfocused MUST NOT reposition the window.
 - **THEN** the window moves and the cursor stays on its row; a subsequent
   cursor-relative key first re-anchors the cursor into the visible window so no
   action can target an off-screen row
+
+### Requirement: Native sidebar virtualization preserves daemon-backed rows
+
+The native sidebar SHALL build hit regions only for rows in the viewport and
+its bounded overscan window, while keeping every row in the full daemon-backed
+sidebar model. Scrolling SHALL preserve the selected stable `RowKey` and the
+worktree roster and sidebar detail supplied by the daemon. A context-menu
+pointer event SHALL target the row beneath the pointer after the virtualized
+window moves. The accessibility tree SHALL expose off-window rows beneath its
+tree root; focusing one SHALL select and reveal it, and activating it SHALL
+select it without losing its stable identity.
+
+#### Scenario: A long roster scroll replaces a bounded row window
+
+- **WHEN** the user wheels a long registered-worktree list far enough to move
+  beyond the current overscan window
+- **THEN** the native sidebar builds a new viewport and overscan window with a
+  bounded number of hit regions, while the selected `RowKey`, daemon worktree
+  roster, and daemon sidebar detail remain unchanged
+
+#### Scenario: A context menu follows the scrolled row
+
+- **WHEN** the user right-clicks a worktree row after scrolling the virtualized
+  window
+- **THEN** the row under the pointer becomes selected and its context menu
+  contains actions for that worktree
+
+#### Scenario: Off-window worktrees remain accessible
+
+- **WHEN** an accessibility client focuses or activates a worktree outside the
+  currently built row window
+- **THEN** the row remains reachable from the accessibility tree, keeps its
+  stable key, and is selected and revealed without requiring pointer scrolling
 
 ### Requirement: Truncation is never silent
 
@@ -523,6 +685,11 @@ remaining rows.
 The flat layout has no project rows to nest under and SHALL therefore emit no
 pipeline rows.
 
+Durable registered worktree paths that have no roster lane SHALL retain a
+path-keyed lane identity derived from the normalized path identity. That
+identity SHALL be independent of persisted-path input order and equivalent
+path spellings, and SHALL NOT collide with any roster lane key.
+
 The pipeline board SHALL remain reachable independently of any sidebar row, via
 `Action::OpenPipelineBoard`.
 
@@ -568,6 +735,13 @@ The pipeline board SHALL remain reachable independently of any sidebar row, via
 - **WHEN** the sidebar renders no pipeline rows at all
 - **THEN** `Action::OpenPipelineBoard` still opens the board
 
+#### Scenario: Durable path lane identity is normalized and distinct
+
+- **WHEN** durable registered paths include aliases of one path, or a roster
+  lane key matches a durable path lane identity
+- **THEN** the sidebar emits one lane per path identity with an order-stable
+  normalized key distinct from every roster lane key
+
 ### Requirement: The row-drag drop target covers the sidebar's rect
 
 Dragging a row to reorder it SHALL resolve the release against the full
@@ -605,6 +779,9 @@ workspace header unfiles at the end of the loose run.
 The `home` row SHALL remain anchored at the head of its workspace's loose run: it
 is never a drag source, and its slot is never a destination. A worktree drag
 SHALL NOT cross workspaces.
+
+The insertion rule SHALL stay within the row-content columns when the list
+overflows, leaving the scrollbar gutter visible throughout the drag.
 
 A drop SHALL name its destination by a stable row identity rather than a resolved
 index, and SHALL be abandoned when that row has vanished or moved to another run
@@ -706,6 +883,17 @@ the delete and leaves the sandbox in place. If provider results are marked as
 not pulled back, the dialog MUST warn about those commits; the force choice
 MUST say that it skips the pull-back.
 
+When Alt-X targets the active group, it SHALL use the group that the session
+resolves for display, including when its stored active index is stale. If the
+sidebar has focus and its cursor points to a live tab, Alt-X SHALL target that
+tab instead of the active group. The Lead terminal SHALL remain open when
+Alt-X targets it, matching the sidebar row guard.
+
+For a clean worktree, Alt-X confirmation SHALL follow `confirm_delete`; a dirty
+worktree SHALL always receive a warning confirmation. The sidebar delete
+chooser SHALL remain separate and SHALL always offer its close-or-delete
+choice.
+
 #### Scenario: d on a clean worktree defaults to the safe close
 
 - **WHEN** the user presses `d` on a clean worktree row and hits Enter
@@ -723,12 +911,34 @@ MUST say that it skips the pull-back.
 - **THEN** the workspace is forgotten but every worktree directory stays on
   disk
 
+#### Scenario: Palette project removal follows the focused sidebar selection
+
+- **WHEN** the sidebar is focused and the cursor is on a terminal banner or
+  empty hint
+- **THEN** removing a project is consumed with a status message and does not
+  target the active project
+
+#### Scenario: Alt-X preserves the Lead terminal when it targets the Lead
+
+- **WHEN** Alt-X targets the Lead terminal and the user presses the key
+- **THEN** the terminal stays open and the status says it can't be closed from
+  the sidebar
+
+#### Scenario: Alt-X follows a live sidebar cursor target
+
+- **WHEN** the sidebar has focus, the cursor is over a live branch tab, and the
+  Lead terminal is active
+- **THEN** Alt-X targets the branch tab and does not post the Lead refusal
+
 ### Requirement: The context menu is the canonical action catalog
 
 Every sidebar action SHALL be reachable from the row context menu (`m` or
 right-click), grouped per row kind, with each entry showing the keyboard
 shortcut that fires it directly and destructive entries rendered as danger.
-The menu and the keyboard MUST dispatch through the same outcome path.
+The menu and the keyboard MUST dispatch through the same outcome path. If the
+entries exceed the sidebar height, keyboard and wheel navigation MUST keep the
+selected action visible, and clicking a menu row MUST run the action displayed
+on that row.
 
 #### Scenario: The menu teaches the keys
 
@@ -736,11 +946,24 @@ The menu and the keyboard MUST dispatch through the same outcome path.
 - **THEN** entries like "Rename…" and "Move to folder…" display their key
   chips (`r`, `f`) and "Delete worktree files… (branch kept)" renders as danger
 
+#### Scenario: Sidebar hint and menu columns use terminal display width
+
+- **WHEN** a navigation chord or menu shortcut contains a wide Unicode glyph
+- **THEN** the hint labels stay aligned and the menu shortcut remains
+  right-aligned by terminal display columns
+
 #### Scenario: Folder rows have folder actions
 
 - **WHEN** the user opens a folder row's menu
 - **THEN** rename, new-worktree-here and delete-folder (keeps worktrees) are
   offered
+
+#### Scenario: A short sidebar keeps the selected menu action visible
+
+- **WHEN** the menu has more entries than the sidebar has rows and the user
+  navigates with the keyboard or wheel
+- **THEN** the selected action stays visible, and clicking its row runs that
+  displayed action
 
 ### Requirement: Creation and organization are reachable from the sidebar
 
@@ -774,6 +997,9 @@ than blind-cycling.
 
 - **WHEN** the user presses F2 on a non-home worktree row
 - **THEN** the rename prompt opens seeded with the current branch name
+- **AND** when a completed move arrives after the user switches workspaces,
+  the registry is re-keyed from the old path to the new path even though the
+  worktree is no longer in the live session
 
 ### Requirement: The sidebar documents itself
 
@@ -808,6 +1034,9 @@ MUST reuse the keyboard reorder/file machinery (persisted positions,
 computed-sort→Manual flip, home anchoring; cross-workspace drops are
 invalid). Mouse reporting MUST be enabled only when the outer terminal
 supports it, and every mouse gesture MUST have a keyboard equivalent.
+Clicking the full-mode chip or rail glyph SHALL cycle full → rail → hidden
+like the keyboard toggle, while preserving the pre-click focus zone except
+that hiding a sidebar that owned focus SHALL return focus to the center.
 
 #### Scenario: Mouse selection repaints a quiet terminal
 
@@ -828,6 +1057,13 @@ supports it, and every mouse gesture MUST have a keyboard equivalent.
   workspace and releases
 - **THEN** the worktree files into that folder immediately (optimistic),
   with the durable write deferred
+
+#### Scenario: Drag feedback rejects home's anchored slot
+
+- **WHEN** a worktree is dragged over the home row, even when another pinned
+  worktree appears earlier in the loose run
+- **THEN** the sidebar shows no insertion target and releasing there does not
+  move the dragged worktree
 
 #### Scenario: Dropping inside a folder files and positions in one move
 
@@ -875,6 +1111,20 @@ still render at the workspace root, never vanish from the tree.
 - **WHEN** the user deletes a folder that contains worktrees
 - **THEN** the folder disappears and its worktrees reappear at the
   workspace root
+
+#### Scenario: A folder cannot be deleted while its creation is pending
+
+- **WHEN** the user attempts to delete a folder that still has an optimistic
+  negative id
+- **THEN** the folder remains visible until its persisted id is available and
+  the user can retry the deletion
+
+#### Scenario: Folder names stay unique after concurrent sidebar changes
+
+- **WHEN** another write creates a case-insensitive, trimmed duplicate name
+  after the sidebar hydrated and before a folder create or rename is persisted
+- **THEN** creation reuses the existing folder and reports that it already
+  exists, while rename is refused and the existing folder names remain intact
 
 ### Requirement: Manual ordering is scoped to a sibling run
 
@@ -948,17 +1198,25 @@ applied atomically: it can never leave a partially-reordered state.
 ### Requirement: Persisted sidebar view state is tombstone-free and pruned
 
 The sidebar's persisted view state SHALL live in the single global `ui_state`
-scope `sidebar`, and boolean keys (`collapse:*`, `pin:*`) MUST be deleted —
-never tombstoned with a `"0"` value — when they return to their default
-state. Loading MUST sweep legacy tombstone rows and rewrite legacy sort-mode
-spellings (`activity`) to the canonical value. Removing a workspace,
-worktree, or folder MUST prune its `collapse:`/`pin:` keys by prefix so
-`ui_state` never accumulates orphans.
+scope `sidebar`. Collapse keys are boolean; pin keys store their ordinal in
+the pin order. Both MUST be deleted when they return to their default state,
+never tombstoned with a `"0"` value. Loading MUST sweep legacy tombstone rows,
+accept legacy `pin:* = "1"` values, and rewrite legacy sort-mode spellings
+(`activity`) to the canonical value. Removing a workspace, worktree, or folder
+MUST prune its `collapse:`/`pin:` keys by prefix so `ui_state` never
+accumulates orphans.
 
 #### Scenario: Unpinning deletes the key
 
 - **WHEN** the user unpins a row
 - **THEN** its `pin:` key is removed from `ui_state` rather than set to `"0"`
+
+#### Scenario: Pin order survives restart
+
+- **WHEN** the user pins rows in a chosen order and the sidebar state is loaded
+  after restart
+- **THEN** the pinned rows retain that order regardless of their key order in
+  `ui_state`
 
 #### Scenario: Removing a workspace prunes its view keys
 
@@ -986,6 +1244,26 @@ every surface that renders it.
 - **WHEN** a branch's merge-queue status renders in the sidebar detail chip
   and the panel's queue section
 - **THEN** both show the same glyph and hue for that status
+
+### Requirement: Detail branch fallback respects the configured list
+
+When the detail line is visible and the row title does not already show the
+branch, the sidebar SHALL show the branch as the default detail only when
+`sidebar_detail_fields` is empty. If the list names fields that are all
+disabled by their legacy gates, the sidebar SHALL render no detail line.
+
+#### Scenario: An empty detail list uses the branch fallback when visible
+
+- **WHEN** `sidebar_detail_fields = []`, detail visibility is enabled, and the
+  row title does not already show the branch
+- **THEN** a worktree shows its branch as the default detail line
+
+#### Scenario: Gated fields do not trigger the branch fallback
+
+- **WHEN** `sidebar_detail_fields` names only `branch_stat` or `pr` and its
+  corresponding `sidebar_detail_branch_stat` or `sidebar_detail_pr` gate is
+  disabled
+- **THEN** the worktree shows no detail line
 
 ### Requirement: The TERMINALS section visibility is configurable
 
@@ -1082,3 +1360,33 @@ in the slim rail, the header SHALL show no layout chip.
 
 - **WHEN** the sidebar is reduced to the slim rail
 - **THEN** the rail shows no layout chip and exposes no layout-chip hit target
+
+### Requirement: A terminal filter can reveal rows in collapsed host groups
+
+Terminal rows SHALL remain in the sidebar row model while their host group is
+collapsed, marked invisible until a filter matches them. A matching terminal
+filter SHALL reveal the terminal row together with its host group and the
+TERMINALS section.
+
+#### Scenario: Filter a terminal under a collapsed host
+
+- **WHEN** the user collapses a terminal host group and filters for one of its
+  terminals
+- **THEN** the matching terminal, its host group, and the TERMINALS section
+  become visible
+
+### Requirement: Inactive workspace rows
+
+`[sidebar] inactive_workspaces` MUST accept `"all"` (the default) and
+`"main"`. In `"main"` mode, the sidebar MUST show all rows in the workspace
+holding the active worktree, and only the workspace header and its `home`
+worktree row for every other workspace. If a workspace has no `home` row, its
+header is the only row shown. A folded header MUST show the number of hidden
+worktree rows and the most urgent hidden state (failed, blocked, waiting).
+Hidden rows MUST not be navigation or drag targets. Enter or clicking the
+folded header MUST expand it for the session while that workspace remains
+inactive; switching workspaces MUST fold the workspace being left and fully
+show the newly active workspace in the same rebuild. This fold composes with
+batch groups, external-worktree groups, folders, filters, and row limits.
+The option applies to the grouped workspace tree; flat layout has no workspace
+headers to fold.

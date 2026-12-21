@@ -9,6 +9,36 @@ use crate::util;
 use anyhow::Result;
 use rusqlite::OptionalExtension as _;
 
+/// Release a `BEGIN IMMEDIATE` transaction opened on `conn`, committing when
+/// `commit` is true and rolling back otherwise.
+///
+/// A failed `COMMIT` (for example `SQLITE_BUSY`) leaves SQLite inside the
+/// transaction, so every later `BEGIN IMMEDIATE` on the same connection would
+/// fail with "cannot start a transaction within a transaction". The commit
+/// error is therefore followed by a best-effort `ROLLBACK` before it is
+/// returned. On the rollback path the body's own error wins over a rollback
+/// failure, so the root cause is never masked.
+fn end_immediate<T>(conn: &rusqlite::Connection, result: Result<T>, commit: bool) -> Result<T> {
+    if commit {
+        if let Err(commit_error) = conn.execute_batch("COMMIT") {
+            if let Err(rollback_error) = conn.execute_batch("ROLLBACK") {
+                tracing::debug!(
+                    %rollback_error,
+                    "best-effort ROLLBACK after failed COMMIT also failed"
+                );
+            }
+            return Err(commit_error.into());
+        }
+        return result;
+    }
+    let rollback = conn.execute_batch("ROLLBACK");
+    match (result, rollback) {
+        (Err(error), _) => Err(error),
+        (Ok(_), Err(error)) => Err(error.into()),
+        (ok, Ok(())) => ok,
+    }
+}
+
 /// A lane that reached a terminal status has nobody left to answer it: mark
 /// read its pipeline escalations (`escalation:{id}@…`) and the agent-hook
 /// attention rows its worker raised in the lane worktree (THE-2732). Runs in
@@ -32,8 +62,29 @@ fn resolve_lane_attention(
 
 pub const MIN_LEASE_TTL_SECS: i64 = 5;
 pub const MAX_LEASE_TTL_SECS: i64 = 86_400;
+/// Maximum persisted lease rows, including expired rows awaiting bounded cleanup.
+pub const MAX_PIPELINE_LEASE_ROWS: i64 = 10_000;
 pub const FORCE_REASON_MAX_CHARS: usize = 512;
 pub const OVERRIDE_FORCE_DONE: &str = "force_done";
+
+/// Immutable stage-open intent persisted before the daemon is asked to open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StageLaunchIntent {
+    /// Roster row being launched.
+    pub dispatch_id: i64,
+    /// Client-generated idempotency key.
+    pub launch_id: String,
+    /// Exact roster run generation at claim time.
+    pub run_gen: i64,
+    /// Canonical local worktree path recorded on the row.
+    pub worktree_path: String,
+    /// Configured pipeline stage recorded on the row.
+    pub stage: String,
+    /// Effective stage configuration fingerprint.
+    pub config_digest: String,
+    /// Agent identity that issued the stage launch.
+    pub issuer: String,
+}
 
 fn store_dispatch_lead_proof(
     conn: &rusqlite::Connection,
@@ -100,18 +151,18 @@ impl std::fmt::Display for LeadLeaseConflict {
         match self {
             Self::NotHeld { lease, holder } => write!(
                 f,
-                "Lead lease {lease:?} is not held by the presented owner{}; acquire it with `thegn dispatch lease acquire --name <lease> --owner <you>` and pass `--lease/--owner/--lease-gen`, or use `--admin --why '<reason>'`",
+                "Lead lease {lease:?} is not held by the presented owner{}; acquire it with `thegn dispatch lease acquire --name <issue-id> --owner <you>`, then pass the returned canonical name with `--lease/--owner/--lease-gen`, or use `--admin --why '<reason>'`",
                 holder
                     .as_ref()
                     .map_or_else(String::new, |owner| format!(" (current holder: {owner})"))
             ),
             Self::Required { lease } => write!(
                 f,
-                "Lead lease {lease:?} is required; acquire it with `thegn dispatch lease acquire --name <lease> --owner <you>` and pass `--lease/--owner/--lease-gen`, or use `--admin --why '<reason>'`"
+                "Lead lease {lease:?} is required; acquire it with `thegn dispatch lease acquire --name <issue-id> --owner <you>`, then pass the returned canonical name with `--lease/--owner/--lease-gen`, or use `--admin --why '<reason>'`"
             ),
             Self::Mismatch { bound, presented } => write!(
                 f,
-                "dispatch row is bound to Lead lease {bound:?}, not {presented:?}; acquire it with `thegn dispatch lease acquire --name <lease> --owner <you>` and pass `--lease/--owner/--lease-gen`, or use `--admin --why '<reason>'`"
+                "dispatch row is bound to Lead lease {bound:?}, not {presented:?}; acquire it with `thegn dispatch lease acquire --name <issue-id> --owner <you>`, then pass the returned canonical name with `--lease/--owner/--lease-gen`, or use `--admin --why '<reason>'`"
             ),
             Self::StaleGeneration {
                 lease,
@@ -316,6 +367,14 @@ pub enum ResumeDispatchConflict {
         source_id: i64,
         expected: AgentDispatchStatus,
     },
+    /// The source is `spawning`/`running` with no exit stamp under the write
+    /// lock: its run was relaunched (retry-parked and republished) after the
+    /// caller's preflight saw an exited run, so a live worker may own it. A
+    /// spawning or running source with no exit stamp is never resumed.
+    SourceRunLive {
+        source_id: i64,
+        status: AgentDispatchStatus,
+    },
 }
 
 impl std::fmt::Display for ResumeDispatchConflict {
@@ -334,6 +393,11 @@ impl std::fmt::Display for ResumeDispatchConflict {
             Self::SourceUpdateLost { source_id, .. } => write!(
                 f,
                 "dispatch {source_id} changed while --resume-work was preparing it; the newer verdict was preserved"
+            ),
+            Self::SourceRunLive { source_id, status } => write!(
+                f,
+                "dispatch {source_id} is {} with no exit stamp — it was relaunched while --resume-work was preparing it; the live run was preserved",
+                status.as_str()
             ),
         }
     }
@@ -652,7 +716,205 @@ fn map_admission_dispatch(r: &rusqlite::Row<'_>) -> rusqlite::Result<crate::issu
     })
 }
 
+fn after_evidence_issue_alias_is_unambiguous(
+    issue_id: &str,
+    candidate: &str,
+    roster: &[String],
+) -> bool {
+    if !crate::pipeline_identity::same_issue(issue_id, candidate) {
+        return false;
+    }
+    let (wanted_provider, key) = crate::pipeline_identity::split_issue_id(issue_id.trim());
+    let providers = roster
+        .iter()
+        .filter(|known| crate::pipeline_identity::same_issue(key, known))
+        .filter_map(|known| {
+            crate::pipeline_identity::split_issue_id(known.trim())
+                .0
+                .map(str::to_ascii_lowercase)
+        })
+        .collect::<std::collections::BTreeSet<_>>();
+    match crate::pipeline_identity::split_issue_id(candidate.trim()).0 {
+        Some(candidate_provider) => wanted_provider
+            .is_some_and(|provider| provider.eq_ignore_ascii_case(candidate_provider)),
+        None => match wanted_provider {
+            Some(provider) => {
+                providers.len() == 1 && providers.contains(&provider.to_ascii_lowercase())
+            }
+            None => providers.is_empty(),
+        },
+    }
+}
+
 impl Db {
+    /// Persist a stage launch identity against the exact roster run before
+    /// opening a session. An exact retry returns the stored intent; changed
+    /// claims, stale run generations, and row identity mismatches are refused.
+    pub fn claim_stage_launch_intent(
+        &self,
+        intent: &StageLaunchIntent,
+        worker_agent: &str,
+    ) -> Result<StageLaunchIntent> {
+        if intent.launch_id.len() != 32
+            || !intent
+                .launch_id
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            || intent.config_digest.is_empty()
+            || intent.stage.is_empty()
+            || intent.issuer.is_empty()
+        {
+            anyhow::bail!("stage launch id or binding fields are invalid");
+        }
+        let conn = self.conn();
+        let tx =
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+        let result = (|| -> Result<StageLaunchIntent> {
+            let stored: Option<StageLaunchIntent> = conn
+                .query_row(
+                    "SELECT id, stage_launch_id, stage_launch_run_gen, worktree_path, stage, \
+                     stage_launch_config_digest, stage_launch_issuer FROM agent_dispatches \
+                     WHERE id=?1 AND stage_launch_id IS NOT NULL",
+                    [intent.dispatch_id],
+                    |row| {
+                        Ok(StageLaunchIntent {
+                            dispatch_id: row.get(0)?,
+                            launch_id: row.get(1)?,
+                            run_gen: row.get(2)?,
+                            worktree_path: row.get(3)?,
+                            stage: row.get(4)?,
+                            config_digest: row.get(5)?,
+                            issuer: row.get(6)?,
+                        })
+                    },
+                )
+                .optional()?;
+            if let Some(stored) = stored {
+                let row: (i64, String, Option<String>, String) = tx.query_row(
+                    "SELECT run_gen, status, session_id, agent_name \
+                     FROM agent_dispatches WHERE id=?1",
+                    [intent.dispatch_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )?;
+                if stored == *intent
+                    && row.0 == intent.run_gen
+                    && row.1 == AgentDispatchStatus::Queued.as_str()
+                    && row.2.is_none()
+                    && row.3 == worker_agent
+                {
+                    return Ok(stored);
+                }
+                anyhow::bail!(
+                    "stage launch intent is no longer launchable or is bound differently"
+                );
+            }
+            let row: Option<(i64, String, String, String, String, Option<String>)> = tx
+                .query_row(
+                    "SELECT run_gen, worktree_path, COALESCE(stage,''), agent_name, status, \
+                     session_id \
+                     FROM agent_dispatches WHERE id=?1",
+                    [intent.dispatch_id],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                            row.get(5)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let Some((run_gen, worktree, stage, row_agent, status, session_id)) = row else {
+                anyhow::bail!("dispatch row {} does not exist", intent.dispatch_id);
+            };
+            if run_gen != intent.run_gen {
+                anyhow::bail!(
+                    "stage launch run generation is stale (presented {}, current {run_gen})",
+                    intent.run_gen
+                );
+            }
+            if worktree != intent.worktree_path
+                || stage != intent.stage
+                || row_agent != worker_agent
+                || status != AgentDispatchStatus::Queued.as_str()
+                || session_id.is_some()
+            {
+                anyhow::bail!("stage launch intent does not match a launchable roster reservation");
+            }
+            tx.execute(
+                "UPDATE agent_dispatches SET stage_launch_id=?1, stage_launch_run_gen=?2, \
+                 stage_launch_config_digest=?3, stage_launch_issuer=?4 WHERE id=?5 \
+                 AND stage_launch_id IS NULL AND run_gen=?2",
+                rusqlite::params![
+                    intent.launch_id,
+                    intent.run_gen,
+                    intent.config_digest,
+                    intent.issuer,
+                    intent.dispatch_id,
+                ],
+            )?;
+            let stored = tx.query_row(
+                "SELECT id, stage_launch_id, stage_launch_run_gen, worktree_path, stage, \
+                 stage_launch_config_digest, stage_launch_issuer FROM agent_dispatches WHERE id=?1",
+                [intent.dispatch_id],
+                |row| {
+                    Ok(StageLaunchIntent {
+                        dispatch_id: row.get(0)?,
+                        launch_id: row.get(1)?,
+                        run_gen: row.get(2)?,
+                        worktree_path: row.get(3)?,
+                        stage: row.get(4)?,
+                        config_digest: row.get(5)?,
+                        issuer: row.get(6)?,
+                    })
+                },
+            )?;
+            if stored != *intent {
+                anyhow::bail!("stage launch intent changed while it was being claimed");
+            }
+            Ok(stored)
+        })();
+        let intent = result?;
+        tx.commit()?;
+        Ok(intent)
+    }
+
+    /// Insert a plain dispatch only when no active row already owns the issue.
+    /// The issue check and insert share one write transaction so concurrent
+    /// tracked-session publishers cannot both claim the same issue.
+    pub fn put_plain_dispatch_if_issue_inactive(
+        &self,
+        new: crate::issue::NewDispatch<'_>,
+    ) -> Result<Option<i64>> {
+        let conn = self.conn();
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let result = (|| -> Result<Option<i64>> {
+            let mut stmt = conn.prepare(
+                "SELECT issue_id FROM agent_dispatches WHERE status IN (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            let rows = stmt.query_map(
+                rusqlite::params![
+                    AgentDispatchStatus::Queued.as_str(),
+                    AgentDispatchStatus::Spawning.as_str(),
+                    AgentDispatchStatus::Running.as_str(),
+                    AgentDispatchStatus::WaitingHuman.as_str(),
+                    AgentDispatchStatus::PrOpen.as_str(),
+                ],
+                |row| row.get::<_, String>(0),
+            )?;
+            for issue in rows {
+                if crate::pipeline_identity::same_issue(&issue?, new.issue_id) {
+                    return Ok(None);
+                }
+            }
+            self.put_agent_dispatch(new).map(Some)
+        })();
+        let commit = result.is_ok();
+        end_immediate(conn, result, commit)
+    }
+
     /// Read only active rows plus terminal rows for this issue/worktree pair.
     /// Wide human and worker text is deliberately excluded from admission.
     pub fn admission_rows(
@@ -660,29 +922,54 @@ impl Db {
         issue_id: &str,
         worktree_path: &str,
     ) -> Result<Vec<crate::issue::AgentDispatch>> {
+        // Keep active rows on the status index, and load terminal payloads
+        // only for stored issue spellings that conservatively alias this id.
+        let mut stored_spellings = self
+            .pipeline_issue_spellings()?
+            .into_iter()
+            .filter(|stored| crate::pipeline_identity::same_issue(stored, issue_id))
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        if stored_spellings.is_empty() {
+            stored_spellings.push(issue_id.to_string());
+        }
+        let issue_placeholders = (7..7 + stored_spellings.len())
+            .map(|index| format!("?{index}"))
+            .collect::<Vec<_>>()
+            .join(", ");
         let sql = format!(
             "SELECT {ADMISSION_DISPATCH_COLS} FROM agent_dispatches \
-             WHERE status IN (?1, ?2, ?3, ?4, ?5) OR (issue_id=?6 AND worktree_path=?7) \
+             WHERE status IN (?1, ?2, ?3, ?4, ?5) \
+             OR (worktree_path=?6 AND issue_id IN ({issue_placeholders})) \
              ORDER BY dispatched_at_ms DESC, id DESC"
         );
         let statuses = ADMISSION_ACTIVE_STATUSES.map(AgentDispatchStatus::as_str);
+        let mut values = statuses
+            .iter()
+            .map(|status| rusqlite::types::Value::Text((*status).to_string()))
+            .collect::<Vec<_>>();
+        values.push(rusqlite::types::Value::Text(worktree_path.to_string()));
+        values.extend(
+            stored_spellings
+                .into_iter()
+                .map(rusqlite::types::Value::Text),
+        );
         let mut stmt = self.conn().prepare(&sql)?;
-        let rows = stmt.query_map(
-            rusqlite::params![
-                statuses[0],
-                statuses[1],
-                statuses[2],
-                statuses[3],
-                statuses[4],
-                issue_id,
-                worktree_path
-            ],
-            map_admission_dispatch,
-        )?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        let rows = stmt.query_map(rusqlite::params_from_iter(values), map_admission_dispatch)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let row = row?;
+            if ADMISSION_ACTIVE_STATUSES.contains(&row.status)
+                || crate::pipeline_identity::same_issue(&row.issue_id, issue_id)
+            {
+                out.push(row);
+            }
+        }
+        Ok(out)
     }
 
-    fn dispatch_issue_ids(&self) -> Result<Vec<String>> {
+    pub fn pipeline_issue_spellings(&self) -> Result<Vec<String>> {
         let mut stmt = self
             .conn()
             .prepare("SELECT issue_id FROM agent_dispatches")?;
@@ -829,14 +1116,8 @@ impl Db {
             resolve_lane_attention(conn, id, to)?;
             Ok(())
         })();
-        match result {
-            Ok(()) => conn.execute_batch("COMMIT")?,
-            Err(error) => {
-                conn.execute_batch("ROLLBACK")?;
-                return Err(error);
-            }
-        }
-        Ok(())
+        let commit = result.is_ok();
+        end_immediate(conn, result, commit)
     }
 
     /// Atomically record a forced completion, its reason, and its status note.
@@ -920,14 +1201,8 @@ impl Db {
             resolve_lane_attention(conn, id, to)?;
             Ok(())
         })();
-        match result {
-            Ok(()) => conn.execute_batch("COMMIT")?,
-            Err(error) => {
-                conn.execute_batch("ROLLBACK")?;
-                return Err(error);
-            }
-        }
-        Ok(())
+        let commit = result.is_ok();
+        end_immediate(conn, result, commit)
     }
 
     /// Check a caller's Lead proof before host-side evidence work. Mutations
@@ -1077,7 +1352,7 @@ impl Db {
         conn.execute_batch("BEGIN IMMEDIATE")?;
         let result = (|| -> Result<i64> {
             let issue_id = if new.stage.is_some() {
-                let mut existing_issue_ids = self.dispatch_issue_ids()?;
+                let mut existing_issue_ids = self.pipeline_issue_spellings()?;
                 if let Some(parent_id) = new.parent_id
                     && let Some(parent_issue) = conn
                         .query_row(
@@ -1120,16 +1395,8 @@ impl Db {
             }
             Ok(id)
         })();
-        match result {
-            Ok(id) => {
-                conn.execute_batch("COMMIT")?;
-                Ok(id)
-            }
-            Err(err) => {
-                conn.execute_batch("ROLLBACK")?;
-                Err(err)
-            }
-        }
+        let commit = result.is_ok();
+        end_immediate(conn, result, commit)
     }
 
     /// The immutable file list admitted for a dispatch, if one was recorded.
@@ -1151,8 +1418,9 @@ impl Db {
     /// Bind a daemon session id to a dispatch row that was recorded without one
     /// (a UI tracker dispatch launching into a daemon pane, THE-733). Only an
     /// ACTIVE, session-less row is bound, so a relaunch that already published
-    /// its own identity is never overwritten. Bumps `run_gen` like every other
-    /// run publication. Returns whether a row was bound.
+    /// its own identity is never overwritten. Bumps `run_gen` and clears the
+    /// previous run's exit stamp like every other run publication. Returns
+    /// whether a row was bound.
     pub fn bind_dispatch_session(&self, id: i64, session_id: &str) -> Result<bool> {
         if session_id.is_empty() {
             return Ok(false);
@@ -1173,7 +1441,8 @@ impl Db {
             return Ok(false);
         }
         let changed = self.conn().execute(
-            "UPDATE agent_dispatches SET session_id=?1, run_gen=run_gen+1, native_session_id=NULL, report_head_oid=NULL \
+            "UPDATE agent_dispatches SET session_id=?1, run_gen=run_gen+1, native_session_id=NULL, report_head_oid=NULL, \
+             exit_code=NULL, exited_at_ms=NULL \
              WHERE id=?2 AND status=?3 AND COALESCE(session_id,'')=''",
             rusqlite::params![session_id, id, status],
         )?;
@@ -1265,7 +1534,7 @@ impl Db {
         status: AgentDispatchStatus,
         note: Option<&str>,
     ) -> Result<bool> {
-        self.cas_dispatch_status(id, None, expected, status, note)
+        self.cas_dispatch_status(id, None, None, expected, status, note)
     }
 
     /// [`Self::compare_and_set_dispatch_status`] fenced on the exact run the
@@ -1288,13 +1557,95 @@ impl Db {
                 to: status,
             }));
         }
-        self.cas_dispatch_status(run.id, Some(run), expected, status, note)
+        self.cas_dispatch_status(run.id, Some(run), None, expected, status, note)
+    }
+
+    /// Compare-and-set a run's status only while the latest dispatch note is
+    /// still the daemon park observed by the caller.
+    pub fn compare_and_set_dispatch_status_run_note_fenced(
+        &self,
+        run: &crate::issue::DispatchRunRef,
+        expected: AgentDispatchStatus,
+        status: AgentDispatchStatus,
+        expected_latest_note_id: i64,
+        note: Option<&str>,
+    ) -> Result<bool> {
+        if !set_status_transition_allowed(expected, status) {
+            return Err(anyhow::Error::new(DispatchTransitionConflict::Illegal {
+                id: run.id,
+                from: expected,
+                to: status,
+            }));
+        }
+        let note = note
+            .map(crate::pipeline_report::note_text)
+            .transpose()
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let conn = self.conn();
+        let tx = conn.unchecked_transaction()?;
+        let changed = tx.execute(
+            "UPDATE agent_dispatches SET status=?1 WHERE id=?2 AND status=?3 \
+             AND COALESCE(session_id,'')=?4 AND run_gen=?5 \
+             AND COALESCE(task_kind,'') <> 'cloud_worker' \
+             AND ?6=(SELECT id FROM agent_dispatch_notes \
+             WHERE dispatch_id=?2 ORDER BY id DESC LIMIT 1) \
+             AND EXISTS(SELECT 1 FROM agent_dispatch_notes \
+             WHERE id=?6 AND dispatch_id=?2 AND text LIKE 'reaped (daemon): %')",
+            rusqlite::params![
+                status.as_str(),
+                run.id,
+                expected.as_str(),
+                run.session_id,
+                run.run_gen,
+                expected_latest_note_id,
+            ],
+        )?;
+        if changed == 0 {
+            tx.rollback()?;
+            return Ok(false);
+        }
+        if let Some(note) = note {
+            tx.execute(
+                "INSERT INTO agent_dispatch_notes (dispatch_id, created_at_ms, text) VALUES (?1, ?2, ?3)",
+                rusqlite::params![run.id, util::now_ms(), note],
+            )?;
+        }
+        resolve_lane_attention(&tx, run.id, status)?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Compare-and-set a run's status only while both its launch identity and
+    /// the done-gate evidence still match the snapshot used by the caller.
+    pub fn compare_and_set_dispatch_status_run_fenced(
+        &self,
+        run: &crate::issue::DispatchRunRef,
+        expected: AgentDispatchStatus,
+        fence: &DoneFence,
+        note: Option<&str>,
+    ) -> Result<bool> {
+        if !set_status_transition_allowed(expected, AgentDispatchStatus::Done) {
+            return Err(anyhow::Error::new(DispatchTransitionConflict::Illegal {
+                id: run.id,
+                from: expected,
+                to: AgentDispatchStatus::Done,
+            }));
+        }
+        self.cas_dispatch_status(
+            run.id,
+            Some(run),
+            Some(fence),
+            expected,
+            AgentDispatchStatus::Done,
+            note,
+        )
     }
 
     fn cas_dispatch_status(
         &self,
         id: i64,
         fence: Option<&crate::issue::DispatchRunRef>,
+        done_fence: Option<&DoneFence>,
         expected: AgentDispatchStatus,
         status: AgentDispatchStatus,
         note: Option<&str>,
@@ -1305,10 +1656,21 @@ impl Db {
             .map_err(|e| anyhow::anyhow!("{e}"))?;
         let conn = self.conn();
         let tx = conn.unchecked_transaction()?;
+        if let Some(done_fence) = done_fence {
+            let Some(run) = fence else {
+                tx.rollback()?;
+                return Ok(false);
+            };
+            if done_fence.run != *run {
+                tx.rollback()?;
+                return Ok(false);
+            }
+        }
         let changed = match fence {
             None if expected == AgentDispatchStatus::Unknown => tx.execute(
                 "UPDATE agent_dispatches SET status=?1 WHERE id=?2 AND trim(status) NOT IN \
-                 (?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                 (?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14) \
+                 AND COALESCE(task_kind,'') <> 'cloud_worker'",
                 rusqlite::params![
                     status.as_str(),
                     id,
@@ -1327,12 +1689,39 @@ impl Db {
                 ],
             )?,
             None => tx.execute(
-                "UPDATE agent_dispatches SET status=?1 WHERE id=?2 AND status=?3",
+                "UPDATE agent_dispatches SET status=?1 WHERE id=?2 AND status=?3 \
+                 AND COALESCE(task_kind,'') <> 'cloud_worker'",
                 rusqlite::params![status.as_str(), id, expected.as_str()],
             )?,
+            Some(run) if done_fence.is_some() => {
+                let Some(done_fence) = done_fence else {
+                    tx.rollback()?;
+                    return Ok(false);
+                };
+                tx.execute(
+                    "UPDATE agent_dispatches SET status=?1 WHERE id=?2 AND status=?3 \
+                     AND issue_id=?4 AND COALESCE(session_id,'')=?5 AND run_gen=?6 \
+                     AND stage IS ?7 AND artifact_path IS ?8 AND report IS ?9 \
+                     AND report_head_oid IS ?10 AND dispatch_kind IS ?11",
+                    rusqlite::params![
+                        status.as_str(),
+                        id,
+                        expected.as_str(),
+                        run.issue_id,
+                        run.session_id,
+                        run.run_gen,
+                        done_fence.stage,
+                        done_fence.artifact_path,
+                        done_fence.report,
+                        done_fence.report_head_oid,
+                        done_fence.dispatch_kind,
+                    ],
+                )?
+            }
             Some(run) => tx.execute(
                 "UPDATE agent_dispatches SET status=?1 WHERE id=?2 AND status=?3 \
-                 AND COALESCE(session_id,'')=?4 AND run_gen=?5",
+                 AND COALESCE(session_id,'')=?4 AND run_gen=?5 \
+                 AND COALESCE(task_kind,'') <> 'cloud_worker'",
                 rusqlite::params![
                     status.as_str(),
                     id,
@@ -1378,7 +1767,8 @@ impl Db {
         }
         let note = crate::pipeline_report::note_text(note).map_err(|e| anyhow::anyhow!("{e}"))?;
         Ok(self.conn().execute(
-            "UPDATE agent_dispatches SET status=?1, note=?2 WHERE id=?3 AND status=?4",
+            "UPDATE agent_dispatches SET status=?1, note=?2 WHERE id=?3 AND status=?4 \
+             AND COALESCE(task_kind,'') <> 'cloud_worker'",
             rusqlite::params![
                 AgentDispatchStatus::WaitingHuman.as_str(),
                 note,
@@ -1411,7 +1801,8 @@ impl Db {
         let note = crate::pipeline_report::note_text(note).map_err(|e| anyhow::anyhow!("{e}"))?;
         Ok(self.conn().execute(
             "UPDATE agent_dispatches SET status=?1, note=?2 WHERE id=?3 AND status=?4 \
-             AND COALESCE(session_id,'')=?5 AND run_gen=?6",
+             AND COALESCE(session_id,'')=?5 AND run_gen=?6 \
+             AND COALESCE(task_kind,'') <> 'cloud_worker'",
             rusqlite::params![
                 AgentDispatchStatus::WaitingHuman.as_str(),
                 note,
@@ -1650,19 +2041,21 @@ impl Db {
                 reason: "outside the admitted lease TTL range",
             }));
         }
-        let now = util::now_ms();
-        let expires = ttl_secs
-            .checked_mul(1000)
-            .and_then(|ttl_ms| now.checked_add(ttl_ms))
-            .ok_or_else(|| {
-                anyhow::Error::new(LeaseInputError {
-                    field: "ttl",
-                    reason: "expiry is outside the supported timestamp range",
-                })
-            })?;
         let conn = self.conn();
         conn.execute_batch("BEGIN IMMEDIATE")?;
         let result = (|| -> Result<std::result::Result<i64, String>> {
+            // Sample after obtaining SQLite's write lock so lock contention
+            // cannot consume an accepted lease's lifetime.
+            let now = util::now_ms();
+            let expires = ttl_secs
+                .checked_mul(1000)
+                .and_then(|ttl_ms| now.checked_add(ttl_ms))
+                .ok_or_else(|| {
+                    anyhow::Error::new(LeaseInputError {
+                        field: "ttl",
+                        reason: "expiry is outside the supported timestamp range",
+                    })
+                })?;
             let current: Option<(String, i64, i64)> = conn
                 .query_row(
                     "SELECT owner, expires_at_ms, generation FROM pipeline_leases WHERE name=?1",
@@ -1677,6 +2070,29 @@ impl Db {
                 return Ok(Err(held.clone()));
             }
 
+            // During the v123-to-canonical-key transition, a live legacy key
+            // may still fence a Lead whose dispatch rows reference that key.
+            // Until those claims expire, fail closed for new canonical claims
+            // rather than grant a parallel lease under the new spelling.
+            if crate::pipeline_identity::is_canonical_pipeline_lease_name(name) {
+                let legacy_holder: Option<String> = conn
+                    .query_row(
+                        "SELECT owner FROM pipeline_leases \
+                         WHERE expires_at_ms > ?1 AND name <> ?2 \
+                         AND NOT (length(name)=109 AND substr(name,1,4)='pl1:' \
+                           AND substr(name,5,64) NOT GLOB '*[^0-9a-fA-F]*' \
+                           AND substr(name,69,1)=':' \
+                           AND substr(name,70,40) NOT GLOB '*[^0-9a-fA-F]*') \
+                         ORDER BY expires_at_ms DESC LIMIT 1",
+                        rusqlite::params![now, name],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if let Some(holder) = legacy_holder {
+                    return Ok(Err(holder));
+                }
+            }
+
             conn.execute(
                 "DELETE FROM pipeline_leases
                  WHERE rowid IN (
@@ -1686,6 +2102,15 @@ impl Db {
                  )",
                 rusqlite::params![now, name],
             )?;
+            if current.is_none() {
+                let row_count: i64 =
+                    conn.query_row("SELECT COUNT(*) FROM pipeline_leases", [], |row| row.get(0))?;
+                if row_count >= MAX_PIPELINE_LEASE_ROWS {
+                    anyhow::bail!(
+                        "pipeline lease table is at its {MAX_PIPELINE_LEASE_ROWS}-row limit"
+                    );
+                }
+            }
             let generation = match current {
                 Some((_, expires_at_ms, generation)) if expires_at_ms > now && generation > 0 => {
                     generation
@@ -1717,16 +2142,8 @@ impl Db {
             )?;
             Ok(Ok(generation))
         })();
-        match result {
-            Ok(outcome) => {
-                conn.execute_batch("COMMIT")?;
-                Ok(outcome)
-            }
-            Err(err) => {
-                conn.execute_batch("ROLLBACK")?;
-                Err(err)
-            }
-        }
+        let commit = result.is_ok();
+        end_immediate(conn, result, commit)
     }
 
     /// Return the stored generation for a lease, including an expired row.
@@ -1762,19 +2179,19 @@ impl Db {
                 reason: "outside the admitted lease TTL range",
             }));
         }
-        let now = util::now_ms();
-        let expires = ttl_secs
-            .checked_mul(1000)
-            .and_then(|ttl_ms| now.checked_add(ttl_ms))
-            .ok_or_else(|| {
-                anyhow::Error::new(LeaseInputError {
-                    field: "ttl",
-                    reason: "expiry is outside the supported timestamp range",
-                })
-            })?;
         let conn = self.conn();
         conn.execute_batch("BEGIN IMMEDIATE")?;
         let result = (|| -> Result<std::result::Result<i64, Option<(String, i64)>>> {
+            let now = util::now_ms();
+            let expires = ttl_secs
+                .checked_mul(1000)
+                .and_then(|ttl_ms| now.checked_add(ttl_ms))
+                .ok_or_else(|| {
+                    anyhow::Error::new(LeaseInputError {
+                        field: "ttl",
+                        reason: "expiry is outside the supported timestamp range",
+                    })
+                })?;
             let row = conn
                 .query_row(
                     "SELECT owner, expires_at_ms FROM pipeline_leases WHERE name=?1",
@@ -1795,16 +2212,8 @@ impl Db {
             }
             Ok(Err(None))
         })();
-        match result {
-            Ok(outcome) => {
-                conn.execute_batch("COMMIT")?;
-                Ok(outcome)
-            }
-            Err(err) => {
-                conn.execute_batch("ROLLBACK")?;
-                Err(err)
-            }
-        }
+        let commit = result.is_ok();
+        end_immediate(conn, result, commit)
     }
 
     /// Return the stored lease row even when it has expired.
@@ -1850,16 +2259,8 @@ impl Db {
             }
             Ok(row)
         })();
-        match result {
-            Ok(row) => {
-                conn.execute_batch("COMMIT")?;
-                Ok(row)
-            }
-            Err(err) => {
-                conn.execute_batch("ROLLBACK")?;
-                Err(err)
-            }
-        }
+        let commit = result.is_ok();
+        end_immediate(conn, result, commit)
     }
 
     /// Release a lease this owner holds. A no-op when someone else holds it —
@@ -1974,7 +2375,7 @@ impl Db {
             let bound = active_bound_leases(conn, new.issue_id)?;
             let audit_note = lead_check(conn, &bound, proof, util::now_ms())?;
             let rows = self.admission_rows(new.issue_id, new.worktree_path)?;
-            let mut existing_issue_ids = self.dispatch_issue_ids()?;
+            let mut existing_issue_ids = self.pipeline_issue_spellings()?;
             if let Some(parent_id) = new.parent_id
                 && let Some(parent_issue) = conn
                     .query_row(
@@ -2028,7 +2429,13 @@ impl Db {
                         else {
                             continue;
                         };
-                        if row.stage.as_deref() == new.stage {
+                        if row.stage.as_deref() == new.stage
+                            && after_evidence_issue_alias_is_unambiguous(
+                                new.issue_id,
+                                &row.issue_id,
+                                &existing_issue_ids,
+                            )
+                        {
                             after_candidates.push(crate::pipeline_chunk::AfterCandidate {
                                 row: row.id,
                                 path: path.to_string(),
@@ -2073,6 +2480,18 @@ impl Db {
                     let verdict =
                         crate::pipeline_chunk::verdict(&prepared.scope, &active, &after.done);
                     let mut reasons = Vec::new();
+                    let new_stem = std::path::Path::new(&prepared.path)
+                        .file_stem()
+                        .and_then(|stem| stem.to_str());
+                    for reference in &prepared.scope.after {
+                        if reference == &prepared.path
+                            || new_stem.is_some_and(|stem| reference == stem)
+                        {
+                            reasons.push(format!(
+                                "after {reference} refers to the claimed chunk itself"
+                            ));
+                        }
+                    }
                     match verdict {
                         crate::pipeline_chunk::ScopeVerdict::Conflict { overlaps } => {
                             for (i, pairs) in overlaps {
@@ -2180,20 +2599,20 @@ impl Db {
             }
             Ok(Ok(id))
         })();
-        match &result {
-            Ok(Ok(_)) => conn.execute_batch("COMMIT")?,
-            // Nothing was written on a refusal, but the transaction still has to
-            // be released or the next writer blocks on it.
-            _ => conn.execute_batch("ROLLBACK")?,
-        }
-        result
+        // Nothing was written on a refusal, but the transaction still has to
+        // be released or the next writer blocks on it.
+        let commit = matches!(result, Ok(Ok(_)));
+        end_immediate(conn, result, commit)
     }
 
     /// Reconcile a resume source and claim its finisher in one write
     /// transaction. The source status read by the caller is guarded under the
     /// same lock. If admission is refused, the source reconciliation is rolled
     /// back; if another supervisor changed the source, that verdict is
-    /// preserved and no finisher is inserted.
+    /// preserved and no finisher is inserted. A spawning or running source
+    /// must carry an exit stamp under the lock too: a run relaunched after the
+    /// caller's preflight is refused with
+    /// [`ResumeDispatchConflict::SourceRunLive`].
     pub fn claim_resume_dispatch(
         &self,
         source_id: i64,
@@ -2240,15 +2659,18 @@ impl Db {
                     bound.push(lease);
                 }
                 let audit_note = lead_check(conn, &bound, proof, util::now_ms())?;
-                let (stored, source_scope, source_issue) = conn
+                let (stored, source_scope, source_issue, source_exited) = conn
                     .query_row(
-                        "SELECT status, chunk_scope, issue_id FROM agent_dispatches WHERE id=?1",
+                        "SELECT status, chunk_scope, issue_id, \
+                         (exit_code IS NOT NULL OR exited_at_ms IS NOT NULL) \
+                         FROM agent_dispatches WHERE id=?1",
                         [source_id],
                         |row| {
                             Ok((
                                 row.get::<_, String>(0)?,
                                 row.get::<_, Option<String>>(1)?,
                                 row.get::<_, String>(2)?,
+                                row.get::<_, bool>(3)?,
                             ))
                         },
                     )
@@ -2263,6 +2685,20 @@ impl Db {
                             actual: current,
                         },
                     ));
+                }
+                // The caller's preflight saw an exit stamp, but a retry-park
+                // and republish in the gap keeps the status while clearing the
+                // exit pair. Re-check under the lock so a relaunched live run
+                // is never failed out from under its worker.
+                if matches!(
+                    current,
+                    AgentDispatchStatus::Spawning | AgentDispatchStatus::Running
+                ) && !source_exited
+                {
+                    return Err(anyhow::Error::new(ResumeDispatchConflict::SourceRunLive {
+                        source_id,
+                        status: current,
+                    }));
                 }
                 // The source is the finisher's natural parent and is being superseded by this
                 // claim, so it is exempt; any other parent gets the same check as put/claim.
@@ -2292,7 +2728,7 @@ impl Db {
                 }
 
                 let rows = self.admission_rows(new.issue_id, new.worktree_path)?;
-                let mut existing_issue_ids = self.dispatch_issue_ids()?;
+                let mut existing_issue_ids = self.pipeline_issue_spellings()?;
                 existing_issue_ids.push(source_issue);
                 let issue_id =
                     crate::pipeline_identity::admission_issue_id(new.issue_id, &existing_issue_ids)
@@ -2337,13 +2773,10 @@ impl Db {
                 }
                 Ok(Ok(finisher))
             })();
-        match &result {
-            Ok(Ok(_)) => conn.execute_batch("COMMIT")?,
-            // This rollback is material on policy refusal: it restores an
-            // active source rather than consuming it without a finisher.
-            _ => conn.execute_batch("ROLLBACK")?,
-        }
-        result
+        // This rollback is material on policy refusal: it restores an
+        // active source rather than consuming it without a finisher.
+        let commit = matches!(result, Ok(Ok(_)));
+        end_immediate(conn, result, commit)
     }
 
     /// The row's current run identity — session and launch generation — for a
@@ -2374,7 +2807,8 @@ impl Db {
         let conn = self.conn();
         let mut stmt = conn.prepare(
             "SELECT id, issue_id, COALESCE(session_id,''), run_gen \
-             FROM agent_dispatches WHERE status=?1",
+             FROM agent_dispatches WHERE status=?1 \
+               AND COALESCE(task_kind,'') <> 'cloud_worker'",
         )?;
         let rows = stmt.query_map([AgentDispatchStatus::Running.as_str()], |r| {
             Ok(crate::issue::DispatchRunRef {
@@ -2401,7 +2835,8 @@ impl Db {
             "SELECT id, issue_id, COALESCE(session_id,''), run_gen, \
                     COALESCE(status_changed_at_ms, dispatched_at_ms) \
              FROM agent_dispatches \
-             WHERE status=?1 AND COALESCE(status_changed_at_ms, dispatched_at_ms) < ?2",
+             WHERE status=?1 AND COALESCE(task_kind,'') <> 'cloud_worker' \
+               AND COALESCE(status_changed_at_ms, dispatched_at_ms) < ?2",
         )?;
         let rows = stmt.query_map(
             rusqlite::params![AgentDispatchStatus::Spawning.as_str(), cutoff_ms],
@@ -2634,16 +3069,8 @@ impl Db {
             }
             self.insert_dispatch_note(id, text, now)
         })();
-        match result {
-            Ok(note) => {
-                conn.execute_batch("COMMIT")?;
-                Ok(note)
-            }
-            Err(error) => {
-                conn.execute_batch("ROLLBACK")?;
-                Err(error)
-            }
-        }
+        let commit = result.is_ok();
+        end_immediate(conn, result, commit)
     }
 
     fn insert_dispatch_note(&self, id: i64, text: String, now: i64) -> Result<DispatchNote> {
@@ -2869,10 +3296,215 @@ mod tests {
     use crate::store::NotificationStore;
     use crate::store::WorktreeAuxStore as _;
 
+    /// Stamp the row's current run as exited, as the supervisor does when a
+    /// worker ends: a running source is a resume point only once it exited.
+    fn stamp_exited(db: &Db, id: i64) {
+        let run = db.dispatch_run_ref(id).unwrap().unwrap();
+        assert_eq!(
+            db.stamp_dispatch_exit(&run, Some(1)).unwrap(),
+            ExitStamp::Stamped
+        );
+    }
+
     fn temp_db() -> (Db, tempfile::TempDir) {
         let dir = tempfile::TempDir::new().unwrap();
         let db = Db::open_at(&dir.path().join("thegn.db")).unwrap();
         (db, dir)
+    }
+
+    fn launch_row(db: &Db) -> i64 {
+        db.put_agent_dispatch(crate::issue::NewDispatch {
+            stage: Some("review"),
+            ..crate::issue::NewDispatch::new("linear:THE-272", "/wt/launch", "claude")
+        })
+        .unwrap()
+    }
+
+    fn launch_intent(dispatch_id: i64, launch_id: &str) -> StageLaunchIntent {
+        StageLaunchIntent {
+            dispatch_id,
+            launch_id: launch_id.to_string(),
+            run_gen: 0,
+            worktree_path: "/wt/launch".into(),
+            stage: "review".into(),
+            config_digest: "config-a".into(),
+            issuer: "claude".into(),
+        }
+    }
+
+    #[test]
+    fn stage_launch_intent_is_returned_for_exact_retry_and_rejects_reuse() {
+        let db = Db::open_memory().unwrap();
+        let row = launch_row(&db);
+        let intent = launch_intent(row, "0123456789abcdef0123456789abcdef");
+        assert_eq!(
+            db.claim_stage_launch_intent(&intent, "claude").unwrap(),
+            intent
+        );
+        assert_eq!(
+            db.claim_stage_launch_intent(&intent, "claude").unwrap(),
+            intent
+        );
+        for changed in [
+            StageLaunchIntent {
+                run_gen: 1,
+                ..intent.clone()
+            },
+            StageLaunchIntent {
+                issuer: "codex".into(),
+                ..intent.clone()
+            },
+            StageLaunchIntent {
+                config_digest: "config-b".into(),
+                ..intent.clone()
+            },
+        ] {
+            assert!(db.claim_stage_launch_intent(&changed, "claude").is_err());
+        }
+        db.conn()
+            .execute(
+                "UPDATE agent_dispatches SET run_gen=run_gen+1 WHERE id=?1",
+                [row],
+            )
+            .unwrap();
+        assert!(db.claim_stage_launch_intent(&intent, "claude").is_err());
+    }
+
+    #[test]
+    fn stage_launch_claim_rejects_stale_generation_before_first_intent() {
+        let db = Db::open_memory().unwrap();
+        let row = launch_row(&db);
+        db.conn()
+            .execute(
+                "UPDATE agent_dispatches SET run_gen=run_gen+1 WHERE id=?1",
+                [row],
+            )
+            .unwrap();
+        assert!(
+            db.claim_stage_launch_intent(
+                &launch_intent(row, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+                "claude",
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn stage_launch_claim_rejects_same_generation_closed_reservation() {
+        let db = Db::open_memory().unwrap();
+        let row = launch_row(&db);
+        db.conn()
+            .execute(
+                "UPDATE agent_dispatches SET status='done' WHERE id=?1",
+                [row],
+            )
+            .unwrap();
+        assert!(
+            db.claim_stage_launch_intent(
+                &launch_intent(row, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+                "claude",
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn concurrent_stage_launch_claims_return_one_durable_intent() {
+        let (db, dir) = temp_db();
+        let row = launch_row(&db);
+        let intents = [
+            launch_intent(row, "fedcba9876543210fedcba9876543210"),
+            launch_intent(row, "0123456789abcdef0123456789abcdef"),
+        ];
+        let path = dir.path().join("thegn.db");
+        let connections = [Db::open_at(&path).unwrap(), Db::open_at(&path).unwrap()];
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
+        let results = std::thread::scope(|scope| {
+            let workers = intents
+                .into_iter()
+                .zip(connections)
+                .map(|(intent, other)| {
+                    let barrier = std::sync::Arc::clone(&barrier);
+                    scope.spawn(move || {
+                        barrier.wait();
+                        other.claim_stage_launch_intent(&intent, "claude")
+                    })
+                })
+                .collect::<Vec<_>>();
+            barrier.wait();
+            workers
+                .into_iter()
+                .map(|worker| worker.join().expect("launch claim worker must finish"))
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(results.len(), 2);
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+        assert_eq!(results.iter().filter(|result| result.is_err()).count(), 1);
+        let winner = results
+            .iter()
+            .find_map(|result| result.as_ref().ok())
+            .cloned()
+            .unwrap();
+        let fresh = Db::open_at(&dir.path().join("thegn.db")).unwrap();
+        let stored: StageLaunchIntent = fresh
+            .conn()
+            .query_row(
+                "SELECT id, stage_launch_id, stage_launch_run_gen, worktree_path, stage, \
+             stage_launch_config_digest, stage_launch_issuer FROM agent_dispatches WHERE id=?1",
+                [row],
+                |record| {
+                    Ok(StageLaunchIntent {
+                        dispatch_id: record.get(0)?,
+                        launch_id: record.get(1)?,
+                        run_gen: record.get(2)?,
+                        worktree_path: record.get(3)?,
+                        stage: record.get(4)?,
+                        config_digest: record.get(5)?,
+                        issuer: record.get(6)?,
+                    })
+                },
+            )
+            .unwrap();
+        assert_eq!(stored, winner);
+    }
+
+    #[test]
+    fn stage_launch_commit_failure_rolls_back_and_releases_connection() {
+        let db = Db::open_memory().unwrap();
+        let row = launch_row(&db);
+        db.conn()
+            .execute_batch(
+                "PRAGMA foreign_keys=ON;
+             CREATE TEMP TABLE launch_commit_parent (id INTEGER PRIMARY KEY);
+             CREATE TEMP TABLE launch_commit_child (
+                 parent_id INTEGER REFERENCES launch_commit_parent(id) DEFERRABLE INITIALLY DEFERRED
+             );
+             CREATE TEMP TRIGGER stage_launch_commit_failure
+             AFTER UPDATE OF stage_launch_id ON main.agent_dispatches
+             BEGIN
+                 INSERT INTO launch_commit_child(parent_id) VALUES (99);
+             END;",
+            )
+            .unwrap();
+        assert!(
+            db.claim_stage_launch_intent(
+                &launch_intent(row, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+                "claude",
+            )
+            .is_err()
+        );
+        assert!(
+            db.conn()
+                .query_row(
+                    "SELECT stage_launch_id FROM agent_dispatches WHERE id=?1",
+                    [row],
+                    |record| record.get::<_, Option<String>>(0),
+                )
+                .unwrap()
+                .is_none()
+        );
+        let tx = db.conn().unchecked_transaction().unwrap();
+        tx.rollback().unwrap();
     }
 
     #[test]
@@ -2929,6 +3561,90 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(count(&db), 1);
+    }
+
+    #[test]
+    fn canonical_issue_spellings_contend_for_one_pipeline_lease() {
+        let db = Db::open_memory().unwrap();
+        let repository = crate::identity::RepositoryId::from_bytes([9; 32]);
+        let first = crate::pipeline_identity::canonical_pipeline_lease_name(
+            repository,
+            crate::pipeline_identity::PipelineLeaseScope::Issue("LINEAR:THE-74"),
+        )
+        .unwrap();
+        let alias = crate::pipeline_identity::canonical_pipeline_lease_name(
+            repository,
+            crate::pipeline_identity::PipelineLeaseScope::Issue("linear:the-74"),
+        )
+        .unwrap();
+
+        assert_eq!(first, alias);
+        assert_eq!(
+            db.acquire_pipeline_lease(&first, "lead-a", MIN_LEASE_TTL_SECS)
+                .unwrap(),
+            Ok(())
+        );
+        assert_eq!(
+            db.acquire_pipeline_lease(&alias, "lead-b", MIN_LEASE_TTL_SECS)
+                .unwrap(),
+            Err("lead-a".to_string())
+        );
+    }
+
+    #[test]
+    fn canonical_acquire_waits_for_live_legacy_lease_then_takes_over_after_expiry() {
+        let db = Db::open_memory().unwrap();
+        let dispatch = db
+            .put_agent_dispatch(crate::issue::NewDispatch::new(
+                "linear:THE-74",
+                "/wt/legacy-bound",
+                "claude",
+            ))
+            .unwrap();
+        let legacy_name = "repo:linear:THE-74";
+        db.conn()
+            .execute(
+                "UPDATE agent_dispatches SET lead_lease=?1 WHERE id=?2",
+                rusqlite::params![legacy_name, dispatch],
+            )
+            .unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO pipeline_leases(name, owner, acquired_at_ms, expires_at_ms, generation)
+                 VALUES (?1, 'legacy-lead', ?2, ?3, 7)",
+                rusqlite::params![legacy_name, util::now_ms(), util::now_ms() + 60_000],
+            )
+            .unwrap();
+        let canonical = crate::pipeline_identity::canonical_pipeline_lease_name(
+            crate::identity::RepositoryId::from_bytes([9; 32]),
+            crate::pipeline_identity::PipelineLeaseScope::Issue("linear:THE-74"),
+        )
+        .unwrap();
+        assert_eq!(
+            db.acquire_pipeline_lease_fenced(&canonical, "new-lead", MIN_LEASE_TTL_SECS)
+                .unwrap(),
+            Err("legacy-lead".into())
+        );
+        let bound: String = db
+            .conn()
+            .query_row(
+                "SELECT lead_lease FROM agent_dispatches WHERE id=?1",
+                [dispatch],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(bound, legacy_name);
+        db.conn()
+            .execute(
+                "UPDATE pipeline_leases SET expires_at_ms=1 WHERE name=?1",
+                [legacy_name],
+            )
+            .unwrap();
+        assert!(
+            db.acquire_pipeline_lease_fenced(&canonical, "new-lead", MIN_LEASE_TTL_SECS)
+                .unwrap()
+                .is_ok()
+        );
     }
 
     #[test]
@@ -3535,6 +4251,50 @@ mod tests {
     }
 
     #[test]
+    fn transactional_chunk_claim_rejects_self_dependency_by_path_or_alias() {
+        let db = Db::open_memory().unwrap();
+        for (path, reference) in [
+            ("code/chunk-1.md", "code/chunk-1.md"),
+            ("code/chunk-1.md", "chunk-1"),
+        ] {
+            let prepared = crate::pipeline_chunk::PreparedChunkAdmission {
+                path: path.into(),
+                scope: crate::pipeline_chunk::ChunkScope {
+                    after: vec![reference.into()],
+                    ..Default::default()
+                },
+                siblings: vec![],
+            };
+            let result = db
+                .claim_dispatch_admitted(
+                    crate::issue::NewDispatch {
+                        stage: Some("code"),
+                        chunk_path: Some(path),
+                        ..crate::issue::NewDispatch::new(
+                            "linear:THE-504",
+                            "/wt/self-dependency",
+                            "claude",
+                        )
+                    },
+                    10,
+                    None,
+                    Some(&prepared),
+                    None,
+                )
+                .unwrap()
+                .unwrap_err();
+            let DispatchAdmissionDecision::ScopeRefused(reason) = result else {
+                panic!("expected a self-dependency refusal, got {result:?}");
+            };
+            assert!(
+                reason.contains("refers to the claimed chunk itself"),
+                "{reason}"
+            );
+        }
+        assert!(db.list_dispatches().unwrap().is_empty());
+    }
+
+    #[test]
     fn admitted_snapshot_blocks_overlap_after_prepared_sibling_is_narrowed() {
         let db = Db::open_memory().unwrap();
         let worktree = "/wt/snapshot";
@@ -3688,6 +4448,7 @@ mod tests {
             .unwrap();
         db.update_dispatch_status(source, AgentDispatchStatus::Running)
             .unwrap();
+        stamp_exited(&db, source);
         let finisher = db
             .claim_resume_dispatch(
                 source,
@@ -3986,6 +4747,7 @@ mod tests {
                 .unwrap();
             db.update_dispatch_status(source, AgentDispatchStatus::Running)
                 .unwrap();
+            stamp_exited(&db, source);
             let finisher = db
                 .claim_resume_dispatch(
                     source,
@@ -5118,6 +5880,7 @@ mod tests {
             .unwrap();
         db.update_dispatch_status(source, AgentDispatchStatus::Running)
             .unwrap();
+        stamp_exited(&db, source);
 
         let finisher = db
             .claim_resume_dispatch(
@@ -5154,6 +5917,7 @@ mod tests {
             .unwrap();
         db.update_dispatch_status(source, AgentDispatchStatus::Running)
             .unwrap();
+        stamp_exited(&db, source);
         let occupant = db
             .put_agent_dispatch(pipeline_row(
                 "linear:X-OTHER",
@@ -5268,6 +6032,145 @@ mod tests {
     }
 
     #[test]
+    fn resume_claim_refuses_a_source_relaunched_after_preflight() {
+        for status in [AgentDispatchStatus::Running, AgentDispatchStatus::Spawning] {
+            let (db, _dir) = temp_db();
+            let source = db
+                .put_agent_dispatch(pipeline_row(
+                    "linear:X-RELAUNCH",
+                    "/wt/relaunch",
+                    "code",
+                    Some("old.md"),
+                    None,
+                ))
+                .unwrap();
+            db.update_dispatch_status(source, status).unwrap();
+            // Preflight sees an exited run...
+            let observed = db.dispatch_run_ref(source).unwrap().unwrap();
+            assert_eq!(
+                db.stamp_dispatch_exit(&observed, Some(1)).unwrap(),
+                ExitStamp::Stamped
+            );
+            // ...then a retry-park and republish relaunches it in the gap:
+            // same status, new session, bumped run_gen, exit pair cleared.
+            db.conn()
+                .execute(
+                    "UPDATE agent_dispatches SET session_id='relaunched', \
+                     run_gen=run_gen+1, exit_code=NULL, exited_at_ms=NULL WHERE id=?1",
+                    [source],
+                )
+                .unwrap();
+            let new = || {
+                pipeline_row(
+                    "linear:X-RELAUNCH",
+                    "/wt/relaunch",
+                    "code",
+                    None,
+                    Some(source),
+                )
+            };
+
+            let error = db
+                .claim_resume_dispatch(source, status, new(), 2)
+                .unwrap_err();
+            assert!(
+                matches!(
+                    error.downcast_ref::<ResumeDispatchConflict>(),
+                    Some(ResumeDispatchConflict::SourceRunLive { source_id, status: s })
+                        if *source_id == source && *s == status
+                ),
+                "{error}"
+            );
+            assert!(error.to_string().contains("no exit stamp"), "{error}");
+            let row = db.get_dispatch(source).unwrap().unwrap();
+            assert_eq!(row.status, status, "the live run must not be failed");
+            assert!(db.dispatch_notes(source, None, 0).unwrap().is_empty());
+            assert_eq!(db.list_dispatches().unwrap().len(), 1);
+
+            // Once the replacement run exits too, the source resumes.
+            let relaunched = db.dispatch_run_ref(source).unwrap().unwrap();
+            db.stamp_dispatch_exit(&relaunched, Some(1)).unwrap();
+            let finisher = db
+                .claim_resume_dispatch(source, status, new(), 2)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                db.get_dispatch(source).unwrap().unwrap().status,
+                AgentDispatchStatus::Failed
+            );
+            assert_eq!(
+                db.get_dispatch(finisher).unwrap().unwrap().parent_id,
+                Some(source)
+            );
+        }
+    }
+
+    #[test]
+    fn failed_commit_releases_the_write_transaction() {
+        let db = Db::open_memory().unwrap();
+        let id = db
+            .put_agent_dispatch(pipeline_row(
+                "linear:X-COMMIT",
+                "/wt/commit",
+                "code",
+                None,
+                None,
+            ))
+            .unwrap();
+        // A deferred foreign-key violation is only reported by COMMIT, and
+        // SQLite keeps the transaction open after that failure, exactly like a
+        // BUSY commit.
+        db.conn()
+            .execute_batch(
+                "PRAGMA foreign_keys=ON; \
+                 CREATE TEMP TABLE commit_parent(id INTEGER PRIMARY KEY); \
+                 CREATE TEMP TABLE commit_child(pid INTEGER REFERENCES commit_parent(id) \
+                     DEFERRABLE INITIALLY DEFERRED); \
+                 CREATE TEMP TRIGGER fail_commit AFTER UPDATE ON agent_dispatches \
+                 BEGIN INSERT INTO commit_child VALUES (999); END;",
+            )
+            .unwrap();
+
+        let commit_error = db
+            .set_dispatch_status_checked(
+                id,
+                AgentDispatchStatus::Queued,
+                AgentDispatchStatus::Running,
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            commit_error
+                .to_string()
+                .contains("FOREIGN KEY constraint failed"),
+            "expected the deferred foreign-key violation from COMMIT, got: {commit_error}"
+        );
+        assert!(
+            db.conn().is_autocommit(),
+            "a failed COMMIT must not leave the connection inside the transaction"
+        );
+        assert_eq!(
+            db.get_dispatch(id).unwrap().unwrap().status,
+            AgentDispatchStatus::Queued
+        );
+
+        db.conn()
+            .execute_batch("DROP TRIGGER temp.fail_commit")
+            .unwrap();
+        db.set_dispatch_status_checked(
+            id,
+            AgentDispatchStatus::Queued,
+            AgentDispatchStatus::Running,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            db.get_dispatch(id).unwrap().unwrap().status,
+            AgentDispatchStatus::Running
+        );
+    }
+
+    #[test]
     fn resume_claim_refuses_a_foreign_parent_that_fails_validation() {
         let cases = [
             (None, ParentEdgeReason::Missing),
@@ -5284,6 +6187,7 @@ mod tests {
                 .unwrap();
             db.update_dispatch_status(source, AgentDispatchStatus::Running)
                 .unwrap();
+            stamp_exited(&db, source);
             let parent = match parent_kind {
                 None => 99_999,
                 Some("cross-issue") => put_row(&db, "linear:OTHER", "/wt/other"),
@@ -5456,6 +6360,37 @@ mod tests {
         db.publish_dispatch_run(id, "sess-c", "c.md").unwrap();
         let published = db.dispatch_run_ref(id).unwrap().unwrap();
         assert_eq!(db.dispatch_native_session(&published).unwrap(), None);
+    }
+
+    #[test]
+    fn binding_a_session_clears_the_legacy_runs_exit_stamp() {
+        let (db, _dir) = temp_db();
+        let id = put_row(&db, "linear:X-BIND", "/wt/bind");
+        db.update_dispatch_status(id, AgentDispatchStatus::Running)
+            .unwrap();
+        // An identity-less (legacy) exit stamps the session-less run.
+        let legacy_run = db.dispatch_run_ref(id).unwrap().unwrap();
+        assert_eq!(legacy_run.session_id, "");
+        assert_eq!(
+            db.stamp_dispatch_exit(&legacy_run, Some(1)).unwrap(),
+            ExitStamp::Stamped
+        );
+
+        // A relaunch binds its daemon session: that is a new run, and the old
+        // run's exit must not make the live worker read as exited.
+        assert!(db.bind_dispatch_session(id, "bound-session").unwrap());
+        let bound = db.get_dispatch(id).unwrap().unwrap();
+        assert_eq!(bound.exit_code, None);
+        assert_eq!(bound.exited_at_ms, None);
+
+        // The bound run's own exit is recorded rather than read as a repeat.
+        let bound_run = db.dispatch_run_ref(id).unwrap().unwrap();
+        assert!(bound_run.run_gen > legacy_run.run_gen);
+        assert_eq!(
+            db.stamp_dispatch_exit(&bound_run, Some(0)).unwrap(),
+            ExitStamp::Stamped
+        );
+        assert_eq!(db.get_dispatch(id).unwrap().unwrap().exit_code, Some(0));
     }
 
     #[test]
@@ -6217,6 +7152,34 @@ mod tests {
     }
 
     #[test]
+    fn unrelated_terminal_with_malformed_projection_does_not_block_claim() {
+        let db = Db::open_memory().unwrap();
+        let unrelated = put_row(&db, "linear:OTHER-MALFORMED", "/wt/admission-malformed");
+        db.update_dispatch_status(unrelated, AgentDispatchStatus::Done)
+            .unwrap();
+        db.conn()
+            .execute(
+                "UPDATE agent_dispatches SET exit_code='not-an-integer' WHERE id=?1",
+                [unrelated],
+            )
+            .unwrap();
+
+        let result = db.claim_dispatch(
+            crate::issue::NewDispatch::new(
+                "linear:THE-259-MALFORMED",
+                "/wt/admission-malformed",
+                "claude",
+            ),
+            2,
+            None,
+        );
+        assert!(
+            result.as_ref().is_ok_and(|admission| admission.is_ok()),
+            "unrelated terminal payload should not block admission: {result:?}"
+        );
+    }
+
+    #[test]
     fn duplicate_issue_dispatch_refused() {
         let db = Db::open_memory().unwrap();
         let request =
@@ -6732,6 +7695,80 @@ mod tests {
             result.is_ok(),
             "merged prerequisite should satisfy after: {result:?}"
         );
+    }
+
+    #[test]
+    fn after_gate_sees_a_done_prerequisite_filed_under_an_issue_alias() {
+        // Issue ids are one issue case-insensitively and without a provider
+        // prefix; the done prerequisite must satisfy `after:` even when the
+        // claimant spells the issue differently from the stored row.
+        let db = Db::open_memory().unwrap();
+        after_gate_put(&db, "code", "code/chunk-1.md", AgentDispatchStatus::Done);
+        let mut prepared = admitted_chunk("code/chunk-3.md", Vec::new(), Vec::new());
+        prepared.scope.after = vec!["chunk-1".to_string()];
+        let result = db
+            .claim_dispatch_admitted(
+                crate::issue::NewDispatch {
+                    stage: Some("code"),
+                    chunk_path: Some("code/chunk-3.md"),
+                    ..crate::issue::NewDispatch::new("the-1094", "/wt/after-gate", "claude")
+                },
+                10,
+                None,
+                Some(&prepared),
+                None,
+            )
+            .unwrap();
+        assert!(
+            result.is_ok(),
+            "an aliased done prerequisite should satisfy after: {result:?}"
+        );
+    }
+
+    #[test]
+    fn after_gate_does_not_use_ambiguous_legacy_provider_evidence() {
+        let db = Db::open_memory().unwrap();
+        for issue in ["linear:THE-1094", "jira:THE-1094"] {
+            let id = put_row(&db, issue, "/wt/after-gate");
+            db.update_dispatch_status(id, AgentDispatchStatus::Done)
+                .unwrap();
+        }
+        let legacy = db
+            .put_agent_dispatch(crate::issue::NewDispatch {
+                stage: Some("code"),
+                chunk_path: Some("code/chunk-1.md"),
+                ..crate::issue::NewDispatch::new("THE-1094", "/wt/after-gate", "claude")
+            })
+            .unwrap();
+        db.update_dispatch_status(legacy, AgentDispatchStatus::Done)
+            .unwrap();
+
+        let result = after_gate_claim(&db, "code", "code/chunk-3.md", &["chunk-1"]);
+        let Err(DispatchAdmissionDecision::ScopeRefused(reason)) = result else {
+            panic!("expected provider-ambiguous prerequisite refusal, got {result:?}");
+        };
+        assert!(
+            reason.contains("after chunk-1 is not done (no code dispatch row for it)"),
+            "{reason}"
+        );
+    }
+
+    #[test]
+    fn admission_rows_include_terminal_rows_of_issue_aliases_only() {
+        let db = Db::open_memory().unwrap();
+        let mine = put_row(&db, "linear:THE-77", "/wt/alias");
+        db.update_dispatch_status(mine, AgentDispatchStatus::Done)
+            .unwrap();
+        let other = put_row(&db, "linear:THE-78", "/wt/alias");
+        db.update_dispatch_status(other, AgentDispatchStatus::Done)
+            .unwrap();
+        let ids: Vec<i64> = db
+            .admission_rows("THE-77", "/wt/alias")
+            .unwrap()
+            .into_iter()
+            .map(|row| row.id)
+            .collect();
+        assert_eq!(ids, vec![mine]);
     }
 
     #[test]
@@ -7699,6 +8736,9 @@ mod tests {
                 let identity = crate::store::MergeEnqueueIdentity {
                     common_dir: "/repo/.git".into(),
                     admin_dir: "/repo/.git/worktrees/race".into(),
+                    common_dir_identity: "repo-id".into(),
+                    admin_dir_identity: "race-id".into(),
+                    worktree_root_identity: "root-id".into(),
                 };
                 let queue_result = db.enqueue_merge_candidate_with_identity_and_lead(
                     "/wt/race",
@@ -7836,6 +8876,9 @@ mod tests {
             &crate::store::MergeEnqueueIdentity {
                 common_dir: "/repo/.git".into(),
                 admin_dir: "/repo/.git/worktrees/race".into(),
+                common_dir_identity: "repo-id".into(),
+                admin_dir_identity: "race-id".into(),
+                worktree_root_identity: "root-id".into(),
             },
             "linear:RACE",
             LeadProof::Fenced {
@@ -7890,6 +8933,9 @@ mod tests {
         let identity = crate::store::MergeEnqueueIdentity {
             common_dir: "/repo/.git".into(),
             admin_dir: "/repo/.git/worktrees/enroll".into(),
+            common_dir_identity: "repo-id".into(),
+            admin_dir_identity: "enroll-id".into(),
+            worktree_root_identity: "root-id".into(),
         };
         let error = db
             .enqueue_merge_candidate_with_identity_and_lead(
@@ -7951,6 +8997,9 @@ mod tests {
         let identity = crate::store::MergeEnqueueIdentity {
             common_dir: "/repo/.git".into(),
             admin_dir: "/repo/.git/worktrees/foreign".into(),
+            common_dir_identity: "repo-id".into(),
+            admin_dir_identity: "foreign-id".into(),
+            worktree_root_identity: "root-id".into(),
         };
         let error = db
             .enqueue_merge_candidate_with_identity_and_lead(

@@ -16,13 +16,13 @@ use crate::chrome::{LoadStep, S, StepKind, StepState, col};
 
 /// The canonical glyph + foreground color for a step state — the single source
 /// of truth for "what does each loading state look like". Both the center-pane
-/// splash ([`crate::logotype`]) and the clone modal
-/// ([`crate::workspace_picker`]) render through this, so they can never drift.
+/// splash (`crate::logotype`) and the clone modal
+/// (`crate::workspace_picker`) render through this, so they can never drift.
 ///
 /// The in-progress (`Active`) glyph is a distinct "working" mark (`↻` / ascii
 /// `@`) in the caller's `accent`, not another dot, so it reads as actively
 /// loading against the pending rows. A failed step is RED — the one state the
-/// user must not skim past. Glyphs come from [`crate::caps`] so an ASCII-only
+/// user must not skim past. Glyphs come from `crate::caps` so an ASCII-only
 /// terminal degrades correctly.
 pub fn visual_glyph(state: StepState, accent: ColorAttribute) -> (&'static str, ColorAttribute) {
     let g = crate::caps::active_glyphs();
@@ -67,7 +67,7 @@ const SPINNER_FRAME_MS: u128 = 250;
 /// The current spinner frame, sampled from a process-lifetime epoch (the
 /// `owl::blink_now` pattern): pure — nothing schedules a wake for it; the
 /// splash-scoped ticker repaints while a splash is visible and each repaint
-/// samples the frame fresh. Frames come from [`crate::caps`] (ASCII `|/-\`).
+/// samples the frame fresh. Frames come from `crate::caps` (ASCII `|/-\`).
 pub fn spinner_now() -> &'static str {
     use std::sync::OnceLock;
     use std::time::Instant;

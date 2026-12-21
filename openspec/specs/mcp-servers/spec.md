@@ -25,18 +25,72 @@ settings can consume.
 thegn SHALL acquire a declared server's binary through the shared managed-tool
 resolver only when the server's declared grants permit that acquisition, and MUST
 otherwise refuse with a clear message naming the missing grant. This applies when
-a server specifies an acquisition `source` (npm / cargo / github-release).
+a server specifies an acquisition `source` (npm / cargo / github-release). An
+optional `source.bin` SHALL select the installed executable; when omitted or
+blank, it defaults to the `[mcp_servers.<name>]` key. The effective value MUST
+be one filename, and installed-binary currentness checks MUST use that value.
 
-#### Scenario: Granted acquisition proceeds
+#### Scenario: Grant approval permits acquisition but does not bypass containment
 
 - **WHEN** `thegn mcp install <name>` runs for a server whose grants cover its
-  source acquisition
-- **THEN** the binary is acquired via the resolver and pinned
+  source acquisition and a verified managed copy already exists
+- **THEN** the existing binary is reused via the resolver and remains pinned
+
+#### Scenario: Fresh registry install requires the interactive unsafe option
+
+- **WHEN** a fresh npm or Cargo registry-backed acquisition runs in contained
+  mode, even when its source grant is present
+- **THEN** its offline installer fails because the private npm/Cargo cache is
+  unseeded; an interactive `thegn mcp install <name> --unsafe-host-install`
+  is required to run that registry install without containment
+
+#### Scenario: Source selects a differently named executable
+
+- **WHEN** `source.bin` is set to an executable name that differs from the
+  server key
+- **THEN** install checks and reports that executable under the managed tool
+  directory, and an already-current copy is reused
 
 #### Scenario: Ungranted acquisition is refused
 
 - **WHEN** a server's source acquisition is not covered by any declared grant
 - **THEN** thegn refuses the install and names the missing capability
+
+### Requirement: Source-backed MCP server names follow managed installer policy
+
+Config validation SHALL reject a source-backed `[mcp_servers.<name>]` unless
+the name is 1–64 ASCII letters, digits, `.`, `_` or `-`, and starts with an
+ASCII letter or digit. The server name is used as the managed tool name and
+install directory under `~/.thegn/tools`; the installer SHALL enforce the same
+policy before probing install paths. Source-less names are JSON settings keys
+and are not subject to this install-name policy.
+
+#### Scenario: An unsafe source-backed name is refused
+
+- **WHEN** config declares a source-backed `[mcp_servers."-worker"]`
+- **THEN** config validation reports the install name as invalid
+
+#### Scenario: A direct-launch label remains a settings key
+
+- **WHEN** config declares a source-less `[mcp_servers."ops/docs"]` with a
+  launch command
+- **THEN** settings include `ops/docs` as the server key without applying the
+  install-name policy
+
+### Requirement: MCP stdio validates JSON-RPC requests before notification suppression
+
+The docs MCP stdio server SHALL return `-32600 Invalid Request` for invalid
+JSON values, including invalid envelopes without an `id`, and SHALL echo a
+string, number or null `id` when valid. It SHALL suppress valid notifications
+without an `id`. A valid `ping` request SHALL receive a successful response
+with an empty result.
+
+#### Scenario: Invalid request and notification responses
+
+- **WHEN** stdio receives `{}`, a request with `jsonrpc` set to `1.0`, a valid
+  `notifications/initialized` notification, and a valid `ping` request
+- **THEN** it returns `-32600` for both invalid values, emits no notification
+  response, and answers `ping` with `{}`
 
 ### Requirement: Declared servers and grants are inspectable
 
@@ -67,7 +121,8 @@ available for direct `mcp emit` consumption. Every key MUST be documented in
 ### Requirement: Server env and args support worktree-context placeholders
 
 Declared server `env` values and `args` SHALL support `{workspace}`,
-`{worktree}`, `{repo_root}`, and `{branch}` placeholders, expanded from the
+`{worktree}`, `{repo_root}`, `{worktree_root}` (the connecting worktree's
+absolute toplevel), and `{branch}` placeholders, expanded from the
 consuming connection's worktree context when the server is proxy-scoped.
 Expansion MUST be a pure core function; a placeholder that cannot be resolved
 for a given context MUST cause the server to be withheld from that context

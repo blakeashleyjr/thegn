@@ -56,6 +56,11 @@ pub enum BackgroundCommitFailure {
         stream: &'static str,
         limit: usize,
     },
+    OutputReadFailed {
+        command: String,
+        stream: &'static str,
+        error: String,
+    },
     LockUnavailable {
         lock_path: String,
         error: String,
@@ -98,6 +103,13 @@ impl std::fmt::Display for BackgroundCommitFailure {
                 f,
                 "git {command} {stream} exceeded its {limit} byte capture limit"
             ),
+            Self::OutputReadFailed {
+                command,
+                stream,
+                error,
+            } => {
+                write!(f, "git {command} {stream} read failed: {error}")
+            }
             Self::LockUnavailable { lock_path, error } => {
                 write!(f, "git mutation lock `{lock_path}` is unavailable: {error}")
             }
@@ -164,6 +176,26 @@ pub(crate) fn run_with_timeout(
     stdin: &[u8],
     timeout: Duration,
 ) -> Result<String> {
+    let timeout = timeout.min(MAX_BACKGROUND_COMMIT_TIMEOUT);
+    // One deadline covers the mutation-lock wait and the process together, so
+    // a lock held for most of `timeout` cannot double the caller's wait.
+    // `checked_add` avoids overflowing even if called with `Duration::MAX`.
+    let now = Instant::now();
+    let deadline = now
+        .checked_add(timeout)
+        .or_else(|| now.checked_add(MAX_BACKGROUND_COMMIT_TIMEOUT))
+        .unwrap_or(now);
+    run_with_deadline(loc, envs, args, stdin, timeout, deadline)
+}
+
+fn run_with_deadline(
+    loc: &GitLoc,
+    envs: &[(&str, &str)],
+    args: &[&str],
+    stdin: &[u8],
+    timeout: Duration,
+    deadline: Instant,
+) -> Result<String> {
     super::require_remote_mutation_transaction(loc, args)?;
     if stdin.len() > MAX_BACKGROUND_COMMIT_MESSAGE_BYTES {
         return Err(BackgroundCommitFailure::MessageTooLarge {
@@ -172,21 +204,27 @@ pub(crate) fn run_with_timeout(
         }
         .into());
     }
-    let timeout = timeout.min(MAX_BACKGROUND_COMMIT_TIMEOUT);
     let _lock = if loc.is_remote() {
         None
     } else {
         let worktree = std::path::Path::new(&loc.path()).to_path_buf();
         let lock_path = thegn_core::util::git_common_dir(&worktree).join("thegn-git.lock");
         Some(
-            thegn_core::util::try_lock_git_mutations_within(&worktree, timeout).map_err(
-                |error| BackgroundCommitFailure::LockUnavailable {
-                    lock_path: lock_path.display().to_string(),
-                    error: error.to_string(),
-                },
-            )?,
+            thegn_core::util::try_lock_git_mutations_within(
+                &worktree,
+                deadline.saturating_duration_since(Instant::now()),
+            )
+            .map_err(|error| BackgroundCommitFailure::LockUnavailable {
+                lock_path: lock_path.display().to_string(),
+                error: error.to_string(),
+            })?,
         )
     };
+    // The lock helper tries acquisition before checking its own deadline. A
+    // delayed wake can therefore return a guard after this caller's budget.
+    if Instant::now() >= deadline {
+        return Err(timeout_error(args, timeout));
+    }
     let mut env: Vec<(&str, &str)> = vec![
         ("GIT_TERMINAL_PROMPT", "0"),
         ("GIT_ASKPASS", ""),
@@ -196,13 +234,6 @@ pub(crate) fn run_with_timeout(
         ("WAYLAND_DISPLAY", ""),
     ];
     env.extend_from_slice(envs);
-    // Compute before spawning anything. `checked_add` avoids overflowing even
-    // if this function is called with `Duration::MAX`.
-    let now = Instant::now();
-    let deadline = now
-        .checked_add(timeout)
-        .or_else(|| now.checked_add(MAX_BACKGROUND_COMMIT_TIMEOUT))
-        .unwrap_or(now);
     let mut cmd = loc.git_command_env(&env, args);
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -238,7 +269,10 @@ pub(crate) fn run_with_timeout(
             Err(_) => {
                 kill_process_tree(pid);
                 kill_and_reap(&mut child);
-                join_worker(input_h, "stdin writer");
+                // Detach the writer like the capture readers: a descendant that
+                // escaped the process group (setsid) may still hold the pipe's
+                // read end without reading, so `write_all` may never return.
+                drop(input_h);
                 collect_captures_best_effort(stdout_rx, stderr_rx);
                 return Err(timeout_error(args, timeout));
             }
@@ -306,45 +340,74 @@ pub(crate) fn run_with_timeout(
         operation: "reap background git commit",
         error: error.to_string(),
     })?;
-    let (stdout, stdout_truncated) = stdout_result?;
-    let (stderr, stderr_truncated) = stderr_result?;
-    if stdout_truncated && status.success() {
-        return Err(BackgroundCommitFailure::OutputTruncated {
-            command: args.join(" "),
+    let stdout = stdout_result?;
+    let stderr = stderr_result?;
+    let command = args.join(" ");
+    let is_commit = args.contains(&"commit");
+    // A successful `git commit` has already advanced HEAD, and its stdout is
+    // unused. Returning a capture error here makes snapshot_worktree restore
+    // the old index against the new HEAD. commit-tree stdout is parsed as an
+    // object id and must remain complete.
+    if status.success() && is_commit {
+        input_result.map_err(|error| BackgroundCommitFailure::StdinWrite {
+            error: error.to_string(),
+        })?;
+        return successful_stdout(&command, true, stdout);
+    }
+    if let Some(error) = &stdout.read_error {
+        return Err(BackgroundCommitFailure::OutputReadFailed {
+            command: command.clone(),
             stream: "stdout",
-            limit: MAX_STREAM_CAPTURE_BYTES,
+            error: error.clone(),
+        }
+        .into());
+    }
+    if let Some(error) = &stderr.read_error {
+        return Err(BackgroundCommitFailure::OutputReadFailed {
+            command: command.clone(),
+            stream: "stderr",
+            error: error.clone(),
         }
         .into());
     }
     if !status.success() {
-        let stderr = String::from_utf8_lossy(&stderr);
-        let stdout_text = String::from_utf8_lossy(&stdout);
-        let detail = match (stderr.trim(), stdout_text.trim()) {
+        let stderr_text = String::from_utf8_lossy(&stderr.bytes);
+        let stdout_text = String::from_utf8_lossy(&stdout.bytes);
+        let detail = match (stderr_text.trim(), stdout_text.trim()) {
             ("", "") => String::new(),
             ("", output) => output.to_string(),
             (error, "") => error.to_string(),
             (error, output) => format!("{error}\n{output}"),
         };
-        let truncated = stdout_truncated || stderr_truncated;
+        let truncated = stdout.overflowed || stderr.overflowed;
         return Err(BackgroundCommitFailure::Exited {
-            command: args.join(" "),
+            command,
             detail,
             truncated,
         }
         .into());
     }
-    if stderr_truncated {
+    let stdout = successful_stdout(&command, false, stdout)?;
+    if stderr.overflowed {
         return Err(BackgroundCommitFailure::OutputTruncated {
-            command: args.join(" "),
+            command: command.clone(),
             stream: "stderr",
             limit: MAX_STREAM_CAPTURE_BYTES,
+        }
+        .into());
+    }
+    if let Some(error) = stderr.read_error {
+        return Err(BackgroundCommitFailure::OutputReadFailed {
+            command,
+            stream: "stderr",
+            error,
         }
         .into());
     }
     input_result.map_err(|error| BackgroundCommitFailure::StdinWrite {
         error: error.to_string(),
     })?;
-    Ok(String::from_utf8_lossy(&stdout).into_owned())
+    Ok(stdout)
 }
 
 fn timeout_error(args: &[&str], timeout: Duration) -> anyhow::Error {
@@ -355,28 +418,69 @@ fn timeout_error(args: &[&str], timeout: Duration) -> anyhow::Error {
     .into()
 }
 
-fn read_capped(mut reader: impl Read, limit: usize) -> (Vec<u8>, bool) {
+/// Drain `reader`, keeping at most `limit` bytes. The flag is set whenever the
+/// capture exceeds the limit; permanent read errors retain their I/O cause
+/// separately (an interrupted read is retried).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Capture {
+    bytes: Vec<u8>,
+    overflowed: bool,
+    read_error: Option<String>,
+}
+
+fn successful_stdout(command: &str, is_commit: bool, capture: Capture) -> Result<String> {
+    if !is_commit && capture.overflowed {
+        return Err(BackgroundCommitFailure::OutputTruncated {
+            command: command.to_string(),
+            stream: "stdout",
+            limit: MAX_STREAM_CAPTURE_BYTES,
+        }
+        .into());
+    }
+    if !is_commit && let Some(error) = capture.read_error {
+        return Err(BackgroundCommitFailure::OutputReadFailed {
+            command: command.to_string(),
+            stream: "stdout",
+            error,
+        }
+        .into());
+    }
+    Ok(String::from_utf8_lossy(&capture.bytes).into_owned())
+}
+
+fn read_capped(mut reader: impl Read, limit: usize) -> Capture {
     let mut output = Vec::with_capacity(limit.min(8192));
-    let mut truncated = false;
+    let mut overflowed = false;
+    let mut read_error = None;
     let mut buffer = [0u8; 8192];
     loop {
         match reader.read(&mut buffer) {
-            Ok(0) | Err(_) => break,
+            Ok(0) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => {
+                tracing::debug!(target: "thegn::git", %error, "background git output read failed");
+                read_error = Some(error.to_string());
+                break;
+            }
             Ok(count) => {
                 let room = limit.saturating_sub(output.len());
                 let keep = count.min(room);
                 output.extend_from_slice(&buffer[..keep]);
-                truncated |= keep < count;
+                overflowed |= keep < count;
             }
         }
     }
-    (output, truncated)
+    Capture {
+        bytes: output,
+        overflowed,
+        read_error,
+    }
 }
 
 fn spawn_capture_reader(
     reader: impl Read + Send + 'static,
     name: &'static str,
-) -> std::sync::mpsc::Receiver<(Vec<u8>, bool)> {
+) -> std::sync::mpsc::Receiver<Capture> {
     let (sender, receiver) = std::sync::mpsc::channel();
     drop(thegn_core::thread_name::spawn_named(
         "thegn-commit-rd",
@@ -391,10 +495,10 @@ fn spawn_capture_reader(
 }
 
 fn collect_capture(
-    receiver: std::sync::mpsc::Receiver<(Vec<u8>, bool)>,
+    receiver: std::sync::mpsc::Receiver<Capture>,
     name: &str,
     deadline: Instant,
-) -> Result<(Vec<u8>, bool)> {
+) -> Result<Capture> {
     match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
         Ok(capture) => Ok(capture),
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
@@ -414,15 +518,9 @@ fn collect_capture(
     }
 }
 
-fn join_worker<T>(handle: std::thread::JoinHandle<T>, name: &str) {
-    if handle.join().is_err() {
-        tracing::debug!(target: "thegn::git", worker = name, "background git worker panicked during cleanup");
-    }
-}
-
 fn collect_captures_best_effort(
-    stdout_rx: std::sync::mpsc::Receiver<(Vec<u8>, bool)>,
-    stderr_rx: std::sync::mpsc::Receiver<(Vec<u8>, bool)>,
+    stdout_rx: std::sync::mpsc::Receiver<Capture>,
+    stderr_rx: std::sync::mpsc::Receiver<Capture>,
 ) {
     let deadline = Instant::now()
         .checked_add(CAPTURE_JOIN_GRACE)
@@ -484,6 +582,79 @@ fn kill_process_tree(pid: u32) {
 fn kill_process_tree(_pid: u32) {}
 
 #[cfg(test)]
+mod read_capped_tests {
+    use super::{Capture, read_capped, successful_stdout};
+    use std::io::{Error, ErrorKind, Read};
+
+    /// Yields each scripted step once, then EOF.
+    struct Scripted(std::collections::VecDeque<Result<&'static [u8], ErrorKind>>);
+    impl Read for Scripted {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            match self.0.pop_front() {
+                None => Ok(0),
+                Some(Ok(bytes)) => {
+                    buf[..bytes.len()].copy_from_slice(bytes);
+                    Ok(bytes.len())
+                }
+                Some(Err(kind)) => Err(Error::from(kind)),
+            }
+        }
+    }
+
+    #[test]
+    fn interrupted_read_is_retried_not_taken_as_eof() {
+        let reader = Scripted(
+            [
+                Ok(&b"abc"[..]),
+                Err(ErrorKind::Interrupted),
+                Ok(&b"def\n"[..]),
+            ]
+            .into(),
+        );
+        assert_eq!(
+            read_capped(reader, 1024),
+            Capture {
+                bytes: b"abcdef\n".to_vec(),
+                overflowed: false,
+                read_error: None,
+            }
+        );
+    }
+
+    #[test]
+    fn failed_read_marks_the_capture_incomplete() {
+        let reader = Scripted([Ok(&b"0123"[..]), Err(ErrorKind::Other), Ok(&b"4567\n"[..])].into());
+        let capture = read_capped(reader, 1024);
+        assert_eq!(capture.bytes, b"0123");
+        assert!(capture.read_error.is_some());
+        assert!(!capture.overflowed, "a read error is not capture overflow");
+    }
+
+    #[test]
+    fn successful_commit_keeps_mutation_but_commit_tree_rejects_incomplete_stdout() {
+        let capture = Capture {
+            bytes: b"partial".to_vec(),
+            overflowed: false,
+            read_error: Some("input/output error".into()),
+        };
+        assert_eq!(
+            successful_stdout("commit", true, capture.clone()).unwrap(),
+            "partial"
+        );
+
+        let error = successful_stdout("commit-tree", false, capture).unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<super::BackgroundCommitFailure>(),
+            Some(super::BackgroundCommitFailure::OutputReadFailed {
+                stream: "stdout",
+                error,
+                ..
+            }) if error == "input/output error"
+        ));
+    }
+}
+
+#[cfg(test)]
 mod public_api_tests {
     #[test]
     fn background_commit_failure_is_reexported() {
@@ -500,7 +671,7 @@ mod unix_tests {
     use super::{
         BackgroundCommitFailure, BackgroundCommitTimeout, MAX_BACKGROUND_COMMIT_MESSAGE_BYTES,
         MAX_BACKGROUND_COMMIT_TIMEOUT, collect_capture, parse_background_commit_timeout,
-        run_with_timeout,
+        run_with_deadline, run_with_timeout,
     };
     use crate::git::testutil::{TestRepo, git_in};
     use std::os::unix::fs::PermissionsExt;
@@ -656,6 +827,32 @@ mod unix_tests {
     }
 
     #[test]
+    fn expired_deadline_after_lock_acquisition_never_starts_git() {
+        let repo = TestRepo::new("plumb-expired-deadline-before-spawn");
+        ident(&repo.dir);
+        repo.commit_file("f.txt", "one\n", "c0");
+        let loc = repo.loc();
+        let expired = std::time::Instant::now();
+
+        // The lock helper attempts acquisition before checking its wait budget,
+        // so a free lock can still produce a guard for an already expired deadline.
+        let error = run_with_deadline(
+            &loc,
+            &[],
+            &["--version"],
+            b"",
+            std::time::Duration::from_millis(1),
+            expired,
+        )
+        .expect_err("an expired shared deadline must stop before Git starts");
+
+        assert!(
+            error.downcast_ref::<BackgroundCommitTimeout>().is_some(),
+            "expired budget must remain a typed timeout: {error:#}"
+        );
+    }
+
+    #[test]
     fn held_lock_bounds_background_commit_by_its_timeout() {
         let repo = TestRepo::new("plumb-lock-timeout");
         ident(&repo.dir);
@@ -750,6 +947,177 @@ mod unix_tests {
             dead
         });
         assert!(gone, "timed-out signer descendant {signer_pid} survived");
+    }
+
+    #[test]
+    fn lock_wait_and_hanging_signer_share_one_deadline() {
+        let repo = TestRepo::new("plumb-lock-then-sign-timeout");
+        ident(&repo.dir);
+        repo.commit_file("f.txt", "one\n", "c0");
+        let loc = repo.loc();
+        let head = repo.head();
+        let tree = repo.out(&["rev-parse", "HEAD^{tree}"]);
+        let signer = repo.dir.join("hung-signer.sh");
+        let signer_started = repo.dir.join("signer-started");
+        std::fs::write(
+            &signer,
+            "#!/bin/sh\n: > \"$THEGN_TEST_SIGNER_STARTED\"\nexec sleep 30\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&signer, std::fs::Permissions::from_mode(0o755)).unwrap();
+        git_in(
+            &repo.dir,
+            &["config", "gpg.program", signer.to_str().unwrap()],
+        );
+        git_in(&repo.dir, &["config", "gpg.format", "openpgp"]);
+        let timeout = std::time::Duration::from_millis(1500);
+        // Hold the mutation lock for most of the timeout, then release it so
+        // the commit starts and its signer hangs.
+        let held = thegn_core::util::try_lock_git_mutations(&repo.dir).unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(1100));
+            drop(held);
+        });
+
+        let started = std::time::Instant::now();
+        let error = run_with_timeout(
+            &loc,
+            &[(
+                "THEGN_TEST_SIGNER_STARTED",
+                signer_started.to_str().unwrap(),
+            )],
+            &["commit-tree", &tree, "-p", &head, "-S"],
+            b"signed fold\n",
+            timeout,
+        )
+        .expect_err("the hanging signer must hit the background deadline");
+        let elapsed = started.elapsed();
+        releaser.join().unwrap();
+        assert!(
+            error.downcast_ref::<BackgroundCommitTimeout>().is_some(),
+            "the signer, not the lock, must time out: {error:#}"
+        );
+        assert!(
+            signer_started.exists(),
+            "the fake signer must start before the timeout is reported"
+        );
+        // One shared deadline ends near 1.5s; a fresh process deadline after
+        // the lock would end near 2.6s.
+        assert!(
+            elapsed < std::time::Duration::from_millis(2200),
+            "lock wait plus process wait took {elapsed:?} for a {timeout:?} timeout"
+        );
+        assert_eq!(repo.head(), head);
+    }
+
+    #[test]
+    fn stdin_deadline_returns_while_escaped_descendant_holds_the_pipe() {
+        let repo = TestRepo::new("plumb-stdin-escaped-holder");
+        ident(&repo.dir);
+        repo.commit_file("f.txt", "one\n", "c0");
+        let loc = repo.loc();
+        let ready_file = repo.dir.join("escaped-holder-ready");
+        let cleanup_file = repo.dir.join("escaped-holder-cleanup");
+        let exited_file = repo.dir.join("escaped-holder-exited");
+        let executable = std::env::current_exe().unwrap();
+        let executable = executable.to_str().unwrap().to_owned();
+        // The fixture calls setsid itself and reports readiness only after the
+        // syscall succeeds. Environment variables keep temp paths out of shell
+        // syntax, including paths containing apostrophes.
+        let alias = concat!(
+            "alias.hold=!exec 3<&0; \"$THEGN_TEST_STDIN_HOLDER_EXE\" --exact ",
+            "git::background_commit::unix_tests::stdin_holder_process_fixture ",
+            "--nocapture >/dev/null 2>&1"
+        );
+        let fixture_env = [
+            ("THEGN_TEST_STDIN_HOLDER_EXE", executable),
+            (
+                "THEGN_TEST_STDIN_HOLDER_READY",
+                ready_file.to_str().unwrap().to_owned(),
+            ),
+            (
+                "THEGN_TEST_STDIN_HOLDER_CLEANUP",
+                cleanup_file.to_str().unwrap().to_owned(),
+            ),
+            (
+                "THEGN_TEST_STDIN_HOLDER_EXITED",
+                exited_file.to_str().unwrap().to_owned(),
+            ),
+        ];
+        let message = vec![b'm'; 512 * 1024];
+        assert!(message.len() <= MAX_BACKGROUND_COMMIT_MESSAGE_BYTES);
+        let worker_loc = loc.clone();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let fixture_env = fixture_env
+                .each_ref()
+                .map(|(key, value)| (*key, value.as_str()));
+            let result = run_with_timeout(
+                &worker_loc,
+                &fixture_env,
+                &["-c", alias, "hold"],
+                &message,
+                std::time::Duration::from_secs(2),
+            );
+            if sender.send(result).is_err() {}
+        });
+
+        let received = receiver.recv_timeout(std::time::Duration::from_secs(10));
+        let holder_pid: Option<i32> = std::fs::read_to_string(&ready_file)
+            .ok()
+            .and_then(|pid| pid.trim().parse().ok());
+        let error = received
+            .expect("the stdin deadline must return despite the escaped pipe holder")
+            .expect_err("the write cannot finish before the deadline");
+        let holder_pid = holder_pid.expect("fixture reports readiness after entering its session");
+        assert!(holder_pid > 0, "fixture reports its own positive pid");
+        assert_eq!(
+            unsafe { libc::getsid(holder_pid) },
+            holder_pid,
+            "fixture is still in the separate session it reported"
+        );
+        assert_eq!(
+            unsafe { libc::kill(holder_pid, 0) },
+            0,
+            "verified fixture still holds stdin when the runner returns"
+        );
+        let holder_pid_text = holder_pid.to_string();
+        std::fs::write(&cleanup_file, &holder_pid_text).unwrap();
+        let cleanup_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !exited_file.exists() && std::time::Instant::now() < cleanup_deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        worker.join().unwrap();
+        assert!(
+            error.downcast_ref::<BackgroundCommitTimeout>().is_some(),
+            "stdin deadline is a typed timeout: {error:#}"
+        );
+        let exited_pid = std::fs::read_to_string(&exited_file)
+            .expect("fixture exits after its owner requests cleanup");
+        assert_eq!(exited_pid.trim(), holder_pid_text);
+    }
+
+    #[test]
+    fn stdin_holder_process_fixture() {
+        let (Ok(ready), Ok(cleanup), Ok(exited)) = (
+            std::env::var("THEGN_TEST_STDIN_HOLDER_READY"),
+            std::env::var("THEGN_TEST_STDIN_HOLDER_CLEANUP"),
+            std::env::var("THEGN_TEST_STDIN_HOLDER_EXITED"),
+        ) else {
+            return;
+        };
+        assert_eq!(unsafe { libc::setsid() }, std::process::id() as i32);
+        let pid = std::process::id().to_string();
+        std::fs::write(ready, &pid).unwrap();
+        let cleanup_deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while std::time::Instant::now() < cleanup_deadline {
+            if std::fs::read_to_string(&cleanup).is_ok_and(|value| value == pid) {
+                std::fs::write(exited, pid).unwrap();
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("stdin holder fixture timed out waiting for its owner cleanup");
     }
 
     #[test]

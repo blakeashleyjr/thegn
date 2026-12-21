@@ -74,6 +74,9 @@ impl Part for PowerSupplyPart {
 }
 
 pub fn charge_to_energy_uwh(charge_uah: u64, voltage_uv: u64) -> Option<u64> {
+    if voltage_uv == 0 {
+        return None;
+    }
     let energy = u128::from(charge_uah).checked_mul(u128::from(voltage_uv))? / 1_000_000;
     let Ok(energy) = u64::try_from(energy) else {
         return None;
@@ -121,6 +124,8 @@ mod tests {
         assert_eq!(energy.unwrap() as f64 / 1_000_000.0, 53.59176);
         assert_eq!((energy.unwrap() as f64 / 10_000.0).round() / 100.0, 53.59);
         assert_eq!(charge_to_energy_uwh(u64::MAX, u64::MAX), None);
+        // An unset (zero) design voltage is unknown, not a battery holding 0 Wh.
+        assert_eq!(charge_to_energy_uwh(3_462_000, 0), None);
         assert!((health_pct(3_463_000, 3_915_000).unwrap() - 88.45).abs() < 0.01);
         assert_eq!(health_pct(1, 0), None);
         assert_eq!(active_usb_type(b"C [PD] PD_PPS\n"), Some(UsbType::Pd));

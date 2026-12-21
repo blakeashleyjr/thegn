@@ -438,9 +438,11 @@ pub fn relative_path(worktree: &Path, config: &Path) -> PathBuf {
 }
 
 fn is_variant(worktree: &Path, path: &Path) -> bool {
+    // Both primaries — `.devcontainer/devcontainer.json` and the root
+    // `.devcontainer.json` (whose relative parent is empty) — are not variants.
     relative_path(worktree, path)
         .parent()
-        .is_some_and(|parent| parent != Path::new(".devcontainer"))
+        .is_some_and(|parent| parent != Path::new(".devcontainer") && parent != Path::new(""))
 }
 
 fn selector_matches(worktree: &Path, path: &Path, selector: &str) -> bool {
@@ -762,6 +764,21 @@ mod tests {
         assert!(revalidate_selected_identity(&root, &path, &identity).is_err());
 
         std::fs::remove_file(retired).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn root_dotfile_primary_ignores_selector_like_devcontainer_dir_primary() {
+        // Primaries take precedence over variants whether or not a selector is
+        // set; the root `.devcontainer.json` must not be treated as a variant.
+        let root = temp();
+        std::fs::write(root.join(".devcontainer.json"), r#"{"image":"dot"}"#).unwrap();
+        let result = select_and_parse(&root, Some("gpu"));
+        assert_eq!(result.error, None);
+        assert_eq!(
+            result.config.unwrap().source,
+            devcontainer::ImageSource::Image("dot".into())
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 

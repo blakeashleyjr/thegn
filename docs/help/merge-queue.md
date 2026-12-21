@@ -16,11 +16,13 @@ set `enabled = false` to turn it off. A landing requires a successful
 `gate_command` on the folded tip. If the command is empty or `gate_on = false`,
 the queue holds the branch; `thegn land --trust-gate` can skip the run only when
 a trusted attestation matches both the branch commit and current target tip.
-Set `gate_command` to run a check on each folded tip before it lands.
+Set `gate_command` to run a check on each folded tip before it lands. For this
+repository, use `gate_command = "just release-gate"` to build and check a fresh
+release candidate from the folded checkout.
 
 ## Queueing
 
-A worktree with pipeline rows is admitted only when its newest row that is not failed or abandoned is finished and has a trusted gate attestation for the enqueued commit. `thegn merge add <worktree> --admin --why <reason>` records an override on that pipeline row.
+A worktree with pipeline rows is admitted only when its newest row that is not failed or abandoned is finished and has a trusted gate attestation for the enqueued commit. A refusal for a finished row directs the operator to run `thegn dispatch gate <row>` on the committed HEAD. An unfinished or unrecognized row must first be completed or reconciled; its refusal directs the operator to `thegn dispatch verify <row>` and an allowed `thegn dispatch set-status <row> <status>` transition. `thegn merge add <worktree> --admin --why <reason>` records an override on that pipeline row.
 
 Add the current worktree's branch from the [[panel]]'s _merge_ section,
 the sidebar row menu, or `thegn merge add` in the pane. The queue is
@@ -46,6 +48,14 @@ ref does not move. Use the `merge` or `squash` strategy, or linearize the
 branch, when that history should be landed.
 
 ## Landing
+
+On native Windows, the shared headless agent runner is unsupported. A merge
+conflict or gate failure handoff is rejected before an agent attempt is spent,
+and `thegn config validate` warns when queue agent settings are configured.
+The held row keeps the reason and reports the typed
+`headless_hold_code: "unsupported_headless_platform"` field in
+`thegn merge list --json` and the queue panel. It remains eligible for a
+supported runner.
 
 - **Integrate** (palette, or the section's key) drains the queue once:
   each queued branch is folded into `main` and the configured gate must pass
@@ -86,11 +96,14 @@ branch, when that history should be landed.
   and `cleanup_hold` for landed rows whose cleanup was refused or held.
 - The Merge queue panel shows the same claim: a held row is marked `claimed`,
   and Full view names the owner, claim phase and lease (or says an expired
-  claim is recoverable).
+  claim is recoverable). Landed rows with a configured grace period show the
+  time remaining before automatic worktree cleanup, including in Full detail.
 - `thegn integrate` does the same from any shell. It prints the branches
   it is about to fold and asks before folding any of them; `--dry-run`
   prints that plan and stops, and `--yes` skips the prompt (required to
   fold non-interactively).
+  If the state database cannot be opened or the queue cannot be read, the
+  integration is held during preparation and reports the database error.
 
 For a one-off stacked fold, `thegn integrate --order a,b,c` nominates exactly
 those candidate branches in that order, even when `require_enqueue` is on.
@@ -128,28 +141,41 @@ verifies the new commits. Otherwise they refuse with the reason; use
   dispatched for it — `thegn merge retry` re-arms held rows only
   (`deferred`, `gate_failed`, `gate_error`, `agent_blocked`, or `needs_human`)
   after you've fixed something, and refuses every other state. The section's
-  `r` gesture follows its own retry path.
+  `r` gesture follows its own retry path and only rearms the saved row that is
+  still held as displayed. If the row is only projected while loading or has
+  no saved target branch, it reports that refresh or record repair is needed
+  instead of creating or overwriting a queue row.
 - A local queue row is bound to the branch tip recorded at enqueue. If the
-  branch moves or disappears before a fold, or a fixing agent leaves the
-  worktree off that branch, the row is held `agent_blocked` with an
-  `identity drift:` reason and no attempt spent. `thegn merge add` re-enqueues
-  it against the current tip.
+  branch moves or disappears before a fold or fixer dispatch, the row is held
+  `agent_blocked` with an `identity drift:` reason and no attempt spent. If a
+  fixer runs but exits with a replaced checkout or branch, its attempt remains
+  spent and the result is held. `thegn merge add` re-enqueues it against the
+  current tip. This also applies when a held branch fast-forwards outside the
+  fixer: `thegn merge retry` preserves the saved candidate pin, so use
+  `thegn merge add` to adopt the new tip. A fixer result is recorded only after
+  the original checkout identity and branch are verified, under the same
+  active drain claim and saved candidate.
   The row also records which repository and Git worktree registration the path
   belonged to; if the worktree is gone, now belongs to another repository, or
   has a different registration, the row is held the same way before any fold.
   A row queued by an older thegn that did not record this identity is held the
   same way until `thegn merge add` re-enqueues it.
-  A worktree re-created at the same path in the same repository reuses its
-  registration and is caught only by the branch-tip check above.
+  Local enqueue captures physical identities for the worktree root, repository,
+  and linked-worktree registration with the branch ref and candidate commit.
 - If a fixing agent does not start, the row is held `agent_blocked` with no
   attempt spent; `thegn merge retry` re-arms it.
+- Retrying a legacy local row keeps its missing enqueue identity. Use explicit
+  `thegn merge add` to capture and adopt a fresh local snapshot; `drain --all`
+  leaves existing legacy rows held.
 - If Git cannot read the queued branch or fixer's checkout during a drain, the
   row is held `agent_blocked` with a `candidate unreadable:` reason and Git's
   error, without spending an attempt. Retry it once Git is readable.
 - When a drain holds a row, `thegn merge add` (re-enqueue) and `thegn merge rm`
   refuse and name the drain; `thegn merge retry` and `thegn merge land` refuse;
   `thegn merge clear` removes unclaimed rows, names kept claimed rows, and exits
-  non-zero; deleting the worktree keeps its row. The control API answers
+  non-zero. If a later dequeue fails after earlier rows were removed, the error
+  reports the removed count, any claimed rows kept, and the failure cause. The
+  control API answers
   `conflict` for a local row's claimed-row refusal on add and clear. A claim
   that expired on a row already marked landed (for example, if a drain stopped
   after recording the land) is released by `thegn merge rm`, re-enqueueing
@@ -161,6 +187,11 @@ verifies the new commits. Otherwise they refuse with the reason; use
   claims the row, but they do not record the landed row and report that it was
   not recorded.
 - Deleting a worktree keeps its queue row while an active drain has claimed it.
+- Closing a tab or removing a workspace registration (including keep-files
+  removal) removes unclaimed queue rows and their events. A row held by an
+  active drain stays until the drain releases it, and a recognized
+  `BranchRetained` cleanup hold stays as retained history. `thegn repo forget
+--apply` keeps the forget event it records after removing the queue row.
 - Automatic landed-worktree cleanup (`on_landed = "remove"`/`"detach"`, the
   `expire` sweep, and `thegn merge sweep`) skips a row another drain still
   holds: nothing is removed, and the sweep lists it as `merge_claimed` without
@@ -187,7 +218,9 @@ verifies the new commits. Otherwise they refuse with the reason; use
   also names the target base: the commit the target branch pointed at before
   the land, so history shows candidate, base and result for every drain
   landing. Up to 200 events, including drain transitions, are kept per
-  worktree; a removed worktree's history is dropped with it. When a matching
+  worktree. Normal removal drops history with an unclaimed queue row; claimed
+  rows and `BranchRetained` cleanup holds keep their history. Offline
+  `thegn repo forget --apply` retains the forget event it records. When a matching
   queue row exists, a refused `thegn merge land` (or the panel's land key) is
   recorded as operation `land` with its outcome (for example `not_ready`,
   `candidate_moved` or `claimed`); the row stays unchanged, and an audit-write
@@ -340,16 +373,17 @@ deletion.
 ## Across hosts
 
 The queue is **anchored to the target repo** — the host where `main`
-lives — because the fold happens inside that repo's object store. You can
-still queue branches whose worktrees live on **other machines**: each
-row's host is shown as an `@host` chip in the _merge_ section, and at
-drain time the branch's tip is bundle-fetched into the target store
-before it folds. A branch whose host is unreachable is **deferred** (with
-the reason), never silently dropped, and retried on the next drain.
+lives — because the fold happens inside that repo's object store. Queue rows
+can contain registered metadata for worktrees on **other machines**, and each
+row's host is shown as an `@host` chip in the _merge_ section. Before any
+transport, the drain checks whether canonical-history admission supports the
+source. The current drain holds SSH and provider sources as `gate_error` before
+bundle ingestion contacts them.
 
-A tip from another host is streamed into private local storage in a bundle
-capped at 4 GiB and bounded by the drain's subprocess deadline. A size,
-timeout, producer, storage, or validation failure defers the row with the reason.
+For a source admitted by canonical-history checks, a tip from another host is
+streamed into private local storage in a bundle capped at 4 GiB and bounded by
+the drain's subprocess deadline. A size, timeout, producer, storage, or
+validation failure defers the row with the reason.
 On the dev channel, Ctrl-C or SIGTERM during a drain also cancels an in-progress
 bundle transfer: its producer is stopped, no ref is published, and the row is
 reported as cancelled with `gate_error` for retry on the next drain. Fetching
@@ -463,7 +497,9 @@ are kept out of the rendered command and `$THEGN_TASK_PROMPT`; the file path
 itself is visible in the command line. thegn deletes the file when the run
 ends; a remote sandbox placement refuses the run. A prompt file left by an
 interrupted run is removed when a later local agent run prepares that
-directory, if the regular `prompt-*` file is over 30 days old. Without
+directory, if the regular `prompt-*` file is over 30 days old. A prompt file
+that a running daemon session still holds is kept, however old; the daemon
+removes it when the session ends. Without
 `{prompt_file}`, an oversized prompt is shortened to fit (about 100 KiB) with
 a `... task data omitted ...` marker. The `$THEGN_TASK_PROMPT` and
 `$THEGN_MERGE_PROMPT` copies have the same limit, so a large prompt does not
@@ -554,7 +590,11 @@ results available through sccache. When `gate_target_dir` is set, doctor reports
 Pressing Ctrl-C or sending SIGTERM during `thegn integrate`, `thegn land`, or
 `thegn merge drain` cancels the fold without blaming a branch. If cancellation
 stops a gate already running for a row, that row is recorded as `gate_error`;
-rows not yet started remain queued.
+rows not yet started remain queued. A row whose fold still reports a conflict or
+red gate as cancellation arrives is held `agent_blocked` without starting a
+fixing agent or spending an attempt when agent handoff is enabled and an attempt
+remains. Conflicts with the default notify handoff remain `deferred`, and red
+gates after one or more fixer attempts exhaust the budget remain `needs_human`.
 The gate also returns `gate_error` if its command moves checkout `HEAD` or changes
 the index from the pinned candidate.
 
@@ -635,6 +675,7 @@ notices, while bookkeeping or persistence failures create inbox-only
 desktop notifications, toasts, sound, and push. The CLI `thegn merge drain`
 records the same inbox notices. An unread notice for the same row and state
 suppresses a repeat, including after a restart.
+Persistence notices can be recorded again after the earlier notice is read.
 
 A stored queue status thegn does not recognise appears as a red hold naming the
 raw status and counts as needing human attention; status writers refuse unknown

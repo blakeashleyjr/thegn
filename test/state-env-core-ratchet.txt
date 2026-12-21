@@ -3,6 +3,7 @@
 # SHRINK-ONLY: migrate tests and remove their entries. Seeded for cross-platform
 # state isolation (owner request 2026-10-16, cross-platform test layer piece 3).
 
+account.rs
 config_resolve.rs
 config_tests.rs
 db_tests.rs
@@ -12,3 +13,7 @@ migrate_brand.rs
 profile.rs
 sandbox_tests.rs
 util.rs
+
+# bundle.rs: managed-HOME tests point XDG_STATE_HOME at an exact temporary
+# state root through testenv::EnvGuard (THE-510).
+bundle.rs

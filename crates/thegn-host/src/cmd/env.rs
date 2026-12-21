@@ -157,7 +157,8 @@ pub enum Action {
     Create {
         /// The env name (e.g. `fly-dev`).
         name: String,
-        /// Kind: local | ssh | fly | digitalocean | hetzner | daytona | sprites.
+        /// Kind: local | ssh | fly | digitalocean | hetzner | daytona | sprites |
+        /// machine0 | vercel.
         #[arg(long)]
         provider: String,
         #[arg(long)]
@@ -186,6 +187,15 @@ pub enum Action {
         /// SSH target (`user@host:port`) when `--provider ssh`.
         #[arg(long)]
         ssh_host: Option<String>,
+        /// SSH port (overrides a port embedded in `--ssh-host`).
+        #[arg(long)]
+        port: Option<u16>,
+        /// SSH jump host (`ssh -J`) when `--provider ssh`.
+        #[arg(long)]
+        jump_host: Option<String>,
+        /// SSH pane transport: `ssh` or `mosh` (default: `mosh`).
+        #[arg(long)]
+        transport: Option<String>,
         /// Local sandbox backend when `--provider local`.
         #[arg(long)]
         sandbox: Option<String>,
@@ -211,22 +221,30 @@ pub enum Action {
         #[command(flatten)]
         target: super::target::WorktreeTarget,
     },
-    /// Find sandboxes this host's controller created but no longer records, or sprites past their lifetime (dry-run unless --apply).
+    /// Find sandboxes this host's controller created but no longer records, sprites past their lifetime, or idle agent-only workers (dry-run unless --apply).
     Reap {
+        #[arg(long, required_unless_present = "workers", conflicts_with = "workers")]
+        provider: Option<String>,
+        /// Agent-only workers: archive finished, unbound, collected workers idle past `[workers] idle_archive_after_secs`.
         #[arg(long)]
-        provider: String,
+        workers: bool,
         #[arg(long)]
         apply: bool,
         #[arg(long)]
         yes: bool,
         #[arg(long)]
         json: bool,
-        /// Sprites only: list sprites this host has no record of (read-only).
+        /// Sprites or --workers: list provider resources this host has no record of (read-only).
         #[arg(long, conflicts_with = "apply")]
         unrecorded: bool,
     },
     /// Record an existing sprite as thegn's so thegn may delete it later (asks for confirmation)
     Adopt(super::env_adopt::AdoptArgs),
+    /// Relinquish this controller's Sprites ownership without contacting Sprites.
+    Disown {
+        /// The sprite name as recorded in the ledger.
+        name: String,
+    },
     /// Retry failed pull-backs of `data = "sync"` sandboxes (never destroys a sandbox).
     SyncRetry {
         #[arg(long)]
@@ -305,6 +323,9 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
             max_lifetime,
             auto_provision,
             ssh_host,
+            port,
+            jump_host,
+            transport,
             sandbox,
             token,
             token_env,
@@ -322,6 +343,9 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
             max_lifetime,
             auto_provision,
             ssh_host,
+            port,
+            jump_host,
+            transport,
             sandbox,
             token,
             token_env,
@@ -332,18 +356,40 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
         Action::Pull { target } => pull(cfg, target.get()),
         Action::Reap {
             provider,
+            workers,
             apply,
             yes,
             json,
             unrecorded,
-        } => super::env_reap::run(cfg, &provider, apply, yes, json, unrecorded),
+        } => {
+            if workers {
+                super::env_reap::run_workers(cfg, apply, yes, json, unrecorded)
+            } else {
+                super::env_reap::run(
+                    cfg,
+                    provider.as_deref().unwrap_or_default(),
+                    apply,
+                    yes,
+                    json,
+                    unrecorded,
+                )
+            }
+        }
         Action::Adopt(args) => super::env_adopt::run(cfg, args),
+        Action::Disown { name } => super::env_disown::run(&name),
         Action::SyncRetry { json } => super::env_sync_retry::run(json),
         Action::PoolFill(args) => super::env_pool::run(cfg, args),
     }
 }
 
-/// Args for [`create_env`] (grouped so the dispatch arm stays flat). Also the
+pub(crate) fn run_with_state(cfg: &Config, action: Action, db: &Db) -> Result<()> {
+    match action {
+        Action::Show { target } => show_with_db(cfg, target.get(), db),
+        action => run(cfg, action),
+    }
+}
+
+/// Args for `create_env` (grouped so the dispatch arm stays flat). Also the
 /// payload the TUI "Add environment" wizard builds, so both paths share the write.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct CreateArgs {
@@ -360,6 +406,9 @@ pub(crate) struct CreateArgs {
     pub max_lifetime: Option<i64>,
     pub auto_provision: bool,
     pub ssh_host: Option<String>,
+    pub port: Option<u16>,
+    pub jump_host: Option<String>,
+    pub transport: Option<String>,
     pub sandbox: Option<String>,
     pub token: Option<String>,
     pub token_env: Option<String>,
@@ -370,18 +419,63 @@ pub(crate) struct CreateArgs {
 /// via the secret backend and recording only a SecretRef in config. Shared by the
 /// `env create` CLI and the TUI wizard.
 pub(crate) fn create_env(a: CreateArgs) -> Result<()> {
-    use thegn_core::config_write::{EnvSpec, upsert_env};
+    create_env_with(a, crate::secret::store, crate::secret::forget)
+}
+
+/// `create_env` with the secret backend's `store`/`forget` passed in.
+fn create_env_with(
+    a: CreateArgs,
+    store: impl FnOnce(&str, &str) -> Result<String>,
+    forget: impl FnOnce(&str),
+) -> Result<()> {
+    create_env_with_ops(a, store, forget, thegn_core::config_write::upsert_env)
+}
+
+fn create_env_with_ops(
+    mut a: CreateArgs,
+    store: impl FnOnce(&str, &str) -> Result<String>,
+    forget: impl FnOnce(&str),
+    upsert: impl FnOnce(&Path, &thegn_core::config_write::EnvSpec) -> Result<()>,
+) -> Result<()> {
+    use thegn_core::config_write::{EnvSpec, env_in_file};
+    // Match `env set`'s raw and normalized checks before any credential/config
+    // write. The raw check catches controls and oversized padded input.
+    thegn_core::identity::validate_path_identity_name(&a.name, "execution env name", false)
+        .map_err(anyhow::Error::new)?;
+    let raw_name = a.name.clone();
+    a.name = a.name.trim().to_string();
+    thegn_core::identity::validate_path_identity_name(&a.name, "execution env name", false)
+        .map_err(anyhow::Error::new)?;
+    if raw_name != a.name {
+        let cfg = Config::load_layered(&thegn_core::config::ProcessEnv, &[], None);
+        if cfg.env.contains_key(&a.name) {
+            anyhow::bail!(
+                "execution env name {:?} must match the existing name exactly",
+                raw_name
+            );
+        }
+    }
     let kind = a.provider.trim().to_lowercase();
     let placement = match kind.as_str() {
         "local" => "local",
         "ssh" => "ssh",
-        "fly" | "digitalocean" | "hetzner" | "vultr" | "daytona" | "sprites" | "machine0"
-        | "vercel" => "provider",
+        "fly" | "digitalocean" | "hetzner" | "daytona" | "sprites" | "machine0" | "vercel" => {
+            "provider"
+        }
         other => anyhow::bail!(
             "unknown --provider {other:?} \
              (local|ssh|fly|digitalocean|hetzner|daytona|sprites|machine0|vercel)"
         ),
     };
+
+    anyhow::ensure!(
+        placement == "ssh"
+            || (a.ssh_host.is_none()
+                && a.port.is_none()
+                && a.jump_host.is_none()
+                && a.transport.is_none()),
+        "--ssh-host, --port, --jump-host, and --transport apply only to --provider ssh"
+    );
 
     let egress = match a.egress.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         None => None,
@@ -394,20 +488,79 @@ pub(crate) fn create_env(a: CreateArgs) -> Result<()> {
         ),
     };
 
+    let path = Config::path();
     // Resolve the token source into a SecretRef (only for provider kinds).
+    // Give each create attempt its own secret account. Config may refer to
+    // `keyring:<env-name>` from other fields, and concurrent creates may
+    // publish references after any preflight check. A unique account makes
+    // rollback safe: only this attempt's credential is ever forgotten.
+    let mut stored_token_account = None;
     let api_key_env = if placement == "provider" {
         match (&a.token, &a.token_env, &a.token_file) {
-            (Some(t), _, _) => Some(
-                crate::secret::store(&a.name, t)
-                    .map_err(|e| anyhow::anyhow!("store token: {e}"))?,
-            ),
-            (_, Some(v), _) => Some(format!("env:{}", v.trim())),
-            (_, _, Some(p)) => Some(format!("file:{}", p.trim())),
+            (Some(t), _, _) => {
+                // Reject a known-invalid config before touching the secret
+                // backend. This preflight is not used to decide ownership.
+                if env_in_file(&path, &a.name)? {
+                    tracing::debug!(
+                        target: "thegn::env",
+                        env = %a.name,
+                        "updating an existing env token"
+                    );
+                }
+                let account = create_attempt_secret_account();
+                let secret_ref =
+                    store(&account, t).map_err(|e| anyhow::anyhow!("store token: {e}"))?;
+                stored_token_account = Some(account);
+                Some(secret_ref)
+            }
+            (_, Some(v), _) => Some(format!(
+                "env:{}",
+                nonempty_ref(v, "--token-env", "a variable")?
+            )),
+            (_, _, Some(p)) => Some(format!(
+                "file:{}",
+                nonempty_ref(p, "--token-file", "a file")?
+            )),
             _ => None, // fall back to the provider's default env var at launch
         }
     } else {
         None
     };
+
+    let (ssh_host, ssh_port) = if kind == "ssh" {
+        let parsed = a
+            .ssh_host
+            .as_deref()
+            .map(|target| {
+                thegn_core::host_config::parse_host_target(target, None)
+                    .and_then(|(_, config)| {
+                        if config.reach != thegn_core::host_config::HostReach::Ssh {
+                            return Err("--ssh-host must be an SSH target".to_string());
+                        }
+                        Ok(config.ssh)
+                    })
+                    .map_err(anyhow::Error::msg)
+            })
+            .transpose()?;
+        (
+            parsed.as_ref().map(|ssh| ssh.host.clone()),
+            a.port.or_else(|| {
+                a.ssh_host
+                    .as_deref()
+                    .filter(|target| thegn_core::host_config::ssh_target_has_explicit_port(target))
+                    .and_then(|_| parsed.as_ref().map(|ssh| ssh.port))
+            }),
+        )
+    } else {
+        (None, None)
+    };
+    let ssh_transport = a
+        .transport
+        .as_deref()
+        .map(thegn_core::config::RemoteTransport::from_str_validated)
+        .transpose()
+        .map_err(|e| anyhow::anyhow!("--transport: {e}"))?
+        .map(|transport| transport.as_str().to_string());
 
     let spec = EnvSpec {
         name: a.name.clone(),
@@ -424,14 +577,43 @@ pub(crate) fn create_env(a: CreateArgs) -> Result<()> {
         max_lifetime_secs: a.max_lifetime,
         auto_provision: a.auto_provision.then_some(true),
         egress,
-        ssh_host: a.ssh_host,
+        ssh_host,
+        ssh_port,
+        ssh_jump_host: a.jump_host,
+        ssh_transport,
         sandbox_backend: a.sandbox,
     };
-    let path = Config::path();
-    upsert_env(&path, &spec)?;
+    if let Err(error) = upsert(&path, &spec) {
+        // A failed rewrite can leave config pointing elsewhere, so forget the
+        // credential written by this attempt regardless of the old config.
+        if let Some(account) = stored_token_account {
+            forget(&account);
+        }
+        return Err(error);
+    }
     outln!("created env '{}' ({kind}) in {}", a.name, path.display());
     outln!("  bind it: thegn env set {} [--worktree <path>]", a.name);
     Ok(())
+}
+
+/// Unique logical secret account for one `env create --token` attempt.
+fn create_attempt_secret_account() -> String {
+    static NEXT_ATTEMPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos());
+    let sequence = NEXT_ATTEMPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("thegn-env-create-{}-{nonce}-{sequence}", std::process::id())
+}
+
+/// A trimmed `--token-env` / `--token-file` value; an empty one would record
+/// a SecretRef that never resolves.
+fn nonempty_ref<'a>(value: &'a str, flag: &str, what: &str) -> Result<&'a str> {
+    let value = value.trim();
+    if value.is_empty() {
+        anyhow::bail!("{flag} must name {what}");
+    }
+    Ok(value)
 }
 
 fn remove(cfg: &Config, name: &str) -> Result<()> {
@@ -611,6 +793,7 @@ fn deprovision(
         .context("route-to-host credential revocation failed; sandbox left intact")?;
     crate::agent::block_on_provider(|| async { provider.destroy(&id).await })
         .map_err(|e| anyhow::anyhow!("destroy {id} failed: {e}"))?;
+    crate::machine0_bridge::clear(&id);
     outln!("destroyed sandbox: {id}");
     Ok(())
 }
@@ -719,6 +902,7 @@ fn destroy_all(
         }
         match destroy(id) {
             Ok(()) => {
+                crate::machine0_bridge::clear(id);
                 outcome.destroyed += 1;
                 out(&format!("destroyed sandbox: {id}"));
             }
@@ -750,11 +934,46 @@ fn test(cfg: &Config, name: &str) -> Result<()> {
                 name
             ))
         })?;
-    let n = crate::agent::block_on_provider(|| async { provider.list().await })
-        .map_err(|e| anyhow::anyhow!("provider check failed: {e}"))?
-        .len();
+    let inventory = crate::agent::block_on_provider(|| async { provider.list().await })
+        .map(|sandboxes| sandboxes.len())
+        .map_err(|error| anyhow::anyhow!("provider check failed: {error}"));
+    if let thegn_svc::provider::Provider::Machine0(machine0) = &provider {
+        let listed = crate::agent::block_on_provider(|| async { machine0.list_tools().await })
+            .map_err(|error| anyhow::anyhow!("machine0 tools/list failed: {error}"));
+        return finish_machine0_env_test(name, inventory, listed);
+    }
+
+    let n = inventory?;
     outln!("✓ env '{name}' reachable — {n} managed sandbox(es) visible");
     Ok(())
+}
+
+fn finish_machine0_env_test(
+    name: &str,
+    inventory: Result<usize>,
+    listed: Result<Vec<String>>,
+) -> Result<()> {
+    if let Ok(n) = &inventory {
+        outln!("✓ env '{name}' reachable — {n} managed sandbox(es) visible");
+    }
+
+    let listed = match listed {
+        Ok(listed) => listed,
+        Err(list_error) => match inventory {
+            Err(inventory_error) => return Err(inventory_error),
+            Ok(_) => return Err(list_error),
+        },
+    };
+    let missing = thegn_svc::machine0::tool_drift(&listed);
+    for tool in &missing {
+        msg::error(&format!(
+            "error: machine0 MCP tool '{tool}' not found in tools/list"
+        ));
+    }
+    if !missing.is_empty() {
+        anyhow::bail!("machine0 MCP tool drift detected: {}", missing.join(", "));
+    }
+    inventory.map(|_| ())
 }
 
 /// Build the generic API provider ([`thegn_svc::provider::Provider`]) for a
@@ -804,6 +1023,7 @@ fn api_provider(cfg: &Config, worktree: Option<String>) -> Result<thegn_svc::pro
             })?;
             Ok(Provider::Sprites(crate::provider_factory::sprites_policy(
                 SpritesProvider::new(&pc.api_base, &token, &pc.id)
+                    .with_api_version(pc.api_version.unwrap_or(1))
                     .with_custody_accounts(crate::provider_factory::managed_custody_accounts(pc)),
                 pc,
                 key_env,
@@ -1023,6 +1243,15 @@ fn snapshots(cfg: &Config, worktree: Option<String>) -> Result<()> {
 /// Restore the env's sandbox to a checkpoint.
 fn restore(cfg: &Config, worktree: Option<String>, cp: &str) -> Result<()> {
     let env = resolve_for(cfg, worktree.clone())?;
+    if cfg
+        .env
+        .get(&env.name)
+        .is_some_and(|configured| configured.provider.host_cache)
+    {
+        anyhow::bail!(
+            "refusing checkpoint restore while host_cache is enabled: this checkpoint has no authenticated Nix store trust-scope identity"
+        );
+    }
     let wt = super::resolve_worktree(worktree.clone())
         .to_string_lossy()
         .into_owned();
@@ -1150,7 +1379,7 @@ fn lifecycle(cfg: &Config, worktree: Option<String>, action: Lifecycle) -> Resul
         }
         Lifecycle::Down(opts) => {
             outln!("tearing down env {} ({})…", env.name, env.placement.label());
-            sshfs(&env, false)?;
+            unmount_after_stop_refusal(&env, opts.mode, |env| sshfs(env, false))?;
             if let thegn_core::placement::Placement::Provider(p) = &env.placement {
                 let wt = super::resolve_worktree(worktree)
                     .to_string_lossy()
@@ -1158,13 +1387,6 @@ fn lifecycle(cfg: &Config, worktree: Option<String>, action: Lifecycle) -> Resul
                 return down_provider(cfg, &env, &p.id, &wt, opts);
             }
             if let thegn_core::placement::Placement::Ssh(_) = &env.placement {
-                if opts.mode == DownMode::Stop {
-                    anyhow::bail!(
-                        "env down --stop cannot park SSH worktrees; {} is {}",
-                        env.name,
-                        env.placement.label()
-                    );
-                }
                 let wt = super::resolve_worktree(worktree)
                     .to_string_lossy()
                     .into_owned();
@@ -1178,13 +1400,6 @@ fn lifecycle(cfg: &Config, worktree: Option<String>, action: Lifecycle) -> Resul
                     return down_ssh(cfg, &env, &wt, &remote_ssh, &path);
                 }
             }
-            if opts.mode == DownMode::Stop {
-                anyhow::bail!(
-                    "env down --stop parks provider sandboxes; {} is {}",
-                    env.name,
-                    env.placement.label()
-                );
-            }
             env.placement
                 .teardown()
                 .map_err(|e| anyhow::anyhow!("env down failed: {e}"))?;
@@ -1194,8 +1409,43 @@ fn lifecycle(cfg: &Config, worktree: Option<String>, action: Lifecycle) -> Resul
     Ok(())
 }
 
-/// Pull an SSH worktree's commits back, then remove its remote directory and
-/// clear the recorded location so the next `env up` can seed it again.
+/// Why `env down --stop` refuses `env`, if it does: only provider sandboxes
+/// can be parked.
+fn stop_refusal(env: &thegn_core::env::Environment) -> Option<String> {
+    use thegn_core::placement::Placement;
+    match &env.placement {
+        Placement::Provider(_) => None,
+        Placement::Ssh(_) => Some(format!(
+            "env down --stop cannot park SSH worktrees; {} is {}",
+            env.name,
+            env.placement.label()
+        )),
+        _ => Some(format!(
+            "env down --stop parks provider sandboxes; {} is {}",
+            env.name,
+            env.placement.label()
+        )),
+    }
+}
+
+/// Run `env down`'s refusals before `unmount` (THE-3295): a refused
+/// `--stop` must leave the sshfs projection mounted.
+fn unmount_after_stop_refusal(
+    env: &thegn_core::env::Environment,
+    mode: DownMode,
+    unmount: impl FnOnce(&thegn_core::env::Environment) -> Result<()>,
+) -> Result<()> {
+    if mode == DownMode::Stop
+        && let Some(refusal) = stop_refusal(env)
+    {
+        anyhow::bail!(refusal);
+    }
+    unmount(env)
+}
+
+/// Pull an SSH worktree's commits back, then remove its remote directory (only
+/// when thegn's seeder created it) and clear the recorded location so the next
+/// `env up` can seed it again.
 fn down_ssh(
     cfg: &Config,
     env: &thegn_core::env::Environment,
@@ -1224,28 +1474,40 @@ fn down_ssh(
             )
         }
     }
-    if let Err(error) =
-        crate::worktree_lifecycle::reap_ssh_worktree_sessions_with_program(ssh, path, "ssh")
-    {
-        msg::warn(&format!(
-            "could not reap remote SSH sessions for {path}: {error}"
-        ));
-    }
     let transport = crate::ssh_seed::SshSeed::new(ssh.clone());
-    let removed = transport.remove_worktree(path)?;
-    let db = Db::open().context("open the state DB to clear the removed SSH worktree location")?;
+    let db = Db::open().context("open the state DB to clear the SSH worktree location")?;
+    let recorded_location = db.location_for(wt)?;
+    let shared_legacy_location = match recorded_location.as_deref() {
+        Some(location) => db.worktree_location_used_by_other(wt, location)?,
+        None => false,
+    };
+    let removal = if shared_legacy_location || !transport.removal_eligible(path)? {
+        crate::ssh_seed::WorktreeRemoval::NotSeeded
+    } else {
+        if let Err(error) =
+            crate::worktree_lifecycle::reap_ssh_worktree_sessions_with_program(ssh, path, "ssh")
+        {
+            msg::warn(&format!(
+                "could not reap remote SSH sessions for {path}: {error}"
+            ));
+        }
+        transport.remove_worktree(path)?
+    };
     db.set_worktree_location(wt, "local")
-        .with_context(|| format!("clear the removed SSH worktree location for {wt}"))?;
+        .with_context(|| format!("clear the SSH worktree location for {wt}"))?;
     let recorded = db.location_for(wt)?;
     anyhow::ensure!(
         recorded.as_deref() == Some("local"),
-        "env down: removed {path}, but could not record {wt} as local"
+        "env down: could not record {wt} as local after processing {path}"
     );
-    outln!(
-        "env {} is down; remote worktree directory {}",
-        env.name,
-        if removed { "removed" } else { "already absent" }
-    );
+    let outcome = match removal {
+        crate::ssh_seed::WorktreeRemoval::Removed => "remote worktree directory removed",
+        crate::ssh_seed::WorktreeRemoval::Absent => "remote worktree directory already absent",
+        crate::ssh_seed::WorktreeRemoval::NotSeeded => {
+            "remote worktree directory kept (thegn did not seed it); location cleared"
+        }
+    };
+    outln!("env {} is down; {outcome}", env.name);
     Ok(())
 }
 
@@ -1286,7 +1548,7 @@ fn resume_parked_sandbox(cfg: &Config, env: &thegn_core::env::Environment, wt: &
 }
 
 /// `env down` for a provider env: build the real steps and run
-/// [`destroy_provider_sandbox`].
+/// `destroy_provider_sandbox`.
 fn down_provider(
     cfg: &Config,
     env: &thegn_core::env::Environment,
@@ -1309,13 +1571,6 @@ fn down_provider(
     if opts.mode == DownMode::Stop && !provider_has_stop(&kind) {
         anyhow::bail!(no_stop_message(&kind));
     }
-    if opts.mode == DownMode::Destroy
-        && let Err(error) = thegn_core::provision_journal::cancel(id)
-    {
-        msg::warn(&format!(
-            "could not mark deferred provider setup cancelled for {id}: {error}"
-        ));
-    }
     let provider_config = cfg
         .env
         .get(env_name)
@@ -1324,6 +1579,16 @@ fn down_provider(
         .clone();
     let provider = api_provider(cfg, Some(wt.to_string()))?;
     let provider = &provider;
+    // Cancel deferred setup only once nothing before the destroy path can bail:
+    // an early `?` above would skip `resume_cancelled` below and leave the
+    // journal cancelled for a sandbox that was never touched.
+    if opts.mode == DownMode::Destroy
+        && let Err(error) = thegn_core::provision_journal::cancel(id)
+    {
+        msg::warn(&format!(
+            "could not mark deferred provider setup cancelled for {id}: {error}"
+        ));
+    }
     let mut pull = || crate::provider_git::pull_back_counted(cfg, wt, env_name);
     let mut teardown = || {
         env.placement
@@ -1353,7 +1618,8 @@ fn down_provider(
     };
     let mut list = || crate::agent::block_on_provider(|| async { provider.inventory().await });
     let mut sleep = std::thread::sleep;
-    let mut forget = || forget_destroyed_sandbox(id, wt);
+    let is_vercel = provider_config.provider.trim() == "vercel";
+    let mut forget = || forget_destroyed_sandbox(id, wt, is_vercel);
     let result = destroy_provider_sandbox(
         env_name,
         id,
@@ -1366,6 +1632,7 @@ fn down_provider(
             destroy: &mut destroy,
             list: &mut list,
             sleep: &mut sleep,
+            deadline_after_destroy: &mut || Instant::now() + DOWN_VERIFY_TIMEOUT,
             forget: &mut forget,
         },
     );
@@ -1386,8 +1653,12 @@ fn reset_deferred_journal(id: &str, worktree: &str, env_name: &str) {
 
 /// Clear local state after a verified destroy. Failures warn: the sandbox is
 /// already gone.
-fn forget_destroyed_sandbox(id: &str, wt: &str) {
+fn forget_destroyed_sandbox(id: &str, wt: &str, is_vercel: bool) {
+    crate::machine0_bridge::clear(id);
     crate::provider_workdir::clear_provisioned(id);
+    if is_vercel {
+        crate::vercel_pull_marker::clear(id);
+    }
     if let Err(error) = thegn_core::provision_journal::clear(id) {
         tracing::debug!(target: "thegn::provider", %id, %error, "could not clear deferred provision journal");
     }
@@ -1421,7 +1692,7 @@ type ListStep<'a> = &'a mut dyn FnMut() -> Result<thegn_svc::provider::Inventory
 /// The side effects of a provider `env down`, injected so tests drive the
 /// ordering with fakes.
 struct DownSteps<'a> {
-    /// Pull the sandbox's commits back ([`crate::provider_git::pull_back_counted`]).
+    /// Pull the sandbox's commits back (`crate::provider_git::pull_back_counted`).
     pull: PullStep<'a>,
     /// The placement's configured `down_command` (no-op without one).
     teardown: DownStep<'a>,
@@ -1433,6 +1704,7 @@ struct DownSteps<'a> {
     destroy: DownStep<'a>,
     list: ListStep<'a>,
     sleep: &'a mut dyn FnMut(Duration),
+    deadline_after_destroy: &'a mut dyn FnMut() -> Instant,
     /// Clear the provisioned marker and provider location (after verify).
     forget: &'a mut dyn FnMut(),
 }
@@ -1547,14 +1819,14 @@ fn destroy_provider_sandbox(
     (steps.revoke)()?;
     (steps.destroy)()?;
     // A deadline of its own: never shared with any other wait.
-    let deadline = Instant::now() + DOWN_VERIFY_TIMEOUT;
+    let deadline = (steps.deadline_after_destroy)();
     wait_until_gone(steps.list, id, deadline, steps.sleep)?;
     (steps.forget)();
     outln!("env {env_name} is down (sandbox {id} destroyed and verified)");
     Ok(())
 }
 
-/// Poll `list` until it no longer reports `id`, sleeping [`DOWN_VERIFY_POLL`]
+/// Poll `list` until it no longer reports `id`, sleeping `DOWN_VERIFY_POLL`
 /// (capped at the time left) between asks. A `list` error before `deadline` is
 /// retried; at the deadline a still-listed id, or a failing list, is an error.
 fn wait_until_gone(
@@ -1858,7 +2130,7 @@ impl HeadlessProvision {
 /// steps to stderr. Without this the daemon's attach gate refuses forever —
 /// only the TUI loading screen ever provisions. A no-op for every other env and
 /// for an already-provisioned sandbox. Runs on a named worker thread, off the
-/// async runtime, bounded by [`HEADLESS_PROVISION_DEADLINE`]; past the deadline
+/// async runtime, bounded by `HEADLESS_PROVISION_DEADLINE`; past the deadline
 /// the worker is abandoned (it dies with the process) and the open fails.
 pub(crate) async fn provision_for_headless_open(
     cfg: &Config,
@@ -1991,7 +2263,7 @@ fn forward(cfg: &Config, worktree: Option<String>, spec: &str) -> Result<()> {
 }
 
 /// Fetch the commits made inside the worktree's provider sandbox back into its
-/// branch (fast-forward only; see [`crate::provider_git::pull_back`]).
+/// branch (fast-forward only; see `crate::provider_git::pull_back`).
 fn pull(cfg: &Config, worktree: Option<String>) -> Result<()> {
     let wt = super::resolve_worktree(worktree)
         .to_string_lossy()
@@ -2065,11 +2337,30 @@ pub(crate) fn resolve_for(
     let wt = super::resolve_worktree(worktree)
         .to_string_lossy()
         .into_owned();
-    let loc = GitLoc::for_worktree_op(Path::new(&wt), "env resolve").map_err(anyhow::Error::msg)?;
-    let repo_root = repo_root_for(&wt);
-    let read =
-        Db::open().and_then(|db| db.effective_env_checked(&wt, &repo_root.to_string_lossy()));
-    resolve_with_selection(cfg, &wt, &repo_root, &loc, read)
+    let db = Db::open_read_only_current()?;
+    resolve_for_with_db(cfg, &wt, db.as_ref())
+}
+
+/// Resolve `wt` using the caller's read-only state snapshot. Fleet report
+/// reads share one handle for its worktree rows, location and env selection.
+pub(crate) fn resolve_for_with_db(
+    cfg: &Config,
+    wt: &str,
+    db: Option<&Db>,
+) -> Result<thegn_core::env::Environment> {
+    let path = Path::new(wt);
+    let loc = match db {
+        Some(db) => {
+            GitLoc::for_worktree_op_in(db, path, "env resolve").map_err(anyhow::Error::msg)?
+        }
+        None => GitLoc::Local(path.to_path_buf()),
+    };
+    let repo_root = repo_root_for_with_db(wt, db);
+    let read = match db {
+        Some(db) => db.effective_env_checked(wt, &repo_root.to_string_lossy()),
+        None => Ok(None),
+    };
+    resolve_with_selection(cfg, wt, &repo_root, &loc, read)
 }
 
 /// Resolve `wt`'s environment from an already-performed selection read. A
@@ -2180,13 +2471,18 @@ fn placement_ssh_target(e: &thegn_core::config::EnvConfig, cfg: &Config) -> Stri
 }
 
 fn show(cfg: &Config, worktree: Option<String>) -> Result<()> {
+    let db = Db::open()?;
+    show_with_db(cfg, worktree, &db)
+}
+
+fn show_with_db(cfg: &Config, worktree: Option<String>, db: &Db) -> Result<()> {
     let wt = super::resolve_worktree(worktree)
         .to_string_lossy()
         .into_owned();
-    let loc = GitLoc::for_worktree_op(Path::new(&wt), "env show").map_err(anyhow::Error::msg)?;
-    let repo_root = repo_root_for(&wt);
-    let read =
-        Db::open().and_then(|db| db.effective_env_checked(&wt, &repo_root.to_string_lossy()));
+    let loc =
+        GitLoc::for_worktree_op_in(db, Path::new(&wt), "env show").map_err(anyhow::Error::msg)?;
+    let repo_root = repo_root_for_in(db, &wt);
+    let read = db.effective_env_checked(&wt, &repo_root.to_string_lossy());
     let env = resolve_with_selection(cfg, &wt, &repo_root, &loc, read)?;
     outln!("worktree: {wt}");
     outln!("env:      {}", env.name);
@@ -2205,15 +2501,15 @@ fn show(cfg: &Config, worktree: Option<String>) -> Result<()> {
         Some(class) => outln!("isolation: {class} — {}", class.escape_note()),
         None => outln!("isolation: resolved at spawn from backend_chain"),
     }
-    let location = match Db::open().and_then(|db| db.location_for(&wt)) {
+    let location = match db.location_for(&wt) {
         Ok(stored) => location_label(stored.as_deref()),
         Err(e) => format!("unreadable ({e:#})"),
     };
     // No network call: "provisioned" is this machine's local marker.
     let provisioned = match &env.placement {
-        thegn_core::placement::Placement::Provider(p) if !p.id.trim().is_empty() => {
-            Some(crate::provider_workdir::is_provisioned_locally(&p.id))
-        }
+        thegn_core::placement::Placement::Provider(p) if !p.id.trim().is_empty() => Some(
+            crate::provider_workdir::is_provisioned_locally_read_only(&p.id),
+        ),
         _ => None,
     };
     let labelled: Vec<(String, String)> = env
@@ -2344,6 +2640,26 @@ fn set(
     workspace: bool,
     yes: bool,
 ) -> Result<()> {
+    set_with_sinks(
+        cfg,
+        name,
+        worktree,
+        workspace,
+        yes,
+        crate::provider_git::pull_before_destroy,
+        msg::warn,
+    )
+}
+
+fn set_with_sinks(
+    cfg: &Config,
+    name: &str,
+    worktree: Option<String>,
+    workspace: bool,
+    yes: bool,
+    mut pull: impl FnMut(&Config, &str) -> Result<crate::provider_git::BeforeDestroy>,
+    mut notice: impl FnMut(&str),
+) -> Result<()> {
     if !name.is_empty() {
         thegn_core::identity::validate_path_identity_name(name, "execution env name", false)
             .map_err(anyhow::Error::new)?;
@@ -2401,6 +2717,10 @@ fn set(
         // The env the worktree resolved to before the switch, for the id of a
         // provider sandbox it may leave behind. Unresolvable is not fatal here.
         let old_env = resolve_for(cfg, Some(wt.clone()));
+        // The env it resolves to once `name` is written (THE-3295): a clear
+        // falls back to the workspace selection, which may be the same env.
+        let new_env = env_after_set(cfg, &db, &wt, name);
+        let switched = env_changed(&old_env, &new_env);
         let old = binding_before_switch(cfg, &wt);
         let stored_is_provider = is_provider_location(
             &wt,
@@ -2410,9 +2730,9 @@ fn set(
         );
         let mut left_work = false;
         if let Some(crate::provider_git::OfflineBinding::Bound { sandbox }) = old.as_ref()
-            && env_changed(&old_env, name)
+            && switched
         {
-            match crate::provider_git::pull_before_destroy(cfg, &wt) {
+            match pull(cfg, &wt) {
                 Ok(crate::provider_git::BeforeDestroy::Pulled {
                     report: Some(report),
                     sandbox_dirty,
@@ -2420,7 +2740,7 @@ fn set(
                     outln!("pulled {}: {}", report.branch, report.summary());
                     if let Some(dirty) = sandbox_dirty.filter(|dirty| *dirty > 0) {
                         left_work = true;
-                        msg::warn(&format!(
+                        notice(&format!(
                             "sandbox {sandbox}: {dirty} uncommitted or untracked path(s) stay in the sandbox"
                         ));
                     } else if sandbox_dirty.is_none() {
@@ -2429,7 +2749,7 @@ fn set(
                 }
                 Err(error) => {
                     left_work = true;
-                    msg::warn(&format!(
+                    notice(&format!(
                         "could not pull sandbox {sandbox} before switching ({error:#}); it is kept with any commits not pulled — switch back and run `thegn env pull`, or `thegn env down`"
                     ));
                 }
@@ -2442,19 +2762,17 @@ fn set(
         } else {
             outln!("worktree {wt} → env {name}");
         }
-        if env_changed(&old_env, name)
-            && let Some(sandbox) = set_notice(old.as_ref(), stored_is_provider)
-        {
+        if switched && let Some(sandbox) = set_notice(old.as_ref(), stored_is_provider) {
             let old_name = old_env
                 .as_ref()
                 .map(|old_env| old_env.name.as_str())
                 .unwrap_or(name);
             if left_work {
-                msg::warn(&format!(
+                notice(&format!(
                     "the previous provider sandbox {sandbox} is still running and may hold work that was not pulled; switch back (`thegn env set {old_name} --worktree {wt}`) and run `thegn env down --worktree {wt}`, which pulls first"
                 ));
             } else {
-                msg::warn(&format!(
+                notice(&format!(
                     "the previous provider sandbox {sandbox} is still running; destroy it with `thegn env deprovision --env {old_name} {sandbox}`"
                 ));
             }
@@ -2606,8 +2924,46 @@ fn set_notice(
     }
 }
 
-fn env_changed(old_env: &Result<thegn_core::env::Environment>, name: &str) -> bool {
-    old_env.as_ref().is_ok_and(|old_env| old_env.name != name)
+/// The selection that applies to a worktree once `env set` writes `name`: the
+/// name itself, or the workspace's selection when `name` is empty (a clear).
+fn selection_after_set(
+    name: &str,
+    workspace: impl FnOnce() -> anyhow::Result<Option<String>>,
+) -> anyhow::Result<Option<String>> {
+    if name.is_empty() {
+        workspace()
+    } else {
+        Ok(Some(name.to_string()))
+    }
+}
+
+/// Resolve the env `wt` will have after `env set` writes `name`, before the
+/// write happens.
+fn env_after_set(
+    cfg: &Config,
+    db: &Db,
+    wt: &str,
+    name: &str,
+) -> Result<thegn_core::env::Environment> {
+    let loc = GitLoc::for_worktree_op(Path::new(wt), "env set").map_err(anyhow::Error::msg)?;
+    let repo_root = repo_root_for(wt);
+    let read = selection_after_set(name, || db.workspace_env(&repo_root.to_string_lossy()));
+    resolve_with_selection(cfg, wt, &repo_root, &loc, read)
+}
+
+/// Whether `env set` moves the worktree to a different env. Both sides are
+/// resolved envs, never the raw argument: `env clear` passes "" and can still
+/// resolve to the same env through the workspace selection. An unresolvable
+/// new env counts as a switch, so a bound sandbox is still pulled and reported.
+fn env_changed(
+    old_env: &Result<thegn_core::env::Environment>,
+    new_env: &Result<thegn_core::env::Environment>,
+) -> bool {
+    match (old_env, new_env) {
+        (Ok(old_env), Ok(new_env)) => old_env.name != new_env.name,
+        (Ok(_), Err(_)) => true,
+        (Err(_), _) => false,
+    }
 }
 
 /// What `env set` does with a worktree's stored location after the switch.
@@ -2700,9 +3056,29 @@ fn warn_provider_rows_in_workspace(db: &Db, repo_root: &str) {
 }
 
 fn repo_root_for(wt: &str) -> PathBuf {
-    Db::open()
+    Db::open_read_only_current()
         .ok()
+        .flatten()
+        .as_ref()
         .and_then(|db| db.repo_root_for(wt).ok().flatten())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| repo::main_worktree(Path::new(wt)))
+        .unwrap_or_else(|| PathBuf::from(wt))
+}
+
+fn repo_root_for_in(db: &Db, wt: &str) -> PathBuf {
+    db.repo_root_for(wt)
+        .ok()
+        .flatten()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| repo::main_worktree(Path::new(wt)))
+        .unwrap_or_else(|| PathBuf::from(wt))
+}
+
+fn repo_root_for_with_db(wt: &str, db: Option<&Db>) -> PathBuf {
+    db.and_then(|db| db.repo_root_for(wt).ok().flatten())
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .or_else(|| repo::main_worktree(Path::new(wt)))
@@ -2891,6 +3267,124 @@ mod egress_tests {
 }
 
 #[cfg(test)]
+mod ssh_create_tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(clap::Parser)]
+    struct Cli {
+        #[command(subcommand)]
+        action: Action,
+    }
+
+    #[test]
+    fn create_ssh_splits_embedded_port_and_writes_connection_options() {
+        let cli = Cli::try_parse_from([
+            "t",
+            "create",
+            "builder",
+            "--provider",
+            "ssh",
+            "--ssh-host",
+            "user@builder.invalid:60022",
+            "--jump-host",
+            "user@mac",
+            "--transport",
+            "ssh",
+        ])
+        .unwrap();
+        let Action::Create {
+            name,
+            provider,
+            ssh_host,
+            port,
+            jump_host,
+            transport,
+            ..
+        } = cli.action
+        else {
+            panic!("expected env create");
+        };
+        let _state = crate::testenv::IsolatedState::new();
+        create_env(CreateArgs {
+            name,
+            provider,
+            ssh_host,
+            port,
+            jump_host,
+            transport,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let text = std::fs::read_to_string(Config::path()).unwrap();
+        let config: Config = toml::from_str(&text).unwrap();
+        let ssh = &config.env["builder"].ssh;
+        assert_eq!(ssh.host, "user@builder.invalid", "{text}");
+        assert_eq!(ssh.port, 60022, "{text}");
+        assert_eq!(ssh.jump_host, "user@mac", "{text}");
+        assert_eq!(ssh.transport, thegn_core::config::RemoteTransport::Ssh);
+    }
+
+    #[test]
+    fn create_ssh_explicit_default_port_replaces_saved_port_and_override_wins() {
+        let _state = crate::testenv::IsolatedState::new();
+        std::fs::create_dir_all(Config::path().parent().unwrap()).unwrap();
+        std::fs::write(
+            Config::path(),
+            r#"[env.builder]
+placement = "ssh"
+[env.builder.ssh]
+host = "user@builder.invalid"
+port = 60022
+"#,
+        )
+        .unwrap();
+        create_env(CreateArgs {
+            name: "builder".into(),
+            provider: "ssh".into(),
+            ssh_host: Some("user@builder.invalid:22".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let config: Config =
+            toml::from_str(&std::fs::read_to_string(Config::path()).unwrap()).unwrap();
+        assert_eq!(config.env["builder"].ssh.port, 22);
+
+        create_env(CreateArgs {
+            name: "builder".into(),
+            provider: "ssh".into(),
+            ssh_host: Some("user@builder.invalid:60022".into()),
+            port: Some(2222),
+            ..Default::default()
+        })
+        .unwrap();
+        let config: Config =
+            toml::from_str(&std::fs::read_to_string(Config::path()).unwrap()).unwrap();
+        assert_eq!(config.env["builder"].ssh.port, 2222);
+    }
+
+    #[test]
+    fn rejected_provider_ssh_options_do_not_replace_existing_credential() {
+        let _state = crate::testenv::IsolatedState::new();
+        // The store falls back to an owner-only file where no keyring runs.
+        let stored = crate::secret::store("rejected-provider-options", "old-token").unwrap();
+        let result = create_env(CreateArgs {
+            name: "rejected-provider-options".into(),
+            provider: "fly".into(),
+            port: Some(60022),
+            token: Some("new-token".into()),
+            ..Default::default()
+        });
+        assert!(result.is_err());
+        assert_eq!(
+            crate::secret::resolve(&stored).as_deref(),
+            Some("old-token")
+        );
+    }
+}
+
+#[cfg(test)]
 mod vercel_surface_tests {
     use super::*;
 
@@ -2948,6 +3442,7 @@ mod vercel_surface_tests {
     #[test]
     fn vercel_token_error_names_the_ref_never_a_value() {
         let pc = thegn_core::config::EnvProviderConfig {
+            api_version: None,
             provider: "vercel".into(),
             api_key_env: "env:MY_VERCEL_REF".into(),
             ..Default::default()
@@ -3028,6 +3523,28 @@ mod selection_tests {
             .expect("selected env resolves");
         assert_eq!(actual.name, "box");
         assert!(!actual.unresolved_selection);
+    }
+
+    #[test]
+    fn readonly_resolver_uses_registered_ssh_location_and_selection() {
+        use thegn_core::channel::Channel;
+        use thegn_core::placement::Placement;
+
+        let dir = tempfile::tempdir().expect("temporary worktree");
+        let wt = dir.path().to_string_lossy().into_owned();
+        let db = Db::open_memory().expect("memory state DB");
+        let location = GitLoc::remote_db_string("build-host-1", 22, false, "/srv/worktree");
+        db.put_worktree("repo/env", &wt, &wt, "feature", Some(&location), None)
+            .expect("register SSH worktree");
+        db.set_worktree_env(&wt, "box").expect("select SSH env");
+        let mut cfg: Config = toml::from_str(
+            "[env.box]\nplacement = \"ssh\"\nhost = \"builder\"\n\n[host.builder]\nreach = \"ssh\"\n\n[host.builder.ssh]\nhost = \"build-host-1\"\ntransport = \"ssh\"\n",
+        )
+        .expect("config parses");
+        cfg.clamp_to_channel(Channel::Stable);
+
+        let actual = resolve_for_with_db(&cfg, &wt, Some(&db)).expect("resolve SSH environment");
+        assert!(matches!(actual.placement, Placement::Ssh(ref ssh) if ssh.host == "build-host-1"));
     }
 
     #[test]
@@ -3336,9 +3853,9 @@ mod up_tests {
 mod down_tests {
     use super::{
         DownInventoryDecision, DownMode, DownOpts, DownSteps, LocationAction,
-        destroy_provider_sandbox, down_inventory_decision, is_provider_location, kept_ref,
-        location_action, no_stop_message, provider_has_stop, pull_failed_refusal, resume_on_up,
-        wait_until_gone,
+        destroy_provider_sandbox, down_inventory_decision, forget_destroyed_sandbox,
+        is_provider_location, kept_ref, location_action, no_stop_message, provider_has_stop,
+        pull_failed_refusal, resume_on_up, wait_until_gone,
     };
     use crate::provider_git::{PullOutcome, PullReport};
     use std::cell::RefCell;
@@ -3429,6 +3946,7 @@ mod down_tests {
                 destroy: &mut destroy,
                 list: &mut list,
                 sleep: &mut sleep,
+                deadline_after_destroy: &mut || Instant::now(),
                 forget: &mut forget,
             },
         );
@@ -3806,6 +4324,84 @@ mod down_tests {
     }
 
     #[test]
+    fn down_decision_clears_marker_after_confirmed_destroy_and_keeps_it_on_failure() {
+        let _state = crate::testenv::IsolatedState::new();
+        crate::vercel_pull_marker::mark("tg-down");
+        assert!(crate::vercel_pull_marker::is_marked("tg-down"));
+        let pull_report = report(PullOutcome::UpToDate);
+        let dirty = Some(0);
+        let mut pull = || Ok((pull_report.clone(), dirty));
+        let mut teardown = || Ok(());
+        let mut suspend = || Ok(());
+        let mut revoke = || Ok(());
+        let listed = RefCell::new(true);
+        let mut list = || {
+            if *listed.borrow() {
+                Ok(inventory(&["tg-down"]))
+            } else {
+                Ok(inventory(&[]))
+            }
+        };
+        let mut sleep = |_: Duration| {};
+        let mut forget = || forget_destroyed_sandbox("tg-down", "/wt/down", true);
+        let result = destroy_provider_sandbox(
+            "vx",
+            "tg-down",
+            destroy(),
+            DownSteps {
+                pull: &mut pull,
+                teardown: &mut teardown,
+                suspend: &mut suspend,
+                revoke: &mut revoke,
+                destroy: &mut || {
+                    *listed.borrow_mut() = false;
+                    Ok(())
+                },
+                list: &mut list,
+                sleep: &mut sleep,
+                deadline_after_destroy: &mut || Instant::now() + Duration::from_secs(1),
+                forget: &mut forget,
+            },
+        );
+        assert!(result.is_ok(), "{result:?}");
+        assert!(!crate::vercel_pull_marker::is_marked("tg-down"));
+
+        crate::vercel_pull_marker::mark("tg-failed");
+        assert!(crate::vercel_pull_marker::is_marked("tg-failed"));
+        let pull_report = report(PullOutcome::UpToDate);
+        let dirty = Some(0);
+        let mut pull = || Ok((pull_report.clone(), dirty));
+        let mut teardown = || Ok(());
+        let mut suspend = || Ok(());
+        let mut revoke = || Ok(());
+        let mut destroy = || -> anyhow::Result<()> { Ok(()) };
+        let mut list = || Ok(inventory(&["tg-failed"]));
+        let mut sleep = |_: Duration| {};
+        let mut forget = || forget_destroyed_sandbox("tg-failed", "/wt/failed", true);
+        let result = destroy_provider_sandbox(
+            "vx",
+            "tg-failed",
+            DownOpts {
+                mode: DownMode::Destroy,
+                force: false,
+            },
+            DownSteps {
+                pull: &mut pull,
+                teardown: &mut teardown,
+                suspend: &mut suspend,
+                revoke: &mut revoke,
+                destroy: &mut destroy,
+                list: &mut list,
+                sleep: &mut sleep,
+                deadline_after_destroy: &mut Instant::now,
+                forget: &mut forget,
+            },
+        );
+        assert!(result.is_err());
+        assert!(crate::vercel_pull_marker::is_marked("tg-failed"));
+    }
+
+    #[test]
     fn already_gone_skips_pull_and_revokes_then_forgets() {
         let calls = RefCell::new(Vec::new());
         let mut pull = || -> anyhow::Result<crate::provider_git::CountedPull> {
@@ -3846,6 +4442,7 @@ mod down_tests {
                 destroy: &mut destroy_call,
                 list: &mut list,
                 sleep: &mut sleep,
+                deadline_after_destroy: &mut || Instant::now(),
                 forget: &mut forget,
             },
         )
@@ -3889,7 +4486,7 @@ mod down_tests {
 
 #[cfg(test)]
 mod env_safety_tests {
-    use super::{env_changed, owner_of, rm_refusal, set, set_notice};
+    use super::{env_changed, finish_machine0_env_test, owner_of, rm_refusal, set, set_notice};
     use crate::provider_git::OfflineBinding;
 
     #[test]
@@ -3916,6 +4513,21 @@ mod env_safety_tests {
             ),
         ];
         assert_eq!(owner_of("sbx-2", &unknown), Err("/unknown".into()));
+    }
+
+    #[test]
+    fn machine0_vm_list_failure_reports_missing_tool_from_tools_list() {
+        let error = finish_machine0_env_test(
+            "machine0",
+            Err(anyhow::anyhow!(
+                "provider check failed: vm_list business error"
+            )),
+            Ok(Vec::new()),
+        )
+        .expect_err("missing vm_list must make env test fail");
+
+        assert!(error.to_string().contains("vm_list"));
+        assert!(error.to_string().contains("tool drift detected"));
     }
 
     #[test]
@@ -3968,16 +4580,17 @@ mod env_safety_tests {
 
     #[test]
     fn set_notice_skips_an_unchanged_environment() {
-        let old_env: anyhow::Result<thegn_core::env::Environment> =
+        let env = |name: &str| -> anyhow::Result<thegn_core::env::Environment> {
             Ok(thegn_core::env::Environment {
-                name: "sprites".into(),
+                name: name.into(),
                 placement: thegn_core::placement::Placement::Local,
                 sandbox: Default::default(),
                 data: thegn_core::config::DataMode::InEnv,
                 unresolved_selection: false,
-            });
-        assert!(!env_changed(&old_env, "sprites"));
-        assert!(env_changed(&old_env, "daytona"));
+            })
+        };
+        assert!(!env_changed(&env("sprites"), &env("sprites")));
+        assert!(env_changed(&env("sprites"), &env("daytona")));
     }
 }
 
@@ -4072,9 +4685,8 @@ mod ssh_down_tests {
         String::from_utf8_lossy(&output.stdout).trim().to_string()
     }
 
-    fn prepare(root: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
+    fn prepare(root: &Path, remote: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
         let local = root.join("local");
-        let remote = root.join("remote");
         std::fs::create_dir_all(&local).unwrap();
         git(&local, &["init", "-q", "-b", "main"]);
         git(&local, &["config", "user.name", "SSH Down Test"]);
@@ -4096,6 +4708,7 @@ mod ssh_down_tests {
             ],
         );
         git(&local, &["checkout", "-q", "-b", "lane"]);
+        std::fs::create_dir_all(remote.parent().unwrap()).unwrap();
         git(
             &local,
             &[
@@ -4106,9 +4719,9 @@ mod ssh_down_tests {
             ],
         );
         // The clone already checked out `lane` (the source repo's HEAD), tracking origin/lane.
-        git(&remote, &["config", "user.name", "SSH Down Test"]);
+        git(remote, &["config", "user.name", "SSH Down Test"]);
         git(
-            &remote,
+            remote,
             &["config", "user.email", "ssh-down@example.invalid"],
         );
         let target = SshTarget::plain("127.0.0.1".into(), 22, false);
@@ -4124,7 +4737,7 @@ mod ssh_down_tests {
                 None,
             )
             .unwrap();
-        (local, remote)
+        (local, remote.to_path_buf())
     }
 
     fn fake_ssh(root: &Path) -> String {
@@ -4135,7 +4748,7 @@ mod ssh_down_tests {
         std::fs::write(
             &ssh,
             format!(
-                "#!/bin/sh\nfor arg do previous=$remote; remote=$arg; done\nprintf '%s\\n' \"$previous\" >> {}\nexec /bin/sh -c \"$remote\"\n",
+                "#!/bin/sh\nfor arg do previous=$remote; remote=$arg; done\nprintf '%s\\n%s\\n' \"$previous\" \"$remote\" >> {}\nexec /bin/sh -c \"$remote\"\n",
                 thegn_core::util::sh_quote(&root.join("ssh.log").to_string_lossy())
             ),
         )
@@ -4173,7 +4786,8 @@ mod ssh_down_tests {
         let root = tempfile::tempdir().unwrap();
         let path = fake_ssh(root.path());
         let _state = crate::testenv::IsolatedState::with_env(&[("PATH", &path)]);
-        let (local, remote) = prepare(root.path());
+        let remote = _state.root().join("thegn-worktrees/app/feat-0123abcd");
+        let (local, remote) = prepare(root.path(), &remote);
         std::fs::write(remote.join("remote"), "remote commit\n").unwrap();
         git(&remote, &["add", "remote"]);
         git(&remote, &["commit", "-q", "-m", "remote commit"]);
@@ -4204,7 +4818,8 @@ mod ssh_down_tests {
         );
 
         let diverged = root.path().join("diverged");
-        let (local, remote) = prepare(&diverged);
+        let remote = _state.root().join("thegn-worktrees/app/feat-0123abcd");
+        let (local, remote) = prepare(&diverged, &remote);
         std::fs::write(local.join("local"), "local commit\n").unwrap();
         git(&local, &["add", "local"]);
         git(&local, &["commit", "-q", "-m", "local commit"]);
@@ -4223,6 +4838,81 @@ mod ssh_down_tests {
         assert!(format!("{error:#}").contains("remote worktree kept at"));
         assert_eq!(git(&local, &["rev-parse", "HEAD"]), local_head);
         assert!(remote.exists());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn env_down_clears_foreign_location_without_reaping_or_removing_checkout() {
+        let root = tempfile::tempdir().unwrap();
+        let path = fake_ssh(root.path());
+        let state = crate::testenv::IsolatedState::with_env(&[("PATH", &path)]);
+        let remote = state.root().join("srv/repo");
+        let (local, remote) = prepare(root.path(), &remote);
+
+        down_ssh(
+            &Config::default(),
+            &environment(),
+            local.to_str().unwrap(),
+            &SshTarget::plain("127.0.0.1".into(), 22, false),
+            remote.to_str().unwrap(),
+        )
+        .unwrap();
+
+        assert!(remote.exists());
+        assert_eq!(
+            Db::open()
+                .unwrap()
+                .location_for(local.to_str().unwrap())
+                .unwrap()
+                .as_deref(),
+            Some("local")
+        );
+        let ssh_log = std::fs::read_to_string(root.path().join("ssh.log")).unwrap();
+        assert!(!ssh_log.contains("ps -ww -axo pid="), "{ssh_log}");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn env_down_keeps_shared_legacy_checkout_for_the_other_row() {
+        let root = tempfile::tempdir().unwrap();
+        let path = fake_ssh(root.path());
+        let state = crate::testenv::IsolatedState::with_env(&[("PATH", &path)]);
+        let remote = state.root().join("thegn-worktrees/app/legacy");
+        let (local, remote) = prepare(root.path(), &remote);
+        let target = SshTarget::plain("127.0.0.1".into(), 22, false);
+        let shared_location = GitLoc::remote_db_string_for(&target, remote.to_str().unwrap());
+        Db::open()
+            .unwrap()
+            .put_worktree(
+                "test",
+                "/other/local",
+                "/other/local",
+                "legacy",
+                Some(&shared_location),
+                None,
+            )
+            .unwrap();
+
+        down_ssh(
+            &Config::default(),
+            &environment(),
+            local.to_str().unwrap(),
+            &target,
+            remote.to_str().unwrap(),
+        )
+        .unwrap();
+
+        assert!(remote.exists());
+        assert_eq!(
+            Db::open()
+                .unwrap()
+                .location_for(local.to_str().unwrap())
+                .unwrap()
+                .as_deref(),
+            Some("local")
+        );
+        let ssh_log = std::fs::read_to_string(root.path().join("ssh.log")).unwrap();
+        assert!(!ssh_log.contains("ps -ww -axo pid="), "{ssh_log}");
     }
 }
 
@@ -4258,6 +4948,19 @@ mod b162_cli_tests {
     #[test]
     fn env_adopt_requires_env() {
         assert!(parse(&["thegn", "env", "adopt", "foo", "--yes"]).is_err());
+    }
+
+    #[test]
+    fn env_disown_parses_a_sprite_name() {
+        let Ok(cli) = parse(&["thegn", "env", "disown", "foo"]) else {
+            panic!("env disown must parse");
+        };
+        assert!(matches!(
+            cli.command,
+            Some(crate::Command::Env {
+                action: super::Action::Disown { name }
+            }) if name == "foo"
+        ));
     }
 
     #[test]
@@ -4358,5 +5061,676 @@ mod b162_cli_tests {
                 _ => panic!("expected land"),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod hunt_host_26_tests {
+    //! THE-3295 regressions from the HUNT-host-26 bug hunt.
+    use super::*;
+    use std::cell::{Cell, RefCell};
+    use thegn_core::config::{EnvConfig, PlacementMode};
+    use thegn_core::placement::{Placement, ProviderPlacement, SshPlacement, TransportKind};
+    use thegn_core::store::WorkspaceStore;
+
+    fn env_with(name: &str, placement: Placement) -> thegn_core::env::Environment {
+        thegn_core::env::Environment {
+            name: name.into(),
+            placement,
+            sandbox: Default::default(),
+            data: thegn_core::config::DataMode::InEnv,
+            unresolved_selection: false,
+        }
+    }
+
+    fn ssh_env() -> thegn_core::env::Environment {
+        env_with(
+            "box",
+            Placement::Ssh(SshPlacement::plain(
+                "build-host-1".into(),
+                22,
+                false,
+                TransportKind::Ssh,
+            )),
+        )
+    }
+
+    fn provider_env() -> thegn_core::env::Environment {
+        env_with(
+            "cloud",
+            Placement::Provider(ProviderPlacement {
+                provider: "fake".into(),
+                id: "fake-sandbox".into(),
+                interactive_prefix: Vec::new(),
+                control_prefix: Vec::new(),
+                up_command: Vec::new(),
+                down_command: Vec::new(),
+            }),
+        )
+    }
+
+    /// Resolve the env before and after an `env set <name>` for a worktree
+    /// whose own selection is `worktree_sel` and whose workspace selects
+    /// `workspace_sel`, and report whether `set` treats it as a switch.
+    fn switches(name: &str, worktree_sel: Option<&str>, workspace_sel: Option<&str>) -> bool {
+        let dir = tempfile::tempdir().expect("temporary worktree");
+        let wt = dir.path().to_string_lossy().into_owned();
+        let loc = GitLoc::Local(dir.path().to_path_buf());
+        let mut cfg = Config::default();
+        cfg.env.insert(
+            "cloud".into(),
+            EnvConfig {
+                placement: PlacementMode::Local,
+                ..Default::default()
+            },
+        );
+        let before = worktree_sel.or(workspace_sel).map(str::to_string);
+        let old_env = resolve_with_selection(&cfg, &wt, dir.path(), &loc, Ok(before));
+        let after = selection_after_set(name, || Ok(workspace_sel.map(str::to_string)));
+        let new_env = resolve_with_selection(&cfg, &wt, dir.path(), &loc, after);
+        env_changed(&old_env, &new_env)
+    }
+
+    #[test]
+    fn env_clear_to_the_same_workspace_env_is_not_a_switch() {
+        let _state = crate::testenv::IsolatedState::new();
+        // Worktree and workspace both select `cloud`: after the clear the
+        // worktree still resolves to `cloud`, so no pull and no teardown hint.
+        assert!(!switches("", Some("cloud"), Some("cloud")));
+        // Re-selecting the env it already has is not a switch either.
+        assert!(!switches("cloud", Some("cloud"), None));
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "synchronous Git fixture in a test"
+    )]
+    fn production_clear_uses_workspace_selection_and_skips_sandbox_side_effects() {
+        let _state = crate::testenv::IsolatedState::new();
+        let root = tempfile::tempdir().expect("temporary repository");
+        let root_s = root.path().to_string_lossy().into_owned();
+        let output = thegn_core::util::git_cmd(root.path())
+            .args(["init", "-q", "-b", "main"])
+            .output()
+            .expect("initialize repository");
+        assert!(output.status.success(), "git init failed");
+
+        let db = Db::open().expect("isolated db");
+        db.put_worktree(
+            "repo/env",
+            &root_s,
+            &root_s,
+            "main",
+            Some(&GitLoc::provider_db_string(
+                &["sprite".into(), "exec".into()],
+                "/workspace",
+            )),
+            None,
+        )
+        .expect("register worktree");
+        db.put_workspace(&root_s, "repo", "repo")
+            .expect("register workspace");
+        db.set_worktree_env(&root_s, "sprites")
+            .expect("pin worktree env");
+        db.set_workspace_env(&root_s, "sprites")
+            .expect("select workspace env");
+
+        let mut cfg = Config::default();
+        cfg.env.insert(
+            "sprites".into(),
+            EnvConfig {
+                placement: PlacementMode::Provider,
+                provider: thegn_core::config::EnvProviderConfig {
+                    api_version: None,
+                    provider: "sprites".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        let pulls = Cell::new(0);
+        let notices = Cell::new(0);
+        set_with_sinks(
+            &cfg,
+            "",
+            Some(root_s.clone()),
+            false,
+            true,
+            |_, _| {
+                pulls.set(pulls.get() + 1);
+                Ok(crate::provider_git::BeforeDestroy::NotBound)
+            },
+            |_| notices.set(notices.get() + 1),
+        )
+        .expect("clear succeeds");
+
+        assert_eq!(db.worktree_env(&root_s).expect("read pin"), None);
+        assert_eq!(pulls.get(), 0, "same resolved env must not pull");
+        assert_eq!(
+            notices.get(),
+            0,
+            "same resolved env must not advise teardown"
+        );
+    }
+
+    #[test]
+    fn env_clear_to_a_different_env_is_still_a_switch() {
+        let _state = crate::testenv::IsolatedState::new();
+        assert!(switches("", Some("cloud"), None));
+        assert!(switches("other", Some("cloud"), Some("cloud")));
+    }
+
+    #[test]
+    fn an_unreadable_workspace_selection_counts_as_a_switch() {
+        let _state = crate::testenv::IsolatedState::new();
+        let dir = tempfile::tempdir().expect("temporary worktree");
+        let wt = dir.path().to_string_lossy().into_owned();
+        let loc = GitLoc::Local(dir.path().to_path_buf());
+        let cfg = Config::default();
+        let old_env = resolve_with_selection(&cfg, &wt, dir.path(), &loc, Ok(None));
+        let after = selection_after_set("", || Err(anyhow::anyhow!("database is locked")));
+        let new_env = resolve_with_selection(&cfg, &wt, dir.path(), &loc, after);
+        assert!(env_changed(&old_env, &new_env));
+    }
+
+    #[test]
+    fn refused_stop_leaves_the_sshfs_projection_mounted() {
+        for env in [ssh_env(), env_with("local", Placement::Local)] {
+            let unmounted = Cell::new(false);
+            let result = unmount_after_stop_refusal(&env, DownMode::Stop, |_| {
+                unmounted.set(true);
+                Ok(())
+            });
+            let error = result
+                .expect_err("--stop refuses a non-provider env")
+                .to_string();
+            assert!(error.contains("env down --stop"), "{error}");
+            assert!(
+                !unmounted.get(),
+                "{} was unmounted before the refusal",
+                env.name
+            );
+        }
+        let ssh_error = stop_refusal(&ssh_env()).expect("ssh refuses --stop");
+        assert!(
+            ssh_error.contains("cannot park SSH worktrees"),
+            "{ssh_error}"
+        );
+    }
+
+    #[test]
+    fn allowed_down_still_unmounts() {
+        for (env, mode) in [
+            (provider_env(), DownMode::Stop),
+            (provider_env(), DownMode::Destroy),
+            (ssh_env(), DownMode::Destroy),
+        ] {
+            let unmounted = Cell::new(false);
+            unmount_after_stop_refusal(&env, mode, |_| {
+                unmounted.set(true);
+                Ok(())
+            })
+            .expect("down proceeds");
+            assert!(unmounted.get(), "{} {mode:?} must unmount", env.name);
+        }
+    }
+
+    #[test]
+    fn create_refuses_an_empty_token_env_or_file() {
+        let _state = crate::testenv::IsolatedState::new();
+        for (token_env, token_file, flag) in [
+            (Some(""), None, "--token-env must name a variable"),
+            (Some("   "), None, "--token-env must name a variable"),
+            (None, Some(""), "--token-file must name a file"),
+            (None, Some(" \t"), "--token-file must name a file"),
+        ] {
+            let error = create_env(CreateArgs {
+                name: "fl".into(),
+                provider: "fly".into(),
+                token_env: token_env.map(str::to_string),
+                token_file: token_file.map(str::to_string),
+                ..Default::default()
+            })
+            .expect_err("an empty ref is refused")
+            .to_string();
+            assert!(error.contains(flag), "{error}");
+            assert!(!Config::path().exists(), "nothing is written on refusal");
+        }
+        create_env(CreateArgs {
+            name: "fl".into(),
+            provider: "fly".into(),
+            token_env: Some(" FLY_TOKEN ".into()),
+            ..Default::default()
+        })
+        .expect("a named variable is accepted");
+        let text = std::fs::read_to_string(Config::path()).unwrap();
+        assert!(text.contains("api_key_env = \"env:FLY_TOKEN\""), "{text}");
+    }
+
+    fn token_args(name: &str) -> CreateArgs {
+        CreateArgs {
+            name: name.into(),
+            provider: "fly".into(),
+            token: Some("tok-value".into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn invalid_config_refuses_before_storing_a_token() {
+        let _state = crate::testenv::IsolatedState::new();
+        let path = Config::path();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "not = [valid toml").unwrap();
+        let stored = Cell::new(false);
+        let forgotten = Cell::new(false);
+        let result = create_env_with(
+            token_args("fl"),
+            |_, _| {
+                stored.set(true);
+                Ok("keyring:fl".into())
+            },
+            |_| forgotten.set(true),
+        );
+        assert!(result.is_err());
+        assert!(!stored.get(), "the token must not be stored");
+        assert!(!forgotten.get());
+    }
+
+    #[test]
+    fn a_failed_config_write_forgets_the_token_it_stored() {
+        let _state = crate::testenv::IsolatedState::new();
+        let path = Config::path();
+        let forgotten = RefCell::new(Vec::new());
+        let stored_account = RefCell::new(None);
+        let credentials = RefCell::new(std::collections::HashSet::from(["fl".to_string()]));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "[issues.shared]\napi_key = \"keyring:fl\"\n").unwrap();
+        // The config is valid when checked, then breaks before the write (a
+        // concurrent edit): only this attempt's token is removed. The `fl`
+        // account remains available to its unrelated config reference.
+        let result = create_env_with(
+            token_args("fl"),
+            |account, _| {
+                *stored_account.borrow_mut() = Some(account.to_string());
+                credentials.borrow_mut().insert(account.to_string());
+                std::fs::write(&path, "not = [valid toml").unwrap();
+                Ok(format!("keyring:{account}"))
+            },
+            |name| {
+                credentials.borrow_mut().remove(name);
+                forgotten.borrow_mut().push(name.to_string());
+            },
+        );
+        assert!(result.is_err());
+        let stored_account = stored_account.borrow().clone().unwrap();
+        assert_ne!(stored_account, "fl");
+        assert_eq!(*forgotten.borrow(), vec![stored_account]);
+        assert!(credentials.borrow().contains("fl"));
+    }
+
+    #[test]
+    fn a_failed_rewrite_with_an_external_token_ref_forgets_only_its_attempt_token() {
+        let _state = crate::testenv::IsolatedState::new();
+        let path = Config::path();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            "[env.fl]\n\
+             placement = \"provider\"\n\
+             [env.fl.provider]\n\
+             api_key_env = \"env:FLY_TOKEN\"\n",
+        )
+        .unwrap();
+        let forgotten = RefCell::new(Vec::new());
+        let stored_account = RefCell::new(None);
+        let result = create_env_with_ops(
+            token_args("fl"),
+            |account, _| {
+                *stored_account.borrow_mut() = Some(account.to_string());
+                Ok(format!("keyring:{account}"))
+            },
+            |account| forgotten.borrow_mut().push(account.to_string()),
+            |_, _| Err(anyhow::anyhow!("controlled config write failure")),
+        );
+        assert!(result.is_err());
+        let stored_account = stored_account.borrow().clone().unwrap();
+        assert_eq!(*forgotten.borrow(), vec![stored_account]);
+        assert_ne!(forgotten.borrow()[0], "fl");
+        let surviving_config = std::fs::read_to_string(path).unwrap();
+        assert!(
+            surviving_config.contains("api_key_env = \"env:FLY_TOKEN\""),
+            "failed rewrite must leave the external token ref intact: {surviving_config}"
+        );
+    }
+
+    #[test]
+    fn a_failed_create_does_not_forget_a_competing_successful_create_token() {
+        let _state = crate::testenv::IsolatedState::new();
+        let path = Config::path();
+        let forgotten = RefCell::new(Vec::new());
+        let winning_account = RefCell::new(None);
+        let attempted_account = RefCell::new(None);
+        let credentials = RefCell::new(std::collections::HashSet::new());
+        let result = create_env_with(
+            token_args("loser"),
+            |attempt_account, _| {
+                *attempted_account.borrow_mut() = Some(attempt_account.to_string());
+                credentials.borrow_mut().insert(attempt_account.to_string());
+                create_env_with(
+                    token_args("winner"),
+                    |account, _| {
+                        *winning_account.borrow_mut() = Some(account.to_string());
+                        credentials.borrow_mut().insert(account.to_string());
+                        Ok(format!("keyring:{account}"))
+                    },
+                    |_| panic!("a successful competing create forgets nothing"),
+                )?;
+                // The competing create has committed. Make the outer attempt's
+                // later upsert fail, as if another writer damaged config.
+                std::fs::write(&path, "not = [valid toml").unwrap();
+                Ok(format!("keyring:{attempt_account}"))
+            },
+            |account| {
+                credentials.borrow_mut().remove(account);
+                forgotten.borrow_mut().push(account.to_string());
+            },
+        );
+        assert!(result.is_err());
+        let winning_account = winning_account.borrow().clone().unwrap();
+        let attempted_account = attempted_account.borrow().clone().unwrap();
+        assert_ne!(winning_account, attempted_account);
+        assert_eq!(*forgotten.borrow(), vec![attempted_account]);
+        assert!(!forgotten.borrow().contains(&winning_account));
+        assert!(credentials.borrow().contains(&winning_account));
+    }
+}
+
+#[cfg(test)]
+mod sprites_api_version_tests {
+    use super::*;
+
+    #[test]
+    fn normal_api_provider_path_keeps_the_selected_sprites_generation() {
+        let _state = crate::testenv::IsolatedState::with_env(&[("SPRITES_TOKEN", "test-token")]);
+        let mut cfg = Config::default();
+        cfg.sandbox.default_env = "sprites".into();
+        cfg.env.insert(
+            "sprites".into(),
+            thegn_core::config::EnvConfig {
+                placement: thegn_core::config::PlacementMode::Provider,
+                provider: thegn_core::config::EnvProviderConfig {
+                    provider: "sprites".into(),
+                    api_base: "http://127.0.0.1:1/v1".into(),
+                    api_key_env: "SPRITES_TOKEN".into(),
+                    api_version: Some(2),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        let provider = api_provider(&cfg, None).expect("selected Sprites provider");
+        let thegn_svc::provider::Provider::Sprites(provider) = provider else {
+            panic!("expected Sprites provider");
+        };
+        assert_eq!(provider.api_version(), 2);
+    }
+}
+
+#[cfg(test)]
+mod hunt_host_26_preflight_tests {
+    use super::*;
+    use thegn_core::placement::{Placement, ProviderPlacement};
+    use thegn_core::provision_journal::{self, Journal};
+
+    #[test]
+    fn env_down_provider_preflight_failure_preserves_the_deferred_journal() {
+        let _state = crate::testenv::IsolatedState::new();
+        let id = "sbx-journal-1";
+        let wt = std::env::current_dir().expect("worktree cwd");
+        let wt = wt.to_string_lossy().into_owned();
+        let seeded = Journal::pending(&wt, "sprites-test");
+        provision_journal::write(id, &seeded).expect("seed journal");
+        let mut cfg = Config::default();
+        cfg.sandbox.default_env = "sprites-test".into();
+        cfg.env.insert(
+            "sprites-test".into(),
+            thegn_core::config::EnvConfig {
+                placement: thegn_core::config::PlacementMode::Provider,
+                provider: thegn_core::config::EnvProviderConfig {
+                    provider: "sprites".into(),
+                    api_key_env: "THEGN_HUNT_HOST_26_MISSING_TOKEN".into(),
+                    exec_command: vec!["sprite-exec".into(), "{id}".into()],
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        let env = thegn_core::env::Environment {
+            name: "sprites-test".into(),
+            placement: Placement::Provider(ProviderPlacement {
+                provider: "sprites".into(),
+                id: id.into(),
+                interactive_prefix: Vec::new(),
+                control_prefix: Vec::new(),
+                up_command: Vec::new(),
+                down_command: Vec::new(),
+            }),
+            sandbox: Default::default(),
+            data: thegn_core::config::DataMode::InEnv,
+            unresolved_selection: false,
+        };
+        let error = down_provider(
+            &cfg,
+            &env,
+            id,
+            &wt,
+            DownOpts {
+                mode: DownMode::Destroy,
+                force: false,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("Sprites API token"),
+            "{error:#}"
+        );
+        let journal = provision_journal::read(id).expect("journal kept");
+        assert_eq!(journal, seeded);
+    }
+
+    #[test]
+    fn env_create_refuses_a_name_env_set_would_refuse() {
+        let _state = crate::testenv::IsolatedState::new();
+        let overlong_padded_name = format!(" {}", "x".repeat(1024));
+        for name in [
+            "../build",
+            "-evil",
+            " ",
+            "a/b",
+            "\tprod",
+            &overlong_padded_name,
+        ] {
+            let error = create_env(CreateArgs {
+                name: name.into(),
+                provider: "fly".into(),
+                token: Some("must-not-be-stored".into()),
+                ..Default::default()
+            })
+            .expect_err(name);
+            assert!(
+                error.to_string().contains("execution env name"),
+                "{name:?}: {error:#}"
+            );
+            let stored_ref = format!("keyring:{}", name.trim());
+            assert!(
+                crate::secret::resolve(&stored_ref).is_none(),
+                "invalid name {name:?} stored a token"
+            );
+        }
+        assert!(!Config::path().exists(), "nothing was written");
+    }
+
+    #[test]
+    fn env_create_trims_the_name_like_env_set() {
+        let _state = crate::testenv::IsolatedState::new();
+        create_env(CreateArgs {
+            name: " fly-dev ".into(),
+            provider: "fly".into(),
+            token_env: Some("FLY_API_TOKEN".into()),
+            ..Default::default()
+        })
+        .expect("create");
+        let text = std::fs::read_to_string(Config::path()).unwrap();
+        assert!(text.contains("[env.fly-dev]"), "{text}");
+    }
+
+    #[test]
+    fn env_create_rejects_padded_alias_without_changing_definition_or_credential() {
+        let _state = crate::testenv::IsolatedState::new();
+        create_env(CreateArgs {
+            name: "prod".into(),
+            provider: "fly".into(),
+            token: Some("old-token".into()),
+            ..Default::default()
+        })
+        .expect("create prod");
+        let before = std::fs::read_to_string(Config::path()).expect("read config");
+        let previous = Config::load_layered(&thegn_core::config::ProcessEnv, &[], None)
+            .env
+            .get("prod")
+            .expect("prod env")
+            .provider
+            .api_key_env
+            .clone();
+
+        let error = create_env(CreateArgs {
+            name: " prod ".into(),
+            provider: "local".into(),
+            token: Some("new-token".into()),
+            ..Default::default()
+        })
+        .expect_err("padded alias must not update prod");
+        assert!(
+            error
+                .to_string()
+                .contains("must match the existing name exactly")
+        );
+        assert_eq!(
+            std::fs::read_to_string(Config::path()).expect("read config"),
+            before
+        );
+        assert_eq!(
+            crate::secret::resolve(&previous).as_deref(),
+            Some("old-token")
+        );
+
+        create_env(CreateArgs {
+            name: "prod".into(),
+            provider: "local".into(),
+            ..Default::default()
+        })
+        .expect("exact name retains upsert behavior");
+        let after = std::fs::read_to_string(Config::path()).expect("read updated config");
+        assert!(after.contains("[env.prod]"), "{after}");
+        assert!(!after.contains("[env. prod ]"), "{after}");
+    }
+
+    #[test]
+    fn env_create_refuses_vultr_before_writing_or_storing_a_token() {
+        let _state = crate::testenv::IsolatedState::new();
+        let error = create_env(CreateArgs {
+            name: "vultr-test".into(),
+            provider: "vultr".into(),
+            token: Some("must-not-be-stored".into()),
+            ..Default::default()
+        })
+        .expect_err("Vultr has no supported provider kind");
+        assert!(
+            error.to_string().contains("unknown --provider"),
+            "{error:#}"
+        );
+        assert!(
+            !error.to_string().contains("hetzner|vultr")
+                && !error.to_string().contains("digitalocean, vultr"),
+            "{error:#}"
+        );
+        assert!(!Config::path().exists(), "config was not written");
+        assert!(crate::secret::resolve("keyring:vultr-test").is_none());
+    }
+
+    #[test]
+    fn env_create_help_and_provider_errors_only_list_supported_kinds() {
+        let mut command = <crate::Cli as clap::CommandFactory>::command();
+        let create = command
+            .find_subcommand_mut("env")
+            .and_then(|env| env.find_subcommand_mut("create"))
+            .expect("env create subcommand");
+        let help = create.render_long_help().to_string();
+        assert!(!help.contains("vultr"), "{help}");
+        for kind in [
+            "local",
+            "ssh",
+            "fly",
+            "digitalocean",
+            "hetzner",
+            "daytona",
+            "sprites",
+            "machine0",
+            "vercel",
+        ] {
+            assert!(help.contains(kind), "{kind} missing from {help}");
+        }
+
+        let _state = crate::testenv::IsolatedState::new();
+        let error = create_env(CreateArgs {
+            name: "x".into(),
+            provider: "bogus".into(),
+            ..Default::default()
+        })
+        .unwrap_err()
+        .to_string();
+        for kind in [
+            "local",
+            "ssh",
+            "fly",
+            "digitalocean",
+            "hetzner",
+            "daytona",
+            "sprites",
+            "machine0",
+            "vercel",
+        ] {
+            assert!(error.contains(kind), "{kind} missing from {error}");
+        }
+        assert!(!error.contains("vultr"), "{error}");
+    }
+
+    #[test]
+    fn api_provider_refuses_manually_configured_vultr() {
+        let _state = crate::testenv::IsolatedState::new();
+        let wt = std::env::current_dir().expect("worktree cwd");
+        let mut cfg = Config::default();
+        cfg.sandbox.default_env = "vultr-test".into();
+        cfg.env.insert(
+            "vultr-test".into(),
+            thegn_core::config::EnvConfig {
+                placement: thegn_core::config::PlacementMode::Provider,
+                provider: thegn_core::config::EnvProviderConfig {
+                    provider: "vultr".into(),
+                    exec_command: vec!["vultr-ssh".into(), "{id}".into()],
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        let error = api_provider(&cfg, Some(wt.to_string_lossy().into_owned()))
+            .err()
+            .expect("unsupported Vultr API provider");
+        assert_eq!(
+            error.to_string(),
+            "API provisioning supports 'daytona', 'sprites', 'fly', 'machine0', 'vercel', and VPS kinds (hetzner, digitalocean); env vultr-test uses \"vultr\""
+        );
     }
 }

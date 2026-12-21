@@ -121,6 +121,18 @@ attach SHALL be refused before provider sync or remote worktree transfer.
 
 This B23 qualification means enforced denial of host HOME contents satisfies the HOME condition even when host HOME names remain visible. All other sealed-launch refusal conditions above remain in force.
 
+#### Scenario: Managed account home is exposed through the thegn state exception
+
+- **WHEN** a sealed launch selects a managed account with a credential home under thegn's own state
+- **THEN** only that managed account home may use the existing sealed-profile state exception
+- **AND** the ambient host agent home remains hidden
+
+#### Scenario: Unmanaged account home cannot expose ambient credentials
+
+- **WHEN** a sealed launch selects an unmanaged account whose credentials reside in an ambient host agent home
+- **THEN** the ambient home is not mounted into the sealed sandbox
+- **AND** the launch does not claim that those credentials were made available
+
 ## ADDED Requirements
 
 ### Requirement: Every backend declares an enforcement manifest

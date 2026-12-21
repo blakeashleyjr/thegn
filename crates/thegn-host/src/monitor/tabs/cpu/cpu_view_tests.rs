@@ -936,6 +936,53 @@ fn frequency_rows_show_core_class_and_unknown_is_unchanged() {
     assert!(!unknown.contains("perf") && !unknown.contains("eff"));
 }
 
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn unsupported_frequency_discovery_flows_through_coverage_and_both_renderers() {
+    use thegn_metrics::collect::{env::Env, health::Health, registry::Registry};
+
+    let mut registry = Registry::new(thegn_metrics::collect::default_collectors());
+    registry.discover(&Env::default());
+    let health = registry.health(CollectorId::CpuFreq);
+    assert_eq!(health, Health::Absent(Absent::NotOnThisOs));
+
+    let collector_health = registry.healths();
+    let snapshot = thegn_metrics::StatsSnapshot::default();
+    let coverage = thegn_metrics::coverage_with_collectors(&snapshot, &collector_health);
+    assert_eq!(
+        coverage
+            .iter()
+            .find(|report| report.family == thegn_metrics::MetricFamily::Frequency)
+            .map(|report| report.coverage),
+        Some(thegn_metrics::Coverage::Absent(
+            thegn_metrics::AbsentReason::NotOnThisOs
+        ))
+    );
+
+    let part = thegn_metrics::collect::model::cpu_freq::CpuFreqPart::default();
+    for unicode in [UnicodeLevel::Full, UnicodeLevel::Ascii] {
+        caps::test_override::with_unicode(unicode, || {
+            let mut grid = crate::monitor::kit::grid::CellGrid::new(80, 14);
+            super::paint::paint_freq(&mut grid, Rect::full(80, 14), &part, health);
+            let rendered = (0..14)
+                .map(|row| {
+                    (0..80)
+                        .map(|col| grid.get(col, row).map_or(' ', |cell| cell.ch))
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let marker = caps::active_glyphs().emdash;
+            assert!(
+                rendered.contains(&format!("profile {marker}")),
+                "{rendered}"
+            );
+            assert!(!rendered.contains("MHz"), "{rendered}");
+            assert!(!rendered.contains("2400"), "{rendered}");
+        });
+    }
+}
+
 #[test]
 fn frequency_row_tag_overflow_is_clipped_without_panic() {
     let lines = freq_lines(&[CoreClass::Efficiency], 6, 4);
@@ -1138,4 +1185,96 @@ fn usage_panel_io_and_steal_rows_show_label_and_latest_percent() {
             assert!(st.contains("3%"), "{st:?}");
         }
     }
+}
+
+#[test]
+fn scrolled_braille_heatmap_rows_match_their_core_labels() {
+    // Eight cores, two per braille row, three visible rows. With the cursor on
+    // core 7 the labels show pairs (2,3) (4,5) (6,7), so the heatmap must too.
+    // Only core 6 has samples: it belongs in the upper half of the last row.
+    let mut model = CpuModel::default();
+    model.cpu_stat.cores.extend((0..8).map(|id| CoreSample {
+        id,
+        online: true,
+        ..CoreSample::default()
+    }));
+    model.core_busy_history = (0..8)
+        .map(|core| {
+            let mut ring = SampleRing::default();
+            for _ in 0..64 {
+                ring.push(if core == 6 { 1.0 } else { f32::NAN });
+            }
+            ring
+        })
+        .collect();
+    let rect = Rect::full(60, 5);
+    let mut surface = Surface::new(60, 5);
+    caps::test_override::with_unicode(UnicodeLevel::Full, || {
+        super::paint::paint_view(&model, Some(7), &mut surface, CORES, rect);
+        let table = caps::raster_table();
+        let lines = lines(&surface);
+        let graph = |row: usize| -> String { lines[1 + row].chars().skip(27).take(32).collect() };
+        assert!(
+            graph(2).contains(table.half_upper),
+            "core 6 must paint the upper half of the row labelled 6 / 7: {:?}",
+            graph(2)
+        );
+        assert!(!graph(2).contains(table.half_lower));
+        assert!(!graph(1).contains(table.half_upper) && !graph(1).contains(table.half_lower));
+    });
+}
+
+#[test]
+fn core_detail_without_cores_does_not_repaint_a_previous_history() {
+    let mut model = CpuModel::default();
+    absorb_fixture_core_history(&mut model, &fixture_frame());
+    let rect = Rect::full(60, 10);
+    caps::test_override::with_unicode(UnicodeLevel::Full, || {
+        let mut surface = Surface::new(60, 10);
+        super::paint::paint_view(&model, Some(0), &mut surface, CORE, rect);
+        assert!(graph_column_has_ink(&surface, 58), "fixture history paints");
+
+        let empty = CpuModel::default();
+        let mut surface = Surface::new(60, 10);
+        super::paint::paint_view(&empty, Some(0), &mut surface, CORE, rect);
+        let lines = lines(&surface);
+        for line in &lines[2..8] {
+            let inner: String = line.chars().skip(1).take(58).collect();
+            assert!(
+                inner.trim().is_empty(),
+                "an empty model must not show stale core history: {inner:?}"
+            );
+        }
+    });
+}
+
+#[test]
+fn frequency_bar_starts_right_after_a_label_with_absent_marks() {
+    let part = thegn_metrics::collect::model::cpu_freq::CpuFreqPart {
+        policies: vec![CpuPolicy {
+            policy: 0,
+            cur_khz: Some(2_000_000),
+            scaling_min_khz: Some(1_000_000),
+            scaling_max_khz: Some(3_000_000),
+            ..CpuPolicy::default()
+        }],
+        ..Default::default()
+    };
+    caps::test_override::with_unicode(UnicodeLevel::Full, || {
+        let mark = caps::active_glyphs().emdash;
+        assert!(mark.len() > 1, "the absent mark is multi-byte in Full");
+        let label = format!("P0 2000MHz 1000-3000MHz {mark}/{mark}");
+        let mut grid = crate::monitor::kit::grid::CellGrid::new(60, 6);
+        super::paint::paint_freq(&mut grid, Rect::full(60, 6), &part, Health::Ok);
+        let row: String = (1..59)
+            .map(|x| grid.get(x, 2).map_or(' ', |cell| cell.ch))
+            .collect();
+        assert!(row.starts_with(&label), "{row:?}");
+        let after: String = row.chars().skip(label.chars().count()).collect();
+        assert!(
+            !after.starts_with(' '),
+            "the gauge must start in the column after the label: {row:?}"
+        );
+        assert_eq!(after.chars().count(), 58 - label.chars().count());
+    });
 }

@@ -15,6 +15,7 @@ struct FakeFs {
     files: HashMap<PathBuf, Vec<u8>>,
     preads: Vec<PathBuf>,
     small_reads: Vec<PathBuf>,
+    failing_preads: Vec<PathBuf>,
 }
 
 impl FakeFs {
@@ -25,6 +26,7 @@ impl FakeFs {
             files: HashMap::new(),
             preads: Vec::new(),
             small_reads: Vec::new(),
+            failing_preads: Vec::new(),
         };
         fs.put(
             device.join("uevent"),
@@ -90,6 +92,9 @@ impl GpuAmdFs for FakeFs {
 
     fn pread(&mut self, handle: &Self::Handle, buffer: &mut [u8]) -> io::Result<usize> {
         self.preads.push(handle.clone());
+        if self.failing_preads.contains(handle) {
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        }
         let bytes = self
             .files
             .get(handle)
@@ -242,4 +247,31 @@ fn removed_attribute_marks_the_only_device_gone() {
         collector.sample(&TickCtx { tick: 1, now_ms: 1 }, &mut frame),
         Err(crate::collect::CollectError::Gone)
     );
+}
+
+#[test]
+fn non_gone_metric_read_errors_clear_previously_published_values() {
+    let (fs, root) = FakeFs::apu(b"active\n");
+    let mut collector = GpuAmdCollector::with_fs(fs, root);
+    assert_eq!(collector.discover(&Env::default()), Health::Warming);
+    let mut frame = MonitorFrame::default();
+    collector
+        .sample(&TickCtx { tick: 1, now_ms: 1 }, &mut frame)
+        .unwrap();
+    let row = &frame.parts.gpu_engines.devices[0];
+    assert_eq!(row.gfx_busy_pct, Some(42));
+    assert_eq!(row.vram_used, Some(1_048_576));
+
+    collector.fs.failing_preads = vec![
+        PathBuf::from("/sys/class/drm/card0/device/gpu_busy_percent"),
+        PathBuf::from("/sys/class/drm/card0/device/mem_info_vram_used"),
+    ];
+    collector
+        .sample(&TickCtx { tick: 2, now_ms: 2 }, &mut frame)
+        .unwrap();
+    let row = &frame.parts.gpu_engines.devices[0];
+    assert_eq!(row.gfx_busy_pct, None);
+    assert_eq!(row.vram_used, None);
+    assert_eq!(row.vcn_busy_pct, Some(7));
+    assert_eq!(row.gtt_used, Some(2_097_152));
 }

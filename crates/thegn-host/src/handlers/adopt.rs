@@ -14,7 +14,7 @@
 //! # The door it reuses
 //!
 //! There is exactly ONE way a daemon-owned session becomes a pane in this
-//! codebase: [`crate::panes::Panes::spawn_daemon_backed`] with `attach =
+//! codebase: `crate::panes::Panes::spawn_daemon_backed` with `attach =
 //! Some(session)` — the warm-reattach branch `materialize_with_specs` takes for
 //! a persisted `provider = "daemon"` leaf. Adoption goes through that same call,
 //! so an adopted pane is byte-for-byte an ordinary daemon pane: same relay, same
@@ -192,9 +192,14 @@ pub(crate) fn apply(
     let mut changed = false;
     let mut adopted = 0usize;
     let mut focus_to: Option<usize> = None;
-    for row in rows {
-        let plan = plan(&row, now_secs, &live_sessions, &groups, session.active);
-        match refuse_pending_grafts(plan, &groups, &sb.deleting) {
+    let mut shown = live_sessions;
+    for row in &rows {
+        let plan = refuse_pending_grafts(
+            plan(row, now_secs, &shown, &groups, session.active),
+            &groups,
+            &sb.deleting,
+        );
+        match plan {
             AdoptPlan::Drop(reason) => {
                 tracing::debug!(
                     target: "thegn::daemon",
@@ -221,15 +226,49 @@ pub(crate) fn apply(
                 focus,
                 tab,
             } => {
-                // The intent names no tab (the CLI has no tab notion), so it
-                // lands in the group's ACTIVE tab; `graft` itself now takes
-                // `(gi, ti)` so the attach-on-open drain can target any tab.
+                // The intent has no tab index: it either requests a fresh tab
+                // or lands in the group's active tab. `graft` takes `(gi, ti)`
+                // so the attach-on-open drain can target any tab.
+                let previous_tab = session.worktrees[group]
+                    .active_tab
+                    .min(session.worktrees[group].tabs.len().saturating_sub(1));
                 let tab_index = if tab {
-                    session.worktrees[group].add_tab()
+                    let added = session.worktrees[group].add_tab();
+                    // `add_tab` activates the new tab; without `focus` the
+                    // user's view must not move.
+                    if !focus {
+                        session.worktrees[group].active_tab = previous_tab;
+                    }
+                    added
                 } else {
-                    session.worktrees[group].active_tab
+                    previous_tab
                 };
-                if graft(&sid, group, tab_index, session, panes, cfg, center, None) {
+                // A new tab must focus its only useful leaf even when the
+                // intent does not select that tab. In the active tab, only an
+                // explicit focus request may take the keyboard (THE-3462).
+                let grafted = graft(
+                    &sid,
+                    group,
+                    tab_index,
+                    session,
+                    panes,
+                    cfg,
+                    center,
+                    None,
+                    focus || tab,
+                );
+                if !grafted && tab {
+                    // Never leave an empty placeholder tab behind for a
+                    // session that could not be attached.
+                    discard_added_tab(&mut session.worktrees[group], tab_index, previous_tab);
+                }
+                if grafted {
+                    // A later row attached a session an earlier row could
+                    // not: its failure status is no longer true.
+                    if model.status == format!("adopt: could not attach session {sid}") {
+                        model.status.clear();
+                    }
+                    shown.push(sid.clone());
                     adopted += 1;
                     changed = true;
                     *need_relayout = true;
@@ -239,6 +278,9 @@ pub(crate) fn apply(
                 } else {
                     model.status = format!("adopt: could not attach session {sid}");
                     changed = true;
+                }
+                if tab && !focus {
+                    session.worktrees[group].active_tab = previous_tab;
                 }
             }
         }
@@ -267,7 +309,10 @@ pub(crate) fn apply(
 /// surplus path (`handlers::worktree_attach`) — the one split-a-session-in
 /// primitive. `label` overrides the fallback argv's program name for the pane
 /// label (the surplus path passes the daemon-recorded agent program; the
-/// adopt drain has none and keeps the argv-derived label).
+/// adopt drain has none and keeps the argv-derived label). `focus` moves the
+/// tab's focused pane to the new leaf; when `false` the tab keeps its
+/// `focused_pane`, so grafting into the tab the user is typing in never steals
+/// their keystrokes.
 #[allow(clippy::too_many_arguments)] // the split primitive's full context; grouped structs would obscure it
 pub(crate) fn graft(
     sid: &str,
@@ -278,10 +323,18 @@ pub(crate) fn graft(
     cfg: &thegn_core::config::Config,
     center: Rect,
     label: Option<&str>,
+    focus: bool,
 ) -> bool {
     let Some(g) = session.worktrees.get_mut(gi) else {
         return false;
     };
+    let ti = ti.min(g.tabs.len().saturating_sub(1));
+    let Some(tab) = g.tabs.get(ti) else {
+        return false;
+    };
+    if !can_place_leaf(tab) {
+        return false;
+    }
     let cwd = (!g.path.is_empty() && std::path::Path::new(&g.path).is_dir())
         .then(|| std::path::PathBuf::from(&g.path));
     // The fallback spec the relay's reconnect ladder uses if this session turns
@@ -293,6 +346,7 @@ pub(crate) fn graft(
     let id = match panes.spawn_daemon_backed(
         &argv,
         cwd.as_deref(),
+        (!g.path.is_empty()).then(|| std::path::Path::new(&g.path)),
         &[],
         center,
         Some(sid.to_string()),
@@ -304,24 +358,56 @@ pub(crate) fn graft(
             return false;
         }
     };
-    // Clamp like `active_tab_mut` so an out-of-range index degrades to the
-    // last tab instead of dropping the session on the floor.
-    let ti = ti.min(g.tabs.len().saturating_sub(1));
     let Some(tab) = g.tabs.get_mut(ti) else {
         panes.table.remove(&id);
         return false;
     };
-    if !tab
-        .center
-        .split(tab.focused_pane, crate::center::Dir::Row, id)
-    {
+    if !place_leaf(tab, id, focus) {
         // Nothing to split against (an empty tree). Drop the pane rather than
         // leaving it orphaned outside the tab it was meant to join.
         panes.table.remove(&id);
         return false;
     }
-    tab.focus_pane(id);
     true
+}
+
+/// Check placement on a copy before creating an attach relay. A failed split
+/// must not drop a provisional pane that owns a daemon session.
+fn can_place_leaf(tab: &crate::session::Tab) -> bool {
+    if tab.center == crate::center::CenterTree::Leaf(0) {
+        return true;
+    }
+    let mut center = tab.center.clone();
+    center.split(tab.focused_pane, crate::center::Dir::Row, u32::MAX)
+}
+
+/// Put pane `id` into `tab`, focusing it when `focus` is set. A tab still holding `Tab::new`'s
+/// `Leaf(0)` placeholder (a fresh `--tab` adoption) has no pane to split:
+/// pane id 0 is never allocated, so splitting would leave a missing leaf the
+/// materializer fills with an extra shell beside the adopted session. The
+/// placeholder is replaced instead, as `Action::NewTab` does. Pure.
+pub(crate) fn place_leaf(tab: &mut crate::session::Tab, id: u32, focus: bool) -> bool {
+    if tab.center == crate::center::CenterTree::Leaf(0) {
+        tab.center = crate::center::CenterTree::Leaf(id);
+    } else if !tab
+        .center
+        .split(tab.focused_pane, crate::center::Dir::Row, id)
+    {
+        return false;
+    }
+    if focus {
+        tab.focus_pane(id);
+    }
+    true
+}
+
+/// Remove the tab `apply` added for a `--tab` adoption whose attach failed,
+/// restoring the active tab it had before. Pure.
+fn discard_added_tab(group: &mut crate::session::WorktreeGroup, added: usize, previous: usize) {
+    if group.tabs.len() > 1 && added < group.tabs.len() {
+        group.tabs.remove(added);
+    }
+    group.active_tab = previous.min(group.tabs.len().saturating_sub(1));
 }
 
 #[cfg(test)]
@@ -452,6 +538,269 @@ mod tests {
                 "payload {bad:?}"
             );
         }
+    }
+
+    /// A session with one group whose active tab is a single focused leaf,
+    /// and a daemon-enabled `Panes` whose attach is a test double.
+    fn adopt_fixture() -> (Session, Panes, u32) {
+        use crate::session::{GroupKind, WorktreeGroup};
+        let mut session = Session {
+            id: "s1".into(),
+            worktrees: vec![WorktreeGroup::new("app/home", GroupKind::Home, "")],
+            active: 0,
+        };
+        let (pane_tx, _pane_rx) = tokio::sync::mpsc::channel::<crate::pane::PaneEvent>(16);
+        let mut panes = Panes::new(pane_tx);
+        let mut daemon_cfg = thegn_core::config::Config::default().daemon;
+        daemon_cfg.enabled = true;
+        panes.set_daemon_config(daemon_cfg);
+        panes.set_test_daemon_spawn(|panes, sid| {
+            let sid = sid.ok_or_else(|| anyhow::anyhow!("attach target missing"))?;
+            Ok(panes.insert_test_daemon_pane(sid.to_string()))
+        });
+        // The user's own pane, which holds the keyboard.
+        let typing = panes.insert_test_daemon_pane("user-shell".into());
+        let tab = &mut session.worktrees[0].tabs[0];
+        tab.center = crate::center::CenterTree::Leaf(typing);
+        tab.focused_pane = typing;
+        (session, panes, typing)
+    }
+
+    fn apply_one(payload: &str, session: &mut Session, panes: &mut Panes) -> bool {
+        let mut model = FrameModel::default();
+        let mut sb = crate::run::SidebarState::default();
+        let mut need_relayout = false;
+        let changed = apply(
+            vec![row(payload, 100)],
+            100,
+            session,
+            panes,
+            &mut model,
+            &mut sb,
+            &thegn_core::config::Config::default(),
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 80,
+                rows: 24,
+            },
+            &mut need_relayout,
+        );
+        assert!(need_relayout, "a landed graft relayouts");
+        changed
+    }
+
+    /// THE-3462: a `focus:false` intent for the group the user is in split the
+    /// active tab and then called `focus_pane` on the new leaf, so the user's
+    /// typing moved to the agent pane mid-keystroke. The split must land and
+    /// the user's pane must keep focus; reverting `graft`'s focus gate fails
+    /// the focus assertion.
+    #[test]
+    fn a_no_focus_adopt_into_the_active_tab_keeps_the_users_focus() {
+        let (mut session, mut panes, typing) = adopt_fixture();
+        assert!(apply_one(
+            r#"{"session":"agent-1"}"#,
+            &mut session,
+            &mut panes
+        ));
+        let tab = &session.worktrees[0].tabs[0];
+        assert_eq!(tab.center.pane_ids().len(), 2, "the agent pane split in");
+        assert_eq!(
+            tab.focused_pane, typing,
+            "focus:false must not move the keyboard to the adopted pane"
+        );
+    }
+
+    /// The other side of the gate: an intent that asks for focus still gets it.
+    #[test]
+    fn a_focus_adopt_moves_focus_to_the_adopted_pane() {
+        let (mut session, mut panes, typing) = adopt_fixture();
+        assert!(apply_one(
+            r#"{"session":"agent-1","focus":true}"#,
+            &mut session,
+            &mut panes
+        ));
+        let tab = &session.worktrees[0].tabs[0];
+        assert_ne!(tab.focused_pane, typing);
+        assert_eq!(
+            panes.table[&tab.focused_pane]
+                .provider_session()
+                .expect("daemon pane")
+                .session,
+            "agent-1"
+        );
+    }
+
+    #[test]
+    fn a_no_focus_tab_adopt_preserves_the_active_tab_and_focuses_its_new_leaf() {
+        let (mut session, mut panes, typing) = adopt_fixture();
+        assert!(apply_one(
+            r#"{"session":"agent-tab","tab":true,"focus":false}"#,
+            &mut session,
+            &mut panes
+        ));
+
+        let group = &session.worktrees[0];
+        assert_eq!(
+            group.active_tab, 0,
+            "tab:true with focus:false preserves the selected tab"
+        );
+        assert_eq!(
+            group.tabs[0].focused_pane, typing,
+            "the original pane keeps focus"
+        );
+        let adopted_tab = &group.tabs[1];
+        // fint-4's place_leaf fills the new tab's placeholder instead of
+        // splitting beside it, so the tab holds only the adopted pane.
+        assert_eq!(
+            adopted_tab.center.pane_ids().len(),
+            1,
+            "the agent pane replaces the new tab's placeholder"
+        );
+        assert_eq!(
+            panes.table[&adopted_tab.focused_pane]
+                .provider_session()
+                .expect("daemon pane")
+                .session,
+            "agent-tab",
+            "the new tab starts focused on the adopted session"
+        );
+    }
+
+    #[test]
+    fn place_leaf_replaces_the_new_tab_placeholder_instead_of_splitting_it() {
+        let mut fresh = crate::session::Tab::new("2");
+        assert!(place_leaf(&mut fresh, 9, true));
+        assert_eq!(fresh.center, crate::center::CenterTree::Leaf(9));
+        assert_eq!(fresh.focused_pane, 9);
+
+        let mut live = crate::session::Tab::new("1");
+        live.center = crate::center::CenterTree::Leaf(4);
+        live.focus_pane(4);
+        assert!(place_leaf(&mut live, 9, true));
+        assert_eq!(live.center.pane_ids(), vec![4, 9]);
+    }
+
+    /// A session whose only group is `/wt/a`, showing real pane 4, with a
+    /// daemon route whose attach either succeeds (inserting a test pane) or
+    /// fails.
+    fn apply_fixture(attach_ok: bool) -> (Session, Panes) {
+        let mut session = Session {
+            id: "s".into(),
+            worktrees: vec![crate::session::WorktreeGroup::new(
+                "a",
+                crate::session::GroupKind::Home,
+                "/wt/a",
+            )],
+            active: 0,
+        };
+        let tab = &mut session.worktrees[0].tabs[0];
+        tab.center = crate::center::CenterTree::Leaf(4);
+        tab.focus_pane(4);
+        let (pane_tx, _pane_rx) = tokio::sync::mpsc::channel(16);
+        let mut panes = Panes::new(pane_tx);
+        let mut daemon_cfg = thegn_core::config::Config::default().daemon;
+        daemon_cfg.enabled = true;
+        panes.set_daemon_config(daemon_cfg);
+        panes.set_test_daemon_spawn(move |panes, session| {
+            anyhow::ensure!(attach_ok, "daemon unreachable");
+            Ok(panes.insert_test_daemon_pane(session.unwrap_or_default().to_string()))
+        });
+        (session, panes)
+    }
+
+    fn run_apply(rows: Vec<IntentRow>, session: &mut Session, panes: &mut Panes) -> FrameModel {
+        let mut model = FrameModel::default();
+        let mut sb = crate::run::SidebarState::default();
+        let mut relayout = false;
+        apply(
+            rows,
+            100,
+            session,
+            panes,
+            &mut model,
+            &mut sb,
+            &thegn_core::config::Config::default(),
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 80,
+                rows: 24,
+            },
+            &mut relayout,
+        );
+        model
+    }
+
+    #[test]
+    fn a_tab_adoption_without_focus_gets_a_tab_of_its_own_and_keeps_the_view() {
+        let _state = crate::testenv::IsolatedState::new();
+        let (mut session, mut panes) = apply_fixture(true);
+        // A stale stored index resolves to the last existing tab. Appending a
+        // new tab must preserve that effective view when focus is false.
+        session.worktrees[0].active_tab = 1;
+        run_apply(
+            vec![
+                row(r#"{"session":"s1","tab":true}"#, 100),
+                row(r#"{"session":"s1","tab":true}"#, 100),
+            ],
+            &mut session,
+            &mut panes,
+        );
+        let group = &session.worktrees[0];
+        assert_eq!(group.tabs.len(), 2, "one tab for the duplicated intent");
+        assert_eq!(group.active_tab, 0, "focus:false must not switch tabs");
+        let adopted = group.tabs[1].center.pane_ids();
+        assert_eq!(adopted.len(), 1, "no phantom placeholder leaf: {adopted:?}");
+        assert_ne!(adopted[0], 0);
+        assert_eq!(panes.table.len(), 1, "the session is attached once");
+        assert_eq!(group.tabs[0].center, crate::center::CenterTree::Leaf(4));
+    }
+
+    #[test]
+    fn failed_placement_does_not_mark_session_shown_before_a_later_tab_adoption() {
+        let _state = crate::testenv::IsolatedState::new();
+        let (mut session, mut panes) = apply_fixture(true);
+        session.worktrees[0].tabs[0].center = crate::center::CenterTree::Stack {
+            panes: vec![4],
+            active: 0,
+        };
+        let model = run_apply(
+            vec![
+                row(r#"{"session":"s1"}"#, 100),
+                row(r#"{"session":"s1","tab":true,"focus":true}"#, 100),
+            ],
+            &mut session,
+            &mut panes,
+        );
+        let group = &session.worktrees[0];
+        assert_eq!(group.tabs.len(), 2);
+        assert_eq!(group.tabs[1].center.pane_ids().len(), 1);
+        assert_eq!(
+            panes.table.len(),
+            1,
+            "only the successful attach is spawned"
+        );
+        assert!(model.status.contains("adopted 1 agent session"));
+    }
+
+    #[test]
+    fn a_failed_tab_adoption_leaves_no_empty_tab_behind() {
+        let _state = crate::testenv::IsolatedState::new();
+        let (mut session, mut panes) = apply_fixture(false);
+        let model = run_apply(
+            vec![row(r#"{"session":"s1","tab":true,"focus":true}"#, 100)],
+            &mut session,
+            &mut panes,
+        );
+        let group = &session.worktrees[0];
+        assert_eq!(group.tabs.len(), 1, "the placeholder tab is removed");
+        assert_eq!(group.active_tab, 0);
+        assert!(
+            model.status.contains("could not attach session s1"),
+            "{}",
+            model.status
+        );
     }
 
     #[test]

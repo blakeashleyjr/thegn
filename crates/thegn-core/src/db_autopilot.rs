@@ -61,6 +61,11 @@ impl AutopilotStore for Db {
                     ClaimOutcome::AlreadyClaimed
                 });
             }
+            // A fresh claim is attempt 1: a zero attempt budget admits none
+            // (the pure `can_claim` policy agrees: `attempt < max_attempts`).
+            if max_attempts == 0 {
+                return Ok(ClaimOutcome::AttemptsExhausted);
+            }
             let active_states = if pr_opened_holds_slot {
                 ACTIVE_STATES
             } else {
@@ -106,6 +111,18 @@ impl AutopilotStore for Db {
             "{SELECT} WHERE repo_root=?1 ORDER BY updated_at DESC, id DESC LIMIT ?2"
         ))?;
         let rows = stmt.query_map(params![repo_root, limit.min(1_000) as i64], map_row)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    fn list_active_autopilot_runs(
+        &self,
+        provider: &str,
+        account: &str,
+    ) -> Result<Vec<AutopilotSummary>> {
+        let mut stmt = self.conn().prepare(&format!(
+            "{SELECT} WHERE state IN {ACTIVE_STATES} AND provider=?1 COLLATE NOCASE AND account=?2 ORDER BY id"
+        ))?;
+        let rows = stmt.query_map(params![provider, account], map_row)?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
@@ -326,6 +343,17 @@ mod tests {
             .unwrap(),
             ClaimOutcome::AtCapacity
         ));
+    }
+
+    #[test]
+    fn zero_attempt_budget_admits_no_fresh_claim() {
+        let db = Db::open_memory().unwrap();
+        let key = AutopilotIssueKey::new("linear", "work", "THE-56");
+        assert!(matches!(
+            db.claim_autopilot(&key, "/repo", 1, 0, 42).unwrap(),
+            ClaimOutcome::AttemptsExhausted
+        ));
+        assert!(db.list_autopilot_runs("/repo", 10).unwrap().is_empty());
     }
 
     #[test]

@@ -420,6 +420,33 @@ fn noncanonical_candidate_paths_are_refused_before_mutation() {
 }
 
 #[test]
+fn relative_worktree_backlink_resolves_against_its_admin_directory() {
+    // `worktree.useRelativePaths` (Git 2.48+) writes the admin `gitdir` file
+    // relative to the admin directory, never to thegn's working directory.
+    let f = Fixture::new();
+    if !f.supported_or_refused() {
+        return;
+    }
+    let admin = git_path(&f.queued, "--absolute-git-dir").unwrap();
+    let mut relative = PathBuf::new();
+    for _ in admin
+        .strip_prefix(f.queued.parent().unwrap())
+        .unwrap()
+        .components()
+    {
+        relative.push("..");
+    }
+    relative.push(f.queued.file_name().unwrap());
+    relative.push(".git");
+    std::fs::write(admin.join("gitdir"), format!("{}\n", relative.display())).unwrap();
+    let identity = LocalIdentity::read(&f.repo, &f.queued, "queued").unwrap();
+    assert_eq!(identity.worktree, f.queued);
+    // A relative registration that names another checkout is still refused.
+    std::fs::write(admin.join("gitdir"), "../../../../unqueued/.git\n").unwrap();
+    assert!(LocalIdentity::read(&f.repo, &f.queued, "queued").is_err());
+}
+
+#[test]
 fn backlink_reader_requires_bounded_regular_registration() {
     let root = tempfile::tempdir().unwrap();
     let file = root.path().join("gitdir");
@@ -605,6 +632,34 @@ fn ui_fold_refuses_an_ambiguous_trusted_overlay_without_landing() {
     assert_eq!(git(&f.queued, &["rev-parse", "HEAD"]), queued_head);
     assert_eq!(git(&f.repo, &["rev-parse", "main"]), main_before);
     assert_eq!(f.db.list_merge_queue().unwrap(), rows);
+}
+
+#[test]
+fn merge_queue_read_failure_is_reported_as_a_preparation_hold() {
+    let f = Fixture::new();
+    f.db
+        .conn_for_test()
+        .execute_batch("UPDATE merge_queue SET queued_at = 'not-an-integer'")
+        .unwrap();
+
+    let helper_error = crate::integrate::enqueued_worktrees(&f.db, "main")
+        .expect_err("a malformed queued_at value must be a read error");
+    assert!(format!("{helper_error:#}").contains("Invalid column type"));
+
+    let target_before = git(&f.repo, &["rev-parse", "main"]);
+    let queued_before = git(&f.queued, &["rev-parse", "HEAD"]);
+    let unqueued_before = git(&f.unqueued, &["rev-parse", "HEAD"]);
+    let fold_error = fold_active_repo(&f.config, &f.repo)
+        .expect_err("the fold must be held when queue membership cannot be read");
+    let message = format!("{fold_error:#}");
+    assert!(
+        message.contains("merge queue read failed during preparation"),
+        "{message}"
+    );
+    assert!(message.contains("integration held"), "{message}");
+    assert_eq!(git(&f.repo, &["rev-parse", "main"]), target_before);
+    assert_eq!(git(&f.queued, &["rev-parse", "HEAD"]), queued_before);
+    assert_eq!(git(&f.unqueued, &["rev-parse", "HEAD"]), unqueued_before);
 }
 
 #[test]

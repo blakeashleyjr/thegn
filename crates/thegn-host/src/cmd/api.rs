@@ -6,10 +6,12 @@
 //! - `schema` — the committed control wire schema (`docs/api/control-v1.json`,
 //!   pinned by `thegn-svc`'s snapshot test): types + `(cap, method, path)`
 //!   routes.
-//! - `call <cap> [--params '<json>']` — resolve the capability's HTTP route
-//!   from the `API_CALLS` table and perform it over the control socket, JSON
-//!   in/out. No per-verb client code: a newly routed verb is callable the
-//!   moment its route lands (the route-coverage tests force that moment).
+//! - `call <cap> [--params '<json>'] [--json]` — resolve the capability's
+//!   HTTP route from the `API_CALLS` table and perform it over the control
+//!   socket. The raw capability value is printed by default; `--json` wraps it
+//!   with the verified daemon identity. No per-verb client code: a newly routed
+//!   verb is callable the moment its route lands (the route-coverage tests
+//!   force that moment).
 //!
 //! `{placeholders}` in the path template are filled from params (and removed
 //! from the body); remaining params ride the query string on `GET`/`DELETE`,
@@ -54,6 +56,9 @@ pub enum Action {
         /// JSON object of parameters (path placeholders + body/query).
         #[arg(long)]
         params: Option<String>,
+        /// Include the daemon instance alongside the result.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -62,7 +67,7 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
         Action::List { json } => list(json),
         Action::Coverage { json } => coverage(json),
         Action::Schema => print_schema(),
-        Action::Call { cap, params } => call(cfg, &cap, params.as_deref()),
+        Action::Call { cap, params, json } => call(cfg, &cap, params.as_deref(), json),
     }
 }
 
@@ -294,8 +299,30 @@ fn guard_host_owned(cap: &str, inside_sandbox: bool) -> Result<()> {
     Ok(())
 }
 
-fn call(cfg: &Config, cap: &str, params: Option<&str>) -> Result<()> {
-    guard_host_owned(cap, std::env::var_os("THEGN_SANDBOX").is_some())?;
+fn call_reply(instance: Option<serde_json::Value>, result: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "instance": instance,
+        "result": result,
+    })
+}
+
+fn format_call_output(
+    instance: Option<serde_json::Value>,
+    result: serde_json::Value,
+    json: bool,
+) -> serde_json::Value {
+    if json {
+        call_reply(instance, result)
+    } else {
+        result
+    }
+}
+
+async fn perform_call(
+    client: &thegn_svc::control::client::ControlClient,
+    cap: &str,
+    params: Option<&str>,
+) -> Result<serde_json::Value> {
     let params: serde_json::Map<String, serde_json::Value> = match params {
         None => Default::default(),
         Some(p) => serde_json::from_str::<serde_json::Value>(p)
@@ -308,14 +335,27 @@ fn call(cfg: &Config, cap: &str, params: Option<&str>) -> Result<()> {
     // command inbox — one dispatch spine, never two.
     let (method, path, body) =
         thegn_svc::control::routes::build_call(cap, params).map_err(|e| anyhow::anyhow!(e))?;
+    client.call_raw(method, &path, body).await
+}
+
+async fn call_output(
+    cfg: &Config,
+    cap: &str,
+    params: Option<&str>,
+    json: bool,
+) -> Result<serde_json::Value> {
+    guard_host_owned(cap, std::env::var_os("THEGN_SANDBOX").is_some())?;
+    let (client, instance) = super::session::connect_with_identity(cfg).await?;
+    let out = perform_call(&client, cap, params).await?;
+    Ok(format_call_output(instance, out, json))
+}
+
+fn call(cfg: &Config, cap: &str, params: Option<&str>, json: bool) -> Result<()> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let out = rt.block_on(async {
-        let client = super::session::connect(cfg).await?;
-        client.call_raw(method, &path, body).await
-    })?;
-    super::emit_json(&out)
+    let output = rt.block_on(call_output(cfg, cap, params, json))?;
+    super::emit_json(&output)
 }
 
 #[cfg(test)]
@@ -342,6 +382,158 @@ mod tests {
                 assert!(matches!(method, "GET" | "POST" | "DELETE" | "WS"));
             }
         }
+    }
+
+    #[test]
+    fn api_call_json_reply_identifies_the_daemon_instance() {
+        let reply = call_reply(
+            Some(serde_json::json!({
+                "channel": "dev",
+                "state_scope": "v1-example-scope",
+            })),
+            serde_json::json!([{"id": "session-1"}]),
+        );
+        assert_eq!(reply["instance"]["channel"], "dev");
+        assert_eq!(reply["instance"]["state_scope"], "v1-example-scope");
+        assert_eq!(reply["result"][0]["id"], "session-1");
+    }
+
+    #[test]
+    fn api_call_raw_reply_preserves_the_capability_shape() {
+        let result = serde_json::json!([{"id": "session-1"}]);
+        assert_eq!(format_call_output(None, result.clone(), false), result);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn api_call_validates_scope_channel_and_uses_the_same_server_identity() {
+        use axum::{Json, Router, routing::get};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        async fn serve_scope_and_sessions(
+            socket: std::path::PathBuf,
+            scope: String,
+            channel: String,
+            second_channel: String,
+            scope_requests: Arc<AtomicUsize>,
+            session_requests: Arc<AtomicUsize>,
+        ) -> tokio::task::JoinHandle<()> {
+            let app = Router::new()
+                .route(
+                    "/health",
+                    get(|| async { Json(serde_json::json!({ "ok": true })) }),
+                )
+                .route(
+                    "/daemon/scope",
+                    get(move || {
+                        let scope = scope.clone();
+                        let channel = channel.clone();
+                        let second_channel = second_channel.clone();
+                        let requests = scope_requests.clone();
+                        async move {
+                            let attempt = requests.fetch_add(1, Ordering::SeqCst);
+                            let (scope, channel) = if attempt == 0 {
+                                (scope, channel)
+                            } else {
+                                ("v1-unvalidated-second-probe".to_owned(), second_channel)
+                            };
+                            Json(serde_json::json!({ "scope": scope, "channel": channel }))
+                        }
+                    }),
+                )
+                .route(
+                    "/v1/sessions",
+                    get(move || {
+                        let requests = session_requests.clone();
+                        async move {
+                            requests.fetch_add(1, Ordering::SeqCst);
+                            Json(serde_json::json!([{ "id": "server-session" }]))
+                        }
+                    }),
+                );
+            let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+            tokio::spawn(async move {
+                axum::serve(
+                    thegn_svc::ipc::IpcListener::Unix(listener),
+                    app.into_make_service_with_connect_info::<thegn_svc::ipc::IpcConnectInfo>(),
+                )
+                .await
+                .unwrap();
+            })
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let _state = crate::testenv::IsolatedState::with_env_unset(
+            &[],
+            &["THEGN_CONTROL_ADDR", "THEGN_CONTROL_TOKEN", "THEGN_SANDBOX"],
+        );
+        let scope = crate::daemon::scope_aliases()[0].clone();
+        let expected_channel = crate::channel_state::current().as_str();
+        let other_channel = if expected_channel == "dev" {
+            "stable"
+        } else {
+            "dev"
+        };
+        let scope_requests = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::new(AtomicUsize::new(0));
+        let mismatch_socket = temp.path().join("mismatch.sock");
+        let mismatch_server = serve_scope_and_sessions(
+            mismatch_socket.clone(),
+            scope.clone(),
+            other_channel.into(),
+            expected_channel.into(),
+            scope_requests.clone(),
+            requests.clone(),
+        )
+        .await;
+        let mismatch_config = Config {
+            daemon: thegn_core::config::DaemonConfig {
+                socket: mismatch_socket.display().to_string(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mismatch = call_output(&mismatch_config, "sessions.list", None, true)
+            .await
+            .unwrap_err();
+        let stderr = crate::user_error_message(&mismatch);
+        assert!(stderr.contains(expected_channel));
+        assert!(stderr.contains(other_channel));
+        assert!(stderr.contains("matching thegn instance or socket"));
+        assert_eq!(scope_requests.load(Ordering::SeqCst), 1);
+        assert_eq!(requests.load(Ordering::SeqCst), 0);
+        mismatch_server.abort();
+
+        let matching_socket = temp.path().join("matching.sock");
+        let matching_scope_requests = Arc::new(AtomicUsize::new(0));
+        let matching_server = serve_scope_and_sessions(
+            matching_socket.clone(),
+            scope.clone(),
+            expected_channel.into(),
+            other_channel.into(),
+            matching_scope_requests.clone(),
+            requests.clone(),
+        )
+        .await;
+        let matching_config = Config {
+            daemon: thegn_core::config::DaemonConfig {
+                socket: matching_socket.display().to_string(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let reply = call_output(&matching_config, "sessions.list", None, true)
+            .await
+            .unwrap();
+        assert_eq!(reply["instance"]["state_scope"], scope);
+        assert_eq!(reply["instance"]["channel"], expected_channel);
+        assert_eq!(reply["result"][0]["id"], "server-session");
+        assert_eq!(matching_scope_requests.load(Ordering::SeqCst), 1);
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        matching_server.abort();
     }
 
     #[test]

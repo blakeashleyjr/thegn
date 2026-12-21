@@ -53,41 +53,118 @@ pub fn run(cfg: &Config, a: Action) -> Result<()> {
 }
 
 fn call_daemon(path: &'static str, body: serde_json::Value) -> Result<serde_json::Value> {
+    call_daemon_split(path, body).and_then(|reply| reply)
+}
+
+/// Like `call_daemon`, but keeps "no daemon to talk to" (outer `Err`) apart
+/// from "the daemon answered with an error" (inner `Err`).
+fn call_daemon_split(
+    path: &'static str,
+    body: serde_json::Value,
+) -> Result<Result<serde_json::Value>> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     rt.block_on(async {
-        crate::automation_executor::client()
-            .await?
-            .call_raw("POST", path, Some(body))
-            .await
+        let client = crate::automation_executor::client().await?;
+        Ok(client.call_raw("POST", path, Some(body)).await)
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HaltFailureKind {
+    ConnectionFailed,
+    DaemonResponse,
+    OutcomeUnknown,
+}
+
+/// Classify the request result without treating client construction as proof
+/// that the daemon accepted a connection or answered the halt request.
+fn classify_halt_failure(error: &anyhow::Error, before_request: bool) -> HaltFailureKind {
+    if before_request {
+        return HaltFailureKind::ConnectionFailed;
+    }
+    if error.chain().any(|cause| {
+        cause
+            .downcast_ref::<thegn_svc::control::client::ControlRequestError>()
+            .is_some()
+    }) {
+        return HaltFailureKind::DaemonResponse;
+    }
+    if error.chain().any(|cause| {
+        cause
+            .downcast_ref::<thegn_svc::control::client::ControlBoundError>()
+            .is_some_and(|bound| {
+                *bound == thegn_svc::control::client::ControlBoundError::ConnectTimeout
+            })
+    }) {
+        return HaltFailureKind::ConnectionFailed;
+    }
+    let connect_error = error.chain().any(|cause| {
+        cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
+            matches!(
+                io.kind(),
+                std::io::ErrorKind::ConnectionRefused
+                    | std::io::ErrorKind::NotFound
+                    | std::io::ErrorKind::PermissionDenied
+                    | std::io::ErrorKind::AddrNotAvailable
+                    | std::io::ErrorKind::ConnectionAborted
+            )
+        })
+    });
+    if connect_error {
+        HaltFailureKind::ConnectionFailed
+    } else {
+        HaltFailureKind::OutcomeUnknown
+    }
+}
+
+/// What `pause` prints after setting the flag itself because
+/// `automations.halt` did not succeed.
+fn halt_fallback_message(kind: HaltFailureKind, error: &anyhow::Error) -> String {
+    let detail = format!("{error:#}");
+    let error = thegn_core::msg::terminal_safe(&detail);
+    match kind {
+        HaltFailureKind::ConnectionFailed => format!(
+            "automations paused (daemon connection failed: {error}; no sessions were stopped; \
+             run again once it is up)"
+        ),
+        HaltFailureKind::DaemonResponse => format!(
+            "automations paused (automations.halt failed: {error}; sessions may still be running, \
+             check `thegn lead status` and run again)"
+        ),
+        HaltFailureKind::OutcomeUnknown => format!(
+            "automations paused (automations.halt outcome unknown: {error}; sessions may still be \
+             running, check `thegn lead status` and run again)"
+        ),
+    }
+}
+
 fn pause(keep_sessions: bool) -> Result<()> {
-    let reply = match call_daemon(
+    let outcome = call_daemon_split(
         "/v1/automations/halt",
         serde_json::json!({ "keep_sessions": keep_sessions }),
-    ) {
-        Ok(reply) => reply,
-        Err(error) => {
-            // No live daemon: still set the flag so the UI-process runtime
-            // and every executor refuse from here on.
-            tracing::warn!(
-                target: "thegn::automation",
-                error = %format!("{error:#}"),
-                "automations.halt unreachable; setting the pause flag directly"
-            );
-            thegn_core::automation_control::set_paused(&thegn_core::db::Db::open()?, true)?;
-            thegn_core::outln!(
-                "automations paused (daemon unreachable: no sessions were stopped; run again once it is up)"
-            );
+    );
+    let (kind, error) = match outcome {
+        Ok(Ok(reply)) => {
+            for line in format_halt(&reply) {
+                thegn_core::outln!("{line}");
+            }
             return Ok(());
         }
+        Ok(Err(error)) => (classify_halt_failure(&error, false), error),
+        Err(error) => (classify_halt_failure(&error, true), error),
     };
-    for line in format_halt(&reply) {
-        thegn_core::outln!("{line}");
-    }
+    // Still set the flag so the UI-process runtime and every executor
+    // refuse from here on.
+    tracing::warn!(
+        target: "thegn::automation",
+        error = %thegn_core::msg::terminal_safe(&format!("{error:#}")),
+        failure = ?kind,
+        "automations.halt did not succeed; setting the pause flag directly"
+    );
+    thegn_core::automation_control::set_paused(&thegn_core::db::Db::open()?, true)?;
+    thegn_core::outln!("{}", halt_fallback_message(kind, &error));
     Ok(())
 }
 
@@ -98,6 +175,10 @@ fn format_halt(reply: &serde_json::Value) -> Vec<String> {
         .get("kept_sessions")
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
+    let lanes_unreadable = reply
+        .get("lanes_unreadable")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
     let killed: Vec<&str> = reply
         .get("killed")
         .and_then(serde_json::Value::as_array)
@@ -106,7 +187,11 @@ fn format_halt(reply: &serde_json::Value) -> Vec<String> {
     if kept {
         out.push("sessions left running (--keep-sessions)".into());
     } else if killed.is_empty() {
-        out.push("no automation or Lead-opened sessions were running".into());
+        out.push(if lanes_unreadable {
+            "no identified automation or Lead-opened sessions were running".into()
+        } else {
+            "no automation or Lead-opened sessions were running".into()
+        });
     } else {
         out.push(format!(
             "killed {} session{}: {}",
@@ -114,6 +199,11 @@ fn format_halt(reply: &serde_json::Value) -> Vec<String> {
             if killed.len() == 1 { "" } else { "s" },
             killed.join(", ")
         ));
+    }
+    if !kept && lanes_unreadable {
+        out.push(
+            "dispatch roster unreadable; other automation sessions may still be running".into(),
+        );
     }
     let cancelled = reply
         .get("validations_cancelled")
@@ -264,11 +354,23 @@ fn format_status(v: &StatusView) -> Vec<String> {
 /// Active dispatch rows that carry an automation rule.
 fn live_lanes(db: &thegn_core::db::Db) -> Result<Vec<LaneView>> {
     use thegn_core::store::NotificationStore;
+    const ACTIVE: [thegn_core::issue::AgentDispatchStatus; 5] = [
+        thegn_core::issue::AgentDispatchStatus::Queued,
+        thegn_core::issue::AgentDispatchStatus::Spawning,
+        thegn_core::issue::AgentDispatchStatus::Running,
+        thegn_core::issue::AgentDispatchStatus::WaitingHuman,
+        thegn_core::issue::AgentDispatchStatus::PrOpen,
+    ];
+    let (rows, truncated) =
+        db.list_roster_dispatches_newest_first(&ACTIVE, thegn_core::db::Db::ROSTER_ACTIVE_LIMIT)?;
+    if truncated {
+        anyhow::bail!(
+            "active dispatch roster exceeds the safety limit of {} rows",
+            thegn_core::db::Db::ROSTER_ACTIVE_LIMIT
+        );
+    }
     let mut out = Vec::new();
-    for row in db.list_dispatches()? {
-        if !row.status.is_active() {
-            continue;
-        }
+    for row in rows {
         let (autonomy, rule) = db.dispatch_automation(row.id)?;
         if let Some(rule) = rule {
             out.push(LaneView {
@@ -415,6 +517,77 @@ mod tests {
             "paused": true, "killed": [], "validations_cancelled": 0, "kept_sessions": false,
         }));
         assert!(none.iter().any(|l| l.starts_with("no automation")));
+        let partial = format_halt(&serde_json::json!({
+            "paused": true,
+            "killed": [],
+            "validations_cancelled": 0,
+            "kept_sessions": false,
+            "lanes_unreadable": true,
+        }));
+        assert!(
+            partial
+                .iter()
+                .any(|line| line.contains("dispatch roster unreadable"))
+        );
+        assert!(
+            partial
+                .iter()
+                .any(|line| line.contains("may still be running"))
+        );
+    }
+
+    #[test]
+    fn halt_failure_classification_matches_request_outcome_and_message() {
+        let refused = anyhow::Error::new(thegn_svc::control::client::ControlRequestError::new(
+            403,
+            "admin scope required",
+        ));
+        let response_kind = classify_halt_failure(&refused, false);
+        assert_eq!(response_kind, HaltFailureKind::DaemonResponse);
+        let response = halt_fallback_message(response_kind, &refused);
+        assert!(response.contains("automations.halt failed"), "{response}");
+        assert!(
+            response.contains("sessions may still be running"),
+            "{response}"
+        );
+
+        let refused_socket = anyhow::Error::new(std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            "connect control endpoint /tmp/build-host-1/daemon.sock\x1b[31m",
+        ));
+        let connection_kind = classify_halt_failure(&refused_socket, false);
+        assert_eq!(connection_kind, HaltFailureKind::ConnectionFailed);
+        let connection = halt_fallback_message(connection_kind, &refused_socket);
+        assert!(
+            connection.contains("daemon connection failed"),
+            "{connection}"
+        );
+        assert!(
+            connection.contains("no sessions were stopped"),
+            "{connection}"
+        );
+        assert!(
+            connection.contains("/tmp/build-host-1/daemon.sock"),
+            "{connection}"
+        );
+        assert!(!connection.contains('\u{1b}'), "{connection:?}");
+
+        let timeout =
+            anyhow::Error::new(thegn_svc::control::client::ControlBoundError::RequestTimeout);
+        let unknown_kind = classify_halt_failure(&timeout, false);
+        assert_eq!(unknown_kind, HaltFailureKind::OutcomeUnknown);
+        let unknown = halt_fallback_message(unknown_kind, &timeout);
+        assert!(unknown.contains("outcome unknown"), "{unknown}");
+        assert!(
+            unknown.contains("sessions may still be running"),
+            "{unknown}"
+        );
+
+        let before_request = anyhow::anyhow!("no live daemon");
+        assert_eq!(
+            classify_halt_failure(&before_request, true),
+            HaltFailureKind::ConnectionFailed
+        );
     }
 
     fn view() -> StatusView {

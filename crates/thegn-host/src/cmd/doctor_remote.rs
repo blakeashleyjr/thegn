@@ -14,6 +14,7 @@ use thegn_svc::vps::registry::VpsRecord;
 /// A `creating` ledger entry older than this is stale.
 const STALE_CREATING_SECS: i64 = 3600;
 const SPRITES_REVIEW_COMMAND: &str = "thegn env reap --provider sprites --unrecorded";
+const MAX_UNREADABLE_JOURNAL_NAMES: usize = 4;
 
 fn clean(value: &str) -> String {
     crate::merge_sweep::safe_display(value)
@@ -41,8 +42,9 @@ fn remote_envs(cfg: &Config) -> Vec<(&String, EnvProviderKind)> {
         .iter()
         .map(|(name, e)| (name, EnvProviderKind::of(e.provider.provider.trim())))
         .filter(|(name, kind)| {
-            cfg.env[*name].placement == thegn_core::config::PlacementMode::Ssh
-                || matches!(kind, EnvProviderKind::Sprites | EnvProviderKind::Vercel)
+            cfg.env[*name].placement != thegn_core::config::PlacementMode::AgentOnly
+                && (cfg.env[*name].placement == thegn_core::config::PlacementMode::Ssh
+                    || matches!(kind, EnvProviderKind::Sprites | EnvProviderKind::Vercel))
         })
         .collect();
     v.sort_by(|a, b| a.0.cmp(b.0));
@@ -107,6 +109,41 @@ fn channel_warning(clamped: bool, rows_empty: bool) -> Option<String> {
     (clamped && rows_empty).then(|| {
         "dev-only provider envs (not Sprites or Vercel) are configured but this instance runs on the stable channel, which ignores them; use the dev instance (THEGN_CHANNEL=dev)".to_string()
     })
+}
+
+/// A warning row naming journal files that could not be read; readable
+/// entries are still reported.
+fn unreadable_journal_warning(unreadable: &[String]) -> Option<serde_json::Value> {
+    (!unreadable.is_empty()).then(|| {
+        let names = unreadable
+            .iter()
+            .take(MAX_UNREADABLE_JOURNAL_NAMES)
+            .map(|name| escape_filename(name))
+            .collect::<Vec<_>>();
+        let omitted = unreadable.len().saturating_sub(names.len());
+        let omitted_note = if omitted == 0 {
+            String::new()
+        } else {
+            format!(", {omitted} more omitted")
+        };
+        serde_json::json!({
+            "warning": "sync journal has unreadable entries",
+            "sync_journal_error": format!("{}{}", names.join(", "), omitted_note),
+        })
+    })
+}
+
+fn escape_filename(value: &str) -> String {
+    value
+        .chars()
+        .map(|character| {
+            if character.is_control() {
+                character.escape_default().to_string()
+            } else {
+                character.to_string()
+            }
+        })
+        .collect()
 }
 
 fn report_preamble(rows: &[serde_json::Value]) -> Vec<String> {
@@ -179,15 +216,28 @@ fn warm_pool_report_line(
     })
 }
 
-/// Names of sandboxes bound to a worktree row of this env, or spares.
-fn bound_names(cfg: &Config, db: &thegn_core::db::Db, env_name: &str) -> BTreeSet<String> {
+/// Names of sandboxes bound to worktrees in any environment using this provider.
+/// `None` when the worktree table cannot be read: an empty set would list
+/// every ledger sandbox as unbound.
+fn bound_names(cfg: &Config, db: &thegn_core::db::Db, provider: &str) -> Option<BTreeSet<String>> {
     let mut out = BTreeSet::new();
-    for row in db.worktrees().unwrap_or_default() {
+    for row in db.worktrees().ok()? {
         let effective = db
             .effective_env_checked(&row.worktree, &row.repo_root)
             .ok()
             .flatten();
-        if effective.as_deref() != Some(env_name) {
+        let Some(env_name) = effective.as_deref() else {
+            continue;
+        };
+        let Some(env) = cfg.env.get(env_name) else {
+            continue;
+        };
+        let row_provider = match EnvProviderKind::of(env.provider.provider.trim()) {
+            EnvProviderKind::Sprites => "sprites",
+            EnvProviderKind::Vercel => "vercel",
+            _ => continue,
+        };
+        if row_provider != provider {
             continue;
         }
         if let Ok(Some(name)) = db.worktree_provider_sandbox(&row.worktree) {
@@ -199,14 +249,14 @@ fn bound_names(cfg: &Config, db: &thegn_core::db::Db, env_name: &str) -> BTreeSe
             out.insert(name);
         }
     }
-    out
+    Some(out)
 }
 
 pub(crate) fn json(cfg: &Config) -> serde_json::Value {
     let db = thegn_core::db::Db::open_read_only_current().ok().flatten();
-    let (journal, journal_error) = match sync_journal::list_at(&sync_journal::dir()) {
-        Ok(journal) => (journal, None),
-        Err(error) => (Vec::new(), Some(clean(&error.to_string()))),
+    let (journal, unreadable, journal_error) = match sync_journal::list_at(&sync_journal::dir()) {
+        Ok(view) => (view.entries, view.unreadable, None),
+        Err(error) => (Vec::new(), Vec::new(), Some(clean(&error.to_string()))),
     };
     let mut rows = json_with(
         cfg,
@@ -225,9 +275,14 @@ pub(crate) fn json(cfg: &Config) -> serde_json::Value {
             }
         }
         rows.push(serde_json::json!({
-            "warning": "sync journal unavailable",
+            "warning": "sync journal contains rejected entries",
             "sync_journal_error": error,
         }));
+    }
+    if let Some(warning) = unreadable_journal_warning(&unreadable)
+        && let Some(rows) = rows.as_array_mut()
+    {
+        rows.push(warning);
     }
     if let Some(warning) = channel_warning(
         crate::channel_state::clamped(thegn_core::channel::Feature::Providers),
@@ -281,16 +336,20 @@ pub(crate) fn json_with(
                 .iter()
                 .filter(|(_, s, at)| s == "creating" && now.saturating_sub(*at) > STALE_CREATING_SECS)
                 .count();
-            let unbound: Vec<String> = match db {
-                Some(db) => {
-                    let bound = bound_names(cfg, db, name);
-                    ledger
-                        .iter()
-                        .map(|(n, _, _)| n)
-                        .filter(|n| !bound.contains(*n))
-                        .filter(|n| !matches!(db.pool_spare_by_name(n), Ok(Some(_))))
-                        .map(|n| clean(n))
-                        .collect()
+            let mut unbound_error = String::new();
+            let unbound: Vec<String> = match db.map(|db| (db, bound_names(cfg, db, provider))) {
+                Some((db, Some(bound))) => ledger
+                    .iter()
+                    .map(|(n, _, _)| n)
+                    .filter(|n| !bound.contains(*n))
+                    .filter(|n| !matches!(db.pool_spare_by_name(n), Ok(Some(_))))
+                    .map(|n| clean(n))
+                    .collect(),
+                Some((_, None)) => {
+                    if !ledger.is_empty() {
+                        unbound_error = "could not read worktrees".to_string();
+                    }
+                    Vec::new()
                 }
                 None => Vec::new(),
             };
@@ -302,7 +361,8 @@ pub(crate) fn json_with(
                 != thegn_core::config::PlacementMode::Provider
             {
                 format!(
-                    "[env.{name}] has a provider table but placement = \"{placement}\": worktrees on it run on this machine, not in a sandbox; set placement = \"provider\""
+                    "[env.{}] has a provider table but placement = \"{placement}\": worktrees on it run on this machine, not in a sandbox; set placement = \"provider\"",
+                    clean(name)
                 )
             } else {
                 String::new()
@@ -350,7 +410,8 @@ pub(crate) fn json_with(
             };
             let credentials_warning = if implicit {
                 format!(
-                    "credentials are not forwarded until you approve them on this project's first launch; set model_credentials = \"upload\" in [env.{name}.provider] to forward them, or \"none\" to never send them"
+                    "credentials are not forwarded until you approve them on this project's first launch; set model_credentials = \"upload\" in [env.{}.provider] to forward them, or \"none\" to never send them",
+                    clean(name)
                 )
             } else {
                 String::new()
@@ -398,6 +459,7 @@ pub(crate) fn json_with(
                     ""
                 },
                 "unbound": unbound,
+                "unbound_error": unbound_error,
                 "forwarded_env": forwarded,
                 "git_token": !credential_free && sandbox.git.admits_git_token(),
                 "login_upload": login_upload,
@@ -495,7 +557,12 @@ pub(crate) fn report(cfg: &Config) {
                 .unwrap_or_default()
         };
         let unbound = names("unbound");
-        if !unbound.is_empty() {
+        if !s("unbound_error").is_empty() {
+            outln!(
+                "               unbound sandboxes: unknown ({})",
+                s("unbound_error")
+            );
+        } else if !unbound.is_empty() {
             outln!(
                 "               not bound to any worktree: {} (they may still bill; thegn env reap --provider {} lists them)",
                 unbound.join(", "),
@@ -548,6 +615,7 @@ mod tests {
             instance_id: String::new(),
             ip: String::new(),
             created_at,
+            intent_id: None,
             owner: String::new(),
             account: String::new(),
             worktree: String::new(),
@@ -745,6 +813,7 @@ mod tests {
                 "pool_size_config",
                 "review",
                 "unbound",
+                "unbound_error",
                 "forwarded_env",
                 "git_token",
                 "login_upload",
@@ -763,6 +832,34 @@ mod tests {
         assert_eq!(row["ledger"]["ready"], 2);
         assert_eq!(row["ledger"]["creating"], 1);
         assert_eq!(row["ledger"]["stale_creating"], 1);
+    }
+
+    #[test]
+    fn unbound_inventory_counts_bindings_from_other_same_provider_envs() {
+        let _state = IsolatedState::new();
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        db.set_worktree_env("/wt/first", "first").unwrap();
+        let mut cfg = cfg_with("sprites");
+        let mut first = cfg.env.remove("remote").unwrap();
+        first.provider.id = "bound-sandbox".into();
+        cfg.env.insert("first".into(), first.clone());
+        let mut second = first;
+        second.provider.id = "second-sandbox".into();
+        cfg.env.insert("second".into(), second);
+        let sandbox =
+            crate::provider_factory::provider_sandbox_name_checked(&cfg, "/wt/first", "first")
+                .unwrap()
+                .unwrap();
+        let records = [rec(&sandbox, "sprites", "ready", 0)];
+
+        let out = json_with(&cfg, Some(&db), &records, 0, &[]);
+        let second = out
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["env"] == "second")
+            .unwrap();
+        assert_eq!(second["unbound"], serde_json::json!([]));
     }
 
     #[test]
@@ -887,6 +984,25 @@ mod tests {
     }
 
     #[test]
+    fn doctor_warns_about_unreadable_journal_entries() {
+        assert_eq!(unreadable_journal_warning(&[]), None);
+
+        let mut names = vec!["aa.json".into(), "b\u{1b}b.json".into()];
+        names.extend((0..MAX_UNREADABLE_JOURNAL_NAMES).map(|index| format!("other-{index}.json")));
+        let warning = unreadable_journal_warning(&names).unwrap();
+
+        assert_eq!(warning["warning"], "sync journal has unreadable entries");
+        let error = warning["sync_journal_error"].as_str().unwrap();
+        assert!(error.contains("aa.json"));
+        assert!(error.contains("b\\u{1b}b.json"));
+        assert!(error.contains("2 more omitted"));
+        assert!(!error.chars().any(char::is_control));
+        let preamble = report_preamble(&[warning]);
+        assert_eq!(preamble.len(), 1);
+        assert!(preamble[0].contains("unreadable entries: aa.json"));
+    }
+
+    #[test]
     fn doctor_lists_failed_sync_entries_for_their_env() {
         let _state = IsolatedState::new();
         let cfg = cfg_with("sprites");
@@ -959,5 +1075,57 @@ mod tests {
                 .unwrap()
                 .contains('/')
         );
+    }
+
+    #[test]
+    fn warnings_sanitize_control_characters_in_env_names() {
+        let _state = IsolatedState::new();
+        let mut cfg = cfg_with("sprites");
+        let mut env = cfg.env.remove("remote").unwrap();
+        env.placement = thegn_core::config::PlacementMode::Local;
+        cfg.env.insert("re\u{1b}[2Jmote".into(), env);
+
+        let out = json_with(&cfg, None, &[], 0, &[]);
+        let row = &out.as_array().unwrap()[0];
+        let placement = row["placement_warning"].as_str().unwrap();
+        let credentials = row["credentials_warning"].as_str().unwrap();
+        assert!(
+            placement.starts_with("[env.re\u{fffd}[2Jmote]"),
+            "{placement}"
+        );
+        assert!(
+            credentials.contains("[env.re\u{fffd}[2Jmote.provider]"),
+            "{credentials}"
+        );
+        assert!(!placement.contains('\u{1b}') && !credentials.contains('\u{1b}'));
+    }
+
+    #[test]
+    fn unreadable_worktrees_are_not_reported_as_unbound() {
+        let _state = IsolatedState::new();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.sqlite");
+        let db = thegn_core::db::Db::open_at(&path).unwrap();
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch("DROP TABLE worktrees")
+            .unwrap();
+        let records = [rec("live-1", "sprites", "ready", 0)];
+
+        let out = json_with(&cfg_with("sprites"), Some(&db), &records, 0, &[]);
+        let row = &out.as_array().unwrap()[0];
+        assert_eq!(row["unbound"], serde_json::json!([]));
+        assert_eq!(row["unbound_error"], "could not read worktrees");
+    }
+
+    #[test]
+    fn readable_worktrees_leave_unbound_error_empty() {
+        let _state = IsolatedState::new();
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        let records = [rec("orphan-1", "sprites", "ready", 0)];
+        let out = json_with(&cfg_with("sprites"), Some(&db), &records, 0, &[]);
+        let row = &out.as_array().unwrap()[0];
+        assert_eq!(row["unbound"], serde_json::json!(["orphan-1"]));
+        assert_eq!(row["unbound_error"], "");
     }
 }

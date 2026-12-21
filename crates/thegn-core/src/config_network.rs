@@ -11,12 +11,12 @@ config_enum! {
     /// `[network] mode` — how offline is decided.
     ///
     /// - `Auto` (default): passive detection. Consecutive network failures flip
-    ///   the app to offline (pausing remote refreshes + remote MCP acquisition);
-    ///   any success restores it.
+    ///   the app to offline, pausing remote refreshes; MCP processes may still
+    ///   need network access. Any success restores it.
     /// - `Online`: force-treat the network as available — never auto-disable
     ///   (opt out of detection).
-    /// - `Offline`: force offline (airplane mode) — skip all remote refreshes and
-    ///   network-acquired MCPs regardless of reachability.
+    /// - `Offline`: force offline detection — skip remote refreshes regardless
+    ///   of reachability. Network MCP processes may still attempt network access.
     pub enum NetworkMode: "network mode" {
         Auto = "auto",
         Online = "online" | "on",

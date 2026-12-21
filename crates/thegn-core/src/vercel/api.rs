@@ -129,7 +129,7 @@ fn status_of(s: &str) -> SessionStatus {
         "running" => SessionStatus::Running,
         "stopping" => SessionStatus::Stopping,
         "stopped" => SessionStatus::Stopped,
-        "failed" => SessionStatus::Failed,
+        "failed" | "build_failed" => SessionStatus::Failed,
         "aborted" => SessionStatus::Aborted,
         "snapshotting" => SessionStatus::Snapshotting,
         _ => SessionStatus::Unknown,
@@ -387,10 +387,15 @@ fn checked_base(base: &str) -> Result<&str, ApiParseError> {
     let rest = base
         .strip_prefix("https://")
         .ok_or_else(|| bad("vercel: api base must be https"))?;
+    // `@` would make everything before it userinfo (so `https://api.vercel.com@evil`
+    // sends the bearer token to `evil`), and a backslash is a path separator to some
+    // URL parsers.
     if rest.is_empty()
-        || rest
-            .bytes()
-            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control() || b == b'?' || b == b'#')
+        || rest.bytes().any(|b| {
+            b.is_ascii_whitespace()
+                || b.is_ascii_control()
+                || matches!(b, b'?' | b'#' | b'@' | b'\\')
+        })
     {
         return Err(bad("vercel: invalid api base"));
     }
@@ -437,8 +442,10 @@ pub fn session_url(
         || (tail.starts_with('/')
             && !tail.contains("..")
             && !tail.bytes().any(|b| {
+                // `%` too: `/%2e%2e/` is `..` once the server decodes it.
                 b == b'?'
                     || b == b'#'
+                    || b == b'%'
                     || b == b'\\'
                     || b.is_ascii_whitespace()
                     || b.is_ascii_control()
@@ -909,6 +916,7 @@ mod tests {
             ("stopped", SessionStatus::Stopped),
             (" STOPPED ", SessionStatus::Stopped),
             ("failed", SessionStatus::Failed),
+            ("build_failed", SessionStatus::Failed),
             ("aborted", SessionStatus::Aborted),
             ("snapshotting", SessionStatus::Snapshotting),
             ("Snapshotting", SessionStatus::Snapshotting),
@@ -942,6 +950,15 @@ mod tests {
     }
 
     #[test]
+    fn list_response_preserves_build_failure_status() {
+        let (items, _) = parse_list_page(&json!({
+            "sandboxes": [{"name": "failed-build", "status": "build_failed"}]
+        }))
+        .unwrap();
+        assert_eq!(items[0].status, SessionStatus::Failed);
+    }
+
+    #[test]
     fn urls() {
         let b = "https://api.vercel.com/";
         assert_eq!(
@@ -970,6 +987,28 @@ mod tests {
         for t in ["cmd", "/a/../b", "/a?x", "/a#x", "/a b"] {
             assert!(session_url(b, &scope(), "s", t).is_err(), "{t}");
         }
+    }
+
+    /// The base's authority must be the API host itself, and an encoded `..`
+    /// must not slip through the tail check.
+    #[test]
+    fn urls_refuse_userinfo_and_encoded_traversal() {
+        for base in [
+            "https://api.vercel.com@evil.example",
+            "https://user:pw@api.vercel.com",
+            "https://api.vercel.com\\@evil.example",
+        ] {
+            assert!(sandbox_url(base, &scope(), "a").is_err(), "{base}");
+            assert!(session_url(base, &scope(), "s", "/cmd").is_err(), "{base}");
+        }
+        let backslash_without_userinfo = "https://api.vercel.com\\evil.example";
+        assert!(sandbox_url(backslash_without_userinfo, &scope(), "a").is_err());
+        assert!(session_url(backslash_without_userinfo, &scope(), "s", "/cmd").is_err());
+        let b = "https://api.vercel.com";
+        for t in ["/%2e%2e/sandboxes", "/a/%2E%2E/b", "/cmd%2fx"] {
+            assert!(session_url(b, &scope(), "s", t).is_err(), "{t}");
+        }
+        assert!(session_url(b, &scope(), "s", "/cmd/c_1/logs").is_ok());
     }
 
     #[test]

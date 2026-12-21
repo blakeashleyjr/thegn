@@ -21,7 +21,8 @@ Use `thegn automations test <rule> --fixture event.json` (or `--event '<json>'`)
 to evaluate one rule against a normalized event. This is a pure dry run: it does
 not execute an action and does not open or write the live state database. The
 optional `--at <unix-seconds>` supplies the evaluation clock; otherwise the
-fixture's `occurred_at` is used.
+fixture's `occurred_at` is used. A fixture file is read with a 64 KB limit;
+a larger file is refused.
 
 Rules can react to notifications, agent attention/completion/failure, PR facts,
 landed merges, worktree idleness, disk pressure, inbox items and matched issues.
@@ -57,10 +58,13 @@ These rules are deliberately weaker than config rules:
 - The id is always `lead:<name>`, where the name is 1 to 48 characters of
   `a-z`, `0-9`, `_` and `-`. A name that matches a config rule is refused.
 - The rule may only use `notify.push`, `sessions.open` and `lead.wake`, plus
-  `pipeline.start` at autonomy `propose` (which raises an approval). A rule that
-  uses `merge.add`, `merge.drain`, `tools.run`, `merge` autonomy or any other
-  action is refused when it is written. It is also skipped every time rules are
-  evaluated, so a row written straight into the database cannot escalate.
+  `pipeline.start`. A start rule requesting `review` or `merge` is stored
+  disarmed and raises an owner approval request bound to its stored body; it
+  cannot run until that approval is granted. A rule that uses `merge.add`,
+  `merge.drain`, `tools.run` or any other action is refused when it is written.
+  It is also skipped every time rules are evaluated unless its current body has
+  a matching owner approval, so a row written straight into the database
+  cannot escalate.
 - `max_per_hour` and `max_action_per_hour` are capped at the config defaults.
 - Removing a rule and writing it again keeps its throttle state and audit
   history.
@@ -77,7 +81,11 @@ rules after the config rules with the trusted layer `lead`, and the reply to
 - the rule is disabled.
 
 `thegn api call automations.test` dry-runs a Lead rule by name. `thegn
-automations test` and `thegn automations list` read config only.
+automations test` reads config only. `thegn automations list` also reads
+stored Lead rules, rules awaiting arming, the pause state and recent audited
+outcomes from the state database. Opening the database may create or migrate
+it, and startup pruning may update state; only the list queries themselves are
+read-only.
 `automations.runs` returns the newest audited runs, up to 200.
 
 ## Managing stored rules from the CLI
@@ -89,14 +97,21 @@ automations test` and `thegn automations list` read config only.
 - `thegn automations rm <name>` removes a stored rule. Config rules are
   read-only.
 - `thegn automations runs [rule] [--limit N] [--json]` shows recent audited runs:
-  time, rule, trigger, action, outcome, autonomy and error.
+  time, rule, trigger, action, outcome, autonomy, typed headless capability
+  code when present, and error. Capability holds are audited as skips before
+  admission, so they do not spend the rule once key or spawn budget.
+  Human output makes terminal controls in stored/provider text inert; `--json`
+  preserves the machine-readable values.
 - `thegn automations pause` and `resume`: see Pause and resume below.
 
-CLI-added rules are Lead-class: they use the restricted action list, can never
-be `merge`, and may use `pipeline.start` only at `propose`. Trusted unattended
-rules (`pipeline.start` at `review` or `merge`, `merge.add`, `merge.drain`,
-`tools.run`) belong in `[[automations.rules]]` in config.toml. Letting an
-operator store trusted rules through an Admin put is planned.
+CLI-added rules are Lead-class: they use the restricted action list and may
+request `pipeline.start` at `review` or `merge`, but a new or edited request is
+stored disarmed until an owner approves the exact stored body. Editing the
+body revokes the approval. The approval description quotes and escapes
+selector values, marks truncated values, and replaces free-text predicates
+with `<free text>`. Trusted unattended rules (`merge.add`,
+`merge.drain`, `tools.run`) belong in `[[automations.rules]]` in config.toml.
+Letting an operator store those trusted actions through an Admin put is planned.
 
 ## Schedules
 
@@ -208,7 +223,9 @@ the API, MCP or the Lead's tool surface except by authoring a rule.
 ## Autonomy
 
 `autonomy = "propose" | "review" | "merge"` (default `review`) is the ceiling a
-rule runs at. `propose` starts nothing: it raises an approval request instead.
+rule runs at. `pipeline.start` at `propose` starts nothing and raises an
+approval request instead. Other spawn actions that run at `propose` count
+against the shared spawn and lane budgets as applicable.
 `review` and `merge` both start the pipeline today; the difference is the
 recorded ceiling, which the stage executor enforces at land. Unattended
 `merge` autonomy is **not yet enabled in this release**. Keep every `merge`
@@ -219,19 +236,22 @@ sealed gate has no network, so a gate that downloads dependencies or runs
 `nix develop` cannot run sealed.
 
 The stage executor's validations run inside the lane worktree's sealed
-sandbox, never on the host. A worktree without a sealed sandbox records an
-environment error ("unattended validation needs a sealed sandbox for this
-worktree") and runs nothing.
+sandbox, never on the host. They start with a cleared environment and receive
+only the sealed sandbox's allowlisted variables and the sandbox spec's
+configured environment, with sensitive keys filtered. A worktree without a
+sealed sandbox records an environment error ("unattended validation needs a
+sealed sandbox for this worktree") and runs nothing.
 
 Two safety rules apply now:
 
 1. `merge` requires a structural-only `if`. The only free-text predicate is
    `message_regex` (for `issue_matched` the message is the issue title). A
-   config rule with free text is capped at `review` with a warning; a Lead rule
-   asking for `merge` is refused.
-2. A rule authored by the Lead (origin `lead`) is never `merge`. It may use only
-   `notify.push`, `sessions.open` and `lead.wake`, plus `pipeline.start` at
-   `propose`. This is refused when written and capped again when loaded.
+   config rule with free text is capped at `review` with a warning; a Lead
+   `pipeline.start` request for `merge` stays disarmed until owner approval.
+2. A rule authored by the Lead may use only `notify.push`, `sessions.open` and
+   `lead.wake`, plus `pipeline.start`. A `pipeline.start` request at `review`
+   or `merge` is disarmed until an owner approves its exact stored body; other
+   Lead actions cannot request `merge`.
 
 Untrusted text (issue titles and bodies, notification text) never becomes a
 command, path, branch name, scope, rule or autonomy level.
@@ -256,11 +276,16 @@ max_spawns_per_day = 12   # automation spawns in a rolling 24 h window
 - An active lane is a tracker issue with a dispatch row that an automation
   rule started and that is either active or still has a running session (a
   row marked done while its worker runs still holds its slot), plus each
-  `pipeline.start` run still in flight. Manual dispatches never count; autopilot runs and the Lead's manual spawns do.
+  `pipeline.start` or `autopilot.run` run still in flight (a run left
+  unfinished by a crash stops holding its lane after six hours, though it
+  still counts as a spawn for the 24 h window). Manual dispatches never
+  count; autopilot runs and the Lead's manual spawns do.
 - A spawn is a `pipeline.start`, `sessions.open`, `lead.wake` or `autopilot.run` run that
   succeeded, failed, timed out or is still in flight (a failed or timed-out
-  run may still have started something; a `propose` start is not a spawn: it
-  starts nothing), plus each stage the executor advances an automation lane
+  run may still have started something; a `pipeline.start` at `propose` is
+  not a spawn: it starts nothing, but approving the proposal records its start
+  as a `pipeline.start` spawn of the proposal's rule. The other actions open a
+  session at any autonomy, so they count at `propose` too), plus each stage the executor advances an automation lane
   to. Several rules firing on one event share the budget: each takes a slot
   in turn, and the ones past the limit are skipped. Audit pruning never drops
   a spawn inside the 24 h window.
@@ -290,6 +315,9 @@ started:
 - it kills every live session an automation rule opened or a Lead opened;
 - it cancels in-flight executor validations;
 - it prints what it stopped.
+
+If the dispatch roster cannot be read, pause warns that other automation
+sessions may still be running.
 
 `--keep-sessions` sets the flag but leaves running sessions alone. The Lead
 tab itself stays open: it is your chat. A headless Lead turn (a `lead.wake`

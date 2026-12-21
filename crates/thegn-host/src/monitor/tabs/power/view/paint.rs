@@ -127,7 +127,10 @@ pub(super) fn paint_battery(grid: &mut CellGrid, rect: Rect, model: &PowerModel)
             );
         }
     }
-    if model.telemetry_battery_history.is_empty() && rect.rows > 0 {
+    if model.telemetry_battery_history.is_empty()
+        && rect.rows > 0
+        && row.saturating_add(model.adapters.len()) < rect.rows.saturating_sub(1)
+    {
         put_line(
             grid,
             rect,

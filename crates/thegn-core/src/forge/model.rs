@@ -151,6 +151,12 @@ pub struct PrAuthor {
 pub struct PrStatus {
     pub number: u64,
     pub title: String,
+    /// PR description returned by providers that expose it.
+    #[serde(default)]
+    pub body: Option<String>,
+    /// Labels present when the provider status was fetched.
+    #[serde(default)]
+    pub labels: Vec<String>,
     pub state: String, // OPEN | CLOSED | MERGED
     pub url: String,
     /// Old cache rows deserialize as unknown and cannot authorize own-PR work.
@@ -530,15 +536,16 @@ pub fn pr_url_in_repo(url: &str, nwo: &str) -> bool {
 /// `(source_ref, message)` rows, where `source_ref` is
 /// `ghn:<thread id>:<updated_at>` — stable per mention event, so the
 /// emit-once store dedupe fires exactly once per (re-)mention. Pure.
-pub fn parse_mention_notifications(json: &str, nwo: &str) -> Vec<(String, String)> {
-    let v: serde_json::Value = match serde_json::from_str(json) {
-        Ok(v) => v,
-        Err(_) => return Vec::new(),
-    };
-    let Some(items) = v.as_array() else {
-        return Vec::new();
-    };
-    items
+pub fn parse_mention_notifications(
+    json: &str,
+    nwo: &str,
+) -> Result<Vec<(String, String)>, ForgeError> {
+    let v: serde_json::Value = serde_json::from_str(json)
+        .map_err(|error| ForgeError::Other(format!("notification parse error: {error}")))?;
+    let items = v
+        .as_array()
+        .ok_or_else(|| ForgeError::Other("notification response was not an array".into()))?;
+    Ok(items
         .iter()
         .filter(|n| {
             n.pointer("/reason").and_then(|r| r.as_str()) == Some("mention")
@@ -563,7 +570,7 @@ pub fn parse_mention_notifications(json: &str, nwo: &str) -> Vec<(String, String
                 format!("mentioned in {kind}: {title}"),
             ))
         })
-        .collect()
+        .collect())
 }
 
 /// Parse the GraphQL reviewThreads response into rows (unresolved first).
@@ -693,14 +700,37 @@ pub struct PrConversation {
     pub comments: Vec<PrComment>,
     #[serde(default)]
     pub reviews: Vec<PrReview>,
+    /// True when the provider says more review pages exist. Consumers that
+    /// derive decisions from the full review history must defer those decisions.
+    #[serde(default)]
+    pub reviews_truncated: bool,
     #[serde(default)]
     pub threads: Vec<ReviewThread>,
+    /// The provider reported that `threads` holds every review thread (no
+    /// further page). False when unknown, so absence proves nothing.
+    #[serde(default)]
+    pub threads_complete: bool,
 }
 
 /// A parsed unified diff for the Files tab.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PrDiff {
     pub files: Vec<DiffFile>,
+}
+
+impl PrDiff {
+    /// Clear line anchors from cached hunks whose headers cannot be parsed.
+    /// Older snapshots may contain counters inherited from the prior hunk.
+    pub(crate) fn clear_malformed_hunk_anchors(&mut self) {
+        for hunk in self.files.iter_mut().flat_map(|file| &mut file.hunks) {
+            if parse_hunk_header(&hunk.header).is_none() {
+                for line in &mut hunk.lines {
+                    line.old_lineno = None;
+                    line.new_lineno = None;
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -749,8 +779,11 @@ pub enum DiffLineKind {
 /// anything it can't classify is skipped rather than panicking.
 pub fn parse_unified_diff(raw: &str) -> PrDiff {
     let mut files: Vec<DiffFile> = Vec::new();
-    let mut old_no = 0u64;
-    let mut new_no = 0u64;
+    let mut mode_info: Vec<bool> = Vec::new();
+    // `None` while the current hunk's header was unparsable (or before any
+    // hunk): its lines then carry no line numbers rather than inheriting the
+    // previous hunk's counters, so inline comments on them are refused.
+    let mut counters: Option<(u64, u64)> = None;
     for line in raw.lines() {
         if let Some(rest) = line.strip_prefix("diff --git ") {
             files.push(DiffFile {
@@ -759,44 +792,65 @@ pub fn parse_unified_diff(raw: &str) -> PrDiff {
                 is_submodule: false,
                 hunks: Vec::new(),
             });
+            counters = None;
+
+            mode_info.push(false);
             continue;
         }
         let Some(file) = files.last_mut() else {
             continue; // preamble before any `diff --git`
         };
-        if line.starts_with("index ")
-            && line
+        // Extended headers and the `---`/`+++` pair precede a file's first
+        // hunk. Inside a hunk the same spellings are body lines: deleting a
+        // `-- comment` line prints `--- comment`, adding `++x` prints `+++x`.
+        let in_header = file.hunks.is_empty();
+        if in_header && let Some(index_line) = line.strip_prefix("index ") {
+            if index_line
+                .split_whitespace()
+                .nth(1)
+                .is_some_and(|mode| mode.parse::<u32>().is_ok())
+                && let Some(known) = mode_info.last_mut()
+            {
+                *known = true;
+            }
+            if index_line
                 .split_whitespace()
                 .any(|part| part.eq_ignore_ascii_case("160000"))
+            {
+                file.is_submodule = true;
+            }
+        }
+        if in_header
+            && (line.starts_with("new file mode 160000")
+                || line.starts_with("deleted file mode 160000")
+                || line.starts_with("old mode 160000")
+                || line.starts_with("new mode 160000"))
         {
             file.is_submodule = true;
-        }
-        if line.starts_with("new file mode 160000")
-            || line.starts_with("deleted file mode 160000")
-            || line.starts_with("old mode 160000")
-            || line.starts_with("new mode 160000")
-            || line
-                .strip_prefix('+')
-                .or_else(|| line.strip_prefix('-'))
-                .is_some_and(|body| body.starts_with("Subproject commit "))
+            if let Some(known) = mode_info.last_mut() {
+                *known = true;
+            }
+        } else if in_header
+            && (line.starts_with("new file mode ")
+                || line.starts_with("deleted file mode ")
+                || line.starts_with("old mode ")
+                || line.starts_with("new mode "))
+            && let Some(known) = mode_info.last_mut()
         {
-            file.is_submodule = true;
+            *known = true;
         }
-        if let Some(p) = line.strip_prefix("--- ") {
+        if in_header && let Some(p) = line.strip_prefix("--- ") {
             file.old_path = strip_ab(p);
             continue;
         }
-        if let Some(p) = line.strip_prefix("+++ ") {
+        if in_header && let Some(p) = line.strip_prefix("+++ ") {
             if let Some(np) = strip_ab(p) {
                 file.path = np;
             }
             continue;
         }
         if line.starts_with("@@") {
-            if let Some((os, ns)) = parse_hunk_header(line) {
-                old_no = os;
-                new_no = ns;
-            }
+            counters = parse_hunk_header(line);
             file.hunks.push(DiffHunk {
                 header: line.to_string(),
                 lines: Vec::new(),
@@ -814,21 +868,22 @@ pub fn parse_unified_diff(raw: &str) -> PrDiff {
             _ => continue, // `\ No newline at end of file`, stray lines, etc.
         };
         let text = line[1..].to_string();
-        let (old_lineno, new_lineno) = match kind {
-            DiffLineKind::Context => {
-                let pair = (Some(old_no), Some(new_no));
-                old_no += 1;
-                new_no += 1;
+        let (old_lineno, new_lineno) = match (kind, counters.as_mut()) {
+            (_, None) => (None, None),
+            (DiffLineKind::Context, Some((old_no, new_no))) => {
+                let pair = (Some(*old_no), Some(*new_no));
+                *old_no += 1;
+                *new_no += 1;
                 pair
             }
-            DiffLineKind::Add => {
-                let n = Some(new_no);
-                new_no += 1;
+            (DiffLineKind::Add, Some((_, new_no))) => {
+                let n = Some(*new_no);
+                *new_no += 1;
                 (None, n)
             }
-            DiffLineKind::Del => {
-                let o = Some(old_no);
-                old_no += 1;
+            (DiffLineKind::Del, Some((old_no, _))) => {
+                let o = Some(*old_no);
+                *old_no += 1;
                 (o, None)
             }
         };
@@ -838,6 +893,19 @@ pub fn parse_unified_diff(raw: &str) -> PrDiff {
             new_lineno,
             old_lineno,
         });
+    }
+    // Fallback for a gitlink diff without mode headers: its whole body is
+    // `Subproject commit <sha>` lines. One such line inside an ordinary text
+    // file's changes is source text, not a gitlink.
+    for (index, file) in files.iter_mut().enumerate() {
+        let mut body = file.hunks.iter().flat_map(|h| &h.lines).peekable();
+        if !mode_info[index]
+            && !file.is_submodule
+            && body.peek().is_some()
+            && body.all(|l| l.text.starts_with("Subproject commit "))
+        {
+            file.is_submodule = true;
+        }
     }
     PrDiff { files }
 }
@@ -905,14 +973,44 @@ pub fn parse_conversation(v: &serde_json::Value) -> PrConversation {
         .iter()
         .filter_map(review_from_node)
         .collect();
-    let threads = node_array("/reviewThreads/nodes")
-        .iter()
+    let reviews_truncated = pr
+        .pointer("/reviews/pageInfo/hasNextPage")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let thread_nodes = pr
+        .pointer("/reviewThreads/nodes")
+        .and_then(|n| n.as_array());
+    let valid_thread_list = thread_nodes.is_some_and(|nodes| {
+        nodes.iter().all(|node| {
+            node.is_object()
+                && node
+                    .pointer("/id")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|id| !id.trim().is_empty())
+                && node
+                    .pointer("/comments/nodes")
+                    .and_then(|comments| comments.as_array())
+                    .is_some_and(|comments| comments.iter().all(serde_json::Value::is_object))
+        })
+    });
+    let threads = thread_nodes
+        .into_iter()
+        .flatten()
+        .filter(|node| node.is_object())
         .map(thread_from_node)
         .collect();
+    // Only an explicit end page and a structurally valid list prove absence.
+    let threads_complete = pr
+        .pointer("/reviewThreads/pageInfo/hasNextPage")
+        .and_then(serde_json::Value::as_bool)
+        == Some(false)
+        && valid_thread_list;
     PrConversation {
         comments,
         reviews,
+        reviews_truncated,
         threads,
+        threads_complete,
     }
 }
 
@@ -1134,13 +1232,31 @@ mod tests {
              "repository":{"full_name":"other/repo"},
              "subject":{"title":"elsewhere","type":"Issue"}}
         ]"#;
-        let rows = parse_mention_notifications(json, "o/r");
+        let rows = parse_mention_notifications(json, "o/r").unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].0, "ghn:11:2026-08-20T10:00:00Z");
         assert!(rows[0].1.contains("fix the panel"), "{}", rows[0].1);
-        // Garbage / non-array payloads parse to nothing.
-        assert!(parse_mention_notifications("not json", "o/r").is_empty());
-        assert!(parse_mention_notifications("{}", "o/r").is_empty());
+        assert!(matches!(
+            parse_mention_notifications("not json", "o/r"),
+            Err(ForgeError::Other(_))
+        ));
+        assert!(matches!(
+            parse_mention_notifications("{}", "o/r"),
+            Err(ForgeError::Other(_))
+        ));
+    }
+
+    #[test]
+    fn notification_parser_distinguishes_malformed_from_valid_empty_output() {
+        assert!(parse_mention_notifications("[]", "o/r").unwrap().is_empty());
+        assert!(matches!(
+            parse_mention_notifications("not json", "o/r"),
+            Err(ForgeError::Other(_))
+        ));
+        assert!(matches!(
+            parse_mention_notifications("{}", "o/r"),
+            Err(ForgeError::Other(_))
+        ));
     }
 
     #[test]
@@ -1352,6 +1468,40 @@ mod tests {
         assert_eq!(serde_json::from_str::<PrDiff>(&json).unwrap(), diff);
     }
 
+    /// THE-3378: an unparsable `@@` header must not inherit the previous
+    /// hunk's counters; its lines carry no line numbers so inline comments on
+    /// them are refused instead of anchoring to the wrong line.
+    #[test]
+    fn malformed_hunk_header_yields_no_line_numbers() {
+        let raw = [
+            "diff --git a/f.rs b/f.rs",
+            "--- a/f.rs",
+            "+++ b/f.rs",
+            "@@ -10,2 +10,2 @@",
+            " ctx",
+            "+add",
+            "@@ garbage @@",
+            " ctx2",
+            "+add2",
+            "-del2",
+            "@@ -40,1 +41,1 @@",
+            " ctx3",
+        ]
+        .join("\n");
+        let diff = parse_unified_diff(&raw);
+        let hunks = &diff.files[0].hunks;
+        assert_eq!(hunks.len(), 3);
+        assert_eq!(hunks[0].lines[1].new_lineno, Some(11));
+        for line in &hunks[1].lines {
+            assert_eq!((line.old_lineno, line.new_lineno), (None, None), "{line:?}");
+        }
+        assert_eq!(
+            (hunks[2].lines[0].old_lineno, hunks[2].lines[0].new_lineno),
+            (Some(40), Some(41)),
+            "a later valid header recovers"
+        );
+    }
+
     #[test]
     fn git_header_path_keeps_spaces_in_binary_paths() {
         // Binary / rename-only diffs emit no `+++` header, so `git_header_path`
@@ -1378,6 +1528,72 @@ mod tests {
         );
         assert_eq!(diff.files.len(), 1);
         assert!(diff.files[0].is_submodule);
+        // A gitlink diff without the mode/index markers still classifies.
+        let bare = parse_unified_diff(
+            "diff --git a/vendor/lib b/vendor/lib\n--- a/vendor/lib\n+++ b/vendor/lib\n@@ -1 +1 @@\n-Subproject commit aaaaaaa\n+Subproject commit bbbbbbb\n",
+        );
+        assert!(bare.files[0].is_submodule);
+    }
+
+    #[test]
+    fn explicit_regular_file_mode_overrides_subproject_body_heuristic() {
+        let diff = parse_unified_diff(
+            "diff --git a/notes.txt b/notes.txt\nindex aaaaaaa..bbbbbbb 100644\n--- a/notes.txt\n+++ b/notes.txt\n@@ -1 +1 @@\n-Subproject commit aaaaaaa\n+Subproject commit bbbbbbb\n",
+        );
+        assert!(!diff.files[0].is_submodule);
+    }
+
+    /// A text file whose change merely mentions `Subproject commit` among other
+    /// lines is reviewable source, not a gitlink (the Files tab refuses inline
+    /// comments on submodules).
+    #[test]
+    fn unified_diff_text_mentioning_subproject_commit_is_not_a_submodule() {
+        let raw = [
+            "diff --git a/docs/submodules.md b/docs/submodules.md",
+            "index 1111111..2222222 100644",
+            "--- a/docs/submodules.md",
+            "+++ b/docs/submodules.md",
+            "@@ -1,1 +1,3 @@",
+            " # Submodules",
+            "+Git prints a gitlink as:",
+            "+Subproject commit 0123456789abcdef",
+        ]
+        .join("\n");
+        let diff = parse_unified_diff(&raw);
+        assert!(!diff.files[0].is_submodule);
+    }
+
+    /// Deleting a line whose text starts `-- ` (an SQL/Lua/Haskell comment)
+    /// prints `--- …` inside the hunk; adding `++…` prints `+++…`. Those are
+    /// body lines, not file headers: the paths and line anchors must survive.
+    #[test]
+    fn unified_diff_triple_dash_and_plus_inside_hunk_are_body_lines() {
+        let raw = [
+            "diff --git a/db/schema.sql b/db/schema.sql",
+            "index 1111111..2222222 100644",
+            "--- a/db/schema.sql",
+            "+++ b/db/schema.sql",
+            "@@ -1,3 +1,3 @@",
+            " create table t (id int);",
+            "--- old comment",
+            "+++ new comment",
+            " select 1;",
+        ]
+        .join("\n");
+        let diff = parse_unified_diff(&raw);
+        let file = &diff.files[0];
+        assert_eq!(file.path, "db/schema.sql");
+        assert_eq!(file.old_path.as_deref(), Some("db/schema.sql"));
+        let lines = &file.hunks[0].lines;
+        assert_eq!(lines.len(), 4, "{lines:?}");
+        assert_eq!(lines[1].kind, DiffLineKind::Del);
+        assert_eq!(lines[1].text, "-- old comment");
+        assert_eq!(lines[1].old_lineno, Some(2));
+        assert_eq!(lines[2].kind, DiffLineKind::Add);
+        assert_eq!(lines[2].text, "++ new comment");
+        assert_eq!(lines[2].new_lineno, Some(2));
+        assert_eq!(lines[3].old_lineno, Some(3));
+        assert_eq!(lines[3].new_lineno, Some(3));
     }
 
     #[test]
@@ -1439,6 +1655,31 @@ mod tests {
             spawn_err(Error::from(ErrorKind::PermissionDenied)),
             GhError::Other(_)
         ));
+    }
+
+    #[test]
+    fn parse_conversation_marks_threads_complete_only_without_a_next_page() {
+        let page = |has_next: serde_json::Value| serde_json::json!({"reviewThreads":{"pageInfo":{"hasNextPage":has_next},"nodes":[]}});
+        assert!(parse_conversation(&page(serde_json::json!(false))).threads_complete);
+        assert!(!parse_conversation(&page(serde_json::json!(true))).threads_complete);
+        assert!(
+            !parse_conversation(&serde_json::json!({"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":null}}))
+                .threads_complete
+        );
+        assert!(
+            !parse_conversation(&serde_json::json!({"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[null]}}))
+                .threads_complete
+        );
+        assert!(
+            !parse_conversation(&serde_json::json!({"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[{"id":"THREAD","comments":{"nodes":[null]}}]}}))
+                .threads_complete
+        );
+        // A payload without pageInfo (an older query or another provider)
+        // proves nothing about absent threads.
+        assert!(
+            !parse_conversation(&serde_json::json!({"reviewThreads":{"nodes":[]}}))
+                .threads_complete
+        );
     }
 
     #[test]

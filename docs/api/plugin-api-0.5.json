@@ -2645,7 +2645,6 @@
     "pr.status",
     "calendar.events",
     "calendar.clocks",
-    "calendar.ingest",
     "notify.push",
     "automations.list",
     "automations.test",

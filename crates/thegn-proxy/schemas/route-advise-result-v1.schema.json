@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Gateway route.advise result v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "lane_ids"
+  ],
+  "properties": {
+    "lane_ids": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  }
+}

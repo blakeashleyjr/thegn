@@ -59,8 +59,6 @@ impl PathExpansionContext {
     }
 }
 
-#[cfg(test)]
-pub(crate) use crate::config_repo::lenient_env_selector;
 pub(crate) use crate::config_repo::{RepoConfigFile, reject_overlay_command_collectors};
 pub use crate::hooks::HooksConfig;
 fn is_false(value: &bool) -> bool {
@@ -145,7 +143,10 @@ pub fn strftime_seconds_directive(fmt: &str) -> Option<&'static str> {
     let (Some(base), Some(later)) = (at(0, 0), at(30, 500_000_000)) else {
         return None;
     };
-    (base.format(fmt).to_string() != later.format(fmt).to_string()).then_some("%f")
+    // Use a timezone-aware value so otherwise minute-safe directives such as
+    // `%z` can be rendered during this behavioral probe.
+    (base.and_utc().format(fmt).to_string() != later.and_utc().format(fmt).to_string())
+        .then_some("%f")
 }
 
 /// Maximum bytes read from a file-backed SecretRef by the config resolvers.
@@ -329,11 +330,17 @@ macro_rules! config_enum {
         }
         impl<'de> serde::Deserialize<'de> for $name {
             fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                // Reserved kinds are kept (with a warning) so runtime
+                // `is_reserved()` guards can diagnose or skip the entry;
+                // only an unknown spelling falls back to the default.
                 let s = String::deserialize(d)?;
-                Ok($name::from_str_validated(&s).unwrap_or_else(|e| {
-                    config_warn(&e);
-                    $name::default()
-                }))
+                match $name::from_str_validated(&s) {
+                    Ok(v) => Ok(v),
+                    Err(e) => {
+                        config_warn(&e);
+                        Ok($name::from_str_any(&s).unwrap_or_default())
+                    }
+                }
             }
         }
         impl serde::Serialize for $name {
@@ -379,7 +386,8 @@ pub use crate::editor::EditorProvider;
 pub use crate::account::Account;
 pub use crate::config_activity::ActivityConfig;
 pub use crate::config_daemon::{
-    DaemonConfig, ServeConfig, ServeExposure, ServeTopology, ServeTransportPolicy,
+    DaemonConfig, ServeConfig, ServeExposure, ServeIrohConfig, ServeIrohDiagnostics,
+    ServeRelayMode, ServeTopology, ServeTransportPolicy,
 };
 pub use crate::config_drawer::{DrawerOccupant, DrawerPolicy, DrawerScope};
 pub use crate::config_notifications::{
@@ -495,7 +503,7 @@ impl Network {
 }
 config_enum! {
     /// `[sandbox] compiler_cache` is the sole authority for carrying a compiler
-    /// cache wrapper into a sandbox. `off` strips inherited sccache state;
+    /// cache wrapper into a sandbox. `off` strips inherited sccache and kache state;
     /// `auto` retains it only when the resolved containment can use it safely.
     pub enum SandboxCompilerCache: "sandbox compiler cache" {
         Off = "off" | "none" | "disabled",
@@ -1182,10 +1190,13 @@ fn live_main_checkout(path: &str) -> Option<String> {
     let path = Path::new(path);
     let git_dir = path.join(".git");
     if git_dir.is_dir() {
-        return crate::util::file_identity(&git_dir);
+        let root_identity = crate::util::file_identity(path)?;
+        let git_identity = crate::util::file_identity(&git_dir)?;
+        return Some(format!("{root_identity}|{git_identity}"));
     }
     if path.extension().is_some_and(|ext| ext == "git") && path.join("HEAD").is_file() {
-        return crate::util::file_identity(path);
+        let root_identity = crate::util::file_identity(path)?;
+        return Some(format!("{root_identity}|{root_identity}"));
     }
     None
 }
@@ -2026,6 +2037,13 @@ pub struct NamedCommand {
     /// An empty list preserves the historical single-backend launch shape.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub backends: Vec<AgentBackend>,
+    /// Role-level backend failover policy (`[agents.failover]`).
+    #[serde(default)]
+    pub failover: AgentFailoverConfig,
+    /// Internal launch parameters carried after selecting a named backend.
+    /// This is not a config key; effort is configured only on `AgentBackend`.
+    #[serde(skip)]
+    pub params: AgentBackendParams,
     /// Optional list of hint overrides for the statusbar when this tool is focused.
     #[serde(default)]
     pub hints: Vec<CommandHint>,
@@ -2108,6 +2126,119 @@ pub struct AgentBackend {
     /// Optional account usage key or credential-home path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
+    /// Typed launch parameters applied only when this backend is selected.
+    #[serde(default)]
+    pub params: AgentBackendParams,
+    /// Policy for providers whose remaining quota cannot be tracked.
+    #[serde(default)]
+    pub headroom: BackendHeadroomPolicy,
+    /// Per-attempt launch timeout override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
+    /// Whether this backend consumes metered billing.
+    #[serde(default)]
+    pub cost_class: BackendCostClass,
+    /// A metered backend is not eligible without this explicit opt-in.
+    #[serde(default)]
+    pub allow_metered: bool,
+}
+
+/// Typed native launch parameters for an agent backend.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, schemars::JsonSchema, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct AgentBackendParams {
+    /// Reasoning effort requested from a harness that supports it.
+    pub effort: Option<AgentEffort>,
+}
+
+config_enum! {
+    /// Common effort levels mapped to each harness's native CLI.
+    pub enum AgentEffort: "agent effort" {
+        Low = "low",
+        Medium = "medium",
+        High = "high",
+        Xhigh = "xhigh",
+    } default = Medium;
+}
+
+config_enum! {
+    /// Handling for backends whose usage headroom is not tracked.
+    pub enum BackendHeadroomPolicy: "backend headroom policy" {
+        Require = "require",
+        UnknownOk = "unknown_ok",
+        Ignore = "ignore",
+    } default = UnknownOk;
+}
+
+config_enum! {
+    /// Billing class of a configured backend.
+    pub enum BackendCostClass: "backend cost class" {
+        Subscription = "subscription",
+        Metered = "metered",
+    } default = Subscription;
+}
+
+config_enum! {
+    /// Failure classes that can trigger a backend switch.
+    pub enum AgentFailoverTrigger: "agent failover trigger" {
+        Quota = "quota",
+        RateLimit = "rate_limit",
+        AuthExpired = "auth_expired",
+        ModelUnavailable = "model_unavailable",
+        Timeout = "timeout",
+    } default = Quota;
+}
+
+config_enum! {
+    /// Cooldown behavior after a backend failure.
+    pub enum AgentFailoverCooldown: "agent failover cooldown" {
+        ProviderReset = "provider_reset",
+        Fixed = "fixed",
+        None = "none",
+    } default = ProviderReset;
+}
+
+config_enum! {
+    /// Recovery behavior after a cooldown expires.
+    pub enum AgentFailoverRecover: "agent failover recover" {
+        AfterCooldown = "after_cooldown",
+        Manual = "manual",
+    } default = AfterCooldown;
+}
+
+/// Role-level failover controls. Defaults keep the historical single retry
+/// behavior bounded and do not opt into timeout-based switching.
+#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct AgentFailoverConfig {
+    pub enabled: bool,
+    pub triggers: Vec<AgentFailoverTrigger>,
+    pub max_switches: u32,
+    pub cooldown: AgentFailoverCooldown,
+    pub cooldown_secs: u64,
+    pub recover: AgentFailoverRecover,
+    pub carry_context: bool,
+    pub signatures: bool,
+}
+
+impl Default for AgentFailoverConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            triggers: vec![
+                AgentFailoverTrigger::Quota,
+                AgentFailoverTrigger::RateLimit,
+                AgentFailoverTrigger::AuthExpired,
+                AgentFailoverTrigger::ModelUnavailable,
+            ],
+            max_switches: 1,
+            cooldown: AgentFailoverCooldown::ProviderReset,
+            cooldown_secs: 300,
+            recover: AgentFailoverRecover::AfterCooldown,
+            carry_context: false,
+            signatures: true,
+        }
+    }
 }
 
 /// A statusbar hint override for a specific tool.
@@ -2306,10 +2437,6 @@ pub struct CustomAction {
     /// Short statusbar hint (defaults to `name`).
     #[serde(default)]
     pub hint: Option<String>,
-    #[serde(default = "default_true")]
-    pub floating: bool,
-    #[serde(default = "default_true")]
-    pub close_on_exit: bool,
 }
 
 config_enum! {
@@ -2371,10 +2498,11 @@ pub struct GitCommand {
     pub prompts: Vec<GitPrompt>,
 }
 
-// UI/presentation (`[ui]`) settings live in the `config_ui` sibling module;
-// re-exported so `config::UiConfig` keeps working.
+// UI and sidebar presentation settings live in the `config_ui` sibling module;
+// re-exported so the canonical `config::UiConfig` path keeps working.
 pub use crate::config_ui::{
-    DetailEntry, DetailField, DetailWhen, FocusDetail, TerminalsSection, UiConfig, WorkspaceSort,
+    DetailEntry, DetailField, DetailWhen, FocusDetail, HarnessWorktrees, InactiveWorkspaces,
+    SidebarConfig, SidebarEmphasis, TerminalsSection, UiConfig, WorkspaceSort,
 };
 /// Git behavior knobs for the panel's write operations (`[git]`).
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
@@ -2679,6 +2807,19 @@ pub struct WorkspaceConfig {
     /// refused for every other checkout.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repo_path: Option<String>,
+    /// The configured spelling expanded against this generation's captured
+    /// HOME and normalized without filesystem access.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub repo_path_normalized: Option<std::path::PathBuf>,
+    /// The canonical (symlink-resolved) form of the normalized `repo_path`,
+    /// captured by the host after pure config admission and off the UI event
+    /// loop, so root lookups stay free of binding-path filesystem I/O. `None`
+    /// when unbound, invalid, or not resolvable when the config was captured.
+    /// Never read from or written to the config file.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub repo_identity: Option<std::path::PathBuf>,
     /// Trusted per-workspace logical editor provider. `None` inherits
     /// `[editor] provider`; an explicit `auto` selects the custom-program
     /// ladder for this workspace.
@@ -2954,12 +3095,17 @@ pub struct SecretsConfig {
     /// scheme → command template (`pass = "pass show {ref}"`).
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub resolvers: std::collections::BTreeMap<String, String>,
+    /// Optional managed-store key source (`env:NAME` or `file:PATH`).
+    /// Environment sources are removed from the host process after startup
+    /// reads them; file sources must be owner-only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_source: Option<String>,
 }
 
 impl SecretsConfig {
-    /// True when no resolvers are configured (so serialization skips the table).
+    /// True when no resolvers or managed-store key source are configured.
     pub fn is_empty(&self) -> bool {
-        self.resolvers.is_empty()
+        self.resolvers.is_empty() && self.key_source.is_none()
     }
 }
 
@@ -3620,7 +3766,8 @@ pub struct DiskConfig {
     #[schemars(range(max = "crate::time_policy::MAX_DURATION_DAYS"))]
     pub generation_min_age_days: u32,
     /// Under genuine disk pressure, evict least-recently-touched `target/` dirs
-    /// until free space is back above `[stats] disk_free_warn`.
+    /// until the planned free-space target of `[stats] disk_free_warn` plus
+    /// `LOW_DISK_OVERSHOOT_PCT` is reached, bounded by eligible candidates.
     ///
     /// Engages only at or below `[stats] disk_free_critical`, so it is silent on
     /// a roomy disk and needs no absolute GiB figure of its own (an absolute
@@ -3725,7 +3872,8 @@ pub use crate::config_forge::{ForgeConfig, ForgeKind};
 // keep this god-file flat; re-exported so `config::{Preset, PresetMode}` paths
 // keep working.
 pub use crate::config_issues::{
-    GitHubIssuesConfig, IssueAccount, IssueProviderKind, IssuesConfig, JiraConfig, LinearConfig,
+    GitHubIssuesConfig, IssueAccount, IssueProviderKind, IssueStartConfig, IssuesConfig,
+    JiraApiVersion, JiraConfig, LinearConfig,
 };
 pub use crate::config_loc::LocConfig;
 // The `[pipeline]` / `[[pipeline.stages]]` family lives in `config_pipeline`
@@ -3734,6 +3882,10 @@ pub use crate::config_loc::LocConfig;
 pub use crate::config_pipeline::{OnBlocked, Pipeline, PipelineStage};
 pub use crate::config_presets::{Preset, PresetCommand, PresetMode};
 pub use crate::config_push::{PushConfig, PushInboxConfig, PushKind};
+pub use crate::config_workflow::{
+    Condition, Next, Step, Transition, Workflow, WorkflowConfig, WorkflowSelection,
+    WorkflowStepKind, Workflows,
+};
 
 pub use crate::config_calendar::{
     CalendarAccount, CalendarConfig, CalendarProviderKind, TimeFormat, WeekStart, WorldClock,
@@ -3743,7 +3895,7 @@ pub use crate::config_calendar::{
 // reason `[calendar]` does.
 pub use crate::config_weather::{WeatherConfig, WeatherProviderKind, WeatherUnits};
 // `[inbox]` (THE-2214): global-only, in no overlay; its own module.
-pub use crate::config_inbox::{InboxAccount, InboxConfig, InboxKind};
+pub use crate::config_inbox::{InboxAccount, InboxConfig, InboxKind, SlackSocketConfig};
 
 /// `[apps]` — top-level sub-app tab ordering and startup focus.
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
@@ -3752,7 +3904,7 @@ pub struct AppsConfig {
     /// Tab focused on startup: a built-in id or `plugin:<plugin>:<contribution>`.
     #[schemars(with = "AppTabId")]
     pub default_tab: String,
-    /// Order for `work` and enabled apps. Enabled but unlisted apps are appended; duplicates are ignored.
+    /// Order for `work` and plugin app tabs. Unlisted tabs are appended; duplicates are ignored.
     #[schemars(with = "Vec<AppTabId>")]
     pub tab_order: Vec<String>,
 }
@@ -3767,68 +3919,40 @@ impl Default for AppsConfig {
 }
 
 impl AppsConfig {
-    /// Authoritative set of built-in app tab ids that exist. This answers only
-    /// whether a name is known, and is shared by config validation and the
-    /// generated schema. It does not answer either of the other two questions:
-    /// the app builder's `enabled` predicate (through `registry::enabled` in
-    /// the host) decides whether a known app is registered, while
-    /// `<app>.enabled` decides which apps are on (off by default), and
-    /// `effective_tab_order()` orders `work` plus those enabled apps according
-    /// to `[apps]`, appending enabled but unlisted apps in catalog order.
-    /// Keeping existence, enablement, and ordering separate means adding a
-    /// known-but-disabled app does not change existing users' UI.
-    pub const BUILTIN_TABS: [&'static str; 2] = ["work", "observe"];
+    /// Built-in app tab ids. Only `work` remains; every other tab is a plugin
+    /// contribution (`plugin:<plugin>:<contribution>`) resolved by the host
+    /// after plugin discovery.
+    pub const BUILTIN_TABS: [&'static str; 1] = ["work"];
 
-    pub fn validate(&self, observe_enabled: bool) -> Vec<String> {
+    /// Retired built-in tab ids. Configs written for an older build may still
+    /// name them in `[apps]`; they are accepted and ignored so such a config
+    /// keeps loading.
+    pub const RETIRED_TABS: [&'static str; 1] = ["observe"];
+
+    pub fn validate(&self) -> Vec<String> {
         let mut errors = Vec::new();
         let known = Self::BUILTIN_TABS.join(", ");
+        let accepted = |id: &str| {
+            Self::BUILTIN_TABS.contains(&id)
+                || Self::RETIRED_TABS.contains(&id)
+                || Self::is_plugin_tab_id(id)
+        };
         let default = self.default_tab.trim();
-        if !Self::BUILTIN_TABS.contains(&default) && !Self::is_plugin_tab_id(default) {
+        if !accepted(default) {
             errors.push(format!(
                 "unknown app tab {:?}; known tabs are {known} or plugin:<plugin>:<contribution>",
-                default
-            ));
-        } else if default == "observe" && !observe_enabled {
-            errors.push(format!(
-                "apps.default_tab {:?} is disabled; enable its app in the matching config section",
                 default
             ));
         }
         for (index, id) in self.tab_order.iter().enumerate() {
             let id = id.trim();
-            if !Self::BUILTIN_TABS.contains(&id) && !Self::is_plugin_tab_id(id) {
+            if !accepted(id) {
                 errors.push(format!(
                     "apps.tab_order[{index}]: unknown app tab {id:?}; known tabs are {known} or plugin:<plugin>:<contribution>"
                 ));
             }
         }
         errors
-    }
-
-    /// Orders only built-in tabs. Plugin ids are resolved by the host after
-    /// plugin discovery completes.
-    pub fn effective_tab_order(&self, observe_enabled: bool) -> Vec<String> {
-        let mut out = Vec::new();
-        for id in &self.tab_order {
-            let id = id.trim();
-            if Self::BUILTIN_TABS.contains(&id)
-                && (id == "work" || (id == "observe" && observe_enabled))
-                && !out.iter().any(|existing| existing == id)
-            {
-                out.push(id.to_string());
-            }
-        }
-        // Membership comes from `work` plus enabled apps, never from the order
-        // list. This also preserves apps added to the registry when a user's
-        // older config has no explicit `[apps]` entry for them.
-        for id in Self::BUILTIN_TABS {
-            if (id == "work" || (id == "observe" && observe_enabled))
-                && !out.iter().any(|existing| existing == id)
-            {
-                out.push(id.to_owned());
-            }
-        }
-        out
     }
 
     /// Whether `id` is a syntactically valid namespaced plugin contribution id.
@@ -3845,18 +3969,6 @@ impl AppsConfig {
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
         })
-    }
-
-    /// Resolves the default among built-in tabs only. Plugin ids are resolved
-    /// by the host after plugin discovery completes.
-    pub fn normalized_default_tab(&self, observe_enabled: bool) -> String {
-        let default = self.default_tab.trim();
-        let order = self.effective_tab_order(observe_enabled);
-        if order.iter().any(|id| id == default) {
-            default.to_string()
-        } else {
-            order.into_iter().next().unwrap_or_else(|| "work".into())
-        }
     }
 }
 
@@ -3878,7 +3990,7 @@ impl schemars::JsonSchema for AppTabId {
         schemars::json_schema!({
             "type": "string",
             "anyOf": [
-                { "enum": ["work", "observe"] },
+                { "enum": ["work"] },
                 { "pattern": "^plugin:[A-Za-z0-9._-]+:[A-Za-z0-9._-]+$" }
             ]
         })
@@ -4126,7 +4238,8 @@ impl Config {
 
 pub use crate::config_env_tables::{
     EnvBuilderConfig, EnvK8sConfig, EnvProviderConfig, EnvProviderKind, EnvSshConfig,
-    MetricsConfig, MetricsTarget, MetricsTargetKind, ModelCredentials, NixInstaller,
+    MetricsConfig, MetricsTarget, MetricsTargetKind, ModelCredentials,
+    NativePaneCredentialCategory, NativePaneCredentialGrant, NixInstaller, OpenAiNetwork,
     ProviderConnect, ProviderExecMode, SandboxEgress, provider_scale_to_zero,
     provider_self_suspends, ssh_reached_provider_kind, vps_provider_kind,
 };
@@ -4436,7 +4549,7 @@ impl Default for BoreConfig {
     fn default() -> Self {
         BoreConfig {
             to: String::new(),
-            secret: "env:BORE_SECRET".into(),
+            secret: String::new(),
             remote_port: 0,
             local_host: "127.0.0.1".into(),
             extra_args: Vec::new(),
@@ -4468,7 +4581,9 @@ pub struct FrpConfig {
     /// Remote port for `tcp`/`udp`. Must be nonzero because Thegn publishes a
     /// fixed address and does not implement server-assigned-port discovery.
     pub remote_port: u16,
-    /// HTTPS vhost port on the server (for the derived URL when not 443).
+    /// Match the server's `vhostHTTPPort` (default 80) for the derived HTTP URL.
+    pub vhost_http_port: u16,
+    /// Match the server's `vhostHTTPSPort` (default 443) for the derived HTTPS URL.
     pub vhost_https_port: u16,
     /// Reserved for forward compatibility. Nonempty values are rejected until
     /// each field has a typed, audited representation.
@@ -4485,6 +4600,7 @@ impl Default for FrpConfig {
             subdomain_host: String::new(),
             subdomain: String::new(),
             remote_port: 0,
+            vhost_http_port: 80,
             vhost_https_port: 443,
             extra: Vec::new(),
         }
@@ -4773,15 +4889,20 @@ impl SandboxConfig {
 
     /// Like [`passthrough_env`](Self::passthrough_env) but for a **remote**
     /// placement (provider sprite / ssh exec into a different host): drops
-    /// host-local socket/path vars that would dangle remotely (an SSH_AUTH_SOCK
-    /// or GPG socket path only valid on the host). Those need forwarding (a
-    /// reverse bridge), not raw passthrough.
+    /// host-local socket/path vars and provider credential-home paths that
+    /// would dangle remotely. Those need a remote-side account/home setup, not
+    /// raw passthrough.
     pub fn passthrough_env_remote(&self) -> Vec<(String, String)> {
         const HOST_LOCAL: &[&str] = &["SSH_AUTH_SOCK", "GPG_AGENT_INFO", "GNUPGHOME", "GPG_TTY"];
         let mut env: Vec<(String, String)> = self
             .passthrough_env()
             .into_iter()
-            .filter(|(k, _)| !HOST_LOCAL.contains(&k.as_str()))
+            .filter(|(k, _)| {
+                !HOST_LOCAL.contains(&k.as_str())
+                    && !crate::account::providers()
+                        .iter()
+                        .any(|provider| provider.home_env == k.as_str())
+            })
             // Normalize an exotic host TERM (xterm-ghostty/kitty/alacritty) to a
             // type the remote's terminfo DB actually has — otherwise `clear`/`tput`/
             // curses fail "unknown terminal type" in a fresh sandbox.
@@ -5192,7 +5313,12 @@ impl Default for StripConfig {
 
 impl StripConfig {
     /// The configured ratio clamped to a sane band so the center always survives.
+    /// A non-finite ratio (TOML accepts `nan`/`inf`) falls back to the default,
+    /// because `f32::clamp` passes NaN through unchanged.
     pub fn clamped_ratio(&self) -> f32 {
+        if !self.ratio.is_finite() {
+            return Self::default().ratio;
+        }
         self.ratio.clamp(0.05, 0.9)
     }
 }
@@ -5365,8 +5491,11 @@ pub struct PaletteConfig {
     pub file_max_results: usize,
     /// Maximum symbol matches returned.
     pub symbol_max_results: usize,
-    /// Include hidden files (dotfiles, .gitignored paths) in the file index.
+    /// Include dotfiles in content search (`/` mode). Gitignored paths and
+    /// `.git` are skipped either way.
     pub content_search_hidden: bool,
+    /// Enable the opt-in Atuin history source in Search Everywhere.
+    pub atuin_history: bool,
 }
 
 impl Default for PaletteConfig {
@@ -5376,6 +5505,7 @@ impl Default for PaletteConfig {
             file_max_results: 200,
             symbol_max_results: 100,
             content_search_hidden: false,
+            atuin_history: false,
         }
     }
 }
@@ -5459,7 +5589,6 @@ pub use crate::config_model_proxy::{
     BudgetBreach, BudgetConfig, BudgetLimit, ModelProviderKind, ModelProxyConfig, ProviderEntry,
     RouteBackend, RouteEntry, RoutingStrategy,
 };
-pub use crate::config_observe::{LokiSourceConfig, ObserveConfig, PrometheusSourceConfig};
 pub use crate::config_placement::{
     OnDormant, OnExhaustion, PackStrategy, PlacementConfig, PlacementModePref, ResourcesDecl,
 };
@@ -5505,6 +5634,115 @@ impl Default for DatabaseConfig {
         Self {
             migration_authority: MigrationAuthority::Controller,
             migration_executable: String::new(),
+        }
+    }
+}
+
+config_enum! {
+    /// Which host owns a client-visible surface.
+    pub enum Scope: "client surface scope" {
+        Server = "server",
+        Client = "client",
+        Both = "both",
+    } default = Server;
+}
+
+config_enum! {
+    /// Consent for a client-side capability. Enforcement belongs to the
+    /// surface that consumes the policy.
+    pub enum ClientConsent: "client consent" {
+        Ask = "ask",
+        Allow = "allow",
+        Deny = "deny",
+    } default = Ask;
+}
+
+/// `[client.scope]` — choose which host owns each client-visible surface.
+/// Only `perf_monitor` accepts `both`; the other surfaces are single-host.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct ClientScopeConfig {
+    /// Performance-monitor host (`server`, `client`, or `both`).
+    pub perf_monitor: Scope,
+    /// Media-control host.
+    pub media: Scope,
+    /// Notification host.
+    pub notifications: Scope,
+    /// Clipboard host.
+    pub clipboard: Scope,
+    /// File-open host.
+    pub open: Scope,
+    /// Appearance host.
+    pub appearance: Scope,
+    /// Voice host.
+    pub voice: Scope,
+    /// Presence-reporting host.
+    pub presence: Scope,
+}
+
+impl Default for ClientScopeConfig {
+    fn default() -> Self {
+        Self {
+            perf_monitor: Scope::Server,
+            media: Scope::Server,
+            notifications: Scope::Server,
+            clipboard: Scope::Server,
+            open: Scope::Server,
+            appearance: Scope::Server,
+            voice: Scope::Server,
+            presence: Scope::Server,
+        }
+    }
+}
+
+/// `[client.consent]` — per-capability client consent, plus approved roots for
+/// file opens. Before matching, the open implementation normalizes each path
+/// and resolves symlinks. An empty root list permits no file opens.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct ClientConsentConfig {
+    /// Consent for client clipboard access; defaults to `ask`.
+    pub clipboard: ClientConsent,
+    /// Consent for notifications; this governs the `notifications` surface.
+    pub notify: ClientConsent,
+    /// Consent for opening files from approved roots.
+    pub open: ClientConsent,
+    /// Directories that may be opened. Empty means no files are permitted.
+    pub open_roots: Vec<String>,
+}
+
+impl Default for ClientConsentConfig {
+    fn default() -> Self {
+        Self {
+            clipboard: ClientConsent::Ask,
+            notify: ClientConsent::Ask,
+            open: ClientConsent::Ask,
+            open_roots: Vec::new(),
+        }
+    }
+}
+
+/// `[client]` — host identity and client-side behavior policy.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct ClientConfig {
+    /// Optional human-readable label for this client host; empty by default.
+    pub host_label: String,
+    /// Report idle and locked presence to the server; enabled by default.
+    pub report_presence: bool,
+    /// Per-capability consent and approved file-open roots.
+    pub consent: ClientConsentConfig,
+    /// Host placement for each client-visible surface.
+    pub scope: ClientScopeConfig,
+}
+
+impl Default for ClientConfig {
+    fn default() -> Self {
+        Self {
+            host_label: String::new(),
+            report_presence: true,
+            consent: ClientConsentConfig::default(),
+            scope: ClientScopeConfig::default(),
         }
     }
 }
@@ -5562,6 +5800,10 @@ pub struct Config {
     // --- sub-tables ---
     #[serde(default)]
     pub ui: UiConfig,
+    /// `[worktree]` automatic idle suspension policy.
+    pub worktree: WorktreeConfig,
+    /// Harness-owned worktree presentation (`[sidebar]`).
+    pub sidebar: SidebarConfig,
     pub git: GitConfig,
     pub editor: EditorConfig,
     pub theme: ThemeConfig,
@@ -5569,7 +5811,6 @@ pub struct Config {
     pub stats: StatsConfig,
     pub metrics: MetricsConfig,
     pub apps: AppsConfig,
-    pub observe: ObserveConfig,
     pub bars: BarsConfig,
     /// `[calendar]` — the month popup, its world clocks, and its event sources.
     pub calendar: CalendarConfig,
@@ -5592,6 +5833,10 @@ pub struct Config {
     pub update: UpdateConfig,
     /// `[database]` — shared-schema migration authority and executable pin.
     pub database: DatabaseConfig,
+    /// `[client]` — client identity, consent and surface placement policy.
+    pub client: ClientConfig,
+    /// `[privacy]` replacement rules and outgoing lane scrub hooks.
+    pub privacy: crate::config_privacy::PrivacyConfig,
     pub sandbox: SandboxConfig,
     /// `[workers]` — routing and budget policy for agent-only providers.
     pub workers: crate::config_workers::WorkersConfig,
@@ -5657,9 +5902,14 @@ pub struct Config {
     /// `[pipeline]` — the declarative `[[pipeline.stages]]` org chart a
     /// supervising agent reads (`thegn config get pipeline --json`) to run a
     /// multi-stage pipeline. **Structure, not judgment**: thegn validates and
-    /// displays it and never advances a stage itself. Empty by default.
+    /// displays it and never advances a stage itself. Empty by default; its
+    /// workflow projection uses the shipped minimal chart when no stages exist.
     /// See [`crate::config_pipeline`].
     pub pipeline: Pipeline,
+    /// `[workflow]` selection policy and named `[workflows.<name>]` charts.
+    pub workflow: WorkflowConfig,
+    #[serde(serialize_with = "crate::config_workflow::serialize_user_workflows")]
+    pub workflows: Workflows,
     /// `[skills]` — embedded and configured agent recipes seeded into native
     /// per-project harness layouts. Discovery and path access are host-owned.
     pub skills: SkillsConfig,
@@ -5798,6 +6048,23 @@ pub struct Config {
         std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
 }
 
+/// `[worktree]` — automatic suspension for idle worktree shells.
+#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct WorktreeConfig {
+    /// Idle seconds before an eligible worktree is suspended; `0` disables it.
+    #[schemars(range(max = "crate::time_policy::MAX_DURATION_SECS"))]
+    pub auto_suspend_secs: u64,
+}
+
+impl Default for WorktreeConfig {
+    fn default() -> Self {
+        Self {
+            auto_suspend_secs: 300,
+        }
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         let home = util::home();
@@ -5817,10 +6084,12 @@ impl Default for Config {
             worktree_mode: WorktreeMode::Global,
             name_scheme: NameScheme::Words,
             auto_remove_worktree: false,
+            worktree: WorktreeConfig::default(),
             confirm_delete: true,
             repo_roots: Vec::new(),
             repo_scan_depth: 5,
             ui: UiConfig::default(),
+            sidebar: SidebarConfig::default(),
             agents: Vec::new(),
             tools: Vec::new(),
             accounts: Vec::new(),
@@ -5838,7 +6107,6 @@ impl Default for Config {
             stats: StatsConfig::default(),
             metrics: MetricsConfig::default(),
             apps: AppsConfig::default(),
-            observe: ObserveConfig::default(),
             bars: BarsConfig::default(),
             calendar: CalendarConfig::default(),
             weather: WeatherConfig::default(),
@@ -5851,6 +6119,8 @@ impl Default for Config {
             diagnostics: DiagnosticsConfig::default(),
             update: UpdateConfig::default(),
             database: DatabaseConfig::default(),
+            client: ClientConfig::default(),
+            privacy: crate::config_privacy::PrivacyConfig::default(),
             sandbox: SandboxConfig::default(),
             workers: crate::config_workers::WorkersConfig::default(),
             hooks: HooksConfig::default(),
@@ -5877,6 +6147,14 @@ impl Default for Config {
             autopilot: AutopilotConfig::default(),
             jobs: JobsConfig::default(),
             pipeline: Pipeline::default(),
+            workflow: WorkflowConfig {
+                default: Some("pipeline".to_string()),
+                ..WorkflowConfig::default()
+            },
+            workflows: std::collections::BTreeMap::from([(
+                "pipeline".to_string(),
+                crate::config_workflow::default_pipeline_workflow(),
+            )]),
             skills: SkillsConfig::default(),
             replay: ReplayConfig::default(),
             recording: RecordingConfig::default(),
@@ -5964,8 +6242,12 @@ pub struct ConfigOverlay {
     pub worktree_mode: Option<WorktreeMode>,
     pub name_scheme: Option<NameScheme>,
     pub auto_remove_worktree: Option<bool>,
+    #[schemars(range(max = "crate::time_policy::MAX_DURATION_SECS"))]
+    pub worktree_auto_suspend_secs: Option<u64>,
     pub repo_scan_depth: Option<usize>,
     pub profile: Option<String>,
+    pub sidebar_inactive_workspaces: Option<InactiveWorkspaces>,
+    pub palette_atuin_history: Option<bool>,
     pub accent: Option<String>,
     pub focus_border: Option<String>,
     pub frame_border: Option<String>,
@@ -5976,6 +6258,8 @@ pub struct ConfigOverlay {
     pub pr_ttl_secs: Option<u64>,
     pub merge_queue_gate_timeout_secs: Option<u64>,
     pub merge_queue_gate_setup_timeout_secs: Option<u64>,
+    #[schemars(range(max = "crate::time_policy::MAX_DURATION_SECS"))]
+    pub workers_idle_archive_after_secs: Option<u64>,
     #[schemars(range(max = "crate::time_policy::MAX_CADENCE_SECS"))]
     pub watch_pr_interval_secs: Option<u64>,
     #[schemars(range(max = "crate::time_policy::MAX_CADENCE_SECS"))]
@@ -6060,8 +6344,17 @@ impl ConfigOverlay {
         set!(base.worktree_mode, self.worktree_mode);
         set!(base.name_scheme, self.name_scheme);
         set!(base.auto_remove_worktree, self.auto_remove_worktree);
+        set!(
+            base.worktree.auto_suspend_secs,
+            self.worktree_auto_suspend_secs
+        );
         set!(base.repo_scan_depth, self.repo_scan_depth);
         set!(base.profile, self.profile);
+        set!(
+            base.sidebar.inactive_workspaces,
+            self.sidebar_inactive_workspaces
+        );
+        set!(base.palette.atuin_history, self.palette_atuin_history);
         set!(base.theme.accent, self.accent);
         set!(base.theme.focus_border, self.focus_border);
         set!(base.theme.color, self.theme_color);
@@ -6078,6 +6371,10 @@ impl ConfigOverlay {
         set!(
             base.merge_queue.gate_setup_timeout_secs,
             self.merge_queue_gate_setup_timeout_secs
+        );
+        set!(
+            base.workers.idle_archive_after_secs,
+            self.workers_idle_archive_after_secs
         );
         set!(base.watch.pr_interval_secs, self.watch_pr_interval_secs);
         set!(base.metrics.interval_secs, self.metrics_interval_secs);
@@ -6185,8 +6482,7 @@ pub fn env_overlay(env: &dyn EnvSource) -> ConfigOverlay {
         match raw.trim().parse::<u64>() {
             Ok(n) => Some(n),
             Err(_) => {
-                crate::config_diagnostics::supplied_error(key, "number");
-                config_warn(&format!("{key}: not a number ({raw:?}); ignoring"));
+                crate::config_diagnostics::warn_supplied(key, "number");
                 None
             }
         }
@@ -6195,8 +6491,7 @@ pub fn env_overlay(env: &dyn EnvSource) -> ConfigOverlay {
         match raw.trim().parse::<f64>() {
             Ok(n) if n.is_finite() => Some(n),
             _ => {
-                crate::config_diagnostics::supplied_error(key, "finite-number");
-                config_warn(&format!("{key}: not a finite number ({raw:?}); ignoring"));
+                crate::config_diagnostics::warn_supplied(key, "finite-number");
                 None
             }
         }
@@ -6206,9 +6501,8 @@ pub fn env_overlay(env: &dyn EnvSource) -> ConfigOverlay {
     fn parse_enum_env<T>(raw: &str, key: &str, parse: fn(&str) -> Result<T, String>) -> Option<T> {
         match parse(raw) {
             Ok(v) => Some(v),
-            Err(e) => {
-                crate::config_diagnostics::supplied_error(key, "enum");
-                config_warn(&format!("{key}: {e}; ignoring"));
+            Err(_) => {
+                crate::config_diagnostics::warn_supplied(key, "enum");
                 None
             }
         }
@@ -6247,6 +6541,9 @@ pub fn env_overlay(env: &dyn EnvSource) -> ConfigOverlay {
     if let Some(v) = env.get("THEGN_MERGE_QUEUE_GATE_SETUP_TIMEOUT_SECS") {
         o.merge_queue_gate_setup_timeout_secs =
             parse_num(v, "THEGN_MERGE_QUEUE_GATE_SETUP_TIMEOUT_SECS");
+    }
+    if let Some(v) = env.get("THEGN_WORKERS_IDLE_ARCHIVE_AFTER_SECS") {
+        o.workers_idle_archive_after_secs = parse_num(v, "THEGN_WORKERS_IDLE_ARCHIVE_AFTER_SECS");
     }
     if let Some(v) = env.get("THEGN_PICKER") {
         o.picker = parse_enum_env(v.trim(), "THEGN_PICKER", Picker::from_str_validated);
@@ -6304,10 +6601,23 @@ pub fn env_overlay(env: &dyn EnvSource) -> ConfigOverlay {
     if let Some(v) = env.get("THEGN_AUTO_REMOVE_WORKTREE") {
         o.auto_remove_worktree = parse_bool(&v, "THEGN_AUTO_REMOVE_WORKTREE");
     }
+    if let Some(v) = env.get("THEGN_WORKTREE_AUTO_SUSPEND_SECS") {
+        o.worktree_auto_suspend_secs = parse_num(v, "THEGN_WORKTREE_AUTO_SUSPEND_SECS");
+    }
     if let Some(v) = env.get("THEGN_REPO_SCAN_DEPTH") {
         o.repo_scan_depth = parse_num(v, "THEGN_REPO_SCAN_DEPTH").map(|n| n as usize);
     }
     o.profile = env.get("THEGN_PROFILE");
+    if let Some(v) = env.get("THEGN_SIDEBAR_INACTIVE_WORKSPACES") {
+        o.sidebar_inactive_workspaces = parse_enum_env(
+            &v,
+            "THEGN_SIDEBAR_INACTIVE_WORKSPACES",
+            InactiveWorkspaces::from_str_validated,
+        );
+    }
+    if let Some(v) = env.get("THEGN_PALETTE_ATUIN_HISTORY") {
+        o.palette_atuin_history = parse_bool(&v, "THEGN_PALETTE_ATUIN_HISTORY");
+    }
     o.accent = env.get("THEGN_THEME_ACCENT");
     o.focus_border = env.get("THEGN_THEME_FOCUS_BORDER");
     o.frame_border = env.get("THEGN_THEME_BORDER");
@@ -6501,9 +6811,8 @@ pub fn env_overlay(env: &dyn EnvSource) -> ConfigOverlay {
     if let Some(v) = env.get("THEGN_PREVIEW_PORTS") {
         match crate::config_preview::parse_ports_env(&v) {
             Ok(ports) => o.preview.ports = Some(ports),
-            Err(error) => {
-                crate::config_diagnostics::supplied_error("THEGN_PREVIEW_PORTS", "ports");
-                config_warn(&format!("THEGN_PREVIEW_PORTS: {error}; ignoring"));
+            Err(_) => {
+                crate::config_diagnostics::warn_supplied("THEGN_PREVIEW_PORTS", "ports");
             }
         }
     }
@@ -6652,9 +6961,8 @@ fn parse_bool(raw: &str, key: &str) -> Option<bool> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "1" | "true" | "yes" | "on" => Some(true),
         "0" | "false" | "no" | "off" => Some(false),
-        other => {
-            crate::config_diagnostics::supplied_error(key, "boolean");
-            config_warn(&format!("{key}: not a boolean ({other:?}); ignoring"));
+        _ => {
+            crate::config_diagnostics::warn_supplied(key, "boolean");
             None
         }
     }
@@ -6681,6 +6989,16 @@ impl Config {
     /// The default config path (overridable with `--config`).
     pub fn path() -> PathBuf {
         util::thegn_config_dir().join("config.toml")
+    }
+
+    fn known_cli_override_key(key: &str) -> Option<String> {
+        let key = crate::config_compat::canonical_key(key);
+        let config = serde_json::to_value(Self::default()).ok()?;
+        let mut current = &config;
+        for part in key.split('.') {
+            current = current.get(part)?;
+        }
+        Some(key)
     }
 
     /// Check the trusted files used by the tolerant display projection without
@@ -6733,8 +7051,9 @@ impl Config {
             ));
         }
 
-        // The AI layer ([llm_proxy], the LLM proxy + agent control plane) was
-        // removed before the public alpha. A leftover section is harmless
+        // Retired top-level sections: the AI layer ([llm_proxy], the LLM proxy
+        // + agent control plane, removed before the public alpha) and the
+        // Observe app tab ([observe]). A leftover section is harmless
         // (tolerant deser drops unknown keys) but worth one line of signal.
         //
         // ONCE per process, not once per load. `Config::load` runs on every
@@ -6747,10 +7066,12 @@ impl Config {
         // this one key.
         static LEGACY_KEYS_WARNED: std::sync::Once = std::sync::Once::new();
         LEGACY_KEYS_WARNED.call_once(|| {
-            if let Ok(raw) = toml::from_str::<toml::Value>(&normalized.body)
-                && raw.get("llm_proxy").is_some()
-            {
-                config_warn("[llm_proxy] is no longer supported and is ignored");
+            if let Ok(raw) = toml::from_str::<toml::Value>(&normalized.body) {
+                for key in crate::config_validate::LEGACY_KEYS {
+                    if raw.get(key).is_some() {
+                        config_warn(&format!("[{key}] is no longer supported and is ignored"));
+                    }
+                }
             }
         });
 
@@ -6758,24 +7079,37 @@ impl Config {
         // Config-shaped overlay) merges over the shared base, from the REAL
         // config home — `XDG_CONFIG_HOME` is deliberately NOT rerooted, so the
         // shared base still loads while the profile refines it. Below env/`--set`.
-        if let Some(pfile) = Self::profile_overlay_path(env)
-            && let Ok(Some(ps)) = read_tolerant_config_source(&pfile)
-            && let Err(e) = {
-                let _profile_source = crate::config_diagnostics::source(&pfile, &ps);
-                Self::apply_toml_overlay(&mut cfg, &ps)
+        if let Some(pfile) = Self::profile_overlay_path(env) {
+            // Only an absent profile file is optional. An existing one that
+            // cannot be read (a directory, FIFO, oversized, EACCES, invalid
+            // UTF-8) must say so rather than silently dropping the profile.
+            let applied = match read_tolerant_config_source(&pfile) {
+                Ok(Some(ps)) => {
+                    let _profile_source = crate::config_diagnostics::source(&pfile, &ps);
+                    Self::apply_toml_overlay(&mut cfg, &ps)
+                }
+                Ok(None) => Ok(()),
+                Err(e) => Err(e),
+            };
+            if let Err(e) = applied {
+                config_warn(&format!("profile config {}: {e}", pfile.display()));
             }
-        {
-            config_warn(&format!("profile config {}: {e}", pfile.display()));
         }
 
         let update_check_env = apply_env_duration_checked(&mut cfg, env);
 
         // Apply dot-notation overrides
         for ov in cli_overrides {
-            if let Some((key, val)) = ov.split_once('=')
-                && let Err(e) = Self::apply_override_str(&mut cfg, key, val)
-            {
-                config_warn(&format!("--set {key}={val} failed: {e}"));
+            let Some((key, val)) = ov.split_once('=') else {
+                if let Some(key) = Self::known_cli_override_key(ov) {
+                    config_warn(&format!("--set {key}: expected key=value"));
+                } else {
+                    config_warn("--set: expected key=value");
+                }
+                continue;
+            };
+            if Self::apply_override_str(&mut cfg, key, val).is_err() {
+                crate::config_diagnostics::warn_supplied(key, "override");
             }
         }
         if update_check_env == Some(false) {
@@ -6804,9 +7138,15 @@ impl Config {
                 let mut cfg = Config::default();
                 let update_check_env = apply_env_duration_checked(&mut cfg, env);
                 for ov in cli_overrides {
-                    if let Some((key, val)) = ov.split_once('=') {
-                        let _ = Self::apply_override_str(&mut cfg, key, val); // best-effort: the parse-error path was already surfaced via config_warn; overrides still apply so env/THEGN_* win
-                    }
+                    let Some((key, val)) = ov.split_once('=') else {
+                        if let Some(key) = Self::known_cli_override_key(ov) {
+                            config_warn(&format!("--set {key}: expected key=value"));
+                        } else {
+                            config_warn("--set: expected key=value");
+                        }
+                        continue;
+                    };
+                    let _ = Self::apply_override_str(&mut cfg, key, val); // best-effort: the parse-error path was already surfaced via config_warn; overrides still apply so env/THEGN_* win
                 }
                 if update_check_env == Some(false) {
                     cfg.update.check = Some(false);
@@ -6875,7 +7215,69 @@ impl Config {
         if let Ok(n) = val.parse::<u64>() {
             return serde_json::Value::Number(n.into());
         }
+        if let Ok(n) = val.parse::<i64>() {
+            return serde_json::Value::Number(n.into());
+        }
+        if let Some(n) = val
+            .parse::<f64>()
+            .ok()
+            .and_then(serde_json::Number::from_f64)
+        {
+            return serde_json::Value::Number(n);
+        }
         serde_json::Value::String(val.to_string())
+    }
+
+    /// `coerce_override_value` guided by the current config tree: a
+    /// string-typed field keeps an unquoted `2024`/`true`/`1.5` as a string,
+    /// including optional string fields whose current value is `None`.
+    pub(crate) fn coerce_override_value_for(
+        tree: &serde_json::Value,
+        key: &str,
+        val: &str,
+    ) -> serde_json::Value {
+        let value = Self::coerce_override_value(val);
+        let parts: Vec<&str> = key.split('.').collect();
+        let mut existing = tree;
+        for part in &parts {
+            let Some(next) = existing.get(*part) else {
+                return value;
+            };
+            existing = next;
+        }
+        if matches!(existing, serde_json::Value::String(_))
+            && matches!(
+                value,
+                serde_json::Value::Bool(_) | serde_json::Value::Number(_)
+            )
+        {
+            return serde_json::Value::String(val.to_string());
+        }
+        if existing.is_null()
+            && matches!(
+                value,
+                serde_json::Value::Bool(_) | serde_json::Value::Number(_)
+            )
+        {
+            let mut candidate = tree.clone();
+            let mut current = &mut candidate;
+            for part in &parts[..parts.len().saturating_sub(1)] {
+                let Some(next) = current.get_mut(*part) else {
+                    return value;
+                };
+                current = next;
+            }
+            if let Some(leaf) = parts.last() {
+                current[*leaf] = value.clone();
+            }
+            if !crate::config_validate::validate_config_layer_schema_value(&candidate)
+                .0
+                .is_empty()
+            {
+                return serde_json::Value::String(val.to_string());
+            }
+        }
+        value
     }
 
     pub(crate) fn apply_override_str(cfg: &mut Config, key: &str, val: &str) -> Result<(), String> {
@@ -6899,17 +7301,17 @@ impl Config {
         let mut tree = serde_json::to_value(&cfg).map_err(|e| e.to_string())?;
 
         let parts: Vec<&str> = key.split('.').collect();
+        let value = Self::coerce_override_value_for(&tree, &key, val);
         let mut current = &mut tree;
         for (i, part) in parts.iter().enumerate() {
             if i == parts.len() - 1 {
                 if !current.is_object() {
                     return Err(format!("Invalid path: {}", key));
                 }
-                let value = Self::coerce_override_value(val);
                 if current.get(*part) != Some(&value) {
                     crate::config_duration::validate_override(&key, &value)?;
                 }
-                current[*part] = value;
+                current[*part] = value.clone();
             } else {
                 if !current.is_object() {
                     return Err(format!("Invalid path: {}", key));
@@ -6922,8 +7324,10 @@ impl Config {
             }
         }
 
-        let new_cfg: Config =
+        let assigned_tree = tree.clone();
+        let mut new_cfg: Config =
             serde_json::from_value(tree).map_err(|e| format!("Type error on {}: {}", key, e))?;
+        crate::config_workflow::preserve_internal_pipeline(cfg, &mut new_cfg, &key);
         // Reject a typo'd LEAF key: serde silently drops an unknown struct field,
         // so the override would vanish without a word. Re-serialize and confirm
         // the path survived the round-trip. A valid map/HashMap key (e.g.
@@ -6931,11 +7335,21 @@ impl Config {
         // segments were already validated against the pre-image above.
         let check = serde_json::to_value(&new_cfg).map_err(|e| e.to_string())?;
         let mut cur = &check;
+        let mut assigned = &assigned_tree;
         for part in &parts {
+            assigned = assigned
+                .get(part)
+                .ok_or_else(|| format!("Invalid path: {}", key))?;
             match cur.get(part) {
                 Some(v) => cur = v,
                 None => return Err(format!("Invalid path: {}", key)),
             }
+        }
+        if !assigned.is_null() && cur.is_null() {
+            return Err(format!(
+                "Invalid value for {}: it cannot be represented by the config field",
+                key
+            ));
         }
         *cfg = new_cfg;
         for name in explicit_model_credentials {
@@ -6998,6 +7412,8 @@ impl Config {
             self.agents = vec![
                 NamedCommand {
                     backends: Vec::new(),
+                    failover: Default::default(),
+                    params: Default::default(),
                     name: "claude".into(),
                     command: "claude".into(),
                     hints: vec![],
@@ -7013,6 +7429,8 @@ impl Config {
                 },
                 NamedCommand {
                     backends: Vec::new(),
+                    failover: Default::default(),
+                    params: Default::default(),
                     name: "shell".into(),
                     command: "__shell__".into(),
                     hints: vec![],
@@ -7032,6 +7450,8 @@ impl Config {
             self.tools = vec![
                 NamedCommand {
                     backends: Vec::new(),
+                    failover: Default::default(),
+                    params: Default::default(),
                     name: "lazygit".into(),
                     command: "lazygit".into(),
                     hints: vec![],
@@ -7047,6 +7467,8 @@ impl Config {
                 },
                 NamedCommand {
                     backends: Vec::new(),
+                    failover: Default::default(),
+                    params: Default::default(),
                     name: "yazi".into(),
                     command: "yazi".into(),
                     hints: vec![],
@@ -7062,6 +7484,8 @@ impl Config {
                 },
                 NamedCommand {
                     backends: Vec::new(),
+                    failover: Default::default(),
+                    params: Default::default(),
                     name: "editor".into(),
                     command: "${EDITOR:-vi} .".into(),
                     hints: vec![],
@@ -7077,6 +7501,8 @@ impl Config {
                 },
                 NamedCommand {
                     backends: Vec::new(),
+                    failover: Default::default(),
+                    params: Default::default(),
                     name: "diff".into(),
                     command: "git diff".into(),
                     hints: vec![],
@@ -7092,6 +7518,7 @@ impl Config {
                 },
             ];
         }
+        crate::config_workflow::install_pipeline_workflow(self);
 
         if emit_runtime_effects {
             for diagnostic in crate::custom_cmd::validate_commands(&self.git_commands) {
@@ -7185,12 +7612,17 @@ impl Config {
                     })
                 });
             if let Some(problem) = problem {
-                config_warn(&format!(
-                    "calendar.clocks[{i}].format: {problem} — using inherited calendar.time_format"
-                ));
+                if emit_runtime_effects {
+                    config_warn(&format!(
+                        "calendar.clocks[{i}].format: {problem} — using inherited calendar.time_format"
+                    ));
+                }
                 clock.format.clear();
             }
         }
+        // Bind each configured spelling to this generation's captured HOME.
+        // Filesystem identities are captured by the host after pure admission.
+        crate::workspace_overlay::normalize_repo_paths(&mut self.workspace, paths);
     }
 
     pub fn agent_command(&self, name: &str) -> Option<&str> {
@@ -7243,7 +7675,11 @@ impl Config {
             .iter()
             .filter(|p| match p.scope {
                 PinScope::Global => true,
-                PinScope::Workspace => p.workspace.as_deref() == workspace.or(Some("*")),
+                // No workspace (the home tab) shows only global pins; a
+                // workspace pin never matches by a sentinel name such as "*".
+                PinScope::Workspace => {
+                    workspace.is_some_and(|ws| p.workspace.as_deref() == Some(ws))
+                }
             })
             .collect()
     }
@@ -7278,7 +7714,23 @@ impl Config {
         repo_root: Option<&std::path::Path>,
         slug: Option<&str>,
     ) -> Vec<KeybindConfig> {
+        let (layers, warnings) = self.effective_keybinds_with_warnings(repo_root, slug);
+        for warning in warnings {
+            crate::msg::warn(&warning);
+        }
+        layers
+    }
+
+    /// The ordered keybind layers and warnings for rejected repo-overlay entries.
+    /// The host uses the warnings to show an interactive status message while
+    /// the ordinary `effective_keybinds` accessor keeps its diagnostic behavior.
+    pub fn effective_keybinds_with_warnings(
+        &self,
+        repo_root: Option<&std::path::Path>,
+        slug: Option<&str>,
+    ) -> (Vec<KeybindConfig>, Vec<String>) {
         let mut layers = Vec::new();
+        let mut warnings = Vec::new();
         if let Some(p) = self.active_profile() {
             layers.push(p.keybinds.clone());
         }
@@ -7290,9 +7742,98 @@ impl Config {
             && let Some(overlay) = load_repo_overlay(root)
             && !overlay.keybinds.is_empty()
         {
-            layers.push(overlay.keybinds);
+            let (keybinds, rejected) = Self::sanitize_untrusted_repo_keybinds(overlay.keybinds);
+            layers.push(keybinds);
+            warnings = rejected;
         }
-        layers
+        (layers, warnings)
+    }
+
+    /// Repo keybinds are untrusted input. They may bind ordinary actions only
+    /// to chords with a modified first stroke or a leader prefix followed by
+    /// another stroke; sensitive actions are never accepted from a repo overlay.
+    fn sanitize_untrusted_repo_keybinds(
+        mut keybinds: KeybindConfig,
+    ) -> (KeybindConfig, Vec<String>) {
+        let mut warnings = Vec::new();
+        let mut retain_safe = |entries: &mut BTreeMap<String, String>| {
+            entries.retain(|id, chord| {
+                let id = id.to_ascii_lowercase();
+                let sensitive = id.starts_with("quit")
+                    || id.starts_with("delete-")
+                    || matches!(
+                        id.as_str(),
+                        "git-push"
+                            | "push"
+                            | "git-pull"
+                            | "pull"
+                            | "git-fetch"
+                            | "fetch"
+                            | "merge-drain"
+                            | "integrate"
+                            | "sweep-merged"
+                            | "detach"
+                            | "toggle-key-lock"
+                            | "key-lock"
+                            | "lock"
+                            | "sync-panes"
+                            | "toggle-sync-panes"
+                            | "broadcast"
+                            | "rollback"
+                            | "discard-window"
+                            | "share-worktree-port"
+                            | "close-pane"
+                    );
+                let tokens: Vec<_> = chord
+                    .split(|c: char| c.is_whitespace() || c == '-')
+                    .filter(|token| !token.is_empty())
+                    .collect();
+                let is_modifier = |token: &str| {
+                    matches!(
+                        token.to_ascii_lowercase().as_str(),
+                        "ctrl"
+                            | "control"
+                            | "alt"
+                            | "opt"
+                            | "option"
+                            | "super"
+                            | "cmd"
+                            | "mod"
+                            | "win"
+                            | "shift"
+                    )
+                };
+                let first_stroke_safe = {
+                    let mut index = 0;
+                    let mut modified = false;
+                    while tokens.get(index).is_some_and(|token| is_modifier(token)) {
+                        modified = true;
+                        index += 1;
+                    }
+                    match tokens.get(index).map(|token| token.to_ascii_lowercase()) {
+                        Some(token) if token == "leader" || token == "space" => {
+                            // A leader is a prefix only when another key follows.
+                            modified || tokens.get(index + 1).is_some()
+                        }
+                        Some(_) => modified,
+                        None => false,
+                    }
+                };
+                let safe = !sensitive && first_stroke_safe;
+                if !safe {
+                    warnings.push(format!(
+                        "ignoring unsafe keybind from repo overlay: {id} = {chord:?}"
+                    ));
+                }
+                safe
+            });
+        };
+
+        retain_safe(&mut keybinds.normal);
+        retain_safe(&mut keybinds.vim_normal);
+        retain_safe(&mut keybinds.vim_insert);
+        retain_safe(&mut keybinds.emacs);
+        (keybinds, warnings)
     }
 
     /// The effective notification config: the global `[notifications]` with the
@@ -7534,6 +8075,10 @@ impl Config {
     /// requires an explicit `repo_path`; an unbound legacy basename key is
     /// refused. Pass the repository's main checkout, never a linked worktree
     /// path.
+    ///
+    /// Pure: no filesystem access, so it is safe on the UI event loop. A
+    /// `repo_path` spelled through a symlink matches by the canonical
+    /// identity resolved at config admission.
     pub fn workspace_overlay(
         &self,
         repo_root: &Path,
@@ -7832,6 +8377,26 @@ impl Config {
         .0
     }
 
+    /// Loop-safe environment resolution that never probes Git for a branch
+    /// answer. A cold linked-checkout answer is treated as a feature branch.
+    pub fn resolve_env_loop_safe(
+        &self,
+        repo_root: &Path,
+        loc: &GitLoc,
+        worktree: &Path,
+        selected: &crate::sandbox_pin::EnvSelection,
+    ) -> Environment {
+        crate::config_resolve::resolve_environment_loop_safe(
+            self,
+            repo_root,
+            loc,
+            worktree,
+            selected,
+            &crate::config_resolve::Approvals::deny_all(),
+        )
+        .0
+    }
+
     /// Like [`Config::resolve_env`] but honours `approvals` and also returns the
     /// [`crate::config_resolve::ResolvedRepoSandbox`] (denials + pending) for a
     /// launch path to surface.
@@ -7918,6 +8483,7 @@ impl Config {
             "worktree_mode" => self.worktree_mode.to_string(),
             "name_scheme" => self.name_scheme.to_string(),
             "auto_remove_worktree" => self.auto_remove_worktree.to_string(),
+            "worktree.auto_suspend_secs" => self.worktree.auto_suspend_secs.to_string(),
             "confirm_delete" => self.confirm_delete.to_string(),
             "repo_scan_depth" => self.repo_scan_depth.to_string(),
             "repo_roots" => self.repo_roots.join("\n"),
@@ -7945,6 +8511,9 @@ impl Config {
                     "shadow_bg" => &c.shadow_bg,
                     "shadow_fg" => &c.shadow_fg,
                     "chip_fg" => &c.chip_fg,
+                    "activity_active" => &c.activity_active,
+                    "activity_waiting" => &c.activity_waiting,
+                    "activity_done" => &c.activity_done,
                     _ => return None,
                 };
                 slot.clone().unwrap_or_default()
@@ -8005,7 +8574,60 @@ impl Config {
     pub fn value_at(&self, key: &str) -> Option<serde_json::Value> {
         let key = crate::config_compat::canonical_key(key);
         let ptr = crate::config_resolve::dotted_to_pointer(&key);
-        serde_json::to_value(self).ok()?.pointer(&ptr).cloned()
+        let value = self.inspection_tree()?;
+        if let Some(value) = value.pointer(&ptr) {
+            return Some(value.clone());
+        }
+
+        // Empty maps and arrays may be omitted by serde's
+        // `skip_serializing_if = "is_empty"`, even though they are valid
+        // top-level settings with typed effective values. Use the schema to
+        // distinguish those known unset keys from unknown keys.
+        if key.contains('.') {
+            return None;
+        }
+        let schema = schemars::schema_for!(Config);
+        let property = schema.as_value().get("properties")?.get(&key)?;
+        match property.get("type")?.as_str()? {
+            "array" => Some(serde_json::Value::Array(Vec::new())),
+            "object" => Some(serde_json::Value::Object(serde_json::Map::new())),
+            _ => None,
+        }
+    }
+
+    /// Serialize effective values used by config inspection and key completion.
+    /// Placement preferences stay absent in the layer model until resolution,
+    /// but inspection should expose the values a placement preset supplies.
+    pub(crate) fn inspection_tree(&self) -> Option<serde_json::Value> {
+        let mut value = serde_json::to_value(self).ok()?;
+        let mut placement = self.placement.clone();
+        placement.preset.expand_into(&mut placement);
+        let preferences = value.get_mut("placement")?.as_object_mut()?;
+        preferences.insert(
+            "mode".to_string(),
+            serde_json::Value::String(placement.mode.unwrap_or_default().as_str().to_string()),
+        );
+        preferences.insert(
+            "pack_strategy".to_string(),
+            serde_json::Value::String(
+                placement
+                    .pack_strategy
+                    .unwrap_or_default()
+                    .as_str()
+                    .to_string(),
+            ),
+        );
+        preferences.insert(
+            "on_exhaustion".to_string(),
+            serde_json::Value::String(
+                placement
+                    .on_exhaustion
+                    .unwrap_or_default()
+                    .as_str()
+                    .to_string(),
+            ),
+        );
+        Some(value)
     }
 }
 
@@ -8080,38 +8702,23 @@ pub use crate::config_repo::{
 };
 pub use crate::config_validate::validate_str;
 
-/// Return the first repo overlay that contains a top-level `automations` key.
-/// Parsing into a generic value is detection-only; the content is never
-/// deserialized as [`AutomationsConfig`] or merged into [`Config`].
+/// Return the unambiguous repo overlay if it contains a top-level
+/// `automations` key. Parsing into a generic value is detection-only; the
+/// content is never deserialized as [`AutomationsConfig`] or merged into
+/// [`Config`].
 fn repo_overlay_with_automations(repo_root: &std::path::Path) -> Option<PathBuf> {
-    for (ext, kind) in [
-        ("toml", "toml"),
-        ("yaml", "yaml"),
-        ("yml", "yaml"),
-        ("json", "json"),
-    ] {
-        let path = repo_root.join(format!(".thegn.{ext}"));
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        let value = match kind {
-            "toml" => toml::from_str::<toml::Value>(&text)
-                .ok()
-                .and_then(|value| serde_json::to_value(value).ok()),
-            "yaml" => serde_saphyr::from_str::<serde_json::Value>(&text).ok(),
-            _ => serde_json::from_str::<serde_json::Value>(&text).ok(),
-        };
-        return value
-            .and_then(|value| value.as_object().map(|map| map.contains_key("automations")))
-            .filter(|present| *present)
-            .map(|_| path);
-    }
-    None
+    let discovery = discover_repo_overlay(repo_root);
+    let candidate = discovery.selected()?;
+    parse_overlay_value(&candidate.body, candidate.format)
+        .ok()?
+        .as_object()?
+        .contains_key("automations")
+        .then(|| candidate.path.clone())
 }
 
-/// Load and parse a repo-root `.thegn.*` overlay, if present. Tries TOML,
-/// YAML, then JSON (first existing file wins); parse errors warn and are ignored
-/// so a malformed repo file never blocks opening a worktree.
+/// Load and parse the sole repo-root `.thegn.*` overlay, if present. Ambiguous
+/// candidates are refused; parse errors warn and are ignored so a malformed
+/// repo file never blocks opening a worktree.
 pub(crate) fn load_repo_overlay(repo_root: &std::path::Path) -> Option<RepoConfigFile> {
     crate::config_repo::load_repo_overlay(repo_root)
 }
@@ -8139,6 +8746,11 @@ pub use crate::config_repo::RepoOverlayParseError;
 /// changes placement is never silent.
 pub fn repo_overlay_parse_error(repo_root: &Path) -> Option<RepoOverlayParseError> {
     crate::config_repo::repo_overlay_parse_error(repo_root)
+}
+
+/// Return the conflict diagnostic when multiple repo overlay formats exist.
+pub fn repo_overlay_conflict(repo_root: &Path) -> Option<String> {
+    crate::config_repo::discover_repo_overlay(repo_root).conflict_message()
 }
 
 // Compatibility shim for the config unit tests and existing private callers;

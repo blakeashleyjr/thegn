@@ -1,6 +1,6 @@
 # Add cloud workers
 
-Linear: THE-2874 (THE-2873)
+Linear: THE-2874 (THE-2873, THE-2877)
 
 ## Why
 
@@ -18,18 +18,22 @@ run them on the host.
   every shell, PTY, SSH, and port operation.
 - Add worker routing and spend/headroom limits under `[workers]`; metered
   routing is disabled by default.
-- Gate cloud workers behind `Feature::CloudWorkers`, experimental until a
-  provider graduates. Stable builds hide agent-only kinds using the standard
-  channel message.
-- Specify provider routing, worker lifecycle, diagnostics, and capability
-  behavior. Provider integrations and provider kind additions remain separate
-  issues.
+- Keep cloud workers behind the experimental `Feature::CloudWorkers` gate
+  until the Claude Cloud adapter is integrated and two live runs on different
+  days pass on the owner's account. Stable builds hide agent-only kinds using
+  the standard channel message until that proof is recorded.
+- Specify provider routing, worker lifecycle, durable recovery, roster
+  projection, diagnostics, and capability behavior. Provider integrations and
+  provider kind additions remain separate issues.
+- Codex Cloud and OpenAI Agents are agent-only kinds (THE-2887); provider I/O
+  adapters remain separate issues.
 
 ## Impact
 
 The AI-free workspace shell remains usable without a provider or model. Core
 owns only pure policy and data types; provider I/O stays outside the event loop
-and outside `thegn-core`. No render path, wake path, or SQLite schema changes.
+and outside `thegn-core`. The runtime adds additive SQLite ledger and event
+tables; blocking database work stays on the blocking pool.
 
 ## OpenSpec
 

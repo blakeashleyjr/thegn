@@ -322,15 +322,44 @@ pub fn parse_action_status(v: &serde_json::Value, action_id: i64) -> Option<Stri
 
 pub fn parse_image_state(v: &serde_json::Value) -> Option<(String, Option<i64>)> {
     let status = v.pointer("/image/status")?.as_str()?.to_string();
-    let source = match v.pointer("/image/created_from/id") {
-        Some(id) => Some(id.as_i64()?),
-        None => None,
+    let source = match v.pointer("/image/created_from") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(_) => Some(v.pointer("/image/created_from/id")?.as_i64()?),
     };
     Some((status, source))
 }
 
 pub fn image_belongs_to_server(created_from: Option<i64>, server_id: &str) -> bool {
     matches!(server_id.parse::<i64>(), Ok(id) if created_from == Some(id))
+}
+
+/// What one snapshot image poll means for the bake.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImagePoll {
+    /// Available and bound to the source server.
+    Available,
+    /// Still creating; poll again.
+    Creating,
+    /// Bound to another server, or available without naming its source.
+    NotBound,
+    /// Any other status.
+    Unexpected,
+}
+
+/// Classify an image poll. A still-creating image may not report
+/// `created_from` yet, so the binding is required only once it is available;
+/// a `created_from` that names another server is refused at any status.
+pub fn classify_image_poll(status: &str, created_from: Option<i64>, server_id: &str) -> ImagePoll {
+    let bound = image_belongs_to_server(created_from, server_id);
+    if created_from.is_some() && !bound {
+        return ImagePoll::NotBound;
+    }
+    match status {
+        "available" if bound => ImagePoll::Available,
+        "available" => ImagePoll::NotBound,
+        "creating" => ImagePoll::Creating,
+        _ => ImagePoll::Unexpected,
+    }
 }
 
 #[cfg(test)]
@@ -675,6 +704,44 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_bind_image_state_distinguishes_missing_null_and_invalid_sources() {
+        assert_eq!(
+            parse_image_state(&serde_json::json!({"image":{"status":"creating"}})),
+            Some(("creating".into(), None)),
+            "an absent created_from is allowed while creating"
+        );
+        assert_eq!(
+            parse_image_state(
+                &serde_json::json!({"image":{"status":"creating","created_from":null}})
+            ),
+            Some(("creating".into(), None)),
+            "a null created_from is allowed while creating"
+        );
+        assert_eq!(
+            parse_image_state(
+                &serde_json::json!({"image":{"status":"creating","created_from":{}}})
+            ),
+            None,
+            "a non-null source must contain an integer id"
+        );
+        assert_eq!(
+            parse_image_state(
+                &serde_json::json!({"image":{"status":"creating","created_from":{"id":"7"}}})
+            ),
+            None,
+            "a non-integer source id is malformed"
+        );
+        let (status, source) = parse_image_state(
+            &serde_json::json!({"image":{"status":"creating","created_from":{"id":8}}}),
+        )
+        .unwrap();
+        assert_eq!(
+            classify_image_poll(&status, source, "7"),
+            ImagePoll::NotBound
+        );
+    }
+
+    #[test]
     fn snapshot_bind_action_success_refuses_image_from_another_server() {
         let (status, created_from) = parse_image_state(
             &serde_json::json!({"image":{"status":"available","created_from":{"id":8}}}),
@@ -682,6 +749,50 @@ mod tests {
         .unwrap();
         assert_eq!(status, "available");
         assert!(!image_belongs_to_server(created_from, "7"));
+    }
+
+    #[test]
+    fn snapshot_bind_waits_for_created_from_while_creating() {
+        assert_eq!(
+            classify_image_poll("creating", None, "7"),
+            ImagePoll::Creating
+        );
+        assert_eq!(
+            classify_image_poll("creating", Some(7), "7"),
+            ImagePoll::Creating
+        );
+        assert_eq!(
+            classify_image_poll("available", Some(7), "7"),
+            ImagePoll::Available
+        );
+    }
+
+    #[test]
+    fn snapshot_bind_refuses_unbound_or_foreign_images() {
+        assert_eq!(
+            classify_image_poll("available", None, "7"),
+            ImagePoll::NotBound
+        );
+        assert_eq!(
+            classify_image_poll("available", Some(8), "7"),
+            ImagePoll::NotBound
+        );
+        assert_eq!(
+            classify_image_poll("creating", Some(8), "7"),
+            ImagePoll::NotBound
+        );
+        assert_eq!(
+            classify_image_poll("unavailable", Some(8), "7"),
+            ImagePoll::NotBound
+        );
+        assert_eq!(
+            classify_image_poll("unavailable", None, "7"),
+            ImagePoll::Unexpected
+        );
+        assert_eq!(
+            classify_image_poll("available", Some(7), "not-a-number"),
+            ImagePoll::NotBound
+        );
     }
 
     #[test]

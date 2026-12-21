@@ -75,17 +75,19 @@ pub struct ResolvedContainerScope {
     pub path: PathBuf,
 }
 
+fn valid_scope_path(path: &Path) -> bool {
+    !path.as_os_str().is_empty()
+        && !path.is_absolute()
+        && !path
+            .components()
+            .any(|component| matches!(component, Component::ParentDir | Component::RootDir))
+}
+
 impl ResolvedContainerScope {
     pub fn new(id: impl Into<String>, path: impl Into<PathBuf>) -> Option<Self> {
         let id = id.into();
         let path = path.into();
-        if id.is_empty()
-            || path.as_os_str().is_empty()
-            || path.is_absolute()
-            || path
-                .components()
-                .any(|component| matches!(component, Component::ParentDir | Component::RootDir))
-        {
+        if id.is_empty() || !valid_scope_path(&path) {
             return None;
         }
         Some(Self {
@@ -104,6 +106,14 @@ struct PreviousSample {
     present_generation: u64,
 }
 
+/// Rotation bookkeeping for a scope whose last read yielded no `cpu` sample,
+/// so failing scopes take turns in the remainder slots like healthy ones.
+#[derive(Debug, Clone, Copy)]
+struct FailedScope {
+    seen_generation: u64,
+    present_generation: u64,
+}
+
 /// Reads at most 64 caller-resolved cgroup scopes per tick and derives rates.
 pub struct ContainerStatsSampler<F> {
     fs: F,
@@ -113,6 +123,7 @@ pub struct ContainerStatsSampler<F> {
     sample: CgroupSample,
     path: PathBuf,
     previous: HashMap<std::sync::Arc<str>, PreviousSample>,
+    failed: HashMap<std::sync::Arc<str>, FailedScope>,
     rows: Vec<ContainerStatsRow>,
     prioritized: Vec<usize>,
     selected: Vec<usize>,
@@ -130,6 +141,7 @@ impl<F> ContainerStatsSampler<F> {
             sample: CgroupSample::default(),
             path: PathBuf::new(),
             previous: HashMap::new(),
+            failed: HashMap::new(),
             rows: Vec::with_capacity(MAX_CONTAINER_SCOPES_PER_TICK),
             prioritized: Vec::new(),
             selected: Vec::with_capacity(MAX_CONTAINER_SCOPES_PER_TICK),
@@ -159,18 +171,31 @@ impl<F: CgroupFs> ContainerStatsSampler<F> {
     ) -> &[ContainerStatsRow] {
         self.generation = self.generation.wrapping_add(1);
         for scope in scopes {
+            if !valid_scope_path(&scope.path) {
+                continue;
+            }
             if let Some(previous) = self.previous.get_mut(scope.id.as_ref()) {
                 previous.present_generation = self.generation;
+            }
+            if let Some(failed) = self.failed.get_mut(scope.id.as_ref()) {
+                failed.present_generation = self.generation;
             }
         }
         self.previous
             .retain(|_, previous| previous.present_generation == self.generation);
+        self.failed
+            .retain(|_, failed| failed.present_generation == self.generation);
         self.rows.clear();
 
         self.select_scopes(scopes);
         for selected_index in 0..self.selected.len() {
             let index = self.selected[selected_index];
             let scope = &scopes[index];
+            if !valid_scope_path(&scope.path) {
+                self.previous.remove(&scope.id);
+                self.failed.remove(&scope.id);
+                continue;
+            }
             self.path.clear();
             self.path.push(&self.root);
             self.path.push(&scope.path);
@@ -183,8 +208,18 @@ impl<F: CgroupFs> ContainerStatsSampler<F> {
             );
             let Some(cpu) = self.sample.cpu else {
                 self.previous.remove(&scope.id);
+                let failed = FailedScope {
+                    seen_generation: self.generation,
+                    present_generation: self.generation,
+                };
+                if let Some(entry) = self.failed.get_mut(&scope.id) {
+                    *entry = failed;
+                } else {
+                    self.failed.insert(scope.id.clone(), failed);
+                }
                 continue;
             };
+            self.failed.remove(&scope.id);
             let old = self.previous.get(&scope.id);
             let dt = old.map(|previous| at.saturating_duration_since(previous.at).as_secs_f64());
             let counter_decreased =
@@ -252,7 +287,9 @@ impl<F: CgroupFs> ContainerStatsSampler<F> {
 
     fn select_scopes(&mut self, scopes: &[ResolvedContainerScope]) {
         self.prioritized.clear();
-        self.prioritized.extend(0..scopes.len());
+        self.prioritized.extend(
+            (0..scopes.len()).filter(|index| valid_scope_path(&scopes[*index].path)),
+        );
         self.prioritized.sort_unstable_by(|left, right| {
             let left_cpu = self
                 .previous
@@ -264,7 +301,7 @@ impl<F: CgroupFs> ContainerStatsSampler<F> {
                 .map_or(0.0, |previous| previous.cpu_pct);
             right_cpu.total_cmp(&left_cpu).then_with(|| left.cmp(right))
         });
-        let priority_count = scopes.len().min(CPU_PRIORITY_SLOTS);
+        let priority_count = self.prioritized.len().min(CPU_PRIORITY_SLOTS);
         self.priority.resize(scopes.len(), false);
         self.priority.fill(false);
         self.selected.clear();
@@ -273,21 +310,24 @@ impl<F: CgroupFs> ContainerStatsSampler<F> {
         for &index in &self.selected {
             self.priority[index] = true;
         }
-        let remainder_count = scopes.len().saturating_sub(priority_count);
+        let remainder_count = self.prioritized.len().saturating_sub(priority_count);
         if remainder_count > 0 {
             let needed = MAX_CONTAINER_SCOPES_PER_TICK.saturating_sub(self.selected.len());
             self.prioritized.clear();
-            self.prioritized
-                .extend((0..scopes.len()).filter(|index| !self.priority[*index]));
+            self.prioritized.extend((0..scopes.len()).filter(|index| {
+                valid_scope_path(&scopes[*index].path) && !self.priority[*index]
+            }));
             self.prioritized.sort_unstable_by(|left, right| {
-                let left_seen = self
-                    .previous
-                    .get(&scopes[*left].id)
-                    .map_or(0, |previous| previous.seen_generation);
-                let right_seen = self
-                    .previous
-                    .get(&scopes[*right].id)
-                    .map_or(0, |previous| previous.seen_generation);
+                let seen = |index: usize| {
+                    let id = &scopes[index].id;
+                    self.previous
+                        .get(id)
+                        .map(|previous| previous.seen_generation)
+                        .or_else(|| self.failed.get(id).map(|failed| failed.seen_generation))
+                        .unwrap_or(0)
+                };
+                let left_seen = seen(*left);
+                let right_seen = seen(*right);
                 left_seen.cmp(&right_seen).then_with(|| left.cmp(right))
             });
             self.selected
@@ -445,7 +485,7 @@ mod collector_tests {
 
     #[test]
     fn rescans_are_limited_by_tick_time() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::collect::linux::private_tempdir();
         std::fs::write(temp.path().join("cgroup.controllers"), b"cpu memory\n").unwrap();
         let mut collector =
             ContainersStatsCollector::with_directory_fs(Box::new(FakeDirs::default()));
@@ -472,7 +512,7 @@ mod collector_tests {
 
     #[test]
     fn frame_row_capacity_stays_stable_for_1000_ticks_within_rescan_window() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::collect::linux::private_tempdir();
         std::fs::write(temp.path().join("cgroup.controllers"), b"cpu memory\n").unwrap();
         let group = temp.path().join("system.slice/docker-111111.scope");
         std::fs::create_dir_all(&group).unwrap();

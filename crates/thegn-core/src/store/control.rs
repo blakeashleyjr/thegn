@@ -1,5 +1,5 @@
 //! Control-plane registry seam: running pane daemons, session leases, and
-//! pairing credentials (v40; see [`crate::db_control`] for the SQLite impl).
+//! pairing credentials (v40; see `crate::db_control` for the SQLite impl).
 //!
 //! git stays the source of truth for worktrees; these tables are pure
 //! cache/coordination state — a daemon registers itself so clients can discover
@@ -60,6 +60,8 @@ pub struct PairingRow {
     pub token_hash: String,
     /// [`crate::control::ScopeSet`] in csv form, e.g. `"read,git"`.
     pub scope: String,
+    /// User-level view topics granted to the token minted from this pairing.
+    pub allow_topics: Vec<String>,
     pub label: String,
     pub parent_id: Option<String>,
     pub created_at: i64,
@@ -70,6 +72,62 @@ pub struct PairingRow {
     /// `NULL` until an in-app / `thegn pair approve` decision.
     pub approved_at: Option<i64>,
     pub revoked_at: Option<i64>,
+    /// `None` for an ordinary token; `Some("phone")` for a device token (v136).
+    pub device_kind: Option<String>,
+    /// Device policy JSON, stored verbatim. `None` for ordinary tokens (v136).
+    pub device_policy: Option<String>,
+    /// The iroh endpoint id this token is bound to, when present (v136).
+    pub bound_peer: Option<String>,
+}
+
+/// Durable, secret-free progress for publishing a route-to-host token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouteCredentialState {
+    Pending,
+    Verified,
+    Active,
+    Retiring,
+}
+
+impl RouteCredentialState {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Verified => "verified",
+            Self::Active => "active",
+            Self::Retiring => "retiring",
+        }
+    }
+
+    pub(crate) fn parse(value: &str) -> rusqlite::Result<Self> {
+        match value {
+            "pending" => Ok(Self::Pending),
+            "verified" => Ok(Self::Verified),
+            "active" => Ok(Self::Active),
+            "retiring" => Ok(Self::Retiring),
+            _ => Err(rusqlite::Error::FromSqlConversionFailure(
+                6,
+                rusqlite::types::Type::Text,
+                Box::new(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("unknown route credential state: {value}"),
+                )),
+            )),
+        }
+    }
+}
+
+/// A route credential publication operation. It contains no bearer material.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteCredentialRotation {
+    pub operation_id: String,
+    pub owner: String,
+    pub worktree: String,
+    pub generation: String,
+    pub predecessor_pairing_id: Option<String>,
+    pub successor_pairing_id: Option<String>,
+    pub state: RouteCredentialState,
+    pub updated_at: i64,
 }
 
 /// Daemon registry + session leases + pairings — the control-plane store.
@@ -77,7 +135,12 @@ pub struct PairingRow {
 /// Sync like every store seam (`thegn-core` carries no tokio); the daemon
 /// and clients call it off their hot paths. `now_ms` is always injected so the
 /// time-dependent queries stay deterministic under test.
-pub trait ControlStore {
+///
+/// It extends [`super::IdempotencyStore`]: the control API keeps its durable
+/// idempotency rows in the same database as its pairings (a key is scoped to a
+/// pairing and deleted with it), so the one `Arc<Mutex<dyn ControlStore>>` the
+/// HTTP layer holds is all R1b needs.
+pub trait ControlStore: super::IdempotencyStore {
     // --- daemon registry ---
     /// Register (or replace, keyed by `daemon_id`) a running daemon.
     fn put_daemon(&self, row: &DaemonRow) -> Result<()>;
@@ -135,18 +198,39 @@ pub trait ControlStore {
     // --- pairings ---
     fn put_pairing(&self, row: &PairingRow) -> Result<()>;
     fn pairings(&self) -> Result<Vec<PairingRow>>;
+    /// One pairing row (any kind or state) by its public id, read by primary
+    /// key so a lookup never materialises the whole pairings table.
+    fn pairing_by_id(&self, pairing_id: &str) -> Result<Option<PairingRow>>;
+    /// Parked token lookup by primary key for the pending-approval response.
+    fn pending_pairing(&self, pairing_id: &str, now_ms: i64) -> Result<Option<PairingRow>>;
+    /// Pairing-code lookup by primary key before its atomic single-use redeem.
+    fn pairing_code(&self, pairing_id: &str) -> Result<Option<PairingRow>>;
     /// Live-token lookup by public id for request auth: `kind = "token"`,
     /// approved, unrevoked, unexpired at `now_ms`. The caller compares the
     /// secret hash.
     fn pairing_for_auth(&self, pairing_id: &str, now_ms: i64) -> Result<Option<PairingRow>>;
     /// Approve a parked `token` row (the `[serve] require_approval` flow).
-    fn approve_pairing(&self, pairing_id: &str, now_ms: i64) -> Result<()>;
+    /// Only an unexpired, unrevoked, not-yet-approved `kind = "token"` row
+    /// moves; `Ok(false)` when nothing matched (missing id, revoked, already
+    /// approved, a `code` row, or expired at `now_ms`).
+    fn approve_pairing(&self, pairing_id: &str, now_ms: i64) -> Result<bool>;
     /// Atomic single-use redeem of a `kind = "code"` row: returns it iff it was
     /// live (unexpired, unrevoked) and unredeemed, marking `redeemed_at` in the
     /// same UPDATE so a racing second redeem gets `None` (no TOCTOU).
     fn redeem_pairing_code(&self, pairing_id: &str, now_ms: i64) -> Result<Option<PairingRow>>;
-    fn revoke_pairing(&self, pairing_id: &str, now_ms: i64) -> Result<()>;
-    /// Move a live pairing's `expires_at` (the Lead token's sliding refresh,
-    /// b155). Only an unrevoked row moves; `Ok(false)` otherwise.
+    /// Revoke a pairing. `Ok(false)` when nothing matched (missing id or
+    /// already revoked); revocation stays idempotent for callers that ignore it.
+    fn revoke_pairing(&self, pairing_id: &str, now_ms: i64) -> Result<bool>;
+    /// Move a live pairing's `expires_at` (the Lead or device token's sliding
+    /// refresh). Only an unrevoked row moves; `Ok(false)` otherwise.
     fn slide_pairing_expiry(&self, pairing_id: &str, expires_at: i64) -> Result<bool>;
+
+    // --- route credential publication ---
+    fn put_route_credential_rotation(&self, row: &RouteCredentialRotation) -> Result<()>;
+    fn route_credential_rotations(&self) -> Result<Vec<RouteCredentialRotation>>;
+    fn delete_route_credential_rotation(&self, operation_id: &str) -> Result<()>;
+    /// Bind an unrevoked `kind = "token"` row to `peer`, only while its
+    /// `bound_peer` is still NULL. Returns `Ok(false)` for a missing, revoked,
+    /// non-token or already-bound row; it never overwrites a bound peer.
+    fn bind_pairing_peer(&self, pairing_id: &str, peer: &str) -> Result<bool>;
 }

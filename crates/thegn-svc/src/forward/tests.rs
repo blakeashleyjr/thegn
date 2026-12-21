@@ -133,6 +133,69 @@ fn exec_bridge_argv_enters_netns_and_dials_loopback() {
     assert!(script.contains("nc 127.0.0.1 3000"));
 }
 
+/// Run the bridge script under `sh` with fake `socat`/`nc` on PATH that log
+/// their invocation; returns the log.
+#[cfg(unix)]
+fn run_bridge_with(socat_exit: Option<i32>, missing_interpreter: bool) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let tools = dir.path().join("tools");
+    std::fs::create_dir(&tools).unwrap();
+    let write_tool = |name: &str, exit: i32| {
+        let path = tools.join(name);
+        let interpreter = if missing_interpreter && name == "socat" {
+            "#!/missing/fixture-interpreter"
+        } else {
+            "#!/bin/sh"
+        };
+        std::fs::write(
+            &path,
+            format!("{interpreter}\necho {name} >> calls.log\nexit {exit}\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    if let Some(exit) = socat_exit {
+        write_tool("socat", exit);
+    }
+    write_tool("nc", 0);
+    // Only the fakes are on PATH, so a socat installed on the test host cannot
+    // stand in for the "missing" case; the fakes use shell builtins only.
+    let script = exec_bridge_argv(&["podman".into()], "c", 3000)
+        .pop()
+        .unwrap();
+    std::process::Command::new("/bin/sh")
+        .args(["-c", &script])
+        .current_dir(dir.path())
+        .env("PATH", "./tools")
+        .stdin(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    std::fs::read_to_string(dir.path().join("calls.log"))
+        .expect("fake bridge tools must write calls.log")
+}
+
+#[cfg(unix)]
+#[test]
+fn bridge_does_not_redial_through_nc_after_socat_ran() {
+    // socat exits 1 when the bridged connection ends with a reset; that must
+    // not open a second connection through nc.
+    assert_eq!(run_bridge_with(Some(1), false), "socat\n");
+    assert_eq!(run_bridge_with(Some(0), false), "socat\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn bridge_falls_back_to_nc_when_socat_is_missing() {
+    assert_eq!(run_bridge_with(None, false), "nc\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn bridge_falls_back_to_nc_when_socat_cannot_start() {
+    assert_eq!(run_bridge_with(Some(0), true), "nc\n");
+}
+
 #[test]
 fn exec_bridge_argv_preserves_sudo_prefix() {
     let argv = exec_bridge_argv(&["sudo".into(), "-n".into(), "podman".into()], "c", 8080);

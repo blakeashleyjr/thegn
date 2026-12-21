@@ -117,7 +117,10 @@ request itself, and MUST NOT widen any PR-queue safety default.
 
 When the PR queue observes that a pull request autopilot opened has merged,
 thegn SHALL set the linked issue's tracker status to done, when configured
-(default on, autopilot-started runs only). Tracker writes from autopilot MUST
+(default on, autopilot-started runs only), only while its run is in
+`PrOpened` or `Shepherding`. Stopped, needs-human, done, and other ineligible
+run states SHALL be left open and SHALL NOT trigger a tracker status write.
+Tracker writes from autopilot MUST
 be limited to the in-progress and done status transitions and the optional
 pickup comment — never closing, re-scoping, or otherwise editing items — and
 a run needing a human MUST write no status.
@@ -143,12 +146,28 @@ scope, never a second policy table. Run-state transitions SHALL surface as
 notifications (picked up, PR opened, needs human, done) and as a badge on the
 linked issue's panel rows. Every surface MUST be inert while the feature is
 disabled.
+When autopilot is enabled but the headless runner is unavailable, status SHALL
+expose `unsupported_headless_platform` and its human-readable reason, including
+when no autopilot run has been recorded.
 
 #### Scenario: Status reports the fleet of runs
 
 - **WHEN** a user runs `thegn autopilot status --json`
 - **THEN** every recorded run is reported with its issue, state, worktree,
   branch, attempt count, and pull request number when one exists
+
+#### Scenario: Unsupported platform reports an autopilot hold
+
+- **WHEN** autopilot is enabled on a platform without the headless runner
+- **THEN** status reports `unsupported_headless_platform` and its reason when the run list is empty
+- **AND** pickup leaves claim and attempt records unchanged
+
+#### Scenario: Ambiguous repository paths fail closed
+
+- **WHEN** a repository root is not valid UTF-8 or contains U+FFFD
+- **THEN** status, pickup admission, pipeline conflict checks, and workspace
+  forgetting refuse the root before reading or writing repository-keyed
+  journal rows, avoiding ambiguous legacy lossy keys
 
 #### Scenario: Stop halts, retry resumes deliberately
 

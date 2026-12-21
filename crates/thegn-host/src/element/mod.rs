@@ -52,8 +52,14 @@ impl ElementId {
     }
 
     /// A plugin contribution's id: `plugin:<plugin>:<contribution>`.
-    pub fn plugin(plugin: &str, contribution: &str) -> Self {
-        ElementId(format!("plugin:{plugin}:{contribution}"))
+    ///
+    /// `None` when either part is empty or contains `:`, the id separator:
+    /// otherwise `("a:b", "c")` and `("a", "b:c")` would both format as
+    /// `plugin:a:b:c` and one plugin could address another's contribution.
+    pub fn plugin(plugin: &str, contribution: &str) -> Option<Self> {
+        let valid = |part: &str| !part.is_empty() && !part.contains(':');
+        (valid(plugin) && valid(contribution))
+            .then(|| ElementId(format!("plugin:{plugin}:{contribution}")))
     }
 
     pub fn as_str(&self) -> &str {
@@ -360,10 +366,19 @@ mod tests {
     fn plugin_and_native_ids_share_one_namespace() {
         assert_eq!(ElementId::native("badge:ci").as_str(), "badge:ci");
         assert!(!ElementId::native("badge:ci").is_plugin());
-        let p = ElementId::plugin("hello", "todo");
+        let p = ElementId::plugin("hello", "todo").unwrap();
         assert_eq!(p.as_str(), "plugin:hello:todo");
         assert!(p.is_plugin());
         assert_eq!(p.to_string(), "plugin:hello:todo");
+    }
+
+    #[test]
+    fn plugin_ids_reject_the_separator_so_they_cannot_collide() {
+        assert_eq!(ElementId::plugin("a:b", "c"), None);
+        assert_eq!(ElementId::plugin("a", "b:c"), None);
+        assert_eq!(ElementId::plugin("", "c"), None);
+        assert_eq!(ElementId::plugin("a", ""), None);
+        assert_ne!(ElementId::plugin("ab", "c"), ElementId::plugin("a", "bc"));
     }
 
     #[test]

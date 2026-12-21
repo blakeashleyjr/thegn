@@ -432,18 +432,38 @@ fn log(
     validate_id_at_cli(job_id)?;
     let wt = resolve_worktree(worktree);
     let key = GitLoc::worktree_cache_key(&wt);
-    let cached = (cfg.ci.log_cache_runs > 0)
+    let loc = GitLoc::for_worktree(&wt);
+    let (provider, context) = match thegn_svc::ci::provider_and_context_for(&loc, &cfg.ci) {
+        Some(value) => value,
+        None => {
+            let error = anyhow::anyhow!(NO_CI_PROVIDER_MESSAGE);
+            if json_out {
+                msg::warn(&format!(
+                    "ci: {}",
+                    thegn_core::terminal_text::display_text(&error.to_string())
+                ));
+                return super::emit_json(&serde_json::json!({ "error": error.to_string() }));
+            }
+            return Err(anyhow::anyhow!(
+                inert_controls(&error.to_string()).into_owned()
+            ));
+        }
+    };
+    let detail = provider
+        .run_detail(&loc, run_id)
+        .map_err(|error| error.to_string());
+    let identity = crate::ci_refresh::log_fill_identity(&detail, run_id, job_id);
+    let cached = (cfg.ci.log_cache_runs > 0 && identity.resolved)
         .then(|| {
-            Db::open()
-                .ok()
-                .and_then(|db| db.get_ci_log(&key, run_id, job_id).ok().flatten())
+            Db::open().ok().and_then(|db| {
+                db.get_ci_log_for_attempt(&key, run_id, job_id, identity.attempt)
+                    .ok()
+                    .flatten()
+            })
         })
         .flatten();
-    let current_context = cached
-        .as_ref()
-        .and_then(|_| thegn_svc::ci::cache_context(&GitLoc::for_worktree(&wt), &cfg.ci));
     let cached = cached.filter(|entry| {
-        crate::ci_refresh::served_log_cache_hit(entry, run_id, job_id, current_context.as_deref())
+        crate::ci_refresh::served_log_cache_hit(entry, run_id, job_id, context.as_deref())
     });
     let entry = if let Some(mut entry) = cached {
         // Cache rows have already been redacted and bounded. Re-apply the
@@ -464,29 +484,6 @@ fn log(
     let entry = match entry {
         Some(entry) => entry,
         None => {
-            let loc = GitLoc::for_worktree(&wt);
-            let (provider, context) = match thegn_svc::ci::provider_and_context_for(&loc, &cfg.ci) {
-                Some(value) => value,
-                None => {
-                    let error = anyhow::anyhow!(NO_CI_PROVIDER_MESSAGE);
-                    if json_out {
-                        msg::warn(&format!(
-                            "ci: {}",
-                            thegn_core::terminal_text::display_text(&error.to_string())
-                        ));
-                        return super::emit_json(
-                            &serde_json::json!({ "error": error.to_string() }),
-                        );
-                    }
-                    return Err(anyhow::anyhow!(
-                        inert_controls(&error.to_string()).into_owned()
-                    ));
-                }
-            };
-            let detail = provider
-                .run_detail(&loc, run_id)
-                .map_err(|error| error.to_string());
-            let identity = crate::ci_refresh::log_fill_identity(&detail, run_id, job_id);
             for warning in &identity.warnings {
                 msg::warn(&thegn_core::terminal_text::display_text(warning));
             }
@@ -522,8 +519,10 @@ fn log(
             );
             entry.truncated |= raw.truncated;
             entry.head_sha = identity.head_sha;
+            entry.attempt = identity.attempt;
             entry.context = context.unwrap_or_default();
             if cfg.ci.log_cache_runs > 0
+                && identity.resolved
                 && thegn_core::ci_log::cacheable_log_entry(&entry)
                 && let Ok(db) = Db::open()
             {
@@ -1044,5 +1043,82 @@ mod tests {
             log_json(&entry, "cache", &[])["warnings"],
             serde_json::json!([])
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test-only: runs git init/remote in a temp repo, never on the event loop"
+    )]
+    fn log_miss_writes_and_reads_each_observed_attempt() {
+        let gh_bin = tempfile::tempdir().unwrap();
+        let gh = gh_bin.path().join("gh");
+        std::fs::write(&gh, "#!/bin/sh\nexit 1\n").unwrap();
+        thegn_core::fsperm::make_executable_for_test(&gh).unwrap();
+        let path = format!(
+            "{}:{}",
+            gh_bin.path().display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let _state = thegn_core::testenv::IsolatedState::with_env(&[("PATH", &path)]);
+
+        let worktree = tempfile::tempdir().unwrap();
+        for args in [
+            &["init", "-q", "-b", "feature"][..],
+            &["remote", "add", "origin", "https://github.com/o/b.git"][..],
+        ] {
+            let status = thegn_core::util::git_cmd(worktree.path())
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+
+        let attempt_file = gh_bin.path().join("attempt");
+        std::fs::write(&attempt_file, "1").unwrap();
+        let script = format!(
+            r#"#!/bin/sh
+case " $* " in
+  *" api user "*) printf '41\n' ;;
+  *"run view --json"*) attempt=$(cat '{}'); printf '%s\n' "{{\"databaseId\":1,\"name\":\"build\",\"status\":\"completed\",\"conclusion\":\"failure\",\"headSha\":\"known-head\",\"attempt\":$attempt,\"jobs\":[{{\"databaseId\":2,\"name\":\"job\",\"status\":\"completed\",\"conclusion\":\"failure\",\"steps\":[]}}]}}" ;;
+  *"run view --job"*) attempt=$(cat '{}'); printf 'attempt-%s-log\n' "$attempt" ;;
+  *) printf '[]\n' ;;
+esac
+"#,
+            attempt_file.display(),
+            attempt_file.display(),
+        );
+        std::fs::write(&gh, script).unwrap();
+        thegn_core::fsperm::make_executable_for_test(&gh).unwrap();
+
+        let cfg = Config {
+            ci: thegn_core::config_ci::CiConfig {
+                log_cache_runs: 4,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let key = GitLoc::worktree_cache_key(worktree.path());
+        for (attempt, expected) in [(1_u64, "attempt-1-log\n"), (2, "attempt-2-log\n")] {
+            std::fs::write(&attempt_file, attempt.to_string()).unwrap();
+            log(
+                &cfg,
+                Some(worktree.path().display().to_string()),
+                "1",
+                "2",
+                true,
+            )
+            .unwrap();
+            let db = Db::open().unwrap();
+            use thegn_core::store::CacheStore;
+            let cached = db
+                .get_ci_log_for_attempt(&key, "1", "2", Some(attempt))
+                .unwrap()
+                .unwrap();
+            assert_eq!(cached.attempt, Some(attempt));
+            assert_eq!(cached.text, expected);
+        }
     }
 }

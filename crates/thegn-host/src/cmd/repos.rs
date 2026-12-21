@@ -25,7 +25,8 @@ pub enum Action {
     },
     /// List recently opened repos, most-recent first.
     Recent {
-        count: Option<i64>,
+        /// How many repos to list (default 20).
+        count: Option<u32>,
         /// Emit one JSON array of paths instead of plain lines.
         #[arg(long)]
         json: bool,
@@ -122,9 +123,9 @@ pub fn repos(cfg: &Config, json: bool) -> Result<()> {
 }
 
 /// Recently opened repos, most-recent first.
-pub fn recent(count: Option<i64>, json: bool) -> Result<()> {
+pub fn recent(count: Option<u32>, json: bool) -> Result<()> {
     let db = Db::open()?;
-    let paths = db.recent_repos(count.unwrap_or(20))?;
+    let paths = db.recent_repos(i64::from(count.unwrap_or(20)))?;
     if json {
         return super::emit_json(&paths);
     }
@@ -201,8 +202,24 @@ fn observe(row: CloneProvenance) -> ProvenanceReport {
     let owner_alive = row
         .clone_pid
         .is_some_and(|pid| crate::platform::pid_alive(i64::from(pid)));
-    let status =
-        classify_clone_provenance(&row, dest_present, observed_origin.as_deref(), owner_alive);
+    // Before one-suffix URL identity was introduced, repeated `.git` suffixes
+    // were fully stripped from the stored origin while the label kept one.
+    // Recover that suffix from the row itself so the checkout's current remote
+    // is only compared against recorded provenance, never used to rewrite it.
+    let mut expected_row = row.clone();
+    if let (Some(stored_tail), Some(label_tail)) = (
+        row.canonical_origin.rsplit('/').next(),
+        row.label.strip_suffix(".git"),
+    ) && stored_tail == label_tail
+    {
+        expected_row.canonical_origin.push_str(".git");
+    }
+    let status = classify_clone_provenance(
+        &expected_row,
+        dest_present,
+        observed_origin.as_deref(),
+        owner_alive,
+    );
     ProvenanceReport { row, status }
 }
 
@@ -384,6 +401,26 @@ mod tests {
     use thegn_core::store::RepoTrustStore;
 
     #[test]
+    fn repo_recent_rejects_a_negative_count() {
+        // A negative count used to reach `LIMIT ?1`, which SQLite reads as
+        // "unlimited" (THE-3308).
+        use clap::Parser as _;
+        for argv in [
+            &["thegn", "repo", "recent", "--", "-1"][..],
+            &["thegn", "recent", "--", "-1"][..],
+        ] {
+            assert!(crate::Cli::try_parse_from(argv).is_err(), "{argv:?}");
+        }
+        let cli = crate::Cli::try_parse_from(["thegn", "repo", "recent", "3"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(crate::Command::Repo {
+                action: Action::Recent { count: Some(3), .. }
+            })
+        ));
+    }
+
+    #[test]
     fn repo_trust_lists_approves_and_executes_pending_hook() {
         let state = crate::testenv::IsolatedState::new();
         let state_home = state.state_home();
@@ -488,13 +525,13 @@ mod tests {
         assert!(matches!(result.1, GitLoc::Local(_)));
     }
 
-    fn record_clone(db: &Db, dest: &str, origin: &str, pid: u32) {
+    fn record_clone_with_label(db: &Db, dest: &str, origin: &str, label: &str, pid: u32) {
         assert!(
             db.begin_clone_provenance(
                 &NewCloneProvenance {
                     dest,
                     canonical_origin: origin,
-                    label: "example",
+                    label,
                     clone_pid: pid,
                     thegn_version: "0.1.0-alpha.52",
                 },
@@ -502,6 +539,10 @@ mod tests {
             )
             .unwrap()
         );
+    }
+
+    fn record_clone(db: &Db, dest: &str, origin: &str, pid: u32) {
+        record_clone_with_label(db, dest, origin, "example", pid);
     }
 
     fn write_origin(dest: &std::path::Path, origin_url: &str) {
@@ -566,6 +607,29 @@ mod tests {
             status_for(&interrupted),
             Some(ProvenanceStatus::Interrupted)
         );
+    }
+
+    #[test]
+    fn provenance_recovers_legacy_repeated_git_origin_from_stored_label() {
+        let _state = crate::testenv::IsolatedState::new();
+        let db = Db::open().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let dest_path = tmp.path().join("repo-git-956f17a0713660c5");
+        let dest = dest_path.to_string_lossy().into_owned();
+        record_clone_with_label(&db, &dest, "https://example.com/acme/repo", "repo.git", 12);
+        assert!(
+            db.finish_clone_provenance(&dest, 12, CloneProvenanceState::Complete)
+                .unwrap()
+        );
+        write_origin(&dest_path, "https://example.com/acme/repo.git.git");
+
+        let report = provenance_reports(&db, Some(&dest)).unwrap().remove(0);
+        assert_eq!(report.status, ProvenanceStatus::Verified);
+        assert_eq!(report.row.canonical_origin, "https://example.com/acme/repo");
+
+        write_origin(&dest_path, "https://example.com/acme/other.git");
+        let report = provenance_reports(&db, Some(&dest)).unwrap().remove(0);
+        assert_eq!(report.status, ProvenanceStatus::OriginChanged);
     }
 
     #[test]

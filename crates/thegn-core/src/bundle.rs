@@ -42,6 +42,10 @@ pub struct ResolvedEnv {
     pub block: Vec<String>,
     /// Path-preserving credential/home mounts for the sandbox.
     pub mounts: Vec<Mount>,
+    /// Roots whose mounts were carved for provider credential homes. Kept
+    /// separately from `overrides`: a later config-dir value can replace the
+    /// home override while the earlier account's mounts still remain.
+    pub provider_home_mounts: Vec<String>,
     /// Credential-home dirs the caller must `create_dir_all` before launch (the
     /// agent CLI writes tokens/history there). Distinct from `config_dirs`, which
     /// are user-owned and only mounted when they already exist.
@@ -68,8 +72,31 @@ impl ResolvedEnv {
 
     /// Fold this resolution into an existing sandbox spec: override env wins over
     /// passthrough, blocked keys are unset, mounts appended (dedup by dest).
+    ///
+    /// A non-local placement (a sprite, a provider VM, an ssh host) never gets
+    /// a provider credential home (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`, …) from
+    /// here: every value this resolution holds for one is a host path (an
+    /// account dir, a bundle `config_dirs` entry, or the inherited `~/.codex`
+    /// fallback), and that path does not exist on the target. Exporting it made
+    /// codex on Sprites exit at once with "CODEX_HOME points to
+    /// /home/<user>/.codex, but that path does not exist" (THE-3123). The agent
+    /// then uses the target's own default home, which is where an uploaded
+    /// login lands. The path-preserving mounts carved for those homes are
+    /// dropped with them.
     pub fn merge_into_spec(&self, spec: &mut crate::sandbox::SandboxSpec) {
+        let remote = !spec.placement.is_local();
+        let mut host_homes: Vec<&std::path::Path> = self
+            .provider_home_mounts
+            .iter()
+            .map(std::path::Path::new)
+            .collect();
         for (k, v) in &self.overrides {
+            if remote && is_provider_home_key(k) {
+                if !v.is_empty() {
+                    host_homes.push(std::path::Path::new(v));
+                }
+                continue;
+            }
             spec.env_overrides.insert(k.clone(), v.clone());
         }
         for k in &self.block {
@@ -78,11 +105,23 @@ impl ResolvedEnv {
             }
         }
         for m in &self.mounts {
+            if remote
+                && host_homes
+                    .iter()
+                    .any(|home| std::path::Path::new(&m.dest).starts_with(home))
+            {
+                continue;
+            }
             if !spec.mounts.iter().any(|e| e.dest == m.dest) {
                 spec.mounts.push(m.clone());
             }
         }
     }
+}
+
+/// Whether `key` is a provider's credential-home env var (`CODEX_HOME`, …).
+fn is_provider_home_key(key: &str) -> bool {
+    account::providers().iter().any(|p| p.home_env == key)
 }
 
 // --- scope pointers (over the ui_state KV store) ---------------------------
@@ -189,24 +228,29 @@ pub fn set_active(
     slug: Option<&str>,
     name: &str,
 ) -> anyhow::Result<()> {
-    let scope = match bind {
-        Bind::Global => scope_global(),
-        Bind::Workspace => scope_ws(slug.unwrap_or_default()),
-        Bind::Worktree => scope_wt(worktree),
-    };
+    let scope = bind_scope(bind, worktree, slug)?;
     db.set_ui_state(&scope, "active", name)?;
     Ok(())
 }
 
 /// Clear the active-bundle binding at the given scope.
 pub fn clear_active(db: &Db, bind: Bind, worktree: &str, slug: Option<&str>) -> anyhow::Result<()> {
-    let scope = match bind {
-        Bind::Global => scope_global(),
-        Bind::Workspace => scope_ws(slug.unwrap_or_default()),
-        Bind::Worktree => scope_wt(worktree),
-    };
+    let scope = bind_scope(bind, worktree, slug)?;
     db.del_ui_state(&scope, "active")?;
     Ok(())
+}
+
+/// The ui_state scope for a binding. A workspace bind needs a non-empty slug:
+/// storing under `bundle:ws:` would bind nothing anyone reads.
+fn bind_scope(bind: Bind, worktree: &str, slug: Option<&str>) -> anyhow::Result<String> {
+    Ok(match bind {
+        Bind::Global => scope_global(),
+        Bind::Workspace => match slug {
+            Some(slug) if !slug.is_empty() => scope_ws(slug),
+            _ => anyhow::bail!("bundle: a workspace binding needs a workspace slug"),
+        },
+        Bind::Worktree => scope_wt(worktree),
+    })
 }
 
 // --- composition -----------------------------------------------------------
@@ -227,6 +271,103 @@ fn collect_chain(cfg: &Config, name: &str, seen: &mut HashSet<String>, out: &mut
         }
         None => crate::msg::warn(&format!("bundle: unknown bundle {name:?} (ignored)")),
     }
+}
+
+/// Return a stable alias key for names that differ only by Unicode composition,
+/// case, or punctuation/separator spelling.
+fn normalized_bundle_name(name: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    let mut normalized = String::new();
+    let mut separator = false;
+    for ch in name.nfc().flat_map(char::to_lowercase) {
+        if ch.is_alphanumeric() {
+            if separator && !normalized.is_empty() {
+                normalized.push('-');
+            }
+            separator = false;
+            normalized.push(ch);
+        } else {
+            separator = true;
+        }
+    }
+    normalized
+}
+
+/// Validate the complete bundle table and active inheritance graph before any
+/// bundle resolver or filesystem effect is allowed to run.
+fn validate_bundle_graph(cfg: &Config, active: &[String]) -> Result<(), String> {
+    let mut aliases = std::collections::BTreeMap::<String, String>::new();
+    for name in cfg.bundle.keys() {
+        let alias = normalized_bundle_name(name);
+        if name.trim().is_empty() || alias.is_empty() || name.len() > 255 {
+            return Err(format!("invalid bundle name {name:?}"));
+        }
+        if name.starts_with(".thegn-") || name == "managed" {
+            return Err(format!("reserved bundle name {name:?}"));
+        }
+        if let Some(previous) = aliases.insert(alias, name.clone()) {
+            return Err(format!(
+                "bundle names {previous:?} and {name:?} are aliases"
+            ));
+        }
+        let bundle = &cfg.bundle[name];
+        if !bundle.identity.is_empty() && !cfg.identities.contains_key(&bundle.identity) {
+            return Err(format!(
+                "bundle {name:?} references unknown identity {:?}",
+                bundle.identity
+            ));
+        }
+        for parent in &bundle.extends {
+            if !cfg.bundle.contains_key(parent) {
+                return Err(format!("bundle {name:?} extends unknown bundle {parent:?}"));
+            }
+        }
+    }
+
+    fn visit(
+        cfg: &Config,
+        name: &str,
+        visiting: &mut HashSet<String>,
+        visited: &mut HashSet<String>,
+    ) -> Result<(), String> {
+        if visited.contains(name) {
+            return Ok(());
+        }
+        if !visiting.insert(name.to_string()) {
+            return Err(format!("bundle inheritance cycle includes {name:?}"));
+        }
+        let bundle = cfg
+            .bundle
+            .get(name)
+            .ok_or_else(|| format!("unknown bundle {name:?}"))?;
+        for parent in &bundle.extends {
+            let parent_bundle = cfg
+                .bundle
+                .get(parent)
+                .ok_or_else(|| format!("bundle {name:?} extends unknown bundle {parent:?}"))?;
+            if !parent_bundle.zone.is_empty() && parent_bundle.zone != bundle.zone {
+                return Err(format!(
+                    "bundle {name:?} extends bundle {parent:?} across credential zones"
+                ));
+            }
+            visit(cfg, parent, visiting, visited)?;
+        }
+        visiting.remove(name);
+        visited.insert(name.to_string());
+        Ok(())
+    }
+
+    let mut visiting = HashSet::new();
+    let mut visited = HashSet::new();
+    for name in cfg.bundle.keys() {
+        visit(cfg, name, &mut visiting, &mut visited)?;
+    }
+    for name in active {
+        if !cfg.bundle.contains_key(name) {
+            return Err(format!("active binding references unknown bundle {name:?}"));
+        }
+    }
+    Ok(())
 }
 
 /// Resolve one raw bundle value.
@@ -325,12 +466,16 @@ fn fold_cred_dir(
     overrides: &mut BTreeMap<String, String>,
     mounts: &mut Vec<Mount>,
     ensure_dirs: &mut Vec<String>,
+    provider_home_mounts: &mut Vec<String>,
 ) {
     push_mount(mounts, dir);
     if let Some(provider) = account::providers()
         .iter()
         .find(|provider| provider.home_env == home_env)
     {
+        if !dir.is_empty() && !provider_home_mounts.iter().any(|root| root == dir) {
+            provider_home_mounts.push(dir.to_string());
+        }
         // Managed provider homes are mounted writable for login/runtime
         // updates. Re-bind their host-executed configuration read-only after
         // that parent mount, just like inherited config dirs in the XDG plan.
@@ -345,19 +490,10 @@ fn fold_cred_dir(
     overrides.insert(home_env.to_string(), dir.to_string());
 }
 
-/// The managed HOME dir for a bundle's Tier-2/3 dotfiles
-/// (`$XDG_STATE_HOME/thegn/bundles/<slug>/home`).
-pub fn managed_home(bundle_name: &str) -> std::path::PathBuf {
-    util::xdg_state_home()
-        .join("thegn")
-        .join("bundles")
-        .join(util::slugify(bundle_name))
-        .join("home")
-}
-
-/// Resolve a managed home only when the configured bundle name has an
-/// unambiguous non-empty legacy slug. The readable legacy layout remains in use
-/// for names that have exactly one claimant.
+/// Resolve a managed HOME under a versioned identity derived from the exact
+/// bundle name, owning zone, and serialized bundle generation. The display
+/// prefix is readable; the digest is the path identity. Legacy slug homes are
+/// deliberately left untouched because their owner cannot be proven.
 pub fn managed_home_checked(cfg: &Config, bundle_name: &str) -> Option<std::path::PathBuf> {
     let slug = util::slugify(bundle_name);
     if slug.is_empty()
@@ -369,7 +505,46 @@ pub fn managed_home_checked(cfg: &Config, bundle_name: &str) -> Option<std::path
     {
         return None;
     }
-    Some(managed_home(bundle_name))
+    let bundle = cfg.bundle.get(bundle_name)?;
+    let mut effective_generation = Vec::new();
+    let mut chain = Vec::new();
+    collect_chain(cfg, bundle_name, &mut HashSet::new(), &mut chain);
+    for member in chain {
+        effective_generation.extend_from_slice(member.as_bytes());
+        effective_generation.push(0);
+        let inherited = &cfg.bundle[&member];
+        effective_generation.extend_from_slice(&serde_json::to_vec(inherited).ok()?);
+        if !inherited.identity.is_empty() {
+            effective_generation.extend_from_slice(
+                &serde_json::to_vec(cfg.identities.get(&inherited.identity)?).ok()?,
+            );
+        }
+        effective_generation.push(0);
+    }
+    use sha2::{Digest, Sha256};
+    let mut identity = Sha256::new();
+    identity.update(b"thegn-managed-bundle-home-v1\0");
+    identity.update(bundle_name.as_bytes());
+    identity.update([0]);
+    identity.update(bundle.zone.as_bytes());
+    identity.update([0]);
+    identity.update(effective_generation);
+    let digest = util::hex_lower(identity.finalize());
+    let prefix = &slug[..slug.len().min(40)];
+    let component = format!("v1-{prefix}-{}", &digest[..32]);
+    let bundles = util::xdg_state_home().join("thegn").join("bundles");
+    let legacy = bundles.join(&slug);
+    match std::fs::symlink_metadata(&legacy) {
+        Ok(_) => return None,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return None,
+    }
+    Some(
+        bundles
+            .join(".thegn-managed-v1")
+            .join(component)
+            .join("home"),
+    )
 }
 
 /// Dotfile effects for exactly the bundles authorized by composition.
@@ -490,8 +665,40 @@ fn compose_inner(
 ) -> ResolvedEnv {
     let (order, mut unreadable) = active_chain_checked(cfg, db, worktree, slug);
 
+    // Resolve the zone and validate all names/edges before identity folding can
+    // invoke a resolver or any launch code can prepare a HOME.
+    let worktree_zone = db
+        .zone_of_worktree(worktree)
+        .ok()
+        .flatten()
+        .map(|z| z.name)
+        .unwrap_or_default();
+    if let Err(error) = validate_bundle_graph(cfg, &order) {
+        return ResolvedEnv {
+            unreadable: vec![format!("bundle admission failed: {error}")],
+            ..ResolvedEnv::default()
+        };
+    }
+    for name in &order {
+        let Some(bundle) = cfg.bundle.get(name) else {
+            continue;
+        };
+        if !crate::zone::bundle_visible(&bundle.zone, &worktree_zone) {
+            continue;
+        }
+        if bundle.home == "managed" && managed_home_checked(cfg, name).is_none() {
+            return ResolvedEnv {
+                unreadable: vec![format!(
+                    "bundle admission failed: managed HOME for {name:?} has an ambiguous legacy owner or invalid identity"
+                )],
+                ..ResolvedEnv::default()
+            };
+        }
+    }
+
     let mut overrides: BTreeMap<String, String> = BTreeMap::new();
     let mut mounts: Vec<Mount> = Vec::new();
+    let mut provider_home_mounts: Vec<String> = Vec::new();
     let mut ensure_dirs: Vec<String> = Vec::new();
     let mut denied: Vec<(String, String)> = Vec::new();
     let mut authorized: Vec<String> = Vec::new();
@@ -500,13 +707,6 @@ fn compose_inner(
     // sub-vault: only worktrees in that zone may compose it. Checked at fold
     // time so it covers direct, workspace, global, AND `extends`-reachable
     // bindings uniformly. See [`crate::zone`].
-    let worktree_zone = db
-        .zone_of_worktree(worktree)
-        .ok()
-        .flatten()
-        .map(|z| z.name)
-        .unwrap_or_default();
-
     // Profile-base identity (lowest precedence): the active profile may resolve
     // its credentials from a named identity (`[profiles.<p>] identity = "…"`).
     // Fold it first so bound bundles layer on top per scope; any tool the identity
@@ -525,6 +725,8 @@ fn compose_inner(
             &mut overrides,
             &mut mounts,
             &mut ensure_dirs,
+            &mut unreadable,
+            &mut provider_home_mounts,
         );
     }
 
@@ -550,6 +752,8 @@ fn compose_inner(
             &mut overrides,
             &mut mounts,
             &mut ensure_dirs,
+            &mut unreadable,
+            &mut provider_home_mounts,
         );
     }
 
@@ -568,6 +772,8 @@ fn compose_inner(
             &mut overrides,
             &mut mounts,
             &mut ensure_dirs,
+            &mut unreadable,
+            &mut provider_home_mounts,
         );
     }
 
@@ -587,6 +793,7 @@ fn compose_inner(
                 &mut overrides,
                 &mut mounts,
                 &mut ensure_dirs,
+                &mut provider_home_mounts,
             ),
             Ok(None) => {
                 if let Some(dir) = account::effective_config_dir(p) {
@@ -597,6 +804,9 @@ fn compose_inner(
                     // runtime state; the user's settings, hooks and plugins in the
                     // inherited dir stay read-only.
                     overrides.insert(p.home_env.to_string(), dir.clone());
+                    if !provider_home_mounts.iter().any(|root| root == &dir) {
+                        provider_home_mounts.push(dir.clone());
+                    }
                     for path in crate::sandbox_mounts::agent_runtime_state_paths(
                         p.id,
                         p.auth_marker,
@@ -631,6 +841,7 @@ fn compose_inner(
         overrides: overrides.into_iter().collect(),
         block: Vec::new(),
         mounts,
+        provider_home_mounts,
         ensure_dirs,
         denied,
         authorized,
@@ -651,11 +862,22 @@ fn fold_bundle(
     overrides: &mut BTreeMap<String, String>,
     mounts: &mut Vec<Mount>,
     ensure_dirs: &mut Vec<String>,
+    unreadable: &mut Vec<String>,
+    provider_home_mounts: &mut Vec<String>,
 ) {
     // A bundle-referenced identity folds first, so the bundle's own explicit
     // `env`/`config_dirs`/`accounts` below override the named identity per key.
     if !b.identity.is_empty() {
-        fold_identity(cfg, db, &b.identity, overrides, mounts, ensure_dirs);
+        fold_identity(
+            cfg,
+            db,
+            &b.identity,
+            overrides,
+            mounts,
+            ensure_dirs,
+            unreadable,
+            provider_home_mounts,
+        );
     }
     for (k, v) in &b.env {
         if let Some(val) = resolve_value(v, cfg, allow_secrets) {
@@ -663,21 +885,31 @@ fn fold_bundle(
         }
     }
     for (provider, acct) in &b.accounts {
-        if let Some(p) = account::provider(provider)
-            && let Some(dir) = account::account_dir(cfg, db, provider, acct)
-        {
-            fold_cred_dir(
-                p.home_env,
-                &dir.to_string_lossy(),
-                overrides,
-                mounts,
-                ensure_dirs,
-            );
+        if let Some(p) = account::provider(provider) {
+            match account::account_dir(cfg, db, provider, acct) {
+                Some(dir) => fold_cred_dir(
+                    p.home_env,
+                    &dir.to_string_lossy(),
+                    overrides,
+                    mounts,
+                    ensure_dirs,
+                    provider_home_mounts,
+                ),
+                None => unreadable.push(format!(
+                    "resolve the selected {provider} account {acct:?} for bundle {name:?}"
+                )),
+            }
         }
     }
     for (k, v) in &b.config_dirs {
         let path = util::expand_tilde(v);
         push_mount_if_exists(mounts, &path);
+        if is_provider_home_key(k)
+            && !path.is_empty()
+            && !provider_home_mounts.iter().any(|root| root == &path)
+        {
+            provider_home_mounts.push(path.clone());
+        }
         overrides.insert(k.clone(), path);
     }
     // Tier-3 synthetic HOME: `"managed"` roots panes at the bundle's managed
@@ -697,7 +929,14 @@ fn fold_bundle(
             util::expand_tilde(&b.home)
         };
         if !home.is_empty() {
-            fold_cred_dir("HOME", &home, overrides, mounts, ensure_dirs);
+            fold_cred_dir(
+                "HOME",
+                &home,
+                overrides,
+                mounts,
+                ensure_dirs,
+                provider_home_mounts,
+            );
         }
     }
 }
@@ -708,6 +947,7 @@ fn fold_bundle(
 /// unset are untouched, so a less specific layer (or the profile-root fallback
 /// the pane inherits) fills them — the per-tool mix-and-match. Agent `accounts`
 /// fold exactly like a bundle's. An unknown identity name warns and is skipped.
+#[allow(clippy::too_many_arguments)]
 fn fold_identity(
     cfg: &Config,
     db: &Db,
@@ -715,6 +955,8 @@ fn fold_identity(
     overrides: &mut BTreeMap<String, String>,
     mounts: &mut Vec<Mount>,
     ensure_dirs: &mut Vec<String>,
+    unreadable: &mut Vec<String>,
+    provider_home_mounts: &mut Vec<String>,
 ) {
     let Some(id) = crate::identity::resolve(cfg, name) else {
         crate::msg::warn(&format!("identity: unknown identity {name:?} (ignored)"));
@@ -743,16 +985,20 @@ fn fold_identity(
     // through `account.rs` to the provider home env var + path-preserving mount,
     // identically to a bundle's `accounts`.
     for (provider, acct) in &id.accounts {
-        if let Some(p) = account::provider(provider)
-            && let Some(dir) = account::account_dir(cfg, db, provider, acct)
-        {
-            fold_cred_dir(
-                p.home_env,
-                &dir.to_string_lossy(),
-                overrides,
-                mounts,
-                ensure_dirs,
-            );
+        if let Some(p) = account::provider(provider) {
+            match account::account_dir(cfg, db, provider, acct) {
+                Some(dir) => fold_cred_dir(
+                    p.home_env,
+                    &dir.to_string_lossy(),
+                    overrides,
+                    mounts,
+                    ensure_dirs,
+                    provider_home_mounts,
+                ),
+                None => unreadable.push(format!(
+                    "resolve the selected {provider} account {acct:?} for identity {name:?}"
+                )),
+            }
         }
     }
 }
@@ -827,6 +1073,19 @@ pub fn materialize_dotfiles(
     dest_home: &std::path::Path,
     residue_owner_alive: &dyn Fn(u32) -> bool,
 ) -> Result<usize, DotfilesError> {
+    materialize_dotfiles_with(spec, dest_home, residue_owner_alive, &|from, to| {
+        std::fs::rename(from, to)
+    })
+}
+
+/// [`materialize_dotfiles`] with the publish-step rename injectable (tests
+/// fault it to exercise the publish-failure path).
+fn materialize_dotfiles_with(
+    spec: &crate::config::DotfilesSpec,
+    dest_home: &std::path::Path,
+    residue_owner_alive: &dyn Fn(u32) -> bool,
+    rename: &dyn Fn(&std::path::Path, &std::path::Path) -> std::io::Result<()>,
+) -> Result<usize, DotfilesError> {
     use crate::config::DotfileMode;
     let source = std::path::PathBuf::from(util::expand_tilde(&spec.source));
     if !source.is_dir() {
@@ -836,7 +1095,8 @@ pub fn materialize_dotfiles(
         path: dest_home.to_path_buf(),
         error,
     })?;
-    // Idempotency: skip when the source signature (entry names + mtimes) is
+    // Idempotency: skip when the source signature (symlink mode: top-level
+    // names + mtimes; template mode: a hash of the whole bounded tree) is
     // unchanged since the last materialization.
     let sig = dotfiles_signature(&source, spec.mode);
     let meta = dest_home.join(".thegn-dotfiles.json");
@@ -870,7 +1130,10 @@ pub fn materialize_dotfiles(
             continue;
         };
         let source_name = base.to_string_lossy();
-        if source_name.starts_with(".thegn-stage-") || source_name.starts_with(".thegn-old-") {
+        if source_name == ".thegn-dotfiles.json"
+            || source_name.starts_with(".thegn-stage-")
+            || source_name.starts_with(".thegn-old-")
+        {
             first_error = Some(format!(
                 "refusing reserved dotfile source name {}",
                 from.display()
@@ -938,9 +1201,15 @@ pub fn materialize_dotfiles(
                 break;
             }
         };
+        // rename(2) only replaces an existing *directory* target with a
+        // directory, and never a non-empty one — so a real directory target is
+        // always moved aside first (a template→symlink switch, or a source
+        // directory that became a file), as is any target of a directory stage.
         let old_target_moved = match (stage_is_directory, std::fs::symlink_metadata(target)) {
-            (true, Ok(_)) => {
-                if let Err(error) = std::fs::rename(target, &old) {
+            (stage_is_dir, Ok(metadata))
+                if stage_is_dir || (metadata.is_dir() && !metadata.file_type().is_symlink()) =>
+            {
+                if let Err(error) = rename(target, &old) {
                     first_error = Some(format!(
                         "cannot move dotfile target {} aside: {error}",
                         target.display()
@@ -959,9 +1228,9 @@ pub fn materialize_dotfiles(
                 break;
             }
         };
-        if let Err(error) = std::fs::rename(stage, target) {
+        if let Err(error) = rename(stage, target) {
             let mut publish_error = format!("cannot publish dotfile {}: {error}", from.display());
-            if old_target_moved && let Err(restore_error) = std::fs::rename(&old, target) {
+            if old_target_moved && let Err(restore_error) = rename(&old, target) {
                 tracing::warn!(target: "thegn::bundle", %restore_error, path = %target.display(), old_path = %old.display(), "could not restore dotfile target after publish failure");
                 write!(
                     publish_error,
@@ -1055,6 +1324,46 @@ fn remove_dotfile_stages(staged: &[(std::path::PathBuf, std::path::PathBuf, std:
 const MAX_DOTFILE_DEPTH: usize = 32;
 const MAX_DOTFILE_ENTRIES: usize = 10_000;
 
+fn collect_bounded_entries<T>(
+    entries: impl IntoIterator<Item = std::io::Result<T>>,
+    queued: &mut usize,
+    mut overflow: impl FnMut(),
+) -> Option<Vec<T>> {
+    let mut collected = Vec::new();
+    for entry in entries {
+        let Ok(entry) = entry else { continue };
+        if *queued >= MAX_DOTFILE_ENTRIES {
+            overflow();
+            return None;
+        }
+        *queued += 1;
+        collected.push(entry);
+    }
+    Some(collected)
+}
+
+pub fn is_managed_home_path(path: &std::path::Path) -> bool {
+    let namespace = util::xdg_state_home()
+        .join("thegn")
+        .join("bundles")
+        .join(".thegn-managed-v1");
+    path.starts_with(&namespace)
+        && path.file_name().is_some_and(|name| name == "home")
+        && path.parent().and_then(std::path::Path::file_name).is_some()
+}
+
+/// Prepare a managed HOME without following its namespace, generation, or HOME
+/// directory if any of those entries has been replaced by a symlink.
+pub fn prepare_managed_home(path: &std::path::Path) -> std::io::Result<()> {
+    if !is_managed_home_path(path) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path is outside the managed HOME namespace",
+        ));
+    }
+    ensure_managed_home_directories(path)
+}
+
 fn ensure_managed_home_directories(path: &std::path::Path) -> std::io::Result<()> {
     let slug = path.parent().ok_or_else(|| {
         std::io::Error::new(
@@ -1068,7 +1377,30 @@ fn ensure_managed_home_directories(path: &std::path::Path) -> std::io::Result<()
             "managed HOME has no bundles dir",
         )
     })?;
-    std::fs::create_dir_all(bundles)?;
+    if is_managed_home_path(path) {
+        let namespace = bundles;
+        let bundles_root = namespace.parent().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "managed HOME has no bundle root",
+            )
+        })?;
+        let state_root = bundles_root
+            .parent()
+            .and_then(std::path::Path::parent)
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "managed HOME has no state root",
+                )
+            })?;
+        std::fs::create_dir_all(state_root)?;
+        ensure_directory_nofollow(&state_root.join("thegn"))?;
+        ensure_directory_nofollow(bundles_root)?;
+        ensure_directory_nofollow(namespace)?;
+    } else {
+        std::fs::create_dir_all(bundles)?;
+    }
     ensure_directory_nofollow(slug)?;
     ensure_directory_nofollow(path)
 }
@@ -1086,6 +1418,9 @@ fn ensure_directory_nofollow(path: &std::path::Path) -> std::io::Result<()> {
 }
 
 fn dotfiles_signature(source: &std::path::Path, mode: crate::config::DotfileMode) -> String {
+    if mode == crate::config::DotfileMode::Template {
+        return template_signature(source);
+    }
     let mut items: Vec<String> = std::fs::read_dir(source)
         .into_iter()
         .flatten()
@@ -1104,6 +1439,106 @@ fn dotfiles_signature(source: &std::path::Path, mode: crate::config::DotfileMode
         .collect();
     items.sort();
     format!("{}|{}", mode.as_str(), items.join(","))
+}
+
+/// Template-mode signature: a SHA-256 over the bounded tree walk of `source`
+/// (lossless filesystem name, kind, size and signed nanosecond mtime of every
+/// entry, traversed in sorted order), so an edit anywhere below the top level
+/// — even within the same second — changes it. Walks within `MAX_DOTFILE_DEPTH` /
+/// `MAX_DOTFILE_ENTRIES`; past either bound the walk stops and records an
+/// overflow marker (the copy itself then fails on the same bound).
+fn template_signature(source: &std::path::Path) -> String {
+    use sha2::{Digest, Sha256};
+    fn field(digest: &mut Sha256, bytes: &[u8]) {
+        digest.update((bytes.len() as u64).to_be_bytes());
+        digest.update(bytes);
+    }
+    fn walk(
+        dir: &std::path::Path,
+        depth: usize,
+        entries: &mut usize,
+        queued: &mut usize,
+        digest: &mut Sha256,
+    ) -> bool {
+        if depth > MAX_DOTFILE_DEPTH {
+            field(digest, b"overflow");
+            return false;
+        }
+        let Ok(read) = std::fs::read_dir(dir) else {
+            field(digest, b"unreadable");
+            return true;
+        };
+        // Keep the queued set bounded too: a very wide single directory must
+        // not be fully allocated before we notice that the walk is over budget.
+        let Some(mut children) = collect_bounded_entries(read, queued, || {
+            field(digest, b"overflow");
+        }) else {
+            return false;
+        };
+        children.sort_by_key(|e| e.file_name());
+        for child in children {
+            if *entries >= MAX_DOTFILE_ENTRIES {
+                field(digest, b"overflow");
+                return false;
+            }
+            *entries += 1;
+            field(digest, &os_str_bytes(&child.file_name()));
+            let Ok(metadata) = std::fs::symlink_metadata(child.path()) else {
+                field(digest, b"missing");
+                continue;
+            };
+            let kind: &[u8] = if metadata.file_type().is_symlink() {
+                b"l"
+            } else if metadata.is_dir() {
+                b"d"
+            } else if metadata.is_file() {
+                b"f"
+            } else {
+                b"o"
+            };
+            field(digest, kind);
+            field(digest, &metadata.len().to_be_bytes());
+            let mtime = metadata.modified().ok().map(|time| {
+                match time.duration_since(std::time::UNIX_EPOCH) {
+                    Ok(duration) => duration.as_nanos() as i128,
+                    Err(error) => -(error.duration().as_nanos() as i128),
+                }
+            });
+            match mtime {
+                Some(mtime) => {
+                    field(digest, b"time");
+                    field(digest, &mtime.to_be_bytes());
+                }
+                None => field(digest, b"time-unknown"),
+            }
+            if kind == b"d" && !walk(&child.path(), depth + 1, entries, queued, digest) {
+                return false;
+            }
+        }
+        true
+    }
+    let mut digest = Sha256::new();
+    let mut entries = 0;
+    let mut queued = 0;
+    walk(source, 0, &mut entries, &mut queued, &mut digest);
+    format!("template|v3|{}", util::hex_lower(digest.finalize()))
+}
+
+#[cfg(unix)]
+fn os_str_bytes(value: &std::ffi::OsStr) -> Vec<u8> {
+    use std::os::unix::ffi::OsStrExt;
+    value.as_bytes().to_vec()
+}
+
+#[cfg(windows)]
+fn os_str_bytes(value: &std::ffi::OsStr) -> Vec<u8> {
+    use std::os::windows::ffi::OsStrExt;
+    value.encode_wide().flat_map(u16::to_be_bytes).collect()
+}
+
+#[cfg(not(any(unix, windows)))]
+fn os_str_bytes(value: &std::ffi::OsStr) -> Vec<u8> {
+    value.to_string_lossy().as_bytes().to_vec()
 }
 
 #[cfg(unix)]
@@ -1202,13 +1637,13 @@ pub fn parse_dotenv(content: &str) -> Vec<(String, String)> {
     out
 }
 
-/// Deterministic content signature for the `.env` allowlist (stable across runs;
-/// std's `DefaultHasher` uses fixed keys).
+/// Content identity for the `.env` allowlist: lowercase hex SHA-256 of the
+/// file content (64 chars). Stable across toolchains, unlike std's
+/// `DefaultHasher`. Values stored by older builds (16-hex SipHash) never equal
+/// a 64-hex digest, so they read as "not allowed" and the user re-approves once.
 fn content_hash(s: &str) -> String {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    s.hash(&mut h);
-    format!("{:016x}", h.finish())
+    use sha2::{Digest, Sha256};
+    util::hex_lower(Sha256::digest(s.as_bytes()))
 }
 
 fn dotenv_scope(path: &str) -> String {
@@ -1232,11 +1667,52 @@ pub fn allow_dotenv(db: &Db, path: &str, content: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Largest worktree `.env` that is read at all.
+const MAX_DOTENV_BYTES: u64 = 1 << 20;
+
+/// Read a worktree `.env` only when it is a regular file within
+/// `MAX_DOTENV_BYTES`. The file comes from the repository, so a FIFO (whose
+/// open would block) or any final symlink is skipped. The open is non-blocking
+/// and the type is checked on the opened handle, so the path cannot be swapped
+/// between the check and the read.
+fn read_dotenv(path: &std::path::Path) -> Option<String> {
+    use std::io::Read as _;
+    let path_metadata = std::fs::symlink_metadata(path).ok()?;
+    if path_metadata.file_type().is_symlink() {
+        return None;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(
+            nix::fcntl::OFlag::O_NONBLOCK.bits() | nix::fcntl::OFlag::O_NOFOLLOW.bits(),
+        );
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_DOTENV_BYTES {
+        return None;
+    }
+    let mut content = String::new();
+    file.take(MAX_DOTENV_BYTES + 1)
+        .read_to_string(&mut content)
+        .ok()?;
+    (content.len() as u64 <= MAX_DOTENV_BYTES).then_some(content)
+}
+
 /// Fold an allow-listed worktree `.env` into `overrides` at lowest precedence:
 /// credential-shaped keys dropped, existing (bundle-set) keys never overridden.
 fn fold_dotenv(db: &Db, worktree: &str, overrides: &mut BTreeMap<String, String>) {
     let path = std::path::Path::new(worktree).join(".env");
-    let Ok(content) = std::fs::read_to_string(&path) else {
+    let Some(content) = read_dotenv(&path) else {
         return;
     };
     let path_s = path.to_string_lossy();
@@ -1323,6 +1799,263 @@ mod tests {
         assert_eq!(r.env_pairs(), r.overrides);
     }
 
+    /// THE-3123: a sprite (any non-local placement) must not receive the host
+    /// path of a provider credential home, or the mounts carved for it. Other
+    /// overrides still reach it, and a local spec keeps the home.
+    #[test]
+    fn merge_into_spec_keeps_host_provider_homes_off_remote_placements() {
+        let host_home = "/home/someone/.codex";
+        let resolved = ResolvedEnv {
+            overrides: vec![
+                ("CODEX_HOME".into(), host_home.into()),
+                ("CLAUDE_CONFIG_DIR".into(), "/home/someone/.claude".into()),
+                ("API_BASE".into(), "https://proxy.internal".into()),
+            ],
+            mounts: vec![
+                Mount {
+                    host: host_home.into(),
+                    dest: host_home.into(),
+                    ro: false,
+                    cache: false,
+                },
+                Mount {
+                    host: format!("{host_home}/config.toml"),
+                    dest: format!("{host_home}/config.toml"),
+                    ro: true,
+                    cache: false,
+                },
+                Mount {
+                    host: "/srv/shared".into(),
+                    dest: "/srv/shared".into(),
+                    ro: true,
+                    cache: false,
+                },
+            ],
+            ..Default::default()
+        };
+
+        let mut sprite = crate::sandbox::SandboxSpec {
+            placement: crate::placement::Placement::Provider(crate::placement::ProviderPlacement {
+                provider: "sprites".into(),
+                id: "dev".into(),
+                interactive_prefix: vec!["sprite".into(), "exec".into()],
+                control_prefix: vec!["sprite".into(), "exec".into()],
+                up_command: Vec::new(),
+                down_command: Vec::new(),
+            }),
+            ..Default::default()
+        };
+        resolved.merge_into_spec(&mut sprite);
+        assert!(!sprite.env_overrides.contains_key("CODEX_HOME"));
+        assert!(!sprite.env_overrides.contains_key("CLAUDE_CONFIG_DIR"));
+        assert_eq!(
+            sprite.env_overrides.get("API_BASE").map(String::as_str),
+            Some("https://proxy.internal")
+        );
+        let dests: Vec<&str> = sprite.mounts.iter().map(|m| m.dest.as_str()).collect();
+        assert_eq!(dests, ["/srv/shared"]);
+
+        let mut local = crate::sandbox::SandboxSpec::default();
+        resolved.merge_into_spec(&mut local);
+        assert_eq!(
+            local.env_overrides.get("CODEX_HOME").map(String::as_str),
+            Some(host_home)
+        );
+        assert_eq!(local.mounts.len(), 3);
+    }
+
+    #[test]
+    fn remote_merge_drops_superseded_provider_home_mounts_but_keeps_local_mounts() {
+        let root = tempfile::tempdir().unwrap();
+        let old_home = root.path().join("account-codex");
+        let replacement = root.path().join("bundle-codex");
+        let shared = root.path().join("shared");
+        for dir in [&old_home, &replacement, &shared] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        let old_home = old_home.to_string_lossy().into_owned();
+        let replacement = replacement.to_string_lossy().into_owned();
+        let shared = shared.to_string_lossy().into_owned();
+        let resolved = ResolvedEnv {
+            overrides: vec![
+                ("CODEX_HOME".into(), replacement.clone()),
+                ("API_BASE".into(), "https://proxy.internal".into()),
+            ],
+            mounts: vec![
+                Mount {
+                    host: old_home.clone(),
+                    dest: old_home.clone(),
+                    ro: false,
+                    cache: false,
+                },
+                Mount {
+                    host: format!("{old_home}/config.toml"),
+                    dest: format!("{old_home}/config.toml"),
+                    ro: true,
+                    cache: false,
+                },
+                Mount {
+                    host: shared.clone(),
+                    dest: shared.clone(),
+                    ro: true,
+                    cache: false,
+                },
+            ],
+            provider_home_mounts: vec![old_home.clone()],
+            ..Default::default()
+        };
+        let mut remote = crate::sandbox::SandboxSpec {
+            placement: crate::placement::Placement::Provider(crate::placement::ProviderPlacement {
+                provider: "sprites".into(),
+                id: "dev".into(),
+                interactive_prefix: Vec::new(),
+                control_prefix: Vec::new(),
+                up_command: Vec::new(),
+                down_command: Vec::new(),
+            }),
+            ..Default::default()
+        };
+        resolved.merge_into_spec(&mut remote);
+        assert!(!remote.env_overrides.contains_key("CODEX_HOME"));
+        assert_eq!(
+            remote.env_overrides.get("API_BASE").map(String::as_str),
+            Some("https://proxy.internal")
+        );
+        assert_eq!(
+            remote
+                .mounts
+                .iter()
+                .map(|mount| mount.dest.as_str())
+                .collect::<Vec<_>>(),
+            [shared.as_str()]
+        );
+
+        let mut local = crate::sandbox::SandboxSpec::default();
+        resolved.merge_into_spec(&mut local);
+        assert_eq!(local.env_overrides.get("CODEX_HOME"), Some(&replacement));
+        assert_eq!(local.mounts.len(), 3);
+    }
+
+    #[test]
+    fn empty_provider_home_override_does_not_drop_unrelated_mounts() {
+        let root = tempfile::tempdir().unwrap();
+        let account_home = root.path().join("account-codex");
+        let shared = root.path().join("shared");
+        std::fs::create_dir(&account_home).unwrap();
+        std::fs::create_dir(&shared).unwrap();
+        let account_home = account_home.to_string_lossy().into_owned();
+        let shared = shared.to_string_lossy().into_owned();
+        let resolved = ResolvedEnv {
+            overrides: vec![("CODEX_HOME".into(), String::new())],
+            mounts: vec![
+                Mount {
+                    host: account_home.clone(),
+                    dest: account_home.clone(),
+                    ro: false,
+                    cache: false,
+                },
+                Mount {
+                    host: shared.clone(),
+                    dest: shared.clone(),
+                    ro: true,
+                    cache: false,
+                },
+            ],
+            provider_home_mounts: vec![account_home],
+            ..Default::default()
+        };
+        let mut remote = crate::sandbox::SandboxSpec {
+            placement: crate::placement::Placement::Provider(crate::placement::ProviderPlacement {
+                provider: "sprites".into(),
+                id: "dev".into(),
+                interactive_prefix: Vec::new(),
+                control_prefix: Vec::new(),
+                up_command: Vec::new(),
+                down_command: Vec::new(),
+            }),
+            ..Default::default()
+        };
+        resolved.merge_into_spec(&mut remote);
+        assert!(remote.mounts.iter().all(|mount| mount.dest == shared));
+        assert_eq!(remote.mounts.len(), 1);
+    }
+
+    #[test]
+    fn composition_tracks_superseded_provider_homes_and_empty_overrides() {
+        let root = tempfile::tempdir().unwrap();
+        let old_home = root.path().join("account-codex");
+        let replacement = root.path().join("bundle-codex");
+        let shared = root.path().join("shared");
+        for dir in [&old_home, &replacement, &shared] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        let old_home = old_home.to_string_lossy().into_owned();
+        let replacement = replacement.to_string_lossy().into_owned();
+        let shared = shared.to_string_lossy().into_owned();
+        let db = Db::open_memory().unwrap();
+        let mut base = Bundle::default();
+        base.config_dirs
+            .insert("CODEX_HOME".into(), old_home.clone());
+        base.config_dirs
+            .insert("GH_CONFIG_DIR".into(), shared.clone());
+        let mut later = Bundle::default();
+        later.extends.push("base".into());
+        later
+            .config_dirs
+            .insert("CODEX_HOME".into(), replacement.clone());
+        let mut cfg = Config::default();
+        cfg.bundle.insert("base".into(), base);
+        cfg.bundle.insert("later".into(), later);
+        set_active(&db, Bind::Worktree, "/wt", None, "later").unwrap();
+
+        let resolved = compose(&cfg, &db, "/wt", None, None);
+        assert_eq!(
+            get(&resolved.overrides, "CODEX_HOME"),
+            Some(replacement.as_str())
+        );
+        assert!(resolved.provider_home_mounts.contains(&old_home));
+        assert!(resolved.provider_home_mounts.contains(&replacement));
+        let mut remote = crate::sandbox::SandboxSpec {
+            placement: crate::placement::Placement::Provider(crate::placement::ProviderPlacement {
+                provider: "sprites".into(),
+                id: "dev".into(),
+                interactive_prefix: Vec::new(),
+                control_prefix: Vec::new(),
+                up_command: Vec::new(),
+                down_command: Vec::new(),
+            }),
+            ..Default::default()
+        };
+        resolved.merge_into_spec(&mut remote);
+        assert!(remote.mounts.iter().all(|mount| mount.dest == shared));
+        assert_eq!(remote.mounts.len(), 1);
+
+        let mut empty_override = Bundle::default();
+        empty_override.extends.push("base".into());
+        empty_override
+            .config_dirs
+            .insert("CODEX_HOME".into(), String::new());
+        cfg.bundle.insert("empty".into(), empty_override);
+        set_active(&db, Bind::Worktree, "/wt", None, "empty").unwrap();
+        let resolved = compose(&cfg, &db, "/wt", None, None);
+        assert_eq!(get(&resolved.overrides, "CODEX_HOME"), Some(""));
+        assert!(resolved.provider_home_mounts.contains(&old_home));
+        let mut remote = crate::sandbox::SandboxSpec {
+            placement: crate::placement::Placement::Provider(crate::placement::ProviderPlacement {
+                provider: "sprites".into(),
+                id: "dev".into(),
+                interactive_prefix: Vec::new(),
+                control_prefix: Vec::new(),
+                up_command: Vec::new(),
+                down_command: Vec::new(),
+            }),
+            ..Default::default()
+        };
+        resolved.merge_into_spec(&mut remote);
+        assert!(remote.mounts.iter().all(|mount| mount.dest == shared));
+        assert_eq!(remote.mounts.len(), 1);
+    }
+
     #[test]
     fn compose_records_an_unreadable_bundle_binding() {
         let db = Db::open_memory().unwrap();
@@ -1370,6 +2103,8 @@ mod tests {
         let mut cfg = Config::default();
         cfg.agents.push(NamedCommand {
             backends: Vec::new(),
+            failover: Default::default(),
+            params: Default::default(),
             name: "claude".into(),
             command: "claude".into(),
             hints: vec![],
@@ -1403,11 +2138,62 @@ mod tests {
     }
 
     #[test]
+    fn compose_refuses_an_empty_adopted_account_dir_without_mounting_config_dir() {
+        let _state = crate::testenv::IsolatedState::new();
+        let db = Db::open_memory().unwrap();
+        let mut cfg = Config::default();
+        cfg.agents.push(NamedCommand {
+            backends: Vec::new(),
+            name: "codex".into(),
+            command: "codex".into(),
+            hints: vec![],
+            provider: None,
+            harness: None,
+            resume: false,
+            route_via_proxy: false,
+            model: None,
+            env: Default::default(),
+            permissions: Vec::new(),
+            drawer_scope: None,
+            drawer_cwd: None,
+            failover: Default::default(),
+            params: Default::default(),
+        });
+        cfg.accounts.push(Account {
+            name: "empty".into(),
+            provider: "codex".into(),
+            dir: Some(String::new()),
+        });
+        account::set_active(&db, account::Bind::Global, "/wt", None, "codex", "empty").unwrap();
+
+        let resolved = compose(&cfg, &db, "/wt", None, Some("codex"));
+        let config_dir = crate::util::thegn_config_dir()
+            .to_string_lossy()
+            .into_owned();
+
+        assert!(resolved.mounts.iter().all(|mount| mount.host != config_dir));
+        assert!(
+            resolved
+                .overrides
+                .iter()
+                .all(|(key, _)| key != "CODEX_HOME")
+        );
+        assert!(
+            resolved
+                .unreadable
+                .iter()
+                .any(|line| line.contains("codex account selection"))
+        );
+    }
+
+    #[test]
     fn compose_never_falls_back_to_default_home_for_a_shared_selected_account() {
         let db = Db::open_memory().unwrap();
         let mut cfg = Config::default();
         cfg.agents.push(NamedCommand {
             backends: Vec::new(),
+            failover: Default::default(),
+            params: Default::default(),
             name: "claude".into(),
             command: "claude".into(),
             hints: vec![],
@@ -1448,6 +2234,48 @@ mod tests {
             line.contains("claude account selection")
                 && line.contains("uniquely owned credential home")
         }));
+    }
+
+    #[test]
+    fn compose_surfaces_an_ambiguous_legacy_bundle_account() {
+        let _state = crate::testenv::IsolatedState::new();
+        let legacy = account::managed_root().join("claude/work");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join(".credentials.json"), b"legacy").unwrap();
+        let db = Db::open_memory().unwrap();
+        let mut cfg = Config::default();
+        cfg.accounts.extend([
+            account::Account {
+                name: "Work".into(),
+                provider: "claude".into(),
+                dir: None,
+            },
+            account::Account {
+                name: "work".into(),
+                provider: "claude".into(),
+                dir: None,
+            },
+        ]);
+        let mut bundle = Bundle::default();
+        bundle.accounts.insert("claude".into(), "Work".into());
+        cfg.bundle.insert("selected".into(), bundle);
+        set_active(&db, Bind::Global, "/wt", None, "selected").unwrap();
+
+        let resolved = compose(&cfg, &db, "/wt", None, None);
+
+        assert!(
+            !resolved
+                .overrides
+                .iter()
+                .any(|(key, _)| key == "CLAUDE_CONFIG_DIR")
+        );
+        assert!(
+            resolved
+                .unreadable
+                .iter()
+                .any(|line| line.contains("selected claude account") && line.contains("bundle"))
+        );
+        assert!(legacy.join(".credentials.json").exists());
     }
 
     #[test]
@@ -1561,7 +2389,7 @@ mod tests {
     }
 
     #[test]
-    fn extends_cycle_is_broken() {
+    fn extends_cycle_fails_bundle_admission() {
         let db = Db::open_memory().unwrap();
         let mut cfg = Config::default();
         let mut a = bundle_with_env(&[("A", "a")]);
@@ -1571,10 +2399,9 @@ mod tests {
         cfg.bundle.insert("a".into(), a);
         cfg.bundle.insert("b".into(), b);
         set_active(&db, Bind::Global, "/wt", None, "a").unwrap();
-        // Must terminate and include both keys.
         let r = compose(&cfg, &db, "/wt", None, None);
-        assert_eq!(get(&r.overrides, "A"), Some("a"));
-        assert_eq!(get(&r.overrides, "B"), Some("b"));
+        assert!(r.overrides.is_empty());
+        assert!(r.unreadable.iter().any(|error| error.contains("cycle")));
     }
 
     #[test]
@@ -1611,6 +2438,8 @@ mod tests {
         let mut cfg = Config::default();
         cfg.agents.push(NamedCommand {
             backends: Vec::new(),
+            failover: Default::default(),
+            params: Default::default(),
             name: "claude".into(),
             command: "claude".into(),
             hints: vec![],
@@ -1644,6 +2473,8 @@ mod tests {
         let mut cfg = Config::default();
         cfg.agents.push(NamedCommand {
             backends: Vec::new(),
+            failover: Default::default(),
+            params: Default::default(),
             name: "claude".into(),
             command: "claude".into(),
             hints: vec![],
@@ -1756,7 +2587,10 @@ mod tests {
         cfg.bundle.insert("work".into(), b);
         set_active(&db, Bind::Global, "/wt", None, "work").unwrap();
         let r = compose(&cfg, &db, "/wt", None, None);
-        let home = managed_home("work").to_string_lossy().into_owned();
+        let home = managed_home_checked(&cfg, "work")
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
         assert_eq!(get(&r.overrides, "HOME"), Some(home.as_str()));
         assert!(r.ensure_dirs.iter().any(|d| d == &home));
         assert!(r.mounts.iter().any(|m| m.dest == home));
@@ -1790,8 +2624,223 @@ mod tests {
         let mut punctuation = Config::default();
         punctuation.bundle.insert("!!!".into(), Bundle::default());
         assert!(managed_home_checked(&punctuation, "!!!").is_none());
-        assert!(managed_home_checked(&Config::default(), &"a".repeat(300)).is_none());
-        assert!(managed_home_checked(&Config::default(), "work").is_some());
+        let overlong = "a".repeat(300);
+        let mut overlong_cfg = Config::default();
+        overlong_cfg
+            .bundle
+            .insert(overlong.clone(), Bundle::default());
+        assert!(managed_home_checked(&overlong_cfg, &overlong).is_none());
+        let mut valid = Config::default();
+        valid.bundle.insert("work".into(), Bundle::default());
+        assert!(managed_home_checked(&valid, "work").is_some());
+    }
+
+    #[test]
+    fn managed_home_identity_is_versioned_and_zone_bound() {
+        let mut cfg = Config::default();
+        cfg.bundle.insert(
+            "client-a".into(),
+            Bundle {
+                zone: "client-a".into(),
+                ..Bundle::default()
+            },
+        );
+        cfg.bundle.insert(
+            "client-b".into(),
+            Bundle {
+                zone: "client-b".into(),
+                ..Bundle::default()
+            },
+        );
+
+        let client_a = managed_home_checked(&cfg, "client-a").unwrap();
+        let client_b = managed_home_checked(&cfg, "client-b").unwrap();
+        assert_ne!(client_a, client_b);
+        assert!(
+            client_a
+                .parent()
+                .unwrap()
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("v1-client-a-")
+        );
+
+        cfg.bundle.get_mut("client-a").unwrap().zone = "renamed-zone".into();
+        assert_ne!(client_a, managed_home_checked(&cfg, "client-a").unwrap());
+    }
+
+    #[test]
+    fn managed_home_identity_tracks_inherited_policy() {
+        let mut cfg = Config::default();
+        cfg.bundle.insert("base".into(), Bundle::default());
+        cfg.bundle.insert(
+            "leaf".into(),
+            Bundle {
+                extends: vec!["base".into()],
+                ..Bundle::default()
+            },
+        );
+        let before = managed_home_checked(&cfg, "leaf").unwrap();
+        cfg.bundle
+            .get_mut("base")
+            .unwrap()
+            .env
+            .insert("POLICY".into(), "changed".into());
+        assert_ne!(before, managed_home_checked(&cfg, "leaf").unwrap());
+
+        cfg.identities.insert(
+            "credentials".into(),
+            crate::config::IdentityConfig {
+                gh: crate::config::IdentityGh {
+                    config: "~/.config/gh/a".into(),
+                },
+                ..Default::default()
+            },
+        );
+        cfg.bundle.get_mut("leaf").unwrap().identity = "credentials".into();
+        let before_identity_change = managed_home_checked(&cfg, "leaf").unwrap();
+        cfg.identities.get_mut("credentials").unwrap().gh.config = "~/.config/gh/b".into();
+        assert_ne!(
+            before_identity_change,
+            managed_home_checked(&cfg, "leaf").unwrap()
+        );
+    }
+
+    #[test]
+    fn managed_home_refuses_existing_legacy_slug_tree() {
+        let state = tempfile::tempdir().unwrap();
+        let state_path = state.path().to_string_lossy().into_owned();
+        let _env = crate::testenv::EnvGuard::set(&[("XDG_STATE_HOME", &state_path)]);
+        let mut cfg = Config::default();
+        cfg.bundle.insert("client-a".into(), Bundle::default());
+        let legacy_slug = util::slugify("client-a");
+        let legacy = util::xdg_state_home()
+            .join("thegn")
+            .join("bundles")
+            .join(legacy_slug)
+            .join("home");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("keep"), b"legacy owner data").unwrap();
+
+        assert!(managed_home_checked(&cfg, "client-a").is_none());
+        assert_eq!(
+            std::fs::read(legacy.join("keep")).unwrap(),
+            b"legacy owner data"
+        );
+    }
+
+    #[test]
+    fn namespaced_home_does_not_overwrite_version_shaped_legacy_slug() {
+        let state = tempfile::tempdir().unwrap();
+        let state_path = state.path().to_string_lossy().into_owned();
+        let _env = crate::testenv::EnvGuard::set(&[("XDG_STATE_HOME", &state_path)]);
+        let mut cfg = Config::default();
+        cfg.bundle.insert("client-a".into(), Bundle::default());
+        let legacy = util::xdg_state_home()
+            .join("thegn")
+            .join("bundles")
+            .join("v1-client-a-0123456789abcdef")
+            .join("home");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("keep"), b"version-shaped legacy data").unwrap();
+
+        let managed = managed_home_checked(&cfg, "client-a").unwrap();
+        assert_ne!(managed, legacy);
+        assert_eq!(
+            std::fs::read(legacy.join("keep")).unwrap(),
+            b"version-shaped legacy data"
+        );
+    }
+
+    #[test]
+    fn bundle_graph_rejects_invalid_references_cycles_and_normalized_aliases() {
+        let mut cfg = Config::default();
+        cfg.bundle.insert(
+            "a".into(),
+            Bundle {
+                extends: vec!["missing".into()],
+                ..Bundle::default()
+            },
+        );
+        assert!(validate_bundle_graph(&cfg, &["a".into()]).is_err());
+
+        cfg.bundle.clear();
+        cfg.bundle.insert(
+            "a".into(),
+            Bundle {
+                extends: vec!["b".into()],
+                ..Bundle::default()
+            },
+        );
+        cfg.bundle.insert(
+            "b".into(),
+            Bundle {
+                extends: vec!["a".into()],
+                ..Bundle::default()
+            },
+        );
+        assert!(validate_bundle_graph(&cfg, &["a".into()]).is_err());
+
+        cfg.bundle.clear();
+        cfg.bundle.insert("work/a".into(), Bundle::default());
+        cfg.bundle.insert("work-a".into(), Bundle::default());
+        assert!(validate_bundle_graph(&cfg, &["work/a".into()]).is_err());
+
+        cfg.bundle.clear();
+        cfg.bundle.insert("Build".into(), Bundle::default());
+        cfg.bundle.insert("build".into(), Bundle::default());
+        assert!(validate_bundle_graph(&cfg, &["Build".into()]).is_err());
+
+        cfg.bundle.clear();
+        cfg.bundle.insert("café".into(), Bundle::default());
+        cfg.bundle.insert("cafe\u{301}".into(), Bundle::default());
+        assert!(validate_bundle_graph(&cfg, &["café".into()]).is_err());
+    }
+
+    #[test]
+    fn bundle_graph_rejects_reserved_names_and_cross_zone_ancestry() {
+        let mut cfg = Config::default();
+        cfg.bundle
+            .insert(".thegn-dotfiles.json".into(), Bundle::default());
+        assert!(validate_bundle_graph(&cfg, &[".thegn-dotfiles.json".into()]).is_err());
+
+        cfg.bundle.clear();
+        let marker_dir = tempfile::tempdir().unwrap();
+        let marker = marker_dir.path().join("resolver-ran");
+        let marker_s = marker.to_string_lossy().into_owned();
+        cfg.secrets
+            .resolvers
+            .insert("touchmark".into(), format!("touch {marker_s}"));
+        cfg.bundle.insert(
+            "private".into(),
+            Bundle {
+                zone: "a".into(),
+                env: [("TOKEN".into(), "touchmark:secret".into())].into(),
+                ..Bundle::default()
+            },
+        );
+        cfg.bundle.insert(
+            "child".into(),
+            Bundle {
+                extends: vec!["private".into()],
+                zone: "b".into(),
+                ..Bundle::default()
+            },
+        );
+        let db = Db::open_memory().unwrap();
+        set_active(&db, Bind::Global, "/wt", None, "child").unwrap();
+        let result = compose_at_launch(&cfg, &db, "/wt", None, None);
+        assert!(
+            result
+                .unreadable
+                .iter()
+                .any(|error| error.contains("across credential zones"))
+        );
+        assert!(
+            !marker.exists(),
+            "rejected ancestry must not run its resolver"
+        );
     }
 
     #[cfg(unix)]
@@ -2033,6 +3082,26 @@ mod tests {
     }
 
     #[test]
+    fn dotfiles_source_cannot_publish_internal_metadata_name() {
+        use crate::config::{DotfileMode, DotfilesSpec};
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        let home = root.path().join("home");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::write(source.join(".thegn-dotfiles.json"), b"attacker metadata").unwrap();
+        let spec = DotfilesSpec {
+            source: source.to_string_lossy().into_owned(),
+            mode: DotfileMode::Symlink,
+        };
+
+        assert!(matches!(
+            materialize_dotfiles(&spec, &home, &|_| false),
+            Err(DotfilesError::Stage(_))
+        ));
+        assert!(!home.join(".thegn-dotfiles.json").exists());
+    }
+
+    #[test]
     fn template_copy_enforces_depth_and_entry_limits() {
         let root = tempfile::tempdir().unwrap();
         let source = root.path().join("source");
@@ -2048,6 +3117,26 @@ mod tests {
         assert!(
             copy_tree_bounded(&source, &dest, MAX_DOTFILE_DEPTH + 1, &mut empty_budget).is_err()
         );
+    }
+
+    #[test]
+    fn signature_entry_enumeration_stops_at_limit_plus_one() {
+        let mut queued = 0;
+        let mut enumerated = 0;
+        let mut overflow = 0;
+        let result = collect_bounded_entries(
+            (0..MAX_DOTFILE_ENTRIES + 100).map(|n| {
+                enumerated += 1;
+                Ok(n)
+            }),
+            &mut queued,
+            || overflow += 1,
+        );
+
+        assert!(result.is_none());
+        assert_eq!(queued, MAX_DOTFILE_ENTRIES);
+        assert_eq!(enumerated, MAX_DOTFILE_ENTRIES + 1);
+        assert_eq!(overflow, 1);
     }
 
     #[test]
@@ -2360,6 +3449,77 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok(); // best-effort: test cleanup: scratch removal must never fail the test
     }
 
+    /// Regression: `.env` was read with `read_to_string` before the allow-list
+    /// check, so a locally created FIFO (or a symlink to `/dev/zero`) hung or
+    /// exhausted memory on every launch in that worktree.
+    #[cfg(unix)]
+    #[test]
+    fn dotenv_that_is_not_a_bounded_regular_file_is_skipped() {
+        let root = tempfile::tempdir().unwrap();
+        let wt = root.path().join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        nix::unistd::mkfifo(&wt.join(".env"), nix::sys::stat::Mode::S_IRWXU).unwrap();
+        let wt = wt.to_string_lossy().into_owned();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let wt_fifo = wt.clone();
+        std::thread::spawn(move || {
+            let db = Db::open_memory().unwrap();
+            let mut cfg = Config::default();
+            let mut b = bundle_with_env(&[("FOO", "frombundle")]);
+            b.dotenv = true;
+            cfg.bundle.insert("work".into(), b);
+            set_active(&db, Bind::Global, &wt_fifo, None, "work").unwrap();
+            tx.send(compose(&cfg, &db, &wt_fifo, None, None)).ok();
+        });
+        let r = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("compose must not block on a FIFO .env");
+        assert_eq!(get(&r.overrides, "FOO"), Some("frombundle"));
+
+        // An allow-listed .env past the size cap is not folded either.
+        let db = Db::open_memory().unwrap();
+        let mut cfg = Config::default();
+        let mut b = bundle_with_env(&[]);
+        b.dotenv = true;
+        cfg.bundle.insert("work".into(), b);
+        set_active(&db, Bind::Global, &wt, None, "work").unwrap();
+        let env = std::path::Path::new(&wt).join(".env");
+        std::fs::remove_file(&env).unwrap();
+        let content = format!("BIG=1\n#{}\n", "x".repeat(1 << 20));
+        std::fs::write(&env, &content).unwrap();
+        allow_dotenv(&db, &env.to_string_lossy(), &content).unwrap();
+        let r = compose(&cfg, &db, &wt, None, None);
+        assert_eq!(get(&r.overrides, "BIG"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn allowlisted_dotenv_symlink_to_regular_file_is_skipped() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let wt = root.path().join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        let target = root.path().join("ordinary.env");
+        let content = "EDITOR=vim\n";
+        std::fs::write(&target, content).unwrap();
+        let env = wt.join(".env");
+        symlink(&target, &env).unwrap();
+
+        let db = Db::open_memory().unwrap();
+        let mut cfg = Config::default();
+        let mut b = bundle_with_env(&[]);
+        b.dotenv = true;
+        cfg.bundle.insert("work".into(), b);
+        let wt = wt.to_string_lossy().into_owned();
+        set_active(&db, Bind::Global, &wt, None, "work").unwrap();
+        allow_dotenv(&db, &env.to_string_lossy(), content).unwrap();
+
+        let resolved = compose(&cfg, &db, &wt, None, None);
+        assert_eq!(get(&resolved.overrides, "EDITOR"), None);
+    }
+
     #[test]
     fn set_and_clear_binding_roundtrip() {
         let db = Db::open_memory().unwrap();
@@ -2470,8 +3630,7 @@ mod tests {
 
     #[test]
     fn zone_deny_covers_extends_reachability() {
-        // A visible bundle `extends` a foreign zone-owned one → the parent is
-        // denied at fold time (extends expands the chain, deny catches it).
+        // A cross-zone inheritance edge is rejected before either side folds.
         let mut child = bundle_with_env(&[("CHILD", "1")]);
         child.extends = vec!["a-secrets".into()];
         let mut parent = zoned_bundle("clientA", "A_KEY", "secret");
@@ -2487,14 +3646,83 @@ mod tests {
         );
         set_active(&db, Bind::Worktree, "/repo/wt", Some("repo"), "child").unwrap();
         let r = compose(&cfg, &db, "/repo/wt", Some("repo"), None);
-        assert_eq!(get(&r.overrides, "CHILD"), Some("1"), "visible child folds");
+        assert!(
+            r.overrides.is_empty(),
+            "invalid chain must not partially fold"
+        );
         assert!(
             get(&r.overrides, "A_KEY").is_none(),
-            "foreign parent denied"
+            "cross-zone parent must block the chain"
         );
-        assert!(r.denied.iter().any(|(n, _)| n == "a-secrets"));
-        assert!(!r.authorized.iter().any(|n| n == "a-secrets"));
+        assert!(
+            r.unreadable
+                .iter()
+                .any(|error| error.contains("across credential zones"))
+        );
+        assert!(r.authorized.is_empty());
         assert!(dotfile_targets(&cfg, &r).is_empty());
+    }
+
+    #[test]
+    fn zone_denied_managed_home_bundle_does_not_block_launch() {
+        let state = tempfile::tempdir().unwrap();
+        let state_path = state.path().to_string_lossy().into_owned();
+        let _env = crate::testenv::EnvGuard::set(&[("XDG_STATE_HOME", &state_path)]);
+
+        let mut foreign = zoned_bundle("clientA", "A_KEY", "secret");
+        foreign.home = "managed".into();
+        let (db, cfg) = zoned_setup(
+            &[
+                ("a-secrets", foreign),
+                ("shared", bundle_with_env(&[("EDITOR", "vim")])),
+            ],
+            "/repo",
+            "/repo/wt",
+            Some("clientB"),
+        );
+        let legacy = util::xdg_state_home()
+            .join("thegn")
+            .join("bundles")
+            .join(util::slugify("a-secrets"))
+            .join("home");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("keep"), b"legacy owner data").unwrap();
+
+        set_active(&db, Bind::Global, "/repo/wt", Some("repo"), "a-secrets").unwrap();
+        set_active(&db, Bind::Worktree, "/repo/wt", Some("repo"), "shared").unwrap();
+
+        let r = compose(&cfg, &db, "/repo/wt", Some("repo"), None);
+        assert!(
+            r.unreadable.is_empty(),
+            "foreign denial must not fail admission: {:?}",
+            r.unreadable
+        );
+        assert_eq!(
+            r.denied,
+            vec![("a-secrets".to_string(), "clientA".to_string())]
+        );
+        assert_eq!(get(&r.overrides, "A_KEY"), None);
+        assert_eq!(get(&r.overrides, "EDITOR"), Some("vim"));
+        assert_eq!(
+            std::fs::read(legacy.join("keep")).unwrap(),
+            b"legacy owner data"
+        );
+
+        // The owning zone still refuses the ambiguous legacy HOME and keeps
+        // the legacy data untouched.
+        let a = db.create_zone("clientA", 1).unwrap();
+        db.assign_workspace_zone("/repo", Some(a)).unwrap();
+        let r = compose(&cfg, &db, "/repo/wt", Some("repo"), None);
+        assert!(
+            r.unreadable
+                .iter()
+                .any(|error| error.contains("managed HOME for \"a-secrets\""))
+        );
+        assert!(get(&r.overrides, "A_KEY").is_none());
+        assert_eq!(
+            std::fs::read(legacy.join("keep")).unwrap(),
+            b"legacy owner data"
+        );
     }
 
     // --- decoupled identities: per-tool credential resolution ----------------
@@ -2680,6 +3908,89 @@ mod tests {
     }
 
     #[test]
+    fn bundle_refused_empty_account_is_reported_with_fallback_present() {
+        let db = Db::open_memory().unwrap();
+        let mut cfg = Config::default();
+        cfg.accounts.extend([
+            crate::config::Account {
+                name: "work".into(),
+                provider: "codex".into(),
+                dir: Some(String::new()),
+            },
+            crate::config::Account {
+                name: "fallback".into(),
+                provider: "codex".into(),
+                dir: Some("/creds/fallback".into()),
+            },
+        ]);
+        let mut selected = Bundle {
+            accounts: [("codex".into(), "work".into())].into(),
+            ..Default::default()
+        };
+        selected.env.insert("CODEX_HOME".into(), "/fallback".into());
+        cfg.bundle.insert("selected".into(), selected);
+        set_active(&db, Bind::Global, "/wt", None, "selected").unwrap();
+
+        let resolved = compose(&cfg, &db, "/wt", None, None);
+
+        assert!(!resolved.unreadable.is_empty());
+        assert!(
+            resolved
+                .unreadable
+                .iter()
+                .any(|line| line.contains("account \"work\""))
+        );
+        assert_eq!(get(&resolved.overrides, "CODEX_HOME"), Some("/fallback"));
+    }
+
+    #[test]
+    fn identity_refused_empty_account_is_reported_with_fallback_present() {
+        let db = Db::open_memory().unwrap();
+        let mut cfg = Config::default();
+        cfg.accounts.extend([
+            crate::config::Account {
+                name: "work".into(),
+                provider: "codex".into(),
+                dir: Some("  ".into()),
+            },
+            crate::config::Account {
+                name: "fallback".into(),
+                provider: "codex".into(),
+                dir: Some("/creds/fallback".into()),
+            },
+        ]);
+        let mut identity = crate::config::IdentityConfig::default();
+        identity.accounts.insert("codex".into(), "work".into());
+        cfg.identities.insert("selected".into(), identity);
+        let mut fallback = crate::config::IdentityConfig::default();
+        fallback.accounts.insert("codex".into(), "fallback".into());
+        cfg.identities.insert("fallback".into(), fallback);
+        cfg.profiles.insert(
+            crate::profile::name(),
+            crate::config::ProfileConfig {
+                identity: "fallback".into(),
+                ..Default::default()
+            },
+        );
+        crate::identity::set_active(&db, crate::bundle::Bind::Worktree, "/wt", None, "selected")
+            .unwrap();
+
+        let resolved = compose(&cfg, &db, "/wt", None, None);
+
+        assert!(!resolved.unreadable.is_empty());
+        assert!(
+            resolved
+                .unreadable
+                .iter()
+                .any(|line| line.contains("identity \"selected\""))
+        );
+        assert_eq!(
+            get(&resolved.overrides, "CODEX_HOME"),
+            Some("/creds/fallback")
+        );
+    }
+
+    #[test]
     fn identity_dir_that_exists_is_mounted_path_preserving() {
         let db = Db::open_memory().unwrap();
         let dir = std::env::temp_dir().join(format!("tg-id-gh-{}", util::now()));
@@ -2808,9 +4119,21 @@ mod tests {
             source: source.to_string_lossy().into_owned(),
             mode: DotfileMode::Template,
         };
+        // Fault the publish rename (stage → target); moving the old target
+        // aside and restoring it still use the real rename.
+        let faulted = |from: &std::path::Path, to: &std::path::Path| {
+            let is_stage = from
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with(".thegn-stage-"));
+            if is_stage {
+                Err(std::io::Error::other("injected publish failure"))
+            } else {
+                std::fs::rename(from, to)
+            }
+        };
 
         assert!(matches!(
-            materialize_dotfiles(&spec, &home, &|_| false),
+            materialize_dotfiles_with(&spec, &home, &|_| false, &faulted),
             Err(DotfilesError::Publish(_))
         ));
         assert_eq!(
@@ -2888,5 +4211,215 @@ mod tests {
                 "{error:?} should display with prefix {prefix:?}"
             );
         }
+    }
+
+    fn dotfiles_spec(
+        source: &std::path::Path,
+        mode: crate::config::DotfileMode,
+    ) -> crate::config::DotfilesSpec {
+        crate::config::DotfilesSpec {
+            source: source.to_string_lossy().into_owned(),
+            mode,
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn switching_template_to_symlink_replaces_a_directory_target() {
+        use crate::config::DotfileMode;
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        let home = root.path().join("bundle/home");
+        std::fs::create_dir_all(source.join(".config/nvim")).unwrap();
+        std::fs::write(source.join(".config/nvim/init.lua"), "a").unwrap();
+
+        materialize_dotfiles(
+            &dotfiles_spec(&source, DotfileMode::Template),
+            &home,
+            &|_| false,
+        )
+        .unwrap();
+        assert!(home.join(".config").is_dir());
+
+        let published = materialize_dotfiles(
+            &dotfiles_spec(&source, DotfileMode::Symlink),
+            &home,
+            &|_| false,
+        )
+        .unwrap();
+        assert_eq!(published, 1);
+        let target = std::fs::symlink_metadata(home.join(".config")).unwrap();
+        assert!(target.file_type().is_symlink());
+        assert_eq!(
+            std::fs::read_link(home.join(".config")).unwrap(),
+            source.join(".config")
+        );
+        // The moved-aside directory is cleaned up.
+        assert_eq!(
+            std::fs::read_dir(&home)
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with(".thegn-old-"))
+                .count(),
+            0
+        );
+    }
+
+    #[test]
+    fn template_source_directory_becoming_a_file_replaces_the_target() {
+        use crate::config::DotfileMode;
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        let home = root.path().join("bundle/home");
+        std::fs::create_dir_all(source.join(".gitconfig")).unwrap();
+        std::fs::write(source.join(".gitconfig/inner"), "x").unwrap();
+        let spec = dotfiles_spec(&source, DotfileMode::Template);
+        materialize_dotfiles(&spec, &home, &|_| false).unwrap();
+        assert!(home.join(".gitconfig").is_dir());
+
+        std::fs::remove_dir_all(source.join(".gitconfig")).unwrap();
+        std::fs::write(source.join(".gitconfig"), "[user]\n").unwrap();
+        assert_eq!(materialize_dotfiles(&spec, &home, &|_| false).unwrap(), 1);
+        assert_eq!(
+            std::fs::read_to_string(home.join(".gitconfig")).unwrap(),
+            "[user]\n"
+        );
+    }
+
+    #[test]
+    fn template_mode_picks_up_nested_edits_within_the_same_second() {
+        use crate::config::DotfileMode;
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        let home = root.path().join("bundle/home");
+        std::fs::create_dir_all(source.join(".config/nvim")).unwrap();
+        let file = source.join(".config/nvim/init.lua");
+        let base = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000);
+        let set_mtime = |path: &std::path::Path, t: std::time::SystemTime| {
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(t)
+                .unwrap();
+        };
+        std::fs::write(&file, "aaaa").unwrap();
+        set_mtime(&file, base);
+        let spec = dotfiles_spec(&source, DotfileMode::Template);
+        assert!(materialize_dotfiles(&spec, &home, &|_| false).unwrap() > 0);
+
+        // Same size, same whole second, two levels below the top entry: only
+        // the nested nanosecond mtime differs.
+        std::fs::write(&file, "bbbb").unwrap();
+        set_mtime(&file, base + std::time::Duration::from_millis(500));
+        assert_eq!(materialize_dotfiles(&spec, &home, &|_| false).unwrap(), 1);
+        assert_eq!(
+            std::fs::read_to_string(home.join(".config/nvim/init.lua")).unwrap(),
+            "bbbb"
+        );
+        // And unchanged again is a no-op.
+        assert_eq!(materialize_dotfiles(&spec, &home, &|_| false).unwrap(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn template_mode_signature_distinguishes_non_utf8_nested_names() {
+        use crate::config::DotfileMode;
+        use std::os::unix::ffi::OsStringExt;
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        let nested = source.join(".config/nvim");
+        std::fs::create_dir_all(&nested).unwrap();
+        let first_name = std::ffi::OsString::from_vec(vec![0xff]);
+        let second_name = std::ffi::OsString::from_vec(vec![0xfe]);
+        let first = nested.join(&first_name);
+        let second = nested.join(&second_name);
+        std::fs::write(&first, "same").unwrap();
+        let dir_time = std::fs::metadata(&nested).unwrap().modified().unwrap();
+        let spec = dotfiles_spec(&source, DotfileMode::Template);
+        let home = root.path().join("bundle/home");
+        materialize_dotfiles(&spec, &home, &|_| false).unwrap();
+
+        std::fs::rename(&first, &second).unwrap();
+        std::fs::File::open(&nested)
+            .unwrap()
+            .set_modified(dir_time)
+            .unwrap();
+        assert_eq!(materialize_dotfiles(&spec, &home, &|_| false).unwrap(), 1);
+        assert!(!home.join(".config/nvim").join(first_name).exists());
+        assert_eq!(
+            std::fs::read(home.join(".config/nvim").join(second_name)).unwrap(),
+            b"same"
+        );
+    }
+
+    #[test]
+    fn template_mode_signature_distinguishes_pre_epoch_nanosecond_times() {
+        use crate::config::DotfileMode;
+        use std::time::{Duration, UNIX_EPOCH};
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        std::fs::create_dir(&source).unwrap();
+        let file = source.join("item");
+        std::fs::write(&file, "aaaa").unwrap();
+        let set_mtime = |time: std::time::SystemTime| {
+            std::fs::File::options()
+                .write(true)
+                .open(&file)
+                .unwrap()
+                .set_modified(time)
+                .unwrap();
+        };
+        set_mtime(UNIX_EPOCH - Duration::from_secs(2));
+        let spec = dotfiles_spec(&source, DotfileMode::Template);
+        let home = root.path().join("bundle/home");
+        materialize_dotfiles(&spec, &home, &|_| false).unwrap();
+
+        std::fs::write(&file, "bbbb").unwrap();
+        set_mtime(UNIX_EPOCH - Duration::from_secs(1));
+        assert_eq!(materialize_dotfiles(&spec, &home, &|_| false).unwrap(), 1);
+        assert_eq!(std::fs::read_to_string(home.join("item")).unwrap(), "bbbb");
+    }
+
+    #[test]
+    fn dotenv_hash_is_sha256_and_legacy_values_are_not_allowed() {
+        assert_eq!(
+            content_hash("abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let db = Db::open_memory().unwrap();
+        let path = "/wt/.env";
+        // A value stored by a pre-SHA-256 build (16-hex SipHash) is not trusted.
+        use std::hash::{Hash, Hasher};
+        let mut legacy = std::collections::hash_map::DefaultHasher::new();
+        "FOO=1\n".hash(&mut legacy);
+        let legacy = format!("{:016x}", legacy.finish());
+        db.set_ui_state(&dotenv_scope(path), "hash", &legacy)
+            .unwrap();
+        assert!(!dotenv_allowed(&db, path, "FOO=1\n"));
+        allow_dotenv(&db, path, "FOO=1\n").unwrap();
+        assert!(dotenv_allowed(&db, path, "FOO=1\n"));
+        assert!(!dotenv_allowed(&db, path, "FOO=2\n"));
+    }
+
+    #[test]
+    fn workspace_bind_without_a_slug_is_an_error() {
+        let db = Db::open_memory().unwrap();
+        assert!(set_active(&db, Bind::Workspace, "/wt", None, "work").is_err());
+        assert!(set_active(&db, Bind::Workspace, "/wt", Some(""), "work").is_err());
+        assert_eq!(db.get_ui_state("bundle:ws:", "active").unwrap(), None);
+        db.set_ui_state("bundle:ws:", "active", "sentinel").unwrap();
+        assert!(clear_active(&db, Bind::Workspace, "/wt", None).is_err());
+        assert_eq!(
+            db.get_ui_state("bundle:ws:", "active").unwrap().as_deref(),
+            Some("sentinel")
+        );
+        set_active(&db, Bind::Workspace, "/wt", Some("proj"), "work").unwrap();
+        assert_eq!(
+            db.get_ui_state("bundle:ws:proj", "active")
+                .unwrap()
+                .as_deref(),
+            Some("work")
+        );
     }
 }

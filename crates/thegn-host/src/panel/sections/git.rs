@@ -207,7 +207,10 @@ fn log_issues_velocity(ctx: &SectionCtx) -> Vec<PanelRow> {
                 let tail: Vec<u32> = docs.weekly.iter().rev().take(12).rev().copied().collect();
                 rows.push(PanelRow::plain(Line::split(
                     vec![seg(g2(), "VELOCITY").bold(), seg(g3(), " · commits/wk")],
-                    vec![seg(d(), docs.total.to_string()), seg(g(), " commits")],
+                    vec![
+                        seg(d(), docs.total.to_string()),
+                        seg(g(), format!(" commits ({} wk)", docs.weekly.len())),
+                    ],
                 )));
                 let max = tail.iter().copied().max().unwrap_or(0).max(1) as f32;
                 let vals: Vec<f32> = tail.iter().map(|&c| c as f32 / max).collect();
@@ -352,18 +355,39 @@ fn threads_and_open_prs(ctx: &SectionCtx) -> Vec<PanelRow> {
                 .sidebar_db_worktrees
                 .iter()
                 .find(|w| w.tab_name == ctx.model.worktree)
-                .map(|w| w.path.as_str());
+                .map(|w| w.path.as_str())
+                // The home checkout has no registry row: its path is the
+                // workspace's repository root.
+                .or_else(|| {
+                    let (slug, _) = crate::sidebar::split_tab(&ctx.model.worktree)?;
+                    ctx.model
+                        .sidebar_workspaces
+                        .iter()
+                        .find(|(s, _, _, root)| *s == slug && !root.is_empty())
+                        .map(|(_, _, _, root)| root.as_str())
+                });
             let active_repo = active_path.and_then(|path| {
+                let checked_home_repos: Vec<String> = ctx
+                    .model
+                    .sidebar_workspaces
+                    .iter()
+                    .map(|(_, _, _, root)| root.clone())
+                    .collect();
                 crate::handlers::take_me_there::active_repo_path(
                     path,
+                    &checked_home_repos,
                     &ctx.model.sidebar_db_worktrees,
                 )
             });
             for (j, p) in others.iter().take(cap).enumerate() {
-                let linked =
-                    ctx.model.sidebar_db_worktrees.iter().any(|w| {
-                        w.branch == p.head_ref && Some(w.repo_path.as_str()) == active_repo
-                    });
+                let linked = active_repo.as_deref().is_some_and(|repo| {
+                    crate::handlers::take_me_there::linked_worktree_for_branch(
+                        &p.head_ref,
+                        repo,
+                        &ctx.model.sidebar_db_worktrees,
+                    )
+                    .is_some()
+                });
                 let mut l = vec![seg(ac(), format!("#{} ", p.number))];
                 if linked {
                     l.push(seg(g2(), "◈ "));
@@ -517,6 +541,7 @@ mod pr_row_tests {
             },
         ];
         let rows = content(&SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &crate::panel::PanelUi {
                 open: Section::Pr,
@@ -533,6 +558,53 @@ mod pr_row_tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(hits, vec![0, 1, 2]);
+    }
+
+    /// From the home checkout (no registry row) an open PR whose branch has a
+    /// local worktree in this repo still carries the ◈ linked marker.
+    #[test]
+    fn open_pr_linked_marker_shows_from_the_home_checkout() {
+        let mut model = crate::chrome::FrameModel {
+            worktree: "repo/home".into(),
+            sidebar_workspaces: vec![("repo".into(), "repo".into(), "repo".into(), "/repo".into())],
+            ..Default::default()
+        };
+        model.sidebar_db_worktrees = vec![crate::sidebar::DbWorktree {
+            slug: "repo".into(),
+            branch: "feature".into(),
+            folder_gone: false,
+            repo_path: "/repo".into(),
+            tab_name: "repo/feature".into(),
+            path: "/repo/.worktrees/feature".into(),
+            folder_id: None,
+            sandbox_backend: None,
+            env_name: None,
+            env_degraded: false,
+            sandbox_profile: None,
+            external: false,
+        }];
+        model.panel.open_prs = vec![thegn_core::forge::model::PrHeader {
+            number: 5,
+            head_ref: "feature".into(),
+            state: "OPEN".into(),
+            url: "https://github.com/a/b/pull/5".into(),
+            is_draft: false,
+        }];
+        let rows = content(&SectionCtx {
+            pipeline_lane: None,
+            model: &model,
+            ui: &crate::panel::PanelUi {
+                open: Section::Pr,
+                ..Default::default()
+            },
+            cols: 80,
+            rows: 30,
+        });
+        let linked = rows.iter().any(|row| {
+            matches!(row.hit, Some(PanelHit::Row(Section::Pr, 0)))
+                && row_segs(row).iter().any(|s| s.text == "◈ ")
+        });
+        assert!(linked, "home checkout must mark the linked open PR");
     }
 
     #[test]
@@ -604,6 +676,7 @@ mod tests {
         };
         ui.docs.git = Some(docs);
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 75,
@@ -631,6 +704,7 @@ mod tests {
             ..Default::default()
         };
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 75,
@@ -674,6 +748,7 @@ mod tests {
             ..Default::default()
         };
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 75,
@@ -717,7 +792,28 @@ mod tests {
         let rendered = render_velocity(successful);
 
         assert!(rendered.contains("commits/wk"), "rendered: {rendered}");
-        assert!(rendered.contains("108 commits"), "rendered: {rendered}");
+        assert!(
+            rendered.contains("108 commits (36 wk)"),
+            "rendered: {rendered}"
+        );
+    }
+
+    #[test]
+    fn velocity_labels_total_when_commits_fall_outside_the_plotted_tail() {
+        let mut weekly = vec![0; 36];
+        weekly[0] = 1;
+        let rendered = render_velocity(GitDocs {
+            weekly,
+            log: Vec::new(),
+            total: 1,
+            error: None,
+        });
+
+        assert!(
+            rendered.contains("1 commits (36 wk)"),
+            "rendered: {rendered}"
+        );
+        assert!(rendered.contains("commits/wk"), "rendered: {rendered}");
     }
 
     #[test]

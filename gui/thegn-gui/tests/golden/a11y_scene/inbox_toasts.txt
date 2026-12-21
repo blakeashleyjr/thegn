@@ -1,0 +1,19 @@
+window "thegn"
+  dialog "Notifications inbox" [modal]
+    button "Close" (actionable)
+    button "Mark all read" (actionable)
+    button "Clear" (actionable)
+    listbox "Notifications"
+      listboxoption "Unread: font 15px" [focused, selected] (actionable)
+      listboxoption "Unread: daemon: connection refused" (actionable)
+      listboxoption "Unread: kill refused: observer pane (toggle interactive first, Ctrl+Shift+I)" (actionable)
+      listboxoption "Unread: Connected to the daemon" (actionable)
+  status "Notifications"
+    status "Done notification: Connected to the daemon" [live] (actionable)
+    button "Dismiss notification: Connected to the daemon" (actionable)
+    status "Warning notification: kill refused: observer pane (toggle interactive first, Ctrl+Shift+I)" [live] (actionable)
+    button "Dismiss notification: kill refused: observer pane (toggle interactive first, Ctrl+Shift+I)" (actionable)
+    status "Error notification: daemon: connection refused" [live] (actionable)
+    button "Dismiss notification: daemon: connection refused" (actionable)
+    status "Info notification: font 15px" [live] (actionable)
+    button "Dismiss notification: font 15px" (actionable)

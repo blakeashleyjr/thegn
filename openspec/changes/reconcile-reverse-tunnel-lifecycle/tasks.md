@@ -1,0 +1,5 @@
+- [x] Deduplicate requested ports before reconciling and preserve the first target.
+- [x] Reconcile configured tunnel identity on repeated starts and worktree return.
+- [x] Prune removed ports and release the exec writer on pump cancellation.
+- [ ] Run the host and service regression tests on the central runner.
+- [ ] Complete the central merge gates and archive this change.

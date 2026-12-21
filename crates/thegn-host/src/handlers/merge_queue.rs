@@ -11,10 +11,10 @@
 //! Quit-mid-drain: the fixing agent runs in its own process group with a
 //! plain-thread watchdog, so if thegn exits the agent is orphaned (it keeps
 //! running, unsupervised) and the queue row is left at a transient status
-//! (`folding`/`agent_running`). That is accepted: re-adding or retrying the
-//! row resets it to `queued` (the enqueue upsert), and hydration never
-//! auto-resets transient rows because a concurrent CLI `merge drain`
-//! legitimately owns them.
+//! (`folding`/`agent_running`). That is accepted: re-adding resets it to
+//! `queued` (the enqueue upsert), and panel retry rearms only the held row it
+//! actually displayed. Hydration never auto-resets transient rows because a
+//! concurrent CLI `merge drain` legitimately owns them.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -60,6 +60,37 @@ pub(crate) enum DriveMsg {
     Note(String),
     /// The drive (or a pre-drive step) failed outright.
     Failed(String),
+}
+
+/// Ensures an off-loop land or drain releases the shared inflight flag even
+/// when its worker unwinds before reporting a terminal result.
+struct DriveTerminalGuard<'a> {
+    send: &'a mut dyn FnMut(DriveMsg),
+    terminal_sent: bool,
+}
+
+impl<'a> DriveTerminalGuard<'a> {
+    fn new(send: &'a mut dyn FnMut(DriveMsg)) -> Self {
+        Self {
+            send,
+            terminal_sent: false,
+        }
+    }
+
+    fn send(&mut self, message: DriveMsg) {
+        if matches!(&message, DriveMsg::Done(_) | DriveMsg::Failed(_)) {
+            self.terminal_sent = true;
+        }
+        (self.send)(message);
+    }
+}
+
+impl Drop for DriveTerminalGuard<'_> {
+    fn drop(&mut self) {
+        if !self.terminal_sent {
+            (self.send)(DriveMsg::Failed("worker ended unexpectedly".into()));
+        }
+    }
 }
 
 /// The loop locals the channel drains mutate, borrowed for one drain pass.
@@ -126,18 +157,31 @@ pub(crate) fn spawn_drive(
     let waker = waker.clone();
     tokio::task::spawn_blocking(move || {
         crate::fold_cancel::run_app_worker(|| {
-            drive_blocking(&cfg, &any_path, |m: DriveMsg| {
+            let mut send = |m: DriveMsg| {
                 if tx.send(m).is_ok() {
                     let _ = waker.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
                 }
+            };
+            with_drive_terminal(&mut send, |send| {
+                drive_blocking(&cfg, &any_path, |m: DriveMsg| send(m));
             });
         });
     });
 }
 
+/// Run a drive body with the same terminal-failure guard used by the worker.
+fn with_drive_terminal(
+    send: &mut dyn FnMut(DriveMsg),
+    drive: impl FnOnce(&mut dyn FnMut(DriveMsg)),
+) {
+    let mut terminal = DriveTerminalGuard::new(send);
+    let mut guarded_send = |message| terminal.send(message);
+    drive(&mut guarded_send);
+}
+
 /// The blocking body of [`spawn_drive`], separated so the entry gates are
 /// testable without a runtime.
-fn drive_blocking(cfg: &Config, any_path: &std::path::Path, send: impl Fn(DriveMsg)) {
+fn drive_blocking(cfg: &Config, any_path: &std::path::Path, mut send: impl FnMut(DriveMsg)) {
     {
         let Some(root) = integrate::main_checkout(any_path) else {
             send(DriveMsg::Failed("not inside a git repository".into()));
@@ -170,7 +214,8 @@ fn drive_blocking(cfg: &Config, any_path: &std::path::Path, send: impl Fn(DriveM
         };
         // The fold runs in the target repo's object store; a remote target must
         // be drained on its own host (see the guidance).
-        match crate::merge_ops::remote_target_guard(&db, &root) {
+        let push_mode = mq.remote_mode == thegn_core::config::MergeRemoteMode::Push;
+        match crate::merge_ops::target_guard_for_mode(&db, &root, push_mode) {
             Ok(Some(msg)) => {
                 send(DriveMsg::Failed(msg));
                 return;
@@ -511,11 +556,11 @@ pub(crate) fn drain_drive_msgs(
                     );
                 }
                 for (kind, key, message) in done_notifications(&out) {
-                    let state = if key.starts_with("bookkeeping:") {
-                        "bookkeeping_failed"
-                    } else {
-                        "persistence_failed"
-                    };
+                    if key.starts_with("persistence:") {
+                        notify_queue_hold(ctx, kind, "", Some(message.clone()), message);
+                        continue;
+                    }
+                    let state = "bookkeeping_failed";
                     if ctx.notify_state.latch_queue_hold(&key, Some(state)) {
                         notify_queue_hold(ctx, kind, "", None, message);
                     }
@@ -728,6 +773,13 @@ fn notify_queue_hold(
     message: String,
 ) {
     if ctx.notify_state.merge_queue_hold_desktop() {
+        if signature
+            .as_deref()
+            .is_some_and(|value| value == message.as_str())
+        {
+            notify_queue_hold_with_unread_dedupe(ctx, kind, worktree, message);
+            return;
+        }
         notify_queue(ctx, kind, worktree, message);
         return;
     }
@@ -742,7 +794,9 @@ fn notify_queue_hold(
     let wt = worktree.to_string();
     tokio::task::spawn_blocking(move || match Db::open() {
         Ok(db) if dec.record => {
-            if let Some(signature) = signature.as_deref() {
+            if let Some(signature) = signature.as_deref()
+                && signature != message
+            {
                 match hold_already_unread(&db, kind, &wt, signature) {
                     Ok(true) => return,
                     Ok(false) => {}
@@ -753,16 +807,29 @@ fn notify_queue_hold(
                     ),
                 }
             }
-            if let Err(error) = crate::automation_events::insert_routed(
-                &db,
-                &kind_name,
-                &wt,
-                &message,
-                &wt,
-                Default::default(),
-                &dec,
-                signature.is_none(),
-            ) {
+            let inserted = if signature.as_deref() == Some(message.as_str()) {
+                crate::automation_events::insert_routed_if_unread_absent(
+                    &db,
+                    &kind_name,
+                    &wt,
+                    &message,
+                    &wt,
+                    Default::default(),
+                    &dec,
+                )
+            } else {
+                crate::automation_events::insert_routed(
+                    &db,
+                    &kind_name,
+                    &wt,
+                    &message,
+                    &wt,
+                    Default::default(),
+                    &dec,
+                    signature.is_none(),
+                )
+            };
+            if let Err(error) = inserted {
                 tracing::debug!(target: "thegn::merge", %error, "could not record merge queue hold notification");
             }
         }
@@ -771,6 +838,120 @@ fn notify_queue_hold(
             tracing::debug!(target: "thegn::merge", %error, "could not open inbox DB for merge queue hold notification");
         }
     });
+}
+
+fn notify_queue_hold_with_unread_dedupe(
+    ctx: &mut DrainCtx,
+    kind: NotificationKind,
+    worktree: &str,
+    message: String,
+) {
+    let dec = ctx
+        .notify_state
+        .decide(kind.as_str(), worktree, &message, worktree);
+    let kind_name = kind.as_str().to_string();
+    let source_ref = worktree.to_string();
+    let worktree = worktree.to_string();
+    let event_bus = ctx.event_bus.clone();
+    tokio::task::spawn_blocking(move || {
+        let db = match Db::open() {
+            Ok(db) => db,
+            Err(error) => {
+                tracing::debug!(target: "thegn::merge", %error, "could not open inbox DB for merge queue persistence notice");
+                if let Some(state) = crate::notify::global() {
+                    deliver_persistence_transient(
+                        &state,
+                        &event_bus,
+                        kind,
+                        &source_ref,
+                        &message,
+                        &worktree,
+                    );
+                }
+                return;
+            }
+        };
+        let state = crate::notify::global();
+        let decision = state.as_ref().map_or(dec, |state| {
+            state.decide(&kind_name, &source_ref, &message, &worktree)
+        });
+        if !decision.record {
+            return;
+        }
+        match record_tui_persistence_notice(&db, kind, &source_ref, &message, &worktree, &decision)
+        {
+            Ok(Some(_)) => {
+                if let Some(state) = state.as_ref() {
+                    deliver_persistence_transient(
+                        state,
+                        &event_bus,
+                        kind,
+                        &source_ref,
+                        &message,
+                        &worktree,
+                    );
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::debug!(target: "thegn::merge", %error, "could not record merge queue persistence notice");
+                if let Some(state) = state.as_ref() {
+                    deliver_persistence_transient(
+                        state,
+                        &event_bus,
+                        kind,
+                        &source_ref,
+                        &message,
+                        &worktree,
+                    );
+                }
+            }
+        }
+    });
+}
+
+fn deliver_persistence_transient(
+    state: &crate::notify::NotifyState,
+    event_bus: &thegn_core::event_bus::EventBus,
+    kind: NotificationKind,
+    source_ref: &str,
+    message: &str,
+    worktree: &str,
+) {
+    let decision = crate::notify::route(state, kind.as_str(), source_ref, message, worktree);
+    if decision.desktop {
+        let notification = thegn_core::notification::Notification {
+            id: 0,
+            kind,
+            source_ref: source_ref.to_string(),
+            message: message.to_string(),
+            created_at_ms: util::now(),
+            read: false,
+            worktree_path: worktree.to_string(),
+        };
+        event_bus.publish_with_notification(&thegn_core::event_bus::Event::NotificationReceived {
+            notification,
+        });
+    }
+}
+
+fn record_tui_persistence_notice(
+    db: &Db,
+    kind: NotificationKind,
+    source_ref: &str,
+    message: &str,
+    worktree: &str,
+    decision: &thegn_core::notification_route::RouteDecision,
+) -> anyhow::Result<Option<i64>> {
+    crate::automation_events::insert_routed_if_unread_absent(
+        db,
+        kind.as_str(),
+        source_ref,
+        message,
+        worktree,
+        Default::default(),
+        decision,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -842,14 +1023,9 @@ fn clear_gate(
     guard: &mut crate::panel::confirm::TwoPress,
     key: &str,
     now: Instant,
-    may_sweep: bool,
 ) -> Result<(), String> {
     let count = rows.iter().filter(|row| row.status == "landed").count();
-    let what = if may_sweep {
-        format!("clear {count} landed row(s) and may sweep their worktrees")
-    } else {
-        format!("clear {count} landed row(s)")
-    };
+    let what = format!("clear {count} landed row(s); repo policy controls worktree sweeping");
     if guard.confirm(key, now) {
         Ok(())
     } else {
@@ -931,38 +1107,51 @@ pub(crate) fn section_key(key: char, cursor: usize, ctx: MqKeyCtx) -> bool {
             ctx.toasts
                 .success("Landing…".to_string(), std::time::Instant::now());
             tokio::task::spawn_blocking(move || {
-                crate::fold_cancel::run_app_worker(|| note.send_msg(land_ready(&cfg, &wt)));
+                crate::fold_cancel::run_app_worker(|| {
+                    let mut send = |message| note.send_msg(message);
+                    let mut terminal = DriveTerminalGuard::new(&mut send);
+                    terminal.send(land_ready(&cfg, &wt));
+                });
             });
         }
         MqAction::Retry => {
-            let Some((wt, branch, target, location)) = row.map(|r| {
-                (
-                    r.worktree.clone(),
-                    r.branch.clone(),
-                    r.target_branch.clone(),
-                    r.location.clone(),
-                )
-            }) else {
+            let Some(saved_row) = row.cloned() else {
                 return true;
             };
-            // Optimistic: back to queued (the enqueue upsert does exactly this).
+            // Optimistic: back to queued while the worker compares and rearms
+            // this exact saved row in one database transaction.
             apply_step(
                 &mut ctx.model.panel,
-                &wt,
-                &branch,
+                &saved_row.worktree,
+                &saved_row.branch,
                 "queued",
                 &MergeStatusFields::default(),
             );
             tokio::task::spawn_blocking(move || {
                 note.send(
                     match Db::open().and_then(|db| {
-                        if location.trim().is_empty() || location.trim() == "local" {
-                            crate::merge_ops::enqueue_bound_local(&db, &wt, &branch, &target)
-                        } else {
-                            db.enqueue_merge(&wt, &branch, &target)
+                        match db.retry_held_merge_entry_if_matches(&saved_row)? {
+                            thegn_core::store::MergeRetryOutcome::Rearmed => {
+                                Ok(format!("Requeued {}", saved_row.branch))
+                            }
+                            thegn_core::store::MergeRetryOutcome::NotQueued => Err(
+                                anyhow::anyhow!("row is still loading or was removed; refresh the queue"),
+                            ),
+                            thegn_core::store::MergeRetryOutcome::Stale => Err(anyhow::anyhow!(
+                                "row changed since it was displayed; refresh the queue and retry"
+                            )),
+                            thegn_core::store::MergeRetryOutcome::MissingTarget => Err(anyhow::anyhow!(
+                                "saved row has no target branch; repair or remove it with `merge rm` before retrying"
+                            )),
+                            thegn_core::store::MergeRetryOutcome::Claimed => Err(anyhow::anyhow!(
+                                "row is being worked by a drain; retry after the drain finishes"
+                            )),
+                            thegn_core::store::MergeRetryOutcome::NotRetryable { status } => Err(
+                                anyhow::anyhow!("row is now {status}; refresh the queue")
+                            ),
                         }
                     }) {
-                        Ok(()) => format!("Requeued {branch}"),
+                        Ok(message) => message,
                         Err(e) => format!("Retry failed: {e}"),
                     },
                 );
@@ -982,8 +1171,7 @@ pub(crate) fn section_key(key: char, cursor: usize, ctx: MqKeyCtx) -> bool {
                 return true;
             }
             let key = format!("mq-clear:{}", ctx.active_wt.display());
-            let may_sweep = ctx.cfg.merge_queue.on_landed == thegn_core::config::OnLanded::Expire;
-            if let Err(prompt) = clear_gate(&landed, ctx.guard, &key, ctx.now, may_sweep) {
+            if let Err(prompt) = clear_gate(&landed, ctx.guard, &key, ctx.now) {
                 ctx.model.status = prompt;
                 return true;
             }
@@ -1175,7 +1363,11 @@ pub(crate) fn sidebar_action(action: SidebarMq, ctx: MqKeyCtx) {
             ctx.toasts
                 .success("Landing…".to_string(), std::time::Instant::now());
             tokio::task::spawn_blocking(move || {
-                crate::fold_cancel::run_app_worker(|| note.send_msg(land_ready(&cfg, &wt_s)));
+                crate::fold_cancel::run_app_worker(|| {
+                    let mut send = |message| note.send_msg(message);
+                    let mut terminal = DriveTerminalGuard::new(&mut send);
+                    terminal.send(land_ready(&cfg, &wt_s));
+                });
             });
         }
         SidebarMq::Clear => {
@@ -1296,39 +1488,90 @@ fn add_all(cfg: &Config, any_path: &Path) -> String {
         Ok(d) => d,
         Err(e) => return format!("Add failed: {e}"),
     };
-    let mut queued = 0usize;
-    let mut pipeline_refusals = Vec::new();
-    for (branch, wt) in &cands.worktrees {
-        match crate::merge_ops::enqueue_bound_local(&db, wt, branch, &target) {
-            Ok(()) => {
-                crate::merge_lifecycle::apply(mq, &db, &root, wt, branch, LifecycleEvent::Enqueued);
-                queued += 1;
-            }
+    let tally = enqueue_candidates(&cands.worktrees, |branch, wt| {
+        crate::merge_ops::enqueue_bound_local(&db, wt, branch, &target)?;
+        crate::merge_lifecycle::apply(mq, &db, &root, wt, branch, LifecycleEvent::Enqueued);
+        Ok(())
+    });
+    add_all_message(&tally, cands.skipped_dirty.len())
+}
+
+/// Per-branch results of an add-all pass.
+#[derive(Debug, Default)]
+struct EnqueueTally {
+    queued: usize,
+    /// `branch: reason` for pipeline-gate refusals.
+    pipeline_refusals: Vec<String>,
+    /// `branch: error` for every other enqueue failure (DB, git, claimed row).
+    failures: Vec<String>,
+}
+
+/// Enqueue each `(branch, worktree)` candidate, classifying every failure so
+/// none is silently dropped from the summary (the CLI `merge add --all`
+/// propagates non-refusal errors; the panel reports them).
+fn enqueue_candidates<'a>(
+    candidates: impl IntoIterator<Item = (&'a String, &'a String)>,
+    mut enqueue: impl FnMut(&str, &str) -> anyhow::Result<()>,
+) -> EnqueueTally {
+    let mut tally = EnqueueTally::default();
+    for (branch, wt) in candidates {
+        match enqueue(branch, wt) {
+            Ok(()) => tally.queued += 1,
             Err(error) => {
                 if let Some(refusal) = error
                     .downcast_ref::<thegn_core::pipeline_merge_admission::PipelineMergeRefused>(
                 ) {
-                    pipeline_refusals.push(format!("{branch}: {refusal}"));
+                    tally.pipeline_refusals.push(format!("{branch}: {refusal}"));
+                } else {
+                    tally.failures.push(format!("{branch}: {error:#}"));
                 }
             }
         }
     }
-    let mut message = if cands.skipped_dirty.is_empty() {
-        format!("Queued {queued} branch(es)")
-    } else {
-        format!(
-            "Queued {queued} branch(es); skipped {} dirty (set [merge_queue] snapshot_dirty = true)",
-            cands.skipped_dirty.len()
-        )
-    };
+    tally
+}
+
+fn add_all_message(tally: &EnqueueTally, skipped_dirty: usize) -> String {
+    let EnqueueTally {
+        queued,
+        pipeline_refusals,
+        failures,
+    } = tally;
+    let mut message = format!(
+        "Queued {queued}; {} refused; {} failed; {skipped_dirty} dirty skipped",
+        pipeline_refusals.len(),
+        failures.len()
+    );
+    let mut diagnostics = String::new();
     if !pipeline_refusals.is_empty() {
         write!(
-            message,
-            "; {} refused (pipeline gate): {}",
-            pipeline_refusals.len(),
+            diagnostics,
+            "; pipeline gate: {}",
             pipeline_refusals.join("; ")
         )
         .expect("writing to String cannot fail");
+    }
+    if !failures.is_empty() {
+        write!(diagnostics, "; enqueue errors: {}", failures.join("; "))
+            .expect("writing to String cannot fail");
+    }
+    // One batch can contain thousands of failed branches. Keep the value
+    // passed to the loop's status and toast channels bounded; the leading
+    // counts remain visible after width fitting, followed by as many concrete
+    // per-branch reasons as fit.
+    const MAX_DIAGNOSTIC_BYTES: usize = 768;
+    if !diagnostics.is_empty() {
+        let mut truncated = false;
+        for ch in diagnostics.chars() {
+            if message.len() + ch.len_utf8() > MAX_DIAGNOSTIC_BYTES {
+                truncated = true;
+                break;
+            }
+            message.push(ch);
+        }
+        if truncated && message.len() + '…'.len_utf8() <= MAX_DIAGNOSTIC_BYTES {
+            message.push('…');
+        }
     }
     message
 }
@@ -1355,6 +1598,19 @@ fn land_ready(cfg: &thegn_core::config::Config, wt: &str) -> DriveMsg {
         Ok(admission) => admission,
         Err(error) => return DriveMsg::Failed(format!("land: {error}")),
     };
+    let root = match integrate::main_checkout(Path::new(wt)) {
+        Some(root) => root,
+        None => return DriveMsg::Failed("land: repository root unavailable".into()),
+    };
+    let push_mode =
+        cfg.repo_merge_queue(&root).remote_mode == thegn_core::config::MergeRemoteMode::Push;
+    match crate::merge_ops::target_guard_for_mode(db_ref, &root, push_mode) {
+        Ok(Some(message)) => {
+            return DriveMsg::Failed(format!("land: {message}"));
+        }
+        Ok(_) => {}
+        Err(error) => return DriveMsg::Failed(format!("land: {error}")),
+    }
     let pulled = match crate::cmd::land::land_branch_pinned_pulled(
         cfg,
         Path::new(wt),
@@ -1896,6 +2152,98 @@ mod tests {
         assert!(notifications[1].2.contains("status write failed"));
     }
 
+    #[test]
+    fn tui_persistence_notice_dedupes_exact_unread_messages_and_rearms_after_read() {
+        let db = Db::open_memory().unwrap();
+        let decision = thegn_core::notification_route::RouteDecision {
+            record: true,
+            effective_priority: thegn_core::notification::Priority::Notice,
+            desktop: false,
+            toast: false,
+            push_sinks: Vec::new(),
+            sound: None,
+        };
+        let kind = NotificationKind::QueueNeedsHuman;
+        let source = "";
+        let first = "merge queue state write failed: database is locked (retrying)";
+        let second = "merge queue state write failed: database is locked";
+
+        assert!(
+            record_tui_persistence_notice(&db, kind, source, first, "", &decision)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            record_tui_persistence_notice(&db, kind, source, second, "", &decision)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            record_tui_persistence_notice(&db, kind, source, first, "", &decision)
+                .unwrap()
+                .is_none()
+        );
+        use thegn_core::store::NotificationStore as _;
+        let unread = db.get_unread_notifications().unwrap();
+        assert_eq!(unread.len(), 2);
+        let first_id = unread
+            .iter()
+            .find(|notification| notification.message == first)
+            .unwrap()
+            .id;
+        db.mark_notification_read(first_id).unwrap();
+        assert!(
+            record_tui_persistence_notice(&db, kind, source, first, "", &decision)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(db.get_unread_notifications().unwrap().len(), 2);
+        assert_eq!(db.get_all_notifications(10).unwrap().len(), 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tui_persistence_notice_routes_transient_channels_without_an_inbox_db() {
+        let mut config = thegn_core::config::NotificationsConfig::default();
+        config.rules.push(thegn_core::config::NotificationRule {
+            kind: Some("queue_needs_human".into()),
+            route: Some(vec![
+                "inbox".into(),
+                "desktop".into(),
+                "toast".into(),
+                "sound".into(),
+            ]),
+            sound: Some("bell".into()),
+            stop: true,
+            ..Default::default()
+        });
+        let (waker, _fixture) = crate::platform::sound_process::test_support::test_waker();
+        let state = crate::notify::NotifyState::new(config, String::new(), waker);
+        let event_bus = thegn_core::event_bus::EventBus::new();
+        let events = event_bus.subscribe();
+        let (toast_tx, mut toast_rx) = tokio::sync::mpsc::unbounded_channel();
+        state.set_toast_tx(toast_tx);
+
+        deliver_persistence_transient(
+            &state,
+            &event_bus,
+            NotificationKind::QueueNeedsHuman,
+            "",
+            "merge queue state write failed: database is locked",
+            "",
+        );
+
+        assert!(matches!(
+            toast_rx.try_recv(),
+            Ok(crate::hydrate::RefreshKind::Toast { message, .. })
+                if message == "merge queue state write failed: database is locked"
+        ));
+        assert!(matches!(
+            events.try_recv(),
+            Some(thegn_core::event_bus::Event::NotificationReceived { .. })
+        ));
+    }
+
     /// THE-515 fixture: a real git repo named `acme` plus an isolated state
     /// dir, and a config whose trusted overlay for it is ambiguous.
     fn refused_acme() -> (crate::testenv::IsolatedState, std::path::PathBuf) {
@@ -1978,23 +2326,230 @@ mod tests {
     }
 
     #[test]
+    fn add_all_reports_non_refusal_enqueue_failures() {
+        let candidates: std::collections::BTreeMap<String, String> = [
+            ("ok".to_string(), "/wt/ok".to_string()),
+            ("gated".to_string(), "/wt/gated".to_string()),
+            ("broken".to_string(), "/wt/broken".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        let tally = enqueue_candidates(&candidates, |branch, wt| match branch {
+            "ok" => Ok(()),
+            "gated" => Err(anyhow::Error::new(
+                thegn_core::pipeline_merge_admission::PipelineMergeRefused {
+                    worktree: wt.to_string(),
+                    row: 7,
+                    reason: "dispatch still running".into(),
+                    gate_hint: false,
+                },
+            )),
+            _ => Err(anyhow::anyhow!("database is locked")),
+        });
+        assert_eq!(tally.queued, 1);
+        assert_eq!(tally.pipeline_refusals.len(), 1);
+        assert_eq!(
+            tally.failures,
+            vec!["broken: database is locked".to_string()]
+        );
+
+        let message = add_all_message(&tally, 0);
+        assert!(
+            message.starts_with("Queued 1; 1 refused; 1 failed; 0 dirty skipped"),
+            "{message}"
+        );
+        assert!(message.contains("dispatch still running"), "{message}");
+        assert!(message.contains("broken: database is locked"), "{message}");
+        assert!(
+            message.len() <= 768,
+            "message is unbounded: {} bytes",
+            message.len()
+        );
+
+        let fitted = crate::statusbar_fit::fit(
+            vec![(
+                crate::chrome::BarItemId::Widget("status".into()),
+                vec![crate::seg::seg(
+                    crate::seg::Tok::Slot(crate::chrome::S::Dim),
+                    message.clone(),
+                )],
+            )],
+            80,
+        );
+        let fitted_status = fitted[0]
+            .1
+            .iter()
+            .map(|segment| segment.text.as_str())
+            .collect::<String>();
+        assert!(fitted_status.starts_with("Queued 1; 1 refused; 1 failed"));
+    }
+
+    #[test]
+    fn retry_rearms_only_the_matching_saved_row_and_preserves_its_target() {
+        let db = Db::open_memory().unwrap();
+        db.enqueue_merge("/wt/feature", "feature", "main").unwrap();
+        db.update_merge_status("/wt/feature", "deferred", None, None, Some("gate failed"))
+            .unwrap();
+        let saved = db.list_merge_queue().unwrap().remove(0);
+
+        assert_eq!(
+            db.retry_held_merge_entry_if_matches(&saved).unwrap(),
+            thegn_core::store::MergeRetryOutcome::Rearmed
+        );
+        let rearmed = db.list_merge_queue().unwrap().remove(0);
+        assert_eq!(rearmed.target_branch, "main");
+        assert_eq!(rearmed.branch, "feature");
+        assert_eq!(rearmed.status, "queued");
+
+        db.update_merge_status("/wt/feature", "deferred", None, None, None)
+            .unwrap();
+        let removed_snapshot = db.list_merge_queue().unwrap().remove(0);
+        db.remove_merge_entry("/wt/feature").unwrap();
+        assert_eq!(
+            db.retry_held_merge_entry_if_matches(&removed_snapshot)
+                .unwrap(),
+            thegn_core::store::MergeRetryOutcome::NotQueued
+        );
+        assert!(db.list_merge_queue().unwrap().is_empty());
+
+        db.enqueue_merge("/wt/feature", "replacement", "other-target")
+            .unwrap();
+        db.update_merge_status("/wt/feature", "deferred", None, None, None)
+            .unwrap();
+        let stale_snapshot = removed_snapshot;
+        assert_eq!(
+            db.retry_held_merge_entry_if_matches(&stale_snapshot)
+                .unwrap(),
+            thegn_core::store::MergeRetryOutcome::Stale
+        );
+        let replacement = db.list_merge_queue().unwrap().remove(0);
+        assert_eq!(replacement.branch, "replacement");
+        assert_eq!(replacement.target_branch, "other-target");
+        assert_eq!(replacement.status, "deferred");
+    }
+
+    #[test]
+    fn retry_distinguishes_projected_rows_from_saved_rows_missing_a_target() {
+        let db = Db::open_memory().unwrap();
+        let projected = row("/wt/projected", "deferred");
+        assert_eq!(
+            db.retry_held_merge_entry_if_matches(&projected).unwrap(),
+            thegn_core::store::MergeRetryOutcome::NotQueued
+        );
+
+        db.enqueue_merge("/wt/saved", "saved", "").unwrap();
+        db.update_merge_status("/wt/saved", "deferred", None, None, None)
+            .unwrap();
+        let saved = db.list_merge_queue().unwrap().remove(0);
+        assert!(saved.target_branch.is_empty());
+        assert_eq!(
+            db.retry_held_merge_entry_if_matches(&saved).unwrap(),
+            thegn_core::store::MergeRetryOutcome::MissingTarget
+        );
+    }
+
+    #[test]
     fn clear_landed_needs_two_presses() {
         let rows = vec![row("/wt/a", "landed"), row("/wt/b", "landed")];
         let t0 = Instant::now();
         let mut guard = crate::panel::confirm::TwoPress::default();
-        let prompt = clear_gate(&rows, &mut guard, "repo", t0, true).unwrap_err();
+        let prompt = clear_gate(&rows, &mut guard, "repo", t0).unwrap_err();
         assert!(prompt.contains("2 landed row(s)"));
-        assert!(prompt.contains("sweep their worktrees"));
+        assert!(prompt.contains("repo policy controls worktree sweeping"));
         assert!(
             clear_gate(
                 &rows,
                 &mut guard,
                 "repo",
-                t0 + std::time::Duration::from_secs(1),
-                true
+                t0 + std::time::Duration::from_secs(1)
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn drive_terminal_guard_reports_unexpected_worker_unwind() {
+        let mut messages = Vec::new();
+        let result = {
+            let mut send = |message: DriveMsg| messages.push(message);
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _terminal = DriveTerminalGuard::new(&mut send);
+                panic!("worker panic");
+            }))
+        };
+
+        assert!(result.is_err());
+        assert!(matches!(
+            messages.as_slice(),
+            [DriveMsg::Failed(message)] if message == "worker ended unexpectedly"
+        ));
+    }
+
+    #[test]
+    fn drive_terminal_guard_does_not_report_failure_after_terminal_message() {
+        let mut messages = Vec::new();
+        {
+            let mut send = |message: DriveMsg| messages.push(message);
+            let mut terminal = DriveTerminalGuard::new(&mut send);
+            terminal.send(DriveMsg::Failed("expected failure".into()));
+        }
+
+        assert!(matches!(
+            messages.as_slice(),
+            [DriveMsg::Failed(message)] if message == "expected failure"
+        ));
+    }
+
+    #[test]
+    fn drive_worker_panic_clears_inflight_through_channel_drain() {
+        if !crate::platform::sound_process::test_support::UNIX {
+            return;
+        }
+        let (waker, _fixture) = crate::platform::sound_process::test_support::test_waker();
+        let cfg = Config::default();
+        let notify = crate::notify::NotifyState::new(
+            cfg.notifications.clone(),
+            String::new(),
+            waker.clone(),
+        );
+        let event_bus = thegn_core::event_bus::EventBus::new();
+        let session = crate::session::Session::default();
+        let mut model = crate::chrome::FrameModel::default();
+        let mut toasts = Toasts::default();
+        let mut fold_inflight = true;
+        let mut want_model_refresh = false;
+        let mut dirty = false;
+        let mut loop_perf = crate::perf::LoopPerf::new();
+        let (tx, mut rx) = tokio_mpsc::unbounded_channel();
+        let result = {
+            let mut send = |message| {
+                tx.send(message).unwrap();
+            };
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                with_drive_terminal(&mut send, |_| panic!("worker panic"));
+            }))
+        };
+
+        assert!(result.is_err());
+        assert!(!drain_drive_msgs(
+            &mut rx,
+            &mut DrainCtx {
+                model: &mut model,
+                toasts: &mut toasts,
+                notify_state: &notify,
+                event_bus: &event_bus,
+                fold_inflight: &mut fold_inflight,
+                want_model_refresh: &mut want_model_refresh,
+                dirty: &mut dirty,
+                loop_perf: &mut loop_perf,
+                session: &session,
+                waker: &waker,
+            },
+            &mut fresh_budget(),
+            &mut 0usize,
+        ));
+        assert!(!fold_inflight);
+        assert_eq!(model.status, "Merge queue: worker ended unexpectedly");
     }
 
     #[test]

@@ -19,6 +19,11 @@ pub struct HostExecPathFacts {
 }
 
 /// Existing, correctly typed host-executed paths beneath `worktree`.
+///
+/// Intermediate components (the `.vscode` of `.vscode/tasks.json`) must be
+/// real directories too: `lstat` only declines to follow the final
+/// component, so a symlinked parent would otherwise report its target's
+/// file and pin a path outside the worktree.
 pub fn existing_host_exec_pins<F>(worktree: &Path, mut facts: F) -> Vec<PathBuf>
 where
     F: FnMut(&Path) -> HostExecPathFacts,
@@ -26,7 +31,20 @@ where
     HOST_EXECUTED_WORKTREE_PATHS
         .iter()
         .filter_map(|relative| {
-            let path = worktree.join(relative.trim_end_matches('/'));
+            let trimmed = relative.trim_end_matches('/');
+            let mut parent = worktree.to_path_buf();
+            let mut components = trimmed.split('/').peekable();
+            while let Some(component) = components.next() {
+                if components.peek().is_none() {
+                    break;
+                }
+                parent.push(component);
+                let ancestor = facts(&parent);
+                if !ancestor.exists || ancestor.symlink || !ancestor.directory {
+                    return None;
+                }
+            }
+            let path = worktree.join(trimmed);
             let entry = facts(&path);
             let valid_type = if relative.ends_with('/') {
                 entry.directory
@@ -65,5 +83,48 @@ mod tests {
             _ => HostExecPathFacts::default(),
         });
         assert_eq!(pins, [worktree.join(".claude"), worktree.join(".mcp.json")]);
+    }
+
+    #[test]
+    fn nested_entry_below_a_symlinked_parent_is_not_pinned() {
+        let worktree = Path::new("/repo/wt");
+        let pins = existing_host_exec_pins(worktree, |path| {
+            if path == worktree.join(".vscode") {
+                HostExecPathFacts {
+                    exists: true,
+                    symlink: true,
+                    ..HostExecPathFacts::default()
+                }
+            } else if path == worktree.join(".vscode/tasks.json") {
+                // lstat follows the symlinked parent and reports its target.
+                HostExecPathFacts {
+                    exists: true,
+                    regular_file: true,
+                    ..HostExecPathFacts::default()
+                }
+            } else {
+                HostExecPathFacts::default()
+            }
+        });
+        assert!(pins.is_empty(), "{pins:?}");
+
+        let pins = existing_host_exec_pins(worktree, |path| {
+            if path == worktree.join(".vscode") {
+                HostExecPathFacts {
+                    exists: true,
+                    directory: true,
+                    ..HostExecPathFacts::default()
+                }
+            } else if path == worktree.join(".vscode/tasks.json") {
+                HostExecPathFacts {
+                    exists: true,
+                    regular_file: true,
+                    ..HostExecPathFacts::default()
+                }
+            } else {
+                HostExecPathFacts::default()
+            }
+        });
+        assert_eq!(pins, [worktree.join(".vscode/tasks.json")]);
     }
 }

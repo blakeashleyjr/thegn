@@ -57,8 +57,6 @@
 # taking its `Drop`-time best-effort cleanup with it. merge_remote.rs left the
 # list in the same change that platform/bundle_custody.rs joined it.
 
-crates/gtui-app/src/app.rs
-crates/gtui-app/src/engine.rs
 crates/thegn-core/src/account.rs
 crates/thegn-core/src/activity.rs
 crates/thegn-core/src/ansi_cells.rs
@@ -69,9 +67,8 @@ crates/thegn-core/src/config.rs
 crates/thegn-core/src/config_tests_coverage.rs
 crates/thegn-core/src/config_tests.rs
 crates/thegn-core/src/connectivity.rs
-crates/thegn-core/src/control_wire.rs
+crates/thegn-proto/src/control_wire.rs
 crates/thegn-core/src/db_cache.rs
-crates/thegn-core/src/db_calendar.rs
 crates/thegn-core/src/db_iroh.rs
 crates/thegn-core/src/db_migrate.rs
 crates/thegn-core/src/db_model_proxy.rs
@@ -104,7 +101,6 @@ crates/thegn-core/src/models.rs
 crates/thegn-core/src/notification_route.rs
 crates/thegn-core/src/out.rs
 crates/thegn-core/src/picker.rs
-crates/thegn-core/src/placement.rs
 crates/thegn-core/src/plugin_api.rs
 crates/thegn-core/src/profile.rs
 crates/thegn-core/src/remote.rs
@@ -119,11 +115,12 @@ crates/thegn-core/src/sandbox_tests.rs
 crates/thegn-core/src/semantic.rs
 crates/thegn-core/src/ssh_creds.rs
 crates/thegn-core/src/startup.rs
-crates/thegn-core/src/termcaps.rs
+# THE-3203 moved this existing ignored-result pin with termcaps.rs; this adds
+# no ignored-result debt.
+crates/thegn-proto/src/termcaps.rs
 crates/thegn-core/src/test_support/ratchet.rs
 crates/thegn-core/src/util.rs
 crates/thegn-core/src/worktree.rs
-crates/thegn-core/src/zone.rs
 crates/thegn-core/tests/devcontainer_e2e.rs
 crates/thegn-core/tests/merge_guard_hook.rs
 crates/thegn-core/tests/repo_issues_overlay.rs
@@ -137,7 +134,6 @@ crates/thegn-host/src/actions.rs
 crates/thegn-host/src/agent_configs.rs
 crates/thegn-host/src/agent.rs
 crates/thegn-host/src/agent_tests.rs
-crates/thegn-host/src/apps/mod.rs
 crates/thegn-host/src/attention_status.rs
 crates/thegn-host/src/autoscale.rs
 crates/thegn-host/src/blast_radius.rs
@@ -187,7 +183,6 @@ crates/thegn-host/src/desktop_notify.rs
 # registration, each annotated `// best-effort:` in-file.
 crates/thegn-host/src/diff_watch.rs
 crates/thegn-host/src/drawer_state.rs
-crates/thegn-host/src/emulator.rs
 crates/thegn-host/src/env_ui.rs
 crates/thegn-host/src/fff_backend.rs
 crates/thegn-host/src/font.rs
@@ -217,13 +212,11 @@ crates/thegn-host/src/handlers/sidebar_actions.rs
 crates/thegn-host/src/handlers/sidebar_folder.rs
 crates/thegn-host/src/handlers/sidebar_keys.rs
 crates/thegn-host/src/handlers/sidebar_mouse.rs
-crates/thegn-host/src/handlers/sidebar_persist.rs
 # THE-29: the async pane-fork request pulses the compositor waker best-effort;
 # the daemon result remains authoritative and a failed pulse only delays UI
 # refresh.
 crates/thegn-host/src/handlers/session_fork.rs
 crates/thegn-host/src/handlers/startup.rs
-crates/thegn-host/src/handlers/status.rs
 crates/thegn-host/src/handlers/switch_cache.rs
 crates/thegn-host/src/handlers/terminal.rs
 crates/thegn-host/src/handlers/tracker.rs
@@ -234,7 +227,6 @@ crates/thegn-host/src/help/ratchet_tests.rs
 crates/thegn-host/src/help/render.rs
 crates/thegn-host/src/hibernator.rs
 crates/thegn-host/src/host_flow.rs
-crates/thegn-host/src/host_provision.rs
 crates/thegn-host/src/host_ui.rs
 crates/thegn-host/src/hydrate_calendar.rs
 crates/thegn-host/src/hydrate_calendar_tests.rs
@@ -263,11 +255,9 @@ crates/thegn-host/src/media_ctl.rs
 crates/thegn-host/src/menu.rs
 crates/thegn-host/src/merge_cleanup.rs
 crates/thegn-host/src/merge_lifecycle.rs
-crates/thegn-host/src/metrics.rs
 crates/thegn-host/src/model_proxy_daemon.rs
 crates/thegn-host/src/monitor_action.rs
 crates/thegn-host/src/monitor.rs
-crates/thegn-host/src/monitor/state.rs
 crates/thegn-host/src/notify.rs
 # THE-35: config reload and legacy command playback are advisory; failures leave
 # the prior snapshot or simply omit the optional sound.
@@ -309,7 +299,6 @@ crates/thegn-host/src/search.rs
 crates/thegn-host/src/search_worker.rs
 crates/thegn-host/src/secret.rs
 crates/thegn-host/src/session.rs
-crates/thegn-host/src/sidebar.rs
 crates/thegn-host/src/sprite_bridge.rs
 # Startup-heal thread's fixup: Model send to a possibly-gone consumer + waker
 # pulse after the off-loop heal repairs the checkout. Annotated `// best-effort:`
@@ -326,7 +315,6 @@ crates/thegn-host/src/workspace_picker.rs
 crates/thegn-media/src/lib.rs
 crates/thegn-media/src/mediaremote.rs
 crates/thegn-media/src/ratchet.rs
-crates/thegn-media/src/smtc.rs
 crates/thegn-metrics/src/battery.rs
 crates/thegn-metrics/src/lib.rs
 crates/thegn-metrics/src/ratchet.rs
@@ -346,7 +334,6 @@ crates/thegn-svc/src/git/mod.rs
 crates/thegn-svc/src/git/undo.rs
 crates/thegn-svc/src/host/cloud.rs
 crates/thegn-svc/src/host/deliver.rs
-crates/thegn-svc/src/host_discovery/mod.rs
 crates/thegn-svc/src/host/mod.rs
 crates/thegn-svc/src/host/retry.rs
 crates/thegn-svc/src/ipc.rs
@@ -355,11 +342,9 @@ crates/thegn-svc/src/issue/jira.rs
 crates/thegn-svc/src/log/provider.rs
 crates/thegn-svc/src/lsp/mod.rs
 crates/thegn-svc/src/machine0/mcp.rs
-crates/thegn-svc/src/plugin/proc.rs
 crates/thegn-svc/src/provider.rs
 crates/thegn-svc/src/revtunnel/mod.rs
 crates/thegn-svc/src/sessions.rs
-crates/thegn-svc/src/share/mod.rs
 crates/thegn-svc/src/share/tests.rs
 crates/thegn-svc/src/usage.rs
 crates/thegn-svc/src/vpn/mod.rs
@@ -382,7 +367,6 @@ crates/thegn-svc/tests/vps_mock.rs
 # pulses, and thread joins during teardown. The sanctioned class verbatim: a
 # failed send must never take the loop down.
 crates/thegn-host/src/automation_events.rs
-crates/thegn-host/src/automation_executor.rs
 crates/thegn-host/src/automation_runtime.rs
 crates/thegn-host/src/notification_delivery.rs
 crates/thegn-host/src/panel/media.rs
@@ -390,6 +374,7 @@ crates/thegn-host/src/preview_watch.rs
 crates/thegn-host/src/voice.rs
 crates/thegn-host/src/worktree_lifecycle.rs
 crates/thegn-svc/src/voice.rs
+crates/thegn-term/src/emulator.rs
 #
 # DB cache writes (`Db::open().ok()`, put/prune/del of cached rows). The DB is
 # a cache and git/the forge is the source of truth, so a failed write costs a
@@ -426,10 +411,12 @@ crates/thegn-core/src/git_config_heal.rs
 crates/thegn-host/src/provider_identity_marker.rs
 # lead_native_acceptance_process.rs: test Drop guard killing/reaping a child; failure means it already exited.
 crates/thegn-host/tests/lead_native_acceptance_process.rs
-# fallback.rs: kill/wait on a child being abandoned; failure means it already exited.
-crates/thegn-proc/src/fallback.rs
 # ci.rs: `write!` into a String hex buffer is infallible.
 crates/thegn-svc/src/ci.rs
 # perf_workloads_pty.rs / scan_pool.rs: joining a worker thread during teardown; a panicked worker is already logged and must not abort shutdown.
 # perf_workloads_pty.rs: joining a worker thread during teardown; a panicked worker must not abort shutdown.
 crates/thegn-host/src/perf_workloads_pty.rs
+# engine.rs: `ChronoDuration::from_std(..).ok()` binds an Option (an out-of-range window falls back to `to`); nothing is ignored.
+crates/gtui-app/src/engine.rs
+# fallback.rs: test cleanup removes a temp marker after reading it; the tempdir is dropped anyway.
+crates/thegn-proc/src/fallback.rs

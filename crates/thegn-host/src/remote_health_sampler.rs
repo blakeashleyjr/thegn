@@ -1,7 +1,7 @@
 //! The background remote-sandbox health sampler (OpenSpec
 //! `remote-sandbox-visibility`, slice 3).
 //!
-//! [`tick`] is the throttled entry the hydration pass calls beside the reapers.
+//! `tick` is the throttled entry the hydration pass calls beside the reapers.
 //! One pass reads the fleet listing (the same read `thegn fleet` uses), then
 //! runs the in-sandbox probe ([`thegn_core::remote_health::PROBE_SCRIPT`])
 //! through the provider exec API for each worktree-owned sandbox the provider
@@ -9,13 +9,13 @@
 //! exec would wake and bill it.
 //!
 //! Each reading is compared with the stored previous one
-//! ([`record_sample`]): restart and OOM events are classified, refined with the
+//! (`record_sample`): restart and OOM events are classified, refined with the
 //! provider facts, journaled in `remote_events`, and raised once as
 //! `resource_alert` notifications, as is a lifetime under one hour. A probe
 //! that fails or times out stores nothing (never a fabricated sample) and backs
-//! that sandbox off for [`BACKOFF`].
+//! that sandbox off for `BACKOFF`.
 //!
-//! [`explain_lost_stream`] is the exec-stream-end hook: when a stream ends
+//! `explain_lost_stream` is the exec-stream-end hook: when a stream ends
 //! without an exit status, one immediate probe replaces the bare message with
 //! the specific restart warning when the boot id changed.
 
@@ -61,7 +61,10 @@ pub(crate) fn cadence(attached: bool) -> Duration {
 /// Whether the provider's state word proves the sandbox is running. An unknown
 /// state is not proof: the sampler never risks waking a sandbox.
 pub(crate) fn probe_allowed(state: Option<&str>) -> bool {
-    state.is_some() && !fleet_cost::is_stopped_state(state)
+    state.is_some_and(|state| {
+        !fleet_cost::is_stopped_state(Some(state))
+            && !state.trim().eq_ignore_ascii_case("stopping")
+    })
 }
 
 /// Seconds of lifetime left (negative = overdue); `None` without a configured
@@ -209,11 +212,36 @@ pub(crate) fn raise_lifetime(db: &Db, target: &Target, now_ms: i64) -> Result<bo
     let Some(message) = remote_health::lifetime_warning(noun(&target.provider), left) else {
         return Ok(false);
     };
-    let expiry_ms = now_ms.saturating_add(left.saturating_mul(1000));
-    // Millisecond-exact expiry drifts with the tick; the minute is stable.
+    // The expiry instant is fixed by creation time and lifetime. Deriving it
+    // from the tick (`now + whole seconds left`) drifts by the sub-second
+    // remainder, which can cross a minute boundary between ticks and raise
+    // the warning twice.
+    let max_ms = i64::try_from(target.max_lifetime_secs)
+        .unwrap_or(i64::MAX)
+        .saturating_mul(1000);
+    let expiry_ms = target.created_ms.map_or_else(
+        || now_ms.saturating_add(left.saturating_mul(1000)),
+        |created| created.saturating_add(max_ms),
+    );
     let source = format!("remote:{}:lifetime:{}", target.key(), expiry_ms / 60_000);
     let kind = NotificationKind::ResourceAlert.as_str();
+    // The previous sampler derived this minute from the tick. Rounding the
+    // remaining lifetime up to whole seconds could put its source in the next
+    // minute when the true expiry was just before a boundary. Check that
+    // legacy source too so an upgrade does not notify twice for this lifetime.
+    let legacy_source = (expiry_ms.rem_euclid(60_000) >= 59_000).then(|| {
+        format!(
+            "remote:{}:lifetime:{}",
+            target.key(),
+            expiry_ms / 60_000 + 1
+        )
+    });
     if db.has_notification(kind, &source)? {
+        return Ok(false);
+    }
+    if let Some(legacy_source) = legacy_source
+        && db.has_notification(kind, &legacy_source)?
+    {
         return Ok(false);
     }
     db.put_notification(kind, &source, &message, &target.worktree)?;
@@ -250,7 +278,13 @@ pub(crate) fn visit(
 ) -> Visit {
     let key = target.key();
     if !probe_allowed(target.state.as_deref()) {
-        schedule.saw_cold(&key);
+        let terminated = target.state.as_deref().is_some_and(|state| {
+            state.trim().eq_ignore_ascii_case("failed")
+                || state.trim().eq_ignore_ascii_case("aborted")
+        });
+        if !terminated {
+            schedule.saw_cold(&key);
+        }
         return Visit::Skipped;
     }
     if !schedule.due(&key, now_ms) {
@@ -332,7 +366,7 @@ pub fn tick(cfg: &Config) {
     if !cfg.env.values().any(|envc| {
         !matches!(
             EnvProviderKind::of(&envc.provider.provider),
-            EnvProviderKind::Custom
+            EnvProviderKind::Custom | EnvProviderKind::ClaudeManaged
         ) && !envc.provider.provider.trim().is_empty()
     }) {
         return;
@@ -416,29 +450,46 @@ fn run_pass(cfg: &Config, attached: bool) {
 /// previous reading, return the specific restart warning to print in place of
 /// the bare "stream ended" message. `None` when nothing more is known (no
 /// previous reading, same boot, probe failed).
+///
+/// Nothing is persisted here: the stream-end hook does not know the owning
+/// worktree, so the background sampler stays the only writer of the stored
+/// sample, the journal and the `resource_alert` notification (THE-3518).
 pub(crate) async fn explain_lost_stream(
     provider: &Provider,
     provider_name: &str,
     env: &str,
     id: &str,
-    now_ms: i64,
 ) -> Option<String> {
     let ran = provider
         .run_exec_within(id, &probe_argv(), None, &[], STREAM_END_DEADLINE)
         .await;
     let sample = sample_from(ran).ok()?;
     let db = Db::open().ok()?;
-    let target = Target {
-        env: env.to_string(),
-        id: id.to_string(),
-        provider: provider_name.to_string(),
-        state: Some("running".to_string()),
-        worktree: String::new(),
-        created_ms: None,
+    classify_lost_stream(&db, provider_name, env, id, &sample)
+}
+
+/// Classify a stream-end probe against the stored previous reading without
+/// storing it, so the sampler's next visit still sees the boot change and
+/// raises the restart for the owning worktree.
+pub(crate) fn classify_lost_stream(
+    db: &Db,
+    provider_name: &str,
+    env: &str,
+    id: &str,
+    cur: &HealthSample,
+) -> Option<String> {
+    let key = remote_health::sandbox_key(env, id);
+    let prev = db.remote_health(&key).ok()??.sample;
+    let facts = ProviderFacts {
+        cold_between_samples: false,
+        age_secs: None,
         max_lifetime_secs: 0,
     };
-    let events = record_sample(&db, &target, &sample, false, now_ms).ok()?;
-    restart_warning(noun(&target.provider), &events)
+    let events: Vec<HealthEvent> = remote_health::classify(prev.as_ref(), cur)
+        .into_iter()
+        .map(|event| remote_health::refine(event, &facts))
+        .collect();
+    restart_warning(noun(provider_name), &events)
 }
 
 /// The warning for the first restart among `events`.
@@ -517,11 +568,46 @@ mod tests {
             (Some("warm"), false),
             (Some("cold"), false),
             (Some("stopped"), false),
+            (Some("stopping"), false),
             (Some("suspended"), false),
             (None, false),
         ] {
             assert_eq!(probe_allowed(state), allowed, "{state:?}");
         }
+    }
+
+    #[test]
+    fn failed_session_is_skipped_without_becoming_an_idle_sleep_clue() {
+        let db = Db::open_memory().unwrap();
+        let fake = Fake::new(vec![probe("boot-a", 1_000), probe("boot-b", 1_000)]);
+        let mut schedule = Schedule::default();
+        let running = target("running");
+        assert!(matches!(
+            visit(&db, &fake, &mut schedule, &running, true, NOW),
+            Visit::Sampled(_)
+        ));
+
+        assert_eq!(
+            visit(&db, &fake, &mut schedule, &target("failed"), true, NOW + 30_000),
+            Visit::Skipped
+        );
+        assert_eq!(*fake.calls.borrow(), 1);
+
+        let Visit::Sampled(events) = visit(
+            &db,
+            &fake,
+            &mut schedule,
+            &running,
+            true,
+            NOW + 300_000,
+        ) else {
+            panic!("expected a sample");
+        };
+        assert_eq!(
+            restart_warning("sandbox", &events).as_deref(),
+            Some("sandbox restarted (cause unknown)")
+        );
+        assert_eq!(*fake.calls.borrow(), 2);
     }
 
     #[test]
@@ -616,7 +702,7 @@ mod tests {
                 "sprite restarted: likely out of memory (3.8 GB of 4.0 GB used before the restart)"
             )
         );
-        let journal = db.remote_events("sx/s1", 10).unwrap();
+        let journal = db.remote_events("sx/s1", NOW + 600_000, 10).unwrap();
         assert_eq!(journal.len(), 1);
         assert_eq!(journal[0].kind, "restart");
         let unread = db.get_unread_notifications().unwrap();
@@ -630,7 +716,10 @@ mod tests {
         };
         assert!(again.is_empty());
         assert_eq!(db.get_unread_notifications().unwrap().len(), 1);
-        assert_eq!(db.remote_events("sx/s1", 10).unwrap().len(), 1);
+        assert_eq!(
+            db.remote_events("sx/s1", NOW + 600_000, 10).unwrap().len(),
+            1
+        );
     }
 
     #[test]
@@ -824,6 +913,107 @@ mod tests {
             Visit::Sampled(vec![])
         );
         assert_eq!(db.get_unread_notifications().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_stream_end_probe_leaves_the_restart_to_the_sampler() {
+        let db = Db::open_memory().unwrap();
+        let fake = Fake::new(vec![
+            probe("boot-a", 3_800_000_000),
+            probe("boot-b", 100_000_000),
+        ]);
+        let mut schedule = Schedule::default();
+        let t = target("running");
+        assert_eq!(
+            visit(&db, &fake, &mut schedule, &t, true, NOW),
+            Visit::Sampled(vec![])
+        );
+        // The exec stream drops after a reboot: the hook explains it...
+        let warning =
+            classify_lost_stream(&db, "sprites", "sx", "s1", &sample("boot-b", 100_000_000));
+        assert!(
+            warning
+                .as_deref()
+                .is_some_and(|w| w.starts_with("sprite restarted")),
+            "{warning:?}"
+        );
+        // ...without storing the sample, journaling or notifying anywhere.
+        let stored = db.remote_health("sx/s1").unwrap().unwrap().sample.unwrap();
+        assert_eq!(stored.boot_id.as_deref(), Some("boot-a"));
+        assert!(
+            db.remote_events("sx/s1", NOW + 600_000, 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(db.get_unread_notifications().unwrap().is_empty());
+        // The sampler's next visit raises the restart for the owning worktree.
+        let Visit::Sampled(events) = visit(&db, &fake, &mut schedule, &t, true, NOW + 300_000)
+        else {
+            panic!("expected a sample");
+        };
+        assert!(matches!(events.as_slice(), [HealthEvent::Restarted { .. }]));
+        let unread = db.get_unread_notifications().unwrap();
+        assert_eq!(unread.len(), 1);
+        assert_eq!(unread[0].worktree_path, "/wt");
+    }
+
+    #[test]
+    fn a_stream_end_probe_without_history_explains_nothing() {
+        let db = Db::open_memory().unwrap();
+        assert_eq!(
+            classify_lost_stream(&db, "sprites", "sx", "s1", &sample("boot-b", 1)),
+            None
+        );
+        assert_eq!(db.remote_health("sx/s1").unwrap(), None);
+    }
+
+    #[test]
+    fn lifetime_warning_is_raised_once_when_ticks_straddle_the_expiry_minute() {
+        let db = Db::open_memory().unwrap();
+        let mut t = target("running");
+        t.max_lifetime_secs = 3600;
+        // Expiry sits 500 ms before a minute boundary: a tick whose
+        // sub-second remainder is under 500 ms used to land in the earlier
+        // minute and one at 500 ms or more in the later one.
+        let boundary = NOW + 600_000;
+        t.created_ms = Some(boundary - 500 - 3_600_000);
+        assert!(raise_lifetime(&db, &t, NOW - 100).unwrap());
+        assert!(!raise_lifetime(&db, &t, NOW + 300_000).unwrap());
+        assert_eq!(db.get_unread_notifications().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn lifetime_warning_recognizes_legacy_source_without_suppressing_recreated_sandbox() {
+        let db = Db::open_memory().unwrap();
+        let mut t = target("running");
+        t.max_lifetime_secs = 3600;
+        let boundary = NOW + 600_000;
+        t.created_ms = Some(boundary - 500 - 3_600_000);
+        let legacy_minute = boundary / 60_000;
+        db.put_notification(
+            NotificationKind::ResourceAlert.as_str(),
+            &format!("remote:{}:lifetime:{legacy_minute}", t.key()),
+            "sprite reaches its maximum lifetime in 10m",
+            &t.worktree,
+        )
+        .unwrap();
+        db.add_remote_event(&t.key(), NOW, "lifetime", "{\"left_secs\":300}")
+            .unwrap();
+
+        assert!(!raise_lifetime(&db, &t, NOW + 300_000).unwrap());
+        assert_eq!(db.get_unread_notifications().unwrap().len(), 1);
+        assert_eq!(
+            db.remote_events(&t.key(), NOW + 300_000, 10).unwrap().len(),
+            1
+        );
+
+        t.created_ms = Some(t.created_ms.unwrap() + 120_000);
+        assert!(raise_lifetime(&db, &t, NOW + 300_000).unwrap());
+        assert_eq!(db.get_unread_notifications().unwrap().len(), 2);
+        assert_eq!(
+            db.remote_events(&t.key(), NOW + 300_000, 10).unwrap().len(),
+            2
+        );
     }
 
     #[test]

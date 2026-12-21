@@ -52,6 +52,17 @@ impl TokenBucket {
         }
     }
 
+    /// Applies a new `(rps, burst)` policy in place. Tokens accrued so far are
+    /// settled at the old rate, then capped at the new burst, so a tightened
+    /// policy takes effect immediately and a loosened one refills at the new
+    /// rate from `now`.
+    fn retune(&mut self, rps: f64, burst: f64, now: Instant) {
+        self.refill(now);
+        self.rps = rps;
+        self.burst = burst;
+        self.tokens = self.tokens.min(burst);
+    }
+
     /// Consumes one token if one is available at `now`, returning `true`. Never
     /// blocks — an empty bucket returns `false` immediately. This is the
     /// load-shedding probe used by the cascade router.
@@ -161,18 +172,14 @@ impl RateLimiter {
     /// Non-blocking admission gate: consumes a token for `identity` if one is
     /// available right now. A `false` result means the identity is at its
     /// sustainable rate, so the caller should cascade to the next backend. The
-    /// bucket is created from `policy` on first use.
+    /// bucket is created from `policy` on first use and retuned whenever a
+    /// later call passes a different policy for the same identity.
     pub fn try_acquire(&self, identity: &str, policy: RatePolicy, now: Instant) -> bool {
         if !policy.is_valid() {
             return false;
         }
         let mut buckets = self.buckets.lock().unwrap();
-        buckets
-            .entry(identity.to_string())
-            .or_insert_with(|| {
-                TokenBucket::new(policy.rps(), policy.burst, now).expect("validated policy")
-            })
-            .try_take(now)
+        Self::bucket_for(&mut buckets, identity, policy, now).try_take(now)
     }
 
     /// How long the caller must wait before a token is available for `identity`.
@@ -183,12 +190,26 @@ impl RateLimiter {
             return Duration::ZERO;
         }
         let mut buckets = self.buckets.lock().unwrap();
-        buckets
+        Self::bucket_for(&mut buckets, identity, policy, now).reserve(now)
+    }
+
+    /// The bucket for `identity`, created from `policy` on first use and
+    /// retuned in place when `policy` differs from the one it was built with.
+    /// `policy` must already be valid.
+    fn bucket_for<'a>(
+        buckets: &'a mut HashMap<String, TokenBucket>,
+        identity: &str,
+        policy: RatePolicy,
+        now: Instant,
+    ) -> &'a mut TokenBucket {
+        let (rps, burst) = (policy.rps(), policy.burst);
+        let bucket = buckets
             .entry(identity.to_string())
-            .or_insert_with(|| {
-                TokenBucket::new(policy.rps(), policy.burst, now).expect("validated policy")
-            })
-            .reserve(now)
+            .or_insert_with(|| TokenBucket::new(rps, burst, now).expect("validated policy"));
+        if bucket.rps != rps || bucket.burst != burst {
+            bucket.retune(rps, burst, now);
+        }
+        bucket
     }
 
     /// Returns one token after a pre-connect failure. Unknown identities are unchanged.
@@ -378,6 +399,35 @@ mod tests {
             assert!(!limiter.try_acquire("invalid", policy, now));
         }
         assert!(limiter.buckets.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn limiter_retunes_bucket_when_policy_changes() {
+        let t0 = Instant::now();
+        let rl = RateLimiter::new();
+        let loose = RatePolicy {
+            rpm: 600.0,
+            burst: 5.0,
+        };
+        let tight = RatePolicy {
+            rpm: 6.0,
+            burst: 1.0,
+        };
+        assert!(rl.try_acquire("id", loose, t0));
+        // Tightened policy for the same identity: burst caps at 1, so only one
+        // more token is available now (the old bucket would still hold 4).
+        assert!(rl.try_acquire("id", tight, t0));
+        assert!(!rl.try_acquire("id", tight, t0));
+        // Refill follows the new 0.1 rps: ~10s for one token, not ~0.1s.
+        let wait = rl.reserve("id", tight, t0);
+        assert!(wait >= Duration::from_secs(9), "wait {wait:?}");
+        assert!(!rl.try_acquire("id", tight, t0 + Duration::from_secs(1)));
+        // Loosening again refills at the new 10 rps from here on: ~0.2 tokens
+        // accrued at the old rate, so the rest takes ~80ms, not ~8s.
+        let t1 = t0 + Duration::from_secs(2);
+        let wait = rl.reserve("id", loose, t1);
+        assert!(wait <= Duration::from_millis(100), "wait {wait:?}");
+        assert!(rl.try_acquire("id", loose, t1 + Duration::from_millis(100)));
     }
 
     #[test]

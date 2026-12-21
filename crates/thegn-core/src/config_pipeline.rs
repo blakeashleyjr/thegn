@@ -128,6 +128,10 @@ pub struct PipelineStage {
     /// Empty = the supervisor may advance into this stage as soon as its parent
     /// row is closed.
     pub requires: Vec<String>,
+    /// Stage-level failover trigger override. Setting this replaces the role
+    /// trigger list, including explicit opt-in to `timeout`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failover_triggers: Option<Vec<crate::config::AgentFailoverTrigger>>,
 }
 
 /// A precondition a stage transition must satisfy before the supervisor may
@@ -213,11 +217,21 @@ impl Default for PipelineStage {
             permissions: Vec::new(),
             validate: Vec::new(),
             requires: Vec::new(),
+            failover_triggers: None,
         }
     }
 }
 
 impl PipelineStage {
+    /// Resolve configured stage triggers over a role's defaults. An explicit
+    /// empty list disables switching for this stage.
+    pub fn effective_failover_triggers(
+        &self,
+        role: &crate::config::AgentFailoverConfig,
+    ) -> Vec<crate::config::AgentFailoverTrigger> {
+        resolve_failover_triggers(&role.triggers, self.failover_triggers.as_deref())
+    }
+
     /// This stage's parsed requirements, dropping anything unrecognised.
     /// Callers that must *report* a bad value run [`Requirement::parse`] over
     /// the raw strings instead: validation names the typo, execution ignores it
@@ -248,6 +262,15 @@ impl PipelineStage {
             .filter(|t| !t.is_empty())
             .collect()
     }
+}
+
+/// Resolve an optional stage or step trigger override over the role policy.
+/// `Some(&[])` deliberately disables every trigger for that stage or step.
+pub fn resolve_failover_triggers(
+    role_triggers: &[crate::config::AgentFailoverTrigger],
+    trigger_override: Option<&[crate::config::AgentFailoverTrigger]>,
+) -> Vec<crate::config::AgentFailoverTrigger> {
+    trigger_override.unwrap_or(role_triggers).to_vec()
 }
 
 /// One worker at a time — the conservative default for a stage that forgets to
@@ -476,6 +499,30 @@ impl PipelineStage {
             .map(str::trim)
             .filter(|n| !n.is_empty())
     }
+
+    /// The stage environment name, falling back to the pipeline environment.
+    pub fn effective_exec_env(&self, pipeline: &Pipeline) -> Option<String> {
+        self.exec_env
+            .as_deref()
+            .or(pipeline.exec_env.as_deref())
+            .map(|name| name.to_string())
+    }
+}
+
+/// Resolve the stage's launch values with the same precedence and diagnostics
+/// used by legacy pipeline launches.
+pub(crate) fn effective_stage_launch(
+    config: &Config,
+    stage: &PipelineStage,
+) -> Result<crate::agent_task::EffectiveAgent, String> {
+    let effective = crate::agent_task::effective_agent_with(
+        config,
+        &stage.agent,
+        stage.stage_name(),
+        &[],
+        false,
+    )?;
+    effective.permission_args().map(|_| effective)
 }
 
 impl Pipeline {
@@ -986,6 +1033,8 @@ mod tests {
     fn named(name: &str) -> NamedCommand {
         NamedCommand {
             backends: Vec::new(),
+            failover: Default::default(),
+            params: Default::default(),
             name: name.to_string(),
             command: format!("{name} --run"),
             hints: Vec::new(),

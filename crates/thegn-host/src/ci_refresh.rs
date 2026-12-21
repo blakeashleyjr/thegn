@@ -2,7 +2,7 @@
 //! active worktree, exponential backoff after fetch
 //! failures, and the per-worktree fetch-health note the panel surfaces
 //! ("CI provider API rate limited", …). The ticker cadence and the
-//! `RefreshKind` plumbing stay in [`crate::hydrate`]; everything here runs off
+//! `RefreshKind` plumbing stay in `crate::hydrate`; everything here runs off
 //! the event loop.
 
 use std::collections::HashMap;
@@ -23,6 +23,10 @@ const MAX_LOG_INGEST_BYTES: usize = 8 * 1024 * 1024;
 /// One focused-worktree request's aggregate wall-clock cap, including run lists.
 pub(crate) const MAX_LOG_INGEST_WALL: Duration = Duration::from_secs(120);
 const MAX_INGEST_MEMO_ENTRIES: usize = 512;
+/// Failed-job logs fetched for one run in one refresh. A run with more failing
+/// jobs stays incomplete in the ingest memo, so a later refresh continues with
+/// the jobs this one did not reach.
+const MAX_FAILED_JOB_LOG_FETCHES_PER_RUN: usize = 16;
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 struct IngestMemoKey {
@@ -517,6 +521,13 @@ pub(crate) fn daemon_ci_runs_limit(limit: usize, max_runs: usize) -> Result<usiz
     }
 }
 
+/// How many runs `ci.runs` asks the provider for: never fewer than the
+/// configured `[ci] max_runs`, because a complete provider list replaces the
+/// shared cache row. A smaller `limit` only truncates the reply.
+pub(crate) fn daemon_ci_provider_limit(requested: usize, max_runs: usize) -> usize {
+    requested.max(max_runs.clamp(1, thegn_core::config_ci::MAX_CI_RUNS))
+}
+
 /// A cached run list the daemon may fall back to: recorded for the same known
 /// branch and the same known provider context as the request, at any age.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -665,8 +676,10 @@ pub(crate) fn ci_detail_warnings(detail: &thegn_svc::ci::CiRunDetail) -> Vec<Str
 }
 
 pub(crate) struct LogFillIdentity {
+    pub resolved: bool,
     pub job_name: String,
     pub head_sha: String,
+    pub attempt: Option<u64>,
     pub warnings: Vec<String>,
 }
 
@@ -677,8 +690,10 @@ pub(crate) fn log_fill_identity(
 ) -> LogFillIdentity {
     match detail {
         Err(error) => LogFillIdentity {
+            resolved: false,
             job_name: String::new(),
             head_sha: String::new(),
+            attempt: None,
             warnings: vec![format!(
                 "CI run {run_id} detail is unavailable ({}); the log is shown without a job name or head and is not cached",
                 thegn_svc::lsp::sanitize_for_terminal(error)
@@ -688,8 +703,10 @@ pub(crate) fn log_fill_identity(
             let mut warnings = ci_detail_warnings(detail);
             if let Some(job) = detail.run.jobs.iter().find(|job| job.id == job_id) {
                 LogFillIdentity {
+                    resolved: true,
                     job_name: job.name.clone(),
                     head_sha: detail.run.sha.clone(),
+                    attempt: detail.run.attempt,
                     warnings,
                 }
             } else {
@@ -705,8 +722,10 @@ pub(crate) fn log_fill_identity(
                 };
                 warnings.push(message);
                 LogFillIdentity {
+                    resolved: false,
                     job_name: String::new(),
                     head_sha: String::new(),
+                    attempt: detail.run.attempt,
                     warnings,
                 }
             }
@@ -721,7 +740,17 @@ fn local_ci_cache_branch(loc: &thegn_core::remote::GitLoc) -> Option<String> {
     if loc.is_remote() {
         return None;
     }
-    let branch = crate::git_handle::get().current_branch(loc).ok()?;
+    let git = crate::git_handle::get();
+    // `current_branch` refuses an unborn HEAD (THE-3582), but CI results are
+    // keyed by the branch a fresh worktree will push, so read its symbolic ref.
+    let branch = match git.current_branch(loc) {
+        Ok(branch) => branch,
+        Err(_) => git
+            .current_branch_ref(loc)
+            .ok()??
+            .strip_prefix("refs/heads/")?
+            .to_string(),
+    };
     (!branch.is_empty() && branch != "HEAD").then_some(branch)
 }
 
@@ -732,9 +761,28 @@ pub(crate) fn repo_branch_ci_cache_key(repo_root: &std::path::Path, branch: &str
     format!("repo-ci:{}:{repo_key}{branch}", repo_key.len())
 }
 
+/// The repo root a worktree's repo/branch CI key is built from: its main
+/// worktree, or the worktree path itself when that cannot be resolved (a
+/// remote or missing checkout).
+pub(crate) fn ci_repo_root(host_path: &std::path::Path) -> std::path::PathBuf {
+    thegn_core::repo::main_worktree(host_path).unwrap_or_else(|| host_path.to_path_buf())
+}
+
 pub(crate) fn get_ci_cache_entry_for_branch(
     db: &thegn_core::db::Db,
     host_path: &std::path::Path,
+    branch: &str,
+) -> Option<(String, String, i64)> {
+    get_ci_cache_entry_for_branch_in(db, host_path, None, branch)
+}
+
+/// [`get_ci_cache_entry_for_branch`] with the worktree's [`ci_repo_root`]
+/// already resolved by the caller (`None` resolves it here), so a per-row loop
+/// does not re-derive the same repo root for every worktree.
+pub(crate) fn get_ci_cache_entry_for_branch_in(
+    db: &thegn_core::db::Db,
+    host_path: &std::path::Path,
+    repo_root: Option<&std::path::Path>,
     branch: &str,
 ) -> Option<(String, String, i64)> {
     use thegn_core::store::CacheStore;
@@ -745,8 +793,7 @@ pub(crate) fn get_ci_cache_entry_for_branch(
             .ok()
             .flatten();
     }
-    let repo_root =
-        thegn_core::repo::main_worktree(host_path).unwrap_or_else(|| host_path.to_path_buf());
+    let repo_root = repo_root.map_or_else(|| ci_repo_root(host_path), std::path::Path::to_path_buf);
     db.get_ci_cache_entry(&repo_branch_ci_cache_key(&repo_root, branch))
         .ok()
         .flatten()
@@ -767,14 +814,26 @@ pub(crate) fn put_ci_cache_write_through(
     json: &str,
     context: Option<&str>,
 ) -> anyhow::Result<()> {
+    put_ci_cache_write_through_in(db, host_path, None, branch, json, context)
+}
+
+/// [`put_ci_cache_write_through`] with the worktree's [`ci_repo_root`] already
+/// resolved by the caller (`None` resolves it here).
+fn put_ci_cache_write_through_in(
+    db: &thegn_core::db::Db,
+    host_path: &std::path::Path,
+    repo_root: Option<&std::path::Path>,
+    branch: &str,
+    json: &str,
+    context: Option<&str>,
+) -> anyhow::Result<()> {
     use thegn_core::store::CacheStore;
 
     let worktree_key = thegn_core::remote::GitLoc::worktree_cache_key(host_path);
     if branch.is_empty() || branch == "HEAD" {
         return put_ci_cache_with_context(db, &worktree_key, branch, json, context);
     }
-    let repo_root =
-        thegn_core::repo::main_worktree(host_path).unwrap_or_else(|| host_path.to_path_buf());
+    let repo_root = repo_root.map_or_else(|| ci_repo_root(host_path), std::path::Path::to_path_buf);
     let repo_branch_key = repo_branch_ci_cache_key(&repo_root, branch);
     put_ci_cache_with_context(db, &repo_branch_key, branch, json, context)?;
     purge_logs_on_context_change(db, &worktree_key, context);
@@ -854,10 +913,17 @@ pub(crate) fn backoff_secs(failures: u32, poll_secs: u64) -> u64 {
     base.saturating_mul(1u64 << (failures - 1).min(6)).min(300)
 }
 
+/// A health entry whose backoff expired this long ago belongs to a key that
+/// has not failed (or been fetched successfully) for hours: an abandoned or
+/// deleted branch. It is dropped so the map does not grow for the process
+/// lifetime.
+const HEALTH_STALE_SECS: i64 = 6 * 60 * 60;
+
 /// Record a failed fetch: bump the failure count, arm the backoff window, and
 /// set the panel note (with a retry hint once the provider is backing off).
 fn record_failure(worktree: &str, message: &str, now: i64, poll_secs: u64) {
     if let Ok(mut map) = health().lock() {
+        prune_stale_health(&mut map, worktree, now);
         let h = map.entry(worktree.to_string()).or_default();
         h.failures = h.failures.saturating_add(1);
         let backoff = backoff_secs(h.failures, poll_secs);
@@ -871,9 +937,16 @@ fn record_failure(worktree: &str, message: &str, now: i64, poll_secs: u64) {
     }
 }
 
+/// Drop entries (other than `keep`) whose backoff expired more than
+/// `HEALTH_STALE_SECS` before `now`.
+fn prune_stale_health(map: &mut HashMap<String, CiHealth>, keep: &str, now: i64) {
+    map.retain(|key, h| key == keep || h.backoff_until.saturating_add(HEALTH_STALE_SECS) > now);
+}
+
 /// Record a successful fetch: clear the note and the backoff.
-fn record_success(worktree: &str) {
+fn record_success(worktree: &str, now: i64) {
     if let Ok(mut map) = health().lock() {
+        prune_stale_health(&mut map, worktree, now);
         map.remove(worktree);
     }
 }
@@ -1055,6 +1128,15 @@ fn refresh_client(
     thegn_svc::ci::provider_and_context_for_deadline(loc, cfg, cancel, budget.deadline)
 }
 
+/// Branch named by `git rev-parse --abbrev-ref HEAD` output, or `None` when
+/// the checkout has no branch: empty output, or `HEAD` for a detached head.
+/// Matches `local_ci_cache_branch` so remote and local worktrees key the
+/// cache, the backoff and the provider branch filter the same way.
+fn refresh_branch_from_abbrev_ref(text: &str) -> Option<String> {
+    let branch = text.trim();
+    (!branch.is_empty() && branch != "HEAD").then(|| branch.to_string())
+}
+
 /// Branch to filter the refresh's run list by. Outer `None` means skip the
 /// refresh (budget spent or cancelled); the remote read is cancellable.
 fn remote_branch_for_refresh(
@@ -1067,8 +1149,7 @@ fn remote_branch_for_refresh(
     }
     let branch = if loc.is_remote() {
         match loc.git_text_cancellable(&["rev-parse", "--abbrev-ref", "HEAD"], cancel) {
-            Ok(branch) if !branch.is_empty() => Some(branch),
-            Ok(_) => None,
+            Ok(branch) => refresh_branch_from_abbrev_ref(&branch),
             Err(error) => {
                 tracing::debug!(%error, "could not read remote worktree branch for CI refresh");
                 None
@@ -1113,8 +1194,7 @@ fn refresh_ci_cache_for(
     // Read the branch before admission so sibling worktrees share only this
     // repo/branch poll. Keep the worktree row warm through write-through for
     // readers that intentionally aggregate or address worktrees individually.
-    let repo_root =
-        thegn_core::repo::main_worktree(host_path).unwrap_or_else(|| host_path.to_path_buf());
+    let repo_root = ci_repo_root(host_path);
     if cancel.load(Ordering::Relaxed) {
         return false;
     }
@@ -1165,7 +1245,7 @@ fn refresh_ci_cache_for(
                 if !crate::hydrate_schedule::generation_is_current(generation.as_ref()) {
                     return false;
                 }
-                record_success(&key);
+                record_success(&key, now);
                 // A CI round trip got through — online evidence for the app-wide holder.
                 if !crate::hydrate_schedule::generation_is_current(generation.as_ref()) {
                     return false;
@@ -1176,9 +1256,10 @@ fn refresh_ci_cache_for(
                     discarded_rows: result.discarded_rows,
                     context: provider_context.clone().unwrap_or_default(),
                 }) && crate::hydrate_schedule::generation_is_current(generation.as_ref())
-                    && let Err(error) = put_ci_cache_write_through(
+                    && let Err(error) = put_ci_cache_write_through_in(
                         &db,
                         host_path,
+                        Some(&repo_root),
                         branch.as_deref().unwrap_or(""),
                         &json,
                         provider_context.as_deref(),
@@ -1339,17 +1420,13 @@ fn ingest_failed_logs_with(args: IngestArgs<'_>) {
         {
             continue;
         }
-        if ingest_memo().lock().ok().is_some_and(|memo| {
-            memo.entries.iter().any(|(memo_key, entry)| {
-                memo_key.worktree == key
-                    && memo_key.run == run.id
-                    && memo_key.sha == run.sha
-                    && memo_key.started_at == run.started_at
-                    && memo_key.finished_at == run.finished_at
-                    && !entry.complete
-                    && now < entry.backoff_until
-            })
-        }) {
+        // A failed or incomplete detail fetch backs this run attempt off; a run
+        // cut short only by the per-run log ceiling is never backed off.
+        if ingest_memo()
+            .lock()
+            .ok()
+            .is_some_and(|memo| memo.blocked(&run_key, now))
+        {
             continue;
         }
         if !call_budget.take() {
@@ -1389,15 +1466,12 @@ fn ingest_failed_logs_with(args: IngestArgs<'_>) {
         }
         // A large matrix must not turn one refresh into an unbounded provider
         // fan-out. Four-at-a-time was the old drill policy; the cache worker
-        // keeps the same finite work shape with a hard per-run ceiling.
-        let failed_jobs: Vec<&thegn_core::ci::CiJob> = detail
-            .run
-            .jobs
-            .iter()
-            .filter(|j| j.state == CiState::Fail)
-            .take(16)
-            .collect();
+        // keeps the same finite work shape with a hard per-run ceiling on log
+        // fetches. Jobs already cached cost no provider call and do not count,
+        // so successive refreshes walk past the first ceiling's worth of jobs.
+        let failed_jobs = detail.run.jobs.iter().filter(|j| j.state == CiState::Fail);
         let mut run_complete = true;
+        let mut log_fetches = 0usize;
         for job in failed_jobs {
             if cancel.load(Ordering::Relaxed) {
                 return;
@@ -1418,7 +1492,10 @@ fn ingest_failed_logs_with(args: IngestArgs<'_>) {
                 run_complete = false;
                 continue;
             }
-            let cached = db.get_ci_log(&key, &run.id, &job.id).ok().flatten();
+            let cached = db
+                .get_ci_log_for_attempt(&key, &run.id, &job.id, detail.run.attempt)
+                .ok()
+                .flatten();
             if cached.as_ref().is_some_and(|old| {
                 thegn_core::ci_log::cached_log_is_evidence_for(
                     old,
@@ -1432,6 +1509,11 @@ fn ingest_failed_logs_with(args: IngestArgs<'_>) {
                 }
                 continue;
             }
+            if log_fetches == MAX_FAILED_JOB_LOG_FETCHES_PER_RUN {
+                // The per-run ceiling cut the list short: keep the run open.
+                run_complete = false;
+                break;
+            }
             if call_budget.bytes_remaining == 0 {
                 tracing::debug!(target: "thegn::ci", budget = MAX_LOG_INGEST_BYTES, "CI log ingestion byte budget exhausted");
                 break 'runs;
@@ -1440,6 +1522,7 @@ fn ingest_failed_logs_with(args: IngestArgs<'_>) {
                 tracing::debug!(target: "thegn::ci", budget = MAX_LOG_INGEST_CALLS, "CI log ingestion provider-call budget exhausted");
                 break 'runs;
             }
+            log_fetches += 1;
             let log = match client.logs(loc, &run.id, &job.id) {
                 Ok(log) => log,
                 Err(_) => {
@@ -1537,6 +1620,7 @@ mod tests {
 
     struct FakeCi {
         log_failures: HashSet<String>,
+        job_log_failures: HashSet<String>,
         detail_failures: HashSet<String>,
         details: HashMap<String, thegn_svc::ci::CiRunDetail>,
         detail_calls: AtomicUsize,
@@ -1548,6 +1632,7 @@ mod tests {
         fn new(log_failures: &[&str]) -> Self {
             Self {
                 log_failures: log_failures.iter().map(|id| (*id).to_string()).collect(),
+                job_log_failures: HashSet::new(),
                 detail_failures: HashSet::new(),
                 details: HashMap::new(),
                 detail_calls: AtomicUsize::new(0),
@@ -1571,6 +1656,11 @@ mod tests {
 
         fn with_log_text(mut self, text: String) -> Self {
             self.log_text = text;
+            self
+        }
+
+        fn with_job_log_failures(mut self, job_ids: impl IntoIterator<Item = String>) -> Self {
+            self.job_log_failures = job_ids.into_iter().collect();
             self
         }
 
@@ -1622,7 +1712,7 @@ mod tests {
                 .lock()
                 .expect("log-call lock")
                 .push((run_id.to_string(), job_id.to_string()));
-            if self.log_failures.contains(run_id) {
+            if self.log_failures.contains(run_id) || self.job_log_failures.contains(job_id) {
                 Err(thegn_core::ci::CiError::Offline)
             } else {
                 Ok(thegn_core::ci::CiLog {
@@ -1768,6 +1858,125 @@ mod tests {
         ingest_test(&temp, &provider, &runs, MAX_LOG_INGEST_CALLS, 10_000);
         ingest_test(&temp, &provider, &runs, MAX_LOG_INGEST_CALLS, 10_000);
         assert_eq!(provider.log_calls.lock().expect("calls").len(), 1);
+    }
+
+    #[test]
+    fn failing_jobs_past_the_per_run_ceiling_are_ingested_by_a_later_refresh() {
+        let temp = private_tempdir();
+        let jobs = MAX_FAILED_JOB_LOG_FETCHES_PER_RUN + 4;
+        let mut provider = FakeCi::new(&[]).with_log_text("boom\n".into());
+        let mut detail = ci_detail("wide", "sha");
+        let template = detail.run.jobs[0].clone();
+        detail.run.jobs = (0..jobs)
+            .map(|n| thegn_core::ci::CiJob {
+                id: format!("job-{n}"),
+                ..template.clone()
+            })
+            .collect();
+        provider.details.insert("wide".into(), detail);
+        let runs = [ci_run("wide", "sha")];
+
+        ingest_test(&temp, &provider, &runs, MAX_LOG_INGEST_CALLS, 16_000);
+        assert_eq!(
+            provider.log_calls.lock().expect("calls").len(),
+            MAX_FAILED_JOB_LOG_FETCHES_PER_RUN
+        );
+        ingest_test(&temp, &provider, &runs, MAX_LOG_INGEST_CALLS, 16_001);
+        let fetched: std::collections::HashSet<String> = provider
+            .log_calls
+            .lock()
+            .expect("calls")
+            .iter()
+            .map(|(_, job)| job.clone())
+            .collect();
+        assert_eq!(fetched.len(), jobs, "every failing job's log is fetched");
+        assert_eq!(provider.log_calls.lock().expect("calls").len(), jobs);
+
+        // Now complete: a further refresh makes no provider calls.
+        let detail_calls = provider.detail_calls.load(Ordering::Relaxed);
+        ingest_test(&temp, &provider, &runs, MAX_LOG_INGEST_CALLS, 16_002);
+        assert_eq!(provider.detail_calls.load(Ordering::Relaxed), detail_calls);
+        assert_eq!(provider.log_calls.lock().expect("calls").len(), jobs);
+    }
+
+    #[test]
+    fn failing_logs_do_not_starve_later_jobs_after_the_per_run_ceiling() {
+        use thegn_core::store::CacheStore;
+
+        let temp = private_tempdir();
+        let jobs = MAX_FAILED_JOB_LOG_FETCHES_PER_RUN + 1;
+        let failures = (0..MAX_FAILED_JOB_LOG_FETCHES_PER_RUN)
+            .map(|n| format!("job-{n}"))
+            .collect::<Vec<_>>();
+        let mut provider = FakeCi::new(&[])
+            .with_job_log_failures(failures)
+            .with_log_text("later job log\n".into());
+        let mut detail = ci_detail("starvation", "sha");
+        let template = detail.run.jobs[0].clone();
+        detail.run.jobs = (0..jobs)
+            .map(|n| thegn_core::ci::CiJob {
+                id: format!("job-{n}"),
+                ..template.clone()
+            })
+            .collect();
+        provider.details.insert("starvation".into(), detail);
+        let runs = [ci_run("starvation", "sha")];
+
+        ingest_test(&temp, &provider, &runs, MAX_LOG_INGEST_CALLS, 17_000);
+        ingest_test(&temp, &provider, &runs, MAX_LOG_INGEST_CALLS, 17_001);
+
+        let calls = provider.log_calls.lock().expect("log-call lock");
+        assert!(calls.iter().any(|(_, job)| job == "job-16"));
+        let db = thegn_core::db::Db::open_at(&temp.path().join("ci.db")).expect("temp DB");
+        assert!(
+            db.get_ci_log(
+                &thegn_core::remote::GitLoc::worktree_cache_key(temp.path()),
+                "starvation",
+                "job-16"
+            )
+            .expect("read later log")
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn health_entries_of_long_idle_keys_are_pruned() {
+        let entry = |backoff_until| CiHealth {
+            note: Some("boom".into()),
+            failures: 1,
+            backoff_until,
+        };
+        let now = 100_000;
+        let mut map = HashMap::from([
+            ("abandoned".to_string(), entry(now - HEALTH_STALE_SECS - 1)),
+            ("recent".to_string(), entry(now - 60)),
+            ("backing-off".to_string(), entry(now + 60)),
+            ("failing-again".to_string(), entry(0)),
+        ]);
+        prune_stale_health(&mut map, "failing-again", now);
+        let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            ["backing-off", "failing-again", "recent"],
+            "only an entry idle for hours is dropped; the failing key is kept"
+        );
+    }
+
+    #[test]
+    fn successful_refresh_prunes_a_stale_failed_health_key() {
+        let suffix = std::process::id();
+        let stale = format!("stale-health-{suffix}");
+        let successful = format!("successful-health-{suffix}");
+        let failed_at = 100_000;
+        record_failure(&stale, "boom", failed_at, 5);
+        assert!(note_for(&stale).is_some());
+
+        // Stale once its backoff (armed at the failure) expired HEALTH_STALE_SECS ago.
+        let backoff_until = failed_at + backoff_secs(1, 5) as i64;
+        record_success(&successful, backoff_until + HEALTH_STALE_SECS + 1);
+
+        assert!(note_for(&stale).is_none());
     }
 
     #[test]
@@ -2018,6 +2227,64 @@ mod tests {
         let live = CallBudget::per_refresh();
         let cancelled = std::sync::atomic::AtomicBool::new(true);
         assert_eq!(remote_branch_for_refresh(&loc, &live, &cancelled), None);
+    }
+
+    /// A remote/provider worktree on a detached HEAD has no branch: `rev-parse
+    /// --abbrev-ref HEAD` prints `HEAD`, which must not become the provider
+    /// branch filter or the repo/branch cache and backoff key (the local path,
+    /// and daemon cache key/write treat it as "no branch").
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test fixture git commands build a detached-HEAD worktree"
+    )]
+    fn remote_refresh_treats_a_detached_head_as_no_branch() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let git = |args: &[&str]| {
+            let status = thegn_core::util::git_cmd(temp.path())
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .status()
+                .expect("git");
+            assert!(status.success(), "git {args:?}");
+        };
+        git(&["init", "-q", "-b", "feature"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "one"]);
+        let path = temp.path().to_string_lossy().into_owned();
+        // Strip inherited repo-targeting variables before the provider shell
+        // runs its plain `git -C` command, as a real provider does.
+        let mut control_prefix = vec!["env".to_string()];
+        for var in thegn_core::util::GIT_ENV_VARS {
+            control_prefix.extend(["-u".to_string(), var.to_string()]);
+        }
+        let loc = thegn_core::remote::GitLoc::provider(control_prefix, path);
+        assert!(loc.is_remote());
+        let budget = CallBudget::per_refresh();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        assert_eq!(
+            remote_branch_for_refresh(&loc, &budget, &cancel),
+            Some(Some("feature".to_string()))
+        );
+
+        git(&["checkout", "-q", "--detach"]);
+        assert_eq!(
+            remote_branch_for_refresh(&loc, &budget, &cancel),
+            Some(None)
+        );
+
+        assert_eq!(refresh_branch_from_abbrev_ref(" HEAD\n"), None);
+        assert_eq!(refresh_branch_from_abbrev_ref(""), None);
+        assert_eq!(
+            refresh_branch_from_abbrev_ref("main\n"),
+            Some("main".to_string())
+        );
     }
 
     #[test]
@@ -2854,24 +3121,27 @@ mod tests {
     #[test]
     fn health_notes_lifecycle() {
         let wt = format!("/tmp/ci-health-test-{}", std::process::id());
+        // Real-clock base: a concurrent real-time failure elsewhere in the
+        // process prunes entries idle for hours, which a tiny epoch would be.
+        let base = thegn_core::util::now();
         assert_eq!(note_for(&wt), None);
-        record_failure(&wt, "CI provider API rate limited", 1000, 30);
+        record_failure(&wt, "CI provider API rate limited", base, 30);
         assert_eq!(
             note_for(&wt).as_deref(),
             Some("CI provider API rate limited")
         );
-        assert!(backoff_active(&wt, 1010));
-        assert!(!backoff_active(&wt, 2000));
+        assert!(backoff_active(&wt, base + 10));
+        assert!(!backoff_active(&wt, base + 1000));
         // A second consecutive failure notes the retry horizon.
-        record_failure(&wt, "CI provider API rate limited", 2000, 30);
+        record_failure(&wt, "CI provider API rate limited", base + 1000, 30);
         assert_eq!(
             note_for(&wt).as_deref(),
             Some("CI provider API rate limited — retrying in 60s")
         );
         // Success clears note + backoff.
-        record_success(&wt);
+        record_success(&wt, base + 1001);
         assert_eq!(note_for(&wt), None);
-        assert!(!backoff_active(&wt, 2001));
+        assert!(!backoff_active(&wt, base + 1001));
     }
 
     fn flight_token(path: &str, generation: Option<u64>, force: bool) -> FlightToken {
@@ -3115,6 +3385,7 @@ mod tests {
     fn log_fill_identity_reports_an_unavailable_detail() {
         let identity = log_fill_identity(&Err("boom".into()), "run", "job");
 
+        assert!(!identity.resolved);
         assert!(identity.job_name.is_empty());
         assert!(identity.head_sha.is_empty());
         assert_eq!(identity.warnings.len(), 1);
@@ -3139,6 +3410,7 @@ mod tests {
 
         let identity = log_fill_identity(&Ok(detail), "run", "2");
 
+        assert!(!identity.resolved);
         assert!(identity.job_name.is_empty());
         assert!(identity.head_sha.is_empty());
         assert_eq!(identity.warnings.len(), 1);
@@ -3186,9 +3458,34 @@ mod tests {
 
         let identity = log_fill_identity(&Ok(detail), "run", "1");
 
+        assert!(identity.resolved);
         assert_eq!(identity.job_name, "build");
         assert_eq!(identity.head_sha, "abc");
         assert!(identity.warnings.is_empty());
+    }
+
+    #[test]
+    fn log_fill_identity_resolves_successful_provider_without_attempt_metadata() {
+        let detail = thegn_svc::ci::CiRunDetail {
+            run: thegn_core::ci::CiRun {
+                sha: "abc".into(),
+                attempt: None,
+                jobs: vec![thegn_core::ci::CiJob {
+                    id: "job".into(),
+                    name: "build".into(),
+                    ..thegn_core::ci::CiJob::default()
+                }],
+                ..thegn_core::ci::CiRun::default()
+            },
+            discarded_jobs: 0,
+            incomplete: None,
+        };
+
+        let identity = log_fill_identity(&Ok(detail), "run", "job");
+
+        assert!(identity.resolved);
+        assert_eq!(identity.attempt, None);
+        assert_eq!(identity.head_sha, "abc");
     }
 
     fn daemon_last_good(ids: &[&str], discarded_rows: usize) -> LastGoodRuns {

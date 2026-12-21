@@ -32,6 +32,28 @@ pub(crate) fn sum_physical(buf: &[u8], names: &[String]) -> (u64, u64) {
 }
 
 #[cfg(target_os = "linux")]
+fn diskstats_index<'a, P>(
+    buf: &'a [u8],
+    mut parse: P,
+) -> std::collections::BTreeMap<&'a [u8], (u64, u64)>
+where
+    P: FnMut(&'a [u8]) -> Option<(&'a [u8], u64, u64)>,
+{
+    let mut index = std::collections::BTreeMap::new();
+    for line in buf.split(|byte| *byte == b'\n') {
+        if let Some((name, sectors_read, sectors_written)) = parse(line) {
+            index.entry(name).or_insert_with(|| {
+                (
+                    sectors_read.saturating_mul(512),
+                    sectors_written.saturating_mul(512),
+                )
+            });
+        }
+    }
+    index
+}
+
+#[cfg(target_os = "linux")]
 pub(crate) use crate::collect::linux::disk_topology::physical_disks;
 
 #[cfg(any(target_os = "linux", test))]
@@ -82,15 +104,17 @@ pub(crate) trait VolumeProbe {
 
 #[cfg(any(target_os = "linux", test))]
 fn probe_mount_groups(
-    groups: Vec<(MountRow, u32)>,
+    groups: Vec<(Vec<MountRow>, u32)>,
     probe: &mut dyn VolumeProbe,
 ) -> Vec<(MountRow, u32, u64, u64)> {
     groups
         .into_iter()
-        .filter_map(|(row, extra)| {
-            probe
-                .statvfs(&row.mount)
-                .map(|(total, avail)| (row, extra, total, avail))
+        .filter_map(|(rows, extra)| {
+            rows.into_iter().find_map(|row| {
+                probe
+                    .statvfs(&row.mount)
+                    .map(|(total, avail)| (row, extra, total, avail))
+            })
         })
         .collect()
 }
@@ -101,7 +125,9 @@ struct LinuxVolumeProbe;
 #[cfg(target_os = "linux")]
 impl VolumeProbe for LinuxVolumeProbe {
     fn statvfs(&mut self, mount: &str) -> Option<(u64, u64)> {
-        crate::disk_space(std::path::Path::new(mount)).map(|(total, avail, _)| (total, avail))
+        // A mount point names its own filesystem: never fall back to an
+        // ancestor's capacity when the mount point itself cannot be stat'ed.
+        crate::statvfs_space(std::path::Path::new(mount)).map(|(total, avail, _)| (total, avail))
     }
     fn block_name(&mut self, source: &str) -> Option<String> {
         let path = std::fs::canonicalize(source).ok()?;
@@ -204,6 +230,7 @@ impl DiskAggregate {
         if slow && Self::read_file(&mut self.mountinfo, &mut self.mount_buf) {
             let text = String::from_utf8_lossy(&self.mount_buf);
             let groups = probe_mount_groups(group_mounts(parse_mountinfo(&text)), &mut self.probe);
+            let diskstats = diskstats_index(&self.disk_buf, parse_diskstats_line);
             let mut disks = Vec::with_capacity(groups.len());
             let mut seen_volume_keys = std::collections::BTreeSet::new();
             let mut seen_device_names = std::collections::BTreeSet::new();
@@ -222,13 +249,9 @@ impl DiskAggregate {
                     self.volume_devices.insert(cache_key, (block.clone(), kind));
                     (block, kind)
                 };
-                let block_io = block.as_ref().and_then(|name| {
-                    self.disk_buf.split(|b| *b == b'\n').find_map(|line| {
-                        parse_diskstats_line(line)
-                            .filter(|(disk, _, _)| *disk == name.as_bytes())
-                            .map(|(_, r, w)| (r.saturating_mul(512), w.saturating_mul(512)))
-                    })
-                });
+                let block_io = block
+                    .as_ref()
+                    .and_then(|name| diskstats.get(name.as_bytes()).copied());
                 let io_rate = block
                     .as_ref()
                     .and_then(|name| {
@@ -312,6 +335,24 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
+    fn diskstats_index_parses_each_row_once_and_keeps_first_valid_row() {
+        let stats: &[u8] = b"8 0 sda 1 0 10 0 1 0 20 0 0 0 0\n\
+                            bad line\n\
+                            8 0 sda 1 0 99 0 1 0 99 0 0 0 0\n\
+                            259 0 nvme0n1 1 0 3 0 1 0 4 0 0 0 0\n";
+        let mut parses = 0;
+        let index = diskstats_index(stats, |line| {
+            parses += 1;
+            parse_diskstats_line(line)
+        });
+        assert_eq!(parses, stats.split(|byte| *byte == b'\n').count());
+        assert_eq!(index.len(), 2);
+        assert_eq!(index.get(&b"sda"[..]), Some(&(10 * 512, 20 * 512)));
+        assert_eq!(index.get(&b"nvme0n1"[..]), Some(&(3 * 512, 4 * 512)));
+    }
+
+    #[test]
     fn mountinfo_unescapes_and_groups_mounts() {
         let rows = parse_mountinfo(
             r"1 0 0:35 / /\040root rw shared:1 - btrfs /dev/mapper/crypt\040ed rw
@@ -363,20 +404,71 @@ mod tests {
         text.push_str("50 0 259:2 / / rw - ext4 /dev/nvme0n1p2 rw\n44 0 259:1 / /boot rw - vfat /dev/nvme0n1p1 rw\n45 0 8:1 / /mnt/data rw - ext4 /dev/sda1 rw\n46 0 0:99 / /proc rw - proc proc rw\n47 0 0:100 / /sys rw - sysfs sysfs rw\n48 0 0:101 / /run/user rw - tmpfs tmpfs rw\n49 0 0:102 / /sys/fs/cgroup rw - cgroup2 cgroup rw\n");
         let groups = group_mounts(parse_mountinfo(&text));
         assert_eq!(groups.len(), 4);
-        assert_eq!(groups[0].0.major_minor, "0:35");
-        assert_eq!(groups[1].0.major_minor, "259:2");
-        assert_eq!(groups[2].0.major_minor, "259:1");
-        assert_eq!(groups[3].0.major_minor, "8:1");
+        assert_eq!(groups[0].0[0].major_minor, "0:35");
+        assert_eq!(groups[1].0[0].major_minor, "259:2");
+        assert_eq!(groups[2].0[0].major_minor, "259:1");
+        assert_eq!(groups[3].0[0].major_minor, "8:1");
         let btrfs = groups
             .iter()
-            .find(|(row, _)| row.major_minor == "0:35")
+            .find(|(rows, _)| rows[0].major_minor == "0:35")
             .unwrap();
-        assert_eq!(btrfs.0.mount, "/");
+        assert_eq!(btrfs.0[0].mount, "/");
         assert_eq!(btrfs.1, 42);
         let mut probe = CountingProbe(0);
         let measured = probe_mount_groups(groups, &mut probe);
         assert_eq!(measured.len(), 4);
         assert_eq!(probe.0, 4);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn unreachable_mount_point_is_not_measured_as_its_parent_filesystem() {
+        let root = tempfile::tempdir().unwrap();
+        let mut probe = LinuxVolumeProbe;
+        assert!(probe.statvfs(&root.path().to_string_lossy()).is_some());
+        // A mountinfo row whose mount point cannot be stat'ed (deleted, or
+        // under a directory this user cannot search) must drop out rather
+        // than report the enclosing filesystem's size under its name.
+        let missing = root.path().join("gone/mnt");
+        assert_eq!(probe.statvfs(&missing.to_string_lossy()), None);
+    }
+
+    #[test]
+    fn mount_group_uses_next_accessible_alias_and_keeps_its_capacity() {
+        struct AliasProbe(Vec<String>);
+        impl VolumeProbe for AliasProbe {
+            fn statvfs(&mut self, mount: &str) -> Option<(u64, u64)> {
+                self.0.push(mount.to_string());
+                (mount == "/mnt/data").then_some((800, 200))
+            }
+            fn block_name(&mut self, _: &str) -> Option<String> {
+                None
+            }
+            fn rotational(&mut self, _: &str) -> Option<bool> {
+                None
+            }
+        }
+
+        let rows = vec![
+            MountRow {
+                major_minor: "8:1".into(),
+                mount: "/p/a".into(),
+                fstype: "ext4".into(),
+                source: "/dev/sda1".into(),
+            },
+            MountRow {
+                major_minor: "8:1".into(),
+                mount: "/mnt/data".into(),
+                fstype: "ext4".into(),
+                source: "/dev/sda1".into(),
+            },
+        ];
+        let mut probe = AliasProbe(Vec::new());
+        let measured = probe_mount_groups(group_mounts(rows), &mut probe);
+        assert_eq!(probe.0, vec!["/p/a".to_string(), "/mnt/data".to_string()]);
+        assert_eq!(measured.len(), 1);
+        assert_eq!(measured[0].0.mount, "/mnt/data");
+        assert_eq!((measured[0].2, measured[0].3), (800, 200));
     }
 
     #[test]

@@ -77,7 +77,7 @@ pub(crate) fn retain_valid_env_durations(
                 && u128::from(value) > u128::from($max)
             {
                 errors.push(format!(
-                    "environment.{}: duration exceeds supported range (got {value}); override ignored",
+                    "environment.{}: duration exceeds supported range; override ignored",
                     $name
                 ));
                 $field = None;
@@ -90,7 +90,7 @@ pub(crate) fn retain_valid_env_durations(
                 && (!value.is_finite() || value < 0.0 || value > $max as f64)
             {
                 errors.push(format!(
-                    "environment.{}: duration exceeds supported range (got {value}); override ignored",
+                    "environment.{}: duration exceeds supported range; override ignored",
                     $name
                 ));
                 $field = None;
@@ -101,6 +101,11 @@ pub(crate) fn retain_valid_env_durations(
         MAX_CADENCE_SECS, MAX_DURATION_DAYS, MAX_DURATION_MILLIS, MAX_DURATION_SECS,
     };
     integer!(overlay.pr_ttl_secs, "pr_ttl_secs", MAX_DURATION_SECS);
+    integer!(
+        overlay.worktree_auto_suspend_secs,
+        "worktree.auto_suspend_secs",
+        MAX_DURATION_SECS
+    );
     integer!(
         overlay.watch_pr_interval_secs,
         "watch_pr_interval_secs",
@@ -144,6 +149,11 @@ pub(crate) fn retain_valid_env_durations(
     integer!(
         overlay.loc_watch_invalidate_secs,
         "loc_watch_invalidate_secs",
+        MAX_DURATION_SECS
+    );
+    integer!(
+        overlay.workers_idle_archive_after_secs,
+        "workers_idle_archive_after_secs",
         MAX_DURATION_SECS
     );
     integer!(
@@ -194,18 +204,26 @@ pub fn introduced(before: &[String], after: Vec<String>) -> Result<(), String> {
     }
 }
 
-pub(crate) fn check_number(
+fn check_number(
     obj: &SchemaObject,
     value: &serde_json::Value,
     path: &str,
     errors: &mut Vec<String>,
 ) {
-    let Some(maximum) = obj.number.as_ref().and_then(|number| number.maximum) else {
-        return;
-    };
+    if let Some(message) = number_error(obj, value) {
+        errors.push(format!("{path}: {message}"));
+    }
+}
+
+/// The duration-bound violation for `value` under `obj`, without a path
+/// prefix, or `None` when the value is in range (or not a bounded number).
+pub(crate) fn number_error(obj: &SchemaObject, value: &serde_json::Value) -> Option<String> {
+    let maximum = obj.number.as_ref().and_then(|number| number.maximum)?;
     if let Some(number) = value.as_f64() {
         if !number.is_finite() || number < 0.0 || number > maximum {
-            errors.push(format!("{path}: duration must be in 0..={maximum} in the field's documented units (got {value})"));
+            return Some(format!(
+                "duration must be in 0..={maximum} in the field's documented units (got {value})"
+            ));
         }
     } else if value.is_null()
         && obj.instance_type.as_ref().is_some_and(|types| match types {
@@ -218,15 +236,16 @@ pub(crate) fn check_number(
     {
         // serde_json represents a parsed floating NaN/Infinity as null. A
         // genuine optional duration includes Null in its schema and is valid.
-        errors.push(format!("{path}: duration must be finite"));
+        return Some("duration must be finite".to_string());
     }
+    None
 }
 
 // These are the two serde field aliases on numeric durations. Keep raw strict
 // admission aligned without deserializing a whole permissive Config (which
 // could fail for an unrelated legacy setting). Diagnostic paths retain input
 // spelling; canonical schema and runtime serialization use underscores.
-fn duration_property_key<'a>(path: &str, key: &'a str) -> &'a str {
+pub(crate) fn duration_property_key<'a>(path: &str, key: &'a str) -> &'a str {
     match (path, key) {
         ("metrics", "interval-secs") => "interval_secs",
         ("metrics", "timeout-ms") => "timeout_ms",
@@ -363,6 +382,7 @@ mod tests {
             let extra = u64::from(invalid);
             let mut overlay = ConfigOverlay {
                 pr_ttl_secs: Some(MAX_DURATION_SECS + extra),
+                worktree_auto_suspend_secs: Some(MAX_DURATION_SECS + extra),
                 watch_pr_interval_secs: Some(MAX_CADENCE_SECS + extra),
                 metrics_interval_secs: Some((MAX_CADENCE_SECS + extra) as f64),
                 metrics_timeout_ms: Some(MAX_DURATION_MILLIS + extra),
@@ -372,6 +392,7 @@ mod tests {
                 disk_generation_min_age_days: Some((MAX_DURATION_DAYS + extra) as u32),
                 loc_scan_interval_secs: Some(MAX_CADENCE_SECS + extra),
                 loc_watch_invalidate_secs: Some(MAX_DURATION_SECS + extra),
+                workers_idle_archive_after_secs: Some(MAX_DURATION_SECS + extra),
                 ..Default::default()
             };
             overlay.preview.fetch_timeout_ms = Some(MAX_DURATION_MILLIS + extra);
@@ -379,7 +400,7 @@ mod tests {
             let mut cfg = Config::default();
             overlay.apply(&mut cfg);
             let full = errors_for_config(&cfg);
-            assert_eq!(direct.len(), if invalid { 11 } else { 0 });
+            assert_eq!(direct.len(), if invalid { 13 } else { 0 });
             assert_eq!(direct.len(), full.len());
         }
         for value in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN, -1.0] {
@@ -452,6 +473,41 @@ mod tests {
             errors_for_str(&body)
                 .iter()
                 .any(|error| error.contains("calendar.accounts[0].refresh_interval_secs"))
+        );
+    }
+
+    /// `[daemon] input_hold_*` take part in strict duration validation
+    /// (THE-3426): the cap is bounded by `input_hold::MAX_CAP_SECS`, the quiet
+    /// window by the generic duration range, and the error names the field.
+    #[test]
+    fn input_hold_durations_are_range_checked() {
+        use crate::input_hold::MAX_CAP_SECS;
+        let cap_ok = format!("[daemon]\ninput_hold_cap_secs={MAX_CAP_SECS}\n");
+        assert!(errors_for_str(&cap_ok).is_empty(), "{cap_ok}");
+        let cap_bad = "[daemon]\ninput_hold_cap_secs=100000\n";
+        let errors = errors_for_str(cap_bad);
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("daemon.input_hold_cap_secs") && e.contains("240")),
+            "{errors:?}"
+        );
+        let quiet_bad = format!(
+            "[daemon]\ninput_hold_quiet_secs={}\n",
+            MAX_DURATION_SECS + 1
+        );
+        assert!(
+            errors_for_str(&quiet_bad)
+                .iter()
+                .any(|e| e.contains("daemon.input_hold_quiet_secs")),
+            "{quiet_bad}"
+        );
+        let mut cfg = Config::default();
+        cfg.daemon.input_hold_cap_secs = MAX_CAP_SECS + 1;
+        assert!(
+            errors_for_config(&cfg)
+                .iter()
+                .any(|e| e.contains("daemon.input_hold_cap_secs")),
         );
     }
 

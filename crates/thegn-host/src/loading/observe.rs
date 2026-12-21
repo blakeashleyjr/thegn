@@ -25,6 +25,7 @@ pub(crate) struct MaterializeObserver {
     /// Built phase steps, in arrival order — WITHOUT the trailing shell step
     /// (appended at render time so it is always last).
     steps: Vec<LoadStep>,
+    resolved: bool,
 }
 
 impl MaterializeObserver {
@@ -33,6 +34,7 @@ impl MaterializeObserver {
     pub(crate) fn new() -> Self {
         Self {
             steps: vec![LoadStep::active("sandbox").with_kind(StepKind::Resolve)],
+            resolved: false,
         }
     }
 
@@ -51,7 +53,10 @@ impl MaterializeObserver {
         if steps.is_empty() {
             return Self::new();
         }
-        Self { steps }
+        Self {
+            steps,
+            resolved: false,
+        }
     }
 
     /// Fold one event; returns the step list to publish.
@@ -59,11 +64,21 @@ impl MaterializeObserver {
         match ev {
             SandboxPhase::Resolve => {
                 // A later resolve means the caller is trying the next backend.
-                // A failed create was one candidate attempt, not the final
-                // provisioning result; remove it so the splash doesn't claim
-                // the fallback backend successfully created that container.
-                self.steps
-                    .retain(|s| !(s.kind == StepKind::Create && s.state == StepState::Failed));
+                // A failed (or never-closed) image/build/create/vpn row was
+                // one candidate attempt, not the final provisioning result:
+                // remove it so the splash neither shows a stale failure under
+                // a fallback that succeeds, nor (for a dangling active row)
+                // lets `upsert` below close it as Done — claiming the
+                // abandoned candidate succeeded.
+                if self.resolved {
+                    self.steps.retain(|s| {
+                        !matches!(
+                            s.kind,
+                            StepKind::Image | StepKind::Build | StepKind::Create | StepKind::Vpn
+                        )
+                    });
+                }
+                self.resolved = true;
                 self.upsert(StepKind::Resolve, "sandbox".to_string());
             }
             SandboxPhase::ResolveProbe { backend } => {
@@ -241,7 +256,10 @@ mod tests {
     #[test]
     fn resolve_probe_without_a_leading_resolve_opens_the_step() {
         // Defensive: a producer that emits a probe first still gets a sandbox row.
-        let mut o = MaterializeObserver { steps: Vec::new() };
+        let mut o = MaterializeObserver {
+            steps: Vec::new(),
+            resolved: false,
+        };
         let out = o.on_event(SandboxPhase::ResolveProbe {
             backend: "docker".into(),
         });
@@ -436,5 +454,96 @@ mod tests {
                 .all(|step| step.state == StepState::Done)
         );
         assert!(steps.iter().all(|step| step.label != "container (podman)"));
+    }
+
+    #[test]
+    fn failed_image_pull_row_is_removed_when_fallback_resolves() {
+        // `sandbox_prefetch` fails the candidate on a pull failure / wedged
+        // probe "so the backend chain falls through": the fallback's success
+        // must not leave the abandoned candidate's failed image row on screen.
+        let mut observer = MaterializeObserver::new();
+        let events = [
+            SandboxPhase::Resolve,
+            SandboxPhase::ResolveProbe {
+                backend: "podman-rootless".into(),
+            },
+            SandboxPhase::PhaseDone,
+            SandboxPhase::ImageProbe {
+                image: "debian:stable".into(),
+            },
+            SandboxPhase::ImagePull {
+                image: "debian:stable".into(),
+            },
+            SandboxPhase::PhaseFailed {
+                err: "podman pull debian:stable failed or timed out".into(),
+            },
+            SandboxPhase::Resolve,
+            SandboxPhase::ResolveProbe {
+                backend: "bwrap".into(),
+            },
+            SandboxPhase::PhaseDone,
+        ];
+        let mut steps = Vec::new();
+        for event in events {
+            steps = observer.on_event(event);
+        }
+        assert!(
+            steps.iter().all(|s| s.state != StepState::Failed),
+            "no stale failure after a successful fallback: {:?}",
+            labels(&steps)
+        );
+        assert_eq!(labels(&steps), vec!["sandbox", "shell"]);
+    }
+
+    #[test]
+    fn dangling_candidate_row_is_not_closed_as_done_on_fallback() {
+        // A create that bails without a PhaseFailed leaves its row active; a
+        // re-resolve must drop it, not mark the abandoned container Done.
+        let mut observer = MaterializeObserver::new();
+        // The first resolve keeps seeded rows; only a re-resolve is a fallback.
+        observer.on_event(SandboxPhase::Resolve);
+        observer.on_event(SandboxPhase::ContainerCreate { backend: "podman" });
+        let steps = observer.on_event(SandboxPhase::Resolve);
+        assert!(
+            steps.iter().all(|s| s.kind != StepKind::Create),
+            "abandoned create row must not survive as done: {:?}",
+            labels(&steps)
+        );
+        assert_eq!(steps[0].state, StepState::Active, "resolve reopened");
+    }
+
+    #[test]
+    fn generic_seed_container_is_removed_when_candidate_falls_back() {
+        let seed = crate::loading::catalog::generic_seed();
+        let mut observer = MaterializeObserver::from_steps(&seed);
+        let first = observer.on_event(SandboxPhase::Resolve);
+        assert!(
+            first
+                .iter()
+                .any(|s| s.label == "container" && s.state == StepState::Pending)
+        );
+
+        for event in [
+            SandboxPhase::ResolveProbe {
+                backend: "podman".into(),
+            },
+            SandboxPhase::ImageProbe {
+                image: "debian:stable".into(),
+            },
+            SandboxPhase::ImagePull {
+                image: "debian:stable".into(),
+            },
+            SandboxPhase::PhaseFailed {
+                err: "pull failed".into(),
+            },
+        ] {
+            observer.on_event(event);
+        }
+        let fallback = observer.on_event(SandboxPhase::Resolve);
+        assert!(fallback.iter().all(|s| s.kind != StepKind::Create));
+        let done = observer.on_event(SandboxPhase::ResolveProbe {
+            backend: "bwrap".into(),
+        });
+        assert!(done.iter().all(|s| s.kind != StepKind::Create));
     }
 }

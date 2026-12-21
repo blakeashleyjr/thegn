@@ -6,6 +6,44 @@ TBD - created by archiving change cache-demanded-devcontainer-probes. Update Pur
 
 ## Requirements
 
+### Requirement: OCI devcontainer builds require placement transport before provisioning
+
+When a devcontainer requests an OCI image build, thegn SHALL refuse a placement
+without control transport before inspecting, removing, or creating containers.
+The standalone image-build operation SHALL enforce the same transport
+requirement before spawning a runtime command.
+
+#### Scenario: Build requested for a transport-less placement
+
+- **WHEN** an OCI build is requested for an agent-only placement or a provider
+  placement without control transport
+- **THEN** provisioning is refused before any runner call or container change
+
+#### Scenario: Build requested for a placement with control transport
+
+- **WHEN** an OCI build is requested for a placement with control transport
+- **THEN** provisioning proceeds and the image build runs through that control
+  transport
+
+### Requirement: Devcontainer CLI discovery is bounded and stable
+
+CLI discovery and the demand-only diagnostic cache SHALL use the same PATH
+candidate ordering. Relative PATH entries SHALL be anchored to the discovery
+working directory, Windows candidates SHALL follow PATHEXT, and oversized
+candidate lists SHALL be rejected before filesystem probing.
+
+#### Scenario: Relative PATH discovery is independent of pane cwd
+
+- **WHEN** PATH contains `./bin` and the devcontainer CLI is discovered from a
+  working directory different from the pane's worktree
+- **THEN** discovery and the cache select the executable under the discovery
+  working directory, regardless of the pane cwd
+
+#### Scenario: Oversized Windows candidate lists are refused
+
+- **WHEN** PATHEXT contains more candidates than the fixed search bound
+- **THEN** discovery refuses the input without probing or truncating it
+
 ### Requirement: Diagnostic CLI probes follow eligible demand
 
 Model hydration SHALL avoid discovering or executing the devcontainer CLI when its existing selected-config status classifier determines that no selected config is eligible for that provider. Trust and source precedence SHALL remain authoritative.
@@ -39,6 +77,22 @@ Version probes SHALL have a fixed two-second deadline and a 16 KiB bound per out
 - **WHEN** a selected executable is replaced with a FIFO before identity opening
 - **THEN** the diagnostic refuses the nonregular identity without waiting for a FIFO writer.
 
+### Requirement: Provider digest and startup paths are representable
+
+The provider SHALL read digest inputs through a read-capable regular-file opener
+and refuse nonregular inputs promptly. It SHALL refuse executable, workspace,
+and snapshot paths that cannot be represented as UTF-8 before starting `up`.
+
+#### Scenario: Digest input becomes a special file
+
+- **WHEN** a config or referenced digest input is nonregular, including a FIFO
+- **THEN** the provider refuses it promptly without blocking for a writer.
+
+#### Scenario: CLI paths cannot be represented as UTF-8
+
+- **WHEN** the executable, workspace, or provider snapshot path is not valid UTF-8
+- **THEN** preparation refuses startup before the `up` child can start.
+
 ### Requirement: Startup capture preserves bounded operation custody
 
 Devcontainer startup SHALL reserve one controller-owned operation before constructing its provider, preserve stdout-null and exit-status semantics, concurrently capture stderr with a 2 MiB ceiling, and bound caller waiting by one checked ten-minute deadline. Unfinished workers, pipes and their immutable config context SHALL retain admission independently of Git and capability-probe work.
@@ -67,6 +121,16 @@ The actual launch decision SHALL distinguish positively not-started outcomes fro
 - **WHEN** a successful result is not committed to the session registry
 - **THEN** the same fixed entry retains the snapshot and uncertain operation instead of treating result delivery as accepted completion.
 
+#### Scenario: Retry overlaps disposal after a pre-spawn refusal
+
+- **WHEN** a previous startup reports `NOT_STARTED` while its owner is still disposing resources and another retry arrives
+- **THEN** the retry preserves the `NotStarted` disposition, waits only within the bounded disposal interval without holding the reservation mutex, and revalidates the prior slot before admitting a new operation.
+
+#### Scenario: Startup failure diagnostics contain terminal formatting
+
+- **WHEN** bounded stderr contains blank or formatting-only lines, Unicode control characters, or terminal control strings
+- **THEN** startup selects the last useful sanitized diagnostic line and keeps interim processing proportional to newly read bytes while publishing the completed summary under a short diagnostic lock.
+
 #### Scenario: Registry insertion unwinds before acknowledgement
 
 - **WHEN** a new session displaces an old session and publication unwinds immediately after insertion
@@ -80,7 +144,9 @@ thegn SHALL give `.devcontainer/devcontainer.json` precedence over
 file exists. It SHALL parse the selected file as JSONC, including line and
 block comments and trailing commas, without executing code, starting a
 container, or performing network I/O. Lifecycle command, forwarded-port, and
-mount polymorphic forms SHALL be normalized for later phases. A read or parse
+mount polymorphic forms SHALL be normalized for later phases. For shorthand
+mounts, bare `readonly`/`ro` and values `true`/`1` SHALL mean read-only, while
+explicit values `false`/`0` SHALL mean writable. A read or parse
 failure MUST apply no partial overlay and MUST be surfaced without preventing
 the worktree from opening.
 
@@ -139,7 +205,11 @@ thegn SHALL create separate canonical trust requests for `image`, `build`,
 `compose`, `mounts`, `ports`, `lifecycle`, and `features`. A category without a
 matching persisted approval MUST remain pending and MUST NOT apply, while
 other independently approved categories may apply and the worktree may open.
-Changing the canonical request SHALL require a new approval. Literal
+Changing the canonical request SHALL require a new approval. The `features`
+request SHALL include each feature's options and `overrideFeatureInstallOrder`,
+not only the feature ids. The `lifecycle` request SHALL keep each command's
+form, so an argv array and a shell string never share an approval, and its
+summary SHALL show argv elements shell-quoted. Literal
 `containerEnv` and `remoteEnv` entries SHALL apply without a category approval,
 but invalid environment-variable names MUST be dropped.
 
@@ -155,15 +225,34 @@ but invalid environment-variable names MUST be dropped.
 - **THEN** the new canonical `devcontainer.image` request is pending and the
   changed image is not used until approved
 
+#### Scenario: Changing feature options re-prompts
+
+- **WHEN** an approved feature's options or `overrideFeatureInstallOrder`
+  change
+- **THEN** `devcontainer.features` is pending and no feature install runs
+  until approved
+
+#### Scenario: Argv and shell lifecycle forms are distinct
+
+- **WHEN** a lifecycle command changes between `["sh","-c","a b"]`,
+  `["sh","-c","a","b"]` and the shell string `sh -c a b`
+- **THEN** each form is a distinct `devcontainer.lifecycle` request
+
 ### Requirement: Host environment substitution is allowlisted and non-secret
 
 thegn SHALL support workspace folder and basename substitutions,
 `${containerEnv:NAME}`, stable `${devcontainerId}`, and
-`${localEnv:NAME}`. Unknown substitution expressions SHALL remain verbatim.
-`${localEnv:NAME}` MUST read the host value only when `NAME` appears in the
-effective `sandbox.env_passthrough`; otherwise the result SHALL be empty and
-the variable name, but never its value, SHALL be reported. The native path
-SHALL use the path-preserving worktree mount for its workspace substitutions.
+`${localEnv:NAME}`, each with an optional `:default` suffix. The default is
+everything after the first colon following the variable name. Unknown
+substitution expressions SHALL remain verbatim. `${localEnv:NAME}` MUST read
+the host value only when `NAME` appears in the effective
+`sandbox.env_passthrough`; otherwise the result SHALL use the default (or empty
+when absent) and the bare variable name, but never its value, SHALL be
+reported as blocked. Unset container variables also use the default; a
+set-but-empty value remains empty. In the native path, explicitly declared
+`containerEnv` values are available to `${containerEnv:NAME}` lookups; image-
+provided container values are unavailable. The native path SHALL use the
+path-preserving worktree mount for its workspace substitutions.
 
 #### Scenario: A blocked local variable cannot cross into the container
 
@@ -187,7 +276,10 @@ ports, environment, lifecycle, and features onto the existing sandbox and host
 provisioning seams. Trusted user configuration MUST retain precedence for
 image, backend, profile, and network; mounts, ports, and environment are
 additive. A non-OCI backend MUST NOT claim to honor an image/build/compose
-source, and its backend honorability MUST be visible.
+source, and its backend honorability MUST be visible. Docker build-argument keys
+that are empty or contain `=` MUST be skipped with a warning. The image-build
+progress phase MUST close with a failure event when the runtime command cannot
+spawn or exits unsuccessfully.
 
 #### Scenario: A trusted user image wins
 
@@ -201,6 +293,18 @@ source, and its backend honorability MUST be visible.
   backend
 - **THEN** doctor reports degraded backend honorability rather than reporting
   the container source as honored
+
+#### Scenario: Invalid build-argument keys are warned and skipped
+
+- **WHEN** an approved build declares an empty argument key or one containing
+  `=`
+- **THEN** the invalid arguments are omitted from `--build-arg` and each key is
+  reported in a devcontainer warning
+
+#### Scenario: Build spawn failure closes progress
+
+- **WHEN** the image build phase opens but the runtime command cannot spawn
+- **THEN** the progress stream emits a failure event before returning the error
 
 ### Requirement: Lifecycle frequency uses existing one-time and per-pane hooks
 
@@ -228,7 +332,13 @@ map scalar feature options to the install environment, fetch in-container with
 deterministic fallback order. Fetched `installsAfter`/`dependsOn` metadata,
 dependency topological sorting, cycle handling, and generated-Dockerfile
 feature layering SHALL remain reserved and MUST NOT be represented as
-implemented behavior.
+implemented behavior. A scalar string feature value SHALL map to the feature's
+`version` option. Provision step IDs MUST be unique across the whole plan,
+including collisions between positional suffixes and another feature's short
+name; step labels SHALL retain the short name. A feature without a declared
+`version` option may ignore the runner's exported `VERSION` value. A feature step SHALL fail when fetching or extraction
+fails, or the fetched artifact lacks `install.sh`; remaining best-effort
+provisioning steps SHALL continue.
 
 #### Scenario: Explicit feature override order takes priority
 
@@ -242,6 +352,13 @@ implemented behavior.
 - **THEN** thegn makes no dependency-order guarantee beyond explicit override
   order and its deterministic fallback
 
+#### Scenario: Failed feature installation does not stop provisioning
+
+- **WHEN** a native feature fetch or extraction fails, or its artifact has no
+  `install.sh`
+- **THEN** that feature step is reported failed and later provisioning steps
+  still run
+
 ### Requirement: Unsafe, reserved, editor-only, and unknown fields have distinct outcomes
 
 thegn MUST refuse `privileged`, `capAdd`, `securityOpt`, `runArgs`, and `init`
@@ -250,14 +367,19 @@ report recognized reserved repo fields, including `hostRequirements`, port
 attributes, `waitFor`, `userEnvProbe`, `shutdownAction`, remote-UID settings,
 `secrets`, `workspaceMount`, `overrideCommand`, compose override, and user
 settings beyond feature-user seeding. It SHALL ignore editor-only
-`customizations` without warning and SHALL report any other unknown top-level
+`customizations` and the descriptive metadata keys `name` and `$schema`
+without warning, and those keys MUST NOT by themselves make a config
+ineligible for the CLI provider. It SHALL report any other unknown top-level
 key as unknown and reserved. This inventory SHALL describe the fields known to
 this thegn version and MUST NOT promise automatic parity with the complete or
 future containers.dev reference.
 
 Image-label `devcontainer.metadata` inspection and merging SHALL remain
 reserved. Because selection and doctor do not inspect images, thegn MUST NOT
-claim to detect that label.
+claim to detect that label. The CLI provider MUST remain ineligible whenever
+image or feature metadata may affect its effective inputs and that merged
+configuration has not been checked. A refused native overlay request MUST
+also keep the raw config on the native path.
 
 #### Scenario: Privileged cannot be approved
 
@@ -276,16 +398,36 @@ claim to detect that label.
 - **WHEN** a selected file contains `customizations.vscode`
 - **THEN** it is ignored without a warning
 
+#### Scenario: Name and schema metadata stay silent
+
+- **WHEN** a selected file contains only `name`, `$schema`, and `image`
+- **THEN** no field is reported as unknown, reserved, or refused
+
+#### Scenario: A name does not hide unchecked image metadata
+
+- **WHEN** a named image config has no checked effective CLI configuration
+- **THEN** status does not report the CLI provider as ready and launch retains
+  the native OCI path
+
+#### Scenario: A refused mount stays on the native path
+
+- **WHEN** a named config requests a bind mount of a protected engine socket
+- **THEN** the native overlay reports the refusal and the raw config is not
+  passed to the CLI provider
+
 ### Requirement: Auto mode uses a safe CLI provider with native OCI fallback
 
 `[sandbox] devcontainer` SHALL accept `auto` and `off`, defaulting to `auto`.
 `off` MUST short-circuit before parsing or trust lookup. In `auto`, a local,
 unprojected config MAY be CLI-ready only when its container source and all
-requests are approved, it contains no refused/reserved/unknown field, and the
-bounded provider version probe succeeds. Raw repo JSON MUST NOT reach the CLI
-when those safety conditions fail. If the CLI is unavailable, degraded,
-ineligible, or fails to start, thegn SHALL retain the native OCI fallback for
-the supported approved subset.
+requests are approved, it contains no refused/reserved/unknown field, refused
+mount, or unchecked image/feature metadata, and the bounded provider version
+probe succeeds. Because the current status and startup paths do not inspect
+the CLI's merged configuration, configs with image or feature metadata remain
+on the native path. Raw repo JSON MUST NOT reach the CLI when these safety
+conditions fail. If the CLI is unavailable, degraded, ineligible, or fails to
+start, thegn SHALL retain the native OCI fallback for the supported approved
+subset.
 
 #### Scenario: Off bypasses the repo file
 
@@ -337,3 +479,13 @@ OCI fallback for the supported subset.
 - **WHEN** a selected devcontainer has an unapproved category
 - **THEN** doctor reports the pending request and chrome shows a `pending`
   devcontainer token derived from current approvals
+
+## Findings
+
+### Snapshot replacement can hand unapproved bytes to the CLI
+
+**Severity:** high. During an established session, replacing the regular file at the snapshot path while leaving the approved original config unchanged passes containment checks; the digest still covers the original, while the CLI can read the replacement. Bind the provider read to the verified snapshot file identity and add a regular-file replacement regression.
+
+### In-tree symlink references violate the reference policy
+
+**Severity:** medium. An in-tree symlink used as a Dockerfile reference passes the resolver and Unix digest opener, although the requirement above refuses symlink components; the Compose resolver also accepts in-tree symlinks. Reconcile both resolvers with the shared path policy and add Dockerfile and Compose reference regressions.

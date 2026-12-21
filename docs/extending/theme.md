@@ -6,7 +6,8 @@ The theme builder stores validated, versioned TOML files under
 `$XDG_CONFIG_HOME/thegn/themes`. The closed `UserTheme` model contains only
 editable surface, text, border, accent, focus, and eight hue roles; derived
 tokens are always rebuilt by `extend_palette`. Do not add derived fields to a
-user file when the palette grows.
+user file when the palette grows. Current files persist a versioned theme ID
+separately from the display name; legacy version 1 files remain readable.
 
 Gogh YAML and JSON imports are intentionally local and bounded. The core
 importer accepts `name`, optional `variant`, `background`, `foreground`,
@@ -22,13 +23,15 @@ thegn theme set paper
 ```
 
 A selected user theme is persisted through the existing `[theme].preset` key
-and `[theme.colors]` / `[theme.hues]` overrides. There is no separate user-theme
-config key and no export or network-import command.
+and `[theme.colors]` / `[theme.hues]` overrides. The preset value stores a
+local theme ID; unambiguous legacy display names still resolve. There is no
+separate user-theme config key and no export or network-import command.
 
 `thegn theme rename OLD NEW` renames a local user theme, and its file moves
-with it: the new file is written before the old one is removed. It refuses a
-built-in preset, the currently selected theme (`[theme].preset`), a name
-another theme already uses, or a name that maps to the same file.
+with it while preserving its ID: the new file is written before the old one is
+removed. It refuses a built-in preset, the currently selected theme
+(`[theme].preset`), a name another theme already uses, or a name that maps to
+the same file.
 
 1. Add the name to `PRESETS` and a `match` arm in `preset()` in
    `crates/thegn-core/src/theme.rs`, returning a `Palette` of `"R;G;B"`
