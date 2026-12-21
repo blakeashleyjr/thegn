@@ -56,6 +56,8 @@ fn safe_linear_update_reason(messages: impl IntoIterator<Item = String>) -> Stri
     format!("Linear update failed: {reason}")
 }
 
+pub(crate) const VERIFY_QUERY: &str = "query VerifyCredentials { viewer { id } }";
+
 pub struct LinearBackend {
     http: Option<TrackerHttpClient>,
     http_error: Option<&'static str>,
@@ -211,6 +213,19 @@ impl LinearBackend {
 #[derive(Deserialize)]
 struct IssueNodes {
     issues: IssueConnection,
+}
+
+#[derive(Deserialize)]
+struct ViewerData {
+    // Decoded only to prove the credential resolves a viewer.
+    #[allow(dead_code)]
+    viewer: LinearViewer,
+}
+
+#[derive(Deserialize)]
+struct LinearViewer {
+    #[allow(dead_code)]
+    id: String,
 }
 
 #[derive(Deserialize)]
@@ -1316,6 +1331,16 @@ impl IssueBackend for LinearBackend {
             patch_priority: true,
             ..Default::default()
         }
+    }
+
+    fn verify_credentials<'a>(&'a self) -> BoxFuture<'a, Result<(), IssueError>> {
+        Box::pin(async move {
+            let http = self.http()?;
+            let mut op = http.operation();
+            op.prepare().await?;
+            let _: ViewerData = Self::gql(&mut op, VERIFY_QUERY, serde_json::json!({})).await?;
+            Ok(())
+        })
     }
 
     fn list_issues<'a>(

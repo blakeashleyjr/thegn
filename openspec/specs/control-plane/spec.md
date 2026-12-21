@@ -357,6 +357,32 @@ remain discoverable through the catalog or generated schemas.
 
 `thegn serve` SHALL advertise a pairing URL that desktop, web, or mobile thin clients use to pair and attach over the control API, where each pairing issues a scoped token stored hashed in the `pairings` table, and the pairing/approval prompt MUST render as a chrome overlay (resolving to a `Full` frame) without adding any polling timeout to the event loop.
 
+`thegn doctor` SHALL include host-neutral headless posture findings for
+Sprites environments with omitted `model_credentials`, live approved
+admin-scoped remote pairings, and a configured non-loopback `[serve].bind`.
+The pairing check SHALL ignore codes, pending, revoked, and expired rows.
+Its human-readable and JSON reports SHALL include affected environment names,
+pairing labels, and bind addresses. Missing or uninspectable credential files
+and unavailable pairing data SHALL remain unknown and make the overall posture
+incomplete unless a known finding already determines the result. An absent
+state database SHALL report an empty pairing set.
+
+#### Scenario: Headless Sprites credentials are implicit
+
+- **WHEN** doctor inspects a Sprites provider env whose `model_credentials` was
+  omitted
+- **THEN** the posture report names that env
+
+#### Scenario: Remote admin pairing remains live
+
+- **WHEN** doctor inspects an approved, unrevoked, unexpired admin-scoped token
+- **THEN** the posture report flags its label without exposing its token hash
+
+#### Scenario: TCP listener is exposed beyond loopback
+
+- **WHEN** the configured TCP bind address is not loopback
+- **THEN** the posture report shows the bind address as a finding
+
 #### Scenario: Ordinary pairing code redeems and attaches
 
 - **WHEN** a thin client redeems a valid, unexpired pairing URL
@@ -427,6 +453,12 @@ and Events terminate with `PERMISSION_DENIED`.
 
 When the last client detaches, the daemon SHALL open a lease (recorded in `session_leases`) that keeps the PTY and emulator state warm instead of tearing it down; a client reconnecting within the lease MUST resume the same session state. The default lease policy SHALL be never-reap (`lease_grace_secs = 0` means an infinite lease), so a detached session lives until explicitly killed or the machine restarts; a non-zero `lease_grace_secs` restores the grace-period behavior where expiry reaps the PTY. All lease bookkeeping happens off-loop and MUST NOT add a polling timeout to the event loop.
 
+A daemon started in server mode SHALL remain available without attached clients,
+must not idle-exit, and SHALL NOT run relay lease expiry. Its persisted lease
+rows SHALL be untimed even when `lease_grace_secs` is non-zero. Provider
+reapers and measurement scans SHALL continue on the daemon process without
+requiring UI hydration; in-process mode retains compositor-owned scheduling.
+
 #### Scenario: Reconnect resumes warm
 
 - **WHEN** a remote client disconnects and reconnects while its session lease is open
@@ -437,20 +469,30 @@ When the last client detaches, the daemon SHALL open a lease (recorded in `sessi
 - **WHEN** all clients detach from a session under the default configuration
 - **THEN** the session stays warm indefinitely and is listed by `thegn session list` until explicitly killed or reattached
 
-#### Scenario: Configured lease expiry reaps the session
+#### Scenario: Configured local lease expiry reaps the session
 
-- **WHEN** `lease_grace_secs` is set to a non-zero value and no client reconnects before it elapses
+- **WHEN** a local pane daemon has non-zero `lease_grace_secs` and no client reconnects before it elapses
 - **THEN** the daemon reaps the PTY and releases the lease
 
-#### Scenario: Reconnect within the grace period resumes warm
+#### Scenario: Server mode ignores configured relay grace
 
-- **WHEN** `lease_grace_secs` is non-zero and a remote client reconnects before its session lease expires
+- **WHEN** `lease_grace_secs` is non-zero and a server session detaches
+- **THEN** its persisted lease has no expiry and the server keeps the session warm
+
+#### Scenario: Local reconnect within the grace period resumes warm
+
+- **WHEN** a local pane daemon has non-zero `lease_grace_secs` and a client reconnects before the session lease expires
 - **THEN** it resumes the same warm emulator state without restarting the process
 
-#### Scenario: Lease expiry reaps the session
+#### Scenario: Local lease expiry reaps the session
 
-- **WHEN** `lease_grace_secs` is non-zero and no client reconnects before the lease expires
+- **WHEN** a local pane daemon has non-zero `lease_grace_secs` and no client reconnects before the lease expires
 - **THEN** the daemon reaps the PTY and releases the lease
+
+#### Scenario: Empty server remains available and schedules headless maintenance
+
+- **WHEN** a server has no attached clients and no panes
+- **THEN** it remains available and continues provider reaping, measurement, and due-reminder evaluation
 
 ### Requirement: Paired read-mostly clients can monitor and lightly control an instance
 
@@ -594,6 +636,33 @@ all merge queue rows unchanged.
 - **THEN** initialize and `tools/list` succeed, and `worktrees_list` returns
   the daemon inventory or the read-only DB cache with its source label
 - **AND** a write-scoped tool is refused
+
+#### Scenario: Read-only state cannot safely join a residual WAL
+
+- **WHEN** a read-scope MCP state lookup encounters a non-empty WAL without
+  its shared-memory index in a read-only sandbox
+- **THEN** MCP returns a valid JSON-RPC error that identifies the sandbox
+  restriction without exposing the database path
+- **AND** the message directs the caller to retry through the allowed host or
+  daemon path
+
+#### Scenario: A sandbox cannot reach the notification endpoint
+
+- **WHEN** a notification write cannot reach the daemon control endpoint from
+  a sandbox
+- **THEN** MCP returns a valid JSON-RPC unavailable error that identifies the
+  sandbox restriction and directs the caller to retry through the allowed
+  host path or start the daemon
+- **AND** the error does not expose the private endpoint address
+- **AND** authorization and storage failures retain their own error messages
+
+#### Scenario: CLI notification transport fails in a sandbox
+
+- **WHEN** `thegn notify push` cannot reach its daemon notification endpoint
+  from a sandbox
+- **THEN** the CLI identifies the sandbox restriction and directs the caller
+  to retry through the allowed host path or start the daemon
+- **AND** authorization and storage failures retain their own diagnostics
 
 ### Requirement: The catalog is callable generically
 
@@ -1506,9 +1575,19 @@ A policy refusal SHALL return HTTP 403 with the policy refusal text and emit
 an audit record with outcome `device_policy` before any handler action. A
 missing scope SHALL retain the existing `no_scope` outcome. Device policy
 checks the routed verb and the decoded request shape; PTY input length SHALL
-include the appended Enter byte. The separately mounted gRPC adapter SHALL
-reject device credentials before scope or implicit Admin is granted. Session
-and worktree target restrictions are specified by M-POL-6.
+include the appended Enter byte. The gRPC adapter SHALL refuse every call that
+presents a device credential with `UNAUTHENTICATED` and the text
+`invalid or revoked token`, exactly as for an unknown bearer so gRPC does not
+reveal which bearers are valid device tokens, emitting one audit record with
+outcome `device_policy` before scope is checked, implicit Admin is granted, or
+any handler action runs. Ordinary and Lead tokens are unaffected. Session and
+worktree target restrictions are specified by M-POL-6. `actions.invoke`, which
+authorizes outside the shared gate, SHALL apply the same device policy check
+and refusal, both directly and in the durable idempotency middleware before a
+key is claimed. A device credential SHALL NOT mint a WebSocket ticket (a
+ticket carries no peer to bind). Device `git.*` verbs SHALL be limited to the
+worktrees in the device policy, and the cross-worktree `views.*` and `events`
+feeds SHALL be refused to device credentials.
 
 #### Scenario: Device policy permits an in-scope HTTP verb
 
@@ -1560,7 +1639,8 @@ and worktree target restrictions are specified by M-POL-6.
 
 - **WHEN** a device bearer is presented with a matching local peer or to gRPC
 - **THEN** the bearer is evaluated as a credential, never as implicit Admin,
-  and gRPC rejects it before granting scope
+  and gRPC refuses it with `UNAUTHENTICATED` and a `device_policy` audit
+  record before granting scope
 
 #### Scenario: Tokenless same-UID local access remains available
 
@@ -1743,6 +1823,42 @@ transport and existing SSH/dumbpipe host behavior.
 - **WHEN** the invited peer cannot reach an explicit IP socket address
 - **THEN** connection fails with a direct-connect error; the client does not
   query an address lookup service or fall back to a relay
+
+### Requirement: Direct Iroh control connections multiplex bounded streams
+
+The direct Iroh control listener SHALL accept multiple bidirectional streams
+on each authenticated connection and expose each stream as an independent
+Axum IO with the connection's authenticated peer identity. It SHALL limit each
+endpoint to 32 concurrent connections and each connection to 64 concurrent
+bidi streams. The endpoint SHALL advertise the per-connection bidi limit to
+QUIC peers, and the listener SHALL enforce the same limit before handing a
+stream to Axum. Streams beyond the limit SHALL be refused without delaying the
+acceptance of other streams or consuming capacity on another connection.
+Closing an Axum IO SHALL close only its QUIC stream and SHALL NOT close sibling
+streams on the same connection.
+The listener SHALL close a connection after 30 seconds with no active bidi
+streams, measuring the idle interval from the transition to zero active
+streams without extending it for refused streams, while retaining the existing
+five-second deadline for its first stream.
+
+#### Scenario: Concurrent requests share one connection
+
+- **WHEN** a client opens multiple HTTP or WebSocket streams on one direct Iroh
+  connection, including while another stream is stalled
+- **THEN** the listener accepts each stream independently and preserves the
+  same authenticated peer identity on each Axum IO
+
+#### Scenario: One connection exhausts its bidi stream capacity
+
+- **WHEN** 64 bidi streams are active and a peer opens another bidi stream
+- **THEN** QUIC refuses additional stream admission on that connection while
+  streams on another connection remain admissible
+
+#### Scenario: An unused control connection is closed
+
+- **WHEN** an authenticated connection has no active bidi streams for 30
+  seconds, or opens no first stream within five seconds
+- **THEN** the listener closes the connection and releases its connection slot
 
 ### Requirement: Unsafe or incomplete topology is diagnosable
 

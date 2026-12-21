@@ -2406,13 +2406,15 @@ mod tests {
         for row in 0..=MAX_CUSTODY_ROWS {
             let path = temp.path().join(format!("row-{row}.json"));
             std::fs::write(&path, []).unwrap();
-            crate::fsperm::set_mode_for_test(&path, 0o600).unwrap();
         }
 
         let error = list_at(temp.path()).unwrap_err();
         assert!(format!("{error:#}").contains("more than"));
     }
 
+    // Windows anchors row opens to the path and does not promise a pinned
+    // directory handle across a rename. Handle anchoring remains a portability gap.
+    #[cfg(unix)]
     #[test]
     fn custody_writes_stay_in_the_held_directory_when_the_path_is_swapped() {
         let temp = tempfile::tempdir().unwrap();

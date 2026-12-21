@@ -19,8 +19,9 @@
 //! (`candidate_homes`) and each is gathered separately; reading only the one
 //! home the env var currently points at would show one account out of eight.
 //!
-//! Source per provider: **Codex** asks its local `codex app-server` for the
-//! documented rate-limit snapshot; **Claude** reads the documented status-line
+//! Source per provider: **Codex** first reads the latest local rollout's
+//! `token_count` rate-limit snapshot, then can ask its local `codex app-server`
+//! when live consent is enabled; **Claude** reads the documented status-line
 //! JSON snapshot; **Antigravity** uses its opt-in local-token quota request.
 
 use std::collections::HashMap;
@@ -142,8 +143,17 @@ fn gather_enabled_at(
     let now = thegn_core::util::now();
     for row in &mut rows {
         if row.state == thegn_core::usage::UsageState::Ok {
-            row.fetched_at = Some(now);
-            row.stale = false;
+            if row.fetched_at.is_none() {
+                row.fetched_at = Some(now);
+            }
+            if row.provider != "codex" || row.observed_at.is_none() {
+                row.stale = false;
+            } else if row
+                .observed_at
+                .is_some_and(|at| now.saturating_sub(at) > cfg.poll_interval_secs as i64 * 2)
+            {
+                row.stale = true;
+            }
         }
     }
     let rows = usage::dedupe_by_identity(rows);
@@ -606,10 +616,9 @@ fn safe_retry_after(headers: &reqwest::header::HeaderMap) -> Option<String> {
         .map(|seconds| seconds.to_string())
 }
 
-// --- Codex: documented local app-server -----------------------------------
+// --- Codex: local rollout plus consent-gated app-server --------------------
 
 /// The most-recently-modified `rollout-*.jsonl` under `root` (recursively).
-#[cfg(test)]
 fn newest_rollout(root: &Path) -> Option<PathBuf> {
     let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
     let mut stack = vec![root.to_path_buf()];
@@ -657,6 +666,34 @@ fn codex_usage_with(
             .with_home(&home.dir)
             .with_reason(reason, note)
     };
+    if home.dir.is_dir()
+        && let Some(path) = newest_rollout(&home.dir.join("sessions"))
+    {
+        match std::fs::read(path) {
+            Ok(bytes) => {
+                if let Some(mut account) = thegn_core::usage::parse_codex_rollup(&bytes, now) {
+                    account.account_label = label;
+                    account.fetched_at = account.observed_at;
+                    return account.with_home(&home.dir);
+                }
+                if !cfg.allow_network {
+                    return unavailable(
+                        thegn_core::usage::UsageReason::Other("no local rate-limit data".into()),
+                        "no local rate-limit data",
+                    );
+                }
+            }
+            Err(error) => {
+                tracing::debug!(target: "thegn::usage", home = %home.dir.display(), %error, "could not read Codex usage rollout");
+                if !cfg.allow_network {
+                    return unavailable(
+                        thegn_core::usage::UsageReason::Other("rollout unreadable".into()),
+                        "local usage unreadable",
+                    );
+                }
+            }
+        }
+    }
     if !cfg.allow_network {
         return unavailable(thegn_core::usage::UsageReason::ConsentOff, "live fetch off");
     }
@@ -1528,6 +1565,44 @@ mod tests {
             panic!("network-off Codex gather must not start app-server")
         });
         assert_eq!(offline.reason, thegn_core::usage::UsageReason::ConsentOff);
+    }
+
+    #[test]
+    fn codex_local_rollout_is_visible_without_consent_and_partial_data_is_unknown() {
+        let root = tempfile::tempdir().unwrap();
+        let sessions = root.path().join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let rollout = sessions.join("rollout-1.jsonl");
+        std::fs::write(
+            &rollout,
+            br#"{"timestamp":1700000000,"payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":123,"output_tokens":10}},"rate_limits":{"primary":{"used_percent":64.5,"window_minutes":300,"resets_at":1700003600}}}}"#,
+        )
+        .unwrap();
+        let home = UsageHome {
+            provider: "codex".into(),
+            dir: root.path().to_path_buf(),
+            origin: HomeOrigin::Configured,
+            label: Some("Codex fixture".into()),
+        };
+        let offline = hermetic(&["codex"]);
+        let row = codex_usage_with(&offline, &home, 1_700_000_100, |_| {
+            panic!("local rollout data must not start app-server")
+        });
+        assert_eq!(row.state, thegn_core::usage::UsageState::Ok);
+        assert_eq!(row.windows[0].used_percent, 64.5);
+        assert_eq!(row.tokens.as_ref().map(|tokens| tokens.total), Some(133));
+        assert_eq!(row.fetched_at, Some(1_700_000_000));
+
+        std::fs::write(
+            &rollout,
+            br#"{"timestamp":1700000000,"payload":{"type":"token_count","rate_limits":{"primary":{"resets_at":1700003600}}}}"#,
+        )
+        .unwrap();
+        let partial = codex_usage_with(&offline, &home, 1_700_000_100, |_| {
+            panic!("partial local data must not start app-server")
+        });
+        assert_eq!(partial.state, thegn_core::usage::UsageState::Unavailable);
+        assert_eq!(partial.note.as_deref(), Some("no local rate-limit data"));
     }
 
     #[test]

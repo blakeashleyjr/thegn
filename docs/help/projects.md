@@ -95,8 +95,8 @@ worktree add`) in a member repo simply belongs to the same feature.
 
 ## Not yet
 
-The sidebar does not yet group member projects under a program header, and the
-merge queue stays strictly per-repo (there is no atomic cross-repo land — two
-repos share no transaction, and thegn will never pretend otherwise). An
-ordered cross-repo drain (a per-program `land_order`, walked stop-on-failure)
-is a designed follow-up, not shipped here.
+Program header navigation, program-scoped Across aggregation, and
+`thegn merge add --program <p> --feature <branch>` are not available yet.
+Merge queues remain independent per repository. A future batched enqueue
+will not provide atomic cross-repository landing; ordered cross-repository
+draining (`land_order`, walked stop-on-failure) remains a separate follow-up.

@@ -150,6 +150,8 @@ impl std::fmt::Display for RecurError {
     }
 }
 
+impl std::error::Error for RecurError {}
+
 /// Serialize an [`RRule`] as its iCalendar string rather than as a struct.
 ///
 /// The plugin wire format and the cache both carry `"FREQ=WEEKLY;BYDAY=MO"` —

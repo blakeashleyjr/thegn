@@ -720,6 +720,7 @@ mod tests {
         for (width, cols) in [(PanelWidth::Half, 75), (PanelWidth::Full, 150)] {
             ui.width = width;
             let rendered = text(&content(&SectionCtx {
+                pipeline_lane: None,
                 model: &model,
                 ui: &ui,
                 cols,
@@ -776,6 +777,7 @@ mod tests {
         ]
         .into();
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 80,
@@ -808,6 +810,7 @@ mod tests {
         .into();
         let rows = disk_rows(
             &SectionCtx {
+                pipeline_lane: None,
                 model: &model,
                 ui: &ui,
                 cols: 80,
@@ -826,6 +829,7 @@ mod tests {
     fn telemetry_scroll_drops_the_first_three_rows() {
         let (model, ui) = fixture(0);
         let all = content(&SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 80,
@@ -833,6 +837,7 @@ mod tests {
         });
         let scrolled_ui = PanelUi { scroll: 3, ..ui };
         let scrolled = content(&SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &scrolled_ui,
             cols: 80,
@@ -854,6 +859,7 @@ mod tests {
             .expect("Telemetry is scrollable");
         assert!(extent.owns_nav);
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 80,
@@ -881,6 +887,7 @@ mod tests {
         });
         model.stats.disks = disks.into();
         let rendered = text(&content(&SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 80,
@@ -935,6 +942,7 @@ mod tests {
         let (model, mut ui) = fixture(0);
         ui.docs.loop_perf.push(&snap);
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 80,
@@ -1084,6 +1092,7 @@ mod tests {
             ..Default::default()
         };
         let rows = content(&SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 80,

@@ -1,19 +1,17 @@
 //! Monitor preferences: the per-tab toggles, and their round trip through the
-//! `ui_state` key/value table.
+//! client-preferences document ([`crate::client_prefs`], `monitor` group).
 //!
 //! Keys are namespaced `<tab-slug>.<field>` under the `monitor` scope, and every
 //! slug comes from a `key()` method rather than a display label — so renaming a
 //! tab, a window, or a scale in the UI can never orphan what a user saved.
 //! Unknown or malformed values fall back to the default instead of erroring: a
-//! preference file is a convenience, not a contract.
+//! preference file is a convenience, not a contract. Keys this build does not
+//! write are kept in the document, so another client's toggles survive.
 
 use std::collections::BTreeMap;
 
 use super::{GraphStyle, MonitorTab, ProcSort, TabPrefs};
 use crate::telemetry::{ScaleMode, Window, WindowLadder};
-
-/// The `ui_state` scope these live under.
-pub(crate) const SCOPE: &str = "monitor";
 
 /// Every tab's toggles plus the cross-tab ones.
 #[derive(Debug, Clone, PartialEq)]
@@ -246,30 +244,24 @@ fn config_base(cfg: &thegn_core::config::MonitorConfig, ladder: &WindowLadder) -
 }
 
 /// Read the saved preferences, layered over the config defaults.
-pub(crate) fn load(
-    db: &thegn_core::db::Db,
-    cfg: &thegn_core::config::MonitorConfig,
-) -> MonitorPrefs {
-    use thegn_core::store::WorkspaceStore;
+pub(crate) fn load(cfg: &thegn_core::config::MonitorConfig) -> MonitorPrefs {
     let mut prefs = MonitorPrefs::from_config(cfg);
-    for (k, v) in db.ui_state_in_scope(SCOPE).unwrap_or_default() {
-        prefs.apply(&k, &v);
-    }
+    crate::client_prefs::read(|saved| {
+        for (k, v) in saved.monitor.entries() {
+            prefs.apply(k, v);
+        }
+    });
     prefs
 }
 
-/// Write the preferences back, off the event loop.
+/// Write the preferences back. The change lands in the in-memory document at
+/// once and is written off the event loop by the preferences writer.
 ///
-/// Best-effort: `ui_state` is a convenience cache, and a failed write must never
+/// Best-effort: a preference is a convenience, and a failed write must never
 /// interrupt the user's keystroke.
 pub(crate) fn persist(prefs: &MonitorPrefs) {
     let entries = prefs.entries();
-    crate::db_task::persist(move |db| {
-        use thegn_core::store::WorkspaceStore;
-        for (k, v) in &entries {
-            let _ = db.set_ui_state(SCOPE, k, v); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
-        }
-    });
+    crate::client_prefs::update(|saved| saved.monitor.merge(entries));
 }
 
 #[cfg(test)]
@@ -572,5 +564,46 @@ mod tests {
             prefs.apply(key, value);
         }
         assert_eq!(prefs, before);
+    }
+
+    #[test]
+    fn persist_then_load_restores_the_toggles_over_config_defaults() {
+        crate::client_prefs::reset_for_test();
+        let cfg = thegn_core::config::MonitorConfig::default();
+        let mut p = MonitorPrefs::from_config(&cfg);
+        p.tab_mut(MonitorTab::Cpu).style = GraphStyle::Line;
+        p.proc_desc = false;
+        p.last_tab = MonitorTab::Disk;
+        persist(&p);
+        assert_eq!(load(&cfg), p);
+        crate::client_prefs::reset_for_test();
+    }
+
+    #[test]
+    fn load_with_nothing_saved_is_the_config_defaults() {
+        crate::client_prefs::reset_for_test();
+        let cfg = thegn_core::config::MonitorConfig::default();
+        assert_eq!(load(&cfg), MonitorPrefs::from_config(&cfg));
+    }
+
+    #[test]
+    fn a_stored_toggle_from_another_version_is_ignored_on_load_and_kept_on_save() {
+        crate::client_prefs::reset_for_test();
+        crate::client_prefs::update(|saved| {
+            saved.monitor.set("cpu.hologram", "on");
+            saved.monitor.set("proc_sort", "by-vibes");
+        });
+        let cfg = thegn_core::config::MonitorConfig::default();
+        let p = load(&cfg);
+        assert_eq!(p, MonitorPrefs::from_config(&cfg), "junk changes nothing");
+        persist(&p);
+        let kept = crate::client_prefs::read(|saved| {
+            saved
+                .monitor
+                .entries()
+                .any(|(k, v)| k == "cpu.hologram" && v == "on")
+        });
+        assert!(kept, "another client's toggle survives our save");
+        crate::client_prefs::reset_for_test();
     }
 }

@@ -1410,6 +1410,23 @@ fn secrets_report(cfg: &Config) {
     for note in secret_hard_link_notes(&thegn_core::util::xdg_state_home().join("thegn")) {
         outln!("  note: {note}");
     }
+    if !crate::secret::keyring_available() {
+        match crate::secret::unsealed_file_entries() {
+            Ok(entries) if !entries.is_empty() => {
+                let hint = if cfg.secrets.key_source.is_some() {
+                    "run `thegn secret seal` to encrypt them"
+                } else {
+                    "configure [secrets].key_source, then run `thegn secret seal`"
+                };
+                outln!(
+                    "  finding: {} managed file secret(s) are unsealed and no OS keyring is available; {hint}",
+                    entries.len()
+                );
+            }
+            Err(error) => outln!("  note: could not inspect managed secret sealing state: {error}"),
+            _ => {}
+        }
+    }
 }
 
 /// The host-key policy table: the four connection classes → policy →
@@ -3256,12 +3273,9 @@ fn stale_worktree_rows(db: &Db) -> Result<Vec<thegn_core::models::WorktreeRow>> 
 }
 
 fn local_git_worktrees(root: &std::path::Path) -> Result<Vec<String>> {
-    let listing = thegn_core::util::git_out_strict(root, &["worktree", "list", "--porcelain"])
-        .map_err(|error| anyhow::anyhow!("git worktree list failed: {error}"))?;
-    Ok(listing
-        .lines()
-        .filter_map(|line| line.strip_prefix("worktree ").map(str::to_owned))
-        .collect())
+    thegn_core::util::worktree_entries(root)
+        .map(|entries| entries.into_iter().map(|entry| entry.path).collect())
+        .ok_or_else(|| anyhow::anyhow!("git worktree list --porcelain -z failed or was malformed"))
 }
 
 fn lexical_cleanup_path(path: &str) -> std::path::PathBuf {
@@ -3379,11 +3393,58 @@ mod worktree_cleanup_tests {
         assert_eq!(stale.len(), 1);
         assert_eq!(stale[0].worktree, missing.to_string_lossy().into_owned());
     }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test fixture runs bounded git commands outside the event loop"
+    )]
+    #[test]
+    fn cleanup_keeps_a_registered_newline_path_from_the_nul_listing() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let run = |args: &[&str]| {
+            thegn_core::util::git_cmd(&repo)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .args(args)
+                .status()
+                .unwrap()
+        };
+        assert!(run(&["init", "-q", "-b", "main"]).success());
+        assert!(run(&["config", "user.name", "Semantic Test"]).success());
+        assert!(run(&["config", "user.email", "semantic@example.invalid"]).success());
+        assert!(run(&["commit", "-q", "--allow-empty", "-m", "seed"]).success());
+
+        let linked = dir.path().join("registered\nworktree");
+        let linked_arg = linked.to_string_lossy().into_owned();
+        assert!(run(&["worktree", "add", "-q", "-b", "feature", &linked_arg]).success());
+        std::fs::remove_dir_all(&linked).unwrap();
+
+        let repo_path = repo.to_string_lossy().into_owned();
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        db.put_workspace(&repo_path, "repo", "repo").unwrap();
+        db.put_worktree(
+            "repo/feature",
+            &repo_path,
+            &linked_arg,
+            "feature",
+            None,
+            None,
+        )
+        .unwrap();
+
+        let stale = stale_worktree_rows(&db).unwrap();
+
+        assert!(
+            stale.is_empty(),
+            "the exact newline-bearing path is registered"
+        );
+    }
 }
 
 /// The state DB as the read-only diagnostic path in `thegn doctor` may see it: opened read-only, and only when
 /// its schema is this build's. Doctor never creates, migrates or prunes it.
-enum DoctorDb {
+pub(super) enum DoctorDb {
     Ready(Db),
     Absent,
     OtherSchema { on_disk: i64, build: i64 },
@@ -3391,7 +3452,7 @@ enum DoctorDb {
 }
 
 impl DoctorDb {
-    fn ready(self) -> Option<Db> {
+    pub(super) fn ready(self) -> Option<Db> {
         match self {
             Self::Ready(db) => Some(db),
             Self::Absent | Self::OtherSchema { .. } | Self::Unavailable(_) => None,
@@ -3413,7 +3474,7 @@ impl DoctorDb {
     }
 }
 
-fn doctor_db() -> DoctorDb {
+pub(super) fn doctor_db() -> DoctorDb {
     match Db::open_read_only_current() {
         Ok(None) => DoctorDb::Absent,
         Err(error) => DoctorDb::Unavailable(format!("{error:#}")),
@@ -4092,6 +4153,7 @@ fn doctor_json_with_health_and_overrides_and_legacy_and_persistence(
         "model_proxy": model_proxy_json(cfg),
         "local_control": local_control_security_json_with_legacy_state(cfg, legacy_state_override),
         "remote_control": remote_control_transport_json(cfg),
+        "headless_posture": super::doctor_posture::json(cfg),
         "lifecycle_hooks": lifecycle_hooks_json(cfg),
         "worktree_identity": worktree_identity_json(),
         "calendar_diagnostics": calendar_diagnostics_json(cfg),
@@ -4783,6 +4845,9 @@ pub fn run(
 
     outln!("");
     secrets_report(cfg);
+
+    outln!("");
+    super::doctor_posture::report(cfg);
 
     outln!("");
     hostkey_report();
@@ -5714,6 +5779,65 @@ fn ssh_env_report(cfg: &Config, persistence: &serde_json::Value) {
             outln!("{line}");
         }
     }
+    outln!("");
+    ssh_job_runner_report(cfg);
+}
+
+/// Probe each SSH environment with the bounded check used by the job runner.
+fn ssh_job_runner_report(cfg: &Config) {
+    let lines =
+        ssh_job_runner_lines_with(
+            cfg,
+            |spec| match thegn_svc::ssh_job::SshSelectedRunner::new(spec.clone()) {
+                Ok(runner) => runner
+                    .with_builder_config(
+                        cfg.env
+                            .get(&spec.env)
+                            .map(|env| env.builder.clone().unwrap_or_default())
+                            .unwrap_or_default(),
+                    )
+                    .check()
+                    .line(&spec.env, &spec.target.host, spec.max_heavy),
+                Err(error) => format!("ssh runner {}: invalid: {error}", spec.env),
+            },
+        );
+    if lines.is_empty() {
+        return;
+    }
+    outln!("SSH job runners");
+    for line in lines {
+        outln!("  {line}");
+    }
+}
+
+fn ssh_job_runner_lines_with(
+    cfg: &Config,
+    mut check: impl FnMut(&thegn_svc::ssh_job::SshRunnerSpec) -> String,
+) -> Vec<String> {
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let root = thegn_core::repo::main_worktree(&cwd).unwrap_or(cwd);
+    let project = crate::selected_runner::project_key(&root)
+        .unwrap_or_else(|| thegn_core::repo::repo_name_from_path(&root));
+    let mut envs = ssh_env_placements(cfg);
+    envs.sort_by(|left, right| left.0.cmp(&right.0));
+    envs.into_iter()
+        .map(|(name, _ssh, _)| {
+            let target =
+                crate::selected_runner::effective_ssh_target(cfg, &name, &cfg.env[&name], &project);
+            let target = match target {
+                Ok(target) => target,
+                Err(error) => return format!("ssh runner {name}: invalid: {error}"),
+            };
+            let spec = thegn_svc::ssh_job::SshRunnerSpec {
+                env: name,
+                project: project.clone(),
+                target,
+                max_heavy: 1,
+                root: root.clone(),
+            };
+            check(&spec)
+        })
+        .collect()
 }
 
 fn runtime_probe_from_word(word: &str) -> RuntimeProbe {
@@ -9753,6 +9877,40 @@ mod tests {
         );
         assert_eq!(lines.len(), 2, "{lines:?}");
         assert!(lines[1].contains("reachable   NO"), "{lines:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ssh_job_doctor_probes_each_inline_runner_and_reports_unreachable_builder() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake_ssh = dir.path().join("ssh");
+        std::fs::write(&fake_ssh, "#!/bin/sh\nexit 255\n").unwrap();
+        let mut permissions = std::fs::metadata(&fake_ssh).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&fake_ssh, permissions).unwrap();
+
+        let mut cfg = Config::default();
+        for (name, host) in [("builder-a", "build-host-1"), ("builder-b", "example-host")] {
+            let mut env = thegn_core::config::EnvConfig {
+                placement: thegn_core::config::PlacementMode::Ssh,
+                ..Default::default()
+            };
+            env.ssh.host = host.into();
+            cfg.env.insert(name.into(), env);
+        }
+
+        let lines = ssh_job_runner_lines_with(&cfg, |spec| {
+            thegn_svc::ssh_job::SshSelectedRunner::new(spec.clone())
+                .unwrap()
+                .with_programs(fake_ssh.display().to_string(), "git")
+                .check()
+                .line(&spec.env, &spec.target.host, spec.max_heavy)
+        });
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].contains("ssh runner builder-a (build-host-1): unreachable"));
+        assert!(lines[1].contains("ssh runner builder-b (example-host): unreachable"));
     }
 
     #[test]

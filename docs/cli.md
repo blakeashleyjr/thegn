@@ -30,10 +30,11 @@ Noun-verb namespaces mirror the domain model (repo → workspace → worktree):
 | Workspace     | `wt list\|new\|rm\|folder\|reopen\|prune\|diff\|disk\|clean` · `repo list\|recent\|trust\|provenance\|forget` · `program` — Manage programs (multi-repo groups — grouping only, no policy; alias: `project`; `list\|create\|rename\|rm\|assign`) · `open <repo>` · `info` · `map` · `land` · `integrate` · `merge` · `stop --project <slug>\|--worktree <path> --dry-run` · `release prepare --bump <alpha\|beta\|rc\|patch>` · `search <pattern> [--regex\|--structural] [--replace <tpl> [--apply]]` — workspace find & replace (read/write scoped)                                                                                                      | stable  |
 | Privacy       | `scrub [--check\|--apply] [--paths PATH ...] [--include-dirty] [--json]` — check or rewrite private strings in worktree text files                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | stable  |
 | Forge         | `pr` · `issue` · `dispatch` · `supervise` · `kaneo` · `ci` · `autopilot status [--repo PATH] [--json]` — Read-only issue-to-PR supervisor audit                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | stable  |
-| Environments  | `env list\|show\|status\|set\|clear\|up\|down\|forward\|provision\|deprovision\|snapshot\|snapshots\|restore\|image-bake\|create\|rm\|test\|pull\|reap\|adopt\|sync-retry\|pool-fill` · `zone` · `host` · `builder status\|list\|admit` inspect SSH builder headroom and job queue, or ask for an admission decision · `placement` · `fleet` — provider sandbox inventory (`list\|cost\|inspect\|remotes`) and durable agent lane queue (`lanes add\|list\|show\|status`) · `job` · `sandbox` · `debug` · `browser setup` — install the pinned native agent-browser CLI · `mcp` · `plugin`                                                                 | stable  |
-| Session       | `session move\|list\|search\|open\|fork\|close\|send\|snapshot\|attach\|wait\|split\|record\|leases` · `notify` · `automations` — Inspect trusted automation rules, dry-run an event fixture, or manage stored rules (`list\|test\|add\|rm\|runs\|pause\|resume`) · `lead` — The Lead kill switch (`pause [--keep-sessions]\|resume\|status [--json]\|login [--mcp <server>]`) · `inbox` — The native inbox, mail, Todoist or any command (`list [--account <a>] [--unread] [--json]\|test <account> [--json]\|status [--json]`) · `logs` · `share` · `forward` · `sandbox-argv` · `events` — Stream the daemon's filtered live event feed (`events tail`) | stable  |
+| Environments  | `env list\|show\|status\|set\|clear\|up\|down\|forward\|provision\|deprovision\|snapshot\|snapshots\|restore\|image-bake\|create\|rm\|test\|pull\|reap\|adopt\|disown\|sync-retry\|pool-fill` · `zone` · `host` · `builder status\|list\|admit` inspect SSH builder headroom and job queue, or ask for an admission decision · `placement` · `fleet` — provider sandbox inventory (`list\|cost\|inspect\|remotes`) and durable agent lane queue (`lanes add\|list\|show\|status`) · `job` · `sandbox` · `debug` · `browser setup` — install the pinned native agent-browser CLI · `mcp` · `plugin`                                                                 | stable  |
+| Session       | `session move\|list\|search\|open\|fork\|close\|send\|snapshot\|attach\|wait\|split\|record\|leases` · `notify` · `automations` — Inspect trusted automation rules, dry-run an event fixture, or manage stored rules (`list\|test\|add\|rm\|runs\|pause\|resume`) · `lead` — The Lead kill switch (`pause [--keep-sessions]\|resume\|status [--json]\|login [--mcp <server>]`) · `inbox` — The native inbox, mail, Todoist or any command (`list [--account <a>] [--unread] [--json]\|test <account> [--json]\|status [--json]`) · `logs` · `share` · `forward` · `sandbox-argv` · `events` — Stream the daemon's filtered live event feed (`events tail`) · `views` — Follow the daemon's view topics (`views tail`) | stable  |
 | Control plane | `serve` · `session` · `attach` · `pair` · `api list\|coverage\|schema\|call` · `proxy` — Model proxy: status/stats (read), start/stop (admin) (`status\|stats\|start\|stop`) · `agent list\|backends\|sessions\|run\|result`                                                                                                                                                                                                                                                                                                                                                                                                                               | stable  |
-| Meta          | `instance env` · `instance exec` — Select an installation environment · `voice setup\|status\|model list\|model pull\|model rm` · `config` · `usage [--json] [--tokens]` — Per-account AI usage windows as a table or JSON · `secret` — Credential broker: store/remove/list/migrate/audit secrets, rotate SSH keys (`set\|rm\|list\|migrate\|audit\|ssh rotate`) · `keys` — Inspect and check keybindings: `list`, `validate`, `hints` · `theme` · `skills` · `doctor` · `db` — Inspect or reclaim unused state database space (`vacuum`, `tidy`) · `setup` · `completions`                                                                               | stable  |
+| Credentials   | `creds list [--json]` · `creds show <name> [--json]` · `creds audit [--since 1d] [--json]` — Show configured credential references, their consumers, and value-free audit history                                                                                                                                                                                                                                                                                                                                                                                                         | stable  |
+| Meta          | `instance env` · `instance exec` — Select an installation environment · `voice setup\|status\|model list\|model pull\|model rm` · `config` · `usage [--json] [--tokens]` — Per-account AI usage windows as a table or JSON · `secret` — Credential broker: store/remove/list/migrate/seal/audit secrets, rotate SSH keys (`set\|rm\|list\|migrate\|seal\|audit\|ssh rotate`) · `keys` — Inspect and check keybindings: `list`, `validate`, `hints` · `theme` · `skills` · `doctor` · `db` — Inspect or reclaim unused state database space (`vacuum`, `tidy`) · `setup` · `completions`                                                                               | stable  |
 
 `thegn voice` is stable; native capture is available only in builds that include native voice support. See [voice help](help/voice.md) and [release verification](voice-verification.md).
 
@@ -489,6 +490,12 @@ destroys a provider worktree's proven sandbox after a successful land (the
 default keeps it). `thegn agent run --wait --keep-running` skips the stop of a
 Fly or machine0 machine after the run. See [Environments](help/environments.md).
 
+`thegn env disown <sprite>` relinquishes the current controller's Sprites
+ownership without contacting the provider. The sprite's current state is
+unchanged; the old controller's `env reap` omits it, and `env reap --apply`
+will not delete it. Use this when handing an existing sprite to another
+controller. See [Sprites](help/sprites.md).
+
 ## Filling the warm pool (`env pool-fill`)
 
 `thegn env pool-fill [--worktree W] [--size N] [--json]` provisions the missing
@@ -700,19 +707,28 @@ prints the relay URL and warns that n0's relays see connection metadata, not
 content. `relay = "off"` refuses with the `serve.iroh.relay` config key.
 Startup prints the peer ID, any direct addresses and the relay URL. Relay mode
 cannot be combined with `--iroh-direct`.
-Until `pair direct new` accepts `--relay-url`, an invitation still needs a
-direct address:
+Use `--relay-url` to include relay URLs in an invitation. Redeem may use only
+the specified relays, plus any direct IP addresses supplied in the invitation,
+and saves the relay URLs in the profile. Invitation files are versioned JSON
+(v2); older files without `v` still redeem.
 
 ```sh
 thegn serve --iroh-relay --no-pair-url
 ```
 
 On the server, use the printed peer ID and addresses to create a protected
-invitation file. This command mints the existing scoped one-time code and
-writes it directly to an owner-only file:
+invitation file with the printed direct address or relay URL. This command
+mints the existing scoped one-time code and writes it directly to an owner-only file:
 
 ```sh
-thegn pair direct new --endpoint-id <peer-id> --address 192.0.2.7:12345 \\
+thegn pair direct new --endpoint-id <peer-id> --relay-url https://relay.example.com \
+  --out invite.json
+```
+
+For a direct IP invitation, use:
+
+```sh
+thegn pair direct new --endpoint-id <peer-id> --address 192.0.2.7:12345 \
   --scope read --out invite.json
 ```
 
@@ -724,10 +740,15 @@ thegn pair direct redeem home --invitation-file invite.json
 thegn pair direct me home
 ```
 
+The `me` command prints `path: direct <ip:port>` or `path: relay <url>` for the
+path selected when its reply arrived; `--json` adds a `path` object with `kind`
+and `addr` fields. If Iroh has no selected path when the reply completes,
+`--json` reports `"path": null`.
+
 The bearer is stored through Thegn's OS keyring, with its protected secret-file
 fallback; it is not printed or accepted in argv. Profile metadata is kept in a
 private state directory. The client pins the invited peer ID and uses only the
-explicit IP addresses. Requests use the existing scoped token and revocation
+explicit IP addresses and relay URLs. Requests use the existing scoped token and revocation
 state. Revoke it on the server with `thegn pair revoke <pairing-id>`. This
 experimental surface requires the dev release channel.
 

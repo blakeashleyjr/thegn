@@ -172,6 +172,7 @@ fn every_configured_top_level_variant_parses_without_static_authority() {
         case!(Command::Serve { .. }, ["serve"]);
         case!(Command::Session { .. }, ["session", "list"]);
         case!(Command::Events { .. }, ["events", "tail"]);
+        case!(Command::Views { .. }, ["views", "tail"]);
         case!(Command::Attach { .. }, ["attach"]);
         case!(Command::Pair { .. }, ["pair", "list"]);
         case!(Command::Daemon { .. }, ["daemon"]);
@@ -190,6 +191,21 @@ fn every_configured_top_level_variant_parses_without_static_authority() {
             CommandIntent::Configured
         );
     });
+}
+
+#[test]
+fn creds_verbs_are_source_inspection() {
+    for args in [
+        &["creds"][..],
+        &["creds", "list"],
+        &["creds", "show", "github-app"],
+        &["creds", "audit", "--since", "1d"],
+    ] {
+        assert_eq!(
+            classify(parse(args).command.as_ref()),
+            CommandIntent::SourceInspection
+        );
+    }
 }
 
 #[test]
@@ -355,6 +371,16 @@ fn direct_iroh_serve_and_pair_actions_parse_as_dev_channel_controls() {
         Some(Command::Pair {
             action: cmd::pair::PairAction::Direct {
                 action: cmd::pair::DirectAction::Me { .. }
+            }
+        })
+    ));
+    assert!(matches!(
+        parse(&["pair", "direct", "me", "laptop", "--json"])
+            .command
+            .as_ref(),
+        Some(Command::Pair {
+            action: cmd::pair::PairAction::Direct {
+                action: cmd::pair::DirectAction::Me { json: true, .. }
             }
         })
     ));

@@ -1,0 +1,9 @@
+window "thegn"
+  dialog "Search and replace" [modal]
+    button "Close" (actionable)
+    textfield "Search file contents" (actionable) -- "Regex off; case-sensitive off; whole-word off; scope selected worktree; include all files; exclude none" = "main"
+    button "Cancel" [selected] (actionable)
+    button "Apply" (actionable)
+    listbox "Global search results"
+      listboxoption "src/lib.rs line 3, mod main;" [focused, selected] (actionable)
+      listboxoption "src/main.rs line 18, fn main() {" (actionable)

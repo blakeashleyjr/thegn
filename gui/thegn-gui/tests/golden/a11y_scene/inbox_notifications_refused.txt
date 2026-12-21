@@ -1,0 +1,10 @@
+window "thegn"
+  dialog "Notifications inbox" [modal]
+    button "Close" (actionable)
+    button "Mark all read" (actionable)
+    button "Clear" (actionable)
+    listbox "Notifications"
+      listboxoption "Unread: refused (forbidden_topic:notifications): denied" [focused, selected] (actionable)
+  status "Notifications"
+    status "Error notification: refused (forbidden_topic:notifications): denied" [live] (actionable)
+    button "Dismiss notification: refused (forbidden_topic:notifications): denied" (actionable)
