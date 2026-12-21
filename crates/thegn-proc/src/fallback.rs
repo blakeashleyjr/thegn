@@ -58,6 +58,7 @@ fn take_spawn_failure(point: SpawnFailurePoint) -> bool {
 use windows_sys::Win32::{
     Foundation::{CloseHandle, INVALID_HANDLE_VALUE},
     System::{
+        IO::CancelSynchronousIo,
         Diagnostics::ToolHelp::{
             CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
         },
@@ -820,10 +821,11 @@ fn run_inner(
         }
         std::panic::resume_unwind(payload);
     }
+    thread::scope(|scope| {
     let mut feed_error = None;
+    let mut feed_worker = None;
     let feed_rx = if let Some(input) = input {
         let stdin = child.stdin.take();
-        let payload = input.to_vec();
         let (feed_tx, feed_rx) = mpsc::sync_channel(1);
         let written = Arc::new(AtomicU64::new(0));
         match stdin {
@@ -831,15 +833,16 @@ fn run_inner(
                 let worker_written = Arc::clone(&written);
                 let spawned = thread::Builder::new()
                     .name("thegn-proc-feed".to_owned())
-                    .spawn(move || {
-                        let result = feed_stdin(&mut stdin, &payload, &worker_written);
+                    .spawn_scoped(scope, move || {
+                        let mut stdin = stdin;
+                        let result = feed_stdin(&mut stdin, input, &worker_written);
                         drop(stdin);
                         if feed_tx.send(result).is_err() {
                             // The run ended before it could observe the writer result.
                         }
                     });
                 match spawned {
-                    Ok(handle) => drop(handle),
+                    Ok(handle) => feed_worker = Some(handle),
                     Err(_spawn_error) => feed_error = Some(io::ErrorKind::Other),
                 }
             }
@@ -1036,6 +1039,15 @@ fn run_inner(
     if let Some(which) = drain(&rx, &mut run, &mut completion, limits, consume) {
         run.end = End::OutputLimit(which);
     }
+    if let Some(worker) = feed_worker {
+        // A surviving descendant can keep the pipe open forever. Cancel the worker's pending
+        // synchronous write and join it before releasing the borrowed payload or returning.
+        // SAFETY: the scoped worker remains alive until joined below.
+        unsafe { CancelSynchronousIo(worker.thread().as_raw_handle()) };
+        if let Err(_panic) = worker.join() {
+            feed_error = Some(io::ErrorKind::Other);
+        }
+    }
     if limits.leader_exit == LeaderExit::Detach
         && run.leader_exited_first
         && matches!(run.group, GroupState::Drained)
@@ -1083,6 +1095,7 @@ fn run_inner(
         }
     };
     (run, feed)
+    })
 }
 
 #[cfg(test)]
