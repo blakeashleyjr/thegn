@@ -788,6 +788,99 @@ pub fn create_owner_only_exclusive(path: &Path) -> std::io::Result<std::fs::File
     Ok(file)
 }
 
+/// Verify that `path`'s parent directory is owned by the current user and not
+/// writable by another local user, so pathname replacement is not possible.
+fn ensure_trusted_parent_directory(path: &Path) -> std::io::Result<()> {
+    if path.file_name().is_none() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} has no file name", path.display()),
+        ));
+    }
+    let parent = match path.parent() {
+        Some(parent) if parent.as_os_str().is_empty() => Path::new("."),
+        Some(parent) => parent,
+        None => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("{} has no parent directory", path.display()),
+            ));
+        }
+    };
+    let metadata = std::fs::symlink_metadata(parent)?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} is not a directory", parent.display()),
+        ));
+    }
+    if !owned_by_current_user(&metadata) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("{} is owned by another user", parent.display()),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.mode() & 0o022 != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("{} is group or other writable", parent.display()),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Prepare a missing or existing regular file for use as owner-only storage
+/// before another component opens it by pathname. A missing file is created
+/// exclusively with owner-only permissions before this returns. An existing
+/// regular file is verified to be owned by the current user with a single hard
+/// link and is restricted to its owner through its opened handle. Symlinks,
+/// non-regular files, and files whose parent directory is not trusted are
+/// refused without changing any target's permissions.
+pub fn prepare_owner_only_regular_file(path: &Path) -> std::io::Result<()> {
+    ensure_trusted_parent_directory(path)?;
+    match open_verified_owner_only_regular_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            match create_owner_only_exclusive(path) {
+                Ok(_file) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    open_verified_owner_only_regular_file(path)
+                }
+                Err(error) => Err(error),
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn open_verified_owner_only_regular_file(path: &Path) -> std::io::Result<()> {
+    let file = open_regular_file_nofollow(path)?;
+    let metadata = file.metadata()?;
+    if !owned_by_current_user(&metadata) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("{} is owned by another user", path.display()),
+        ));
+    }
+    ensure_single_link_regular_file(&metadata)?;
+    restrict_open_file_to_owner(&file, path)
+}
+
+#[cfg(unix)]
+fn restrict_open_file_to_owner(file: &std::fs::File, _path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))
+}
+
+#[cfg(not(unix))]
+fn restrict_open_file_to_owner(_file: &std::fs::File, path: &Path) -> std::io::Result<()> {
+    restrict_to_owner(path)
+}
+
 /// Exclusively create an owner-only file while preventing other processes
 /// from opening it for reading until the returned handle closes. Windows
 /// allows rename sharing but denies read and write sharing during the brief
