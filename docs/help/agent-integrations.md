@@ -31,8 +31,7 @@ client; `wire` manages its lifecycle extension separately:
   `[profiles.<p>.mcp_serve]` and the startup worktree's trusted
   `[workspace.<slug>.mcp_serve]` ceiling, each time the agent starts it. With
   `git` scope it can create worktrees; with `write` scope it can dispatch a
-  configured agent
-  to a worktree. An explicit `env` or `exec_env` is accepted only when its
+  configured agent to a worktree. An explicit `env` or `exec_env` is accepted only when its
   `[env.<name>]` is listed in `[mcp.serve] allowed_envs`; the default is empty.
   Searching pane output is disabled by default because it can contain private
   text. Enable `[mcp] terminal_search = true` to expose `sessions_search`;

@@ -1609,12 +1609,14 @@ command = "aider --model sonnet"
 #
 # `[mcp.serve] scopes` is the GLOBAL ceiling on what those state tools may do,
 # resolved clamp-only: this ceiling, narrowed by the active profile overlay
-# (`[profiles.<p>.mcp_serve] scopes`), narrowed by the project overlay
-# (`[project.<slug>.mcp_serve] scopes`), with the `--scopes` flag intersecting
-# last. An inner level may only NARROW the outer one — a repo-local overlay can
-# never widen what you granted globally. Omit the key for no clamp (the `--scopes`
-# flag, defaulting to `read`, decides); an unknown/empty list serves docs only.
-# `thegn doctor` prints the effective ceiling and which level clamped it.
+# (`[profiles.<p>.mcp_serve] scopes`), narrowed by the startup worktree's trusted
+# workspace overlay (`[workspace.<slug>.mcp_serve] scopes`), with the `--scopes`
+# flag intersecting last. An inner level may only NARROW the outer one — a
+# workspace overlay can never widen what you granted globally. Omit a level's
+# key for no clamp at that level; when all configuration levels and the flag are
+# absent the built-in default is `read`, and when all configuration levels are
+# absent `--scopes` supplies the set directly. An unknown/empty list serves docs
+# only. `thegn doctor` prints the effective ceiling and which level clamped it.
 # [mcp.serve]
 # scopes = ["read"]     # read | write | git | exec | admin (read = listing/observing
 #                       #   tools; write adds session open/kill)

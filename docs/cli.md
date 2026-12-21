@@ -820,13 +820,15 @@ until its scope is granted.
 | `issues_comment`            | `write`       | comment on an issue (`id`, `body` up to 64 KiB)                           |
 | `sessions_input`            | `write` **+** | send raw terminal input/control characters to a live session              |
 
-The effective `mcp serve` scopes are the intersection of every supplied level:
-global `[mcp.serve].scopes`, the active profile's `mcp_serve.scopes`, and the
-`--scopes` flag. A narrower level cannot widen a configured ceiling. If both
-configuration levels are unset, `--scopes write` supplies the set directly;
-the default `read` applies only when the flag is also absent. A configured
-ceiling without `write` blocks `--scopes write`, even when both flags are
-present.
+The effective `mcp serve` scopes are the clamp-only intersection of every
+present level: global `[mcp.serve].scopes`, the active profile's
+`mcp_serve.scopes`, the startup worktree's trusted
+`[workspace.<slug>.mcp_serve].scopes`, and the `--scopes` flag. A narrower level
+cannot widen a configured ceiling. Omit any level to skip it. When every
+configuration level and the flag are absent, the built-in default is `read`;
+when every configuration level is absent, `--scopes write` supplies the set
+directly. A configured ceiling without `write` blocks `--scopes write`, even
+when both flags are present.
 
 The two `semantic_*` read tools (default `--scopes read`) answer from the
 state DB + git listing directly — **no running daemon required** — and take a

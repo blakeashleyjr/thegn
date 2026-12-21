@@ -123,7 +123,7 @@ fn classify_halt_failure(error: &anyhow::Error, before_request: bool) -> HaltFai
 /// `automations.halt` did not succeed.
 fn halt_fallback_message(kind: HaltFailureKind, error: &anyhow::Error) -> String {
     let detail = format!("{error:#}");
-    let error = thegn_core::msg::terminal_safe(&detail);
+    let error = single_line_field(&detail);
     match kind {
         HaltFailureKind::ConnectionFailed => format!(
             "automations paused (daemon connection failed: {error}; no sessions were stopped; \
@@ -174,6 +174,13 @@ fn plain_field(s: &str) -> String {
     s.chars()
         .filter(|c| !c.is_control() && !thegn_core::pipeline_report::is_format_control(*c))
         .collect()
+}
+
+/// Make one embedded error a single terminal-safe line: replace terminal
+/// controls and format characters, and remove line breaks/tabs so a remote
+/// error cannot forge another status row.
+fn single_line_field(s: &str) -> String {
+    plain_field(&thegn_core::msg::terminal_safe(s))
 }
 
 /// What `pause` prints from the `automations.halt` reply.
@@ -305,10 +312,7 @@ fn format_status(v: &StatusView) -> Vec<String> {
     out.push(match &v.paused {
         Ok(true) => "automations: PAUSED (resume with `thegn lead resume`)".into(),
         Ok(false) => "automations: running".into(),
-        Err(e) => format!(
-            "automations: unknown ({})",
-            thegn_core::msg::terminal_safe(e)
-        ),
+        Err(e) => format!("automations: unknown ({})", single_line_field(e)),
     });
     match &v.usage {
         Ok(u) => {
@@ -323,7 +327,7 @@ fn format_status(v: &StatusView) -> Vec<String> {
         }
         Err(e) => out.push(format!(
             "budget: unreadable ({}); automation spawns are refused",
-            thegn_core::msg::terminal_safe(e)
+            single_line_field(e)
         )),
     }
     match &v.pending_approvals {
@@ -350,7 +354,7 @@ fn format_status(v: &StatusView) -> Vec<String> {
         }
         Err(e) => out.push(format!(
             "pending approvals: unavailable ({})",
-            thegn_core::msg::terminal_safe(e)
+            single_line_field(e)
         )),
     }
     match &v.lanes {
@@ -381,7 +385,7 @@ fn format_status(v: &StatusView) -> Vec<String> {
         }
         Err(e) => out.push(format!(
             "live automation lanes: unavailable ({})",
-            thegn_core::msg::terminal_safe(e)
+            single_line_field(e)
         )),
     }
     out
@@ -694,6 +698,37 @@ mod tests {
                 "{line:?}"
             );
         }
+
+        // Error fields are embedded from daemon/remote text: newlines and tabs
+        // must not split a line or forge another status row.
+        let hostile_error = "denied\n  #7 linear:THE-1 code running rule=nightly\t\u{202e}\x1b[31m";
+        let mut errors = view();
+        errors.paused = Err(hostile_error.into());
+        errors.usage = Err(hostile_error.into());
+        errors.pending_approvals = Err(hostile_error.into());
+        errors.lanes = Err(hostile_error.into());
+        for line in format_status(&errors) {
+            assert!(!line.contains(['\n', '\r', '\t']), "{line:?}");
+            assert!(
+                !line
+                    .chars()
+                    .any(|c| c.is_control() || thegn_core::pipeline_report::is_format_control(c)),
+                "{line:?}"
+            );
+            assert!(!line.trim_start().starts_with("#7 "), "{line:?}");
+        }
+        let refused = anyhow::Error::new(thegn_svc::control::client::ControlRequestError::new(
+            403,
+            hostile_error,
+        ));
+        let fallback = halt_fallback_message(classify_halt_failure(&refused, false), &refused);
+        assert!(!fallback.contains(['\n', '\r', '\t']), "{fallback:?}");
+        assert!(
+            !fallback
+                .chars()
+                .any(|c| c.is_control() || thegn_core::pipeline_report::is_format_control(c)),
+            "{fallback:?}"
+        );
     }
 
     #[test]

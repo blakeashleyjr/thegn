@@ -118,7 +118,8 @@ level from a text line only when the line is Brand-shaped (a leading
 timestamp); any other text line SHALL read as Info. The size-capped file sink
 SHALL NOT rotate while its active file is empty, so a single event larger than
 the cap never displaces a rotated generation.
-The file sink SHALL open only regular files without following a leaf symlink.
+The file sink and the `thegn logs` reader SHALL open only regular files without following a leaf symlink.
+The reader SHALL distinguish a genuinely absent leaf from a refused one, so a dangling leaf symlink is reported unreadable rather than treated as a missing log.
 Writers targeting the same active path SHALL coordinate rotation and reopen
 the active path before appending. A rotation failure SHALL preserve a usable
 writer and accurate size accounting while reporting an actionable diagnostic.
@@ -147,6 +148,12 @@ writer and accurate size accounting while reporting an actionable diagnostic.
 
 - **WHEN** the active log path is a symlink or FIFO
 - **THEN** the file sink SHALL reject it without following the link or blocking while opening the FIFO
+
+#### Scenario: Log reader refuses a symlinked, dangling or non-regular leaf
+
+- **WHEN** `thegn logs tail` or `thegn logs count` targets a leaf that is a symlink (including a dangling symlink), FIFO, device or directory
+- **THEN** the reader SHALL report it as unreadable without following the leaf link, blocking, reading another file, or reporting a missing or zero-line log
+- **AND** a genuinely absent leaf SHALL still report the missing-log message for tail and zero for count
 
 ### Requirement: Persisted log files are owner-only
 

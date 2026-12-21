@@ -270,12 +270,13 @@ fn format_row(r: &WorktreeView, tty: bool, accent: &str) -> String {
         String::new()
     } else if tty {
         let hue = theme::agent_hue(&r.agent);
+        let glyph = display_cell(&theme::agent_glyph(
+            &r.agent,
+            crate::caps::agent_glyph_style(),
+        ));
         format!(
             "{} {}",
-            theme::glyph_square(
-                &theme::agent_glyph(&r.agent, crate::caps::agent_glyph_style()),
-                hue,
-            ),
+            theme::glyph_square(&glyph, hue),
             c(hue, &display_cell(&r.agent))
         )
     } else {
@@ -358,6 +359,35 @@ mod tests {
         assert_eq!(age_label(-1), "?");
     }
 
+    fn strip_theme_sgr(line: &str) -> String {
+        let mut visible = String::new();
+        let mut chars = line.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c != '\x1b' {
+                visible.push(c);
+                continue;
+            }
+            assert_eq!(chars.next(), Some('['), "unexpected escape in {line:?}");
+            let mut params = String::new();
+            loop {
+                let param = chars.next().expect("unterminated escape");
+                if param == 'm' {
+                    break;
+                }
+                assert!(
+                    param.is_ascii_digit() || param == ';',
+                    "unexpected escape parameter in {line:?}"
+                );
+                params.push(param);
+            }
+            assert!(
+                params == "0" || params.starts_with("38;2;") || params.starts_with("48;2;"),
+                "unexpected SGR {params:?} in {line:?}"
+            );
+        }
+        visible
+    }
+
     #[test]
     fn human_listing_neutralizes_untrusted_row_text() {
         let row = WorktreeView {
@@ -365,7 +395,7 @@ mod tests {
             repo: "/repo".into(),
             path: "/repo/.worktrees/feature".into(),
             branch: "tg/\u{202e}evil\x1b]0;t\x07".into(),
-            agent: "codex\u{202e}".into(),
+            agent: "\u{0600}codex\u{202e}\x1b[31m".into(),
             dirty: 1,
             ahead: 2,
             behind: 3,
@@ -373,14 +403,23 @@ mod tests {
             exists: true,
             folder_gone: false,
         };
-        let line = format_row(&row, false, thegn_core::theme::TEXT);
-        assert!(line.contains("repo"), "{line:?}");
-        assert!(
-            !line
-                .chars()
-                .any(|c| c.is_control() || is_format_control(c)),
-            "{line:?}"
-        );
+        for tty in [false, true] {
+            let line = format_row(&row, tty, thegn_core::theme::TEXT);
+            let visible = if tty {
+                assert!(line.contains('\x1b'), "expected intentional ANSI styling");
+                strip_theme_sgr(&line)
+            } else {
+                assert!(!line.contains('\x1b'), "plain listing must not style");
+                line
+            };
+            assert!(visible.contains("repo"), "{visible:?}");
+            assert!(
+                !visible
+                    .chars()
+                    .any(|c| c.is_control() || is_format_control(c)),
+                "{visible:?}"
+            );
+        }
     }
 
     #[test]
