@@ -8167,6 +8167,10 @@ async fn a_secret_bearing_reply_is_never_stored_and_its_replay_is_already_applie
         panic!("completed")
     };
     assert!(stored.body.is_none() && stored.truncated);
+    assert!(
+        stored.code.as_deref() != Some(secret.as_str()),
+        "the issued pairing code is never persisted as replay metadata"
+    );
 }
 
 #[tokio::test]

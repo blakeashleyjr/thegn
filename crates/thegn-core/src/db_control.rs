@@ -1128,7 +1128,7 @@ mod tests {
         let mut done = row.clone();
         done.state = IdempotencyState::Done(StoredResponse::capped(
             200,
-            None,
+            Some("tgp1_secret".into()),
             Some(br#"{"code":"tgp1_secret"}"#.to_vec()),
         ));
         assert!(db.complete_idempotency(&done, 200).unwrap());
@@ -1139,6 +1139,10 @@ mod tests {
         assert!(
             response.body.is_none(),
             "secret-bearing capability replies must not be stored"
+        );
+        assert!(
+            response.code.is_none(),
+            "secret-bearing reply metadata must not be stored"
         );
         assert!(response.truncated);
     }
@@ -1976,16 +1980,19 @@ mod tests {
         for (query, expected) in [
             (
                 "pending_pairing",
-                "SEARCH pairings USING INDEX sqlite_autoindex_pairings_1",
+                vec![
+                    "SEARCH pairings USING INDEX sqlite_autoindex_pairings_1",
+                    "SEARCH parent USING INDEX sqlite_autoindex_pairings_1",
+                ],
             ),
             (
                 "pairing_code",
-                "SEARCH pairings USING INDEX sqlite_autoindex_pairings_1",
+                vec!["SEARCH pairings USING INDEX sqlite_autoindex_pairings_1"],
             ),
         ] {
             let sql = match query {
                 "pending_pairing" => format!(
-                    "SELECT {PAIRING_COLS} FROM pairings WHERE pairing_id = ?1 AND kind = 'token' AND approved_at IS NULL AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?2)"
+                    "SELECT {PAIRING_COLS} FROM pairings WHERE pairing_id = ?1 AND kind = 'token' AND approved_at IS NULL AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?2) AND NOT EXISTS (SELECT 1 FROM pairings parent WHERE parent.pairing_id = pairings.parent_id AND parent.kind = 'code' AND parent.revoked_at IS NOT NULL)"
                 ),
                 _ => format!(
                     "SELECT {PAIRING_COLS} FROM pairings WHERE pairing_id = ?1 AND kind = 'code'"
@@ -1996,12 +2003,21 @@ mod tests {
                 .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
                 .unwrap();
             let details = if query == "pending_pairing" {
-                stmt.query_row(params!["pending", 2_000_i64], |row| row.get::<_, String>(3))
+                stmt.query_map(params!["pending", 2_000_i64], |row| row.get::<_, String>(3))
+                    .unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .unwrap()
+                    .join("\n")
             } else {
-                stmt.query_row(params!["code"], |row| row.get::<_, String>(3))
+                stmt.query_map(params!["code"], |row| row.get::<_, String>(3))
+                    .unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .unwrap()
+                    .join("\n")
+            };
+            for wanted in expected {
+                assert!(details.contains(wanted), "{query}: {details}");
             }
-            .unwrap();
-            assert!(details.contains(expected), "{query}: {details}");
         }
     }
 
