@@ -423,16 +423,21 @@ fn paths_overlap_with_work(
     b: &[String],
     work: &mut usize,
 ) -> Result<Vec<(String, String)>, MatchError> {
-    let (Some(a), Some(b)) = (prepare_patterns(a), prepare_patterns(b)) else {
+    if a.len() > MAX_PATTERNS || b.len() > MAX_PATTERNS {
         return Err(MatchError::OverBudget);
-    };
+    }
+    if a.is_empty() || b.is_empty() {
+        return Ok(Vec::new());
+    }
+    let a = prepare_patterns(a);
+    let b = prepare_patterns(b);
     overlap_prepared(&a, &b, work)
 }
 
 /// One scope pattern, validated, split and ASCII-case-folded once. The pair
 /// loop in [`paths_overlap`] visits every pattern `len(other side)` times, so
 /// re-validating and re-splitting there multiplied that work by up to
-/// [`MAX_PATTERNS`] per pattern.
+/// `MAX_PATTERNS` per pattern.
 struct PreparedPattern<'a> {
     raw: &'a String,
     canonical: bool,
@@ -441,32 +446,27 @@ struct PreparedPattern<'a> {
     segments: Vec<Vec<u8>>,
 }
 
-/// Prepare a scope's patterns, or `None` when the scope has more patterns
-/// than the matcher will look at.
-fn prepare_patterns(patterns: &[String]) -> Option<Vec<PreparedPattern<'_>>> {
-    if patterns.len() > MAX_PATTERNS {
-        return None;
-    }
-    Some(
-        patterns
-            .iter()
-            .map(|raw| {
-                let canonical = canonical_pattern(raw);
-                let segments = if canonical {
-                    raw.split('/')
-                        .map(|segment| segment.bytes().map(|c| c.to_ascii_lowercase()).collect())
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                PreparedPattern {
-                    raw,
-                    canonical,
-                    segments,
-                }
-            })
-            .collect(),
-    )
+/// Prepare a scope's patterns. Callers enforce the `MAX_PATTERNS` limit first
+/// and skip empty scopes, so no allocations happen when no pair can exist.
+fn prepare_patterns(patterns: &[String]) -> Vec<PreparedPattern<'_>> {
+    patterns
+        .iter()
+        .map(|raw| {
+            let canonical = canonical_pattern(raw);
+            let segments = if canonical {
+                raw.split('/')
+                    .map(|segment| segment.bytes().map(|c| c.to_ascii_lowercase()).collect())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            PreparedPattern {
+                raw,
+                canonical,
+                segments,
+            }
+        })
+        .collect()
 }
 
 fn overlap_prepared(
@@ -776,13 +776,19 @@ pub enum ScopeVerdict {
 pub fn verdict(new: &ChunkScope, active: &[ActiveScope], done: &HashSet<String>) -> ScopeVerdict {
     let mut overlaps = Vec::new();
     let mut work = 0usize;
-    // The new scope is validated and split once, not once per sibling.
-    let new_files = prepare_patterns(&new.files);
+    // The new scope is validated and split once, on the first comparison that
+    // can produce a pair, not for empty scopes or once per sibling.
+    let mut new_files: Option<Vec<PreparedPattern<'_>>> = None;
     for (i, sib) in active.iter().enumerate() {
-        let (Some(new_files), Some(sib_files)) = (&new_files, prepare_patterns(&sib.files)) else {
+        if new.files.len() > MAX_PATTERNS || sib.files.len() > MAX_PATTERNS {
             return ScopeVerdict::Unknown(MatchError::OverBudget);
-        };
-        let pairs = match overlap_prepared(new_files, &sib_files, &mut work) {
+        }
+        if new.files.is_empty() || sib.files.is_empty() {
+            continue;
+        }
+        let prepared_new = new_files.get_or_insert_with(|| prepare_patterns(&new.files));
+        let sib_files = prepare_patterns(&sib.files);
+        let pairs = match overlap_prepared(prepared_new.as_slice(), &sib_files, &mut work) {
             Ok(pairs) => pairs,
             Err(error) => return ScopeVerdict::Unknown(error),
         };
@@ -1148,7 +1154,7 @@ mod tests {
         assert!(work <= (p.len() + 1) * (s.len() + 1));
         let repeated = std::iter::repeat_n("**", 30).collect::<Vec<_>>().join("/");
         let mut intersection_work = 0;
-        let prepared = prepare_patterns(std::slice::from_ref(&repeated)).unwrap();
+        let prepared = prepare_patterns(std::slice::from_ref(&repeated));
         assert!(prepared[0].canonical);
         assert!(
             patterns_intersect(
