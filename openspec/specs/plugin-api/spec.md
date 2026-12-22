@@ -115,6 +115,11 @@ verbs have no permitted modes, even when their wire vocabulary is decodable.
 - **WHEN** help calls a reserved extension point wired
 - **THEN** the contract drift test fails naming that extension point
 
+The typed rejection kind and support state SHALL flow through the shared
+admission result consumed by `plugin check`. A rejected contribution makes its
+enabled plugin non-startable, including when its manifest also contains an
+otherwise accepted contribution.
+
 ### Requirement: Non-UI adapter vocabulary stays explicitly deferred
 
 `Automation`, `HarnessAdapter`, `ProgramAdapter`, `CiProvider`, and
@@ -133,6 +138,31 @@ resource, and trust boundary, and conformance fixtures.
 - **WHEN** a plugin manifest requests any of the five deferred adapter contribution points
 - **THEN** decoding preserves the wire value, negotiation records a typed rejected contribution, and `plugin check` reports it unsupported before adapter activation
 - **AND** no adapter callback, scope, or adapter-specific resource is started
+
+### Requirement: Adapter dispositions and the capability matrix are generated
+
+Each non-UI adapter point SHALL have exactly one machine-readable disposition
+(`adopt`, `defer`, or `remove`) naming its owner issue, declared capability,
+host-call scopes, reason, lifecycle and resources, and trust boundary. Only an
+`adopt` disposition MAY pair with a wired support row, and a non-adopted
+disposition MUST NOT claim host-call scopes, modes, or callbacks. Negotiation
+SHALL classify every rejection with a typed kind; a contribution for a
+non-wired or unknown point SHALL be classified `Unsupported` with its support
+state. The committed schema snapshot SHALL carry the dispositions as
+`x-thegn-adapter-dispositions`, and the developer guide's extension-point
+matrix (including the API version that introduced each wire name) and
+disposition table SHALL be generated from the same tables and drift-gated by
+the plugin API wire test.
+
+#### Scenario: A disposition changes without regeneration
+
+- **WHEN** a support row or adapter disposition changes but the developer guide or schema snapshot is not regenerated
+- **THEN** the plugin API wire test fails and names the drifted table
+
+#### Scenario: A deferred adapter is checked
+
+- **WHEN** `plugin check` or negotiation sees a contribution for a deferred adapter point
+- **THEN** the rejection kind is `Unsupported` with state `reserved` and the reported problem names the point as unsupported
 
 ### Requirement: Plugin API v0.3 is additive over v0.2
 

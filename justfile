@@ -1193,10 +1193,10 @@ test: _test-shell
       exit 1
     fi
 
-    # Main currently discovers two plugin_api_wire tests, three control_schema
-    # tests, and one surface-gap ratchet: six tests total. Keep this pin here
+    # Main currently discovers three plugin_api_wire tests, three control_schema
+    # tests, and one surface-gap ratchet: seven tests total. Keep this pin here
     # so a silently narrowed workspace filter cannot make the gate incomplete.
-    expected_contract_tests=6
+    expected_contract_tests=7
     contract_filter='binary(/plugin_api_wire/) or binary(/control_schema/) or test(ratchet_pins_surface_gaps)'
     print_contract_owners() {
       echo "  plugin API schema and accepted extension points: plugin-api / align-plugin-v03-contract"

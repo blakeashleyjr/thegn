@@ -135,6 +135,7 @@ fn private_state_refusal(plugin: &str, path: &Path, error: &str) -> SpecProblem 
             "refused: private state directory {}: {error}; plugin not started",
             path.display()
         ),
+        rejection_kind: None,
     }
 }
 
@@ -189,6 +190,7 @@ fn resolve_env_entries(
                 problem: format!(
                     "refused: env key {key:?} is reserved by the host; plugin not started"
                 ),
+                rejection_kind: None,
             });
         }
         if ignore_state_dir && plugin.dir.is_none() && key == PLUGIN_STATE_DIR_ENV {
@@ -222,6 +224,7 @@ fn directory_refusal(plugin: &str, key: &str, reference: &SecretRef) -> SpecProb
             "refused: env {key}: secret reference {} in plugin.toml is not allowed; only a [[plugins]] entry in your config may use keyring:/env:/file: references. Move the env value to a [[plugins]] entry; plugin not started",
             reference.audit_name()
         ),
+        rejection_kind: None,
     }
 }
 
@@ -232,6 +235,7 @@ fn empty_refusal(plugin: &str, key: &str, reference: &SecretRef) -> SpecProblem 
             "refused: env {key}: secret reference {} has an empty name; set the variable/account/path or remove the entry; plugin not started",
             reference.audit_name()
         ),
+        rejection_kind: None,
     }
 }
 
@@ -242,6 +246,7 @@ fn unresolved_refusal(plugin: &str, key: &str, reference: &SecretRef) -> SpecPro
             "refused: env {key}: secret reference {} did not resolve (missing, empty, or keyring unavailable); plugin not started",
             reference.audit_name()
         ),
+        rejection_kind: None,
     }
 }
 
