@@ -1095,7 +1095,7 @@ fn timeline_age(ts_ms: i64) -> String {
 }
 
 pub(super) fn sandbox(ctx: &SectionCtx) -> Vec<PanelRow> {
-    let show_all = crate::panel::scope::system_all();
+    let show_all = ctx.model.panel.scope.system_all;
     sandbox_with(ctx, show_all)
 }
 
@@ -1598,6 +1598,7 @@ mod tests {
             ..PanelUi::default()
         };
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 200,
@@ -1616,6 +1617,7 @@ mod tests {
             ..PanelUi::default()
         };
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 100,
@@ -1637,6 +1639,7 @@ mod tests {
             ..PanelUi::default()
         };
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 100,
@@ -1671,6 +1674,7 @@ mod tests {
             ..PanelUi::default()
         };
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 100,
@@ -1700,6 +1704,7 @@ mod tests {
             ..PanelUi::default()
         };
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 60,
@@ -1725,6 +1730,7 @@ mod tests {
             ..PanelUi::default()
         };
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 40,
@@ -1747,6 +1753,7 @@ mod tests {
             ..PanelUi::default()
         };
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 40,
@@ -1766,6 +1773,7 @@ mod tests {
             ..PanelUi::default()
         };
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 100,
@@ -1946,6 +1954,7 @@ mod tests {
     fn render_tests_full(ui: &PanelUi, cols: usize) -> String {
         let model = FrameModel::default();
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui,
             cols,
@@ -2024,6 +2033,7 @@ mod tests {
         };
         let ready = files_model(crate::panel::gitui::DocLoad::Ready);
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &ready,
             ui: &ui,
             cols: 100,
@@ -2036,6 +2046,7 @@ mod tests {
             "git ls-files exited 128".into(),
         ));
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &failed,
             ui: &ui,
             cols: 100,
@@ -2067,6 +2078,7 @@ mod tests {
             ..PanelUi::default()
         };
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 80,
@@ -2086,6 +2098,7 @@ mod tests {
         model.panel.changes.clear();
         let ui = PanelUi::default();
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 100,

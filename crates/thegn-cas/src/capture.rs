@@ -8,6 +8,17 @@ use std::{
     time::SystemTime,
 };
 
+#[cfg(unix)]
+use std::{
+    ffi::CString,
+    fs::File,
+    io::Read,
+    os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::ffi::OsStrExt,
+    },
+};
+
 use anyhow::{Context, Result, bail, ensure};
 
 use crate::{Digest, Entry, ObjectStore, encode_directory};
@@ -66,115 +77,171 @@ impl CapturedRoot {
 /// `git` builds the `git -C <dir>` command this crate runs; the caller supplies it
 /// (e.g. `thegn_core::util::git_cmd`) so repo-targeting env is scrubbed there.
 pub fn capture_worktree(
-    worktree: &Path,
-    policy: &CapturePolicy,
-    git: &dyn Fn(&Path) -> Command,
+    _worktree: &Path,
+    _policy: &CapturePolicy,
+    _git: &dyn Fn(&Path) -> Command,
 ) -> Result<CapturedRoot> {
-    validate_policy(policy)?;
-    let worktree = fs::canonicalize(worktree).context("resolve worktree")?;
-    let before_paths = git_paths(&worktree, git)?;
-    let mut files = BTreeMap::<PathBuf, Captured>::new();
-    let mut absent = BTreeSet::new();
+    #[cfg(not(unix))]
+    {
+        bail!("workspace capture requires a supported protected filesystem view");
+    }
+    #[cfg(unix)]
+    {
+        validate_policy(_policy)?;
+        let worktree = fs::canonicalize(_worktree).context("resolve worktree")?;
+        #[cfg(unix)]
+        let root = {
+            use std::os::unix::fs::OpenOptionsExt;
+            fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(&worktree)
+                .context("open worktree root")?
+        };
+        #[cfg(unix)]
+        let root_signature = Signature::new(&root.metadata()?);
+        let before_inventory = git_paths(&worktree, _git)?;
+        let before_paths = &before_inventory.paths;
+        #[cfg(unix)]
+        ensure!(
+            root_signature == Signature::new(&fs::metadata(&worktree)?),
+            "worktree root changed before capture"
+        );
+        let directory_view = directory_signatures(&worktree, before_paths)?;
+        let mut files = BTreeMap::<PathBuf, Captured>::new();
+        let mut absent = BTreeSet::new();
+        let mut stamps = BTreeMap::new();
 
-    for relative in &before_paths {
-        if excluded(relative, policy) {
-            continue;
+        for relative in before_paths {
+            if excluded(relative, _policy) {
+                continue;
+            }
+            ensure!(
+                !before_inventory.gitlinks.contains(relative),
+                "gitlinks are unsupported workspace inputs: {}",
+                relative.display()
+            );
+            let stamp = match workspace_stamp(
+                &worktree,
+                relative,
+                #[cfg(unix)]
+                &root,
+            ) {
+                Ok(stamp) => Some(stamp),
+                Err(error) if is_absent(&error) => None,
+                Err(error) => {
+                    return Err(error).with_context(|| format!("stat {}", relative.display()));
+                }
+            };
+            stamps.insert(relative.clone(), stamp);
         }
-        let path = worktree.join(relative);
-        let metadata = match fs::symlink_metadata(&path) {
-            Ok(metadata) => metadata,
-            Err(error) if is_absent(&error) => {
-                // A tracked path absent from the worktree is a deletion,
-                // including one whose parent directory became a file.
+
+        for relative in before_paths {
+            if excluded(relative, _policy) {
+                continue;
+            }
+            if !ensure_directory_ancestry(&worktree, relative)? {
                 absent.insert(relative.clone());
                 continue;
             }
-            Err(error) => {
-                return Err(error).with_context(|| format!("stat {}", relative.display()));
+            if stamps.get(relative).is_some_and(Option::is_none) {
+                absent.insert(relative.clone());
+                continue;
             }
-        };
-        let signature = Signature::new(&metadata);
-        let input = if metadata.file_type().is_symlink() {
-            let target = fs::read_link(&path)?;
-            let after = fs::symlink_metadata(&path)?;
+            let input = match workspace_input(
+                &worktree,
+                relative,
+                #[cfg(unix)]
+                &root,
+            ) {
+                Ok(input) => input,
+                Err(error) if is_absent(&error) => {
+                    // A tracked path absent from the worktree is a deletion,
+                    // including one whose parent directory became a file.
+                    absent.insert(relative.clone());
+                    continue;
+                }
+                Err(error) => {
+                    return Err(error).with_context(|| format!("stat {}", relative.display()));
+                }
+            };
             ensure!(
-                signature == Signature::new(&after),
-                "symlink changed while capturing: {}",
+                stamps
+                    .get(relative)
+                    .is_some_and(|stamp| stamp.as_ref().is_some_and(|stamp| stamp.matches(&input))),
+                "input changed before its payload was read: {}",
                 relative.display()
             );
-            let target = target
-                .to_str()
-                .context("non-UTF-8 symlink target")?
-                .to_owned();
-            Captured::Symlink { target, signature }
-        } else if metadata.is_file() {
-            let bytes = fs::read(&path).with_context(|| format!("read {}", relative.display()))?;
-            let after = fs::symlink_metadata(&path)?;
+            files.insert(relative.clone(), input);
+        }
+
+        let links = files
+            .iter()
+            .filter_map(|(path, input)| match input {
+                Captured::Symlink { target, .. } => Some((path.clone(), target.clone())),
+                Captured::File { .. } => None,
+            })
+            .collect::<BTreeMap<_, _>>();
+        let captured_paths = files.keys().cloned().collect::<BTreeSet<_>>();
+        for (link, target) in &links {
             ensure!(
-                signature == Signature::new(&after),
-                "file changed while capturing: {}",
+                safe_link(&worktree, link, target, _policy, &links, &captured_paths),
+                "unsafe symlink target: {}",
+                link.display()
+            );
+        }
+
+        ensure!(
+            before_inventory == git_paths(&worktree, _git)?,
+            "workspace path inventory changed while capturing"
+        );
+        ensure!(
+            directory_view == directory_signatures(&worktree, before_paths)?,
+            "workspace directory membership changed while capturing"
+        );
+        #[cfg(unix)]
+        ensure!(
+            root_signature == Signature::new(&fs::metadata(&worktree)?),
+            "worktree root changed while capturing"
+        );
+        for (relative, captured) in &files {
+            ensure!(
+                captured.still_matches(
+                    &worktree,
+                    relative,
+                    #[cfg(unix)]
+                    &root
+                )?,
+                "input changed before capture completed: {}",
                 relative.display()
             );
-            Captured::File {
-                bytes,
-                executable: executable(&metadata),
-                signature,
-            }
-        } else {
-            bail!("unsupported workspace input kind: {}", relative.display());
-        };
-        files.insert(relative.clone(), input);
+        }
+        for relative in absent {
+            ensure!(
+                workspace_input(
+                    &worktree,
+                    &relative,
+                    #[cfg(unix)]
+                    &root
+                )
+                .is_err_and(|e| is_absent(&e)),
+                "deleted input reappeared: {}",
+                relative.display()
+            );
+        }
+        let mut objects = BTreeMap::new();
+        let mut tree = Tree::default();
+        for (relative, input) in files {
+            tree.insert(&relative, input, &mut objects)?;
+        }
+        let root_bytes = tree.encode(&mut objects)?;
+        let root = Digest::of(&root_bytes);
+        objects.insert(root.hash().to_owned(), root_bytes);
+        let captured = CapturedRoot { root, objects };
+        captured.verify()?;
+        Ok(captured)
     }
-
-    let links = files
-        .iter()
-        .filter_map(|(path, input)| match input {
-            Captured::Symlink { target, .. } => Some((path.clone(), target.clone())),
-            Captured::File { .. } => None,
-        })
-        .collect::<BTreeMap<_, _>>();
-    let captured_paths = files.keys().cloned().collect::<BTreeSet<_>>();
-    for (link, target) in &links {
-        ensure!(
-            safe_link(&worktree, link, target, policy, &links, &captured_paths),
-            "unsafe symlink target: {}",
-            link.display()
-        );
-    }
-
-    ensure!(
-        before_paths == git_paths(&worktree, git)?,
-        "workspace path inventory changed while capturing"
-    );
-    for (relative, captured) in &files {
-        let path = worktree.join(relative);
-        let metadata = fs::symlink_metadata(&path)?;
-        ensure!(
-            captured.still_matches(&path, &metadata)?,
-            "input changed before capture completed: {}",
-            relative.display()
-        );
-    }
-    for relative in absent {
-        ensure!(
-            fs::symlink_metadata(worktree.join(&relative)).is_err_and(|e| is_absent(&e)),
-            "deleted input reappeared: {}",
-            relative.display()
-        );
-    }
-    let mut objects = BTreeMap::new();
-    let mut tree = Tree::default();
-    for (relative, input) in files {
-        tree.insert(&relative, input, &mut objects)?;
-    }
-    let root_bytes = tree.encode(&mut objects)?;
-    let root = Digest::of(&root_bytes);
-    objects.insert(root.hash().to_owned(), root_bytes);
-    let captured = CapturedRoot { root, objects };
-    captured.verify()?;
-    Ok(captured)
 }
-
 fn is_absent(error: &std::io::Error) -> bool {
     matches!(
         error.kind(),
@@ -182,6 +249,89 @@ fn is_absent(error: &std::io::Error) -> bool {
     )
 }
 
+fn ensure_directory_ancestry(worktree: &Path, relative: &Path) -> Result<bool> {
+    let Some(parent) = relative.parent() else {
+        return Ok(true);
+    };
+    let mut prefix = PathBuf::new();
+    for component in parent.components() {
+        match component {
+            Component::Normal(name) => prefix.push(name),
+            Component::CurDir => continue,
+            _ => bail!("invalid worktree path: {}", relative.display()),
+        }
+        let path = worktree.join(&prefix);
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                bail!(
+                    "refusing to capture through symlinked directory: {}",
+                    prefix.display()
+                );
+            }
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => return Ok(false),
+            Err(error) if is_absent(&error) => return Ok(false),
+            Err(error) => {
+                return Err(error).with_context(|| format!("stat {}", prefix.display()));
+            }
+        }
+    }
+    Ok(true)
+}
+
+#[cfg(unix)]
+fn directory_signatures(
+    worktree: &Path,
+    paths: &[PathBuf],
+) -> Result<BTreeMap<PathBuf, Signature>> {
+    let mut directories = BTreeSet::from([PathBuf::new()]);
+    for path in paths {
+        let mut parent = path.parent();
+        while let Some(directory) = parent {
+            directories.insert(directory.to_path_buf());
+            if directory.as_os_str().is_empty() {
+                break;
+            }
+            parent = directory.parent();
+        }
+    }
+    let mut signatures = BTreeMap::new();
+    for relative in directories {
+        let path = if relative.as_os_str().is_empty() {
+            worktree.to_path_buf()
+        } else {
+            worktree.join(&relative)
+        };
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if is_absent(&error) => continue,
+            Err(error) => return Err(error.into()),
+        };
+        if !metadata.is_dir() && !metadata.file_type().is_symlink() {
+            // A stable file replacing a tracked directory hides its
+            // descendants; their paths are classified as deletions.
+            continue;
+        }
+        ensure!(
+            metadata.is_dir() && !metadata.file_type().is_symlink(),
+            "workspace ancestry is not a directory: {}",
+            relative.display()
+        );
+        signatures.insert(relative, Signature::new(&metadata));
+    }
+    Ok(signatures)
+}
+
+fn unsupported_kind(metadata: &fs::Metadata) -> std::io::Error {
+    std::io::Error::new(
+        if metadata.is_dir() {
+            std::io::ErrorKind::NotADirectory
+        } else {
+            std::io::ErrorKind::InvalidData
+        },
+        "unsupported workspace input kind",
+    )
+}
 fn validate_policy(policy: &CapturePolicy) -> Result<()> {
     for excluded in &policy.excluded {
         ensure!(
@@ -206,20 +356,263 @@ enum Captured {
     },
     Symlink {
         target: String,
-        signature: Signature,
     },
 }
 
-impl Captured {
-    fn still_matches(&self, path: &Path, metadata: &fs::Metadata) -> Result<bool> {
-        match self {
-            Self::File {
-                bytes, signature, ..
-            } => Ok(signature == &Signature::new(metadata)
-                && fs::read(path)?.as_slice() == bytes.as_slice()),
-            Self::Symlink { target, signature } => Ok(signature == &Signature::new(metadata)
-                && fs::read_link(path)?.to_str() == Some(target)),
+enum InputStamp {
+    File {
+        signature: Signature,
+        executable: bool,
+    },
+    Symlink(String),
+}
+
+impl InputStamp {
+    fn matches(&self, input: &Captured) -> bool {
+        match (self, input) {
+            (
+                Self::File {
+                    signature,
+                    executable,
+                },
+                Captured::File {
+                    signature: current,
+                    executable: current_executable,
+                    ..
+                },
+            ) => signature == current && executable == current_executable,
+            (Self::Symlink(target), Captured::Symlink { target: current }) => target == current,
+            _ => false,
         }
+    }
+}
+
+#[cfg(unix)]
+fn workspace_stamp(_worktree: &Path, relative: &Path, root: &File) -> std::io::Result<InputStamp> {
+    let (parent, name) = open_parent(root, relative)?;
+    if let Some(target) = read_link_at(&parent, &name)? {
+        return Ok(InputStamp::Symlink(target));
+    }
+    let descriptor = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if descriptor < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let file = unsafe { File::from_raw_fd(descriptor) };
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(unsupported_kind(&metadata));
+    }
+    Ok(InputStamp::File {
+        signature: Signature::new(&metadata),
+        executable: executable(&metadata),
+    })
+}
+
+#[cfg(not(unix))]
+fn workspace_stamp(worktree: &Path, relative: &Path) -> std::io::Result<InputStamp> {
+    let path = worktree.join(relative);
+    let metadata = fs::symlink_metadata(&path)?;
+    if metadata.file_type().is_symlink() {
+        let target = fs::read_link(path)?
+            .into_os_string()
+            .into_string()
+            .map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "non-UTF-8 symlink target")
+            })?;
+        Ok(InputStamp::Symlink(target))
+    } else if metadata.is_file() {
+        Ok(InputStamp::File {
+            signature: Signature::new(&metadata),
+            executable: executable(&metadata),
+        })
+    } else {
+        Err(unsupported_kind(&metadata))
+    }
+}
+
+impl Captured {
+    fn still_matches(
+        &self,
+        worktree: &Path,
+        relative: &Path,
+        #[cfg(unix)] root: &File,
+    ) -> Result<bool> {
+        let current = workspace_input(
+            worktree,
+            relative,
+            #[cfg(unix)]
+            root,
+        )?;
+        Ok(match (self, current) {
+            (
+                Self::File {
+                    bytes,
+                    executable,
+                    signature,
+                },
+                Self::File {
+                    bytes: current_bytes,
+                    executable: current_executable,
+                    signature: current_signature,
+                },
+            ) => {
+                signature == &current_signature
+                    && executable == &current_executable
+                    && bytes == &current_bytes
+            }
+            (Self::Symlink { target }, Self::Symlink { target: current }) => target == &current,
+            _ => false,
+        })
+    }
+}
+
+#[cfg(unix)]
+fn workspace_input(_worktree: &Path, relative: &Path, root: &File) -> std::io::Result<Captured> {
+    let (parent, name) = open_parent(root, relative)?;
+    if let Some(target) = read_link_at(&parent, &name)? {
+        return Ok(Captured::Symlink { target });
+    }
+
+    let descriptor = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if descriptor < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut file = unsafe { File::from_raw_fd(descriptor) };
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(unsupported_kind(&metadata));
+    }
+    let signature = Signature::new(&metadata);
+    let executable = executable(&metadata);
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    let after = file.metadata()?;
+    if signature != Signature::new(&after) {
+        return Err(std::io::Error::other("file changed while capturing"));
+    }
+    Ok(Captured::File {
+        bytes,
+        executable,
+        signature,
+    })
+}
+
+#[cfg(unix)]
+fn read_link_at(parent: &File, name: &CString) -> std::io::Result<Option<String>> {
+    use std::os::unix::ffi::OsStringExt;
+
+    let mut buffer = vec![0_u8; 256];
+    loop {
+        let length = unsafe {
+            libc::readlinkat(
+                parent.as_raw_fd(),
+                name.as_ptr(),
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+            )
+        };
+        if length >= 0 {
+            let length = length as usize;
+            if length < buffer.len() {
+                buffer.truncate(length);
+                let target = std::ffi::OsString::from_vec(buffer);
+                let target = target.into_string().map_err(|_| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, "non-UTF-8 symlink target")
+                })?;
+                return Ok(Some(target));
+            }
+            if buffer.len() >= 4096 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "symlink target exceeds capture limit",
+                ));
+            }
+            buffer.resize((buffer.len() * 2).min(4096), 0);
+            continue;
+        }
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::EINVAL) {
+            return Ok(None);
+        }
+        return Err(error);
+    }
+}
+
+#[cfg(unix)]
+fn open_parent(root: &File, relative: &Path) -> std::io::Result<(File, CString)> {
+    let mut components = relative.components().peekable();
+    let mut current = root.try_clone()?;
+    let mut leaf = None;
+    while let Some(component) = components.next() {
+        let Component::Normal(name) = component else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "workspace path is not relative and normalized",
+            ));
+        };
+        let name = CString::new(name.as_bytes()).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in workspace path")
+        })?;
+        if components.peek().is_none() {
+            leaf = Some(name);
+            break;
+        }
+        if read_link_at(&current, &name)?.is_some() {
+            return Err(std::io::Error::from_raw_os_error(libc::ELOOP));
+        }
+        let descriptor = unsafe {
+            libc::openat(
+                current.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if descriptor < 0 {
+            let error = std::io::Error::last_os_error();
+            if read_link_at(&current, &name)?.is_some() {
+                return Err(std::io::Error::from_raw_os_error(libc::ELOOP));
+            }
+            return Err(error);
+        }
+        current = unsafe { File::from_raw_fd(descriptor) };
+    }
+    leaf.map(|name| (current, name)).ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "empty workspace path")
+    })
+}
+
+#[cfg(not(unix))]
+fn workspace_input(worktree: &Path, relative: &Path) -> std::io::Result<Captured> {
+    let path = worktree.join(relative);
+    let metadata = fs::symlink_metadata(&path)?;
+    if metadata.file_type().is_symlink() {
+        let target = fs::read_link(path)?
+            .into_os_string()
+            .into_string()
+            .map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "non-UTF-8 symlink target")
+            })?;
+        Ok(Captured::Symlink { target })
+    } else if metadata.is_file() {
+        Ok(Captured::File {
+            bytes: fs::read(path)?,
+            executable: executable(&metadata),
+            signature: Signature::new(&metadata),
+        })
+    } else {
+        Err(unsupported_kind(&metadata))
     }
 }
 
@@ -308,10 +701,15 @@ struct Signature {
     modified: Option<SystemTime>,
     executable: bool,
     kind: u8,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
 }
 
 impl Signature {
     fn new(metadata: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+
         let kind = if metadata.file_type().is_symlink() {
             2
         } else if metadata.is_file() {
@@ -324,11 +722,24 @@ impl Signature {
             modified: metadata.modified().ok(),
             executable: executable_mode(metadata),
             kind,
+            #[cfg(unix)]
+            identity: (
+                metadata.dev(),
+                metadata.ino(),
+                metadata.ctime(),
+                metadata.ctime_nsec(),
+            ),
         }
     }
 }
 
-fn git_paths(root: &Path, git: &dyn Fn(&Path) -> Command) -> Result<Vec<PathBuf>> {
+#[derive(Debug, PartialEq, Eq)]
+struct GitInventory {
+    paths: Vec<PathBuf>,
+    gitlinks: BTreeSet<PathBuf>,
+}
+
+fn git_paths(root: &Path, git: &dyn Fn(&Path) -> Command) -> Result<GitInventory> {
     let output = git(root)
         .args([
             "ls-files",
@@ -344,7 +755,7 @@ fn git_paths(root: &Path, git: &dyn Fn(&Path) -> Command) -> Result<Vec<PathBuf>
         "git ls-files failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    output
+    let paths = output
         .stdout
         .split(|byte| *byte == 0)
         .filter(|path| !path.is_empty())
@@ -352,7 +763,34 @@ fn git_paths(root: &Path, git: &dyn Fn(&Path) -> Command) -> Result<Vec<PathBuf>
             let path = std::str::from_utf8(path).context("non-UTF-8 worktree path")?;
             Ok(PathBuf::from(path))
         })
-        .collect()
+        .collect::<Result<Vec<_>>>()?;
+    let staged = git(root)
+        .args(["ls-files", "--stage", "-z"])
+        .output()
+        .context("run git ls-files --stage")?;
+    ensure!(
+        staged.status.success(),
+        "git ls-files --stage failed: {}",
+        String::from_utf8_lossy(&staged.stderr)
+    );
+    let mut gitlinks = BTreeSet::new();
+    for record in staged
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|r| !r.is_empty())
+    {
+        let Some(separator) = record.iter().position(|byte| *byte == b'\t') else {
+            bail!("malformed git index inventory entry");
+        };
+        let (header, tail) = record.split_at(separator);
+        let path = &tail[1..];
+        if header.starts_with(b"160000 ") {
+            gitlinks.insert(PathBuf::from(
+                std::str::from_utf8(path).context("non-UTF-8 gitlink path")?,
+            ));
+        }
+    }
+    Ok(GitInventory { paths, gitlinks })
 }
 
 fn excluded(path: &Path, policy: &CapturePolicy) -> bool {
@@ -428,7 +866,7 @@ fn excluded(path: &Path, policy: &CapturePolicy) -> bool {
 }
 
 fn safe_link(
-    worktree: &Path,
+    _worktree: &Path,
     link: &Path,
     target: &str,
     policy: &CapturePolicy,
@@ -451,6 +889,7 @@ fn safe_link(
     if target_path.is_absolute() {
         return false;
     }
+    let mut requires_directory = target.ends_with('/') || target.ends_with("/.") || target == ".";
     let Some(parent) = link.parent() else {
         return false;
     };
@@ -465,19 +904,13 @@ fn safe_link(
     let mut hops = 0;
     while let Some(component) = pending.pop_front() {
         if component == "." {
-            if !resolved.as_os_str().is_empty()
-                && !fs::symlink_metadata(worktree.join(&resolved))
-                    .is_ok_and(|metadata| metadata.is_dir())
-            {
+            if !captured_directory(&resolved, captured_paths) {
                 return false;
             }
             continue;
         }
         if component == ".." {
-            if !resolved.as_os_str().is_empty()
-                && !fs::symlink_metadata(worktree.join(&resolved))
-                    .is_ok_and(|metadata| metadata.is_dir())
-            {
+            if !captured_directory(&resolved, captured_paths) {
                 return false;
             }
             if !resolved.pop() {
@@ -485,26 +918,14 @@ fn safe_link(
             }
             continue;
         }
-        if !resolved.as_os_str().is_empty()
-            && !fs::symlink_metadata(worktree.join(&resolved))
-                .is_ok_and(|metadata| metadata.is_dir())
-        {
+        if !captured_directory(&resolved, captured_paths) {
             return false;
         }
         resolved.push(component);
         if excluded(&resolved, policy) {
             return false;
         }
-        let metadata = match fs::symlink_metadata(worktree.join(&resolved)) {
-            Ok(metadata) => metadata,
-            Err(_) => return false,
-        };
-        if metadata.file_type().is_symlink() {
-            let Some(link_target) = links.get(&resolved) else {
-                // An ignored or excluded intermediate symlink is outside the
-                // captured tree and cannot safely participate in resolution.
-                return false;
-            };
+        if let Some(link_target) = links.get(&resolved) {
             hops += 1;
             if hops > 40 {
                 return false;
@@ -514,28 +935,39 @@ fn safe_link(
             if !push_components(&mut target_components, Path::new(link_target)) {
                 return false;
             }
+            if target_components.is_empty() {
+                return false;
+            }
+            if pending.is_empty()
+                && (link_target.ends_with('/') || link_target.ends_with("/.") || link_target == ".")
+            {
+                requires_directory = true;
+            }
             target_components.append(&mut pending);
             pending = target_components;
-        } else if !pending.is_empty() && !metadata.is_dir() {
-            // A file cannot be traversed as a directory, even if a later
-            // lexical `..` would otherwise make the final path look safe.
+        } else if captured_paths.contains(&resolved) {
+            // A captured regular file cannot be traversed as a directory, even
+            // if a later lexical `..` would otherwise make the final path safe.
+            if !pending.is_empty() || requires_directory {
+                return false;
+            }
+        } else if !captured_directory(&resolved, captured_paths) {
             return false;
         }
     }
-    // A final target must exist in the captured tree. Directories are implicit
-    // in the tree encoding, so any captured descendant represents the path.
-    if resolved.as_os_str().is_empty() {
+    // Final directories are implicit in the captured tree.
+    if resolved.as_os_str().is_empty() || captured_directory(&resolved, captured_paths) {
         return true;
     }
-    let final_path = worktree.join(&resolved);
-    let Ok(metadata) = fs::symlink_metadata(final_path) else {
-        return false;
-    };
-    (metadata.is_file() && captured_paths.contains(&resolved))
-        || (metadata.is_dir()
+    captured_paths.contains(&resolved) && !links.contains_key(&resolved) && !requires_directory
+}
+
+fn captured_directory(path: &Path, captured_paths: &BTreeSet<PathBuf>) -> bool {
+    path.as_os_str().is_empty()
+        || (!captured_paths.contains(path)
             && captured_paths
                 .iter()
-                .any(|path| path.starts_with(&resolved)))
+                .any(|captured| captured.starts_with(path)))
 }
 
 #[cfg(unix)]
@@ -553,9 +985,47 @@ fn executable(metadata: &fs::Metadata) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::CapturedRoot;
+    use super::{CapturePolicy, CapturedRoot, safe_link};
     use crate::{Digest, Entry, ObjectStore, encode_directory};
-    use std::collections::BTreeMap;
+    use std::{
+        collections::{BTreeMap, BTreeSet},
+        fs,
+        path::{Path, PathBuf},
+    };
+
+    #[test]
+    fn safe_link_rejects_escape_when_live_directory_replaces_captured_symlink() {
+        let worktree = tempfile::tempdir().unwrap();
+        fs::create_dir(worktree.path().join("x")).unwrap();
+        fs::write(worktree.path().join("payload"), b"captured payload").unwrap();
+        let links = BTreeMap::from([
+            (PathBuf::from("x"), ".".to_owned()),
+            (PathBuf::from("escape"), "x/../payload".to_owned()),
+        ]);
+        let captured_paths = BTreeSet::from([
+            PathBuf::from("escape"),
+            PathBuf::from("payload"),
+            PathBuf::from("x"),
+        ]);
+        let policy = CapturePolicy::default();
+
+        assert!(safe_link(
+            worktree.path(),
+            Path::new("x"),
+            ".",
+            &policy,
+            &links,
+            &captured_paths,
+        ));
+        assert!(!safe_link(
+            worktree.path(),
+            Path::new("escape"),
+            "x/../payload",
+            &policy,
+            &links,
+            &captured_paths,
+        ));
+    }
 
     #[test]
     fn store_into_persists_root_and_file_objects() {

@@ -28,6 +28,7 @@ fn approving_an_expired_parked_token_exits_unsuccessfully() {
         device_kind: None,
         device_policy: None,
         bound_peer: None,
+        allow_topics: Vec::new(),
     })
     .unwrap();
     drop(db);

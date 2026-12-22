@@ -1662,6 +1662,19 @@ _The multi-wave programme that makes sandbox and egress reporting truthful, adds
 
 - [~] 764. Add bounded Jobs alongside Sessions. The [v0 contract change](openspec/changes/add-job-contract-v0/tasks.md) tracks the shared crates and consumer verification. Ship local execution, then SSH and Fly against the public contract. The separately released hosted service consumes that contract after the OSS portability gate. See the [architecture and delivery gates](docs/rfcs/jobs.md) and [draft v0 spec](docs/rfcs/job-spec-v0.md). Coordinate launch admission, providers and remote workers with BB 763.
 
+### BD. Native client (desktop, web, mobile)
+
+_A fully native graphical client in Rust that keeps the TUI's zones, actions and render rules and shares its logic by extraction, not re-implementation: a thegn-owned wgpu + winit UI layer, a substrate-free UI core lifted out of `thegn-host`, and a daemon-published view model so a browser or phone needs neither git nor the state database. Reopens the THE-40 GUI-lane record; the TUI stays the reference frontend and never depends on the GUI. Detail lives in the openspec change `add-native-client`; it builds on `add-runtime-session-split` and `add-ui-component-contract`._
+
+- [ ] 771. M0 contract hardening — `thegn-proto` split, hello-first decoding, connection-owned detach, server-enforced read-only observer, browser WebSocket ticket, published frame fixtures, reconnecting `thegn-client`, `check-wasm` gate (openspec: `add-native-client`)
+- [ ] 772. M1 one attached pane in a desktop window — `thegn-ui-core` (geometry, pane tree, render + idle policy), `thegn-term` (emulator seam + key/mouse encoder), `gui/` workspace with the wgpu renderer and desktop shell
+- [ ] 773. M1.5 web + Android spikes — wasm-capable emulator, browser transport, the same pane in a browser and an emulator
+- [ ] 774. M2 split tree + tabs — session model and `SessionOp` reducer shared by loop, wire and daemon (phases 1–2 of `add-runtime-session-split`)
+- [ ] 775. M3 sidebar, panel and status from the daemon — view-model DTOs, subscriber-gated view stream, build/fit/paint split over a text-measure seam
+- [ ] 776. M4 actions, palette and keymap — neutral key type, zone reducers, routed action registry with shrink-only ratchets
+- [ ] 777. M5 web product — static bundle serving, IME, clipboard, TLS-only remote
+- [ ] 778. M6 mobile product — iOS + Android shells, soft keyboard accessory row, touch, adaptive one-zone layout
+
 ### AI-free mode (audience-widener)
 
 - [~] 511. AI-free mode — run as a pure terminal workspace/worktree manager, no agents/proxy/LLM

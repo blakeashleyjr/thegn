@@ -25,6 +25,24 @@ impl Collector for NotImplemented {
     fn close(&mut self) {}
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct NotOnThisOs(pub CollectorId);
+impl Collector for NotOnThisOs {
+    fn id(&self) -> CollectorId {
+        self.0
+    }
+    fn cadence(&self) -> Cadence {
+        Cadence::Static
+    }
+    fn discover(&mut self, _env: &Env) -> Health {
+        Health::Absent(Absent::NotOnThisOs)
+    }
+    fn sample(&mut self, _ctx: &TickCtx, _frame: &mut MonitorFrame) -> Result<(), CollectError> {
+        Ok(())
+    }
+    fn close(&mut self) {}
+}
+
 pub fn stub_collectors() -> Vec<Box<dyn Collector>> {
     CollectorId::ALL
         .into_iter()

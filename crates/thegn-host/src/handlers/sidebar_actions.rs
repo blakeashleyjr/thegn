@@ -305,27 +305,23 @@ pub(crate) fn delete_folder(
                 if let Err(e) = db.del_folder(folder_id) {
                     tracing::warn!(target: "thegn::sidebar", error = %e, "folder delete not persisted");
                 }
-                if let Some(key) = &key {
-                    // Exact-key deletes — NOT a LIKE prefix. The key is
-                    // `{slug}/folder:{id}` with no trailing delimiter, so
-                    // `folder:1` is a strict prefix of `folder:10`/`:12`/…; a
-                    // prefix delete would wipe those sibling folders' persisted
-                    // collapse/pin state. toggle_collapse/toggle_pin unpersist
-                    // these same keys exactly, so match that.
-                    // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
-                    let _ = db.del_ui_state(
-                        crate::handlers::sidebar_persist::SIDEBAR_SCOPE,
-                        &format!("collapse:{key}"),
-                    );
-                    let _ = db.del_ui_state(
-                        crate::handlers::sidebar_persist::SIDEBAR_SCOPE,
-                        &format!("pin:{key}"),
-                    ); // best-effort: cache write: pin state unpersist; toggle_pin does the same
-                }
             }
             Err(e) => {
                 warn_folder_delete_open_error(&e);
             }
+        }
+        if let Some(key) = &key {
+            // Exact-key deletes — NOT a prefix delete. The key is
+            // `{slug}/folder:{id}` with no trailing delimiter, so
+            // `folder:1` is a strict prefix of `folder:10`/`:12`/…; a
+            // prefix delete would wipe those sibling folders' persisted
+            // collapse/pin state. toggle_collapse/toggle_pin unpersist
+            // these same keys exactly, so match that. These are client
+            // preferences: they go whether or not the workspace state opened.
+            crate::client_prefs::update(|prefs| {
+                prefs.sidebar.clear_key(&format!("collapse:{key}"));
+                prefs.sidebar.clear_key(&format!("pin:{key}"));
+            });
         }
         if refresh_tx.send(RefreshKind::Model).is_ok()
             && let Some(waker) = &waker

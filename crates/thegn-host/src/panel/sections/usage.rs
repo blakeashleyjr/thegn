@@ -323,6 +323,7 @@ mod tests {
             PanelWidth::Full => (150, 38),
         };
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &m,
             ui: &u,
             cols,
@@ -415,6 +416,7 @@ mod tests {
             ..Default::default()
         };
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &m,
             ui: &u,
             cols: 30,

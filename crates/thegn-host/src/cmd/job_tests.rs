@@ -54,6 +54,17 @@ fn job_run_parses_the_runner_and_deadline_flags() {
 }
 
 #[test]
+fn job_run_parses_clippy_and_nextest_recipes() {
+    for (recipe, expected) in [
+        ("cargo-clippy", Recipe::CargoClippy),
+        ("cargo-nextest", Recipe::CargoNextest),
+    ] {
+        let args = run_args(&["job", "run", recipe]);
+        assert_eq!(args.recipe.recipe(), expected);
+    }
+}
+
+#[test]
 fn job_run_accepts_only_the_closed_recipe_set() {
     for argv in [
         &["job", "run"][..],
@@ -90,7 +101,7 @@ fn job_route_reports_valid_and_invalid_ssh_bindings_without_building_a_runner() 
 
 #[test]
 fn job_is_a_stable_channel_verb() {
-    // Selected runners are Sprites and Vercel only, both stable-channel.
+    // Sprites, Vercel and SSH selected runners are stable-channel.
     let cli = parse(&["job", "run", "cargo-build"]).unwrap();
     assert_eq!(
         crate::experimental_command(cli.command.as_ref().unwrap()),
@@ -338,4 +349,65 @@ fn a_not_started_refusal_reads_as_a_plain_failure() {
     assert!(text.starts_with("job not started: "), "{text}");
     assert!(!text.contains("unproven"), "{text}");
     assert!(!text.contains("may have run"), "{text}");
+}
+
+/// A refused (ambiguous) project block selects no runner. `job run` used to
+/// fall through to `[jobs] runner` there, running the recipe on the global
+/// runner while `job route` reported the same project as refused.
+#[test]
+fn a_refused_project_block_does_not_fall_back_to_the_global_runner() {
+    use thegn_core::config::{JobsOverlay, RunnerSource, WorkspaceConfig};
+    let dir = tempfile::tempdir().unwrap();
+    let bound = dir.path().join("org-a").join("shared");
+    let other = dir.path().join("org-b").join("shared");
+    let mut cfg = Config::default();
+    cfg.jobs.runner = "global-runner".into();
+    cfg.workspace.insert(
+        "shared".into(),
+        WorkspaceConfig {
+            repo_path: Some(bound.display().to_string()),
+            jobs: JobsOverlay {
+                runner: Some("project-runner".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    let choice = cfg.repo_job_runner(&other);
+    assert!(
+        matches!(choice.source, RunnerSource::Refused(_)),
+        "{choice:?}"
+    );
+    let error = requested_runner(None, &choice).unwrap_err().to_string();
+    assert!(error.contains("project overlay refused"), "{error}");
+    assert!(error.contains("--runner"), "{error}");
+    // A blank flag is no flag: it must not reopen the global fallback either.
+    assert!(requested_runner(Some("  "), &choice).is_err());
+    // An explicit runner is the visible override.
+    assert_eq!(requested_runner(Some("ci"), &choice).unwrap(), "ci");
+
+    // The bound checkout keeps its project binding, including when a blank
+    // `--runner` is passed instead of falling through to the global key.
+    let project = cfg.repo_job_runner(&bound);
+    assert_eq!(project.source, RunnerSource::Project);
+    assert_eq!(project.env, "project-runner");
+    assert_eq!(requested_runner(None, &project).unwrap(), "project-runner");
+    assert_eq!(
+        requested_runner(Some("  "), &project).unwrap(),
+        "project-runner"
+    );
+
+    // A project with no binding reads the global key, and a config with
+    // neither reports that none is selected.
+    let plain = dir.path().join("org-c").join("plain");
+    let global = cfg.repo_job_runner(&plain);
+    assert_eq!(global.source, RunnerSource::Global);
+    assert_eq!(requested_runner(None, &global).unwrap(), "global-runner");
+    assert_eq!(
+        requested_runner(Some(""), &global).unwrap(),
+        "global-runner"
+    );
+    let unset = Config::default().repo_job_runner(&plain);
+    let error = requested_runner(None, &unset).unwrap_err().to_string();
+    assert!(error.contains("no job runner is selected"), "{error}");
 }

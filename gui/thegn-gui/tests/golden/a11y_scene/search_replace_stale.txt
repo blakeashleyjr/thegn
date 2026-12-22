@@ -1,0 +1,11 @@
+window "thegn"
+  dialog "Search and replace" [modal]
+    button "Close" (actionable)
+    textfield "Search file contents" (actionable) -- "Regex off; case-sensitive off; whole-word off; scope selected worktree; include all files; exclude none" = "main"
+    textfield "Replacement" [focused] (actionable) = "start"
+    textfield "Include globs" (actionable) = ""
+    textfield "Exclude globs" (actionable) = ""
+    button "Regex" [unchecked] (actionable)
+    button "Case" [unchecked] (actionable)
+    button "Whole word" [unchecked] (actionable)
+    text "The files changed since the preview, so nothing was written. Preview again (Enter) to replace against the current files."

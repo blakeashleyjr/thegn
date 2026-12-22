@@ -44,12 +44,29 @@ pub(crate) fn classify_with_config<'a>(
     cfg: &thegn_core::config::Config,
     profile_name: &str,
 ) -> CommandIntent<'a> {
+    let worktree = cmd::mcp::startup_worktree();
+    classify_with_config_for_worktree(command, cfg, profile_name, &worktree)
+}
+
+/// Startup classification with an explicit worktree, so tests can exercise the
+/// same resolver without changing the process cwd.
+pub(crate) fn classify_with_config_for_worktree<'a>(
+    command: Option<&'a Command>,
+    cfg: &thegn_core::config::Config,
+    profile_name: &str,
+    worktree: &Path,
+) -> CommandIntent<'a> {
     // Startup intent follows the same effective scope resolution used to list
     // and invoke MCP state tools.
     if let Some(Command::Mcp {
         action: cmd::mcp::Action::Serve { scopes, .. },
     }) = command
-        && cmd::mcp::serve_scope_is_read_only(cfg, scopes.as_deref(), profile_name)
+        && cmd::mcp::serve_scope_is_read_only_for_worktree(
+            cfg,
+            scopes.as_deref(),
+            profile_name,
+            worktree,
+        )
     {
         return CommandIntent::StateReadOnly;
     }
@@ -87,6 +104,7 @@ fn classify_command(command: &Command) -> CommandIntent<'_> {
             | cmd::config::Action::Explain { .. } => SourceInspection,
             cmd::config::Action::Edit | cmd::config::Action::Set { .. } => Recovery,
         },
+        Command::Creds { .. } => SourceInspection,
         Command::Api { action } => match action {
             cmd::api::Action::List { json } => Static(StaticIntent::ApiList { json: *json }),
             cmd::api::Action::Coverage { json } => {
@@ -179,6 +197,7 @@ fn classify_command(command: &Command) -> CommandIntent<'_> {
         | Command::Serve { .. }
         | Command::Session { .. }
         | Command::Events { .. }
+        | Command::Views { .. }
         | Command::Attach { .. }
         | Command::Pair { .. }
         | Command::Daemon { .. }

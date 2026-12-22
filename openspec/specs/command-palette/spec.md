@@ -95,6 +95,12 @@ selectable; the selected index SHALL continue to refer only to result rows.
 - **WHEN** the user presses Escape in All mode
 - **THEN** the palette closes and the underlying frame is restored unchanged
 
+#### Scenario: Explain a configuration key
+
+- **WHEN** the user selects Explain configuration key and enters a setting key
+- **THEN** the key's effective value, contributing layers, and applicable
+  reload or repository clamp status are shown for the active or selected repo
+
 ### Requirement: Prefix-routed search modes
 
 The palette SHALL support prefix-routed modes (e.g. All, Files, Content, Git, Symbols). Files search MUST use a synchronous, gitignore-aware in-process walk and the pure-Rust fuzzy matcher, with gitignored paths available as a second pass. Content search MUST use the in-process ignore walker and regex matcher rather than shelling out to an external palette process. Search work runs off the event loop.
@@ -263,3 +269,20 @@ navigate to the existing in-process views and MUST NOT execute the CLI.
 
 - **WHEN** the user searches the palette for `logs tail`
 - **THEN** the System diagnostic logs action is selectable
+
+### Requirement: CLI spellings discover their equivalent UI actions
+
+Where a public CLI operation has an equivalent typed UI action, each client’s
+command palette SHALL match that action by its task name and the corresponding
+CLI command path. Selecting the match MUST dispatch through the existing typed
+action route, preserving its context checks, prompts, validation,
+authorization, confirmation, and result handling. A command without an
+equivalent UI operation MUST be documented in the CLI/UI inventory with its
+reason for exclusion or the parity owner.
+
+#### Scenario: Search by a CLI command path
+
+- **WHEN** the user searches for `thegn ci runs`, `thegn merge list`,
+  `thegn diff`, or `thegn search`
+- **THEN** the corresponding CI, merge queue, diff, or search UI action is
+  available and runs through its existing action route

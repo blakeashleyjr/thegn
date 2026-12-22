@@ -81,7 +81,23 @@ revision-fenced operation batch and returns `LayoutApplyReply`, and
 to other subscribers; a future remote focus notification requires explicit
 origin-client routing. These frames SHALL remain outside the generic
 observer-kind vocabulary so the THE-105 shared-roster bootstrap and filter
-contract remains unchanged.
+contract remains unchanged. Clients SHALL ignore unknown fields when decoding
+`SessionModel`, `LayoutDelta` and `LayoutApplyReply` so additive server replies
+remain readable across releases. `ApplyLayoutRequest` SHALL remain strict and
+reject unknown fields.
+
+#### Scenario: An additive reply field preserves compatibility
+
+- **WHEN** a client decodes a session or layout reply containing an unknown
+  field added by a newer server
+- **THEN** it decodes the known reply fields and continues processing the
+  session
+
+#### Scenario: An unknown request field is rejected
+
+- **WHEN** the server decodes an `ApplyLayoutRequest` containing an unknown
+  field
+- **THEN** it rejects the request
 
 #### Scenario: A split in one client appears in another
 

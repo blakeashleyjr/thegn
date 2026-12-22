@@ -46,7 +46,12 @@ fn candidate(env_name: &str, config: &EnvProviderConfig, name: &str) -> Result<O
     let account = registry::account_fingerprint(provider, &authority, &credential_ref);
     let controller = thegn_svc::vps::controller::controller_id()
         .context("vps-ssh: controller identity is unavailable")?;
-    let identity = registry::ScopedKey::new(provider, &authority, &account, &controller, name)
+    let resource = if provider == "fly" {
+        thegn_svc::fly::app_name(name)
+    } else {
+        name.to_owned()
+    };
+    let identity = registry::ScopedKey::new(provider, &authority, &account, &controller, &resource)
         .context("vps-ssh: configured provider identity is invalid")?;
     Ok(Some(Candidate {
         env_name: env_name.to_owned(),
@@ -137,10 +142,16 @@ fn resolve_ip(cfg: &Config, name: &str, provider_env: Option<&str>) -> Result<(C
     // rows must not be hidden by a scoped hit or an API fallback.
     let legacy = registry::read_checked(name)
         .context("vps-ssh: legacy ledger record is unreadable; refusing to guess its address")?;
-    if let Some(row) = scoped
-        && row.record.state == "ready"
-        && !row.record.ip.is_empty()
-    {
+    if selected.provider == "fly" && scoped.is_none() {
+        anyhow::bail!(
+            "vps-ssh: scoped Fly ownership is absent; refusing provider address fallback"
+        );
+    }
+    if let Some(row) = scoped {
+        anyhow::ensure!(
+            row.record.state == "ready" && !row.record.ip.is_empty(),
+            "vps-ssh: scoped provider lifecycle is unresolved; refusing address fallback"
+        );
         return Ok((selected, row.record.ip));
     }
     if let Some(record) = &legacy {
@@ -260,6 +271,17 @@ mod tests {
         let selected = select_candidate(&config, "same-name", None).unwrap();
         assert_eq!(selected.env_name, "work");
         assert_eq!(selected.provider, "hetzner");
+    }
+
+    #[test]
+    fn fly_bridge_candidate_uses_the_canonical_app_scope() {
+        let _state = crate::testenv::IsolatedState::new();
+        let config = config_with(&[("fly", "fly", "FLY_TOKEN")]);
+        let selected = select_candidate(&config, "same-name", None).unwrap();
+        assert_eq!(
+            selected.identity.name(),
+            &thegn_svc::fly::app_name("same-name")
+        );
     }
 
     #[test]
