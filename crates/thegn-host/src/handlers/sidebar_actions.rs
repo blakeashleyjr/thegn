@@ -39,6 +39,12 @@ pub(crate) fn rename_folder(
     if name.is_empty() {
         return "Folder name is empty".into();
     }
+    // A synthetic (negative) id has no DB row yet: the deferred rename would
+    // match nothing, misreport the name as taken, and revert. Same guard as
+    // `delete_folder`.
+    if folder_id_is_pending(folder_id) {
+        return "Folder is still being created; try renaming it again shortly".into();
+    }
     // Folder names are unique per workspace (case-insensitive, trimmed —
     // `ensure_folder`'s rule). A rename onto a sibling's name would make
     // filing-by-name land in whichever twin the DB lists first.
@@ -337,6 +343,16 @@ pub(crate) fn delete_folder(
     }
 }
 
+/// The index of the live **terminal** group named `name`. Terminal names are
+/// only unique among terminals (`ops/shell` is a legal terminal name), so a
+/// worktree group can share the name and must never be the one closed.
+fn live_terminal_group(session: &crate::session::Session, name: &str) -> Option<usize> {
+    session
+        .worktrees
+        .iter()
+        .position(|g| g.name == name && g.kind == crate::session::GroupKind::Terminal)
+}
+
 /// Close the terminal named `name`: end its live session group (if loaded) and
 /// delete its DB row so it doesn't resurrect on restart.
 pub(crate) fn close_terminal(
@@ -346,8 +362,9 @@ pub(crate) fn close_terminal(
 ) {
     // Live group: the same close path worktrees use (panes torn down, layout
     // persisted, focus restored).
-    let had_live = cx.session.worktrees.iter().any(|g| g.name == name);
-    if let Some(gi) = cx.session.worktrees.iter().position(|g| g.name == name) {
+    let live = live_terminal_group(cx.session, name);
+    let had_live = live.is_some();
+    if let Some(gi) = live {
         crate::handlers::worktree_delete::perform_close(cx, vec![gi]);
     }
     // DB row: optimistic removal + deferred delete.
@@ -564,6 +581,109 @@ mod folder_name_tests {
 
         assert_eq!(status, "A folder named \"READY\" already exists");
         assert_eq!(model.sidebar_db_folders.len(), 1);
+    }
+
+    #[test]
+    fn renaming_a_pending_folder_is_refused_without_an_optimistic_edit() {
+        if !crate::platform::sound_process::test_support::UNIX {
+            return;
+        }
+        let (waker, _fixture) = crate::platform::sound_process::test_support::test_waker();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut model = FrameModel {
+            sidebar_db_folders: vec![folder(-1, "/repo", "New folder")],
+            ..FrameModel::default()
+        };
+        let mut sb = SidebarState::default();
+        let session = crate::session::Session::default();
+
+        let status = rename_folder(&session, &mut sb, &mut model, -1, "Renamed", &tx, &waker);
+
+        assert!(status.contains("still being created"), "{status}");
+        assert_eq!(model.sidebar_db_folders[0].name, "New folder");
+        assert!(sb.optimistic_db_edit_at.is_none(), "no optimistic edit");
+        assert!(rx.try_recv().is_err(), "no deferred DB write was started");
+    }
+
+    #[test]
+    fn closing_a_terminal_never_closes_a_same_named_worktree_group() {
+        if !crate::platform::sound_process::test_support::UNIX {
+            return;
+        }
+        let _state = crate::testenv::IsolatedState::new();
+        let (waker, _fixture) = crate::platform::sound_process::test_support::test_waker();
+        let (refresh_tx, _refresh_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut session = crate::session::Session {
+            id: "/repo".into(),
+            worktrees: vec![
+                crate::session::WorktreeGroup::new(
+                    "app/home",
+                    crate::session::GroupKind::Home,
+                    "/repo",
+                ),
+                crate::session::WorktreeGroup::new(
+                    "ops/shell",
+                    crate::session::GroupKind::Branch,
+                    "/repo/ops-shell",
+                ),
+            ],
+            active: 1,
+        };
+        let (pane_tx, _pane_rx) = tokio::sync::mpsc::channel(1);
+        let mut panes = crate::panes::Panes::new(pane_tx);
+        let mut model = FrameModel::default();
+        let mut sb = SidebarState::default();
+        let mut drawer_runtime = crate::drawer_state::DrawerRuntime::default();
+        let mut active_menu = None;
+        let mut pending = None;
+        let mut need_relayout = false;
+        let cfg = thegn_core::config::Config::default();
+
+        close_terminal(
+            &mut DeleteCtx {
+                session: &mut session,
+                panes: &mut panes,
+                model: &mut model,
+                sb: &mut sb,
+                drawer_runtime: &mut drawer_runtime,
+                active_menu: &mut active_menu,
+                pending: &mut pending,
+                need_relayout: &mut need_relayout,
+                waker: &waker,
+                cfg: &cfg,
+                center: crate::compositor::Rect::full(80, 24),
+                confirm_delete: true,
+                group_indexed_state: crate::handlers::tab_keys::GroupIndexedState {
+                    respawn_crash_count: &mut Default::default(),
+                    shell_watchdog_fired: &mut Default::default(),
+                    shell_watchdog_extended: &mut Default::default(),
+                },
+            },
+            "ops/shell",
+            &refresh_tx,
+        );
+
+        assert_eq!(session.worktrees.len(), 2, "the worktree group survives");
+        assert_eq!(session.worktrees[1].name, "ops/shell");
+        assert_eq!(model.status, "No terminal named \"ops/shell\"");
+    }
+
+    #[test]
+    fn live_terminal_group_matches_only_terminal_groups() {
+        let session = crate::session::Session {
+            id: "/repo".into(),
+            worktrees: vec![
+                crate::session::WorktreeGroup::new(
+                    "ops/shell",
+                    crate::session::GroupKind::Branch,
+                    "/repo/ops-shell",
+                ),
+                crate::session::WorktreeGroup::terminal("ops/shell"),
+            ],
+            active: 0,
+        };
+        assert_eq!(live_terminal_group(&session, "ops/shell"), Some(1));
+        assert_eq!(live_terminal_group(&session, "absent"), None);
     }
 
     #[test]
