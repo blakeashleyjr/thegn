@@ -2703,6 +2703,12 @@
       ]
     },
     {
+      "issue": "THE-3665",
+      "project": "Workspace Product & Observability",
+      "changes": [],
+      "no_spec_rationale": "Already implemented in the lane base by 0a15825c5b, eaa2e9d075, and db54523f0b; this lane adds no implementation or spec change."
+    },
+    {
       "issue": "THE-3687",
       "project": "Client API & Remote Access",
       "changes": [
