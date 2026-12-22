@@ -286,9 +286,7 @@ impl DetailOverlay {
                     .flat_map(|entry| {
                         let hline = crate::caps::active_glyphs().box_h;
                         let heading = format!("{hline}{hline} {} {hline}{hline}", entry.job_name);
-                        std::iter::once(heading)
-                            .chain(entry.text.lines().map(str::to_string))
-                            .collect::<Vec<_>>()
+                        std::iter::once(heading).chain(entry.text.lines().map(str::to_string))
                     })
                     .collect();
                 // The producer's `log_tail` is these same entries (heading +
@@ -307,15 +305,16 @@ impl DetailOverlay {
             if let Some(summary) = log_summary {
                 lines.push(glyph_decorated_log_line(summary));
             }
+            // Move each line into its cell: the tail is already owned here.
             let rows: Vec<Vec<Cell>> = lines
-                .iter()
+                .into_iter()
                 .map(|line| {
-                    let tone = if thegn_core::ci::line_is_failure(line) {
+                    let tone = if thegn_core::ci::line_is_failure(&line) {
                         Tok::Hue(Hue::Red)
                     } else {
                         Tok::Slot(S::Dim)
                     };
-                    vec![Cell::Text(line.clone(), tone)]
+                    vec![Cell::Text(line, tone)]
                 })
                 .collect();
             secs.push(Section::Table(TableSection {
