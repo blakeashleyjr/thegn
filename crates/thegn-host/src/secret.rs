@@ -85,6 +85,7 @@ pub fn resolve_stored(account: &str) -> Option<String> {
 /// key with confirmed absence. File fallback is still checked so headless
 /// first use works when the keyring is unavailable and the file store is
 /// readable.
+#[allow(dead_code)]
 pub fn resolve_stored_identity(account: &str) -> anyhow::Result<Option<String>> {
     let keyring = SecretRef::parse(&format!("keyring:{account}"), BareAs::Literal);
     let keyring_failure = match resolve_ref_for_outcome(&keyring, "stored-identity") {

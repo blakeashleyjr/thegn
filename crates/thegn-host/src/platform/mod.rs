@@ -326,6 +326,7 @@ pub(crate) fn is_runnable_tool(path: &std::path::Path) -> bool {
 
 /// Make a job-shim wrapper script executable (mode 0755 on unix; no-op
 /// elsewhere, where the wrappers are never written).
+#[allow(dead_code)]
 pub(crate) fn make_shim_executable(path: &std::path::Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {

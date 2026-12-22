@@ -1007,6 +1007,7 @@ fn open_confined_regular_for_bounded_read(
 /// link itself (neither file nor dir), so we resolve the target via
 /// `fs::metadata`; a `seen` set of canonical dirs guards against symlink cycles.
 /// A link resolving outside the config directory and `/nix/store` is skipped.
+#[allow(dead_code)]
 fn collect_agent_config_files_for(
     dir: &Path,
     allow_plugins: bool,
@@ -1131,6 +1132,7 @@ fn slash_rel(rel: &Path) -> String {
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn collect_agent_config_files(dir: &Path) -> Vec<(std::path::PathBuf, String, bool)> {
     collect_agent_config_files_for(dir, false)
 }
@@ -2338,6 +2340,7 @@ const ACCOUNT_HOME_MAX_FILES: usize = 8 * 1024;
 /// past `max_files`, a budget expiry, or retained bytes past `cap` (after hook
 /// stripping, which can expand compact settings JSON) is an `Err` — the whole
 /// account is refused rather than partially buffered/published.
+#[allow(dead_code)]
 fn read_account_files(
     walked: Vec<(std::path::PathBuf, String, bool)>,
     is_claude: bool,
