@@ -749,12 +749,7 @@ fn schema_lock_path(database: &Path) -> PathBuf {
 
 fn open_schema_lock(database: &Path) -> Result<std::fs::File> {
     let path = schema_lock_path(database);
-    std::fs::OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .open(&path)
+    crate::fsperm::open_or_create_owner_only_lock(&path)
         .map_err(|e| anyhow::anyhow!("open schema lease {}: {e}", path.display()))
 }
 
@@ -1105,6 +1100,9 @@ pub struct Db {
     /// Shared-cache URI of a named in-memory database, so [`Db::open_peer`]
     /// can reach it (SQLite reports an empty filename for memory databases).
     memory_uri: Option<String>,
+    /// True when this read-only handle used SQLite's immutable URI mode, so a
+    /// peer keeps the same no-write, no-sidecar contract.
+    immutable_read_only: bool,
     /// Counts this handle in [`live_db_handles`] until it is dropped.
     _live: LiveHandle,
     /// Gate slot held for the connection's lifetime when opened via [`Db::open`]; declared
@@ -1228,6 +1226,7 @@ fn spawn_semantic_sweep(path: PathBuf) -> std::io::Result<std::thread::JoinHandl
                     _live: LiveHandle::new(),
                     _slot: None,
                     memory_uri: None,
+                    immutable_read_only: false,
                 };
                 if let Err(error) = sweep_missing_semantic_files(&sweep_db, 512) {
                     tracing::warn!(%error, "semantic prune sweep failed");
@@ -1294,6 +1293,8 @@ impl Db {
     /// Open another connection to the same backing store as this handle.
     /// Named in-memory databases stay alive while the original handle is held,
     /// which lets daemon workers release the service mutex before resolution.
+    /// A read-only handle yields a read-only peer with the same immutable or
+    /// WAL-aware mode.
     pub fn open_peer(&self) -> Result<Db> {
         if let Some(uri) = &self.memory_uri {
             let conn = Connection::open_with_flags(
@@ -1309,6 +1310,15 @@ impl Db {
         } else {
             let path = connection_file(&self.conn)
                 .ok_or_else(|| anyhow::anyhow!("database connection has no backing path"))?;
+            if self.conn.is_readonly("main")? {
+                let peer = if self.immutable_read_only {
+                    Self::open_read_only_at(&path)?
+                } else {
+                    Self::open_read_only_wal_at(&path)?
+                };
+                return peer
+                    .ok_or_else(|| anyhow::anyhow!("database backing file disappeared"));
+            }
             Self::open_existing_write_at(&path)?
                 .ok_or_else(|| anyhow::anyhow!("database backing file disappeared"))
         }
@@ -1318,11 +1328,13 @@ impl Db {
     /// changing journal mode, or running startup pruning. Callers must hold the
     /// shared maintenance lease before using the returned handle.
     pub fn open_existing_write_at(path: &std::path::Path) -> Result<Option<Db>> {
+        refuse_real_state_write(path);
         // Only a missing file is absence. A directory, a dangling link or a
         // path that cannot be inspected is an error, not an empty store.
         if !Self::read_only_file_exists(path)? {
             return Ok(None);
         }
+        restrict_database_files_to_owner(path);
         let conn = Connection::open_with_flags(
             path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -1350,6 +1362,7 @@ impl Db {
             startup_pruned_notifications: 0,
             _slot: None,
             memory_uri: None,
+            immutable_read_only: false,
             _live: LiveHandle::new(),
         }))
     }
@@ -1971,7 +1984,7 @@ impl Db {
         let shared = shared_db_path(&path);
         let mut db = Self::init_shared(conn, &shared, &path, busy_timeout)
             .map_err(|error| add_open_context(error, &path))?;
-        let _ = crate::fsperm::restrict_to_owner(&path); // best-effort: hardening: a failed chmod must never block DB open
+        restrict_database_files_to_owner(&path);
         // The common fast-path init (user_version already current) skips the
         // startup prunes so a plain open takes NO write lock. Run them once
         // per process here. A skip under write contention still consumes this
@@ -2036,7 +2049,7 @@ impl Db {
         if let Some(shared) = canonical_shared_database(path) {
             let db = Self::init_shared(conn, &shared, path, busy_timeout)
                 .map_err(|error| add_open_context(error, path))?;
-            let _ = crate::fsperm::restrict_to_owner(path); // best-effort: hardening: a failed chmod must never block DB open
+            restrict_database_files_to_owner(path);
             Ok(db)
         } else {
             let db = Self::init_with(
@@ -2047,7 +2060,7 @@ impl Db {
                 busy_timeout,
             )
             .map_err(|error| add_open_context(error, path))?;
-            let _ = crate::fsperm::restrict_to_owner(path); // best-effort: hardening: a failed chmod must never block DB open
+            restrict_database_files_to_owner(path);
             Ok(db)
         }
     }
@@ -2102,6 +2115,9 @@ impl Db {
         let lease = open_schema_lock(&database)?;
         try_shared_lock(&lease, &database)?;
 
+        if operation.access() == SchemaRequirementAccess::ReadWrite {
+            restrict_database_files_to_owner(path);
+        }
         let flags = match operation.access() {
             SchemaRequirementAccess::Read => rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
             SchemaRequirementAccess::ReadWrite => rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
@@ -2130,6 +2146,7 @@ impl Db {
                 _live: LiveHandle::new(),
                 _slot: None,
                 memory_uri: None,
+                immutable_read_only: false,
             },
             operation,
             _schema_lease: lease,
@@ -2163,6 +2180,7 @@ impl Db {
             _live: LiveHandle::new(),
             _slot: None,
             memory_uri: None,
+            immutable_read_only: false,
         }))
     }
 
@@ -2199,6 +2217,7 @@ impl Db {
             _live: LiveHandle::new(),
             _slot: None,
             memory_uri: None,
+            immutable_read_only: true,
         }))
     }
 
@@ -2273,6 +2292,7 @@ impl Db {
         path: &std::path::Path,
         busy_timeout: std::time::Duration,
     ) -> Result<Connection> {
+        restrict_database_files_to_owner(path);
         let conn = Connection::open(path)?;
         conn.busy_timeout(busy_timeout)?;
         let ver = query_user_version(&conn).with_context(|| {
@@ -2326,13 +2346,16 @@ impl Db {
         refuse_real_state_write(path);
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|error| add_open_context(error.into(), path))?;
+            let _ = crate::fsperm::restrict_dir_to_owner(dir); // best-effort: hardening: a failed chmod must never block DB open
         }
         let busy_timeout = std::time::Duration::from_millis(5000);
         let conn = Self::open_connection(path, busy_timeout)
             .map_err(|error| add_open_context(error, path))?;
         let shared = canonical_shared_database(path);
-        Self::init_with(conn, true, shared.as_deref(), Some(path), busy_timeout)
-            .map_err(|error| add_open_context(error, path))
+        let db = Self::init_with(conn, true, shared.as_deref(), Some(path), busy_timeout)
+            .map_err(|error| add_open_context(error, path))?;
+        restrict_database_files_to_owner(path);
+        Ok(db)
     }
 
     fn init_with(
@@ -2474,6 +2497,7 @@ impl Db {
                 _live: LiveHandle::new(),
                 _slot: None,
                 memory_uri: None,
+                immutable_read_only: false,
             });
         }
 
@@ -2595,6 +2619,7 @@ impl Db {
                 _live: LiveHandle::new(),
                 _slot: None,
                 memory_uri: None,
+                immutable_read_only: false,
             });
         }
         // Forward migration of an existing database: keep a verified, rotated copy
@@ -3512,6 +3537,7 @@ impl Db {
             _live: LiveHandle::new(),
             _slot: None,
             memory_uri: None,
+            immutable_read_only: false,
         };
         // Full inits (fresh DB / migration) prune inline; the common fast-path
         // open skips this and relies on the once-per-process prune in `open()`.
@@ -3878,6 +3904,16 @@ fn shm_sidecar(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push("-shm");
     PathBuf::from(name)
+}
+
+/// Tighten the database file and any already-existing WAL/SHM sidecars to
+/// owner-only. Missing files are ignored, and a symlink at a sidecar path is
+/// not followed.
+fn restrict_database_files_to_owner(path: &Path) {
+    let _ = crate::fsperm::restrict_to_owner(path); // best-effort: hardening: a failed chmod must never block DB open
+    for sidecar in [wal_sidecar(path), shm_sidecar(path)] {
+        let _ = crate::fsperm::restrict_existing_regular_to_owner(&sidecar); // best-effort: hardening: a failed chmod must never block DB open
+    }
 }
 
 /// Run the bounded semantic-file prune until it reaches the terminal slice.

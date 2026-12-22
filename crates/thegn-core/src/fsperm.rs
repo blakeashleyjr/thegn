@@ -818,6 +818,123 @@ pub fn create_owner_only_exclusive(path: &Path) -> std::io::Result<std::fs::File
     Ok(file)
 }
 
+/// Open or create an owner-only regular lock file without following a
+/// final-component symlink. The file is never truncated, and an existing
+/// file with wider permissions is tightened on the opened descriptor.
+pub fn open_or_create_owner_only_lock(path: &Path) -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use nix::fcntl::{OFlag, open};
+        use nix::sys::stat::{Mode, SFlag, fchmod, fstat};
+        use nix::unistd::geteuid;
+        let fd = open(
+            path,
+            OFlag::O_RDWR | OFlag::O_CREAT | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            Mode::from_bits_truncate(0o600),
+        )
+        .map_err(nix_io_error)?;
+        let stat = fstat(&fd).map_err(nix_io_error)?;
+        if !mode_is_file_type(stat.st_mode, SFlag::S_IFREG)
+            || stat.st_uid != geteuid().as_raw()
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "lock path is not an owned regular file",
+            ));
+        }
+        if stat.st_mode & 0o777 != 0o600 {
+            fchmod(&fd, Mode::from_bits_truncate(0o600)).map_err(nix_io_error)?;
+        }
+        Ok(std::fs::File::from(fd))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            // Open a final reparse point itself instead of following it, and
+            // deny delete sharing so the verified path cannot be replaced
+            // before the DACL is applied to the same object.
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        if !file.metadata()?.file_type().is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "lock path is not a regular file",
+            ));
+        }
+        restrict_to_owner(path)?;
+        Ok(file)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "owner-only lock files are unavailable on this platform",
+        ))
+    }
+}
+
+/// Tighten an existing regular file to owner-only without following a final
+/// symlink. Missing paths are ignored; a symlink or non-regular entry is
+/// refused rather than chmodded through.
+pub fn restrict_existing_regular_to_owner(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        match open_regular_file(path, true) {
+            Ok(file) => file.set_permissions(std::fs::Permissions::from_mode(0o600)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+        let file = match std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        if !file.metadata()?.file_type().is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "path is not a regular file",
+            ));
+        }
+        restrict_to_owner(path)?;
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        match std::fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.file_type().is_file() => restrict_to_owner(path),
+            Ok(_) => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "path is not a regular file",
+            )),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+}
+
 /// Verify that `path`'s parent directory is owned by the current user and not
 /// writable by another local user, so pathname replacement is not possible.
 fn ensure_trusted_parent_directory(path: &Path) -> std::io::Result<()> {

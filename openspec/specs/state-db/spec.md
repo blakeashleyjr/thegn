@@ -73,6 +73,13 @@ via SQLite `user_version`, and any schema change MUST bump `user_version` and
 provide a forward migration. On Unix, an empty or relative
 `XDG_STATE_HOME` MUST be ignored in favor of `$HOME/.local/state`.
 
+The state database, any live WAL/SHM sidecars, and the schema lease lock SHALL
+be owner-private where the platform supports file permissions. A write open
+SHALL restrict the database file before SQLite can create sidecars and SHALL
+tighten any already-existing wider-mode sidecars. Opening or creating the
+schema lease SHALL NOT follow a final-component symlink and SHALL refuse a
+non-regular or foreign-owned target.
+
 #### Scenario: Forward migration on open
 
 - **WHEN** the host opens a DB whose `user_version` is older than the current
@@ -89,6 +96,18 @@ provide a forward migration. On Unix, an empty or relative
 - **WHEN** a legacy `tab_layout` row cannot be decoded during the v6 migration
 - **THEN** the migration warns, preserves the entire legacy table, and database
   initialization continues with a fresh layout
+
+#### Scenario: Write open tightens a legacy wide-mode database
+
+- **WHEN** a write open finds an existing database or WAL/SHM sidecar with
+  wider permissions
+- **THEN** the database file is restricted before SQLite can create sidecars
+  and existing sidecars are tightened to owner-only
+
+#### Scenario: Schema lease path is a symlink
+
+- **WHEN** the schema lease path is a symbolic link
+- **THEN** opening the lease is refused without modifying the link target
 
 ### Requirement: State database open failures are recoverable
 
@@ -151,6 +170,10 @@ command's first-run behavior; an existing database that cannot be read SHALL
 remain distinguishable from absence and SHALL not be treated as an empty local
 store. Static CLI help SHALL complete before state startup.
 
+A read-only handle SHALL only produce read-only peers, preserving whether the
+handle used the immutable or WAL-aware view. A peer of an immutable handle
+SHALL NOT create WAL or SHM sidecars or write the database.
+
 #### Scenario: Read-only reports use state mounted read-only
 
 - **WHEN** `info`, `env show`, or `wt list` runs with an initialized state
@@ -176,6 +199,12 @@ store. Static CLI help SHALL complete before state startup.
 - **THEN** its diagnostic identifies the sandbox restriction and directs the
   caller to retry through the allowed host or daemon path
 - **AND** the diagnostic does not expose the database path
+
+#### Scenario: A read-only handle opens a peer
+
+- **WHEN** a caller obtains a peer connection from a read-only handle
+- **THEN** the peer refuses writes
+- **AND** a peer of an immutable handle creates neither WAL nor SHM sidecars
 
 ### Requirement: Existing-only database opens reject non-file paths
 
@@ -854,10 +883,13 @@ operation SHALL declare minimum readable/writable schema requirements and its
 required tables/columns, distinct from migration authority. A client MAY use a
 compatible older schema without permission to migrate it.
 Compatibility access SHALL join the schema lease and SHALL NOT initialize,
-migrate, prune, or advance `user_version`. If a required table, column, guard,
-or side effect is unavailable, the operation SHALL refuse before issuing
-incompatible SQL or return an explicit degraded result; it SHALL NOT silently
-report ordinary success.
+migrate, prune, or advance `user_version`. The schema lease SHALL be opened or
+created owner-private without following a final-component symlink, and a
+read-write compatibility open SHALL restrict the database file and any existing
+sidecars before SQLite opens them. If a required table, column, guard, or side
+effect is unavailable, the operation SHALL refuse before issuing incompatible
+SQL or return an explicit degraded result; it SHALL NOT silently report
+ordinary success.
 
 #### Scenario: A git-only operation is compatible with the older schema
 
@@ -878,6 +910,13 @@ report ordinary success.
 
 - **WHEN** a controller migration and a client compatibility open overlap
 - **THEN** the client observes one lease-protected schema version, executes only declared-compatible operations, and never advances the schema
+
+#### Scenario: A compatibility open uses owner-private state files
+
+- **WHEN** a read-write compatibility operation opens an existing database with
+  wider file permissions or an existing wider-mode sidecar
+- **THEN** the schema lease is created or opened owner-only without following a
+  symlink, and the database and sidecars are tightened before SQLite opens them
 
 ### Requirement: CI job logs are cached bounded and pre-redacted
 
