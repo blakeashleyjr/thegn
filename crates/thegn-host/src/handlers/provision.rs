@@ -391,10 +391,14 @@ pub(crate) fn handle_sandbox_retry_choice(
     wake_loop: std::sync::Arc<dyn Fn() + Send + Sync>,
     start_runtime: RuntimeStarter,
 ) -> bool {
-    let active_key = session
-        .worktrees
-        .get(session.active)
-        .map(|g| (g.name.clone(), g.active_tab));
+    let active_group = session.worktrees.get(session.active);
+    let active_key = active_group.map(|g| (g.name.clone(), g.active_tab));
+    // Only a path-less (terminal) group is pinned by its NAME. The pin registry
+    // shares one namespace between worktree paths and group names, and terminal
+    // names are not deduped against worktree group names, so pinning a worktree
+    // group's name would silently strip the sandbox from a later terminal that
+    // happens to share it.
+    let active_pathless = active_group.is_some_and(|g| g.path.is_empty());
     match choice {
         // Retry: clear the provider failure cooldown + any run-on-host pin so it
         // re-attempts the REAL env; if still down the blocked-launch handler
@@ -455,14 +459,16 @@ pub(crate) fn handle_sandbox_retry_choice(
         // Run on host: pin the worktree to the host so the respawn degrades
         // instead of re-blocking; don't re-prompt (host was chosen explicitly).
         // Terminal groups have no worktree path, and their materialize route
-        // keys the pin by group name. Pin both identities so either launch
-        // route honors the explicit choice.
+        // keys the pin by group name, so a path-less group is pinned by name;
+        // a worktree group is pinned by its path only.
         menu::MenuChoice::SandboxRunOnHost => {
             if let Some(wt) = active_wt {
                 crate::agent::request_force_host(&wt.to_string_lossy());
             }
             if let Some(key) = active_key {
-                crate::agent::request_force_host(&key.0);
+                if active_pathless {
+                    crate::agent::request_force_host(&key.0);
+                }
                 materialize_failed.remove(&key);
                 prewarm_failed.remove(&key);
                 halt_dismissed.insert(key);
@@ -3931,6 +3937,51 @@ mod tests {
         ));
         assert!(!crate::agent::force_host_requested(group_name));
         crate::agent::clear_force_host(group_name);
+    }
+
+    /// Run-on-host for a WORKTREE group pins its path, never its bare group
+    /// name: terminal names are not deduped against worktree group names, and
+    /// the terminal materialize route honors a name pin by dropping the chosen
+    /// sandbox, so a name pin would leak onto a same-named terminal.
+    #[test]
+    fn run_on_host_for_a_worktree_group_does_not_pin_its_group_name() {
+        let group_name = "worktree-run-on-host-name-leak";
+        let path = "/tmp/build-host-1/worktree-run-on-host-name-leak";
+        crate::agent::clear_force_host(group_name);
+        crate::agent::clear_force_host(path);
+        let session = Session {
+            worktrees: vec![WorktreeGroup::new(group_name, GroupKind::Branch, path)],
+            active: 0,
+            ..Session::default()
+        };
+        let mut materialize_failed = std::collections::HashSet::new();
+        let mut prewarm_failed = std::collections::HashSet::new();
+        let mut halt_dismissed = std::collections::HashSet::new();
+        let mut center_dormant = false;
+        let mut status = String::new();
+        let (start_tx, _start_rx) = tokio::sync::mpsc::unbounded_channel();
+        assert!(handle_sandbox_retry_choice(
+            &menu::MenuChoice::SandboxRunOnHost,
+            &thegn_core::config::Config::default(),
+            &session,
+            Some(std::path::Path::new(path)),
+            &mut materialize_failed,
+            &mut prewarm_failed,
+            &mut halt_dismissed,
+            &mut center_dormant,
+            &mut status,
+            &start_tx,
+            std::sync::Arc::new(|| {}),
+            std::sync::Arc::new(crate::sandbox_start::run),
+        ));
+        assert!(crate::agent::force_host_requested(path));
+        assert!(
+            !crate::agent::force_host_requested(group_name),
+            "a worktree group's name must not be pinned to the host"
+        );
+        assert!(halt_dismissed.contains(&(group_name.to_string(), 0)));
+        crate::agent::clear_force_host(group_name);
+        crate::agent::clear_force_host(path);
     }
 
     #[test]
