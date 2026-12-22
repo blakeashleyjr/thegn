@@ -812,6 +812,7 @@ mod tests {
             &db,
             &repo_root,
             &thegn_core::config::Config::default(),
+            &crate::panel::scope::PanelScope::current(String::new()),
             &mut hydrated,
         );
         assert_eq!(hydrated.notifications.len(), 1);
@@ -822,6 +823,7 @@ mod tests {
             &db,
             &repo_root,
             &thegn_core::config::Config::default(),
+            &crate::panel::scope::PanelScope::current(String::new()),
             &mut rehydrated,
         );
         assert!(

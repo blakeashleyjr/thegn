@@ -38,6 +38,8 @@ pub(crate) struct SpawnRequest {
     pub agent_launch: bool,
     pub recipe: Option<DaemonRecipe>,
     pub forked_from: Option<String>,
+    /// The live session that opened this one, when it ran inside a session.
+    pub parent_session: Option<String>,
     pub handoff: Option<HandoffOwner>,
     /// The launch's `{prompt_file}`: the session holds it for its whole life
     /// and removes it when it ends; a refused spawn drops (removes) it here.
@@ -175,6 +177,7 @@ pub(crate) async fn spawn_session(
         created_at_ms: super::now_ms(),
         pid: pty.pid,
         forked_from: request.forked_from,
+        parent_session: request.parent_session,
     };
     super::pty_diagnostics::record(&service.daemon_id, &request.id, pty.pid, "running", None);
     // Capture the pid before `pty` moves into the actor below: the
@@ -428,6 +431,8 @@ fn run_with_writer<'a>(
                     automation_origin: None,
                     pane_request_id: None,
                     secret_env_file_path: None,
+                    program: None,
+                    parent_session: None,
                 };
                 let snapshot = service.config.clone();
                 let launch = open.agent.as_ref().expect("fork agent").clone();
@@ -497,10 +502,10 @@ fn run_with_writer<'a>(
         let handoff_s = handoff
             .as_ref()
             .map(|(path, _owner)| path.to_string_lossy().into_owned());
-        let env = thegn_core::session_fork::compose_identity_env(
+        let mut env = thegn_core::session_fork::compose_identity_env(
             &env,
             &child_id,
-            &service.endpoint,
+            &service.endpoint(),
             plan.lineage(),
             handoff_s.as_deref(),
         );
@@ -511,6 +516,9 @@ fn run_with_writer<'a>(
                 })
             })
         });
+        // No bound endpoint (an in-process host before its socket is up):
+        // export nothing rather than an empty path, as `open` does.
+        env.retain(|(key, value)| key != "THEGN_CONTROL_SOCKET" || !value.is_empty());
         let info = spawn_session(
             service,
             SpawnRequest {
@@ -525,6 +533,7 @@ fn run_with_writer<'a>(
                 agent_launch: matches!(&recipe, DaemonRecipe::Agent { .. }),
                 recipe: Some(recipe),
                 forked_from: Some(plan.lineage().to_string()),
+                parent_session: None,
                 handoff: handoff.map(|(_path, owner)| owner),
                 prompt_file: None,
                 secret_env_file,

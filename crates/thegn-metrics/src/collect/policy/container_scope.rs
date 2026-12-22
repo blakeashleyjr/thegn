@@ -1,6 +1,6 @@
 //! Pure resolution rules for container cgroup v2 scopes.
 
-use std::path::PathBuf;
+use std::path::{Component, PathBuf};
 
 use super::cgroup_classify::{OwnerKind, classify, scope_dir};
 
@@ -25,13 +25,22 @@ pub fn scope_from_cgroup_line(line: &str) -> Option<PathBuf> {
     if relative.is_empty() {
         return None;
     }
-    Some(PathBuf::from(std::str::from_utf8(relative).ok()?))
+    let relative = std::str::from_utf8(relative).ok()?;
+    let path = PathBuf::from(relative);
+    if path.is_absolute()
+        || path
+            .components()
+            .any(|component| matches!(component, Component::ParentDir | Component::RootDir))
+    {
+        return None;
+    }
+    Some(path)
 }
 
 /// Return engine cgroup locations in the order they should be probed.
 /// The paths are relative to the cgroup v2 mount.
 pub fn fallback_candidates(id: &str, uid: u32) -> Vec<PathBuf> {
-    if id.is_empty() || id.contains('/') || id == "." || id == ".." {
+    if id.is_empty() || id.contains('/') || id.contains('\\') || id == "." || id == ".." {
         return Vec::new();
     }
     [
@@ -69,6 +78,14 @@ mod tests {
         assert_eq!(scope_from_cgroup_line("2:cpu,cpuacct:/docker/test"), None);
         assert_eq!(scope_from_cgroup_line("0::/"), None);
         assert_eq!(scope_from_cgroup_line("0::/user.slice/some.service"), None);
+        assert_eq!(
+            scope_from_cgroup_line("0::/system.slice/../docker-test.scope"),
+            None
+        );
+        assert_eq!(
+            scope_from_cgroup_line("0:://system.slice/docker-test.scope"),
+            None
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -96,5 +113,6 @@ mod tests {
             .map(PathBuf::from)
         );
         assert!(fallback_candidates("../escape", 1000).is_empty());
+        assert!(fallback_candidates("..\\escape", 1000).is_empty());
     }
 }

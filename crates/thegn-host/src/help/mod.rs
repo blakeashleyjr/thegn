@@ -202,6 +202,7 @@ mod tests {
             ..Default::default()
         };
         let ctx = crate::panel::sections::SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 42,

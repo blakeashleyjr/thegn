@@ -109,6 +109,24 @@ the requested item limit or its pagination cap leaves another page unfetched.
 - **THEN** the returned snapshot is marked truncated, even below the requested
   item limit
 
+#### Scenario: Todoist repeats a task across pages
+
+- **WHEN** Todoist returns the same task id on multiple pages
+- **THEN** the snapshot contains that task once and a duplicate does not count
+  toward the item limit
+
+#### Scenario: Repeated Todoist refresh
+
+- **WHEN** the daemon first sees a Todoist task after its account baseline,
+  notification routing records its row, and the daemon refreshes it again
+- **THEN** one durable inbox row and one new-item event exist for that task
+
+#### Scenario: Todoist rate limit recovers
+
+- **WHEN** Todoist returns HTTP 429 and a later account refresh succeeds
+- **THEN** the failed refresh is transient and the successful refresh returns
+  its tasks
+
 ### Requirement: Panel reports failed account refreshes
 
 The native Notifications panel SHALL display the stored refresh error beside
@@ -134,16 +152,66 @@ A `command` account whose configured `cwd` is not a directory SHALL fail to
 start and its probe SHALL report it unavailable, rather than running in the
 daemon's directory. An IMAP account using `LOGIN` SHALL send non-ASCII
 credentials as literals; `AUTHENTICATE PLAIN` continues to use its base64
-SASL payload. A non-ASCII mailbox name SHALL use modified UTF-7. The sender
-display SHALL use only the first mailbox and ignore comments when identifying
-its address or display name.
+SASL payload. A non-ASCII mailbox name SHALL use modified UTF-7. An IMAP
+error SHALL name the command and at most a recognized protocol response-code
+word, never unrecognized server text or a server-echoed credential. The
+sender display SHALL use only the first mailbox and ignore comments when
+identifying its address or display name. A command stream that exceeds the subprocess
+output bounds SHALL fail as incomplete. Dropping a command fetch future SHALL
+terminate the command's process group, reap the direct child, and publish no
+partial page.
+A `command` item's optional fields (`title`, `url`, `from`, `labels`, `due`,
+`updated_at`, `priority`) SHALL accept `null` as omitted; a non-null value of
+the wrong type SHALL fail the run. An item `id` SHALL be a string: a non-string
+`id` SHALL fail the run, while a missing or empty string `id` SHALL drop that
+item without failing the run.
+An IMAP `UID FETCH` SHALL request at most 8192 octets of the `From`, `Subject`
+and `Message-ID` headers per message, so one oversized header cannot fail the
+poll. A truncated `From` or `Subject` SHALL keep its available prefix; an
+incomplete `Message-ID` SHALL be treated as unavailable rather than linked.
+
+#### Scenario: Null optional command item fields
+
+- **WHEN** a `command` backend prints an item whose `title`, `url`, `from` or
+  `labels` is `null`
+- **THEN** the fetch reads that field as omitted and keeps the item
+
+#### Scenario: Command item ids
+
+- **WHEN** a `command` backend prints an item with a missing or empty string
+  `id`
+- **THEN** that item is dropped and the run succeeds
+- **AND** a non-string `id`, including `null`, fails the run
+
+#### Scenario: Oversized IMAP headers
+
+- **WHEN** a message's `From`, `Subject` or `Message-ID` header exceeds 8192
+  octets
+- **THEN** the IMAP fetch requests only the first 8192 octets of those headers
+  and still returns the item
+- **AND** a truncated `From` or `Subject` uses its available prefix
+
+#### Scenario: Truncated IMAP Message-ID
+
+- **WHEN** the 8192-octet header prefix ends inside a `Message-ID` value
+  before its closing `>`
+- **THEN** the item has no message link
+- **AND** a complete `Message-ID` in the fetched prefix still produces the
+  Gmail link
 
 #### Scenario: Endless pagination
 
 - **WHEN** a Todoist server keeps returning a next cursor and `thegn inbox
-  test` runs against it
+test` runs against it
 - **THEN** timed backend I/O fails with a timeout no later than the account's
   `timeout_secs`, including all pagination
+
+#### Scenario: Echoed IMAP response code
+
+- **WHEN** an IMAP server rejects authentication with a credential echoed as
+  the bracketed response-code word
+- **THEN** the authentication error does not contain the credential and only
+  a recognized response-code constant may be rendered
 
 #### Scenario: First mailbox sender display
 
@@ -155,3 +223,14 @@ its address or display name.
 
 - **WHEN** a `command` account sets `cwd` to a path that does not exist
 - **THEN** its fetch fails with `cwd not found` and its probe is unavailable
+
+#### Scenario: Oversized command output
+
+- **WHEN** a command writes a line beyond the subprocess output limit
+- **THEN** the fetch fails as incomplete instead of returning a partial page
+
+#### Scenario: Cancelled command fetch
+
+- **WHEN** the daemon cancels a command fetch by dropping its future
+- **THEN** the command's process group is terminated, its direct child is
+  reaped, and no partial page is published

@@ -97,6 +97,22 @@ async fn two_pages_are_joined_and_mapped() {
 }
 
 #[tokio::test]
+async fn repeated_ids_across_pages_are_returned_once_without_false_truncation() {
+    let p1 = r#"{"results":[{"id":"same","content":"One"}],"next_cursor":"c2"}"#;
+    let p2 = r#"{"results":[{"id":"same","content":"One again"}],"next_cursor":null}"#;
+    let (base, _) = fake(vec![http("200 OK", "", p1), http("200 OK", "", p2)]).await;
+
+    let page = backend(&base).fetch("", 1).await.unwrap();
+
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].id, "same");
+    assert!(
+        !page.truncated,
+        "a duplicate did not exceed the unique item limit"
+    );
+}
+
+#[tokio::test]
 async fn unauthorized_is_auth_and_hides_the_token() {
     let (base, _) = fake(vec![http("401 Unauthorized", "", "{}")]).await;
     let err = backend(&base).fetch("", 10).await.unwrap_err();
@@ -115,6 +131,44 @@ async fn rate_limited_carries_retry_after() {
     .await;
     let err = backend(&base).fetch("", 10).await.unwrap_err();
     assert_eq!(err, InboxError::RateLimited(Some(17)));
+}
+
+#[tokio::test]
+async fn a_rate_limited_fetch_can_succeed_on_the_next_refresh() {
+    let body = r#"{"results":[{"id":"after-limit","content":"Recovered"}],"next_cursor":null}"#;
+    let (base, _) = fake(vec![
+        http("429 Too Many Requests", "retry-after: 0\r\n", "{}"),
+        http("200 OK", "", body),
+    ])
+    .await;
+    let backend = backend(&base);
+
+    let first = backend.fetch("", 10).await.unwrap_err();
+    assert_eq!(first, InboxError::RateLimited(Some(0)));
+    assert_eq!(first.class(), super::super::InboxErrorClass::Transient);
+    let second = backend.fetch("", 10).await.unwrap();
+    assert_eq!(second.items.len(), 1);
+    assert_eq!(second.items[0].id, "after-limit");
+}
+
+#[tokio::test]
+async fn redirects_are_not_followed_with_the_account_token() {
+    let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target.local_addr().unwrap();
+    let redirect = format!(
+        "HTTP/1.1 302 Found\r\nlocation: http://{target_addr}/capture\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+    );
+    let (base, _) = fake(vec![redirect]).await;
+
+    let err = backend(&base).fetch("", 10).await.unwrap_err();
+
+    assert_eq!(err, InboxError::Api("HTTP 302".into()));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), target.accept())
+            .await
+            .is_err(),
+        "the account token must not be sent to a redirect target"
+    );
 }
 
 #[tokio::test]
@@ -173,7 +227,7 @@ async fn page_cap_with_a_pending_cursor_is_truncated() {
         .await
         .unwrap();
     assert_eq!(seen.lock().unwrap().len(), MAX_PAGES);
-    assert_eq!(page.items.len(), MAX_PAGES);
+    assert_eq!(page.items.len(), 1, "repeated ids are returned once");
     assert!(page.truncated, "pages were left unfetched");
 }
 
@@ -259,5 +313,65 @@ async fn the_operation_deadline_spans_every_page() {
     assert!(
         served.load(std::sync::atomic::Ordering::SeqCst) > 1,
         "the operation deadline fired before pagination was exercised"
+    );
+}
+
+/// HUNT2-perf-svc-23: fetches share one process-wide client. Two backends
+/// (one is built per poll) polling the same host reuse the pooled connection;
+/// a client built per fetch opened a second one.
+#[tokio::test]
+async fn fetches_share_one_client_and_its_connection_pool() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let accepts = std::sync::Arc::new(AtomicUsize::new(0));
+    let counted = accepts.clone();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            counted.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let body = r#"{"results":[{"id":"a1","content":"One"}],"next_cursor":null}"#;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                // Keep-alive: answer every request head on this connection.
+                let mut pending = Vec::new();
+                let mut buf = vec![0u8; 8192];
+                loop {
+                    match sock.read(&mut buf).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => pending.extend_from_slice(&buf[..n]),
+                    }
+                    while let Some(end) = pending.windows(4).position(|w| w == b"\r\n\r\n") {
+                        pending.drain(..end + 4);
+                        if sock.write_all(response.as_bytes()).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let token_path = dir.path().join("token");
+    let first = backend_with_file_token(&base, &token_path)
+        .fetch("", 10)
+        .await
+        .unwrap();
+    assert_eq!(first.items.len(), 1);
+    // The connection goes back to the pool once its driver task has run.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let second = backend_with_file_token(&base, &token_path)
+        .fetch("", 10)
+        .await
+        .unwrap();
+    assert_eq!(second.items.len(), 1);
+    assert_eq!(
+        accepts.load(Ordering::SeqCst),
+        1,
+        "the second fetch must reuse the first fetch's connection"
     );
 }

@@ -4,14 +4,15 @@
 
 # Files/paths excluded from ALL formatters.
 excludes = [
-  "*.kdl",            # no kdl formatter; layouts are hand-maintained
+  "*.kdl",                       # no kdl formatter; layouts are hand-maintained
   "*.lock",
   "LICENSE",
   "target/*",
   "result",
   ".direnv/*",
   ".git/*",
-  "vendor/termwiz/*", # Preserve exact upstream source outside the documented teardown patch.
+  "vendor/termwiz/*",            # Preserve exact upstream source outside the documented teardown patch.
+  "vendor/alacritty_terminal/*", # Likewise; the `pty` feature patch is in its PATCH.md.
 ]
 
 [formatter.rustfmt]

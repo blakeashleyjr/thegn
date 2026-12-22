@@ -1,0 +1,6 @@
+window "thegn"
+  dialog "Some files were not discarded" [modal] -- "Discarded 2 files; 2 left alone: src/main.rs: content changed since review src/view/diff.rs: path crosses a symlink"
+    button "Close" [focused, default] (actionable)
+  status "Notifications"
+    status "Warning notification: discarded 2; 2 left alone (see the list)" [live] (actionable)
+    button "Dismiss notification: discarded 2; 2 left alone (see the list)" (actionable)

@@ -83,6 +83,8 @@ const MAX_DEPTH: u8 = 4;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct DispatchRoster {
     pub rows: Vec<AgentDispatch>,
+    /// Sidebar-identical lane identity, folded by the off-loop sampler.
+    pub lanes: Vec<crate::sidebar_pipeline::Lane>,
     /// True when active rows or finished history were cut at the display caps.
     pub truncated: bool,
     /// Stage names in configured order. Empty ⇒ [`ordered_rows`] falls back to
@@ -198,6 +200,18 @@ impl RosterFence {
         }
         out
     }
+}
+
+/// Demand policy shared by the board and the ambient Pipeline panel. Seed and
+/// dirty signals remain event-driven; the cadence exists only for a live view.
+pub(crate) fn sample_demand(
+    seeded: bool,
+    dirty: bool,
+    board_live: bool,
+    panel_live: bool,
+    due: bool,
+) -> bool {
+    dirty || !seeded || ((board_live || panel_live) && due)
 }
 
 impl DispatchRoster {
@@ -1043,6 +1057,7 @@ mod tests {
         assert!(
             DispatchRoster {
                 rows: vec![],
+                lanes: vec![],
                 truncated: false,
                 stage_order: vec!["code".into()],
                 stale: None,
@@ -1053,12 +1068,23 @@ mod tests {
         assert!(
             DispatchRoster {
                 rows: vec![d(1, None, None, 0)],
+                lanes: vec![],
                 truncated: false,
                 stage_order: vec![],
                 stale: None,
             }
             .is_present()
         );
+    }
+
+    #[test]
+    fn closed_pipeline_surfaces_add_no_cadence_demand() {
+        assert!(!sample_demand(true, false, false, false, true));
+        assert!(!sample_demand(true, false, false, false, false));
+        assert!(sample_demand(true, false, false, true, true));
+        assert!(!sample_demand(true, false, false, true, false));
+        assert!(sample_demand(false, false, false, false, false));
+        assert!(sample_demand(true, true, false, false, false));
     }
 
     fn roster_of(ids: &[i64]) -> DispatchRoster {
