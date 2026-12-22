@@ -585,6 +585,14 @@ admission first, the open gets "daemon is shutting down". A daemon started by
 continues provider reaping, measurement scans, and reminder evaluation without
 a UI attached.
 
+The queues keep moving without a UI too. Every daemon sweeps merged worktrees
+past their grace period on its maintenance pass (`thegn help merge-queue`),
+and a `thegn serve` daemon drives an enabled PR queue on its own, without
+`[daemon] headless_producers` (`thegn help pr-queue`). A merge-queue drain the
+daemon runs (`merge.drain`) writes each transition to the queue row and the
+outcome to the notification inbox, so it finishes with nobody attached and a
+client that connects later sees where it got to.
+
 ## Turning it off
 
 `[daemon] enabled = false` runs every pane in-process, the way a plain

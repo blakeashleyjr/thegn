@@ -986,7 +986,8 @@ fn inbox_facts(
 }
 
 fn producer_facts(cfg: &Config, db: Option<&thegn_core::db::Db>) -> ProducerFacts {
-    // The daemon's own arming, so doctor never disagrees with what it runs.
+    // Local-pane arming fallback. A reachable daemon status reply is
+    // authoritative and includes the serving-daemon PR-queue override.
     let armed = crate::daemon::producers::armed_kinds_for(cfg, db);
     let leases = db
         .and_then(|d| d.producer_leases().ok())
