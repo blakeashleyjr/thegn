@@ -1056,8 +1056,9 @@ pub(crate) fn section_key(key: char, cursor: usize, ctx: MqKeyCtx) -> bool {
     // Only the cheap global `enabled` flag is read on the loop; the repo-scoped
     // resolution happens inside the spawn_blocking closures below, because
     // deriving the workspace slug shells out to git (see `repo::repo_name`) and
-    // the loop must never block on I/O.
-    let mq = ctx.cfg.clone();
+    // the loop must never block on I/O. The config is cloned (once) only by
+    // the arms that hand it to a worker: a refused or two-press-armed key
+    // must not copy the whole `Config` on the loop.
     let note = NoteWire {
         drive_tx: ctx.drive_tx.clone(),
         refresh_tx: ctx.refresh_tx.clone(),
@@ -1065,11 +1066,13 @@ pub(crate) fn section_key(key: char, cursor: usize, ctx: MqKeyCtx) -> bool {
     };
     match action {
         MqAction::AddCurrent => {
+            let mq = ctx.cfg.clone();
             let wt = ctx.active_wt.clone();
             ctx.model.status = "Merge queue: queueing current worktree…".into();
             tokio::task::spawn_blocking(move || note.send(add_worktree(&mq, &wt)));
         }
         MqAction::AddAll => {
+            let mq = ctx.cfg.clone();
             let wt = ctx.active_wt.clone();
             ctx.model.status = "Merge queue: queueing all eligible branches…".into();
             tokio::task::spawn_blocking(move || note.send(add_all(&mq, &wt)));
@@ -1080,7 +1083,7 @@ pub(crate) fn section_key(key: char, cursor: usize, ctx: MqKeyCtx) -> bool {
             };
             // Optimistic: drop the row now; the refresh confirms.
             ctx.model.panel.merge_queue.retain(|r| r.worktree != wt);
-            let mq = mq.clone();
+            let mq = ctx.cfg.clone();
             tokio::task::spawn_blocking(move || {
                 // Dequeue + un-file, so removing from the queue also pulls the
                 // worktree out of its "Merging"/"Needs attention" folder.
@@ -1265,7 +1268,7 @@ pub(crate) fn section_key(key: char, cursor: usize, ctx: MqKeyCtx) -> bool {
                 ctx.toasts,
                 ctx.drive_tx,
                 ctx.waker,
-                mq,
+                ctx.cfg.clone(),
                 ctx.active_wt.clone(),
             );
         }
@@ -1310,8 +1313,8 @@ pub(crate) fn sidebar_action(action: SidebarMq, ctx: MqKeyCtx) {
     // Only the cheap global `enabled` flag is read on the loop; the repo-scoped
     // resolution happens inside the spawn_blocking closures below, because
     // deriving the workspace slug shells out to git (see `repo::repo_name`) and
-    // the loop must never block on I/O.
-    let mq = ctx.cfg.clone();
+    // the loop must never block on I/O. One `Config` clone per dispatched
+    // action, none for a refused land.
     let note = NoteWire {
         drive_tx: ctx.drive_tx.clone(),
         refresh_tx: ctx.refresh_tx.clone(),
@@ -1320,16 +1323,19 @@ pub(crate) fn sidebar_action(action: SidebarMq, ctx: MqKeyCtx) {
     let wt = ctx.active_wt.clone();
     match action {
         SidebarMq::Add => {
+            let mq = ctx.cfg.clone();
             ctx.model.status = "Merge queue: queueing worktree…".into();
             tokio::task::spawn_blocking(move || note.send(add_worktree(&mq, &wt)));
         }
         SidebarMq::AddAll => {
+            let mq = ctx.cfg.clone();
             ctx.model.status = "Merge queue: queueing all eligible branches…".into();
             tokio::task::spawn_blocking(move || note.send(add_all(&mq, &wt)));
         }
         SidebarMq::Retry => {
             // enqueue is an upsert that resets the row to `queued`, so requeuing a
             // present row is exactly the add path.
+            let mq = ctx.cfg.clone();
             ctx.model.status = "Merge queue: requeueing…".into();
             tokio::task::spawn_blocking(move || note.send(add_worktree(&mq, &wt)));
         }
@@ -1337,7 +1343,7 @@ pub(crate) fn sidebar_action(action: SidebarMq, ctx: MqKeyCtx) {
             let wt_s = wt.to_string_lossy().to_string();
             // Optimistic: drop the row now; the refresh confirms.
             ctx.model.panel.merge_queue.retain(|r| r.worktree != wt_s);
-            let mq = mq.clone();
+            let mq = ctx.cfg.clone();
             tokio::task::spawn_blocking(move || {
                 // Dequeue + un-file: leaving the queue also leaves the folder.
                 note.send(match Db::open() {
@@ -1372,7 +1378,7 @@ pub(crate) fn sidebar_action(action: SidebarMq, ctx: MqKeyCtx) {
         }
         SidebarMq::Clear => {
             ctx.model.status = "Merge queue: clearing…".into();
-            let mq = mq.clone();
+            let mq = ctx.cfg.clone();
             tokio::task::spawn_blocking(move || note.send(clear_repo_note(&wt, &mq)));
         }
         SidebarMq::Drain => {
@@ -1382,7 +1388,7 @@ pub(crate) fn sidebar_action(action: SidebarMq, ctx: MqKeyCtx) {
                 ctx.toasts,
                 ctx.drive_tx,
                 ctx.waker,
-                mq,
+                ctx.cfg.clone(),
                 wt,
             );
         }

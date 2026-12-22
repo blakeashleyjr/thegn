@@ -80,6 +80,29 @@ pub(crate) struct MaterializeTx {
     pub rt: tokio::runtime::Handle,
 }
 
+/// Whether `(name, ti)` would be kicked at all: it has missing leaves and no
+/// in-flight, failed or creating owner. Cheap and allocation-free when nothing
+/// is missing (the steady state), so the loop calls it on every turn BEFORE
+/// building the launch inputs (sidebar override scan, leaf walks, channel
+/// handle clones) that `maybe_materialize` would otherwise discard.
+pub(crate) fn needs_kick(
+    materialize_inflight: &HashSet<Key>,
+    materialize_failed: &HashSet<Key>,
+    creating_tabs: &HashSet<Key>,
+    name: &str,
+    ti: usize,
+    missing: &[u32],
+) -> bool {
+    if missing.is_empty() {
+        return false;
+    }
+    let key = (name.to_string(), ti);
+    !(materialize_inflight.contains(&key)
+        || materialize_failed.contains(&key)
+        // A worktree mid-creation owns its splash; don't race it.
+        || creating_tabs.contains(&key))
+}
+
 /// Kick a two-phase materialize for `(name, ti)` when its tab has missing
 /// leaves and nothing else owns the bring-up. One request per (group, tab) at
 /// a time, keyed by the unique group name. Mirrors the historical run.rs
@@ -98,15 +121,17 @@ pub(crate) fn maybe_materialize(
     quiet: bool,
     sandbox_override: Option<&str>,
 ) -> Option<crate::perf_timing::PaneRequestId> {
-    let key = (name.to_string(), ti);
-    if missing.is_empty()
-        || ctx.materialize_inflight.contains(&key)
-        || ctx.materialize_failed.contains(&key)
-        // A worktree mid-creation owns its splash; don't race it.
-        || ctx.creating_tabs.contains(&key)
-    {
+    if !needs_kick(
+        ctx.materialize_inflight,
+        ctx.materialize_failed,
+        ctx.creating_tabs,
+        name,
+        ti,
+        &missing,
+    ) {
         return None;
     }
+    let key = (name.to_string(), ti);
     let connect_failures: Vec<_> = missing
         .iter()
         .filter_map(|leaf_id| ctx.pending_connect_failures.remove(leaf_id))
@@ -504,6 +529,21 @@ pub(crate) fn maybe_materialize(
 mod tests {
     use super::*;
     use thegn_core::store::WorkspaceStore;
+
+    #[test]
+    fn needs_kick_gates_on_missing_leaves_and_owners() {
+        let none = HashSet::new();
+        let owned: HashSet<Key> = [("app".to_string(), 0)].into_iter().collect();
+        // Steady state: nothing missing ⇒ no kick, so the loop skips building
+        // the launch inputs entirely.
+        assert!(!needs_kick(&none, &none, &none, "app", 0, &[]));
+        assert!(needs_kick(&none, &none, &none, "app", 0, &[7]));
+        // Any owner of (group, tab) blocks the kick; other tabs are unaffected.
+        assert!(!needs_kick(&owned, &none, &none, "app", 0, &[7]));
+        assert!(!needs_kick(&none, &owned, &none, "app", 0, &[7]));
+        assert!(!needs_kick(&none, &none, &owned, "app", 0, &[7]));
+        assert!(needs_kick(&owned, &owned, &owned, "app", 1, &[7]));
+    }
 
     #[test]
     fn fast_failure_is_applied_before_the_respawn_halt_check() {

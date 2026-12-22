@@ -12216,61 +12216,74 @@ async fn event_loop<T: Terminal>(
             // sandbox bring-up phases into the splash). Out-of-band vanished
             // worktrees are reconciled by the worker-backed refresh path below.
             let missing = panes.missing_leaves(&session.worktrees[session.active].tabs[ti]);
-            let target_leaves = session.worktrees[session.active].tabs[ti].center.pane_ids();
-            let quiet = panes.tab_has_live_pane(&session.worktrees[session.active].tabs[ti]);
-            // Seed the splash from THIS worktree's saved launch pick, not the
-            // observed backend chip or global default. A fresh worktree has no
-            // observed backend yet, but its saved `none` pick must still seed a
-            // host shell under a sandboxed global default. A session "run on
-            // host" pin overrides the saved pick.
-            let sandbox_override = if crate::agent::force_host_requested(&path) {
-                Some("none")
-            } else if is_terminal {
-                model
-                    .sidebar_db_terminals
-                    .iter()
-                    .find(|row| row.name == name)
-                    .map(|row| row.sandbox_backend.as_str())
-            } else {
-                model
-                    .sidebar_db_worktrees
-                    .iter()
-                    .find(|row| row.path == path)
-                    .and_then(|row| row.sandbox_backend.as_deref())
-            };
-            if let Some(request_id) = crate::handlers::materialize::maybe_materialize(
-                &mut crate::handlers::materialize::MaterializeCtx {
-                    materialize_inflight: &mut materialize_inflight,
-                    materialize_failed: &materialize_failed,
-                    creating_tabs: &creating_tabs,
-                    loading_retired: &mut loading_retired,
-                    loading_remote: &mut loading_remote,
-                    loading_state: &mut loading_state,
-                    spawn_pending: &mut panes.spawn_pending,
-                    pending_connect_failures: &mut pending_connect_failures,
-                    leaf_request_ids: &panes.leaf_request_ids,
-                    dirty: &mut dirty,
-                },
-                keymap.config(),
-                &crate::handlers::materialize::MaterializeTx {
-                    spec_tx: spec_tx.clone(),
-                    provision_tx: provision_tx.clone(),
-                    waker: waker.clone(),
-                    host_ui: host_ui.clone(),
-                    rt: tokio::runtime::Handle::current(),
-                },
-                missing,
-                target_leaves,
+            // Gate first: in the steady state nothing is missing (or a kick is
+            // already in flight), and the inputs below — leaf walks, the
+            // sidebar override scan, channel handle clones — would be built
+            // and discarded on every loop turn.
+            if crate::handlers::materialize::needs_kick(
+                &materialize_inflight,
+                &materialize_failed,
+                &creating_tabs,
                 &name,
-                &path,
                 ti,
-                is_terminal,
-                quiet,
-                sandbox_override,
+                &missing,
             ) {
-                panes
-                    .materialize_owners
-                    .insert((name.clone(), ti), Some(request_id));
+                let target_leaves = session.worktrees[session.active].tabs[ti].center.pane_ids();
+                let quiet = panes.tab_has_live_pane(&session.worktrees[session.active].tabs[ti]);
+                // Seed the splash from THIS worktree's saved launch pick, not the
+                // observed backend chip or global default. A fresh worktree has no
+                // observed backend yet, but its saved `none` pick must still seed a
+                // host shell under a sandboxed global default. A session "run on
+                // host" pin overrides the saved pick.
+                let sandbox_override = if crate::agent::force_host_requested(&path) {
+                    Some("none")
+                } else if is_terminal {
+                    model
+                        .sidebar_db_terminals
+                        .iter()
+                        .find(|row| row.name == name)
+                        .map(|row| row.sandbox_backend.as_str())
+                } else {
+                    model
+                        .sidebar_db_worktrees
+                        .iter()
+                        .find(|row| row.path == path)
+                        .and_then(|row| row.sandbox_backend.as_deref())
+                };
+                if let Some(request_id) = crate::handlers::materialize::maybe_materialize(
+                    &mut crate::handlers::materialize::MaterializeCtx {
+                        materialize_inflight: &mut materialize_inflight,
+                        materialize_failed: &materialize_failed,
+                        creating_tabs: &creating_tabs,
+                        loading_retired: &mut loading_retired,
+                        loading_remote: &mut loading_remote,
+                        loading_state: &mut loading_state,
+                        spawn_pending: &mut panes.spawn_pending,
+                        pending_connect_failures: &mut pending_connect_failures,
+                        leaf_request_ids: &panes.leaf_request_ids,
+                        dirty: &mut dirty,
+                    },
+                    keymap.config(),
+                    &crate::handlers::materialize::MaterializeTx {
+                        spec_tx: spec_tx.clone(),
+                        provision_tx: provision_tx.clone(),
+                        waker: waker.clone(),
+                        host_ui: host_ui.clone(),
+                        rt: tokio::runtime::Handle::current(),
+                    },
+                    missing,
+                    target_leaves,
+                    &name,
+                    &path,
+                    ti,
+                    is_terminal,
+                    quiet,
+                    sandbox_override,
+                ) {
+                    panes
+                        .materialize_owners
+                        .insert((name.clone(), ti), Some(request_id));
+                }
             }
         }
         // The accordion's width (Normal → Half → Full) drives the chrome
