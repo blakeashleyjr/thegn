@@ -1119,6 +1119,16 @@ least 15 seconds old, its summary SHALL be amber and include its age even when
 the roster has no live rows. Attached-client totals SHALL display the full sum
 of the roster's individual counts without 32-bit overflow. Non-zero lease-grace
 and idle-exit policies below one minute SHALL display seconds rather than `0m`.
+The daemon footprint headline total SHALL include the daemon's sampled RSS only
+when the footprint table includes the daemon, so the headline total agrees with
+the table's total row.
+
+#### Scenario: Stale daemon sample does not inflate the footprint headline
+
+- **WHEN** the status modal renders an absent or stale daemon registry row that
+  retains a non-zero sampled RSS while child processes are present
+- **THEN** the footprint headline total counts only the compositor and child RSS
+  and equals the displayed footprint table's total row
 
 #### Scenario: A stale roster containing only tombstones has no session table
 

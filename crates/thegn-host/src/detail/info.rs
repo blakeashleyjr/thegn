@@ -105,9 +105,11 @@ pub(crate) fn target_for(
                 && candidate.kind.is_worktree()
                 && candidate.workspace_slug == row.workspace_slug
         }) {
-            if let Some(meta) = sibling.branch_meta.as_ref() {
+            if let Some(meta) = sibling.branch_meta.as_ref()
+                && let Some(ahead_base) = meta.ahead_base
+            {
                 known += 1;
-                if meta.ahead_base.is_some_and(|n| n > 0) {
+                if ahead_base > 0 {
                     ahead += 1;
                 }
             }
@@ -600,6 +602,60 @@ mod tests {
         assert_eq!(target.repo_root, "/repo");
         assert_eq!(facts.workspace_ahead, Some((1, 2)));
         assert_eq!(title, "Info: app");
+    }
+
+    /// A visible worktree whose base comparison is unavailable (for example
+    /// detached HEAD) has no measured ahead count, so it must not become a
+    /// known denominator entry claiming "0 of 1 ahead".
+    #[test]
+    fn target_for_unmeasured_worktree_reports_ahead_as_not_measured() {
+        let mut model = FrameModel::default();
+        let mut workspace = SidebarRow::base(RowKind::Workspace, 0, "app", "app");
+        workspace.worktree_path = Some("/repo".into());
+        let mut unmeasured = SidebarRow::base(RowKind::Worktree, 1, "detached", "app");
+        unmeasured.branch_meta = Some(BranchMeta {
+            ahead_base: None,
+            ..Default::default()
+        });
+        model.sidebar_rows = vec![workspace, unmeasured];
+        let (_, facts, _) = target_for(
+            model.sidebar_rows.first(),
+            &model,
+            None,
+            &DaemonSessions::Unknown,
+            None,
+        )
+        .expect("workspace target");
+        assert_eq!(facts.workspace_ahead, None);
+    }
+
+    /// An unmeasured visible sibling is left out of the denominator instead of
+    /// being counted as known with zero worktrees ahead.
+    #[test]
+    fn target_for_mixed_worktrees_excludes_unmeasured_from_denominator() {
+        let mut model = FrameModel::default();
+        let mut workspace = SidebarRow::base(RowKind::Workspace, 0, "app", "app");
+        workspace.worktree_path = Some("/repo".into());
+        let mut unmeasured = SidebarRow::base(RowKind::Worktree, 1, "detached", "app");
+        unmeasured.branch_meta = Some(BranchMeta {
+            ahead_base: None,
+            ..Default::default()
+        });
+        let mut measured = SidebarRow::base(RowKind::Worktree, 1, "feat", "app");
+        measured.branch_meta = Some(BranchMeta {
+            ahead_base: Some(1),
+            ..Default::default()
+        });
+        model.sidebar_rows = vec![workspace, unmeasured, measured];
+        let (_, facts, _) = target_for(
+            model.sidebar_rows.first(),
+            &model,
+            None,
+            &DaemonSessions::Unknown,
+            None,
+        )
+        .expect("workspace target");
+        assert_eq!(facts.workspace_ahead, Some((1, 1)));
     }
 
     /// A collapsed workspace hides its worktree rows; the Info stats must say

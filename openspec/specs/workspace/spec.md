@@ -709,7 +709,24 @@ Worktree info SHALL report dirty files, ahead of base, upstream name and ahead
 of upstream as independent facts. A failure to measure one fact MUST NOT erase
 other measured values. An upstream with no configured tracking branch SHALL be
 shown as unset, while a failed upstream read SHALL be shown as unknown; ahead of
-upstream SHALL be not measured only when no upstream is configured.
+upstream SHALL be not measured only when no upstream is configured. A workspace
+ahead summary SHALL count only visible worktrees with a measured ahead-of-base
+count in its denominator, and SHALL be shown as not measured when no visible
+worktree has a measured count.
+
+#### Scenario: No visible worktree has a measured base comparison
+
+- **WHEN** Info opens on a workspace whose visible worktree rows all lack a
+  measured ahead-of-base count
+- **THEN** the workspace ahead summary is shown as not measured rather than as
+  zero of zero or zero of some number of worktrees ahead of base
+
+#### Scenario: Mixed measured and unmeasured visible worktrees
+
+- **WHEN** a visible worktree has a measured ahead-of-base count and another
+  visible worktree has an unmeasured count
+- **THEN** the workspace ahead summary excludes the unmeasured worktree from
+  its denominator
 
 #### Scenario: Base comparison fails while the worktree has a tracking branch
 
