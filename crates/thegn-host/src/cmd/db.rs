@@ -146,10 +146,10 @@ pub fn run(action: Action) -> Result<()> {
             let startup_pruned = if dry_run {
                 0
             } else {
-                match open_read_only_current_or_immutable(&thegn_core::db::state_db_path())? {
-                    Some(db) => db.expired_read_notification_count(thegn_core::util::now())?,
-                    None => 0,
-                }
+                startup_prunable_notifications(
+                    &thegn_core::db::state_db_path(),
+                    thegn_core::util::now(),
+                )
             };
             let db = if dry_run {
                 Db::open_read_only_current()?
@@ -217,6 +217,25 @@ fn open_read_only_current_or_immutable(path: &Path) -> Result<Option<Db>> {
             Db::open_read_only_at(path)
         }
         other => other,
+    }
+}
+
+/// How many notifications the writable open is about to prune at startup, so
+/// the report can include them. The count is advisory: a database the
+/// read-only view cannot open or query (no schema yet, a snapshot torn by a
+/// concurrent writer) counts as zero instead of failing the maintenance run,
+/// and the writable open that follows reports any real fault.
+fn startup_prunable_notifications(path: &Path, now: i64) -> usize {
+    let counted = open_read_only_current_or_immutable(path).and_then(|db| match db {
+        Some(db) => db.expired_read_notification_count(now),
+        None => Ok(0),
+    });
+    match counted {
+        Ok(count) => count,
+        Err(error) => {
+            tracing::debug!(%error, "could not count notifications awaiting the startup prune");
+            0
+        }
     }
 }
 
@@ -420,6 +439,15 @@ fn tidy_backup_candidates(state_dir: &Path, now: i64) -> Result<Vec<BackupCandid
 fn tidy_backup_candidates_with(
     state_dir: &Path,
     now: i64,
+    measure: impl FnMut(&Path) -> Result<u64>,
+) -> Result<Vec<BackupCandidate>> {
+    tidy_backup_candidates_with_hooks(state_dir, now, |_| {}, measure)
+}
+
+fn tidy_backup_candidates_with_hooks(
+    state_dir: &Path,
+    now: i64,
+    mut after_listed: impl FnMut(&Path),
     mut measure: impl FnMut(&Path) -> Result<u64>,
 ) -> Result<Vec<BackupCandidate>> {
     let root = match state_dir.canonicalize() {
@@ -442,7 +470,17 @@ fn tidy_backup_candidates_with(
         let file_name = entry.file_name();
         let name = file_name.to_string_lossy().into_owned();
         let path = root.join(&file_name);
-        let metadata = std::fs::symlink_metadata(&path)?;
+        after_listed(&path);
+        // The state directory is live: a running thegn creates and removes
+        // lock, journal and temporary files here. An entry that vanished
+        // since it was listed is not a backup to plan for.
+        let metadata = match std::fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(error).with_context(|| format!("inspect {}", path.display()));
+            }
+        };
         if !thegn_core::fsperm::owned_by_current_user(&metadata) {
             continue;
         }
@@ -1148,6 +1186,92 @@ mod tests {
             "the newest expired copy is retained without a size walk"
         );
         assert!(state_dir.join("live-backup-newest").exists());
+    }
+
+    #[test]
+    fn tidy_plan_skips_an_entry_that_vanishes_while_the_state_directory_is_listed() {
+        use std::time::{Duration as StdDuration, SystemTime};
+
+        let temp = tempfile::tempdir().unwrap();
+        let state_dir = temp.path().join("state");
+        std::fs::create_dir(&state_dir).unwrap();
+        let old_time = SystemTime::UNIX_EPOCH + StdDuration::from_secs(1_700_000_000);
+        for (name, age) in [
+            ("thegn.db.pre-migrate-a.bak", 0),
+            ("thegn.db.pre-migrate-z.bak", 1),
+        ] {
+            let path = state_dir.join(name);
+            std::fs::write(&path, name.as_bytes()).unwrap();
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_times(
+                    std::fs::FileTimes::new().set_modified(old_time + StdDuration::from_secs(age)),
+                )
+                .unwrap();
+        }
+        // A file a running thegn removes mid-listing, e.g. an atomic-write temporary.
+        let transient = state_dir.join("config-snapshot.tmp");
+        std::fs::write(&transient, b"transient").unwrap();
+
+        let mut vanished = false;
+        let candidates = tidy_backup_candidates_with_hooks(
+            &state_dir,
+            1_800_000_000,
+            |path| {
+                if path.file_name() == transient.file_name() {
+                    std::fs::remove_file(path).unwrap();
+                    vanished = true;
+                }
+            },
+            |_| Ok(0),
+        )
+        .expect("an unrelated entry vanishing must not fail the plan");
+        assert!(vanished, "the transient entry was listed");
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|candidate| candidate.report.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["thegn.db.pre-migrate-a.bak"]
+        );
+    }
+
+    #[test]
+    fn vacuum_startup_count_never_fails_on_a_database_without_the_notification_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        // No database yet: nothing to count.
+        assert_eq!(
+            startup_prunable_notifications(&dir.path().join("absent.db"), 1_800_000_000),
+            0
+        );
+        // An existing file the first writable open still has to bootstrap.
+        let path = dir.path().join("state.db");
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch("CREATE TABLE unrelated(id INTEGER PRIMARY KEY);")
+            .unwrap();
+        drop(conn);
+        let read_only = open_read_only_current_or_immutable(&path).unwrap().unwrap();
+        assert!(
+            read_only
+                .expired_read_notification_count(1_800_000_000)
+                .is_err(),
+            "fixture: the count query itself fails here"
+        );
+        drop(read_only);
+        assert_eq!(startup_prunable_notifications(&path, 1_800_000_000), 0);
+
+        // A real database still reports what the startup prune will remove.
+        let (live_dir, db) = fixture();
+        db.put_notification("assigned", "fixture", "old and read", "")
+            .unwrap();
+        let state = live_dir.path().join("state.db");
+        let conn = rusqlite::Connection::open(&state).unwrap();
+        conn.execute("UPDATE notifications SET read = 1, created_at_ms = 1", [])
+            .unwrap();
+        drop(conn);
+        assert_eq!(startup_prunable_notifications(&state, 1_800_000_000), 1);
     }
 
     #[test]

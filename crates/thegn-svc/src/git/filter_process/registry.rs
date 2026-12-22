@@ -109,6 +109,10 @@ impl FilterRegistry {
                         retired.push(slot);
                     }
                 }
+                if entries.len() > self.max_live {
+                    entries.remove(&key);
+                    return Routed::Unavailable;
+                }
             }
             slot
         };

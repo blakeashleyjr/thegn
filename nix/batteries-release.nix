@@ -9,6 +9,7 @@
   metadata = builtins.fromJSON (builtins.readFile releaseMetadata);
   validMetadata =
     metadata.schema_version == 1
+    && (metadata.context or "release") == "release"
     && metadata.binary == "thegn"
     && builtins.match "[0-9a-f]{64}" metadata.binary_sha256 != null
     && builtins.match "[0-9a-f]{64}" metadata.archive_sha256 != null
@@ -30,4 +31,6 @@ in
     inherit pkgs alacrittyProfile alacritty firaCodeNerdFont;
     thegn = thegnRelease;
     releaseMetadata = "${thegnRelease}/share/thegn/release-metadata.json";
+    context = "release";
+    reinstallCommand = "nix run github:blakeashleyjr/thegn#batteries";
   }
