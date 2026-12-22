@@ -1,1 +1,8 @@
-Use the current RootedDir::read_regular API for both anchored builder image digests, preserving the held-parent security behavior covered by the swap regression test.
+fix(core): harden Codex sandbox rewrite and markdown table parsing
+
+Normalize Codex sandbox selectors for provider-VM launches across long
+`--config` and attached `-s` forms while preserving unrelated config
+overrides, and keep escaped trailing pipes, trailing backslashes, and
+following markdown blocks intact in help tables.
+
+Refs: HUNT2-bug-core-55

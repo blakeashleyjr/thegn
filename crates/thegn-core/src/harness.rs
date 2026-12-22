@@ -574,6 +574,12 @@ fn shell_words_with_spans(command: &str) -> Vec<ShellWord> {
     words
 }
 
+fn is_sandbox_mode_config(value: &str) -> bool {
+    value
+        .split_once('=')
+        .is_some_and(|(key, _)| key.trim() == "sandbox_mode")
+}
+
 fn codex_provider_sandbox_command(command: &str) -> Option<String> {
     let words = shell_words_with_spans(command);
     let exec_index = words.windows(2).position(|pair| {
@@ -596,26 +602,31 @@ fn codex_provider_sandbox_command(command: &str) -> Option<String> {
                 removals.push((words[index].start, words[index].end));
                 index += 1;
             }
-        } else if word.starts_with("--sandbox=") || word.starts_with("-s=") {
+        } else if word.starts_with("--sandbox=") || (word.starts_with("-s") && word.len() > 2) {
             removals.push((words[index].start, words[index].end));
             index += 1;
         } else if matches!(word, "--approve-for-me" | "--not-so-yolo") {
             auto_review = true;
             removals.push((words[index].start, words[index].end));
             index += 1;
-        } else if word == "-c" {
+        } else if word == "-c" || word == "--config" {
             if let Some(value) = words.get(index + 1) {
-                if value.value.trim_start().starts_with("sandbox_mode")
-                    && value.value.contains('=')
-                {
+                if is_sandbox_mode_config(&value.value) {
                     removals.push((words[index].start, value.end));
                 }
                 index += 2;
             } else {
                 index += 1;
             }
-        } else if word.starts_with("-csandbox_mode=") || word.starts_with("-c=") {
-            removals.push((words[index].start, words[index].end));
+        } else if let Some(attached) = word
+            .strip_prefix("-c")
+            .map(|rest| rest.strip_prefix('=').unwrap_or(rest))
+            .filter(|rest| !rest.is_empty())
+            .or_else(|| word.strip_prefix("--config="))
+        {
+            if is_sandbox_mode_config(attached) {
+                removals.push((words[index].start, words[index].end));
+            }
             index += 1;
         } else if matches!(word, "-m" | "--model" | "-p" | "--profile" | "-C" | "--cd") {
             index += 2;
@@ -1107,6 +1118,54 @@ mod tests {
         assert!(rewritten.contains("approval_policy=\"on-request\""));
         assert!(rewritten.contains("sandbox_mode=\"danger-full-access\""));
         assert!(!rewritten.contains("sandbox_mode=\"workspace-write\""));
+    }
+
+    #[test]
+    fn codex_provider_sandbox_rewrites_config_forms_and_keeps_other_config() {
+        let codex = harness("codex").expect("registered Codex harness");
+        for (command, gone) in [
+            (
+                r#"codex exec --config 'sandbox_mode="read-only"' pwd"#,
+                "read-only",
+            ),
+            (
+                r#"codex exec --config='sandbox_mode="read-only"' pwd"#,
+                "read-only",
+            ),
+            (
+                r#"codex exec -c'sandbox_mode="read-only"' pwd"#,
+                "read-only",
+            ),
+            (
+                r#"codex exec -c='sandbox_mode="read-only"' pwd"#,
+                "read-only",
+            ),
+            ("codex exec -sdanger-full-access pwd", "-sdanger-full-access"),
+        ] {
+            let rewritten = codex
+                .provider_sandbox_command(command)
+                .expect("Codex has provider sandbox policy");
+            assert!(
+                rewritten.contains("-c 'sandbox_mode=\"danger-full-access\"'"),
+                "{command}: {rewritten}"
+            );
+            assert!(!rewritten.contains(gone), "{command}: {rewritten}");
+        }
+
+        let kept = codex
+            .provider_sandbox_command(
+                r#"codex exec -c=model_reasoning_effort=high --config 'approval_policy="never"' pwd"#,
+            )
+            .expect("Codex has provider sandbox policy");
+        assert!(kept.contains("-c=model_reasoning_effort=high"), "{kept}");
+        assert!(
+            kept.contains(r#"--config 'approval_policy="never"'"#),
+            "{kept}"
+        );
+        assert!(
+            kept.contains("-c 'sandbox_mode=\"danger-full-access\"'"),
+            "{kept}"
+        );
     }
 
     // --- caps bitset -------------------------------------------------------
