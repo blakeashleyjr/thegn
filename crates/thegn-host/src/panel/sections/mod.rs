@@ -28,6 +28,7 @@ mod merge_queue;
 mod misc;
 pub(crate) mod my_work;
 pub(crate) mod notifications;
+mod pipeline;
 mod pr_queue;
 mod problems;
 mod stash;
@@ -98,6 +99,8 @@ impl PanelRow {
 pub struct SectionCtx<'a> {
     pub model: &'a crate::chrome::FrameModel,
     pub ui: &'a PanelUi,
+    /// Selected lane scope for work sections and Pipeline composition.
+    pub pipeline_lane: Option<String>,
     /// Usable content columns (the panel width minus the section indent).
     pub cols: usize,
     /// Body rows available. Normal/Half: a post-skeleton estimate (the budget
@@ -275,10 +278,17 @@ pub(super) fn list_detail(
 pub(super) fn list_len(section: Section, ctx: &SectionCtx) -> Option<usize> {
     match section {
         Section::Files => Some(misc::files_len(ctx)),
+        Section::Pipeline => Some(if ctx.ui.width == crate::layout::PanelWidth::Normal {
+            0
+        } else {
+            ctx.model.dispatches.lanes.len() + 1
+        }),
         Section::Problems => Some(ctx.model.panel.diagnostics.len()),
         Section::Jobs => Some(ctx.model.panel.task_specs.len()),
         Section::Issues => Some(issues::sorted_issues(ctx).len()),
-        Section::Ci => Some(ci::display_runs(&ctx.model.panel).len()),
+        Section::Ci => {
+            Some(ci::display_runs_for_lane(&ctx.model.panel, ctx.pipeline_lane.as_deref()).len())
+        }
         Section::Hosts => Some(ctx.model.panel.hosts.len()),
         Section::Environments => Some(ctx.model.panel.environments.len()),
         Section::Notifications => {
@@ -310,7 +320,7 @@ pub(super) fn list_len(section: Section, ctx: &SectionCtx) -> Option<usize> {
             crate::handlers::sandbox_panel::visible_containers(
                 &ctx.model.containers,
                 &ctx.model.active_container_name,
-                crate::panel::scope::system_all(),
+                ctx.model.panel.scope.system_all,
             )
             .len(),
         ),
@@ -816,6 +826,7 @@ pub fn summary(section: Section, model: &crate::chrome::FrameModel) -> Vec<Seg> 
                 v
             }
         }
+        Section::Pipeline => pipeline::summary(model),
         Section::Across => {
             let s = model.panel.across.summary();
             if s.failures + s.dirty + s.matches == 0 {
@@ -889,8 +900,8 @@ pub fn summary(section: Section, model: &crate::chrome::FrameModel) -> Vec<Seg> 
         Section::Logs => {
             let (n, errors) = logs::scoped_counts(
                 &model.panel.log_lines_structured,
-                crate::panel::scope::system_all(),
-                &crate::panel::scope::active_wt_tag(),
+                model.panel.scope.system_all,
+                &model.panel.scope.active_wt_tag,
             );
             if model.panel.log_lines_structured.is_empty() {
                 vec![seg(g2(), "off")]
@@ -1073,6 +1084,7 @@ pub(crate) fn has_deep_view(section: Section) -> bool {
         | Section::Telemetry
         | Section::Keys
         | Section::Mine
+        | Section::Pipeline
         | Section::Across
         | Section::Issues
         | Section::Notifications
@@ -1113,6 +1125,7 @@ pub fn content(section: Section, ctx: &SectionCtx) -> Vec<PanelRow> {
         Section::Telemetry => telemetry::content(ctx),
         Section::Keys => keys::content(ctx),
         Section::Help => help::content(ctx),
+        Section::Pipeline => pipeline::content(ctx),
         Section::Mine => my_work::content(ctx),
         Section::Across => across::content(ctx),
         Section::Issues => issues::content(ctx),
@@ -1236,6 +1249,7 @@ pub fn scroll_extent(
     rows: usize,
 ) -> Option<ScrollExtent> {
     let ctx = SectionCtx {
+        pipeline_lane: crate::panel::scope::pipeline_lane(),
         model,
         ui,
         cols: cols.saturating_sub(if ui.width == crate::layout::PanelWidth::Full {
@@ -1645,6 +1659,15 @@ mod spec {
             kind: "network".into(),
             detail: "connect 1.2.3.4:443".into(),
         }];
+        // One pipeline lane so the Pipeline section's half (lane + stage)
+        // and full (lane + rows) views have content to differ on.
+        m.dispatches.lanes = vec![crate::sidebar_pipeline::Lane {
+            key: "THE-1".into(),
+            label: "THE-1".into(),
+            finished: false,
+            last_ms: 0,
+            worktrees: Vec::new(),
+        }];
         m
     }
 
@@ -1763,6 +1786,7 @@ mod spec {
             PanelWidth::Full => (150, 38),
         };
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: m,
             ui: &u,
             cols,
@@ -2010,6 +2034,7 @@ mod spec {
         let m = model();
         let u = ui(PanelWidth::Normal, Section::Forward);
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &m,
             ui: &u,
             cols: 39,
@@ -2065,6 +2090,7 @@ mod spec {
         let mut u = ui(PanelWidth::Normal, Section::Changes);
         u.chg_sel = Some(0); // select the row so its entity header renders
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &m,
             ui: &u,
             cols: 39,
@@ -2093,6 +2119,7 @@ mod spec {
         let mut u = ui(PanelWidth::Normal, Section::Changes);
         u.impact_open = true;
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &m,
             ui: &u,
             cols: 39,
@@ -2146,6 +2173,7 @@ mod spec {
             let mut u = ui(PanelWidth::Normal, Section::Changes);
             u.chg_sel = chg_sel;
             let ctx = SectionCtx {
+                pipeline_lane: None,
                 model: &m,
                 ui: &u,
                 cols: 39,
@@ -2199,6 +2227,7 @@ mod spec {
         let mut u = ui(PanelWidth::Normal, Section::Changes);
         u.impact_open = true;
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &m,
             ui: &u,
             cols: 39,
@@ -2233,6 +2262,7 @@ mod spec {
         m.panel.commits_loading = true;
         let u = ui(PanelWidth::Normal, Section::Commits);
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &m,
             ui: &u,
             cols: 39,
@@ -2274,6 +2304,7 @@ mod spec {
         ];
         let u = ui(PanelWidth::Normal, Section::Sandbox);
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &m,
             ui: &u,
             cols: 39,
@@ -2292,6 +2323,7 @@ mod spec {
         let m = model();
         let u = ui(PanelWidth::Normal, Section::Hosts); // cursor = 0
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &m,
             ui: &u,
             cols: 39,
@@ -2338,6 +2370,7 @@ mod spec {
         let mut u = ui(PanelWidth::Half, Section::Hosts);
         u.cursor = 1;
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &m,
             ui: &u,
             cols: 75,
@@ -2349,6 +2382,7 @@ mod spec {
         let mut u0 = ui(PanelWidth::Half, Section::Hosts);
         u0.cursor = 0;
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &m,
             ui: &u0,
             cols: 75,
@@ -2373,6 +2407,7 @@ mod spec {
             .collect::<String>();
         assert_eq!(s, "—");
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &empty,
             ui: &u,
             cols: 39,
@@ -2397,6 +2432,7 @@ mod spec {
             ..ui(PanelWidth::Normal, Section::PrQueue)
         };
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &m,
             ui: &u,
             cols: 39,
@@ -2454,6 +2490,7 @@ mod spec {
                     PanelWidth::Full => (150, 38),
                 };
                 let ctx = SectionCtx {
+                    pipeline_lane: None,
                     model: &m,
                     ui: &u,
                     cols,
@@ -2513,6 +2550,7 @@ mod spec {
         let mut pr_ui = ui(PanelWidth::Full, Section::Pr);
         pr_ui.docs.git = None;
         let pr_ctx = SectionCtx {
+            pipeline_lane: None,
             model: &pr_model,
             ui: &pr_ui,
             cols: 150,
@@ -2538,6 +2576,7 @@ mod spec {
         let mut u = ui(PanelWidth::Full, Section::Pr);
         u.docs.git = None;
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &m,
             ui: &u,
             cols: 150,
@@ -2558,6 +2597,7 @@ mod spec {
     fn sandbox_rows(m: &FrameModel, width: PanelWidth) -> String {
         let u = ui(width, Section::Sandbox);
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: m,
             ui: &u,
             cols: match width {
@@ -2865,6 +2905,7 @@ mod spec {
                 u.symbols_cursor = 39;
                 u.cursor = 39;
                 let ctx = SectionCtx {
+                    pipeline_lane: None,
                     model: &m,
                     ui: &u,
                     cols: if width == PanelWidth::Normal { 39 } else { 75 },
@@ -2879,6 +2920,7 @@ mod spec {
         }
         let u = ui(PanelWidth::Normal, Section::Ci);
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &m,
             ui: &u,
             cols: 39,
@@ -2908,6 +2950,7 @@ mod spec {
         let mut u = ui(PanelWidth::Full, Section::Problems);
         u.problems_cursor = 30;
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &m,
             ui: &u,
             cols: 150,
@@ -2939,6 +2982,7 @@ mod spec {
         let mut u = ui(PanelWidth::Full, Section::Jobs);
         u.tasks_cursor = 30;
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &m,
             ui: &u,
             cols: 150,
@@ -2971,6 +3015,7 @@ mod spec {
             let mut u = ui(width, Section::Ci);
             u.cursor = 1;
             let ctx = SectionCtx {
+                pipeline_lane: None,
                 model: &m,
                 ui: &u,
                 cols: if width == PanelWidth::Full { 150 } else { 75 },
@@ -2995,6 +3040,7 @@ mod spec {
         let mut u = ui(PanelWidth::Full, Section::Hosts);
         u.cursor = 1;
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &m,
             ui: &u,
             cols: 150,
@@ -3021,6 +3067,7 @@ mod spec {
         let mut u = ui(PanelWidth::Half, Section::Notifications);
         u.notifications_cursor = 0;
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &m,
             ui: &u,
             cols: 75,
@@ -3064,6 +3111,7 @@ mod spec {
             scroll: 10,
         });
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &m,
             ui: &u,
             cols: 150,
@@ -3089,6 +3137,7 @@ mod spec {
         let mut u = ui(PanelWidth::Full, Section::Files);
         u.file_preview = Some(crate::panel::FilePreview::loading("big.bin"));
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &m,
             ui: &u,
             cols: 80,
@@ -3102,6 +3151,7 @@ mod spec {
             ..Default::default()
         });
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &m,
             ui: &u,
             cols: 80,

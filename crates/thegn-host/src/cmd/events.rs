@@ -83,7 +83,7 @@ async fn connect_client(cfg: &Config, json: bool) -> Result<ControlClient> {
     }
 }
 
-async fn drain(mut stream: AttachStream, json: bool) -> Result<()> {
+pub(crate) async fn drain(mut stream: AttachStream, json: bool) -> Result<()> {
     while let Some(frame) = stream.frames.recv().await {
         outln!("{}", format_frame(&frame, json)?);
     }
@@ -197,6 +197,46 @@ pub(crate) fn format_frame(frame: &EventFrame, json: bool) -> Result<String> {
         ),
         EventFrame::Lagged { missed } => format!("[lagged: missed {missed} frame(s)]"),
         EventFrame::Notice { kind, json } => format!("{} {}", kind.as_str(), clean(json)),
+        EventFrame::InputAck { seq } => format!("input_ack seq={seq}"),
+        EventFrame::ViewSnapshot {
+            topic,
+            epoch,
+            incarnation,
+            rev,
+            schema,
+            stale,
+            stale_since_ms,
+            body,
+        } => format!(
+            "view_snapshot topic={} epoch={epoch} incarnation={incarnation} rev={rev} \
+             schema={schema}{}{} bytes={}",
+            clean(topic),
+            if *stale { " stale" } else { "" },
+            stale_since_ms.map_or_else(String::new, |at| format!(" stale_since_ms={at}")),
+            body.len()
+        ),
+        EventFrame::ViewDelta {
+            topic,
+            epoch,
+            incarnation,
+            base_rev,
+            rev,
+            body,
+        } => format!(
+            "view_delta topic={} epoch={epoch} incarnation={incarnation} \
+             base_rev={base_rev} rev={rev} bytes={}",
+            clean(topic),
+            body.len()
+        ),
+        EventFrame::ViewGone {
+            topic,
+            epoch,
+            incarnation,
+        } => format!(
+            "view_gone topic={} epoch={epoch} incarnation={incarnation}",
+            clean(topic)
+        ),
+        EventFrame::Unknown { tag, len } => format!("unknown tag={tag} bytes={len}"),
     })
 }
 
@@ -214,6 +254,7 @@ fn lease_kind_name(kind: thegn_core::control_wire::LeaseEventKind) -> &'static s
         thegn_core::control_wire::LeaseEventKind::Refreshed => "refreshed",
         thegn_core::control_wire::LeaseEventKind::Released => "released",
         thegn_core::control_wire::LeaseEventKind::Reaped => "reaped",
+        thegn_core::control_wire::LeaseEventKind::Unknown => "unknown",
     }
 }
 
@@ -222,6 +263,7 @@ fn pairing_state_name(state: thegn_core::control_wire::PairingState) -> &'static
         thegn_core::control_wire::PairingState::Requested => "requested",
         thegn_core::control_wire::PairingState::Approved => "approved",
         thegn_core::control_wire::PairingState::Revoked => "revoked",
+        thegn_core::control_wire::PairingState::Unknown => "unknown",
     }
 }
 
@@ -274,7 +316,10 @@ mod tests {
     fn human_formatter_keeps_greeting_and_lag_visible() {
         let hello = EventFrame::Hello(Hello {
             proto: 1,
+            proto_min: 0,
+            proto_max: 0,
             server: "daemon".into(),
+            features: Vec::new(),
             scopes: vec![Scope::Read],
         });
         assert_eq!(
@@ -375,7 +420,10 @@ mod tests {
         let frames = [
             EventFrame::Hello(Hello {
                 proto: 1,
+                proto_min: 0,
+                proto_max: 0,
                 server: "daemon".into(),
+                features: Vec::new(),
                 scopes: vec![Scope::Read],
             }),
             EventFrame::PaneSnapshot {

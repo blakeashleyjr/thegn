@@ -195,6 +195,8 @@ pub enum Section {
     /// Unified cross-repo, cross-tool "My Work" feed: assigned issues (all
     /// providers), review-requested / authored PRs, high-priority notifications.
     Mine,
+    /// Agent pipeline lanes and their lane-scoped work expansions.
+    Pipeline,
     /// Cross-worktree attention stream (multibuffer-style): failing CI (and,
     /// later, dirty files / content matches) across *all* worktrees, grouped by
     /// worktree with per-row source labels. Read-only.
@@ -249,13 +251,13 @@ pub enum Section {
 /// The accordion's built-in display order — the default when `[panel]
 /// sections` is unset. Grouped by tab:
 /// - Git (5): Changes, Commits, Branches, Stash, Files
-/// - Work (11): Mine, Across, Pr, Ci, MergeQueue, PrQueue, Issues, Problems, Jobs, Tests, Symbols
+/// - Work (12): Pipeline, Mine, Across, Pr, Ci, MergeQueue, PrQueue, Issues, Problems, Jobs, Tests, Symbols
 /// - System (11): Notifications, Logs, Sandbox, Hosts, Environments, Share, Forward, Telemetry, Keys, Media, Usage
 /// - Help (1): Help
 ///
 /// The live order (config-reordered, possibly trimmed) rides on
 /// [`PanelUi::order`]; numbered jump keys index the ACTIVE TAB's slice.
-pub const SECTION_ORDER: [Section; 28] = [
+pub const SECTION_ORDER: [Section; 29] = [
     // Git tab
     Section::Changes,
     Section::Commits,
@@ -263,6 +265,7 @@ pub const SECTION_ORDER: [Section; 28] = [
     Section::Stash,
     Section::Files,
     // Work tab
+    Section::Pipeline,
     Section::Mine,
     Section::Across,
     Section::Pr,
@@ -299,6 +302,7 @@ impl Section {
             Section::Branches => "branches",
             Section::Stash => "stash",
             Section::Mine => "mine",
+            Section::Pipeline => "pipeline",
             Section::Across => "attention",
             Section::Pr => "pr",
             Section::Ci => "ci",
@@ -333,7 +337,8 @@ impl Section {
             | Section::Branches
             | Section::Stash
             | Section::Files => PanelTab::Git,
-            Section::Mine
+            Section::Pipeline
+            | Section::Mine
             | Section::Across
             | Section::Pr
             | Section::Ci
@@ -757,6 +762,8 @@ pub struct ReviewTaskRow {
     pub status: thegn_core::issue::AgentDispatchStatus,
     pub source_revision: String,
     pub worktree_path: String,
+    /// Transient capability refusal from the most recent handle attempt.
+    pub hold_detail: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -770,6 +777,9 @@ pub struct PanelData {
     /// Local cwd classification from hydration. Git read errors inside a repo
     /// remain represented by the per-field unavailable flags below.
     pub repo_presence: RepoPresence,
+    /// Scope captured for this panel hydration; renderers must not consult a
+    /// process-wide active-worktree value while filtering these rows.
+    pub(crate) scope: crate::panel::scope::PanelScope,
     pub branch: String,
     pub files: Vec<DiffFile>,
     /// `Some` when a PR exists; `None` otherwise (see `pr_note`).
@@ -2070,7 +2080,7 @@ mod tests {
 
     #[test]
     fn section_order_jump_and_cycle() {
-        assert_eq!(SECTION_ORDER.len(), 28);
+        assert_eq!(SECTION_ORDER.len(), 29);
         // Default tab = Git; Changes is in Git tab.
         let ui = PanelUi::default(); // open = Changes, tab = Git
         assert_eq!(ui.next_section(), Section::Commits); // next in Git tab
@@ -2161,6 +2171,9 @@ mod tests {
         ui.open = Section::Ci;
         ui.width = PanelWidth::Normal;
         ui.remember_width();
+        ui.open = Section::Pipeline;
+        ui.width = PanelWidth::Half;
+        ui.remember_width();
         // Hopping back to a remembered section restores ITS width.
         ui.open = Section::Logs;
         ui.recall_width();
@@ -2168,10 +2181,15 @@ mod tests {
         ui.open = Section::Ci;
         ui.recall_width();
         assert_eq!(ui.width, PanelWidth::Normal);
-        // A section with no memory keeps the current width.
+        ui.open = Section::Pipeline;
+        ui.width = PanelWidth::Normal;
+        ui.recall_width();
+        assert_eq!(ui.width, PanelWidth::Half);
+        // A section with no memory keeps the current width (Half, just
+        // recalled for Pipeline).
         ui.open = Section::Jobs;
         ui.recall_width();
-        assert_eq!(ui.width, PanelWidth::Normal);
+        assert_eq!(ui.width, PanelWidth::Half);
         // E (shrink) walks the cycle backwards; e forwards — round trip.
         assert_eq!(PanelWidth::Full.cycle_back(), PanelWidth::Half);
         assert_eq!(PanelWidth::Half.cycle_back(), PanelWidth::Normal);
@@ -2249,6 +2267,10 @@ mod tests {
 
         ui.open_section(Section::Changes); // back into Git
         assert_eq!(ui.tab, PanelTab::Git);
+
+        ui.open_section(Section::Pipeline);
+        assert_eq!(ui.tab, PanelTab::Work);
+        assert_eq!(ui.open, Section::Pipeline);
 
         // Invariant: tab always matches the open section's tab.
         assert_eq!(ui.tab, ui.open.tab());
@@ -2637,6 +2659,7 @@ mod tests {
             ..Default::default()
         };
         let ctx = sections::SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 100,
@@ -2735,7 +2758,7 @@ mod tests {
         );
         // A digit past the tab's section count is not an accordion intent.
         assert_eq!(accordion_key(&KeyCode::Char('6'), none, &ui), None);
-        // In Work tab, digits index Work sections (Mine, Across, Pr, Ci,
+        // In Work tab, digits index Work sections (Pipeline, Mine, Across, Pr, Ci,
         // MergeQueue, Issues, Problems, Jobs, Tests, Symbols).
         let work_ui = PanelUi {
             tab: PanelTab::Work,
@@ -2744,23 +2767,27 @@ mod tests {
         };
         assert_eq!(
             accordion_key(&KeyCode::Char('1'), none, &work_ui),
-            Some(PanelMsg::Open(Section::Mine))
+            Some(PanelMsg::Open(Section::Pipeline))
         );
         assert_eq!(
             accordion_key(&KeyCode::Char('2'), none, &work_ui),
-            Some(PanelMsg::Open(Section::Across))
+            Some(PanelMsg::Open(Section::Mine))
         );
-        // Work order: Mine, Across, Pr, Ci, MergeQueue, … → '3' Pr, '4' Ci, '5' MergeQueue.
         assert_eq!(
             accordion_key(&KeyCode::Char('3'), none, &work_ui),
+            Some(PanelMsg::Open(Section::Across))
+        );
+        // Work order: Pipeline, Mine, Across, Pr, Ci, MergeQueue, …
+        assert_eq!(
+            accordion_key(&KeyCode::Char('4'), none, &work_ui),
             Some(PanelMsg::Open(Section::Pr))
         );
         assert_eq!(
-            accordion_key(&KeyCode::Char('4'), none, &work_ui),
+            accordion_key(&KeyCode::Char('5'), none, &work_ui),
             Some(PanelMsg::Open(Section::Ci))
         );
         assert_eq!(
-            accordion_key(&KeyCode::Char('5'), none, &work_ui),
+            accordion_key(&KeyCode::Char('6'), none, &work_ui),
             Some(PanelMsg::Open(Section::MergeQueue))
         );
         // A custom order filters to the tab's sections.

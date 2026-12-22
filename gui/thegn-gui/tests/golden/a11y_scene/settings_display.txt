@@ -1,0 +1,19 @@
+window "thegn"
+  dialog "Settings" [modal]
+    button "Close" (actionable)
+    tablist "Settings sections"
+      tab "Theme" (actionable)
+      tab "Display" [selected] (actionable)
+      tab "Terminal" (actionable)
+      tab "Keyboard" (actionable)
+    button "−" (actionable)
+    button "+" (actionable)
+    button "Terminal font size: 14 px" [focused] (actionable)
+    button "−" [disabled]
+    button "+" [disabled]
+    button "Terminal font face: DejaVu Sans Mono" (actionable)
+    button "−" (actionable)
+    button "+" (actionable)
+    button "Frame latency: Balanced" (actionable)
+    switch "Reduced motion" [checked] (actionable)
+    switch "High contrast" [unchecked] (actionable)

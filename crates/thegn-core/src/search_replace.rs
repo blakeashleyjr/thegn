@@ -198,6 +198,17 @@ impl Matcher {
             }
         }
     }
+
+    /// How many numbered capture groups a regex matcher records per match
+    /// (the whole-match group excluded); `0` for a literal. A caller exposing
+    /// the matcher to untrusted input bounds this, because every group copies
+    /// its text into every match.
+    pub fn capture_groups(&self) -> usize {
+        match self {
+            Matcher::Literal { .. } => 0,
+            Matcher::Regex(re) => re.captures_len().saturating_sub(1),
+        }
+    }
 }
 
 /// Literal substring scan honoring case + whole-word, returning byte spans.
@@ -291,23 +302,44 @@ pub fn split_lines(content: &str) -> impl Iterator<Item = &str> {
 /// unterminated segment remains text. Spans stay valid offsets into the full
 /// segment (the stripped text is a prefix of it).
 pub fn scan_content(path: &str, content: &str, matcher: &Matcher, limit: usize) -> Vec<Match> {
+    scan_content_capped(path, content, matcher, limit, usize::MAX)
+}
+
+/// [`scan_content`] for a caller that returns the hits to an untrusted reader:
+/// each hit's `line_text` is clipped to at most `line_cap` bytes (on a char
+/// boundary) instead of copying a whole minified line per match. The drift
+/// snapshot `content_hash` and the match offsets still describe the FULL line,
+/// so an edit built from a clipped hit is drift-checked exactly like any other.
+pub fn scan_content_capped(
+    path: &str,
+    content: &str,
+    matcher: &Matcher,
+    limit: usize,
+    line_cap: usize,
+) -> Vec<Match> {
     let mut out = Vec::new();
     let mut segments = split_lines(content).peekable();
     let mut idx = 0;
     while let Some(seg) = segments.next() {
-        let hash = fnv1a_64(seg.as_bytes());
+        idx += 1;
         let text = if segments.peek().is_some() {
             seg.strip_suffix('\r').unwrap_or(seg)
         } else {
             seg
         };
-        for lm in matcher.scan_line_limit(text, limit.saturating_sub(out.len())) {
+        let hits = matcher.scan_line_limit(text, limit.saturating_sub(out.len()));
+        if hits.is_empty() {
+            continue;
+        }
+        let hash = fnv1a_64(seg.as_bytes());
+        let shown = clip_to_boundary(text, line_cap);
+        for lm in hits {
             out.push(Match {
                 path: path.to_string(),
-                line: idx + 1,
+                line: idx,
                 byte_start: lm.start,
                 byte_end: lm.end,
-                line_text: seg.to_string(),
+                line_text: shown.to_string(),
                 content_hash: hash,
                 captures: lm.captures,
             });
@@ -315,9 +347,21 @@ pub fn scan_content(path: &str, content: &str, matcher: &Matcher, limit: usize) 
                 return out;
             }
         }
-        idx += 1;
     }
     out
+}
+
+/// The longest prefix of `s` that is at most `cap` bytes and ends on a char
+/// boundary.
+pub fn clip_to_boundary(s: &str, cap: usize) -> &str {
+    if s.len() <= cap {
+        return s;
+    }
+    let mut end = cap;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
 }
 
 // ── Replacement rendering ───────────────────────────────────────────────────
@@ -1079,6 +1123,27 @@ mod tests {
         assert!(help.contains("regardless of the case option"));
     }
 
+    #[test]
+    fn headless_help_documents_the_search_scope_policy() {
+        // Compare across the formatter's line wrapping.
+        let help = include_str!("../../../docs/help/search-replace.md")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let query = crate::control::required_scope(crate::control::Verb::SearchQuery);
+        let replace = crate::control::required_scope(crate::control::Verb::SearchReplace);
+        assert_eq!(query, crate::control::Scope::Read);
+        assert_eq!(replace, crate::control::Scope::Git);
+        assert!(
+            help.contains(&format!(
+                "`search.query` needs the {} scope; `search.replace` needs the {} scope.",
+                query.as_str(),
+                replace.as_str()
+            )),
+            "docs/help/search-replace.md disagrees with required_scope"
+        );
+    }
+
     // ── regex matcher ───────────────────────────────────────────────────────
     #[test]
     fn regex_captures_recorded() {
@@ -1193,6 +1258,42 @@ mod tests {
         let content = "x x x x x";
         let m = Matcher::build(&lit("x")).unwrap();
         assert_eq!(scan_content("f", content, &m, 2).len(), 2);
+    }
+
+    #[test]
+    fn line_scan_limit_stops_inside_one_long_line() {
+        let line = "x".repeat(100_000);
+        let m = Matcher::build(&lit("x")).unwrap();
+        assert_eq!(m.scan_line_limit(&line, 3).len(), 3);
+        let r = Matcher::build(&rx("x")).unwrap();
+        assert_eq!(r.scan_line_limit(&line, 5).len(), 5);
+        assert_eq!(r.scan_line(&"xx".repeat(4)).len(), 8);
+    }
+
+    #[test]
+    fn capture_groups_counts_numbered_groups_only() {
+        assert_eq!(Matcher::build(&lit("a")).unwrap().capture_groups(), 0);
+        assert_eq!(Matcher::build(&rx("a")).unwrap().capture_groups(), 0);
+        assert_eq!(
+            Matcher::build(&rx("(a)(?:b)(?P<n>c)"))
+                .unwrap()
+                .capture_groups(),
+            2
+        );
+    }
+
+    #[test]
+    fn capped_scan_clips_the_preview_but_hashes_the_whole_line() {
+        let line = format!("é{}needle", "y".repeat(40));
+        let m = Matcher::build(&lit("needle")).unwrap();
+        let hits = scan_content_capped("f", &line, &m, 0, 4);
+        assert_eq!(hits.len(), 1);
+        // 4 bytes would split `é` (2 bytes) + 2 `y`: the clip is on a boundary.
+        assert_eq!(hits[0].line_text, "éyy");
+        assert_eq!(hits[0].content_hash, fnv1a_64(line.as_bytes()));
+        assert_eq!(hits[0].byte_start, line.len() - "needle".len());
+        assert_eq!(clip_to_boundary("é", 1), "");
+        assert_eq!(clip_to_boundary("abc", 10), "abc");
     }
 
     // ── apply: bottom-up, drift, byte-identity ──────────────────────────────

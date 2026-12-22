@@ -178,8 +178,11 @@ pub fn read_entries() -> BTreeMap<String, ActivityEntry> {
 
 /// [`read_entries`] against an explicit snapshot path (testable).
 pub fn read_entries_at(path: &Path) -> BTreeMap<String, ActivityEntry> {
-    load(path)
-        .worktrees
+    activity_entries(load(path))
+}
+
+fn activity_entries(snap: Snapshot) -> BTreeMap<String, ActivityEntry> {
+    snap.worktrees
         .into_iter()
         .map(|(wt, e)| {
             (
@@ -226,6 +229,7 @@ pub struct PollInputs<'a> {
 static NO_JIFFIES: BTreeMap<String, u64> = BTreeMap::new();
 static NO_HINTS: BTreeMap<String, f64> = BTreeMap::new();
 static NO_AGENTS: BTreeMap<String, bool> = BTreeMap::new();
+static DEFAULT_CONFIG: std::sync::OnceLock<ActivityConfig> = std::sync::OnceLock::new();
 
 impl Default for PollInputs<'_> {
     fn default() -> Self {
@@ -239,25 +243,35 @@ impl Default for PollInputs<'_> {
 }
 
 impl PollInputs<'_> {
-    fn config(&self) -> ActivityConfig {
-        self.cfg.cloned().unwrap_or_default()
+    fn config(&self) -> &ActivityConfig {
+        self.cfg
+            .unwrap_or_else(|| DEFAULT_CONFIG.get_or_init(ActivityConfig::default))
     }
 }
 
-/// Advance the FSM one step over `managed` and persist. Cheap to call on a
-/// timer; skips the `/proc` walk if the last scan was under a second ago.
-pub fn poll_and_save(managed: &[ManagedWorktree]) {
-    poll_and_save_inputs(managed, &PollInputs::default());
+/// Advance the FSM one step over `managed` and persist, returning the entries
+/// readers see without reading the snapshot back on the successful fast path.
+/// Cheap to call on a timer; skips the `/proc` walk if the last scan was under a
+/// second ago.
+pub fn poll_and_save(managed: &[ManagedWorktree]) -> BTreeMap<String, ActivityEntry> {
+    poll_and_save_inputs(managed, &PollInputs::default())
 }
 
 /// [`poll_and_save`] with injected signals — see [`PollInputs`].
-pub fn poll_and_save_inputs(managed: &[ManagedWorktree], inputs: &PollInputs) {
-    poll_and_save_at_inputs(&state_path(), managed, inputs, unix_now());
+pub fn poll_and_save_inputs(
+    managed: &[ManagedWorktree],
+    inputs: &PollInputs,
+) -> BTreeMap<String, ActivityEntry> {
+    poll_and_save_at_inputs(&state_path(), managed, inputs, unix_now())
 }
 
 /// [`poll_and_save`] against an explicit path/clock (testable).
-pub fn poll_and_save_at(path: &Path, managed: &[ManagedWorktree], now: f64) {
-    poll_and_save_at_inputs(path, managed, &PollInputs::default(), now);
+pub fn poll_and_save_at(
+    path: &Path,
+    managed: &[ManagedWorktree],
+    now: f64,
+) -> BTreeMap<String, ActivityEntry> {
+    poll_and_save_at_inputs(path, managed, &PollInputs::default(), now)
 }
 
 /// [`poll_and_save_inputs`] against an explicit path/clock (testable).
@@ -266,7 +280,18 @@ pub fn poll_and_save_at_inputs(
     managed: &[ManagedWorktree],
     inputs: &PollInputs,
     now: f64,
-) {
+) -> BTreeMap<String, ActivityEntry> {
+    poll_and_save_at_inputs_with(path, managed, inputs, now, save)
+}
+
+/// [`poll_and_save_at_inputs`] with an injectable publication step (testable).
+fn poll_and_save_at_inputs_with(
+    path: &Path,
+    managed: &[ManagedWorktree],
+    inputs: &PollInputs,
+    now: f64,
+    publish: impl FnOnce(&Path, &Snapshot) -> bool,
+) -> BTreeMap<String, ActivityEntry> {
     // Serialize against the ack path so a poll can't load a pre-ack snapshot and
     // then save its stale `waiting` copy over a just-written ack (see WRITE_LOCK).
     let _guard = WRITE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
@@ -275,17 +300,24 @@ pub fn poll_and_save_at_inputs(
     // clock step (or a garbage future `polled_at`) the difference is negative
     // and would otherwise stall polling until the clock caught back up.
     if (0.0..MIN_SCAN_INTERVAL_SECS).contains(&(now - snap.polled_at)) {
-        return;
+        return activity_entries(snap);
     }
     let before = DotView::of(&snap);
     poll(&mut snap, managed, inputs, now);
-    if DotView::of(&snap) == before {
+    let published = if DotView::of(&snap) == before {
         // THE-3807: most polls only move `polled_at`, the CPU baselines and
         // `last_active_at`. Skip the backup copy and directory syncs when the
         // backup already matches; `save_refresh` repairs a stale/missing one.
-        save_refresh(path, &snap);
+        save_refresh(path, &snap)
     } else {
-        save(path, &snap);
+        publish(path, &snap)
+    };
+    if published {
+        activity_entries(snap)
+    } else {
+        // Keep consumers in agreement with the snapshot they can actually read,
+        // including a failure after the live rename or recovery from the backup.
+        activity_entries(load(path))
     }
 }
 
@@ -469,8 +501,8 @@ fn cpu_delta(prev: &BTreeMap<u32, u64>, cur: &BTreeMap<u32, u64>) -> f64 {
 }
 
 /// Linux `CLK_TCK`: jiffies in one second of one core. `scan_proc` normalizes
-/// every platform to this unit (see the macOS and sysinfo arms), so one core-second
-/// is 100 wherever this runs.
+/// every platform to this unit (see the macOS, Windows and sysinfo arms), so
+/// one core-second is 100 wherever this runs.
 const JIFFIES_PER_CORE_SEC: f64 = 100.0;
 
 /// How long a PID has been holding a core, and what it has cost so far.
@@ -561,12 +593,30 @@ fn track_runaways(
 /// here (the elapsed window, the CPU threshold, the `/proc` scan); the decision
 /// lives in `activity_step::step`.
 fn poll(snap: &mut Snapshot, managed: &[ManagedWorktree], inputs: &PollInputs, now: f64) {
+    poll_with_scan(snap, managed, inputs, now, scan_proc);
+}
+
+/// `poll` with an injectable scanner (testable).
+fn poll_with_scan(
+    snap: &mut Snapshot,
+    managed: &[ManagedWorktree],
+    inputs: &PollInputs,
+    now: f64,
+    scan: impl FnOnce(&[(PathBuf, String)]) -> BTreeMap<String, BTreeMap<u32, u64>>,
+) {
     let clock_rolled_back = now < snap.polled_at;
     // Longest-prefix targets so a worktree nested under its repo root
-    // (worktree_mode = "in_repo") wins over the home tab.
+    // (worktree_mode = "in_repo") wins over the home tab. Remote worktrees
+    // still keep their local target so a nested remote path is never attributed
+    // to an enclosing local home, and so a bridge failure falls back to a
+    // continuous local baseline.
     let targets = scan_targets(managed.iter().map(|w| w.worktree.as_str()));
 
-    let by_pid = scan_proc(&targets);
+    let by_pid = if targets.is_empty() {
+        BTreeMap::new()
+    } else {
+        scan(&targets)
+    };
 
     let cfg = inputs.config();
     let wall = (now - snap.polled_at).max(0.0);
@@ -577,8 +627,8 @@ fn poll(snap: &mut Snapshot, managed: &[ManagedWorktree], inputs: &PollInputs, n
     // cycle (a transient DB-read gap, a not-yet-persisted tab) carry their state
     // forward unchanged instead of being reset to `none`.
     let mut next = std::mem::take(&mut snap.worktrees);
+    let empty = BTreeMap::new();
     for w in managed {
-        let empty = BTreeMap::new();
         let cur_pids = by_pid.get(&w.worktree).unwrap_or(&empty);
         // Remote/provider worktrees: the bridge's in-env scan is authoritative
         // (it is inserted even when 0, so a stray host process under a bind path
@@ -591,7 +641,7 @@ fn poll(snap: &mut Snapshot, managed: &[ManagedWorktree], inputs: &PollInputs, n
         let mut e = next.remove(&w.worktree).unwrap_or(Entry {
             tab: w.tab.clone(),
             cpu_jiffies: cur_agg,
-            cpu_baselines: cur_pids.clone(),
+            cpu_baselines: BTreeMap::new(),
             hot_pids: BTreeMap::new(),
             state: "none".into(),
             quiet_since: None,
@@ -645,7 +695,7 @@ fn poll(snap: &mut Snapshot, managed: &[ManagedWorktree], inputs: &PollInputs, n
                 && inputs
                     .output_hints
                     .get(&w.worktree)
-                    .is_some_and(|t| activity_step::output_is_fresh(*t, now, wall, &cfg));
+                    .is_some_and(|t| activity_step::output_is_fresh(*t, now, wall, cfg));
 
             let marks = activity_step::step(
                 activity_step::Marks {
@@ -658,7 +708,7 @@ fn poll(snap: &mut Snapshot, managed: &[ManagedWorktree], inputs: &PollInputs, n
                     busy: cpu_busy || out_busy,
                     agent: activity_step::Agentness::from_map(inputs.agents, &w.worktree),
                 },
-                &cfg,
+                cfg,
                 now,
             );
             e.state = marks.state;
@@ -695,12 +745,23 @@ fn scan_targets<'a>(paths: impl IntoIterator<Item = &'a str>) -> Vec<(PathBuf, S
 /// the reusable core of the activity scan. Also served over the resident bridge
 /// (`proc.list`) so a remote env's *own* processes drive the activity dots.
 /// Longest-prefix wins (a nested worktree over its repo root). Linux reads
-/// /proc; every other platform (Windows, macOS) reads via sysinfo.
+/// /proc; macOS uses libproc, Windows reads the PEB natively, and any other
+/// target falls back to sysinfo.
 pub fn cpu_jiffies_by_path(paths: &[String]) -> BTreeMap<String, u64> {
+    cpu_jiffies_by_path_with(paths, scan_proc)
+}
+
+fn cpu_jiffies_by_path_with(
+    paths: &[String],
+    scan: impl FnOnce(&[(PathBuf, String)]) -> BTreeMap<String, BTreeMap<u32, u64>>,
+) -> BTreeMap<String, u64> {
     let targets = scan_targets(paths.iter().map(String::as_str));
+    if targets.is_empty() {
+        return BTreeMap::new();
+    }
     // The bridge wire format is one counter per path; the local FSM wants the
     // per-PID breakdown, so summing here keeps both honest from one scan.
-    scan_proc(&targets)
+    scan(&targets)
         .into_iter()
         .map(|(wt, pids)| (wt, pids.values().sum()))
         .collect()
@@ -737,8 +798,9 @@ fn scan_proc(targets: &[(PathBuf, String)]) -> BTreeMap<String, BTreeMap<u32, u6
 
 /// macOS: the same contract straight off libproc.
 ///
-/// This ran through `sysinfo` like Windows, which was ~5 syscalls and a multi-KB
-/// allocation **per process** for the two fields below. sysinfo constructs each
+/// This formerly ran through `sysinfo` (as Windows did before its native arm),
+/// which was ~5 syscalls and a multi-KB allocation **per process** for the two
+/// fields below. sysinfo constructs each
 /// process by reading `KERN_PROCARGS2` (two `sysctl`s plus a `Vec` sized from
 /// `ARG_MAX`) *before* consulting the refresh kind, so
 /// `ProcessRefreshKind::nothing().with_cwd().with_cpu()` did not buy out of it —
@@ -793,9 +855,7 @@ fn scan_proc(targets: &[(PathBuf, String)]) -> BTreeMap<String, BTreeMap<u32, u6
         // Keyed by pid, not summed: main tracks the live process SET so a
         // pane that exited stops contributing (see the linux arm).
         if let Some(jiffies) = macos_cpu_jiffies(pid) {
-            out.entry(wt.clone())
-                .or_default()
-                .insert(pid as u32, jiffies);
+            out.entry(wt.clone()).or_default().insert(pid as u32, jiffies);
         }
     }
     out
@@ -923,19 +983,365 @@ fn attribute_sysinfo_rows<'a>(
         // (CLK_TCK = 100, i.e. 10ms each). Convert ms → jiffy-equivalents so the
         // same threshold means the same fraction of a core on both platforms;
         // otherwise Windows would flip 'busy' at 1/10th the intended CPU.
-        out.entry(wt.clone())
-            .or_default()
-            .insert(row.pid, row.cpu_ms / 10);
+        out.entry(wt.clone()).or_default().insert(row.pid, row.cpu_ms / 10);
     }
     out
 }
 
-/// Windows (and any other non-Linux, non-macOS unix): same contract via sysinfo
-/// (per-process cwd + accumulated CPU time) — the PEB read on Windows.
-/// sysinfo reports milliseconds; we divide by 10 to convert to jiffy-equivalents
-/// (CLK_TCK = 100) so the shared busy threshold — which is expressed in jiffies —
-/// means the same fraction of a core here as it does on Linux.
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+/// Turn per-process reads (cwd + accumulated CPU milliseconds) into the
+/// per-worktree, per-PID jiffies table. A failed read is simply absent from
+/// `read`, so each scan starts from fresh observations: a process whose open
+/// failed (or whose PID is later reused) is retried on the next scan, and a
+/// failed cwd refresh drops the process instead of reusing an old cwd.
+#[cfg(any(test, target_os = "windows"))]
+fn scan_process_rows(
+    targets: &[(PathBuf, String)],
+    pids: impl IntoIterator<Item = u32>,
+    mut read: impl FnMut(u32) -> Option<(PathBuf, u64)>,
+) -> BTreeMap<String, BTreeMap<u32, u64>> {
+    let rows: Vec<(u32, PathBuf, u64)> = pids
+        .into_iter()
+        .filter_map(|pid| read(pid).map(|(cwd, cpu_ms)| (pid, cwd, cpu_ms)))
+        .collect();
+    attribute_sysinfo_rows(
+        targets,
+        rows.iter().map(|(pid, cwd, cpu_ms)| SysProcRow {
+            pid: *pid,
+            cwd: Some(cwd.as_path()),
+            is_thread: false,
+            cpu_ms: *cpu_ms,
+        }),
+    )
+}
+
+/// Windows: a fresh native scan each tick (no retained process table), like the
+/// macOS libproc arm. Enumerating pids and reading each process's PEB afresh
+/// avoids both sysinfo-table hazards: an initially unreadable process whose PID
+/// is reused by a readable one is opened on the next tick, and a failed PEB/cwd
+/// read is skipped rather than carrying a cached cwd into the sample.
+#[cfg(target_os = "windows")]
+fn scan_proc(targets: &[(PathBuf, String)]) -> BTreeMap<String, BTreeMap<u32, u64>> {
+    scan_process_rows(targets, windows_process_ids(), read_windows_process)
+}
+
+#[cfg(target_os = "windows")]
+#[allow(dead_code)]
+#[repr(C)]
+struct WinUnicodeString {
+    length: u16,
+    maximum_length: u16,
+    buffer: *mut u16,
+}
+
+#[cfg(target_os = "windows")]
+#[allow(dead_code)]
+#[repr(C)]
+struct WinCurDir {
+    dos_path: WinUnicodeString,
+    handle: windows_sys::Win32::Foundation::HANDLE,
+}
+
+#[cfg(target_os = "windows")]
+#[allow(dead_code)]
+#[repr(C)]
+struct WinProcessParamsPrefix {
+    maximum_length: u32,
+    length: u32,
+    flags: u32,
+    debug_flags: u32,
+    console_handle: windows_sys::Win32::Foundation::HANDLE,
+    console_flags: u32,
+    std_input: windows_sys::Win32::Foundation::HANDLE,
+    std_output: windows_sys::Win32::Foundation::HANDLE,
+    std_error: windows_sys::Win32::Foundation::HANDLE,
+    current_directory: WinCurDir,
+}
+
+#[cfg(target_os = "windows")]
+#[allow(dead_code)]
+#[repr(C)]
+struct WinUnicodeString32 {
+    length: u16,
+    maximum_length: u16,
+    buffer: u32,
+}
+
+#[cfg(target_os = "windows")]
+#[allow(dead_code)]
+#[repr(C)]
+struct WinCurDir32 {
+    dos_path: WinUnicodeString32,
+    handle: u32,
+}
+
+#[cfg(target_os = "windows")]
+#[allow(dead_code)]
+#[repr(C)]
+struct WinProcessParamsPrefix32 {
+    maximum_length: u32,
+    length: u32,
+    flags: u32,
+    debug_flags: u32,
+    console_handle: u32,
+    console_flags: u32,
+    std_input: u32,
+    std_output: u32,
+    std_error: u32,
+    current_directory: WinCurDir32,
+}
+
+#[cfg(target_os = "windows")]
+#[allow(dead_code)]
+#[repr(C)]
+struct WinPebPrefix {
+    flags: [u8; 4],
+    mutant: *mut core::ffi::c_void,
+    image_base_address: *mut core::ffi::c_void,
+    ldr: *mut core::ffi::c_void,
+    process_parameters: *mut core::ffi::c_void,
+}
+
+#[cfg(target_os = "windows")]
+#[allow(dead_code)]
+#[repr(C)]
+struct WinPeb32Prefix {
+    flags: [u8; 4],
+    mutant: u32,
+    image_base_address: u32,
+    ldr: u32,
+    process_parameters: u32,
+}
+
+#[cfg(target_os = "windows")]
+#[allow(dead_code)]
+#[repr(C)]
+struct WinProcessBasicInfo {
+    exit_status: i32,
+    peb_base_address: *mut core::ffi::c_void,
+    affinity_mask: usize,
+    base_priority: i32,
+    unique_process_id: usize,
+    inherited_from_unique_process_id: usize,
+}
+
+#[cfg(target_os = "windows")]
+fn windows_process_ids() -> Vec<u32> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+
+    // SAFETY: no preconditions; a failed snapshot returns INVALID_HANDLE_VALUE.
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot.is_null() || snapshot == INVALID_HANDLE_VALUE {
+        return Vec::new();
+    }
+    let mut pids = Vec::new();
+    let mut entry = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: snapshot is valid and entry is sized/owned for the call.
+    let mut more = unsafe { Process32FirstW(snapshot, &mut entry) } != 0;
+    while more {
+        if entry.th32ProcessID != 0 {
+            pids.push(entry.th32ProcessID);
+        }
+        // SAFETY: same valid snapshot and writable, correctly-sized entry.
+        more = unsafe { Process32NextW(snapshot, &mut entry) } != 0;
+    }
+    // SAFETY: snapshot was returned by CreateToolhelp32Snapshot and is closed once.
+    unsafe { CloseHandle(snapshot) };
+    pids
+}
+
+#[cfg(target_os = "windows")]
+fn read_windows_process(pid: u32) -> Option<(PathBuf, u64)> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
+    };
+
+    // SAFETY: OpenProcess has no pointer preconditions; null means failure.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, 0, pid) };
+    let handle = if handle.is_null() {
+        // SAFETY: same as above; the limited-info right still allows cwd reads
+        // when VM_READ is granted alongside it.
+        unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, 0, pid) }
+    } else {
+        handle
+    };
+    if handle.is_null() {
+        return None;
+    }
+    let result = windows_process_cwd(handle)
+        .and_then(|cwd| windows_process_cpu_ms(handle).map(|cpu_ms| (cwd, cpu_ms)));
+    // SAFETY: handle is non-null, opened by OpenProcess, and closed once here.
+    unsafe { CloseHandle(handle) };
+    result
+}
+
+#[cfg(target_os = "windows")]
+unsafe fn read_process_struct<T>(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    address: *const core::ffi::c_void,
+) -> Option<T> {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+
+    if address.is_null() {
+        return None;
+    }
+    let size = std::mem::size_of::<T>();
+    if size == 0 {
+        return None;
+    }
+    let mut value = std::mem::MaybeUninit::<T>::uninit();
+    let mut bytes_read = 0usize;
+    // SAFETY: handle is a live process handle, address is only passed to the
+    // kernel, and value/bytes_read are writable for the exact size requested.
+    let ok = unsafe {
+        ReadProcessMemory(
+            handle,
+            address,
+            value.as_mut_ptr().cast(),
+            size,
+            &mut bytes_read,
+        )
+    };
+    if ok == 0 || bytes_read != size {
+        return None;
+    }
+    // SAFETY: ReadProcessMemory initialized all `size` bytes above.
+    Some(unsafe { value.assume_init() })
+}
+
+#[cfg(target_os = "windows")]
+fn read_windows_unicode(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    byte_len: u16,
+    buffer: *const u16,
+) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt as _;
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+
+    let byte_len = usize::from(byte_len);
+    if byte_len == 0 || byte_len % 2 != 0 || buffer.is_null() {
+        return None;
+    }
+    let units = byte_len / 2;
+    let mut buf: Vec<u16> = Vec::with_capacity(units);
+    let mut bytes_read = 0usize;
+    // SAFETY: handle is a live process handle, buffer is only passed to the
+    // kernel, and buf/bytes_read are writable for the exact byte length.
+    let ok = unsafe {
+        ReadProcessMemory(
+            handle,
+            buffer.cast(),
+            buf.as_mut_ptr().cast(),
+            byte_len,
+            &mut bytes_read,
+        )
+    };
+    if ok == 0 || bytes_read != byte_len {
+        return None;
+    }
+    // SAFETY: ReadProcessMemory initialized all `units` u16 values above.
+    unsafe { buf.set_len(units) };
+    while buf.last() == Some(&0) {
+        buf.pop();
+    }
+    if buf.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(std::ffi::OsString::from_wide(&buf)))
+}
+
+#[cfg(target_os = "windows")]
+fn windows_process_cwd(handle: windows_sys::Win32::Foundation::HANDLE) -> Option<PathBuf> {
+    use core::ffi::c_void;
+    use std::ptr::null_mut;
+    use windows_sys::Wdk::System::Threading::{
+        NtQueryInformationProcess, ProcessBasicInformation, ProcessWow64Information,
+    };
+
+    let mut wow64: usize = 0;
+    // SAFETY: handle is a live process handle and wow64 is a writable
+    // pointer-sized out-value for ProcessWow64Information.
+    let status = unsafe {
+        NtQueryInformationProcess(
+            handle,
+            ProcessWow64Information,
+            (&raw mut wow64).cast(),
+            std::mem::size_of::<usize>() as u32,
+            null_mut(),
+        )
+    };
+    if status < 0 {
+        return None;
+    }
+    if wow64 != 0 {
+        // SAFETY: wow64 is the target process's 32-bit PEB address, and
+        // read_process_struct validates the full read before returning it.
+        let peb32: WinPeb32Prefix = unsafe { read_process_struct(handle, wow64 as *const c_void)? };
+        // SAFETY: peb32.process_parameters is the target's 32-bit parameter block.
+        let params: WinProcessParamsPrefix32 =
+            unsafe { read_process_struct(handle, peb32.process_parameters as *const c_void)? };
+        let unicode = params.current_directory.dos_path;
+        return read_windows_unicode(handle, unicode.length, unicode.buffer as *const u16);
+    }
+
+    let mut basic = std::mem::MaybeUninit::<WinProcessBasicInfo>::uninit();
+    // SAFETY: handle is live and basic is a writable, correctly-sized output.
+    let status = unsafe {
+        NtQueryInformationProcess(
+            handle,
+            ProcessBasicInformation,
+            basic.as_mut_ptr().cast(),
+            std::mem::size_of::<WinProcessBasicInfo>() as u32,
+            null_mut(),
+        )
+    };
+    if status < 0 {
+        return None;
+    }
+    // SAFETY: the query succeeded, so it initialized the whole structure.
+    let basic = unsafe { basic.assume_init() };
+    // SAFETY: peb_base_address is the target process's PEB pointer.
+    let peb: WinPebPrefix = unsafe { read_process_struct(handle, basic.peb_base_address)? };
+    // SAFETY: process_parameters is the target's native parameter block pointer.
+    let params: WinProcessParamsPrefix =
+        unsafe { read_process_struct(handle, peb.process_parameters)? };
+    let unicode = params.current_directory.dos_path;
+    read_windows_unicode(handle, unicode.length, unicode.buffer.cast_const())
+}
+
+#[cfg(target_os = "windows")]
+fn windows_process_cpu_ms(handle: windows_sys::Win32::Foundation::HANDLE) -> Option<u64> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::GetProcessTimes;
+
+    let mut creation = FILETIME::default();
+    let mut exit = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    // SAFETY: handle is live and all four FILETIME out-pointers are writable.
+    let ok = unsafe { GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) };
+    if ok == 0 {
+        return None;
+    }
+    let to_u64 = |ft: FILETIME| (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime);
+    let total = to_u64(kernel).saturating_add(to_u64(user));
+    Some(total / 10_000)
+}
+
+/// Non-Linux, non-macOS, non-Windows unix: same contract via a fresh sysinfo
+/// table per call. Platforms whose backend can leave a stale cwd on a failed
+/// refresh stay off any retained cache. sysinfo reports milliseconds; we divide
+/// by 10 to convert to jiffy-equivalents (CLK_TCK = 100) so the shared busy
+/// threshold — which is expressed in jiffies — means the same fraction of a
+/// core here as it does on Linux.
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 fn scan_proc(targets: &[(PathBuf, String)]) -> BTreeMap<String, BTreeMap<u32, u64>> {
     use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, UpdateKind};
     let Ok(mut sys) = sysinfo::System::new() else {
@@ -1053,9 +1459,13 @@ fn read_snapshot_contents(path: &Path) -> Result<Option<(Snapshot, Vec<u8>)>, St
 /// a torn file and a crash cannot publish an empty one. The snapshot being
 /// replaced is first copied to a synced `activity.json.bak` for `load` to fall
 /// back on.
-fn save(path: &Path, snap: &Snapshot) {
-    if let Err(error) = save_with_sync(path, snap, crate::fsperm::sync_parent_dir) {
-        tracing::warn!(target: "thegn::activity", path = %path.display(), %error, "failed to publish activity snapshot");
+fn save(path: &Path, snap: &Snapshot) -> bool {
+    match save_with_sync(path, snap, crate::fsperm::sync_parent_dir) {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(target: "thegn::activity", path = %path.display(), %error, "failed to publish activity snapshot");
+            false
+        }
     }
 }
 
@@ -1065,7 +1475,7 @@ fn save(path: &Path, snap: &Snapshot) {
 /// unreadable or no longer matches the live dots (plus the running
 /// `last_active_at` the restore guard reads); a current backup lets the tick
 /// skip the backup copy and both directory syncs (THE-3807).
-fn save_refresh(path: &Path, snap: &Snapshot) {
+fn save_refresh(path: &Path, snap: &Snapshot) -> bool {
     let published = serde_json::to_vec(snap)
         .map_err(std::io::Error::other)
         .and_then(|json| {
@@ -1080,8 +1490,12 @@ fn save_refresh(path: &Path, snap: &Snapshot) {
                 let _ = std::fs::remove_file(&tmp); // best-effort: stray tmp cleanup
             })
         });
-    if let Err(error) = published {
-        tracing::warn!(target: "thegn::activity", path = %path.display(), %error, "failed to refresh activity snapshot");
+    match published {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(target: "thegn::activity", path = %path.display(), %error, "failed to refresh activity snapshot");
+            false
+        }
     }
 }
 
@@ -1855,8 +2269,8 @@ mod tests {
     /// The non-Linux scanner attributes a child process to the worktree it is
     /// running in.
     ///
-    /// This path (sysinfo — `proc_pidinfo` on macOS, the PEB on Windows) had no
-    /// test at all: every scanner test was `#[cfg(target_os = "linux")]`, so the
+    /// This path (libproc on macOS, the PEB scan on Windows) had no test at
+    /// all: every scanner test was `#[cfg(target_os = "linux")]`, so the
     /// implementation used by BOTH other platforms was unverified. It also rests
     /// on a load-bearing OS claim — that macOS exposes a process's cwd to the
     /// same user — which decides whether activity dots work there at all. If
@@ -2789,6 +3203,218 @@ mod tests {
         let _ = std::fs::remove_file(backup_path(&path)); // best-effort: test cleanup
     }
 
+    #[test]
+    fn poll_returns_the_entries_it_persisted() {
+        let path = tmp("poll-entries");
+        let managed = vec![ManagedWorktree {
+            worktree: "/wt/returned".into(),
+            tab: "app/returned".into(),
+        }];
+        let entries = poll_and_save_at(&path, &managed, 1000.0);
+        assert_eq!(entries, read_entries_at(&path));
+        assert_eq!(entries["/wt/returned"].tab, "app/returned");
+    }
+
+    #[test]
+    fn poll_inputs_config_borrows_explicit_and_caches_default() {
+        let explicit = ActivityConfig {
+            cpu_percent: 7.0,
+            ..Default::default()
+        };
+        let inputs = PollInputs {
+            cfg: Some(&explicit),
+            ..Default::default()
+        };
+        assert!(std::ptr::eq(inputs.config(), &explicit));
+
+        let first: PollInputs<'_> = PollInputs::default();
+        let first_cfg = first.config();
+        let second: PollInputs<'_> = PollInputs::default();
+        let second_cfg = second.config();
+        assert!(std::ptr::eq(first_cfg, second_cfg));
+    }
+
+    #[test]
+    fn failed_publication_returns_the_readable_snapshot() {
+        let path = tmp("publish-failure");
+        let mut waiting = Snapshot::default();
+        waiting
+            .worktrees
+            .insert("/wt/a".into(), test_entry("app/fix", "waiting"));
+        save(&path, &waiting);
+        save(&path, &waiting);
+        let managed = vec![ManagedWorktree {
+            worktree: "/wt/a".into(),
+            tab: "app/renamed".into(),
+        }];
+        let syncs = std::cell::Cell::new(0);
+        let entries = poll_and_save_at_inputs_with(
+            &path,
+            &managed,
+            &PollInputs::default(),
+            1001.0,
+            |path, snap| {
+                save_with_sync(path, snap, |_| {
+                    syncs.set(syncs.get() + 1);
+                    if syncs.get() == 1 {
+                        Err(std::io::Error::other("injected pre-publication failure"))
+                    } else {
+                        Ok(())
+                    }
+                })
+                .is_ok()
+            },
+        );
+        assert_eq!(syncs.get(), 1);
+        assert_eq!(entries, read_entries_at(&path));
+        assert_eq!(entries["/wt/a"].tab, "app/fix");
+        assert_eq!(entries["/wt/a"].state, "waiting");
+    }
+
+    #[test]
+    fn failed_post_publish_sync_returns_new_entries() {
+        let path = tmp("publish-sync-failure");
+        let mut waiting = Snapshot::default();
+        waiting
+            .worktrees
+            .insert("/wt/a".into(), test_entry("app/fix", "waiting"));
+        save(&path, &waiting);
+        save(&path, &waiting);
+        let managed = vec![ManagedWorktree {
+            worktree: "/wt/a".into(),
+            tab: "app/renamed".into(),
+        }];
+        let syncs = std::cell::Cell::new(0);
+        let entries = poll_and_save_at_inputs_with(
+            &path,
+            &managed,
+            &PollInputs::default(),
+            1001.0,
+            |path, snap| {
+                save_with_sync(path, snap, |_| {
+                    syncs.set(syncs.get() + 1);
+                    if syncs.get() == 2 {
+                        Err(std::io::Error::other("injected post-publication failure"))
+                    } else {
+                        Ok(())
+                    }
+                })
+                .is_ok()
+            },
+        );
+        assert_eq!(syncs.get(), 2);
+        assert_eq!(entries, read_entries_at(&path));
+        assert_eq!(entries["/wt/a"].tab, "app/renamed");
+    }
+
+    #[test]
+    fn empty_scan_targets_skip_the_local_scanner() {
+        let mut calls = 0;
+        let inputs = PollInputs::default();
+        let mut snap = Snapshot::default();
+        poll_with_scan(&mut snap, &[], &inputs, 1000.0, |_| {
+            calls += 1;
+            BTreeMap::new()
+        });
+        let managed = vec![ManagedWorktree {
+            worktree: String::new(),
+            tab: "app/empty".into(),
+        }];
+        poll_with_scan(&mut snap, &managed, &inputs, 1001.0, |_| {
+            calls += 1;
+            BTreeMap::new()
+        });
+        let got = cpu_jiffies_by_path_with(&[String::new()], |_| {
+            calls += 1;
+            BTreeMap::new()
+        });
+        assert!(got.is_empty());
+        assert_eq!(calls, 0, "empty target set invoked the scanner");
+    }
+
+    #[test]
+    fn nested_remote_target_is_preserved_for_local_attribution() {
+        let local = "/repo".to_string();
+        let nested = "/repo/nested".to_string();
+        let managed = vec![
+            ManagedWorktree {
+                worktree: local.clone(),
+                tab: "app/local".into(),
+            },
+            ManagedWorktree {
+                worktree: nested.clone(),
+                tab: "app/remote".into(),
+            },
+        ];
+        let extra = BTreeMap::from([(nested.clone(), 100_u64)]);
+        let inputs = PollInputs {
+            extra: &extra,
+            ..Default::default()
+        };
+        let mut snap = Snapshot::default();
+        let mut scanned: Vec<String> = Vec::new();
+        poll_with_scan(&mut snap, &managed, &inputs, 1000.0, |targets| {
+            scanned = targets.iter().map(|(_, name)| name.clone()).collect();
+            BTreeMap::from([(nested.clone(), BTreeMap::from([(42_u32, 10_u64)]))])
+        });
+        assert_eq!(scanned, vec![nested.clone(), local.clone()]);
+        let nested_entry = &snap.worktrees[&nested];
+        assert_eq!(nested_entry.cpu_jiffies, 100);
+        assert_eq!(nested_entry.cpu_baselines.get(&42), Some(&10));
+        let local_entry = &snap.worktrees[&local];
+        assert_eq!(local_entry.cpu_jiffies, 0);
+        assert!(local_entry.cpu_baselines.is_empty());
+    }
+
+    #[test]
+    fn remote_sample_then_absent_keeps_local_baseline() {
+        let worktree = "/wt/remote/nested".to_string();
+        let managed = vec![ManagedWorktree {
+            worktree: worktree.clone(),
+            tab: "app/remote".into(),
+        }];
+        let extra = BTreeMap::from([(worktree.clone(), 100_u64)]);
+        let mut snap = Snapshot::default();
+        poll_with_scan(
+            &mut snap,
+            &managed,
+            &PollInputs {
+                extra: &extra,
+                ..Default::default()
+            },
+            1000.0,
+            |targets| {
+                if targets.iter().any(|(_, name)| name == &worktree) {
+                    BTreeMap::from([(
+                        worktree.clone(),
+                        BTreeMap::from([(7_u32, 100_u64)]),
+                    )])
+                } else {
+                    BTreeMap::new()
+                }
+            },
+        );
+        assert_eq!(snap.worktrees[&worktree].cpu_baselines.get(&7), Some(&100));
+        poll_with_scan(
+            &mut snap,
+            &managed,
+            &PollInputs::default(),
+            1001.0,
+            |targets| {
+                if targets.iter().any(|(_, name)| name == &worktree) {
+                    BTreeMap::from([(
+                        worktree.clone(),
+                        BTreeMap::from([(7_u32, 200_u64)]),
+                    )])
+                } else {
+                    BTreeMap::new()
+                }
+            },
+        );
+        assert_eq!(snap.worktrees[&worktree].cpu_jiffies, 200);
+        assert_eq!(snap.worktrees[&worktree].state, "active");
+    }
+
     /// THE-3259: a torn/corrupt `activity.json` used to reset silently to the
     /// default, dropping every red dot. `save` now keeps the replaced snapshot
     /// as `.bak` and `load` falls back to it.
@@ -3122,6 +3748,67 @@ mod tests {
         assert!(matches!(read_snapshot(&path), Ok(None)));
         std::fs::write(&path, "not json").unwrap();
         assert!(read_snapshot(&path).is_err());
+    }
+
+    /// THE-3809: the Windows scanner must open/read each PID afresh every tick.
+    /// An initial handle-open failure (or a PID later reused by a readable
+    /// process) cannot be cached as permanently invisible; once it reads, its
+    /// CPU is attributed to the worktree on that very scan.
+    #[test]
+    fn windows_scanner_recovers_after_failed_handle_and_pid_reuse() {
+        let targets = vec![(PathBuf::from("/w/a"), String::from("a"))];
+        let mut attempts = 0;
+        let mut scan = |tick: u32| {
+            scan_process_rows(&targets, [42], |pid| {
+                assert_eq!(pid, 42);
+                attempts += 1;
+                match tick {
+                    0 => None,
+                    1 => Some((PathBuf::from("/w/a"), 100)),
+                    _ => Some((PathBuf::from("/w/a"), 200)),
+                }
+            })
+        };
+        assert!(
+            scan(0).is_empty(),
+            "failed initial handle acquisition is skipped"
+        );
+        assert_eq!(
+            scan(1),
+            BTreeMap::from([(String::from("a"), BTreeMap::from([(42, 10)]))]),
+            "a readable process at the reused PID appears on the next scan"
+        );
+        assert_eq!(scan(2)["a"][&42], 20);
+        assert_eq!(
+            attempts, 3,
+            "every scan re-reads the PID instead of caching the failure"
+        );
+    }
+
+    /// A successful sample must not make a later failed cwd refresh reuse the
+    /// cached worktree path: the failed read drops the process for that tick,
+    /// and recovery with a new cwd attributes fresh CPU only to the new tree.
+    #[test]
+    fn windows_scanner_skips_failed_cwd_refresh_and_recovers() {
+        let targets = vec![
+            (PathBuf::from("/w/a"), String::from("a")),
+            (PathBuf::from("/w/b"), String::from("b")),
+        ];
+        let scan = |tick: u32| {
+            scan_process_rows(&targets, [7], |_| match tick {
+                0 => Some((PathBuf::from("/w/a"), 120)),
+                1 => None,
+                _ => Some((PathBuf::from("/w/b"), 250)),
+            })
+        };
+        assert_eq!(scan(0)["a"][&7], 12);
+        assert!(
+            scan(1).is_empty(),
+            "a failed cwd refresh must not contribute the cached worktree path"
+        );
+        let recovered = scan(2);
+        assert!(!recovered.contains_key("a"));
+        assert_eq!(recovered["b"][&7], 25);
     }
 
     #[test]

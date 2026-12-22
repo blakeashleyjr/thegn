@@ -1527,6 +1527,8 @@ mod tests {
             automation_origin: None,
             pane_request_id: None,
             secret_env_file_path: None,
+            program: None,
+            parent_session: None,
         };
         let launch = AgentLaunch {
             agent: "claude".into(),

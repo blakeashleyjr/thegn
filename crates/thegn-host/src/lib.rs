@@ -1,9 +1,5 @@
 //! Shared test-facing pieces of the thegn host.
 
-#[path = "chrome_text.rs"]
-#[allow(dead_code)]
-// The painted-cell helpers serve the binary's chrome; the lib shares only sanitization.
-mod chrome_text;
-
-#[path = "emulator.rs"]
-pub mod emulator;
+/// The pane emulator lives in `thegn-term` (shared with the native client);
+/// the host's integration tests reach it through this path.
+pub use thegn_term::emulator;
