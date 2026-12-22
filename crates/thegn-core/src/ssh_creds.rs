@@ -218,14 +218,27 @@ pub fn identity_mounts(covered_dests: &[String]) -> Vec<Mount> {
 
 /// Testable core of [`identity_mounts`]: explicit home dir.
 pub fn identity_mounts_at(home: &Path, covered: &[String]) -> Vec<Mount> {
+    identity_mounts_at_with(home, covered, &canonicalize_path)
+}
+
+fn canonicalize_path(path: &Path) -> std::io::Result<PathBuf> {
+    std::fs::canonicalize(path)
+}
+
+fn identity_mounts_at_with(
+    home: &Path,
+    covered: &[String],
+    canonicalize: &Canonicalize<'_>,
+) -> Vec<Mount> {
     let original = std::fs::read_to_string(home.join(".ssh/config")).ok();
     let flattened = flattened_config(home);
     let config = flattened.as_deref().or(original.as_deref());
-    // Resolve the covered prefixes once, not once per candidate per hop.
-    let covered = covered_roots(covered);
+    // Resolve each covered prefix lazily and at most once, only when a
+    // symlink hop consults it.
+    let mut covered = CoveredRoots::new(covered, canonicalize);
     let mut out: Vec<Mount> = Vec::new();
     for cand in identity_candidates(home, config) {
-        if let Some((dest, host)) = out_of_tree_target_in(&cand, &covered)
+        if let Some((dest, host)) = out_of_tree_target_in(&cand, &mut covered)
             && !out.iter().any(|m| m.dest == dest)
         {
             out.push(Mount {
@@ -354,8 +367,11 @@ fn ssh_relative_file(path: &Path, ssh_dir: &Path) -> Option<PathBuf> {
 /// `(dest = that as-referenced path, host = canonicalized final target)`.
 /// Returns `None` for non-symlinks, dangling or cyclic chains, chains that
 /// resolve entirely inside covered prefixes, or final targets that are not
-/// regular files. `covered` comes from `covered_roots`, resolved once.
-fn out_of_tree_target_in(link: &Path, covered: &[CoveredRoot]) -> Option<(String, String)> {
+/// regular files. `covered` resolves its prefixes lazily and memoizes them.
+fn out_of_tree_target_in(
+    link: &Path,
+    covered: &mut CoveredRoots<'_, '_>,
+) -> Option<(String, String)> {
     let mut cur = link.to_path_buf();
     for _ in 0..16 {
         // Not a symlink: a regular covered file (or a dangling path) — either
@@ -373,7 +389,7 @@ fn out_of_tree_target_in(link: &Path, covered: &[CoveredRoot]) -> Option<(String
         let resolved = std::fs::canonicalize(referenced.parent()?)
             .ok()?
             .join(referenced.file_name()?);
-        if is_covered_resolved(&referenced, &resolved, covered) {
+        if covered.is_covered_resolved(&referenced, &resolved) {
             cur = referenced;
             continue;
         }
@@ -404,33 +420,50 @@ fn split_keyword(line: &str) -> Option<(&str, &str)> {
 }
 
 /// Test shorthand: `out_of_tree_target_in` over unresolved prefixes.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn out_of_tree_target(link: &Path, covered: &[String]) -> Option<(String, String)> {
-    out_of_tree_target_in(link, &covered_roots(covered))
+    let mut roots = CoveredRoots::new(covered, &canonicalize_path);
+    out_of_tree_target_in(link, &mut roots)
 }
 
-/// One covered prefix as given, plus its canonical form when it resolves.
-struct CoveredRoot {
-    path: PathBuf,
-    canonical: Option<PathBuf>,
+type Canonicalize<'c> = dyn Fn(&Path) -> std::io::Result<PathBuf> + 'c;
+
+/// Covered prefixes for one identity scan, each canonicalized lazily on first
+/// consultation and memoized (including a failed canonicalization).
+struct CoveredRoots<'a, 'c> {
+    paths: &'a [String],
+    resolved: Vec<Option<Option<PathBuf>>>,
+    canonicalize: &'c Canonicalize<'c>,
 }
 
-/// Canonicalize every covered prefix once, up front.
-fn covered_roots(covered: &[String]) -> Vec<CoveredRoot> {
-    covered
-        .iter()
-        .map(|path| CoveredRoot {
-            path: PathBuf::from(path),
-            canonical: std::fs::canonicalize(path).ok(),
-        })
-        .collect()
-}
+impl<'a, 'c> CoveredRoots<'a, 'c> {
+    fn new(paths: &'a [String], canonicalize: &'c Canonicalize<'c>) -> Self {
+        Self {
+            paths,
+            resolved: vec![None; paths.len()],
+            canonicalize,
+        }
+    }
 
-fn is_covered_resolved(referenced: &Path, resolved: &Path, covered: &[CoveredRoot]) -> bool {
-    covered.iter().any(|root| match &root.canonical {
-        Some(canonical) => resolved.starts_with(canonical),
-        None => referenced.starts_with(&root.path),
-    })
+    /// True when `resolved` lies under a covered prefix or, for a prefix that
+    /// cannot be canonicalized, `referenced` matches it by spelling. Prefixes
+    /// are checked in order and stop at the first match.
+    fn is_covered_resolved(&mut self, referenced: &Path, resolved: &Path) -> bool {
+        for i in 0..self.paths.len() {
+            if self.resolved[i].is_none() {
+                let canonical = (self.canonicalize)(Path::new(&self.paths[i])).ok();
+                self.resolved[i] = Some(canonical);
+            }
+            let matched = match &self.resolved[i] {
+                Some(Some(canonical)) => resolved.starts_with(canonical),
+                _ => referenced.starts_with(Path::new(&self.paths[i])),
+            };
+            if matched {
+                return true;
+            }
+        }
+        false
+    }
 }
 
 /// True when `path` is a connectable unix socket. Used to drop a dead
@@ -1148,41 +1181,71 @@ mod tests {
         assert_eq!(host, s(&fs::canonicalize(agenix_d.join("key")).unwrap()));
     }
 
-    /// `identity_mounts_at` resolves the covered prefixes once for every
-    /// candidate and hop: a covered symlink retargeted after the roots were
-    /// resolved does not change the answer.
+    /// `identity_mounts_at` resolves each consulted covered prefix at most
+    /// once per scan: repeated across identities and hops, zero times for
+    /// regular keys, and never past the first matching prefix.
     #[test]
-    fn covered_roots_are_resolved_once_up_front() {
-        let root = scratch("covered-once");
-        let ssh = root.join("real-home/.ssh");
-        let secrets = root.join("secrets");
+    fn identity_mounts_resolves_covered_roots_lazily_and_once() {
+        use std::cell::Cell;
+
+        let root = scratch("covered-lazy");
+        let home = root.join("home");
+        let ssh = home.join(".ssh");
+        let secrets = home.join("secrets");
         fs::create_dir_all(&ssh).unwrap();
         fs::create_dir_all(&secrets).unwrap();
-        fs::create_dir_all(root.join("elsewhere")).unwrap();
-        fs::write(secrets.join("key"), "SECRET").unwrap();
-        symlink(secrets.join("key"), ssh.join("id_rsa")).unwrap();
-        let home_link = root.join("home");
-        symlink(root.join("real-home"), &home_link).unwrap();
+        fs::write(secrets.join("key2"), "SECRET").unwrap();
+        symlink("key2", secrets.join("key")).unwrap();
 
-        let roots = covered_roots(&[s(&home_link)]);
-        assert_eq!(
-            roots[0].canonical.as_deref(),
-            Some(fs::canonicalize(root.join("real-home")).unwrap().as_path())
-        );
-        fs::remove_file(&home_link).unwrap();
-        symlink(root.join("elsewhere"), &home_link).unwrap();
+        let calls = Cell::new(0usize);
+        let canonicalize = |path: &Path| {
+            calls.set(calls.get() + 1);
+            std::fs::canonicalize(path)
+        };
 
-        let (dest, host) = out_of_tree_target_in(&ssh.join("id_rsa"), &roots).unwrap();
-        assert_eq!(dest, s(&secrets.join("key")));
-        assert_eq!(host, s(&fs::canonicalize(secrets.join("key")).unwrap()));
-        // A prefix that does not resolve still matches by its spelling.
-        let missing = covered_roots(&[s(&root.join("missing"))]);
-        assert!(missing[0].canonical.is_none());
-        assert!(is_covered_resolved(
-            &root.join("missing/x"),
-            &root.join("other/x"),
-            &missing
-        ));
+        // A regular on-disk key is not a symlink: read_link returns before
+        // any covered prefix is consulted.
+        fs::write(ssh.join("id_rsa"), "PLAIN").unwrap();
+        let covered = vec![s(&home)];
+        assert!(identity_mounts_at_with(&home, &covered, &canonicalize).is_empty());
+        assert_eq!(calls.get(), 0);
+
+        // Two identities, each with two covered symlink hops, share the one
+        // canonicalized root.
+        calls.set(0);
+        fs::remove_file(ssh.join("id_rsa")).unwrap();
+        symlink(Path::new("../secrets/key"), ssh.join("id_rsa")).unwrap();
+        symlink(Path::new("../secrets/key"), ssh.join("id_ed25519")).unwrap();
+        assert!(identity_mounts_at_with(&home, &covered, &canonicalize).is_empty());
+        assert_eq!(calls.get(), 1);
+
+        // The first matching prefix short-circuits: the second, never needed
+        // prefix is not canonicalized.
+        calls.set(0);
+        let short_circuit = vec![s(&home), s(&root.join("unused"))];
+        assert!(identity_mounts_at_with(&home, &short_circuit, &canonicalize).is_empty());
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn covered_roots_fall_back_to_spelling_and_memoize_failures() {
+        use std::cell::Cell;
+
+        let root = scratch("covered-fallback");
+        let missing = root.join("missing");
+        let referenced = missing.join("x");
+        let resolved = root.join("other/x");
+        let calls = Cell::new(0usize);
+        let canonicalize = |_path: &Path| -> std::io::Result<PathBuf> {
+            calls.set(calls.get() + 1);
+            Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+        };
+        let covered = vec![s(&missing)];
+        let mut roots = CoveredRoots::new(&covered, &canonicalize);
+        assert!(roots.is_covered_resolved(&referenced, &resolved));
+        // A failed canonicalization is memoized too: no retry on the next hop.
+        assert!(roots.is_covered_resolved(&referenced, &resolved));
+        assert_eq!(calls.get(), 1);
     }
 
     #[test]
