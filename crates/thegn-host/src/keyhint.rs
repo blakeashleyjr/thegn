@@ -187,7 +187,17 @@ pub fn key_hint(key: &Key) -> String {
     }
     let base = match key.code {
         KeyCode::Char(' ') => "Space".to_string(),
-        KeyCode::Char(c) => c.to_string(),
+        // A bound control/invisible char (ESC, CSI, ZWSP, RLO…) is shown as its
+        // code point: the hint reaches border titles that do not strip C0/C1,
+        // so a raw char there would be written to the outer terminal.
+        KeyCode::Char(c) => {
+            let s = c.to_string();
+            if crate::chrome_text::chrome_safe_text(&s) == s.as_str() {
+                s
+            } else {
+                format!("U+{:04X}", c as u32)
+            }
+        }
         KeyCode::Enter => "↵".to_string(),
         KeyCode::Escape => "Esc".to_string(),
         KeyCode::Tab => "Tab".to_string(),
@@ -673,6 +683,59 @@ mod tests {
         assert_eq!(
             key_hint(&Key::modified(KeyCode::Char('w'), Modifiers::ALT)),
             "Alt-w"
+        );
+    }
+
+    /// `parse_chord` accepts any single non-whitespace char as a key, so a
+    /// config (including an untrusted repo overlay) can bind a C0/C1 control
+    /// such as ESC or CSI. Its hint must never carry the raw control: the
+    /// which-key title reaches the terminal through `draw_border_title`, which
+    /// only strips bidi controls, so a raw ESC/CSI there is escape injection.
+    #[test]
+    fn key_hint_never_emits_raw_control_characters() {
+        for c in [
+            '\u{1b}', '\u{9b}', '\u{7}', '\u{7f}', '\u{200b}', '\u{202e}',
+        ] {
+            let hint = key_hint(&Key::modified(KeyCode::Char(c), Modifiers::CTRL));
+            assert!(
+                crate::chrome_text::chrome_safe_text(&hint) == hint.as_str(),
+                "unsafe char in hint {hint:?}"
+            );
+            assert_eq!(hint, format!("Ctrl-U+{:04X}", c as u32));
+        }
+        // Ordinary printable keys keep their literal rendering.
+        assert_eq!(key_hint(&Key::char('é')), "é");
+    }
+
+    #[test]
+    fn which_key_title_from_control_prefix_paints_no_escape() {
+        let rows = media_rows();
+        let prefix = key_hint(&Key::modified(KeyCode::Char('\u{9b}'), Modifiers::CTRL));
+        // `run.rs` builds the which-key prefix with `key_hint(&input_key)`.
+        let view = WhichKeyView {
+            prefix: &prefix,
+            rows: &rows,
+            filter: None,
+        };
+        let mut s = Surface::new(80, 24);
+        render_which_key(
+            &mut s,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 80,
+                rows: 24,
+            },
+            &view,
+        );
+        let text = s.screen_chars_to_string();
+        assert!(
+            !text.chars().any(|c| c.is_control() && c != '\n'),
+            "raw control painted: {text:?}"
+        );
+        assert!(
+            text.contains("Ctrl-U+009B"),
+            "escaped prefix shown: {text:?}"
         );
     }
 
