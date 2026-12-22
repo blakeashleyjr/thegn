@@ -205,10 +205,12 @@ emit a single compact JSON document on stdout with no ANSI sequences. The CLI
 SHALL honor a documented exit-code contract: 0 success, 1 error, 2
 transient/retryable, 3 target not found.
 
-Human-readable output from `thegn automations runs` and `thegn autopilot status`
-SHALL neutralize terminal control characters in provider- or tracker-sourced
-fields before displaying them. Their `--json` output SHALL preserve the
-machine-readable field values without applying display escaping.
+Human-readable output from `thegn automations runs`, `thegn autopilot status`,
+`thegn list`, and `thegn lead status`/`thegn lead pause` SHALL neutralize
+terminal control characters and Unicode format controls in provider-,
+tracker-, repository-, daemon-, or reply-sourced fields before displaying them.
+Embedded error fields SHALL remain on one line. Their `--json` output SHALL
+preserve the machine-readable field values without applying display escaping.
 
 #### Scenario: Untrusted human output cannot control the terminal
 
@@ -216,6 +218,14 @@ machine-readable field values without applying display escaping.
   characters
 - **THEN** human output displays escaped, inert text without executing controls
 - **AND** JSON output retains the original field value
+
+#### Scenario: Repository and daemon text cannot forge list or lead rows
+
+- **WHEN** a worktree/agent field, daemon reply field, or lead error contains
+  terminal controls, Unicode format controls, newlines or tabs
+- **THEN** human `thegn list` and `thegn lead status`/`pause` output displays
+  inert single-line text without executing controls or forging another row
+- **AND** intentional TTY styling emitted by the CLI itself may remain
 
 #### Scenario: JSON is parseable
 
@@ -243,16 +253,17 @@ current command role cannot retrieve.
 
 ### Requirement: Top-level help renders commands in semantic groups
 
-`thegn --help` SHALL render non-hidden commands grouped (Workspace, Forge,
-Environments, Session, Meta) with names and descriptions sourced from the live
-clap definitions. A unit test MUST fail when a non-hidden command is not
-assigned to exactly one group. Subcommand help (`thegn wt --help`) MUST be
-unaffected by the grouping template.
+`thegn --help` SHALL render non-hidden commands grouped (Projects & worktrees,
+Forge, Environments, Session, Control plane, Meta) with names and descriptions
+sourced from the live clap definitions. A unit test MUST fail when a non-hidden
+command is not assigned to exactly one group. Subcommand help
+(`thegn wt --help`) MUST be unaffected by the grouping template.
 
 #### Scenario: Grouped help
 
 - **WHEN** `thegn --help` is rendered
-- **THEN** the Workspace and Forge headings appear and hidden commands do not
+- **THEN** the Projects & worktrees, Forge, Session, and Control plane headings
+  appear and hidden commands do not
 
 #### Scenario: Ungrouped command fails CI
 
@@ -387,9 +398,15 @@ configured agent by name into a worktree (prompt, headless/interactive, and
 worktree-binding flags mirroring the control-plane launch), `wt new
 --from-issue <id>` creates and links a worktree from a tracker issue,
 `dispatch list` and `dispatch set-status` read and advance the durable roster,
-and `issue list` accepts status and limit filters. List-shaped reads MUST emit
-`--json` through the one-emitter convention under the documented exit-code
-contract, so a supervisor can drive the whole loop with no MCP transport.
+and `issue list` accepts status and limit filters. Tracker-mode `issue list`
+SHALL apply the `[issues]` overlay of the repository containing the current
+directory (falling back to the global configuration outside a repository), and
+an explicit `--worktree <path>` SHALL select that repository's overlay. An
+explicit target that does not resolve to a git repository SHALL fail with an
+error instead of listing every globally configured account. List-shaped reads
+MUST emit `--json` through the one-emitter convention under the documented
+exit-code contract, so a supervisor can drive the whole loop with no MCP
+transport.
 
 When more than one configured tracker account can serve an issue id,
 `wt new --from-issue <id> --account <name>` SHALL fetch through the named
@@ -480,6 +497,19 @@ include raw provider text in the diagnostic.
 - **WHEN** `thegn issue list --status todo --limit 3 --json` runs
 - **THEN** at most three issues with the requested status are emitted,
   machine-readable
+
+#### Scenario: Tracker listing honours an explicit worktree
+
+- **WHEN** `thegn issue list --status todo --worktree <repo> --json` runs
+- **THEN** it selects that repository's `[issues]` account overlay instead of
+  every globally configured account
+
+#### Scenario: Tracker listing refuses an unresolved explicit worktree
+
+- **WHEN** `thegn issue list --status todo --worktree /missing/checkout --json`
+  runs and the path is not inside a git repository
+- **THEN** the command exits non-zero with an error naming the unresolved path
+  instead of widening the listing to the global accounts
 
 #### Scenario: An invalid explicit issue status is refused
 
@@ -760,6 +790,29 @@ active), printed verbatim.
 - **THEN** the verb exits non-zero with the nothing-active message rather than
   waiting forever or returning instantly against a parked row
 
+### Requirement: Dispatch commit concludes a pending merge and does not retry a plain hook rejection
+
+`thegn dispatch commit` SHALL conclude a pending merge even when staging leaves
+its result tree equal to `HEAD`, creating a merge commit with the pending
+merge's parents and clearing `MERGE_HEAD`. When the first commit attempt is
+rejected by a pre-commit hook that rewrites no files and leaves the tree
+unchanged, the verb SHALL report that first failure, run the hook once, and
+SHALL NOT re-stage or retry.
+
+#### Scenario: A clean pending merge is concluded
+
+- **WHEN** `dispatch commit` runs in a worktree with a pending merge whose
+  result tree matches `HEAD`
+- **THEN** it creates a merge commit with both parents, clears `MERGE_HEAD`, and
+  reports `committed: true` with `retried: false`
+
+#### Scenario: A hook that rejects a clean pending merge is not retried
+
+- **WHEN** a pre-commit hook rejects the commit of a clean pending merge
+  without rewriting files or staging anything
+- **THEN** the verb reports the original `git commit failed` error, runs the
+  hook once, and does not re-stage or retry
+
 ### Requirement: Session liveness is visible and closable by name
 
 `thegn session list` SHALL surface each session's liveness — including exited
@@ -851,7 +904,12 @@ A completion request:
   scanning; on expiry it emits what it has gathered and stops. Database
   sources SHALL apply the candidate cap after value-prefix filtering,
   sanitization, alias expansion and de-duplication; descriptions are metadata,
-  not selectable values.
+  not selectable values;
+- SHALL check the same deadline between local theme directory entries, file
+  reads and theme processing: an already-expired request skips the theme
+  source entirely, and a local theme scan whose deadline expires partway SHALL
+  yield the built-in presets alone rather than a partial local list, so
+  colliding themes are never offered from an incomplete catalog.
 
 #### Scenario: Completing on a machine that has never run thegn
 
@@ -1038,11 +1096,14 @@ sandboxes eagerly — panes resolve lazily exactly as interactive launches do.
 
 ### Requirement: Select an installed instance
 
-The CLI SHALL accept `thegn --instance stable|dev <command>` with the
-selector first and route to the corresponding managed installation before
-configuration, migration or daemon resolution. It SHALL clear inherited
-instance-routing variables and credential-like environment variables, set
-the account home, and preserve command arguments without shell parsing.
+The CLI SHALL accept `thegn [global options] --instance stable|dev <command>`
+(or `--instance=<value>`) and route to the corresponding managed installation
+before configuration, migration or daemon resolution. The selector MAY follow
+global options, including value-taking options such as `--config`, `--log-level`,
+`--profile`, `--set` and `--connect`, but MUST precede the command and any `--`
+separator. It SHALL clear inherited instance-routing variables and
+credential-like environment variables, set the account home, and preserve
+command arguments without shell parsing.
 `thegn instance env stable|dev [--json] [--unset]` SHALL describe the same
 environment and redact credential-like values. `thegn instance exec
 stable|dev -- <command...>` SHALL run the command with that clean environment
@@ -1054,6 +1115,14 @@ and preserve its exit status.
   dev overrides in its environment
 - **THEN** the stable binary sees stable config and state paths, and none of
   the inherited `THEGN_*` instance overrides
+
+#### Scenario: Global options may precede the selector
+
+- **WHEN** a caller runs `thegn --connect <origin> --config <path> --instance dev
+  api call issues.list`
+- **THEN** the selector is accepted after the global options, no option value
+  is treated as the command, and the global options and command are forwarded
+  unchanged
 
 #### Scenario: Hook executes a command without a shell
 

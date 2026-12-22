@@ -256,7 +256,17 @@ fn probe_tailnet(bin: &str, detail: IdentityDetail) -> ProbeReport {
             }
             report
         }
-        Err(e) => ProbeReport::new(SEAM, "tailnet", Availability::Unavailable(e.msg)),
+        Err(e) => {
+            let message = match (detail, e.class()) {
+                (IdentityDetail::Redacted, ErrorClass::Transient) => {
+                    "tailscaled is unreachable (details redacted by default; \
+                     run `thegn doctor --full` for the client's stderr)"
+                        .to_string()
+                }
+                _ => e.msg,
+            };
+            ProbeReport::new(SEAM, "tailnet", Availability::Unavailable(message))
+        }
     }
 }
 
@@ -458,6 +468,39 @@ mod tests {
                 other => panic!("{other:?}"),
             }
             assert!(report.notes.is_empty(), "{report:?}");
+        }
+    }
+
+    #[test]
+    fn redacted_probe_error_hides_client_stderr_and_full_reveals_it() {
+        // Regression: a transient client failure copied its first stderr line
+        // into the default (paste-safe) doctor probe, so a tailnet name or
+        // control URL could leak without `--full`.
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("tailscale");
+        std::fs::write(
+            &bin,
+            "#!/bin/sh\nprintf '%s\\n' 'control https://secret.tailnet.example' >&2\nexit 1\n",
+        )
+        .unwrap();
+        thegn_core::fsperm::make_executable_for_test(&bin).unwrap();
+        let d = TailnetDiscovery::new(TailnetDiscoveryConfig {
+            tailscale_bin: bin.to_string_lossy().into_owned(),
+            ..TailnetDiscoveryConfig::default()
+        });
+
+        match d.probe().availability {
+            Availability::Unavailable(why) => {
+                assert!(!why.contains("secret.tailnet.example"), "leaked: {why}");
+                assert!(why.contains("--full"), "redaction note missing: {why}");
+            }
+            other => panic!("{other:?}"),
+        }
+        match d.probe_with(IdentityDetail::Full).availability {
+            Availability::Unavailable(why) => {
+                assert!(why.contains("secret.tailnet.example"), "{why}");
+            }
+            other => panic!("{other:?}"),
         }
     }
 

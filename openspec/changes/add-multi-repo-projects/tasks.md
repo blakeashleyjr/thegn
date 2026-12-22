@@ -1,15 +1,13 @@
 # Tasks
 
-> **Implementation status (phase 1 landed on `worktree-agent-*`).** The
-> validated substrate — data model, store (incl. ordering), pure batched-create
-> planner, `thegn program` CLI, `thegn wt new --program`, capability catalog +
-> scopes, help page, smoke test — is DONE. Deferred to a phase-2 follow-up (each
-> a large, separately-validated piece): the **sidebar** program-header rendering
-> (§4 — ~13 `build_rows` call sites + hydration/model_eq/render plumbing on the
-> load-bearing render path, unsafe to ship without the full test+e2e suite),
-> **feature-set derivation** (§2.1), **program-scoped aggregation** (§5), and
-> **batched merge enqueue** (§3.3). `set_project_order` already ships as the
-> sidebar reorder's persistence substrate.
+> **Implementation status.** The initial substrate — persisted program
+> membership, batched feature creation, canonical `thegn program` CLI, catalog
+> scopes, and help — has landed. The pure feature-set derivation helper exists,
+> but program hydration and outcome reporting remain incomplete (§2.1).
+> Sidebar program headers (§4), program-scoped
+> aggregation (§5), and batched merge enqueue (§3.3) remain incomplete. Database
+> and store identifiers retain `project` for compatibility; user-facing
+> terminology is `program`.
 
 ## 1. Data model (thegn-core)
 
@@ -25,9 +23,13 @@
 
 - [ ] 2.1 `project::feature_sets(members, worktrees)` — group worktrees by
       exact branch-name equality across member repos; deterministic order;
-      sparse sets — **table tests** (95% gate). **DEFERRED (phase 2).**
+      sparse sets — **table tests covering exact-name variants, shuffled
+      inputs, missing/unavailable listings, and checkout paths; 95% pure-core
+      line-coverage gate**. (The derivation helper exists; hydration wiring
+      and the full coverage gate remain open.)
 - [x] 2.2 Batched-create plan (`project::plan_batched_create`): resolve ONE
-      branch name (prefix + slug, no per-repo prefix re-application), classify
+      branch name (prefix + literal feature name, no per-repo prefix
+      re-application), classify
       members create/exists-attach/subset(`--repos`) — pure planner — **unit
       tests**.
 
@@ -41,7 +43,7 @@
       exit on any member failure.
 - [ ] 3.3 `thegn merge add --program <p> --feature <branch>`: enqueue the
       feature set's branches as independent per-repo queue rows; per-member
-      report. No drain changes. **DEFERRED (phase 2 — depends on §2.1).**
+      report. No drain changes.
 - [x] 3.4 CATALOG rows (`program.list|create|rename|rm|assign|new_feature`)
       gated by `required_scope` (list read-scoped, rest write-scoped);
       OPERATOR surface (CLI implemented, HTTP/gRPC excused in SURFACE_GAPS;
@@ -73,15 +75,18 @@ pass with the full test + e2e suite (see status note above).
 ## 6. Help + docs
 
 - [x] 6.1 `docs/help/projects.md` (registered in `pages.rs`) documents the
-      `thegn program` CLI + `wt new --program`, disambiguates from tracker
-      `project_key`/`project_id`, and notes the deferred sidebar + land_order.
-      (No TUI action ids yet — sidebar interactions ship with §4.)
+      `thegn program` CLI + `wt new --program`, disambiguates tracker
+      `project_key`/`project_id`, and states that sidebar grouping and
+      program-scoped aggregation remain incomplete. Update this page when
+      those workflows ship. Merge enqueue remains unimplemented and must be
+      documented with its per-repository outcomes when delivered.
 - [x] 6.2 CLI reference/completions regenerate from clap automatically (the
       new `program` command + `wt new` flags appear with no hand-edit); no new
       config key ships.
 
 ## 7. Validation
 
-- [x] 7.1 `openspec validate add-multi-repo-projects --strict` clean.
+- [ ] 7.1 `openspec validate add-multi-repo-projects --strict` clean after
+      reconciliation (not run in this lane).
 - [ ] 7.2 Run `just ci` once, when the implementation is complete (pre-PR
       gate — not per-edit). Deferred to the land gate.

@@ -109,7 +109,8 @@ pub fn left_layout(
 /// mouse hit-testing. The cluster is left-aligned, so offsets are from `rect.x`
 /// — the mirror of `crate::chrome::statusbar_item_spans`'s right-alignment.
 pub fn left_item_spans(model: &FrameModel, rect: Rect) -> Vec<(BarItemId, Rect)> {
-    if rect.rows == 0 || rect.cols == 0 {
+    // A persistent banner replaces the whole bar, so nothing here is painted.
+    if rect.rows == 0 || rect.cols == 0 || crate::chrome::statusbar_banner_shown(model) {
         return Vec::new();
     }
     let budget = crate::chrome::statusbar_left_budget(model, rect);

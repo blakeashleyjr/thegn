@@ -32,6 +32,12 @@ pub fn install(overrides: Vec<String>, path: Option<PathBuf>) {
     let _ = SOURCE.set(Source { overrides, path }); // best-effort: first-set-wins: later calls are ignored by design
 }
 
+/// The `--config` path this process was started with (`None` when none was
+/// given or no source was recorded: the default location applies).
+pub fn path() -> Option<PathBuf> {
+    SOURCE.get().and_then(|src| src.path.clone())
+}
+
 /// The `--set` overrides this process was started with (empty when none was
 /// recorded). `config validate`/doctor use them so they reproduce exactly
 /// what this invocation's admission would see.
@@ -40,11 +46,6 @@ pub fn overrides() -> Vec<String> {
         .get()
         .map(|src| src.overrides.clone())
         .unwrap_or_default()
-}
-
-/// The explicit `--config` path this process was started with, if any.
-pub fn path() -> Option<PathBuf> {
-    SOURCE.get().and_then(|src| src.path.clone())
 }
 
 /// `boot` with only its launch registry (agent/tool/pipeline registries, the

@@ -88,31 +88,24 @@ change never reads or stores key material.
 
 ## 4. Merge drivers and rerere in the fold
 
-**Open question resolved by an audit task, not an assumption:** whether
-`merge-tree --write-tree` invokes custom `merge=<driver>` drivers via
-ll-merge is version-dependent and undocumented; task 5.1 pins the answer per
-supported git version with a fixture repo. The spec'd behaviour is
-implementation-order independent:
+**Standing decision (THE-133, 17 October 2026): driver-governed work that
+requires execution defers.** Isolated execution is separately owned by
+THE-226. The fold checks conflicted paths against the repo's
+`.gitattributes` declarations (`git check-attr merge -- <paths>`, batched and
+off-loop) and refuses a conflicted path governed by a configured custom
+driver. It does not invoke repository-configured drivers from the fold or its
+throwaway worktree path. Clean folds and conflicts without a configured
+custom driver continue through their existing paths. Whether
+`merge-tree --write-tree` invokes a custom `merge=<driver>` via ll-merge on
+every supported git version remains a fixture-audit follow-up; the refusal
+policy applies regardless of that result.
 
-- At fold time, conflicted paths are checked against the repo's
-  `.gitattributes` `merge=` declarations (`git check-attr merge --
-<paths>` — batched, off-loop). If a conflicted path is governed by a custom
-  driver that the object-DB fold did not honor, the branch is folded through
-  the **throwaway-worktree real-merge path** — the same machinery
-  `regenerate_merge` already uses for lockfiles — where `git merge` runs the
-  driver, and the resulting tree feeds back into the fold. Clean folds never
-  pay this cost.
-- `[merge_queue] rerere = false` (opt-in): when on, the reused gate worktree
-  (`gate_reuse_worktree`) and the driver-merge worktree run with
-  `-c rerere.enabled=true` sharing `<git-common>/rr-cache`, so a conflict
-  resolved once (by the user or the handoff agent committing the resolution)
-  auto-resolves on the next drain. This targets the observed dominant
-  conflict class — the same fix hunk conflicting drain after drain. rerere
-  never _lands_ anything by itself: an auto-resolved merge still runs the
-  gate.
-- **X 314 (weave merge driver) is explicitly not this.** That item is thegn
-  _authoring_ a semantic driver; this change only stops thegn _bypassing_
-  drivers the repo already declares.
+`[merge_queue] rerere = false` (opt-in): conflict handling uses a queue-private
+cache. Shared repository `rr-cache` entries are imported read-only; folds
+never modify that cache. A rerere-resolved merge still runs the gate before
+landing. Custom-driver conflicts remain deferred even when rerere is enabled.
+**X 314 (weave merge driver) is explicitly not this.** That item is thegn
+_authoring_ a semantic driver, which remains out of scope.
 
 ## 5. jj and Mercurial: the honest seam answer
 
@@ -161,7 +154,7 @@ change.
 - **Read-only surfaces only.** The `SANITIZED_DIFF` contract is untouched and
   restated in the spec: anything that feeds `git apply`/staging pins
   `--no-ext-diff`. Structural rendering applies to the `Alt /` DiffView
-  modal and `thegn diff --structural`; the panel's inline hunk previews keep
+  modal and `thegn wt diff --structural`; the panel's inline hunk previews keep
   the internal parser (they are hunk-addressable and feed staging entry
   points).
 - **Invocation:** `difft --color always --width <content width>
@@ -171,9 +164,10 @@ change.
   keeps rename handling sane). Every flag has a `DFT_*` env twin, which is
   the mechanism when routing through git. Guards: `--byte-limit`/
   `--graph-limit` set from config-defaulted caps, a wall-clock timeout, and
-  any non-zero/oversize/parse-error outcome falls back to the internal
-  unified view with a one-line notice — difftastic's own README is candid
-  that it scales poorly on large change sets.
+  any modal non-zero/oversize/parse-error outcome falls back to the internal
+  unified view with a one-line notice. On the CLI, an unresolved tool falls
+  back to internal output, while a resolved tool failure returns an error —
+  difftastic's own README is candid that it scales poorly on large change sets.
 - **Rendering:** difft emits SGR ANSI. A new **pure** `thegn-core` parser
   (ANSI SGR subset → styled cell runs) converts it for composition; truecolor
   is composed and quantized once at the existing `wire.rs` chokepoint, so no
@@ -182,19 +176,20 @@ change.
   fixture-driven tests (recorded difft output).
 - **Selection:** `[git] structural_diff = "off" | "auto" | "difft"`
   (default `off`; `auto` = structural when the tool resolves, internal
-  otherwise), plus a toggle key inside the DiffView modal (new action id ⇒
-  help page + ratchet). `difft` becomes a managed tool
-  (`Source::GithubRelease`, `path_fallbacks: ["difft"]`, pinned version) so
-  the three-tier override/PATH/managed resolution and doctor Probe come for
-  free — and the spec'd source kinds (GitHub release) are respected, avoiding
-  the known managed-tools spec drift around `Source::Cargo`.
+  otherwise), plus a modal-local `t` toggle. `difft` is registered as a
+  resolvable tool with override-path and PATH lookup. Managed acquisition is
+  deferred until THE-182 supplies a reviewed release pin; the current missing
+  pin makes installation unavailable. The toggle has no global action id.
 - **Known trap, decided here:** the default `[[tools]]` seed includes
   `diff = "git diff"`, which makes the native DiffView modal unreachable on a
   default install (`Action::Diff` prefers the tool). The structural view
   toggle lives _inside_ the modal, so this change keeps the seed as-is and
   routes `structural_diff != off` ahead of the `[[tools]] diff` lookup —
   setting the key is an explicit opt-in that should win over a seeded
-  default. Documented in the config example.
+  default. The CLI `--structural` flag forces structural mode even when the
+  setting is `off`; the modal falls back to its internal view on tool failure,
+  while a resolved tool failure from the CLI returns an error. Documented in
+  the config example.
 
 ## 7. Event loop, rendering, schema, help (config.yaml checklist)
 
@@ -209,7 +204,7 @@ change.
 - **SQLite:** no schema change. (The jj flag rides the in-memory glyph model;
   if persistence proves wanted it joins the existing `glyph_cache` JSON
   without a `user_version` bump.)
-- **Help:** the structural-toggle action id and any changed DiffView key
+- **Help:** the modal-local structural toggle and any changed DiffView key
   hints claim a `docs/help/` page (help + prose ratchets); the config
   reference page is generated, never hand-written. New badge glyph goes
   through `caps::active_glyphs()` (glyph-literal ratchet).
@@ -222,24 +217,25 @@ change.
   doctor signing probe signs a throwaway blob and discards it. No raw tokens
   in config; no new `SecretRef` uses.
 - **Subprocess surface:** `difft` executes with repo file content as input —
-  untrusted input to a native parser. Mitigations: pinned managed-tool
-  version, no network access needed or granted, bounded by timeout +
-  byte/graph limits, runs under the same background-job ceilings
+  untrusted input to a native parser. Managed acquisition is unavailable until
+  THE-182 supplies a reviewed pin; currently users resolve an override path or
+  PATH executable. The subprocess needs no network access and is bounded by
+  timeout + byte/graph limits, runs under the same background-job ceilings
   (`wrap_background_argv` slice) as the gate when invoked from queue paths.
   Its output is parsed by thegn's own SGR-subset parser — unknown escape
   sequences are stripped, never forwarded to the terminal raw, so a
   malicious file cannot smuggle terminal control sequences through the diff
   view.
-- **Custom merge drivers are user-configured arbitrary commands** run by git,
-  not thegn — but the fold newly _routes into_ them. They only run for repos
-  the user opened, from git config the user (or repo, via `.gitattributes` +
-  driver definitions that must live in trusted git config, never in-repo)
-  controls; the worktree-merge path runs under the merge-queue's existing
-  resource ceilings. No thegn config key can define a driver command.
+- **Custom merge drivers are user-configured arbitrary commands.** Under the
+  17 October 2026 THE-133 decision, the fold identifies conflicted paths
+  governed by configured custom drivers and refuses that candidate without
+  executing the command. THE-226 owns any separately approved isolated
+  execution. No thegn config key can define a driver command.
 - **Blast radius of new writes:** signing changes commit objects only;
   strategy changes what the fold commits — both still behind the gate and the
   CAS advance, and both default to today's behaviour. rerere shares
-  resolutions within one repo's `rr-cache` only.
+  resolutions in a queue-private cache. Existing repository `rr-cache`
+  entries may be imported read-only; the fold never writes the shared cache.
 - **jj detection is read-only** (a directory existence check).
 - All new keys resolve from the **trusted** config layers only; the untrusted
   `.thegn.*` repo overlay cannot set them (reconciled with
@@ -248,9 +244,9 @@ change.
 ## 9. Open questions
 
 1. Does `merge-tree --write-tree` honor custom ll-merge drivers on the git
-   versions thegn supports? (Task 5.1 answers with fixtures; the routing
-   design works either way — it only changes how often the worktree path is
-   taken.)
+   versions thegn supports? Task 5.1's fixture audit remains unrun. Regardless
+   of the answer, THE-133 requires refusal of driver-governed conflicts; this
+   change does not route into arbitrary driver commands.
 2. Should `land_strategy = "rebase"` update the _branch ref_ to the replayed
    commits after landing (so the worktree shows the landed linearized
    history), or leave the branch untouched like today's merge fold? Leaning

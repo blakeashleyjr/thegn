@@ -537,6 +537,7 @@ mod tests {
             ui.keys_filter = "stage".into();
             let model = crate::chrome::FrameModel::default();
             let ctx = SectionCtx {
+                pipeline_lane: None,
                 model: &model,
                 ui: &ui,
                 cols: 80,
@@ -572,6 +573,7 @@ mod tests {
             assert!(visible > 0, "test geometry has visible body rows");
             ui.scroll = extent.max;
             let rendered = content(&SectionCtx {
+                pipeline_lane: None,
                 model: &model,
                 ui: &ui,
                 cols: cols - 2,

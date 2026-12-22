@@ -1,18 +1,14 @@
 //! Daemon/program status: the pure state-mapping for the far-right statusbar
 //! chip, the off-loop snapshot builder that fills [`DaemonStatus`] from the
-//! control-plane registry, and the on-demand probe that asks the daemon itself
-//! for its live session list.
+//! control-plane registry. The TUI's session roster arrives on the shared view
+//! stream.
 //!
-//! Neither read touches the event loop: the snapshot runs on the ticker thread,
-//! and [`probe_sessions`] runs on a tokio worker. The mapping is a pure function
-//! so it can be unit-tested.
+//! The registry snapshot runs on the ticker thread, and the state mapping is a
+//! pure function so it can be unit-tested.
 
 use thegn_core::store::ControlStore;
-use tokio::sync::mpsc::UnboundedSender;
 
-use crate::chrome::{BarBadge, BarItemId, DaemonChipState, DaemonStatus};
-use crate::detail::DaemonSessions;
-use crate::hydrate::RefreshKind;
+use crate::chrome::{DaemonChipState, DaemonStatus};
 
 /// Resolve the always-on chip's glyph state from the cached daemon status and
 /// whether the focused pane is daemon-backed.
@@ -49,8 +45,8 @@ pub(crate) fn daemon_chip_state(status: &DaemonStatus, persistent_pane: bool) ->
 /// session (`kind = "relay"`) and deletes it again on attach, so a daemon busy
 /// serving panes reported `0`; `kind = "attached"` leases are documented but
 /// never written, so the attached count was structurally always `0`. The
-/// daemon's in-memory session registry is the source of truth — see
-/// [`probe_sessions`].
+/// daemon's in-memory session registry is the source of truth and is consumed
+/// by the TUI from the sessions view topic.
 ///
 /// `Err` is a control-store read failure — distinct from "no daemon", so the
 /// ticker keeps the last known row instead of silently downgrading the chip.
@@ -107,55 +103,6 @@ pub(crate) fn snapshot(
         // instance attaches to a daemon on another machine.
         remote: false,
     })
-}
-
-/// Ask the daemon for its live session list and deliver it into the open status
-/// modal via `RefreshKind::DaemonSessions`. No-op for any other bar item.
-///
-/// **Fired only from the chip-activation path** (a click, or `↵` on the focused
-/// chip) — never on a timer. That is what keeps the 0%-idle invariant intact:
-/// the control socket is touched exactly when a human is looking at the modal,
-/// and the modal has already painted from the cached [`DaemonStatus`] by the
-/// time this lands.
-///
-/// Uses `connect_daemon` (discovery + health probe), never `ensure_daemon`:
-/// opening a status modal must not spawn a daemon as a side effect.
-pub(crate) fn probe_sessions(
-    id: &BarItemId,
-    dcfg: &thegn_core::config::DaemonConfig,
-    slot: &mut DaemonSessions,
-    refresh_tx: &UnboundedSender<RefreshKind>,
-    waker: &termwiz::terminal::TerminalWaker,
-) {
-    if !matches!(id, BarItemId::Badge(BarBadge::Persist)) {
-        return;
-    }
-    // Flip to Probing *before* the modal is built so its first paint says so —
-    // unless a live list is already held: a re-probe (the modal re-runs this
-    // while open) keeps the table on screen, with its "as of" age, rather than
-    // blanking it every few seconds.
-    if !matches!(slot, DaemonSessions::Live(_)) {
-        *slot = DaemonSessions::Probing;
-    }
-    let (tx, waker, dcfg) = (refresh_tx.clone(), waker.clone(), dcfg.clone());
-    tokio::spawn(async move {
-        let payload = match crate::daemon::client::connect_daemon(&dcfg).await {
-            // A daemon that answers `/health` but fails `/v1/sessions` is a
-            // real anomaly, not "no sessions" — fall back to Unknown so the
-            // modal says so instead of claiming an empty daemon.
-            Some(c) => c
-                .sessions()
-                .await
-                .map_or(DaemonSessions::Unknown, DaemonSessions::Live),
-            None => DaemonSessions::NoDaemon,
-        };
-        if tx
-            .send(RefreshKind::DaemonSessions(Box::new(payload)))
-            .is_ok()
-        {
-            let _ = waker.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
-        }
-    });
 }
 
 #[cfg(test)]

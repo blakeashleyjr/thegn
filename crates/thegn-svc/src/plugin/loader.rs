@@ -113,6 +113,9 @@ pub(crate) fn directory_cwd_problem(plugin: &LoadedPlugin) -> Option<String> {
     if !candidate.starts_with(&canonical_dir) {
         return Some("directory plugin cwd resolves outside its plugin directory".into());
     }
+    if !candidate.is_dir() {
+        return Some("directory plugin cwd is not a directory".into());
+    }
     None
 }
 
@@ -167,17 +170,17 @@ pub fn clamp_sub_floor_intervals(plugin: &mut LoadedPlugin) -> Vec<(String, u64)
 }
 
 impl AdmittedPluginSet {
-    /// Return negotiated plugins when set-wide validation passed. Invalid dot
-    /// IDs are refused individually; disabled and untrusted plugins remain
-    /// non-startable.
+    /// Return negotiated plugins when set-wide validation passed. Plugins with
+    /// invalid IDs are refused individually; disabled and untrusted plugins
+    /// remain non-startable.
     pub fn startable(&self) -> Result<Vec<(&LoadedPlugin, &NegotiatedManifest)>, Vec<SpecProblem>> {
         let mut problems = self.set_problems.clone();
         for admitted in &self.plugins {
             if let PluginDecision::Invalid(invalid) = &admitted.decision {
-                // Dot IDs are reported by `plugin check` and refused as
+                // Invalid IDs are reported by `plugin check` and refused as
                 // individual plugins; they must not prevent valid siblings
                 // from starting.
-                if !matches!(admitted.plugin.spec.manifest.id.as_str(), "." | "..") {
+                if valid_plugin_id(admitted.plugin.spec.manifest.id.as_str()) {
                     problems.extend(invalid.iter().cloned());
                 }
             }
@@ -654,6 +657,15 @@ pub fn check_spec(p: &LoadedPlugin) -> Vec<SpecProblem> {
     out
 }
 
+fn valid_plugin_id(id: &str) -> bool {
+    (MIN_PLUGIN_ID_BYTES..=MAX_PLUGIN_ID_BYTES).contains(&id.len())
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+        && id != "."
+        && id != ".."
+}
+
 fn check_spec_fields(p: &LoadedPlugin) -> Vec<SpecProblem> {
     let id = p.spec.manifest.id.as_str().to_string();
     let mut out = Vec::new();
@@ -670,13 +682,7 @@ fn check_spec_fields(p: &LoadedPlugin) -> Vec<SpecProblem> {
     // The id names the plugin's private state directory (`plugins/<id>`), so
     // the dot segments `ensure_plugin_state_dir` refuses at launch are refused
     // here too rather than passing `plugin check` and never starting.
-    if !(MIN_PLUGIN_ID_BYTES..=MAX_PLUGIN_ID_BYTES).contains(&id.len())
-        || !id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
-        || id == "."
-        || id == ".."
-    {
+    if !valid_plugin_id(&id) {
         push(format!(
             "plugin id must be {MIN_PLUGIN_ID_BYTES}..={MAX_PLUGIN_ID_BYTES} ASCII bytes using [A-Za-z0-9._-], and not \".\" or \"..\""
         ));
@@ -899,7 +905,9 @@ pub fn containment(admitted: &AdmittedPlugin) -> &'static str {
 mod tests {
     use super::*;
     use std::fmt::Write as _;
-    use thegn_core::plugin_api::{ApiVersion, Contribution, ExtensionPoint, PluginManifest};
+    use thegn_core::plugin_api::{
+        ApiVersion, Contribution, ExtensionPoint, HOST_VERB_SUPPORT, PluginManifest,
+    };
 
     /// The missing-backend reason these tests admit against, so they behave
     /// the same on a host with a working bwrap (THE-536C).
@@ -1066,6 +1074,24 @@ mod tests {
     }
 
     #[test]
+    fn directory_plugin_relative_cwd_must_be_a_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("plugins/hello");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("plugin.toml"), "").unwrap();
+        let mut plugin = LoadedPlugin {
+            spec: spec("dir-hello", vec!["true".into()]),
+            dir: Some(dir),
+            trusted_native_ignored: false,
+        };
+        plugin.spec.cwd = "plugin.toml".into();
+        assert_eq!(
+            directory_cwd_problem(&plugin).as_deref(),
+            Some("directory plugin cwd is not a directory")
+        );
+    }
+
+    #[test]
     fn check_flags_missing_command_bad_api_and_duplicates() {
         let tmp = tempfile::tempdir().unwrap();
         let mut cfg = Config::default();
@@ -1122,6 +1148,30 @@ mod tests {
                 .iter()
                 .any(|problem| problem.problem.contains("plugin id must be"))
         );
+    }
+
+    #[test]
+    fn invalid_id_is_reported_without_blocking_a_valid_sibling() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut hello = spec("hello", vec!["true".into()]);
+        hello.trusted_native = true;
+        let cfg = Config {
+            plugins: vec![spec("has:delimiter", vec!["true".into()]), hello],
+            ..Default::default()
+        };
+
+        let problems = check_specs(&cfg, tmp.path());
+        assert!(problems.iter().any(|problem| {
+            problem.plugin == "has:delimiter" && problem.problem.contains("plugin id must be")
+        }));
+
+        let admitted = admit(&cfg, tmp.path());
+        let startable = admitted.startable().unwrap();
+        assert_eq!(startable.len(), 1);
+        assert_eq!(startable[0].0.spec.manifest.id.as_str(), "hello");
+        assert!(admitted.problems().iter().any(|problem| {
+            problem.plugin == "has:delimiter" && problem.problem.contains("plugin id must be")
+        }));
     }
 
     #[test]
@@ -1815,6 +1865,69 @@ cadence = { kind = "interval", millis = 250 }
         assert!(developer_guide.contains("x-thegn-extension-support"));
         assert!(developer_guide.contains("x-thegn-host-verb-support"));
         assert!(developer_guide.contains("x-thegn-host-call-capabilities"));
+        assert!(help.contains("may subscribe to `thegn.worktree_scanned`"));
+        assert!(help.contains("accepted `WorktreeField` contribution and valid caps"));
+        assert!(help.contains("`emit` is reserved"));
+        assert!(help.contains("`io` and `host.value` are also reserved"));
+        assert!(!help.contains("64 event kinds"));
+        assert!(!help.contains("retained events"));
+
+        let schema: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../docs/api/plugin-api-0.6.json"))
+                .expect("API schema JSON");
+        let schema_verbs = schema["x-thegn-host-verb-support"]
+            .as_array()
+            .expect("host verb support rows");
+        for verb in ["subscribe", "io", "emit", "host.value"] {
+            let row = HOST_VERB_SUPPORT
+                .iter()
+                .find(|row| row.verb.method_name() == verb)
+                .unwrap_or_else(|| panic!("canonical support omits {verb}"));
+            let state = match row.state {
+                SupportState::Wired => "wired",
+                SupportState::SeparateAdapter => "separate adapter",
+                SupportState::Reserved => "reserved",
+            };
+            let modes = if row.modes.is_empty() {
+                "—".to_owned()
+            } else {
+                row.mode_names()
+                    .into_iter()
+                    .map(|mode| mode.replace('_', "-"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let documented = developer_guide.lines().find_map(|line| {
+                let cells = line
+                    .strip_prefix('|')?
+                    .split('|')
+                    .map(str::trim)
+                    .collect::<Vec<_>>();
+                (cells.len() >= 4 && cells[0].trim_matches('`') == verb).then_some(cells)
+            });
+            let documented = documented.unwrap_or_else(|| panic!("host verb docs omit {verb}"));
+            assert_eq!(documented[1], state, "wrong documented state for {verb}");
+            assert_eq!(
+                documented[2], row.authority,
+                "wrong documented authority for {verb}"
+            );
+            assert_eq!(documented[3], modes, "wrong documented modes for {verb}");
+
+            let schema_row = schema_verbs
+                .iter()
+                .find(|candidate| candidate["verb"].as_str() == Some(verb))
+                .unwrap_or_else(|| panic!("schema support omits {verb}"));
+            assert_eq!(schema_row["state"], state, "wrong schema state for {verb}");
+            assert_eq!(
+                schema_row["authority"], row.authority,
+                "wrong schema authority for {verb}"
+            );
+            assert_eq!(
+                schema_row["modes"],
+                serde_json::json!(row.mode_names()),
+                "wrong schema modes for {verb}"
+            );
+        }
 
         for (name, capability) in [
             ("Automation", "surface:automation"),

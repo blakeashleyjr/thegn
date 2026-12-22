@@ -1,0 +1,53 @@
+# Size budget of the browser bundle (gui/web/build.sh output, fat LTO, wasm-opt -O2
+# --converge), in bytes. Checked by test/gui/check-wasm.sh. Each limit is the size
+# measured on 2026-11-19 plus 3%:
+#
+#   thegn_gui_bg.wasm  10,747,224 raw   4,122,788 gzip -9
+#   thegn_gui.js          159,244 raw      23,092 gzip -9
+#
+# 2026-11-19 (GG6): re-measured after the git-index, CI, links and review
+# surfaces landed (+227 KB raw / +79 KB gzip) and after the help pages moved out
+# of the wasm (the browser bundle embeds a 12 KB core and fetches
+# help-pages.txt the first time the help opens: -553 KB raw / -200 KB gzip):
+#
+#   thegn_gui_bg.wasm  10,719,884 raw   4,111,995 gzip -9
+#   thegn_gui.js          160,044 raw      23,171 gzip -9
+#   help-pages.txt        587,570 raw (fetched on demand, not part of the first load)
+#
+# The limits below are those figures plus 3% (wasm), so the saving is banked and
+# cannot be spent again without saying so.
+#
+# What the growth since the 2026-11-18 budget (9,779,856 raw / 3,657,391 gzip, +9.9%
+# raw / +12.7% gzip) bought: the settings, help (586 KB of pages embedded, 215 KB
+# gzip), notifications and key-binding surfaces; the sidebar tree and its row
+# menus; dialogs and the pairing prompt; the diff, pull request, checks and
+# queues surfaces over the per-section view-stream adapter; and, in the last
+# step, accessibility (the neutral tree, the browser ARIA mirror, high contrast,
+# touch gestures and the key row: about +128 KB raw / +39 KB gzip, 1%).
+# The fonts are the largest single cost (DejaVu and Twemoji, 3.16 MB raw,
+# 1.68 MB gzip); no decompressor is linked, so pre-compressing the embedded
+# pages would save nothing over the gzip the server applies.
+#
+# 2026-11-20 (GG7): re-measured after the seven surfaces of the last GUI wave
+# (global search and replace, calendar with zone math, pipeline board, shares,
+# launch menu, theme builder, switch-font report): +345 KB raw / +124 KB gzip
+# (+3.2% / +3.1%).
+#
+#   thegn_gui_bg.wasm  11,113,547 raw   4,247,930 gzip -9
+#   thegn_gui.js          160,044 raw      23,171 gzip -9
+#   help-pages.txt        587,844 raw
+#
+# Savings looked for first: wasm-opt -Oz on the same module gives 10,664,893 raw /
+# 4,223,507 gzip (-4.0% / -0.6%), i.e. it would fit the previous limits, but -Oz
+# stops inlining and the project measured -Os/-O3 as behaviour-changing on
+# 2026-11-19, so -O2 stays and the limit moves instead. -Oz is the banked option
+# if the download matters more than frame cost. Nothing in the new code is a
+# dead weight to cut: the largest new pieces are the calendar/clock formatting,
+# the search planner and the theme builder views.
+#
+# Raise a limit only on purpose, in a commit that says what grew and why: this is
+# what a user downloads before the first frame. Lower it when the bundle shrinks.
+wasm_raw 11447000
+wasm_gzip 4375400
+js_raw 164100
+help_pages_raw 605200

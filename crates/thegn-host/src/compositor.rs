@@ -9,31 +9,7 @@ use termwiz::surface::{Change, Position, Surface};
 
 use crate::emulator::{CellColor, PaneEmulator};
 
-/// A rectangle in surface cells (origin + size).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Rect {
-    pub x: usize,
-    pub y: usize,
-    pub cols: usize,
-    pub rows: usize,
-}
-
-impl Rect {
-    /// Whether cell `(x, y)` falls inside this rect.
-    pub fn contains(&self, x: usize, y: usize) -> bool {
-        x >= self.x && x < self.x + self.cols && y >= self.y && y < self.y + self.rows
-    }
-
-    /// The whole screen as a rect (origin 0,0).
-    pub fn full(cols: usize, rows: usize) -> Rect {
-        Rect {
-            x: 0,
-            y: 0,
-            cols,
-            rows,
-        }
-    }
-}
+pub use thegn_ui_core::geom::Rect;
 
 fn color_attr(c: CellColor) -> ColorAttribute {
     match c {
