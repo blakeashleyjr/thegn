@@ -3846,35 +3846,42 @@ thread_local! {
 
 /// Build diff files using the porcelain letter, `B` for binary, and `M` as the fallback.
 ///
-/// The status list is indexed by path once (the first row for a path wins, as
-/// the old linear `find` did), so a worktree with thousands of changed files
-/// costs O(entries + status) per panel build instead of O(entries × status).
+/// The status list is indexed by path lazily, once the first non-binary entry
+/// needs it (the first row for a path wins, as the old linear `find` did), so a
+/// worktree with thousands of changed files costs O(entries + status) per panel
+/// build instead of O(entries × status), and a binary-only or empty diff
+/// allocates nothing and visits no status rows.
 fn panel_diff_files(
     entries: &[thegn_svc::git::DiffEntry],
     status: &[thegn_svc::git::FileStatus],
 ) -> Vec<crate::panel::DiffFile> {
-    let mut by_path: std::collections::HashMap<&str, &thegn_svc::git::FileStatus> =
-        std::collections::HashMap::with_capacity(status.len());
-    for file in status {
-        #[cfg(test)]
-        PANEL_DIFF_STATUS_ROWS_VISITED.with(|visited| visited.set(visited.get() + 1));
-        by_path.entry(file.path.as_str()).or_insert(file);
-    }
+    let mut by_path: Option<std::collections::HashMap<&str, &thegn_svc::git::FileStatus>> = None;
     entries
         .iter()
         .map(|entry| {
             let status = if entry.binary {
                 'B'
-            } else if let Some(file) = by_path.get(entry.path.as_str()) {
-                if file.staged != ' ' && file.staged != '?' {
-                    file.staged
-                } else if file.unstaged != ' ' {
-                    file.unstaged
+            } else {
+                let by_path = by_path.get_or_insert_with(|| {
+                    let mut index = std::collections::HashMap::with_capacity(status.len());
+                    for file in status {
+                        #[cfg(test)]
+                        PANEL_DIFF_STATUS_ROWS_VISITED.with(|visited| visited.set(visited.get() + 1));
+                        index.entry(file.path.as_str()).or_insert(file);
+                    }
+                    index
+                });
+                if let Some(file) = by_path.get(entry.path.as_str()) {
+                    if file.staged != ' ' && file.staged != '?' {
+                        file.staged
+                    } else if file.unstaged != ' ' {
+                        file.unstaged
+                    } else {
+                        'M'
+                    }
                 } else {
                     'M'
                 }
-            } else {
-                'M'
             };
             crate::panel::DiffFile {
                 status,

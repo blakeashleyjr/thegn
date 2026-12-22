@@ -678,6 +678,57 @@ fn panel_diff_files_index_status_once_for_a_wide_diff() {
 }
 
 #[test]
+fn panel_diff_files_skips_status_index_for_empty_and_binary_diffs() {
+    let status = [
+        thegn_svc::git::FileStatus {
+            path: "untracked_0.txt".into(),
+            staged: '?',
+            unstaged: '?',
+        },
+        thegn_svc::git::FileStatus {
+            path: "untracked_1.txt".into(),
+            staged: '?',
+            unstaged: '?',
+        },
+    ];
+
+    super::PANEL_DIFF_STATUS_ROWS_VISITED.with(|visited| visited.set(0));
+    let empty = panel_diff_files(&[], &status);
+    assert!(empty.is_empty());
+    assert_eq!(
+        super::PANEL_DIFF_STATUS_ROWS_VISITED.with(std::cell::Cell::get),
+        0,
+        "an empty diff must not index the status list"
+    );
+
+    let entries = [
+        thegn_svc::git::DiffEntry {
+            path: "assets/a.png".into(),
+            added: 0,
+            deleted: 0,
+            binary: true,
+        },
+        thegn_svc::git::DiffEntry {
+            path: "assets/b.png".into(),
+            added: 0,
+            deleted: 0,
+            binary: true,
+        },
+    ];
+    super::PANEL_DIFF_STATUS_ROWS_VISITED.with(|visited| visited.set(0));
+    let files = panel_diff_files(&entries, &status);
+    assert_eq!(
+        files.iter().map(|file| file.status).collect::<Vec<_>>(),
+        vec!['B', 'B']
+    );
+    assert_eq!(
+        super::PANEL_DIFF_STATUS_ROWS_VISITED.with(std::cell::Cell::get),
+        0,
+        "a binary-only diff must not index the status list"
+    );
+}
+
+#[test]
 fn active_container_views_read_the_event_table_once() {
     let db = thegn_core::db::Db::open_memory().unwrap();
     for ts in 0..25 {
