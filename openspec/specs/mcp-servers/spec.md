@@ -139,13 +139,19 @@ for a given context MUST cause the server to be withheld from that context
 
 `thegn mcp preset list` SHALL enumerate presets embedded with the binary and
 `thegn mcp preset show <name>` SHALL print a vetted `[mcp_servers.<name>]`
-block — pinned acquisition `source`, least-privilege `grants`, a default
-`proxy` exposure, and a comment noting external requirements (API keys,
-container runtime). `--write` MUST append the printed block to the user config
-only after printing it; presets MUST never modify config otherwise. The
-curated set SHALL include memory-category presets, of which at least one MUST
-be fully local (no API key, no network at runtime), and presets are references
-— thegn MUST NOT bundle, vendor, or hard-depend on any preset's software.
+block — a launch command whose package spec pins an exact version (or a
+`source` acquisition pinned to an exact version), least-privilege `grants`, a
+default `proxy` exposure, and a comment noting external requirements (API keys,
+container runtime). Pinning the top-level package binds the package name and
+version; it does not claim to pin transitive dependency resolution, which
+follows the package manifest's own constraints. A preset declaring
+`scope = "workspace"` MUST provide enforced per-workspace isolation rather
+than relying only on a placeholder-expanded default. `--write` MUST append the
+printed block to the user config only after printing it; presets MUST never
+modify config otherwise. The curated set SHALL include memory-category presets,
+of which at least one MUST be fully local (no API key, no network at runtime),
+and presets are references — thegn MUST NOT bundle, vendor, or hard-depend on
+any preset's software.
 
 #### Scenario: Preset is print-first
 

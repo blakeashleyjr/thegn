@@ -429,6 +429,14 @@ pub(super) fn upstream_with_reply(reply: Value) -> Upstream {
     }
 }
 
+#[cfg(all(test, unix))]
+pub(super) fn upstream_with_tools(name: &str, tools: Value) -> Upstream {
+    let mut upstream = upstream_with_reply(Value::Null);
+    upstream.name = name.to_string();
+    upstream.tools = tools;
+    upstream
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(unix)]

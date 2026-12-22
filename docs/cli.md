@@ -871,7 +871,7 @@ thegn mcp wire                 # write `thegn` + `thegn-serve` + lifecycle hooks
 thegn mcp wire --agent codex   # a specific vendor (claude|codex|pi|hermes|cursor|windsurf|vscode|zed|gemini|amp)
 thegn mcp wire --agent pi      # pi MCP support requires pi 1.8.0 or later
 thegn mcp wire --remove        # take thegn's entries back out (only the ones thegn marked)
-thegn mcp status               # per-upstream: exposed/hidden tools, scope, breaker
+thegn mcp status               # per-upstream: exposed/hidden/rejected/colliding tools, scope, breaker
 thegn mcp reload               # daemon: re-read config + reconcile upstreams
 thegn mcp emit --proxy         # print the single secret-free entry (what `wire` writes)
 ```

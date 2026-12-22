@@ -1824,7 +1824,8 @@ fn mcp_proxy_report(cfg: &Config) {
         outln!("  keyring backend  {state}{detail}");
     }
 
-    // Live probe: spawn each exposed upstream, handshake, count exposed/hidden.
+    // Live probe: spawn each exposed upstream, handshake, count exposed/hidden/
+    // invalid/collision tools.
     let hub = crate::mcp_proxy::build_hub_for_cwd(cfg);
     let now = crate::mcp_proxy::now_ms();
     outln!("  advertised tools {}", hub.tool_count());
@@ -1835,9 +1836,11 @@ fn mcp_proxy_report(cfg: &Config) {
             format!("error — {err}")
         } else if r.running {
             format!(
-                "ok (exposed {}, hidden {}, breaker {})",
+                "ok (exposed {}, hidden {}, invalid {}, collisions {}, breaker {})",
                 r.exposed.len(),
                 r.hidden.len(),
+                r.invalid,
+                r.collisions,
                 r.breaker
             )
         } else {

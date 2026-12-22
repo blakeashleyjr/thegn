@@ -8,12 +8,14 @@
 //! for the user to vet before `--write` appends them; thegn never hard-depends
 //! on any preset's software.
 //!
-//! Each preset is a vetted block with a pinned package (an exact version in
-//! its fetch-on-run launcher spec, so a later or squatted publish never runs
-//! unreviewed), least-privilege
-//! `grants`, a default `proxy` exposure, and a note on external requirements.
-//! At least one memory preset MUST be fully local (no API key, offline at
-//! runtime) — enforced by the `tests::a_local_memory_preset_exists` unit test.
+//! Each preset is a vetted block with an exact pinned package version in its
+//! fetch-on-run launcher spec, least-privilege `grants`, a default `proxy`
+//! exposure, and a note on external requirements. Pinning the top-level package
+//! keeps a later or squatted publish of that name from running unreviewed, but
+//! does not pin its transitive dependency resolution, which follows the
+//! package manifest's own constraints. At least one memory preset MUST be fully
+//! local (no API key, offline at runtime) — enforced by the
+//! `tests::a_local_memory_preset_exists` unit test.
 
 /// One curated preset.
 pub struct Preset {
@@ -58,30 +60,6 @@ scope = "workspace"      # one memory per workspace ({workspace} in the path)
 [[mcp_servers.memory-graph.grants]]
 kind  = "npm:install"
 scope = "@modelcontextprotocol/*"
-"#,
-    },
-    Preset {
-        name: "memory-mem0",
-        category: "memory",
-        description: "Mem0 long-term memory via the official mem0-mcp-server (Mem0 platform API). \
-                      Needs a Mem0 API key — store it with `thegn mcp secret set`.",
-        requires: &["MEM0_API_KEY (Mem0 platform) — store it in the keyring"],
-        toml: r#"# Mem0 memory server (official `mem0-mcp-server`, pinned). Needs a Mem0
-# API key — keep it in the keyring (`thegn mcp secret set mem0-api <key>`),
-# NOT in this file. Memories are stored by the Mem0 platform, keyed per
-# workspace by the default user id below (a directory name: rename it if two
-# repos share one).
-[mcp_servers.memory-mem0]
-command = ["uvx", "mem0-mcp-server@0.2.1"]
-env = { MEM0_API_KEY = "keyring:mem0-api", MEM0_DEFAULT_USER_ID = "thegn-{workspace}" }
-
-[mcp_servers.memory-mem0.proxy]
-tools = ["*"]
-scope = "workspace"
-
-[[mcp_servers.memory-mem0.grants]]
-kind  = "process:exec"
-scope = "uvx"
 "#,
     },
     Preset {
@@ -261,7 +239,8 @@ mod tests {
     fn every_fetch_on_run_preset_pins_an_exact_package_version() {
         // A preset is a *vetted* reference: an unpinned `npx -y pkg` / `uvx pkg`
         // runs whatever is published next (or whoever claims the name), with
-        // the preset's secrets in its environment.
+        // the preset's secrets in its environment. Pinning the top-level
+        // package does not pin its transitive dependency resolution.
         for p in PRESETS {
             for (name, srv) in parse(p) {
                 let Some(pkg) = launcher_package(&srv.command) else {
@@ -286,14 +265,12 @@ mod tests {
     }
 
     #[test]
-    fn mem0_preset_launches_the_registered_official_package() {
-        // `uvx mem0-mcp` named a package that does not exist on PyPI: anyone
-        // registering that name would run with the preset's API key. The
-        // official server is `mem0-mcp-server` (github.com/mem0-ai).
-        let servers = parse(find("memory-mem0").unwrap());
-        let pkg = launcher_package(&servers["memory-mem0"].command).unwrap();
-        let (name, _) = pkg.rsplit_once('@').unwrap();
-        assert_eq!(name, "mem0-mcp-server");
+    fn hosted_mem0_preset_is_withheld() {
+        // The hosted Mem0 server shares one API key across workspaces and
+        // accepts caller-supplied user ids, so a workspace placeholder cannot
+        // enforce the partition promise. Withheld pending a backend that
+        // enforces per-workspace isolation.
+        assert!(find("memory-mem0").is_none());
     }
 
     #[test]

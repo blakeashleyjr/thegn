@@ -35,9 +35,10 @@ pub struct UpstreamSummary {
     /// into (`a` advertising `b__c` vs upstream `a__b`). Rare, but reported,
     /// not silently lost.
     pub collisions: Vec<String>,
-    /// Advertised tool entries dropped because their name is outside the MCP
-    /// tool-name charset (`[A-Za-z0-9_.-]`, 1–128 bytes). Counted, not listed:
-    /// the names are untrusted upstream bytes (control characters, escapes).
+    /// Advertised tool entries dropped because their raw name or the joined
+    /// `<upstream>__<tool>` name is outside the MCP tool-name charset
+    /// (`[A-Za-z0-9_.-]`, 1–128 bytes). Counted, not listed: the names are
+    /// untrusted upstream bytes (control characters, escapes).
     pub invalid: usize,
 }
 
@@ -93,17 +94,33 @@ fn valid_tool_name(tool: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
+/// Whether `sibling`'s configured namespace owns `ns` relative to `owner`: a
+/// configured upstream named `<owner>__<x>` owns every `<owner>__<x>__*` name.
+fn in_sibling_namespace(ns: &str, owner: &str, sibling: &str) -> bool {
+    sibling.len() > owner.len()
+        && ns
+            .strip_prefix(sibling)
+            .is_some_and(|rest| rest.starts_with("__"))
+}
+
 /// Whether `ns` (upstream `owner`'s namespaced tool) falls inside a sibling
 /// upstream's namespace: a configured upstream named `<owner>__<x>` owns every
 /// `<owner>__<x>__*` name, so `owner`'s untrusted tool `<x>__<y>` must not
-/// shadow it, whatever the processing order.
-fn intrudes_on_sibling(ns: &str, owner: &str, upstreams: &[UpstreamTools]) -> bool {
-    upstreams.iter().any(|other| {
-        other.name.len() > owner.len()
-            && ns
-                .strip_prefix(other.name)
-                .is_some_and(|rest| rest.starts_with("__"))
-    })
+/// shadow it, whatever the processing order. `reserved` carries configured
+/// sibling names with no live contribution (withheld context, failed
+/// handshake), so an unavailable sibling's namespace stays protected too.
+fn intrudes_on_sibling(
+    ns: &str,
+    owner: &str,
+    upstreams: &[UpstreamTools],
+    reserved: &[&str],
+) -> bool {
+    upstreams
+        .iter()
+        .any(|other| in_sibling_namespace(ns, owner, other.name))
+        || reserved
+            .iter()
+            .any(|other| in_sibling_namespace(ns, owner, *other))
 }
 
 /// Aggregate every upstream's exposed tools into one table. Upstreams are
@@ -112,6 +129,14 @@ fn intrudes_on_sibling(ns: &str, owner: &str, upstreams: &[UpstreamTools]) -> bo
 /// except that a tool name never claims a name inside a sibling upstream's
 /// configured namespace (see `intrudes_on_sibling`).
 pub fn aggregate(upstreams: &[UpstreamTools]) -> Aggregate {
+    aggregate_with_reserved(upstreams, &[])
+}
+
+/// Like [`aggregate`], but also reserves every name in `reserved` as a configured
+/// sibling namespace even when that sibling has no live contribution in
+/// `upstreams`. The host passes all configured exposed server names here before
+/// resolving or spawning them so a failed or withheld sibling stays protected.
+pub fn aggregate_with_reserved(upstreams: &[UpstreamTools], reserved: &[&str]) -> Aggregate {
     let mut agg = Aggregate::default();
     for up in upstreams {
         let mut exposed = Vec::new();
@@ -131,7 +156,13 @@ pub fn aggregate(upstreams: &[UpstreamTools]) -> Aggregate {
                 continue;
             }
             let ns = namespaced(up.name, tool);
-            if agg.routes.contains_key(&ns) || intrudes_on_sibling(&ns, up.name, upstreams) {
+            if !valid_tool_name(&ns) {
+                invalid += 1;
+                continue;
+            }
+            if agg.routes.contains_key(&ns)
+                || intrudes_on_sibling(&ns, up.name, upstreams, reserved)
+            {
                 collisions.push(ns);
                 continue;
             }
@@ -272,9 +303,9 @@ mod tests {
 
     #[test]
     fn namespaced_collision_keeps_first_and_reports() {
-        // Two configured upstreams with an identical namespaced tool cannot
-        // happen with distinct names, so exercise the first-claimant rule with
-        // a duplicated input entry.
+        // Distinct configured upstreams can also collide after namespacing
+        // (for example `a` tool `b__c` vs `a__b` tool `c`, covered below);
+        // exercise the first-claimant rule with a duplicated input entry.
         let a = json!({ "tools": [tool("c"), tool("c")] });
         let star = pats(&["*"]);
         let agg = aggregate(&[up("a", &a, &star)]);
@@ -325,6 +356,53 @@ mod tests {
         assert_eq!(names, ["x__read_ok", "x__v1.search-docs"]);
         assert_eq!(agg.summary[0].invalid, 4);
         assert!(agg.summary[0].hidden.is_empty());
+    }
+
+    #[test]
+    fn unavailable_sibling_namespace_stays_reserved() {
+        let a = json!({ "tools": [tool("b__c"), tool("ok")] });
+        let star = pats(&["*"]);
+        // `a__b` is configured but has no live contribution, so `a`'s `b__c`
+        // must not be advertised or routable as `a__b__c`.
+        let agg = aggregate_with_reserved(&[up("a", &a, &star)], &["a", "a__b"]);
+        let names: Vec<&str> = agg
+            .tools
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["a__ok"]);
+        assert!(agg.route("a__b__c").is_none());
+        assert_eq!(agg.summary[0].collisions, ["a__b__c"]);
+    }
+
+    #[test]
+    fn joined_tool_name_is_validated_after_namespacing() {
+        // Upstream `x` adds a 3-byte `x__` prefix: 125 raw bytes is the exact
+        // 128-byte advertised boundary; 126 raw bytes is over it.
+        let fits = "a".repeat(MAX_TOOL_NAME_LEN - "x__".len());
+        let too_long = "a".repeat(MAX_TOOL_NAME_LEN - "x__".len() + 1);
+        let tools = json!({ "tools": [tool(&fits), tool(&too_long)] });
+        let agg = aggregate(&[up("x", &tools, &pats(&["*"]))]);
+        let expected = format!("x__{fits}");
+        assert_eq!(expected.len(), MAX_TOOL_NAME_LEN);
+        let names: Vec<&str> = agg
+            .tools
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, [expected.as_str()]);
+        assert!(agg.route(&expected).is_some());
+        assert!(agg.route(&format!("x__{too_long}")).is_none());
+        assert_eq!(agg.summary[0].invalid, 1);
+        assert!(agg.summary[0].hidden.is_empty());
+        // A direct-launch server label with `/` is allowed as a settings key
+        // but cannot become an advertised proxy tool name.
+        let docs = json!({ "tools": [tool("read")] });
+        let agg = aggregate(&[up("ops/docs", &docs, &pats(&["*"]))]);
+        assert!(agg.tools.is_empty());
+        assert!(agg.routes.is_empty());
+        assert!(agg.summary[0].exposed.is_empty());
+        assert_eq!(agg.summary[0].invalid, 1);
     }
 
     #[test]
