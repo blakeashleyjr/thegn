@@ -1,11 +1,9 @@
-fix(core): close locale, identity binding, headroom, and delivery edge cases
+fix(core): preserve delivery order and harden identity/probe edges
 
-Handle LC_MESSAGES=C/POSIX as the portable default without a diagnostic,
-reject unreachable workspace identity bindings with no workspace slug after
-the bundle precedent, saturate headroom optional counters even when the
-decimal exceeds u64 instead of reading them as zero, and keep the rsync
-variant inside an ssh-stream delivery preference. Each fix has a focused
-regression test; the localization spec's portable-default scenario now names
-LC_MESSAGES.
+Restore exact strategy-cap preference matching so explicit delivery
+preferences keep their order, ignore pre-existing unscoped workspace
+identity rows on both readers and document the slug requirement, and
+saturate oversized headroom counters written with a leading plus.
+Fix the report's host-key consumer and account setter findings.
 
 Refs: HUNT2-bug-core-58

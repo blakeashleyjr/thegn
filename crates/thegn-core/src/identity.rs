@@ -549,6 +549,7 @@ fn bound_wt(db: &Db, worktree: &str) -> Option<String> {
 /// The single most-specific directly-bound identity (worktree → workspace →
 /// global), for the switcher chip + display. `None` ⇒ none bound.
 pub fn active_name(db: &Db, worktree: &str, slug: Option<&str>) -> Option<String> {
+    let slug = slug.filter(|s| !s.is_empty());
     bound_wt(db, worktree)
         .or_else(|| slug.and_then(|s| bound_ws(db, s)))
         .or_else(|| bound_global(db))
@@ -576,7 +577,7 @@ pub fn bound_in_order_checked(
         Ok(None) => {}
         Err(error) => unreadable.push(format!("read the global identity binding: {error:#}")),
     }
-    if let Some(slug) = slug {
+    if let Some(slug) = slug.filter(|slug| !slug.is_empty()) {
         match db.get_ui_state(&scope_ws(slug), "active") {
             Ok(Some(w)) => out.push(w),
             Ok(None) => {}
@@ -595,6 +596,8 @@ pub fn bound_in_order_checked(
 
 /// The ui_state scope for an identity binding. A workspace bind needs a
 /// non-empty slug: storing under `identity:ws:` would bind nothing anyone reads.
+/// Both readers ignore the unscoped workspace key too, so a legacy row there
+/// cannot apply to a slug-less lookup.
 fn bind_scope(bind: Bind, worktree: &str, slug: Option<&str>) -> anyhow::Result<String> {
     Ok(match bind {
         Bind::Global => scope_global(),
@@ -941,6 +944,14 @@ mod tests {
             db.get_ui_state("identity:ws:", "active").unwrap().as_deref(),
             Some("sentinel")
         );
+        // A pre-existing unscoped workspace row must not apply to a lookup
+        // with a missing or empty slug, through either reader.
+        for slug in [None, Some("")] {
+            assert_eq!(active_name(&db, "/wt", slug), None);
+            let (names, failures) = bound_in_order_checked(&db, "/wt", slug);
+            assert!(names.is_empty(), "{names:?}");
+            assert!(failures.is_empty(), "{failures:?}");
+        }
         set_active(&db, Bind::Workspace, "/wt", Some("proj"), "work").unwrap();
         assert_eq!(
             db.get_ui_state("identity:ws:proj", "active")

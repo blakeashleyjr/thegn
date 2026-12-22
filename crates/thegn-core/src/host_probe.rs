@@ -101,10 +101,11 @@ pub fn parse_headroom(out: &str) -> Result<Headroom, String> {
         let raw = kv.get(k)?.as_str();
         match raw.parse::<u64>() {
             Ok(value) => Some(u32::try_from(value).unwrap_or(u32::MAX)),
-            Err(_) if !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) => {
-                Some(u32::MAX)
+            Err(_) => {
+                let digits = raw.strip_prefix('+').unwrap_or(raw);
+                (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+                    .then_some(u32::MAX)
             }
-            Err(_) => None,
         }
     };
     let cpus = num("NPROC").ok_or("headroom: missing NPROC")?;
@@ -312,6 +313,27 @@ mod tests {
             (h.load1_milli, h.load1_available, h.containers_running),
             (u32::MAX, true, u32::MAX)
         );
+        // The unsigned syntax also accepts one leading plus.
+        let h = parse_headroom(
+            "NPROC=4\nMEM_TOTAL_KB=1\nMEM_AVAIL_KB=1\nLOAD1_MILLI=+18446744073709551616\nCONTAINERS=+18446744073709551616\n",
+        )
+        .unwrap();
+        assert_eq!(
+            (h.load1_milli, h.load1_available, h.containers_running),
+            (u32::MAX, true, u32::MAX)
+        );
+        // Malformed values remain unavailable.
+        for bad in ["junk", "+", "++1", "-1"] {
+            let out = format!(
+                "NPROC=4\nMEM_TOTAL_KB=1\nMEM_AVAIL_KB=1\nLOAD1_MILLI={bad}\nCONTAINERS={bad}\n"
+            );
+            let h = parse_headroom(&out).unwrap();
+            assert_eq!(
+                (h.load1_milli, h.load1_available, h.containers_running),
+                (0, false, 0),
+                "{bad}"
+            );
+        }
     }
 
     fn spec(cpu: u32, mem: u64) -> HostSpec {

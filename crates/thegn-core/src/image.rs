@@ -284,13 +284,6 @@ impl DeliveryStrategy {
         }
     }
 
-    /// Whether a config preference selects this strategy. The rsync variant is
-    /// still an SSH stream, so an `ssh-stream` preference keeps it in the family.
-    fn matches_pref(self, pref: DeliveryCap) -> bool {
-        self.cap() == pref
-            || (pref == DeliveryCap::SshStream
-                && matches!(self, DeliveryStrategy::SshStream { .. }))
-    }
     /// Short name for events/logs.
     pub fn as_str(self) -> &'static str {
         match self {
@@ -342,7 +335,7 @@ pub fn select_delivery(
     let mut preferred: Vec<DeliveryStrategy> = Vec::new();
     for p in prefs {
         for s in &ranked {
-            if s.matches_pref(*p) && !preferred.contains(s) {
+            if s.cap() == *p && !preferred.contains(s) {
                 preferred.push(*s);
             }
         }
@@ -610,23 +603,6 @@ mod tests {
                 DeliveryStrategy::RegistryPull,
                 DeliveryStrategy::SkopeoRemoteCopy,
                 DeliveryStrategy::SshStream { rsync: false },
-            ]
-        );
-    }
-
-    #[test]
-    fn selection_ssh_stream_pref_keeps_rsync_variant_in_the_family() {
-        let host = host_caps(&[
-            DeliveryCap::SshStream,
-            DeliveryCap::Rsync,
-            DeliveryCap::RegistryPull,
-        ]);
-        assert_eq!(
-            select_delivery(&FULL_LOCAL, &host, &[DeliveryCap::SshStream]),
-            vec![
-                DeliveryStrategy::SshStream { rsync: true },
-                DeliveryStrategy::SshStream { rsync: false },
-                DeliveryStrategy::RegistryPull,
             ]
         );
     }
