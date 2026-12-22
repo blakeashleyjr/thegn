@@ -677,7 +677,9 @@ fn record_revoked_audited_at(
         consumer = "managed-ssh:destroy",
         provider,
         instance,
-        account = existing.as_ref().map(|r| r.account.as_str()).unwrap_or("unknown"),
+        // The looked-up namespace: a present row is tuple-checked to match it,
+        // and an absent outcome must still say which account had no row.
+        account,
         key_fingerprint = existing
             .as_ref()
             .map(|r| r.key_fingerprint.as_str())
@@ -922,6 +924,12 @@ mod tests {
         });
         assert!(log.contains("outcome=\"absent\""), "{log}");
         assert!(!log.contains("outcome=\"revoked\""), "{log}");
+        // The absent outcome still names the account namespace that was
+        // checked, as it already names the provider and instance.
+        assert!(
+            log.contains(&format!("account=\"{}\"", input.account)),
+            "{log}"
+        );
 
         record_authorized_at(temp.path(), &input).unwrap();
         let log = capture_audit(|| {

@@ -207,6 +207,14 @@ pub fn expand_spec(
     let exposure = srv.exposure();
     let key = partition_key(exposure.scope, ctx)?;
 
+    // `args` are appended to `command`, never promoted to the program (same
+    // rule as `launch_argv`), so an args-only declaration has nothing to run.
+    if srv.command.is_empty() {
+        return Err(Withheld::new(format!(
+            "upstream `{name}` has no launch command"
+        )));
+    }
+
     let mut argv = Vec::with_capacity(srv.command.len() + srv.args.len());
     for a in srv.command.iter().chain(srv.args.iter()) {
         argv.push(expand_placeholders(a, ctx).map_err(|_| {
@@ -462,6 +470,16 @@ mod tests {
         // Secret refs pass through placeholder expansion untouched (still a ref).
         assert_eq!(spec.env["KEY"], "keyring:mem-token");
         assert_eq!(spec.exposure, ["*"]);
+    }
+
+    /// Regression: with an empty `command`, the first `args` entry was
+    /// spawned as the upstream program.
+    #[test]
+    fn expand_spec_withholds_an_args_only_server() {
+        let mut srv = server(ProxyScope::Global);
+        srv.command.clear();
+        let err = expand_spec("mem", &srv, &ctx()).unwrap_err();
+        assert!(err.reason.contains("no launch command"), "{}", err.reason);
     }
 
     #[test]
