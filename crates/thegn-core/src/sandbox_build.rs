@@ -345,6 +345,50 @@ pub fn build_argv(tag: &str, b: &SandboxBuild) -> Vec<String> {
     argv
 }
 
+/// Longest stderr line [`build_image`] keeps for a failed build's message.
+const BUILD_ERROR_LINE_MAX: usize = 4096;
+
+/// The last non-blank line of `reader`, read to the end. Only the line being
+/// read and the last non-blank one are retained, each capped at `max` bytes, so
+/// memory stays bounded however much a build writes. Lines split on `\n` with
+/// one trailing `\r` removed, matching `str::lines`.
+fn last_nonblank_line(mut reader: impl Read, max: usize) -> io::Result<Option<String>> {
+    fn finish(current: &mut Vec<u8>, last: &mut Option<Vec<u8>>, ended: bool) {
+        if ended && current.last() == Some(&b'\r') {
+            current.pop();
+        }
+        if String::from_utf8_lossy(current).trim().is_empty() {
+            current.clear();
+        } else {
+            *last = Some(std::mem::take(current));
+        }
+    }
+    let mut buffer = [0u8; 8192];
+    let mut current = Vec::new();
+    let mut last = None;
+    loop {
+        let read = match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        for piece in buffer[..read].split_inclusive(|byte| *byte == b'\n') {
+            let (body, ended) = match piece.split_last() {
+                Some((b'\n', body)) => (body, true),
+                _ => (piece, false),
+            };
+            let room = max.saturating_sub(current.len());
+            current.extend_from_slice(&body[..body.len().min(room)]);
+            if ended {
+                finish(&mut current, &mut last, true);
+            }
+        }
+    }
+    finish(&mut current, &mut last, false);
+    Ok(last.map(|line| String::from_utf8_lossy(&line).into_owned()))
+}
+
 /// Build `spec`'s image synchronously (no-op when `spec.build` is `None` or the
 /// backend isn't OCI). The tag is `spec.image` — the overlay sets it to
 /// [`content_tag`] so the subsequent `image exists` probe hits the freshly-built
@@ -375,25 +419,32 @@ pub fn build_image(spec: &SandboxSpec) -> anyhow::Result<()> {
     crate::progress::emit(crate::progress::SandboxPhase::ImageBuild {
         tag: tag.to_string(),
     });
-    // Run via `output()` — it drains stdout+stderr, so a verbose build doesn't
-    // deadlock a fixed-size pipe (which is why we don't reuse the timeout-based
-    // `run_control_owned` here). Builds are legitimately slow; no artificial cap.
-    let out = std::process::Command::new(&argv[0])
+    // Stdout is discarded and stderr is drained to the end while keeping only its
+    // last non-blank line, so a verbose build neither deadlocks a fixed-size pipe
+    // nor holds its whole log in memory (which is why we don't reuse the
+    // timeout-based `run_control_owned` here). Builds are legitimately slow; no
+    // artificial cap.
+    let fail = |err: String| {
+        crate::progress::emit(crate::progress::SandboxPhase::PhaseFailed { err: err.clone() });
+        anyhow::anyhow!(err)
+    };
+    let mut child = std::process::Command::new(&argv[0])
         .args(&argv[1..])
         .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|e| {
-            let err = format!("{rt} build spawn failed: {e}");
-            crate::progress::emit(crate::progress::SandboxPhase::PhaseFailed { err: err.clone() });
-            anyhow::anyhow!(err)
-        })?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        let last = err
-            .lines()
-            .rev()
-            .find(|l| !l.trim().is_empty())
-            .unwrap_or("build failed");
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| fail(format!("{rt} build spawn failed: {e}")))?;
+    // A read error leaves the generic message below; the child is still waited.
+    let last_stderr = child
+        .stderr
+        .take()
+        .and_then(|stderr| last_nonblank_line(stderr, BUILD_ERROR_LINE_MAX).unwrap_or(None));
+    let status = child
+        .wait()
+        .map_err(|e| fail(format!("{rt} build wait failed: {e}")))?;
+    if !status.success() {
+        let last = last_stderr.as_deref().unwrap_or("build failed");
         crate::progress::emit(crate::progress::SandboxPhase::PhaseFailed {
             err: last.to_string(),
         });
@@ -450,6 +501,83 @@ mod tests {
             &seen[1],
             SandboxPhase::PhaseFailed { err } if err.contains("build spawn failed")
         ));
+    }
+
+    #[test]
+    fn last_nonblank_line_matches_str_lines_and_stays_bounded() {
+        let last = |input: &[u8], max: usize| last_nonblank_line(input, max).unwrap();
+        assert_eq!(last(b"", 64), None);
+        assert_eq!(last(b"\n \r\n\t\n", 64), None);
+        assert_eq!(last(b"one\ntwo\r\n\n  \n", 64).as_deref(), Some("two"));
+        assert_eq!(last(b"one\ntail", 64).as_deref(), Some("tail"));
+        // A bare `\r` that ends the stream is not a line ending (`str::lines`).
+        assert_eq!(last(b"one\ntail\r", 64).as_deref(), Some("tail\r"));
+        // A line longer than the cap keeps only its first `max` bytes.
+        let long = format!("{}\n", "x".repeat(10_000));
+        assert_eq!(
+            last(long.as_bytes(), 16).as_deref(),
+            Some("x".repeat(16).as_str())
+        );
+
+        // Megabytes of log, read in 8 KiB chunks, retain at most the cap: the
+        // answer is the final non-blank line, split across chunk boundaries.
+        let mut log = String::new();
+        for step in 0..100_000 {
+            log.push_str(&format!("step {step}: noise\n"));
+        }
+        log.push_str("error: the real cause\n\n");
+        assert!(log.len() > 1024 * 1024);
+        assert_eq!(
+            last(log.as_bytes(), BUILD_ERROR_LINE_MAX).as_deref(),
+            Some("error: the real cause")
+        );
+    }
+
+    /// The build must not capture stdout (a verbose build's whole log used to be
+    /// held in memory) and must report stderr's last non-blank line.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn build_failure_reports_last_stderr_line_without_capturing_stdout() {
+        use crate::placement::{Placement, ProviderPlacement};
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let shim = dir.path().join("runtime-shim");
+        std::fs::write(
+            &shim,
+            "#!/bin/sh\n\
+             i=0\n\
+             while [ $i -lt 2000 ]; do echo \"step $i: noise\"; echo \"step $i: noise\" >&2; i=$((i+1)); done\n\
+             echo 'error: the real cause' >&2\n\
+             echo '' >&2\n\
+             [ \"$(readlink /proc/$$/fd/1)\" = /dev/null ] || echo 'stdout was captured' >&2\n\
+             exit 1\n",
+        )
+        .unwrap();
+        let mut permissions = std::fs::metadata(&shim).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&shim, permissions).unwrap();
+        let shim = shim.to_string_lossy().into_owned();
+        let spec = SandboxSpec {
+            backend: crate::sandbox::Backend::Podman,
+            placement: Placement::Provider(ProviderPlacement {
+                provider: "test".into(),
+                id: "sandbox".into(),
+                interactive_prefix: vec![shim.clone()],
+                control_prefix: vec![shim],
+                up_command: Vec::new(),
+                down_command: Vec::new(),
+            }),
+            image: Some("test:latest".into()),
+            build: Some(build()),
+            ..SandboxSpec::default()
+        };
+
+        let error = build_image(&spec).expect_err("the shim build fails");
+        assert!(
+            error.to_string().ends_with("failed: error: the real cause"),
+            "{error}"
+        );
     }
 
     fn build() -> SandboxBuild {
