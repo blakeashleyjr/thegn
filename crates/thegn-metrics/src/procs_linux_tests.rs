@@ -382,3 +382,34 @@ fn transient_fresh_open_error_clears_previous_cpu_delta() {
     assert_eq!(table.entries().len(), 1);
     assert!(table.entries()[0].cpu_delta.is_none());
 }
+
+#[test]
+fn cgroup_file_longer_than_the_read_cap_never_reports_a_truncated_path() {
+    // Hybrid hierarchies print the unified `0::` line last. When the file
+    // outgrows the small-file cap, that line is cut mid-path; the reader must
+    // drop it instead of reporting the prefix as the process's cgroup.
+    let deep = format!("/machine.slice/{}", "nested.slice/".repeat(20));
+    let deeper = format!("/machine.slice/{}", "nested.slice/".repeat(80));
+    let mut cgroup = String::new();
+    for id in (2..=12).rev() {
+        cgroup.push_str(&format!("{id}:controller{id}:{deep}leaf.scope\n"));
+    }
+    cgroup.push_str("1:name=systemd:/user.slice/session-1.scope\n");
+    cgroup.push_str(&format!("0::{deeper}unified.scope\n"));
+    assert!(cgroup.len() > super::SMALL_FILE_CAP);
+    let unified_start = cgroup.find("0::").unwrap();
+    assert!(unified_start < super::SMALL_FILE_CAP);
+
+    let mut fs = FakeProcFs::new();
+    let mut proc1 = process(1, 10, 3);
+    proc1.cgroup = cgroup.into_bytes();
+    fs.insert(1, proc1);
+    let mut table = ProcTable::with_kept_max(fs, 8);
+
+    table.pass(Duration::from_secs(1), &[]).unwrap();
+
+    assert_eq!(
+        table.entries()[0].cgroup.as_deref(),
+        Some(&b"/user.slice/session-1.scope"[..])
+    );
+}

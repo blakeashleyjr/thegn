@@ -579,7 +579,7 @@ impl Control for GrpcControl {
         &self,
         req: Request<proto::SearchSessionsRequest>,
     ) -> Result<Response<proto::SessionSearchReply>, Status> {
-        self.authed(&req, Verb::SearchSessions).await?;
+        let ctx = self.authed(&req, Verb::SearchSessions).await?;
         let request = req.into_inner();
         let query = bounded_string(request.query, "query")?;
         if query.trim().is_empty() {
@@ -614,7 +614,10 @@ impl Control for GrpcControl {
             .search_sessions(&query, worktree.as_deref(), request.regex)
             .await
             .map_err(Status::from)?;
-        Ok(Response::new(session_search_to_proto(reply)))
+        // A Lead-confined search has credential shapes redacted, as on HTTP.
+        Ok(Response::new(session_search_to_proto(
+            super::http::redact_search_for(&ctx, reply),
+        )))
     }
 
     type AttachStream = EventStream;

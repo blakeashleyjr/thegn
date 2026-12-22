@@ -80,6 +80,16 @@ pub enum Fingerprint {
     },
 }
 
+/// Upper bound on Git metadata files read in-process (`.git` pointers and
+/// `commondir`): Git itself caps these paths well below this.
+const MAX_METADATA_FILE_BYTES: u64 = 64 * 1024;
+
+/// Read one small Git metadata file through the bounded regular-file seam, so
+/// a FIFO or device at `.git` or `commondir` cannot block the caller.
+pub(crate) fn read_metadata_text(path: &Path) -> std::io::Result<String> {
+    crate::fsperm::read_regular_text_bounded(path, MAX_METADATA_FILE_BYTES)
+}
+
 /// Per-worktree git dir named by a `.git` file's `gitdir:` line.
 pub(crate) fn gitdir_from_dot_git_file(worktree: &Path, content: &str) -> Option<PathBuf> {
     let p = content
@@ -106,7 +116,7 @@ pub fn git_dir(dir: &Path) -> Option<PathBuf> {
     if meta.is_dir() {
         return Some(dot_git);
     }
-    let content = std::fs::read_to_string(&dot_git).ok()?;
+    let content = read_metadata_text(&dot_git).ok()?;
     gitdir_from_dot_git_file(dir, &content).filter(|g| g.is_dir())
 }
 
@@ -127,13 +137,13 @@ pub fn fingerprint(dir: &Path) -> Option<Fingerprint> {
             head: stamp(&dot_git.join("HEAD")),
         });
     }
-    let content = std::fs::read_to_string(&dot_git).ok()?;
+    let content = read_metadata_text(&dot_git).ok()?;
     let gitdir = gitdir_from_dot_git_file(dir, &content)?;
     let commondir_path = gitdir.join("commondir");
     Some(Fingerprint::DotGitFile {
         dot_git: stamp(&dot_git),
         commondir: stamp(&commondir_path),
-        commondir_content: std::fs::read_to_string(&commondir_path).ok(),
+        commondir_content: read_metadata_text(&commondir_path).ok(),
         content,
     })
 }
@@ -713,7 +723,7 @@ fn capture_git_discovery(
         .as_ref()
         .ok()
         .filter(|meta| !meta.is_dir())
-        .and_then(|_| std::fs::read_to_string(&dot_git).ok());
+        .and_then(|_| read_metadata_text(&dot_git).ok());
     let gitdir_target = if dot_git_meta.as_ref().is_ok_and(|meta| meta.is_dir()) {
         Some(dot_git.clone())
     } else {
@@ -724,7 +734,7 @@ fn capture_git_discovery(
     let gitdir = gitdir_target.as_ref().filter(|path| path.is_dir()).cloned();
     let commondir_content = gitdir_target
         .as_ref()
-        .and_then(|gitdir| std::fs::read_to_string(gitdir.join("commondir")).ok());
+        .and_then(|gitdir| read_metadata_text(&gitdir.join("commondir")).ok());
     let common = if dot_git_meta.as_ref().is_ok_and(|meta| meta.is_dir()) {
         dot_git.clone()
     } else if let (Some(gitdir), Some(commondir)) = (&gitdir_target, &commondir_content) {
@@ -767,7 +777,7 @@ fn capture_git_discovery(
 fn git_discovery_unchanged(inputs: &[GitDiscoveryInput]) -> bool {
     inputs.iter().all(|input| {
         stamp(&input.path) == input.stamp
-            && std::fs::read_to_string(&input.path).ok() == input.content
+            && read_metadata_text(&input.path).ok() == input.content
     })
 }
 
@@ -883,7 +893,7 @@ pub fn head_inputs(dir: &Path) -> Option<HeadInputs> {
     if common.join("reftable").exists() {
         return None;
     }
-    let head = std::fs::read_to_string(gitdir.join("HEAD")).ok()?;
+    let head = read_metadata_text(&gitdir.join("HEAD")).ok()?;
     let mut loose = Vec::new();
     if let Some(name) = head.trim().strip_prefix("ref: refs/heads/") {
         if name.is_empty() || name.split('/').any(|c| c == ".." || c == ".") {

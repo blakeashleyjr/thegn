@@ -1193,6 +1193,12 @@ pub const CATALOG: &[HostCapability] = &[
         "Pin or clear a worktree's agent account, env bundle or identity",
     ),
     cap(
+        "connections.act",
+        Verb::ConnectionsAct,
+        SurfaceSet::of(&[Surface::Http, Surface::Cli]),
+        "Apply one confirmed account or agent-access action through its configured provider or policy owner",
+    ),
+    cap(
         "workspaces.list",
         Verb::WorkspacesList,
         SurfaceSet::of(&[Surface::Http, Surface::Cli]),
