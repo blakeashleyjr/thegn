@@ -32,6 +32,30 @@ Pane environment SHALL be resolved by one core `compose()` seam returning env ov
 - **THEN** it sees the work git identity / account, not the launching shell's
   credentials
 
+### Requirement: Bundle-provided HOME and credential directories are created owner-only
+
+Before a pane launch, every non-managed directory an active bundle requires to
+exist — including its explicit synthetic `home`, account credential home, and
+config-dir redirection — SHALL be created with owner-only permissions (mode
+`0700` on Unix) rather than inheriting the host process umask, so the bundle
+HOME and credential files written into it do not start world-readable. A
+managed bundle HOME SHALL instead be prepared through the versioned-identity
+no-follow check, which refuses a symlink or non-directory at the namespace,
+bundle, or HOME entry and leaves legacy trees untouched. Failure to create or
+prepare any such directory SHALL refuse the launch with a visible notice.
+
+#### Scenario: Missing explicit bundle HOME is owner-only under a permissive umask
+
+- **WHEN** a local pane launches with an active bundle whose explicit `home`
+  directory does not exist while the process umask is permissive
+- **THEN** the created HOME directory has mode `0700` before the pane starts
+
+#### Scenario: A symlinked managed bundle HOME is refused
+
+- **WHEN** an entry in a managed bundle HOME path is a symlink or non-directory
+- **THEN** launch preparation fails and the pane is refused instead of
+  following the link
+
 ### Requirement: Opt-in .env is allowlisted, low-precedence, and filtered
 
 A worktree `.env` SHALL load only when explicitly opted in and allowlisted by content hash (SHA-256 of the file content, stable across toolchains; an allowlist value recorded by an older build in another format MUST read as not allowed), MUST load at low precedence (never overriding bundle-set values), and MUST drop credential-like keys (`*_TOKEN`/`*_KEY`/`*_SECRET`/`*_PASSWORD`) by default.
@@ -72,6 +96,13 @@ everywhere.
 - **WHEN** a worktree in zone `clientB` composes a bundle owned by zone `clientA`
 - **THEN** the bundle is skipped, the denial is recorded, and its env is not
   applied
+
+#### Scenario: An ambiguous foreign managed HOME does not block launch
+
+- **WHEN** a foreign worktree composes a globally bound zone-owned bundle whose
+  `home = "managed"` has an ambiguous legacy slug HOME
+- **THEN** the bundle is skipped and denied without an admission failure, a
+  permitted bundle still folds, and the legacy HOME is preserved
 
 #### Scenario: A member composes its own zone's bundle
 

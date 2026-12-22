@@ -78,6 +78,26 @@ pub(crate) fn hide_cursor_during_frame(frame: Vec<u8>) -> Vec<u8> {
     guarded
 }
 
+/// The termwiz caret shape for a pane's snapshot cursor style (`None` is the
+/// terminal's default shape).
+pub(crate) fn termwiz_cursor_shape(
+    style: Option<thegn_term::modes::CursorStyle>,
+) -> termwiz::surface::CursorShape {
+    use termwiz::surface::CursorShape as Tw;
+    use thegn_term::modes::CursorShape;
+    let Some(style) = style else {
+        return Tw::Default;
+    };
+    match (style.shape, style.blinking) {
+        (CursorShape::Block | CursorShape::Hollow, true) => Tw::BlinkingBlock,
+        (CursorShape::Block | CursorShape::Hollow, false) => Tw::SteadyBlock,
+        (CursorShape::Underline, true) => Tw::BlinkingUnderline,
+        (CursorShape::Underline, false) => Tw::SteadyUnderline,
+        (CursorShape::Beam, true) => Tw::BlinkingBar,
+        (CursorShape::Beam, false) => Tw::SteadyBar,
+    }
+}
+
 /// Add the resolved host caret to a frame after all cell changes. A missing
 /// position means a pane hid its cursor, no pane is focused, or chrome owns
 /// the caret for this frame.
@@ -586,7 +606,7 @@ mod tests {
         pane.advance(b"\x1b[5 q");
         assert!(pane.grid_snapshot().is_some(), "pane grid snapshot");
         assert!(pane.snapshot_cursor_visible(), "pane cursor visible");
-        let shape = pane.snapshot_cursor_shape();
+        let shape = termwiz_cursor_shape(pane.snapshot_cursor_shape());
         assert_eq!(shape, termwiz::surface::CursorShape::BlinkingBar);
 
         let frame = rendered_cursor_frame(Some((7, 4)), shape);

@@ -2,21 +2,27 @@
 
 ## ADDED Requirements
 
-### Requirement: difftastic is a known managed tool
+### Requirement: difftastic is a known resolvable tool
 
-thegn SHALL register `difft` (difftastic) as a known managed tool sourced
-from its GitHub releases at a pinned version, with `difft` on PATH as a
-fallback, resolving through the standard three-tier order (config override →
-PATH → managed). Its probe SHALL appear in `thegn doctor`, and the
-structural-diff feature MUST degrade to the internal viewer when resolution
-fails rather than erroring. Extra `args` configured with an override path
-MUST be passed to the overridden binary by the structural-diff surfaces.
+thegn SHALL register `difft` (difftastic) in the managed-tool catalog, with
+override-path and PATH resolution and a probe in `thegn doctor`. Managed
+acquisition MUST remain unavailable until THE-182 supplies a reviewed release
+pin; a catalog entry alone does not make installation available. Structural
+diff modal resolution failures degrade to the internal viewer. Extra `args`
+configured with an override path MUST be passed to the overridden binary by
+the structural-diff surfaces.
 
-#### Scenario: PATH install wins over acquisition
+#### Scenario: PATH install resolves without acquisition
 
 - **WHEN** the user already has `difft` on PATH and `structural_diff` is
   active
 - **THEN** the PATH binary is used and no download occurs
+
+#### Scenario: Missing reviewed pin prevents managed acquisition
+
+- **WHEN** no reviewed release pin is available for `difft`
+- **THEN** managed installation is unavailable and resolution may use only a
+  configured path or PATH
 
 #### Scenario: Unresolvable tool degrades the feature
 

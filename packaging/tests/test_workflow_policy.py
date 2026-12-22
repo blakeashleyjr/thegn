@@ -460,9 +460,37 @@ class WorkflowPolicyTests(unittest.TestCase):
     def test_homebrew_publication_follows_verified_release(self) -> None:
         workflow = read_workflow("release.yml")
         homebrew = workflow["jobs"]["publish-homebrew"]
+        self.assertIn("always()", homebrew["if"])
         self.assertIn("inputs.operation == 'publish-external'", homebrew["if"])
-        self.assertNotIn("needs", homebrew)
-        self.assertEqual(homebrew["if"], workflow["jobs"]["aur-srcinfo"]["if"])
+        self.assertIn("inputs.operation == 'publish-release'", homebrew["if"])
+        self.assertIn("needs.publish-release.result == 'success'", homebrew["if"])
+        self.assertEqual(["publish-release"], homebrew["needs"])
+        release_branch = homebrew["if"].split("||", 1)[1]
+        self.assertIn("needs.publish-release.result == 'success'", release_branch)
+        self.assertIn("always()", homebrew["if"])
+        cases = (
+            ("publish-release", "success", True),
+            ("publish-release", "failure", False),
+            ("publish-release", "skipped", False),
+            ("publish-external", "skipped", True),
+        )
+        for operation, release_result, expected in cases:
+            with self.subTest(operation=operation, release_result=release_result):
+                allowed = (
+                    operation == "publish-external"
+                    or (operation == "publish-release" and release_result == "success")
+                )
+                self.assertEqual(expected, allowed)
+        publish = next(
+            step for step in homebrew["steps"] if step.get("name") == "Publish Homebrew formula"
+        )
+        self.assertIn("PUBLICATION_OPERATION", publish["env"])
+        self.assertIn("--require-target homebrew", publish["run"])
+        self.assertIn('"${required_targets[@]}"', publish["run"])
+        self.assertEqual(
+            "github.event_name == 'workflow_dispatch' && inputs.operation == 'publish-external'",
+            workflow["jobs"]["aur-srcinfo"]["if"],
+        )
         dispatch_guard = next(
             step for step in homebrew["steps"] if step.get("name") == "Require a main-branch dispatch"
         )
@@ -1984,6 +2012,8 @@ class WorkflowPolicyTests(unittest.TestCase):
             bare: Path,
             *,
             content: str,
+            publication_operation: str = "publish-external",
+            seed_companion: bool = True,
             wrapper_path: Path | None = None,
             ledger_path: Path | None = None,
             push_failure: str | None = None,
@@ -2027,7 +2057,8 @@ class WorkflowPolicyTests(unittest.TestCase):
             # THE-423-S2-S1: an intent binds the approved metadata digests.
             for blob in (("PKGBUILD", ".SRCINFO") if companion == "aur" else ("Formula/thegn.rb",)):
                 companion_args += ["--approved-blob", f"{blob}={'f' * 64}"]
-            subprocess.run(companion_args, check=True, capture_output=True, text=True)
+            if seed_companion:
+                subprocess.run(companion_args, check=True, capture_output=True, text=True)
             (publish_root / "metadata" / "thegn-v1.2.3-homebrew.rb").write_text(
                 content, encoding="utf-8"
             )
@@ -2068,6 +2099,7 @@ class WorkflowPolicyTests(unittest.TestCase):
                 "GITHUB_WORKSPACE": str(ROOT),
                 "GITHUB_OUTPUT": str(output),
                 "TAG": "v1.2.3",
+                "PUBLICATION_OPERATION": publication_operation,
                 "TAP_REPOSITORY": "o/homebrew-thegn",
                 "GITHUB_TOKEN": "fixture-token",
                 "GITHUB_SERVER_URL": "https://github.com",
@@ -2196,6 +2228,29 @@ class WorkflowPolicyTests(unittest.TestCase):
             )
             subprocess.run(
                 [real_git, "-C", str(clone), "push", "origin", f"HEAD:{ref}"],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+
+        def seed_aur_intent(ledger: Path, manifest_path: Path, manifest: dict[str, str]) -> None:
+            bundle = ledger.parent / "paired-aur-candidate.bundle"
+            bundle.write_bytes(b"paired AUR candidate")
+            subprocess.run(
+                [
+                    "python3", str(ROOT / "packaging/release.py"), "publication-ledger-intent",
+                    "--remote", str(ledger), "--tag", "v1.2.3",
+                    "--manifest-sha256", hashlib.sha256(manifest_path.read_bytes()).hexdigest(),
+                    "--tag-object", manifest["tag_object"], "--source-commit", manifest["commit"],
+                    "--workflow-sha", manifest["workflow_sha"], "--release-run-id", "12345",
+                    "--release-run-attempt", "1", "--repository", "fixture/thegn",
+                    "--target", "aur", "--old-oid", "a" * 40,
+                    "--candidate-oid", "1" * 40,
+                    "--target-repository", "archlinux/thegn-bin",
+                    "--target-ref", "refs/heads/master", "--candidate-bundle", str(bundle),
+                    "--approved-blob", f"PKGBUILD={'f' * 64}",
+                    "--approved-blob", f".SRCINFO={'f' * 64}",
+                ],
                 check=True,
                 capture_output=True,
                 text=True,
@@ -2365,6 +2420,86 @@ class WorkflowPolicyTests(unittest.TestCase):
                         mismatch_old,
                         git("--git-dir", str(mismatch_bare), "rev-parse", f"refs/heads/{branch}"),
                     )
+
+        with self.subTest(operation="standalone Homebrew, replay, then paired publication"):
+            with tempfile.TemporaryDirectory() as temporary:
+                parent = Path(temporary)
+                url = "git@github.com:o/homebrew-thegn.git"
+                step = next(
+                    item for item in jobs["publish-homebrew"]["steps"]
+                    if item.get("name") == "Publish Homebrew formula"
+                )
+                bare, initial = make_remote(parent, "main")
+                ledger = parent / "ledger.git"
+                git("init", "--bare", str(ledger))
+
+                changed, changed_values, changed_ledger = run_publisher(
+                    parent,
+                    step["run"],
+                    url,
+                    bare,
+                    content="formula v1.2.3\n",
+                    publication_operation="publish-release",
+                    seed_companion=False,
+                    ledger_path=ledger,
+                )
+                self.assertEqual(0, changed.returncode, changed.stderr)
+                self.assertEqual("committed", changed_values.get("outcome"))
+                self.assertEqual(initial, changed_values.get("old"))
+                self.assertEqual("committed", changed_ledger["targets"]["homebrew"]["outcome"])
+                self.assertIsNone(changed_ledger["targets"]["aur"])
+                published_tip = changed_values.get("new")
+                self.assertEqual(
+                    "formula v1.2.3",
+                    git("--git-dir", str(bare), "show", "refs/heads/main:Formula/thegn.rb"),
+                )
+                self.assertEqual(
+                    published_tip, git("--git-dir", str(bare), "rev-parse", "refs/heads/main")
+                )
+
+                manifest = {
+                    "tag_object": "c" * 40,
+                    "commit": "d" * 40,
+                    "workflow_sha": "e" * 40,
+                    "run_id": "12345",
+                }
+                manifest_path = (
+                    parent / "run-0" / "root" / "metadata" / "thegn-v1.2.3-manifest.json"
+                )
+                replay, replay_values, replay_ledger = run_publisher(
+                    parent,
+                    step["run"],
+                    url,
+                    bare,
+                    content="formula v1.2.3\n",
+                    publication_operation="publish-release",
+                    seed_companion=False,
+                    ledger_path=ledger,
+                )
+                self.assertEqual(0, replay.returncode, replay.stderr)
+                self.assertEqual("committed", replay_values.get("outcome"))
+                self.assertEqual("committed", replay_ledger["targets"]["homebrew"]["outcome"])
+                self.assertEqual(published_tip, replay_values.get("new"))
+                self.assertIsNone(replay_ledger["targets"]["aur"])
+                self.assertEqual(
+                    published_tip, git("--git-dir", str(bare), "rev-parse", "refs/heads/main")
+                )
+
+                seed_aur_intent(ledger, manifest_path, manifest)
+                paired, paired_values, paired_ledger = run_publisher(
+                    parent,
+                    step["run"],
+                    url,
+                    bare,
+                    content="formula v1.2.3\n",
+                    publication_operation="publish-external",
+                    seed_companion=False,
+                    ledger_path=ledger,
+                )
+                self.assertEqual(0, paired.returncode, paired.stderr)
+                self.assertEqual("committed", paired_values.get("outcome"))
+                self.assertIsInstance(paired_ledger["targets"]["homebrew"], dict)
+                self.assertIsInstance(paired_ledger["targets"]["aur"], dict)
 
     def test_sandbox_publication_is_serialized(self) -> None:
         workflow = read_workflow("sandbox-image.yml")

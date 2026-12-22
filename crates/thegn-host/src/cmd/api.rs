@@ -220,6 +220,14 @@ pub(crate) fn coverage(json: bool) -> Result<()> {
     Ok(())
 }
 
+/// The `callable` route shape for `api list --json`: streaming (`WS`) rows are
+/// routes but not callable through `thegn api call`.
+fn callable_route_json(cap: &str) -> Option<serde_json::Value> {
+    api_call_for(cap)
+        .filter(|(method, _)| *method != "WS")
+        .map(|(method, path)| serde_json::json!({"method": method, "path": path}))
+}
+
 pub(crate) fn list(json: bool) -> Result<()> {
     use thegn_core::capability::{CATALOG, Surface, scope_of};
     if json {
@@ -239,8 +247,7 @@ pub(crate) fn list(json: bool) -> Result<()> {
                     "since": c.since,
                     "deprecated": c.deprecated,
                     "stub": c.stub,
-                    "callable": api_call_for(c.id.as_str())
-                        .map(|(m, p)| serde_json::json!({"method": m, "path": p})),
+                    "callable": callable_route_json(c.id.as_str()),
                 })
             })
             .collect();
@@ -370,6 +377,18 @@ mod tests {
         assert_eq!(error, thegn_core::sandbox_pin::HOST_OWNED_REFUSAL);
         assert!(guard_host_owned("worktrees.sandbox_profile_set", false).is_ok());
         assert!(guard_host_owned("worktrees.sandbox_profile", true).is_ok());
+    }
+
+    #[test]
+    fn api_list_marks_streaming_routes_uncallable() {
+        assert!(callable_route_json("events.subscribe").is_none());
+        assert_eq!(
+            callable_route_json("sessions.list"),
+            Some(serde_json::json!({
+                "method": "GET",
+                "path": "/v1/sessions",
+            }))
+        );
     }
 
     #[test]

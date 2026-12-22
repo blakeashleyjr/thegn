@@ -43,6 +43,13 @@ spawn window.
 - **THEN** the retention prune still runs and removes rows past the configured
   per-rule bound
 
+#### Scenario: Non-spawn rows still obey retention
+
+- **WHEN** a rule exceeds its configured retained run count and an older row is
+  a skipped or dropped run, or a `pipeline.start` at `propose`
+- **THEN** that row is pruned; only spawn rows inside the rolling 24-hour
+  window and unfinished runs are exempt
+
 #### Scenario: A corrupt ledger is isolated
 
 - **WHEN** one matching rule has an unreadable ledger and another matching

@@ -25,7 +25,7 @@ use anyhow::{Result, bail};
 use base64::Engine as _;
 use std::fmt::Write as _;
 use std::io::{self, BufRead, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use thegn_core::config::Config;
 use thegn_core::grants::Grants;
 use thegn_core::mcp::config::{launch_argv, settings_block};
@@ -127,8 +127,10 @@ pub enum Action {
         /// Scopes granted to the live-state tools (comma-separated:
         /// read,write,git,exec,admin). When omitted, the ceiling is resolved from
         /// config — the global `[mcp.serve] scopes`, narrowed by the active
-        /// profile overlay — defaulting to `read` when nothing is configured;
-        /// when given, it intersects that ceiling (clamp-only, never widening).
+        /// profile overlay and the startup worktree's trusted
+        /// `[workspace.<slug>.mcp_serve]` overlay — defaulting to `read` only
+        /// when every level is absent; when given, it intersects that ceiling
+        /// (clamp-only, never widening).
         /// The default `read` enables only the listing/observing tools
         /// (`sessions_list`, `worktrees_list`, `worktrees_sandbox_profile`, `git_status`,
         /// `merge_list`, `pr_status`, `leases_list`, `me`,
@@ -246,37 +248,47 @@ pub fn run(cfg: &Config, action: Action, config_path: PathBuf) -> Result<()> {
     }
 }
 
-/// Resolve the effective MCP-serve scope set (clamp-only) from config plus the
-/// `--scopes` flag: the global `[mcp.serve]` ceiling, narrowed by the active
-/// profile overlay, then intersected by the flag. The workspace overlay is not
-/// resolved here — the stdio server has no repo context, and repo-local /
-/// workspace clamping lands with `add-config-trust-resolution`; the pure
-/// resolver already supports that level. Returns the set and the clamping level.
-fn resolve_serve_scopes(
-    cfg: &Config,
-    flag: Option<&[String]>,
-) -> (
-    thegn_core::control::ScopeSet,
-    thegn_core::control::ScopeClamp,
-) {
-    resolve_serve_scopes_for_profile(cfg, flag, &thegn_core::profile::name())
+/// Load the tolerant MCP startup config projection with the same canonical
+/// workspace binding identities that strict admission captures, so alias
+/// bindings classify read-only startup exactly as serving resolves them.
+pub(crate) fn load_scope_config(
+    env: &dyn thegn_core::config::EnvSource,
+    cli_overrides: &[String],
+    path: Option<PathBuf>,
+) -> Config {
+    let mut cfg = Config::load_layered(env, cli_overrides, path);
+    thegn_core::workspace_overlay::capture_repo_identities(&mut cfg.workspace);
+    cfg
 }
 
-fn resolve_serve_scopes_for_profile(
+/// The startup worktree resolved once per invocation and shared by every MCP
+/// scope and router decision.
+pub(crate) fn startup_worktree() -> PathBuf {
+    super::resolve_worktree(None)
+}
+
+/// Resolve scopes for an explicit startup worktree and profile. Intent,
+/// serving and doctor diagnostics all share this resolver.
+pub(crate) fn resolve_serve_scopes_for_profile_with_worktree(
     cfg: &Config,
     flag: Option<&[String]>,
     profile_name: &str,
+    worktree: &Path,
 ) -> (
     thegn_core::control::ScopeSet,
     thegn_core::control::ScopeClamp,
 ) {
     use thegn_core::control::{Scope, ScopeSet};
+    let workspace = if cfg.workspace.is_empty() {
+        None
+    } else {
+        workspace_serve_scope(cfg, worktree)
+    };
     let global = cfg.mcp.serve.scope_set();
     let profile = cfg
         .profiles
         .get(profile_name)
         .and_then(|p| p.mcp_serve.scope_set());
-    let workspace = None;
     let flag = flag.map(|v| ScopeSet::parse(&v.join(",")));
     thegn_core::control::resolve_serve_scopes(
         global,
@@ -287,18 +299,128 @@ fn resolve_serve_scopes_for_profile(
     )
 }
 
+/// The workspace overlay clamp for the startup worktree. Verified checkout
+/// roots cover both the actual checkout and its main worktree; identity or
+/// overlay ambiguity fails closed to the empty set when a workspace block
+/// configures a scope ceiling.
+fn workspace_serve_scope(
+    cfg: &Config,
+    worktree: &Path,
+) -> Option<thegn_core::control::ScopeSet> {
+    use thegn_core::workspace_overlay::WorkspaceOverlay;
+
+    let Some(roots) = thegn_core::repo::verified_checkout_roots(worktree) else {
+        return workspace_identity_failure_scope(cfg);
+    };
+    let mut selected: Vec<(&str, Option<thegn_core::control::ScopeSet>)> = Vec::new();
+    let mut refused_ceiling = false;
+    for root in &roots {
+        match cfg.workspace_overlay(root) {
+            WorkspaceOverlay::Selected { key, overlay } => {
+                if !selected.iter().any(|(seen, _)| *seen == key) {
+                    selected.push((key, overlay.mcp_serve.scope_set()));
+                }
+            }
+            WorkspaceOverlay::Refused(refusal) => {
+                refused_ceiling |= refusal_scope_ceiling(cfg, &refusal);
+            }
+            WorkspaceOverlay::Unconfigured => {}
+        }
+    }
+    if selected.len() > 1 {
+        return if refused_ceiling || selected.iter().any(|(_, scope)| scope.is_some()) {
+            Some(thegn_core::control::ScopeSet::empty())
+        } else {
+            None
+        };
+    }
+    if refused_ceiling {
+        return Some(thegn_core::control::ScopeSet::empty());
+    }
+    selected.into_iter().next().and_then(|(_, scope)| scope)
+}
+
+/// A checkout whose identity could not be verified must not skip a configured
+/// workspace ceiling; absent ceilings keep the ordinary default grant.
+fn workspace_identity_failure_scope(
+    cfg: &Config,
+) -> Option<thegn_core::control::ScopeSet> {
+    cfg.workspace
+        .values()
+        .any(|overlay| overlay.mcp_serve.scopes.is_some())
+        .then(|| thegn_core::control::ScopeSet::empty())
+}
+
+fn workspace_block_has_scope_ceiling(cfg: &Config, key: &str) -> bool {
+    cfg.workspace
+        .get(key)
+        .is_some_and(|overlay| overlay.mcp_serve.scopes.is_some())
+}
+
+fn refusal_scope_ceiling(
+    cfg: &Config,
+    refusal: &thegn_core::workspace_overlay::OverlayRefusal,
+) -> bool {
+    use thegn_core::workspace_overlay::{OverlayRefusal, lexical_same_path, normalize_repo_path};
+
+    match refusal {
+        OverlayRefusal::AliasCollision { key, aliases } => {
+            workspace_block_has_scope_ceiling(cfg, key)
+                || aliases
+                    .iter()
+                    .any(|alias| workspace_block_has_scope_ceiling(cfg, alias))
+        }
+        OverlayRefusal::NonCanonicalKey { key, canonical } => {
+            workspace_block_has_scope_ceiling(cfg, key)
+                || workspace_block_has_scope_ceiling(cfg, canonical)
+        }
+        OverlayRefusal::KeyWithoutSlug { key }
+        | OverlayRefusal::AmbiguousRepositories { key, .. }
+        | OverlayRefusal::LegacyKeyRequiresBinding { key } => {
+            workspace_block_has_scope_ceiling(cfg, key)
+        }
+        OverlayRefusal::LossyRepositoryPath { key, repo_path } => {
+            let path = Path::new(repo_path);
+            workspace_block_has_scope_ceiling(cfg, key)
+                || cfg.workspace.values().any(|overlay| {
+                    overlay.mcp_serve.scopes.is_some()
+                        && (overlay
+                            .repo_path_normalized
+                            .as_deref()
+                            .is_some_and(|bound| lexical_same_path(bound, path))
+                            || overlay
+                                .repo_path
+                                .as_deref()
+                                .and_then(normalize_repo_path)
+                                .is_some_and(|bound| lexical_same_path(&bound, path))
+                            || overlay
+                                .repo_identity
+                                .as_deref()
+                                .is_some_and(|identity| lexical_same_path(identity, path)))
+                })
+        }
+        // A block explicitly bound to another checkout does not apply here.
+        OverlayRefusal::BoundToOtherCheckout { .. } => false,
+        OverlayRefusal::RepoPathCollision { keys, .. } => keys
+            .iter()
+            .any(|key| workspace_block_has_scope_ceiling(cfg, key)),
+    }
+}
+
 /// Whether MCP serve's effective grant contains only read-level scopes.
 /// Startup uses this for read-only DB admission and the worktree inventory
-/// cache; both resolve scopes through `resolve_serve_scopes` and its config
-/// ceilings/default read grant.
-pub(crate) fn serve_scope_is_read_only(
+/// cache; both resolve scopes through the same config ceilings/default read
+/// grant as serving.
+pub(crate) fn serve_scope_is_read_only_for_worktree(
     cfg: &Config,
     flag: Option<&[String]>,
     profile_name: &str,
+    worktree: &Path,
 ) -> bool {
     use thegn_core::control::Scope;
 
-    let (scopes, _) = resolve_serve_scopes_for_profile(cfg, flag, profile_name);
+    let (scopes, _) =
+        resolve_serve_scopes_for_profile_with_worktree(cfg, flag, profile_name, worktree);
     ![
         Scope::Write,
         Scope::Git,
@@ -362,7 +484,13 @@ fn serve(
     // allowed capability set; one current-thread runtime reused across calls,
     // control-client fetch per call. The effective set + clamping level go to
     // stderr (stdout is the JSON-RPC channel) so an operator can see the grant.
-    let (scope_set, clamp) = resolve_serve_scopes(cfg, scopes);
+    let worktree = startup_worktree();
+    let (scope_set, clamp) = resolve_serve_scopes_for_profile_with_worktree(
+        cfg,
+        scopes,
+        &thegn_core::profile::name(),
+        &worktree,
+    );
     let csv = scope_set.to_csv();
     thegn_core::msg::info(&format!(
         "thegn mcp serve: effective scopes = [{}] (clamped by: {})",
@@ -375,7 +503,7 @@ fn serve(
         cfg.mcp.terminal_search,
     );
     let allowed = without_local_orchestration(allowed_caps, token_addressed);
-    let worktree_scope = Some(super::resolve_worktree(None).to_string_lossy().into_owned());
+    let worktree_scope = Some(worktree.to_string_lossy().into_owned());
     let fetch_worktree = worktree_scope.clone().unwrap_or_default();
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -726,7 +854,8 @@ fn issue_write_call(
 }
 
 /// The state tools' clean no-daemon answer (the JSON-RPC error message).
-const NO_DAEMON: &str = "daemon not reachable — start thegn or `thegn daemon`";
+const NO_DAEMON: &str =
+    "daemon endpoint unavailable; retry through the allowed host or start `thegn daemon`";
 
 /// Control-route params for the routed state tools (`sessions.resize`,
 /// `sessions.snapshot`, `sessions.split`, `worktrees.open`) from the
@@ -795,7 +924,7 @@ fn routed_params(
     }
     if cap == "dispatches.set_status" {
         let id = params.get("id").ok_or("missing `id`")?;
-        if !id.as_i64().is_some_and(|n| n > 0) {
+        if id.as_i64().is_none_or(|n| n <= 0) {
             return Err("`id` must be a positive integer".into());
         }
     }
@@ -1072,7 +1201,13 @@ async fn fetch_state(
         // `notify.push` arguments are exactly the validated `PushedNote`
         // caller fields (automation ancestry is never MCP-supplied).
         "merge.add" | "notify.push" => {
-            let c = client.map_err(|_| NO_DAEMON.to_string())?;
+            let c = client.map_err(|error| {
+                if cap == "notify.push" {
+                    notification_control_error_message(error)
+                } else {
+                    NO_DAEMON.to_string()
+                }
+            })?;
             let mut params = args.as_object().cloned().unwrap_or_default();
             if cap == "merge.add" && !params.contains_key("worktree") {
                 params.insert("worktree".into(), json!(serving_worktree));
@@ -1087,7 +1222,7 @@ async fn fetch_state(
                 })?;
             c.call_raw(method, &path, body)
                 .await
-                .map_err(|e| e.to_string())
+                .map_err(state_control_error_message)
         }
         "pr.status" => {
             let c = client.map_err(|_| NO_DAEMON.to_string())?;
@@ -1187,7 +1322,8 @@ async fn fetch_state(
                 params.insert("worktree".into(), json!(serving_worktree));
             }
             let (method, path, body) = thegn_svc::control::routes::build_call(cap, params)?;
-            let mut result = c.call_raw(method, &path, body)
+            let mut result = c
+                .call_raw(method, &path, body)
                 .await
                 .map_err(state_control_error_message)?;
             if cap == "workers.list"
@@ -1324,6 +1460,8 @@ async fn fetch_state(
                 issue: str_arg(args, "issue").map(str::to_string),
                 branch: str_arg(args, "branch").map(str::to_string),
                 env_name: create_env.map(str::to_string),
+                base: None,
+                template: None,
             };
             let info = c.worktree_create(&request).await.map_err(|e| e.to_string())?;
             serde_json::to_value(&info).map_err(|e| e.to_string())
@@ -1570,10 +1708,69 @@ fn state_control_error_message(error: anyhow::Error) -> String {
         || error
             .downcast_ref::<thegn_svc::control::client::ControlTransportError>()
             .is_some();
-    let code = request_code
-        .or_else(|| is_transport_unavailable.then_some(-32003))
-        .unwrap_or(-32000);
+    if is_transport_unavailable {
+        return format!("\0jsonrpc:-32003:{NO_DAEMON}");
+    }
+    let code = request_code.unwrap_or(-32000);
     format!("\0jsonrpc:{code}:{error}")
+}
+
+fn notification_control_error_message(error: anyhow::Error) -> String {
+    let request_code = error
+        .downcast_ref::<thegn_svc::control::client::ControlRequestError>()
+        .and_then(|request| match request.code() {
+            Some(thegn_svc::control::ControlErrorCode::Unavailable) => Some(-32003),
+            Some(thegn_svc::control::ControlErrorCode::BadRequest) => Some(-32602),
+            _ => None,
+        });
+    let endpoint_failure = error
+        .to_string()
+        .contains("THEGN_CONTROL_ADDR is set but the daemon's Lead listener is unreachable")
+        || error
+            .to_string()
+            .starts_with("no thegn pane daemon is running")
+        || error
+            .downcast_ref::<thegn_svc::control::client::ControlTransportError>()
+            .is_some()
+        || error
+            .downcast_ref::<thegn_svc::control::client::ControlBoundError>()
+            .is_some_and(|bound| {
+                matches!(
+                    bound,
+                    thegn_svc::control::client::ControlBoundError::ConnectTimeout
+                        | thegn_svc::control::client::ControlBoundError::RequestTimeout
+                )
+            })
+        || error.chain().any(|cause| {
+            cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
+                matches!(
+                    io.kind(),
+                    std::io::ErrorKind::NotFound
+                        | std::io::ErrorKind::ConnectionRefused
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::TimedOut
+                )
+            })
+        });
+    if endpoint_failure {
+        let message = if std::env::var_os("THEGN_SANDBOX").is_some() {
+            "The sandbox cannot reach the daemon notification endpoint; retry through the allowed host path or start `thegn daemon`"
+        } else {
+            "The daemon notification endpoint is unavailable; check daemon health and retry, or start `thegn daemon`"
+        };
+        return format!("\0jsonrpc:-32003:{message}");
+    }
+    let code = request_code.unwrap_or(-32000);
+    format!("\0jsonrpc:{code}:{error}")
+}
+
+fn state_error_message(error: anyhow::Error) -> String {
+    let error = crate::classify_read_only_state_error(error);
+    if let Some(message) = crate::sandbox_state_error_message(&error) {
+        message
+    } else {
+        error.to_string()
+    }
 }
 
 fn redact_snapshot_credentials(text: String, ansi: Vec<u8>) -> (String, Vec<u8>) {
@@ -1729,7 +1926,7 @@ fn semantic_map(cfg: &Config, args: &serde_json::Value) -> Result<serde_json::Va
         .map(|b| (b as usize).max(1))
         .unwrap_or_else(|| cfg.semantic.budget());
     let cap = cfg.semantic.file_cap();
-    let db = thegn_core::db::Db::open_read_only_current().map_err(|e| e.to_string())?;
+    let db = thegn_core::db::Db::open_read_only_current().map_err(state_error_message)?;
     let load =
         crate::repo_index::load_repo_map_read_only(&root, cap, db.as_ref(), str_arg(args, "file"))
             .map_err(|e| e.to_string())?;
@@ -1737,6 +1934,8 @@ fn semantic_map(cfg: &Config, args: &serde_json::Value) -> Result<serde_json::Va
     Ok(json!({
         "worktree": root.to_string_lossy(),
         "has_indexable_files": load.has_ts_files,
+        "available": load.unavailable.is_none(),
+        "message": load.unavailable.as_ref().map(ToString::to_string),
         "partial": load.map.partial(),
         "total": load.map.total(),
         "shown": rows.len(),
@@ -1751,7 +1950,7 @@ fn semantic_map(cfg: &Config, args: &serde_json::Value) -> Result<serde_json::Va
 fn semantic_blast_radius(args: &serde_json::Value) -> Result<serde_json::Value, String> {
     use serde_json::json;
     let root = semantic_root(args);
-    let db = thegn_core::db::Db::open_read_only_current().map_err(|e| e.to_string())?;
+    let db = thegn_core::db::Db::open_read_only_current().map_err(state_error_message)?;
     match db
         .as_ref()
         .and_then(|db| crate::blast_radius::blast_report_for_worktree(&root, db))
@@ -1855,6 +2054,8 @@ fn open_spec_from_args(args: &serde_json::Value) -> Result<thegn_svc::control::O
         automation_origin: None,
         pane_request_id: None,
         secret_env_file_path: None,
+        program: None,
+        parent_session: None,
     })
 }
 
@@ -1862,7 +2063,8 @@ fn open_spec_from_args(args: &serde_json::Value) -> Result<thegn_svc::control::O
 /// the control API's `WorktreeInfo`.
 fn db_worktrees() -> Result<Vec<serde_json::Value>, String> {
     use thegn_core::store::WorkspaceStore;
-    let Some(db) = thegn_core::db::Db::open_read_only_current().map_err(|e| e.to_string())? else {
+    let Some(db) = thegn_core::db::Db::open_read_only_current().map_err(state_error_message)?
+    else {
         return Ok(Vec::new());
     };
     let rows = db.worktrees().map_err(|e| e.to_string())?;
@@ -1889,7 +2091,7 @@ fn known_agent_worktrees_with(
 ) -> Result<std::collections::HashSet<String>, String> {
     use thegn_core::store::WorkspaceStore;
 
-    let Some(db) = open().map_err(|error| error.to_string())? else {
+    let Some(db) = open().map_err(state_error_message)? else {
         return Ok(std::collections::HashSet::new());
     };
     db.worktree_paths()
@@ -2022,9 +2224,11 @@ mod tests {
     use super::open_spec_from_args;
 
     use super::known_agent_worktrees_with;
+    use super::notification_control_error_message;
     use super::redact_snapshot_credentials;
     use super::routed_params;
     use super::sessions_for_worktree;
+    use super::state_error_message;
     use super::state_fetch_jsonrpc_error;
     use super::with_terminal_search_opt_in;
     use thegn_core::config::Config;
@@ -2258,6 +2462,59 @@ mod tests {
                 (code, message.to_string())
             );
         }
+    }
+
+    #[test]
+    fn readonly_wal_failure_is_a_safe_jsonrpc_state_error() {
+        // The sandbox-specific recovery wording is keyed on the sandbox marker.
+        let _env = crate::testenv::EnvVarGuard::set(&[("THEGN_SANDBOX", "1")]);
+        let error = anyhow::Error::new(thegn_core::db::ReadOnlyOpenError::WalWithoutIndex {
+            path: std::path::PathBuf::from("/private/state/thegn.db"),
+        });
+        let message = state_error_message(error);
+        let (code, rendered) = state_fetch_jsonrpc_error(message);
+        assert_eq!(code, -32000);
+        assert!(rendered.contains("sandbox cannot recover it"));
+        assert!(rendered.contains("allowed host or daemon path"));
+        assert!(!rendered.contains("/private/state"));
+        let response = serde_json::json!({
+            "jsonrpc": "2.0", "id": 9,
+            "error": { "code": code, "message": rendered }
+        });
+        assert_eq!(response["jsonrpc"], "2.0");
+        assert!(response["error"]["code"].is_i64());
+        assert!(response["error"]["message"].is_string());
+    }
+
+    #[test]
+    fn notification_transport_failure_uses_safe_jsonrpc_unavailable_mapping() {
+        let _env = crate::testenv::EnvVarGuard::set(&[("THEGN_SANDBOX", "1")]);
+        let message = notification_control_error_message(anyhow::Error::new(
+            thegn_svc::control::client::ControlTransportError,
+        ));
+        let (code, rendered) = state_fetch_jsonrpc_error(message);
+        assert_eq!(code, -32003);
+        assert!(rendered.contains("sandbox cannot reach the daemon notification endpoint"));
+        assert!(rendered.contains("allowed host"));
+        assert!(rendered.contains("thegn daemon"));
+
+        let disappeared =
+            anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::ConnectionRefused))
+                .context("connect failed for /private/control/endpoint.sock");
+        let message = notification_control_error_message(disappeared);
+        let (code, rendered) = state_fetch_jsonrpc_error(message);
+        assert_eq!(code, -32003);
+        assert!(rendered.contains("sandbox cannot reach"));
+        assert!(!rendered.contains("/private/control"));
+
+        let authorization = thegn_svc::control::client::ControlRequestError::with_code(
+            403,
+            "write scope required",
+            Some(thegn_svc::control::ControlErrorCode::NoScope),
+        );
+        let message = notification_control_error_message(anyhow::Error::new(authorization));
+        assert!(message.contains("write scope required"));
+        assert!(!message.contains("daemon endpoint unavailable"));
     }
 
     /// The Lead's write-scoped MCP tools (THE-2172).
@@ -2925,6 +3182,217 @@ mod tests {
             sorted(allowed_state_caps(ScopeSet::parse("write,git,exec"), true)),
             sorted(thegn_core::mcp::state::MCP_STATE_CAPS.to_vec()),
         );
+    }
+
+    fn workspace_scope_block(
+        repo: &std::path::Path,
+        scopes: &[&str],
+    ) -> thegn_core::config::WorkspaceConfig {
+        thegn_core::config::WorkspaceConfig {
+            repo_path: Some(repo.to_string_lossy().into_owned()),
+            mcp_serve: thegn_core::config::McpServeConfig {
+                scopes: Some(scopes.iter().map(|scope| (*scope).to_string()).collect()),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    fn assert_tool_surface(scopes: ScopeSet, expect_read: bool) {
+        use thegn_core::control::Scope;
+        use thegn_core::mcp::docs::DocsRouter;
+        use thegn_core::mcp::state::StateRouter;
+
+        let allowed = super::allowed_state_caps(scopes, false);
+        let (registry, _) = thegn_core::help::HelpRegistry::build(&[], &[]);
+        let router = DocsRouter::new(
+            &registry,
+            serde_json::json!({}),
+            serde_json::json!({}),
+            Vec::new(),
+            &crate::fff_backend::fuzzy_rank,
+            |_| String::new(),
+        )
+        .with_state(StateRouter::new_with_error_codes(
+            allowed,
+            |_, _| Ok::<serde_json::Value, (i32, String)>(serde_json::json!({})),
+        ));
+        let list = router.handle(&serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/list"
+        }));
+        let names: Vec<&str> = list["result"]["tools"]
+            .as_array()
+            .expect("tools array")
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .collect();
+        assert!(!names.contains(&"sessions_open"), "write tool listed: {names:?}");
+        assert_eq!(names.contains(&"sessions_list"), expect_read, "{names:?}");
+        let call = router.handle(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "sessions_open", "arguments": {} }
+        }));
+        assert_eq!(call["error"]["code"], -32001, "{call}");
+        let message = call["error"]["message"].as_str().unwrap_or_default();
+        assert!(message.contains("requires scope `write`"), "{call}");
+        assert!(scopes.contains(Scope::Read) == expect_read);
+    }
+
+    #[test]
+    fn mcp_serve_scope_resolution_uses_verified_workspace_checkout() {
+        use thegn_core::control::{Scope, ScopeClamp};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let main = dir.path().join("app");
+        std::fs::create_dir_all(&main).expect("main checkout dir");
+        assert!(thegn_core::util::git_ok(&main, &["init", "-q"]));
+        assert!(thegn_core::util::git_ok(
+            &main,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "init",
+            ]
+        ));
+        let main = std::fs::canonicalize(&main).expect("canonical main checkout");
+        let linked = dir.path().join("app-wt");
+        assert!(thegn_core::util::git_ok(
+            &main,
+            &["worktree", "add", "-q", "-b", "linked", linked.to_str().unwrap()]
+        ));
+        let linked = std::fs::canonicalize(&linked).expect("canonical linked worktree");
+
+        let separate = dir.path().join("separate");
+        let admin = dir.path().join("separate-admin");
+        std::fs::create_dir_all(&separate).expect("separate checkout dir");
+        assert!(thegn_core::util::git_ok(
+            &separate,
+            &["init", "-q", "--separate-git-dir", admin.to_str().unwrap()]
+        ));
+        let separate = std::fs::canonicalize(&separate).expect("canonical separate checkout");
+
+        let refused = dir.path().join("refused");
+        std::fs::create_dir_all(&refused).expect("refused checkout dir");
+        let refused = std::fs::canonicalize(&refused).expect("canonical refused checkout");
+
+        let mut cfg = Config::default();
+        cfg.mcp.serve.scopes = Some(vec!["read".into(), "write".into()]);
+        cfg.workspace.insert("app".into(), workspace_scope_block(&main, &["read"]));
+        cfg.workspace.insert(
+            "separate".into(),
+            workspace_scope_block(&separate, &["read"]),
+        );
+        cfg.workspace
+            .insert("refused-one".into(), workspace_scope_block(&refused, &["read"]));
+        cfg.workspace
+            .insert("refused-two".into(), workspace_scope_block(&refused, &["read"]));
+
+        for (label, worktree) in [
+            ("main checkout", &main),
+            ("linked worktree", &linked),
+            ("separate git dir", &separate),
+        ] {
+            let (scopes, clamp) = super::resolve_serve_scopes_for_profile_with_worktree(
+                &cfg,
+                None,
+                "default",
+                worktree,
+            );
+            assert_eq!(clamp, ScopeClamp::Workspace, "{label}");
+            assert!(scopes.contains(Scope::Read), "{label}");
+            assert!(!scopes.contains(Scope::Write), "{label}");
+            assert_tool_surface(scopes, true);
+        }
+
+        let (scopes, clamp) =
+            super::resolve_serve_scopes_for_profile_with_worktree(&cfg, None, "default", &refused);
+        assert_eq!(clamp, ScopeClamp::Workspace);
+        assert_eq!(scopes, ScopeSet::empty());
+        assert_tool_surface(scopes, false);
+    }
+
+    #[test]
+    fn mcp_workspace_scope_refuses_hostile_git_metadata() {
+        use thegn_core::control::ScopeClamp;
+
+        if !crate::platform::test_fifo_supported() {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut cfg = Config::default();
+        cfg.mcp.serve.scopes = Some(vec!["read".into(), "write".into()]);
+
+        let fifo_git = dir.path().join("fifo-git");
+        std::fs::create_dir_all(&fifo_git).expect("fifo repo dir");
+        crate::platform::test_fifo(&fifo_git.join(".git")).expect("hostile .git fifo");
+        let fifo_git = std::fs::canonicalize(&fifo_git).expect("canonical fifo repo");
+        cfg.workspace
+            .insert("fifo-git".into(), workspace_scope_block(&fifo_git, &["read"]));
+
+        let pointer = dir.path().join("pointer");
+        let admin = dir.path().join("pointer-admin");
+        std::fs::create_dir_all(&pointer).expect("pointer checkout dir");
+        std::fs::create_dir_all(admin.join("objects")).expect("admin objects dir");
+        std::fs::create_dir_all(admin.join("refs")).expect("admin refs dir");
+        std::fs::write(admin.join("HEAD"), "ref: refs/heads/main\n").expect("admin HEAD");
+        std::fs::write(
+            pointer.join(".git"),
+            format!("gitdir: {}\n", admin.display()),
+        )
+        .expect("gitdir pointer");
+        crate::platform::test_fifo(&admin.join("commondir")).expect("hostile commondir fifo");
+        let pointer = std::fs::canonicalize(&pointer).expect("canonical pointer checkout");
+        cfg.workspace
+            .insert("pointer".into(), workspace_scope_block(&pointer, &["read"]));
+
+        for (label, worktree) in [("dot-git fifo", &fifo_git), ("commondir fifo", &pointer)] {
+            let (scopes, clamp) = super::resolve_serve_scopes_for_profile_with_worktree(
+                &cfg,
+                None,
+                "default",
+                worktree,
+            );
+            assert_eq!(clamp, ScopeClamp::Workspace, "{label}");
+            assert_eq!(scopes, ScopeSet::empty(), "{label}");
+        }
+    }
+
+    #[test]
+    fn mcp_workspace_refused_without_scope_ceiling_keeps_default_grant() {
+        use thegn_core::control::{Scope, ScopeClamp};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path().join("app");
+        std::fs::create_dir_all(&repo).expect("repo dir");
+        let repo = std::fs::canonicalize(&repo).expect("canonical repo");
+        let mut cfg = Config::default();
+        cfg.workspace.insert(
+            "app".into(),
+            thegn_core::config::WorkspaceConfig {
+                repo_path: None,
+                ..Default::default()
+            },
+        );
+        let (scopes, clamp) =
+            super::resolve_serve_scopes_for_profile_with_worktree(&cfg, None, "default", &repo);
+        assert_eq!(clamp, ScopeClamp::Default);
+        assert!(scopes.contains(Scope::Read));
+        assert!(!scopes.contains(Scope::Write));
+
+        cfg.workspace.get_mut("app").expect("app block").mcp_serve.scopes =
+            Some(vec!["read".into()]);
+        let (scopes, clamp) =
+            super::resolve_serve_scopes_for_profile_with_worktree(&cfg, None, "default", &repo);
+        assert_eq!(clamp, ScopeClamp::Workspace);
+        assert!(scopes.is_empty());
     }
 
     #[test]

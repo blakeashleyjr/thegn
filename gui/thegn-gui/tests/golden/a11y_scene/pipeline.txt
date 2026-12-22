@@ -1,0 +1,11 @@
+window "thegn"
+  dialog "Pipeline board" [modal]
+    button "Close" (actionable)
+    text "Live: Pipeline data is current"
+    listbox "Pipeline runs"
+      listboxoption "GUI-42, running, merry-stream · codex · 4m 02s" [focused, selected] (actionable)
+      listboxoption "GUI-47, waiting for you, bright-field · codex · 1h 02m" (actionable)
+      listboxoption "GUI-31, failed, old-branch · codex" (actionable)
+      listboxoption "GUI-39, queued, quiet-river · reviewer · 1m 30s" (actionable)
+      listboxoption "GUI-40, PR open, calm-lake · reviewer · 20m 00s" (actionable)
+      listboxoption "GUI-35, done, swift-bay · lander" (actionable)

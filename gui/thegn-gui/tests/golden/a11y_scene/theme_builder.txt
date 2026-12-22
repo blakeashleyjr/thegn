@@ -1,0 +1,30 @@
+window "thegn"
+  dialog "Theme builder" [modal]
+    button "Close" (actionable)
+    button "Save" [disabled] -- "Give the theme a name"
+    button "Reset" (actionable)
+    button "‹" (actionable)
+    text "Base theme: storm"
+    button "›" (actionable)
+    textfield "Theme name" (actionable) = ""
+    text "Muted text on the surfaces is 3.6:1, which is below AA (4.5)"
+    listbox "Theme colour roles"
+      listboxoption "Background, #14161f, 14.2:1 AA ✓" (actionable)
+      listboxoption "Bars, #1a1d29, 13.2:1 AA ✓" (actionable)
+      listboxoption "Panels, #212432, 12.1:1 AA ✓" (actionable)
+      listboxoption "Selection, #262a3c, 11.2:1 AA ✓" (actionable)
+      listboxoption "Raised, #292e40, 10.6:1 AA ✓" (actionable)
+      listboxoption "Borders, #aab1c4, 6.6:1 AA ✓" (actionable)
+      listboxoption "Focus ring, #9bd1ff, 8.8:1 AA ✓" (actionable)
+      listboxoption "Accent, #76eede, 10.2:1 AA ✓" (actionable)
+      listboxoption "Text, #e0e4f0, 11.2:1 AA ✓" (actionable)
+      listboxoption "Secondary text, #9aa0b4, 5.5:1 AA ✓" (actionable)
+      listboxoption "Muted text, #797f92, 3.6:1 AA 4.5 ✗" [selected] (actionable)
+      listboxoption "Disabled text, #696e7d, 2.8:1 AA 3.0 ✗" (actionable)
+      listboxoption "Red, #ef6f6f, 4.9:1 AA ✓" (actionable)
+      listboxoption "Green, #7fdca0, 8.6:1 AA ✓" (actionable)
+      listboxoption "Amber, #e6c264, 8.3:1 AA ✓" (actionable)
+    textfield "Hex value" [focused] (actionable) -- "Muted text on the surfaces is 3.6:1, which is below AA (4.5)" = "#797f92"
+    button "−" (actionable)
+    button "+" (actionable)
+    text "The theme is edited and not saved; Escape puts the old one back"

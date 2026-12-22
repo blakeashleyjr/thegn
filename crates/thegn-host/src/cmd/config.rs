@@ -203,10 +203,43 @@ pub(crate) fn print_schema() {
 }
 
 fn explain(cfg: &Config, key: &str, repo: Option<String>, json: bool, path: PathBuf) -> Result<()> {
+    let text = explain_text(cfg, key, repo.as_deref(), json, path)?;
+    outln!("{}", text);
+    Ok(())
+}
+
+/// Resolve and render one setting for a UI surface. The resolver and redaction
+/// path are shared with `config explain`, so popup output cannot expose values
+/// that the CLI masks.
+pub(crate) fn explain_for_ui(cfg: &Config, key: &str, repo: &Path, path: PathBuf) -> String {
+    let repo = repo.to_string_lossy();
+    match explain_text(cfg, key, Some(repo.as_ref()), false, path) {
+        Ok(text) => {
+            let mut text = text;
+            if let Some(note) = reload_note(key) {
+                text.push_str("\nreload: ");
+                text.push_str(note);
+            }
+            text
+        }
+        Err(error) => format!("Unavailable or invalid key `{key}`: {error:#}"),
+    }
+}
+
+fn explain_text(
+    cfg: &Config,
+    key: &str,
+    repo: Option<&str>,
+    json: bool,
+    path: PathBuf,
+) -> Result<String> {
     use thegn_core::config::ProcessEnv;
     use thegn_core::config_resolve;
     let mut origin = config_resolve::explain(&ProcessEnv, &[], Some(path), key)
         .map_err(|error| anyhow::anyhow!("config explain: {error}"))?;
+    if cfg.value_at(&origin.key).is_none() {
+        anyhow::bail!("unknown config key: {key}");
+    }
     // Every value this verb prints (effective, each trace layer, the workspace
     // layer) is redacted by the same policy as `config get`.
     redact_origin(&mut origin);
@@ -216,7 +249,6 @@ fn explain(cfg: &Config, key: &str, repo: Option<String>, json: bool, path: Path
     // lied. Default the repo to the cwd's, so running `config explain` inside a
     // repo tells the truth without needing to remember `--repo`.
     let repo_root = repo
-        .clone()
         .map(std::path::PathBuf::from)
         .or_else(|| std::env::current_dir().ok())
         .and_then(|p| thegn_core::repo::main_worktree(&p));
@@ -246,44 +278,46 @@ fn explain(cfg: &Config, key: &str, repo: Option<String>, json: bool, path: Path
             obj["clamped"] = serde_json::json!(events);
             obj["pending"] = serde_json::json!(pending);
         }
-        outln!("{}", serde_json::to_string_pretty(&obj)?);
-        return Ok(());
+        return Ok(serde_json::to_string_pretty(&obj)?);
     }
+    let mut output = String::new();
     match &ws {
         Some((slug, v)) => {
-            outln!("{} = {v}", origin.key);
-            outln!("  set by: project `[project.{slug}]`");
+            output.push_str(&format!("{} = {v}\n", origin.key));
+            output.push_str(&format!("  set by: project `[project.{slug}]`\n"));
         }
         None => {
-            outln!("{} = {}", origin.key, origin.value);
-            outln!("  set by: {}", origin.origin.as_str());
+            output.push_str(&format!("{} = {}\n", origin.key, origin.value));
+            output.push_str(&format!("  set by: {}\n", origin.origin.as_str()));
         }
     }
     for (layer, val) in &origin.trace {
-        outln!("    {}: {val}", layer.as_str());
+        output.push_str(&format!("    {}: {val}\n", layer.as_str()));
     }
     if let Some(refusal) = &refused {
-        outln!("  REFUSED {refusal}");
+        output.push_str(&format!("  REFUSED {refusal}\n"));
     }
     if let (Some((slug, v)), Some(root)) = (&ws, &repo_root) {
-        outln!(
-            "    project `[project.{slug}]`: {v}   (for {})",
+        output.push_str(&format!(
+            "    project `[project.{slug}]`: {v}   (for {})\n",
             root.display()
-        );
+        ));
     }
     if let Some(repo) = &repo {
         let (events, pending) = repo_clamp(cfg, repo, key);
         if !events.is_empty() || !pending.is_empty() {
-            outln!("  repo `.thegn.*` clamp ({repo}):");
+            output.push_str(&format!("  repo `.thegn.*` clamp ({repo}):\n"));
             for line in events {
-                outln!("    {line}");
+                output.push_str(&format!("    {line}\n"));
             }
             for p in pending {
-                outln!("    pending: {p}");
+                output.push_str(&format!("    pending: {p}\n"));
             }
+        } else if key.starts_with("sandbox.") {
+            output.push_str("  repo `.thegn.*` clamp: no matching denial or pending request\n");
         }
     }
-    Ok(())
+    Ok(output.trim_end().to_string())
 }
 
 /// The `[workspace.<slug>]` layer's value for `key` in this repo, when it
@@ -1179,6 +1213,46 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
     }
 
+    #[test]
+    fn ui_config_explain_includes_repository_override() {
+        use thegn_core::config::{MergeQueueOverlay, WorkspaceConfig};
+        let dir = tempfile::tempdir().expect("temp dir");
+        let repo = dir.path().join("Widgets");
+        std::fs::create_dir_all(&repo).expect("repo dir");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "creates a real Git repository for the repository-override explanation"
+        )]
+        let init = util::git_cmd(&repo).arg("init").output().expect("git init");
+        assert!(init.status.success(), "git init failed: {init:?}");
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "").expect("empty config");
+
+        let slug = thegn_core::config::workspace_slug(&repo);
+        let mut cfg = Config::default();
+        cfg.workspace.insert(
+            slug.clone(),
+            WorkspaceConfig {
+                // A trusted overlay must bind its checkout by absolute path.
+                repo_path: Some(repo.to_string_lossy().into_owned()),
+                merge_queue: MergeQueueOverlay {
+                    gate_command: Some("pnpm test".into()),
+                    ..MergeQueueOverlay::default()
+                },
+                ..WorkspaceConfig::default()
+            },
+        );
+        let shown = explain_for_ui(&cfg, "merge_queue.gate_command", &repo, path);
+        assert!(
+            shown.contains("merge_queue.gate_command = \"pnpm test\""),
+            "{shown}"
+        );
+        assert!(
+            shown.contains(&format!("project `[project.{slug}]`")),
+            "{shown}"
+        );
+    }
+
     // ---- secret-leak regression tests (synthetic canaries only) -----------
 
     const CANARIES: &[&str] = &[
@@ -1386,6 +1460,42 @@ binary_cache_key = "cache.example.test-1:PUBLICKEY"
             let shown = format!("{} {:?}", origin.value, origin.trace);
             assert_clean(&format!("explain {key}"), &shown);
         }
+    }
+
+    #[test]
+    fn ui_config_explain_shows_defaults_and_invalid_keys() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "").expect("empty config");
+        let cfg = Config::default();
+
+        let default = explain_for_ui(&cfg, "theme.accent", dir.path(), path.clone());
+        assert!(default.contains("theme.accent ="), "{default}");
+        assert!(default.contains("set by:"), "{default}");
+        assert!(default.contains("reload:"), "{default}");
+
+        let invalid = explain_for_ui(&cfg, "no_such_section.key", dir.path(), path);
+        assert!(invalid.contains("Unavailable or invalid key"), "{invalid}");
+    }
+
+    #[test]
+    fn ui_config_explain_redacts_the_effective_value_and_layers() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "[issues.linear]\napi_key = \"UI-EXPLAIN-CANARY-9f3\"\n",
+        )
+        .expect("write config");
+        let shown = explain_for_ui(
+            &Config::default(),
+            "issues.linear.api_key",
+            dir.path(),
+            path,
+        );
+        assert!(!shown.contains("UI-EXPLAIN-CANARY-9f3"), "{shown}");
+        assert!(shown.contains(thegn_core::redact::PLACEHOLDER), "{shown}");
+        assert!(shown.contains("global"), "{shown}");
     }
 
     #[test]
