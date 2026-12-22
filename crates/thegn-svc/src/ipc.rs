@@ -2046,6 +2046,15 @@ impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, IpcL
 /// Create and owner-restrict a Unix socket's parent directory. Unix endpoint
 /// parents are hardened for both local-admin and token-only listeners.
 pub fn prepare_control_directory(path: &Path, _require_hardening: bool) -> io::Result<()> {
+    prepare_control_directory_with(path, &mut || {})
+}
+
+/// `after_symlink_check` runs between the symlink refusal and the hardening
+/// (a test seam for a parent swapped in that window).
+fn prepare_control_directory_with(
+    path: &Path,
+    after_symlink_check: &mut dyn FnMut(),
+) -> io::Result<()> {
     // Windows control endpoints are named pipes, so their security comes from
     // the pipe DACL and there is no filesystem parent to harden.
     if cfg!(windows) {
@@ -2068,9 +2077,15 @@ pub fn prepare_control_directory(path: &Path, _require_hardening: bool) -> io::R
             ),
         ));
     }
-    let result = thegn_core::fsperm::restrict_dir_to_owner(path);
+    after_symlink_check();
+    // The check above only names the refusal. On Unix the directory is opened
+    // without following a symlink and owner-checked and tightened through that
+    // descriptor, so a parent swapped for a symlink after the check can never
+    // redirect the chmod to another directory.
     #[cfg(unix)]
-    let result = result.and_then(|()| verify_unix_owner_mode(path, 0o700, true));
+    let result = harden_unix_control_directory(path);
+    #[cfg(not(unix))]
+    let result = thegn_core::fsperm::restrict_dir_to_owner(path);
     result.map_err(|error| {
         io_error_with_path_context(
             error,
@@ -2078,6 +2093,167 @@ pub fn prepare_control_directory(path: &Path, _require_hardening: bool) -> io::R
             path,
         )
     })
+}
+
+/// Tighten the control directory at `path` to owner-only `0700`, refusing a
+/// symlink, a non-directory and a directory owned by another user. A readable
+/// directory is opened read-only without following a symlink; an owned
+/// directory that lacks owner read permission (such as `0300`) is opened
+/// through a permission-independent directory handle where the platform has
+/// one. The ownership check, the chmod and the final mode check all use that
+/// one descriptor, so they target the same inode.
+#[cfg(unix)]
+fn harden_unix_control_directory(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let (dir, permission_independent) = open_control_directory_for_hardening(path)?;
+    let metadata = dir.metadata()?;
+    let expected_uid = effective_uid().expect("unix has an effective uid");
+    if !metadata.is_dir() || metadata.uid() != expected_uid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{} must be a directory owned by uid {expected_uid} (found uid {})",
+                path.display(),
+                metadata.uid()
+            ),
+        ));
+    }
+    // Skip a redundant chmod, as the path-based owner restriction does.
+    if metadata.mode() & 0o7777 == 0o700 {
+        return Ok(());
+    }
+    set_control_directory_mode(&dir, permission_independent)?;
+    let mode = dir.metadata()?.mode() & 0o777;
+    if mode != 0o700 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{} must be an owner-owned directory with mode 0700 (found mode {mode:04o})",
+                path.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Open the control directory without following a symlink. A successful
+/// read-only open is preferred because ordinary `fchmod` works on it; an
+/// owner-unreadable directory falls back to Linux `O_PATH` or macOS `O_SEARCH`
+/// when the platform has a permission-independent directory handle.
+#[cfg(unix)]
+fn open_control_directory_for_hardening(path: &Path) -> io::Result<(std::fs::File, bool)> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let open = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path);
+    match open {
+        Ok(dir) => Ok((dir, false)),
+        Err(error) if error.raw_os_error() == Some(libc::EACCES) => {
+            #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+            {
+                open_control_directory_without_read(path).map(|dir| (dir, true))
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+            {
+                Err(error)
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+fn open_control_directory_without_read(path: &Path) -> io::Result<std::fs::File> {
+    use std::ffi::CString;
+    use std::os::fd::FromRawFd as _;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let flags = libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    #[cfg(target_os = "macos")]
+    let flags = libc::O_SEARCH | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+
+    let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "control socket directory path contains a NUL byte",
+        )
+    })?;
+    // SAFETY: `c_path` is a NUL-terminated path and `open` returns a new owned
+    // descriptor or -1.
+    let fd = unsafe { libc::open(c_path.as_ptr(), flags) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is a fresh non-negative descriptor returned by `open`.
+    Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+}
+
+/// Change the held directory's mode. The permission-independent handles reject
+/// `fchmod`, so they stay anchored to the pinned inode through relative `*at`
+/// calls or the Linux procfs magic link. Nothing resolves the original path.
+#[cfg(unix)]
+fn set_control_directory_mode(
+    dir: &std::fs::File,
+    permission_independent: bool,
+) -> io::Result<()> {
+    use std::os::fd::AsRawFd as _;
+
+    if !permission_independent {
+        // SAFETY: `dir` is an open directory descriptor; fchmod does not follow
+        // a path and the ownership check came from fstat on this same fd.
+        if unsafe { libc::fchmod(dir.as_raw_fd(), 0o700) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        return Ok(());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        // `fchmodat` with "." stays anchored to the pinned O_PATH descriptor
+        // and works without procfs when the owner can search the directory. A
+        // directory that also lacks search permission is repaired through the
+        // procfs magic link, which still names this pinned inode.
+        let dot = c".";
+        // SAFETY: `dir` is a pinned directory descriptor and "." names it.
+        if unsafe { libc::fchmodat(dir.as_raw_fd(), dot.as_ptr(), 0o700, 0) } == 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::EACCES) {
+            return Err(error);
+        }
+        let proc_path = std::ffi::CString::new(format!("/proc/self/fd/{}", dir.as_raw_fd()))
+            .map_err(io::Error::other)?;
+        // SAFETY: `proc_path` names the live validated descriptor through the
+        // procfs magic link, which resolves to the same pinned inode.
+        if unsafe { libc::chmod(proc_path.as_ptr(), 0o700) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // O_SEARCH descriptors reject fchmod; "." resolved against the held
+        // handle names the same pinned directory. An owner without search
+        // permission cannot be repaired this way and fails closed.
+        let dot = c".";
+        // SAFETY: `dir` is a pinned directory descriptor and "." names it.
+        if unsafe { libc::fchmodat(dir.as_raw_fd(), dot.as_ptr(), 0o700, 0) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+    {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "directory lacks owner read permission and cannot be repaired through a held handle",
+        ))
+    }
 }
 
 /// Create `path` and every missing ancestor with an explicit `0700` mode.
@@ -2386,6 +2562,99 @@ mod tests {
         assert_eq!(
             std::fs::metadata(&repairable).unwrap().permissions().mode() & 0o777,
             0o700
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn control_directory_hardening_never_chmods_through_a_swapped_symlink() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let root = private_tempdir();
+        let victim = root.path().join("victim");
+        std::fs::create_dir(&victim).unwrap();
+        std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let parent = root.path().join("control");
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // The parent passes the symlink check as a real directory, then is
+        // swapped for a symlink to another directory before the hardening.
+        let error = prepare_control_directory_with(&parent, &mut || {
+            std::fs::remove_dir(&parent).unwrap();
+            symlink(&victim, &parent).unwrap();
+        })
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("move [daemon] socket into a private directory"),
+            "{error}"
+        );
+        assert_eq!(
+            mode(&victim),
+            0o755,
+            "the chmod must not follow the swapped-in symlink"
+        );
+
+        // An ordinary owner-owned parent is still tightened to 0700.
+        let broad = root.path().join("broad");
+        std::fs::create_dir(&broad).unwrap();
+        std::fs::set_permissions(&broad, std::fs::Permissions::from_mode(0o755)).unwrap();
+        prepare_control_directory(&broad, false).unwrap();
+        assert_eq!(mode(&broad), 0o700);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    #[test]
+    fn control_directory_hardening_repairs_an_owned_unreadable_directory() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if effective_uid() == Some(0) {
+            // Root bypasses the read permission whose denial this covers.
+            return;
+        }
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let root = private_tempdir();
+        let parent = root.path().join("unreadable");
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o300)).unwrap();
+        assert!(
+            std::fs::OpenOptions::new().read(true).open(&parent).is_err(),
+            "fixture must not be readable by the unprivileged test user"
+        );
+
+        prepare_control_directory(&parent, false).unwrap();
+        assert_eq!(mode(&parent), 0o700);
+    }
+
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+    #[test]
+    fn control_directory_hardening_refuses_an_unsearchable_directory() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if effective_uid() == Some(0) {
+            // Root bypasses the search permission whose denial this covers.
+            return;
+        }
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let root = private_tempdir();
+        let parent = root.path().join("unsearchable");
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o200)).unwrap();
+
+        let error = prepare_control_directory(&parent, false).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("harden control socket directory"),
+            "{error}"
+        );
+        assert_eq!(
+            mode(&parent),
+            0o200,
+            "a directory that cannot be hardened through a held handle stays unchanged"
         );
     }
 
