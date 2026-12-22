@@ -311,9 +311,7 @@ fn gh_bounded(
                     && run.stdout.eof
                     && run.stderr.eof =>
             {
-                Ok(String::from_utf8_lossy(&run.stdout.bytes)
-                    .trim()
-                    .to_string())
+                Ok(trimmed_stdout(run.stdout.bytes))
             }
             thegn_proc::Leader::Reaped(status) if status.success() => Err(GhError::Other(
                 "gh exited but a child process kept running or held its output open".into(),
@@ -334,6 +332,60 @@ fn gh_bounded(
             "gh {} could not be supervised: {error}",
             args.first().copied().unwrap_or("command")
         ))),
+    }
+}
+
+/// `gh` stdout as trimmed text, reusing the captured buffer. A read may
+/// return up to `GH_DIFF_OUTPUT_CAP` bytes (a large `gh pr diff`), so the
+/// valid-UTF-8 case trims in place instead of copying the whole capture again.
+fn trimmed_stdout(bytes: Vec<u8>) -> String {
+    match String::from_utf8(bytes) {
+        Ok(mut text) => {
+            let end = text.trim_end().len();
+            text.truncate(end);
+            let start = text.len() - text.trim_start().len();
+            text.drain(..start);
+            text
+        }
+        Err(error) => String::from_utf8_lossy(error.as_bytes()).trim().to_string(),
+    }
+}
+
+#[cfg(test)]
+mod trimmed_stdout_tests {
+    use super::trimmed_stdout;
+
+    #[test]
+    fn trimmed_stdout_matches_lossy_trim_for_every_shape() {
+        let cases: [&[u8]; 7] = [
+            b"",
+            b"  \n\t ",
+            b"plain",
+            b"\n  diff --git a/x b/x\n+line\n\n",
+            "\u{a0}caf\u{e9}\u{2003}\n".as_bytes(),
+            b"\xffbad utf8\n",
+            b"  ok \xc3\n",
+        ];
+        for bytes in cases {
+            assert_eq!(
+                trimmed_stdout(bytes.to_vec()),
+                String::from_utf8_lossy(bytes).trim(),
+                "{bytes:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn trimmed_stdout_reuses_the_capture_buffer_for_valid_utf8() {
+        // A 64 MiB diff capture must not be copied a second time: the
+        // returned text owns the very allocation gh's stdout was read into.
+        let mut bytes = Vec::with_capacity(4096);
+        bytes.extend_from_slice(b"\n  diff --git a/x b/x\n+line\n\n");
+        let buffer = bytes.as_ptr();
+        let text = trimmed_stdout(bytes);
+        assert_eq!(text, "diff --git a/x b/x\n+line");
+        assert_eq!(text.as_ptr(), buffer);
+        assert_eq!(text.capacity(), 4096);
     }
 }
 
