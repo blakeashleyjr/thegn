@@ -209,10 +209,19 @@ dispatch MUST NOT follow HTTP redirects, and a provider `base_url` with embedded
 credentials, a query string, or a fragment MUST be refused before any request
 is sent.
 
+Provider names MUST NOT contain `#`, because `#` delimits keyed-lane
+identities and cost attribution reduces an identity at the first `#`; config
+validation SHALL reject such a name with a diagnostic naming the provider.
+
 Recognized reserved provider kinds SHALL remain available through config
 admission so the proxy can omit their lanes while routing implemented providers.
 Unknown provider kinds SHALL still fail admission, and strict config validation
 SHALL retain the named reserved-kind diagnostic.
+
+#### Scenario: A provider name containing `#` is rejected
+
+- **WHEN** an enabled config declares a provider named `gw#1`
+- **THEN** validation fails with an error naming that provider
 
 #### Scenario: A reserved kind is diagnosed, not crashed on
 
@@ -313,11 +322,11 @@ The durable accounting store SHALL separate metadata-only requests, provider
 attempts, immutable cost receipts, attempt-level budget holds, append-only
 receipt adjustments, scope memberships and rebuilt scope balances. A request
 idempotency key SHALL be unique within its principal and operation namespace;
-replay with the same
-canonical body digest SHALL return the existing request, while reuse with a
-different digest SHALL conflict. Each dispatched provider attempt SHALL have
-one canonical receipt, including unsuccessful attempts, and replaying its
-settlement SHALL not create a second receipt. Scope memberships SHALL refer to
+replay with the same canonical body digest and stored tenant SHALL return the
+existing request, while reuse with a different digest or tenant SHALL conflict.
+Each dispatched provider attempt SHALL have one canonical receipt, including
+unsuccessful attempts, and replaying its settlement SHALL not create a second
+receipt. Scope memberships SHALL refer to
 that receipt rather than copy a caller-supplied charge. Projection balances
 SHALL derive actual and local-billed values from receipts and immutable
 adjustments, keeping unknown actual and local-billed counts separate. Tenant
@@ -339,6 +348,13 @@ compute correlation SHALL remain separate from this model proxy ledger.
 
 - **WHEN** an existing request key is submitted with a different body digest
 - **THEN** the submission conflicts and does not replace the original request
+
+#### Scenario: Idempotency key collides across tenants with the same body
+
+- **WHEN** an existing request's namespace and key are resubmitted under a
+  different tenant with the same canonical body digest
+- **THEN** the submission conflicts and does not replay the other tenant's
+  request
 
 #### Scenario: Multiple scopes project one canonical charge
 
@@ -371,8 +387,10 @@ compute correlation SHALL remain separate from this model proxy ledger.
 Provider `api_key` and `api_keys` values MUST be SecretRefs with non-empty
 operands (`env:VAR` or `file:PATH`). A raw literal key or empty-operand SecretRef
 MUST fail `thegn config validate` and MUST prevent proxy start with a diagnostic
-naming the offending provider. An Azure OpenAI provider MUST have at least one
-configured key reference with a non-empty operand. Resolved key material SHALL exist
+naming the offending provider. A `keyring:` reference MUST fail the same way:
+the proxy process resolves only `env:` and `file:` references, so it would
+otherwise run the provider with no key. An Azure OpenAI provider MUST have at
+least one configured `env:` or `file:` key reference with a non-empty operand. Resolved key material SHALL exist
 only in the proxy process's memory: it MUST NOT be written to the state DB,
 logs, status output, or debug formatting, and the host MUST pass providers to
 the daemon by reference, resolving SecretRefs inside the proxy process.
@@ -396,6 +414,12 @@ or silently replace it.
 - **THEN** validation fails, the proxy does not start, and the diagnostic names
   the provider; an Azure OpenAI provider with only empty-operand key references
   also fails its required-key check
+
+#### Scenario: A keyring reference is refused
+
+- **WHEN** a provider sets `api_key = "keyring:work-key"`
+- **THEN** validation fails, the proxy does not start, and the diagnostic names
+  the provider and the accepted `env:VAR` / `file:PATH` forms
 
 #### Scenario: Status output never leaks a key
 
@@ -452,6 +476,10 @@ block is open. It MUST kill and account a committed stream that goes silent past
 the idle timeout. When every lane of a route is exhausted and a `last_resort`
 tier is configured, the proxy SHALL borrow other routes' lanes as a final tier;
 otherwise it MUST return a classified error to the client rather than hanging.
+Health status surfaces (`/healthz`, `/stats`, and the Prometheus exhaustion
+gauges) SHALL report one unique identity per cooled `(backend, model)` lane,
+escaping `\` and `:` in the backend component so colon-ambiguous pairs stay
+distinct.
 
 #### Scenario: Provider outage fails over
 
@@ -484,6 +512,13 @@ otherwise it MUST return a classified error to the client rather than hanging.
   reading until the relay channel fills
 - **THEN** the oversized line is discarded or the stream terminates, and the
   total deadline still ends the relay without retaining unbounded line data
+
+#### Scenario: Colon-ambiguous lanes keep distinct health identities
+
+- **WHEN** a cooled lane with backend `p:a` and model `b` coexists with a cooled
+  lane with backend `p` and model `a:b`
+- **THEN** `/healthz`, `/stats`, and the exhaustion gauges report both lanes
+  under distinct identities, and recovering one leaves the other cooled
 
 ### Requirement: Usage-aware ordering respects account headroom without refusing service
 
@@ -666,6 +701,14 @@ leak spend between windows.
 - **THEN** subsequent requests in that scope receive a budget-exceeded error and
   other scopes are unaffected
 
+#### Scenario: Unreadable budget state fails closed
+
+- **WHEN** the pre-routing check cannot read a scope's budget state (the
+  database lock is poisoned or the read fails)
+- **THEN** the request is refused with a service-unavailable error under every
+  `on_breach` policy and with enforcement off, because the kill-switch cannot
+  be ruled out, and the failure is logged
+
 ### Requirement: The proxy lifecycle is supervised, single-instance, and off the UI loop
 
 When enabled, the host SHALL launch and supervise the proxy off the UI event
@@ -774,8 +817,13 @@ issuer, audience, session revocation, and provenance changes remain separately
 owned work and are not implied here. Health, model-listing, token-estimate,
 metrics, resolved-route, and stats endpoints do not consume this request
 attribution key in the current implementation. The usage-snapshot push endpoint
-(`POST /usage`) SHALL require a valid signed attribution key and reject a push
-whose key is missing, malformed, or expired. The sandbox owner
+(`POST /usage`) SHALL accept only the host usage-push token, which is derived
+from the host secret under its own HMAC domain and is never injected into an
+agent environment. It MUST reject a missing or invalid token with HTTP 401 and
+a valid inference attribution key with HTTP 403, in both cases without changing
+the snapshot, because a push replaces the process-wide snapshot that orders
+lanes for every caller. The usage-push token MUST NOT be accepted as an
+inference attribution key. The sandbox owner
 accepts each enforced backend against THE-2255 evidence; no backend is accepted
 as enforced by this contract alone. The listener defaults to loopback; a
 non-loopback address is currently accepted with a doctor/config warning, so
@@ -788,6 +836,12 @@ control boundary and backend-specific evidence.
 - **WHEN** an inference request omits its attribution key or presents a
   malformed, incorrectly signed, or expired key
 - **THEN** the proxy rejects it and does not dispatch to a provider
+
+#### Scenario: An agent key cannot replace the usage snapshot
+
+- **WHEN** a caller presents a valid, unexpired inference attribution key to
+  `POST /usage`
+- **THEN** the proxy answers HTTP 403 and the usage snapshot is unchanged
 
 #### Scenario: Host refuses an untrusted or incompatible listener
 

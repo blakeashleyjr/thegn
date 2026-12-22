@@ -5,7 +5,7 @@
 
 use std::time::Duration;
 
-use crate::model::{LoopMode, MediaKind, MediaState, PlaybackState};
+use crate::model::{LoopMode, MAX_FIELD_BYTES, MediaKind, MediaState, PlaybackState};
 
 /// A parsed `key: value` line from an MPD response.
 pub type Pair = (String, String);
@@ -50,17 +50,17 @@ pub fn parse_loop(repeat: bool, single: bool) -> LoopMode {
 }
 
 /// Parse an MPD boolean flag (`"0"`/`"1"`).
-fn flag(pairs: &[Pair], key: &str) -> Option<bool> {
-    match field(pairs, key)?.trim() {
+fn parse_flag(value: &str) -> Option<bool> {
+    match value.trim() {
         "1" => Some(true),
         "0" => Some(false),
         _ => None,
     }
 }
 
-/// Parse a float-seconds field (`elapsed`, `duration`) into a `Duration`.
-fn secs(pairs: &[Pair], key: &str) -> Option<Duration> {
-    let s: f64 = field(pairs, key)?.trim().parse().ok()?;
+/// Parse a float-seconds value (`elapsed`, `duration`) into a `Duration`.
+fn parse_secs(value: &str) -> Option<Duration> {
+    let s: f64 = value.trim().parse().ok()?;
     if s.is_finite() && s >= 0.0 {
         Duration::try_from_secs_f64(s).ok()
     } else {
@@ -68,41 +68,100 @@ fn secs(pairs: &[Pair], key: &str) -> Option<Duration> {
     }
 }
 
+/// Copy a display field, truncating to `MAX_FIELD_BYTES` at a UTF-8 boundary.
+fn bounded_field(value: &str) -> String {
+    if value.len() <= MAX_FIELD_BYTES {
+        return value.to_string();
+    }
+    let mut boundary = MAX_FIELD_BYTES;
+    while !value.is_char_boundary(boundary) {
+        boundary -= 1;
+    }
+    value[..boundary].to_string()
+}
+
 /// Fold an MPD `status` + `currentsong` response into a [`MediaState`]. Pure so
 /// the wire format is fully unit-tested without a daemon.
 pub fn to_state(status: &[Pair], song: &[Pair]) -> MediaState {
-    let state = parse_state(field(status, "state").unwrap_or("stop"));
+    // Collect each needed status field in one first-wins pass.
+    let mut state_raw = None;
+    let mut status_duration = None;
+    let mut elapsed = None;
+    let mut volume_raw = None;
+    let mut random = None;
+    let mut repeat = None;
+    let mut single = None;
+    let mut songid = None;
+    for (k, v) in status {
+        let slot = match k.as_str() {
+            "state" => &mut state_raw,
+            "duration" => &mut status_duration,
+            "elapsed" => &mut elapsed,
+            "volume" => &mut volume_raw,
+            "random" => &mut random,
+            "repeat" => &mut repeat,
+            "single" => &mut single,
+            "songid" => &mut songid,
+            _ => continue,
+        };
+        if slot.is_none() {
+            *slot = Some(v.as_str());
+        }
+    }
 
-    let title = field(song, "Title").unwrap_or_default().to_string();
-    let artist = field(song, "Artist")
-        .or_else(|| field(song, "AlbumArtist"))
-        .unwrap_or_default()
-        .to_string();
-    let album = field(song, "Album").unwrap_or_default().to_string();
-    let file = field(song, "file");
-
-    // Length: prefer `status.duration` (float), fall back to the song's integer
-    // `Time`, then `duration`.
-    let length = secs(status, "duration")
-        .or_else(|| secs(song, "duration"))
-        .or_else(|| {
-            field(song, "Time")
-                .and_then(|t| t.trim().parse::<u64>().ok())
-                .map(Duration::from_secs)
-        });
-    let position = secs(status, "elapsed");
+    let state = parse_state(state_raw.unwrap_or("stop"));
+    let position = elapsed.and_then(parse_secs);
 
     // MPD volume is `0..=100`, or `-1` when it has no mixer.
-    let volume = field(status, "volume")
+    let volume = volume_raw
         .and_then(|v| v.trim().parse::<i64>().ok())
         .filter(|&v| v >= 0)
         .map(|v| v.clamp(0, 100) as u8);
 
-    let shuffle = flag(status, "random");
-    let loop_mode = match (flag(status, "repeat"), flag(status, "single")) {
+    let shuffle = random.and_then(parse_flag);
+    let loop_mode = match (repeat.and_then(parse_flag), single.and_then(parse_flag)) {
         (Some(repeat), Some(single)) => Some(parse_loop(repeat, single)),
         _ => None,
     };
+
+    // Collect each needed song field in one first-wins pass.
+    let mut title_raw = None;
+    let mut artist_raw = None;
+    let mut album_artist_raw = None;
+    let mut album_raw = None;
+    let mut file = None;
+    let mut song_duration = None;
+    let mut time_raw = None;
+    for (k, v) in song {
+        let slot = match k.as_str() {
+            "Title" => &mut title_raw,
+            "Artist" => &mut artist_raw,
+            "AlbumArtist" => &mut album_artist_raw,
+            "Album" => &mut album_raw,
+            "file" => &mut file,
+            "duration" => &mut song_duration,
+            "Time" => &mut time_raw,
+            _ => continue,
+        };
+        if slot.is_none() {
+            *slot = Some(v.as_str());
+        }
+    }
+
+    let title = bounded_field(title_raw.unwrap_or_default());
+    let artist = bounded_field(artist_raw.or(album_artist_raw).unwrap_or_default());
+    let album = bounded_field(album_raw.unwrap_or_default());
+
+    // Length: prefer `status.duration` (float), fall back to the song's float
+    // `duration`, then integer `Time`.
+    let length = status_duration
+        .and_then(parse_secs)
+        .or_else(|| song_duration.and_then(parse_secs))
+        .or_else(|| {
+            time_raw
+                .and_then(|t| t.trim().parse::<u64>().ok())
+                .map(Duration::from_secs)
+        });
 
     // MPD is audio in practice; classify off the file extension, defaulting audio.
     let kind = match MediaKind::from_hints("mpd", None, file) {
@@ -126,7 +185,7 @@ pub fn to_state(status: &[Pair], song: &[Pair]) -> MediaState {
         art_url: None, // readpicture/albumart deferred
         kind,
         can_seek: true,
-        track_id: field(status, "songid").map(str::to_string),
+        track_id: songid.map(str::to_string),
     }
 }
 
@@ -194,7 +253,7 @@ mod tests {
         let s = to_state(&status, &[]);
         assert_eq!(s.volume, None);
         assert_eq!(s.state, PlaybackState::Stopped);
-        // single overrides repeat → repeat-one.
+        // repeat with single → repeat-one.
         assert_eq!(s.loop_mode, Some(LoopMode::Track));
         assert!(!s.state.is_active());
     }
@@ -235,8 +294,16 @@ mod tests {
         assert_eq!(parse_loop(true, false), LoopMode::Playlist);
         assert_eq!(parse_loop(true, true), LoopMode::Track);
 
-        let status = pairs(&["state: play", "repeat: 0", "single: 1"]);
-        assert_eq!(to_state(&status, &[]).loop_mode, Some(LoopMode::None));
+        let cases = [
+            ("repeat: 0", "single: 0", LoopMode::None),
+            ("repeat: 0", "single: 1", LoopMode::None),
+            ("repeat: 1", "single: 0", LoopMode::Playlist),
+            ("repeat: 1", "single: 1", LoopMode::Track),
+        ];
+        for (repeat, single, expected) in cases {
+            let status = pairs(&["state: play", repeat, single]);
+            assert_eq!(to_state(&status, &[]).loop_mode, Some(expected));
+        }
     }
 
     #[test]
@@ -262,6 +329,95 @@ mod tests {
         assert_eq!(admitted.player, "mpd");
         assert_eq!(admitted.track_id.as_deref(), Some("42"));
         assert!(state_bytes(&admitted) <= MAX_STATE_BYTES);
+    }
+
+    #[test]
+    fn to_state_bounds_display_fields_without_admission() {
+        use crate::model::MAX_FIELD_BYTES;
+
+        let crossing = format!(
+            "{}é{}",
+            "t".repeat(MAX_FIELD_BYTES - 1),
+            "x".repeat(MAX_FIELD_BYTES)
+        );
+        let big = "a".repeat(MAX_FIELD_BYTES * 3);
+        let lines = [
+            format!("Title: {crossing}"),
+            format!("Artist: {big}"),
+            format!("Album: {big}"),
+            "file: http://host/clip.mp4".to_string(),
+        ];
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let song = pairs(&refs);
+        let status = pairs(&["state: play"]);
+        let state = to_state(&status, &song);
+
+        assert_eq!(state.title, "t".repeat(MAX_FIELD_BYTES - 1));
+        assert_eq!(state.artist.len(), MAX_FIELD_BYTES);
+        assert_eq!(state.album.len(), MAX_FIELD_BYTES);
+    }
+
+    #[test]
+    fn to_state_first_wins_and_fallbacks_match_single_pass_extraction() {
+        let status = pairs(&[
+            "state: stop",
+            "state: play",
+            "volume: 40",
+            "volume: 80",
+            "random: x",
+            "random: 1",
+            "repeat: 0",
+            "repeat: 1",
+            "single: 0",
+            "duration: nope",
+            "duration: 999",
+            "elapsed: 1.5",
+            "elapsed: 9",
+            "songid: 7",
+            "songid: 8",
+        ]);
+        let song = pairs(&[
+            "title: wrong",
+            "Title: first",
+            "Title: second",
+            "Artist: ",
+            "Artist: second artist",
+            "AlbumArtist: fallback artist",
+            "Album: first album",
+            "Album: second album",
+            "duration: 20",
+            "duration: 30",
+            "Time: 99",
+        ]);
+        let state = to_state(&status, &song);
+
+        assert_eq!(state.state, PlaybackState::Stopped);
+        assert_eq!(state.volume, Some(40));
+        assert_eq!(state.shuffle, None);
+        assert_eq!(state.loop_mode, Some(LoopMode::None));
+        assert_eq!(state.position, Some(Duration::from_secs_f64(1.5)));
+        assert_eq!(state.length, Some(Duration::from_secs(20)));
+        assert_eq!(state.title, "first");
+        assert_eq!(state.artist, "");
+        assert_eq!(state.album, "first album");
+        assert_eq!(state.track_id.as_deref(), Some("7"));
+
+        let fallback_song = pairs(&[
+            "Title: X",
+            "AlbumArtist: Album Artist",
+            "duration: nope",
+            "duration: 30",
+            "Time: 99",
+        ]);
+        let fallback = to_state(&pairs(&["state: play"]), &fallback_song);
+        assert_eq!(fallback.artist, "Album Artist");
+        // The first song duration is invalid, so the fallback is integer Time.
+        assert_eq!(fallback.length, Some(Duration::from_secs(99)));
+
+        let status_duration = pairs(&["duration: 10.5"]);
+        let song_duration = pairs(&["duration: 20", "Time: 99"]);
+        let preferred = to_state(&status_duration, &song_duration);
+        assert_eq!(preferred.length, Some(Duration::from_secs_f64(10.5)));
     }
 
     #[test]

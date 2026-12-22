@@ -232,7 +232,7 @@ fn rejects_a_checked_out_gitlink_instead_of_classifying_it_as_a_deletion() {
 
 #[cfg(unix)]
 #[test]
-fn accepts_directory_link_targets_and_exposes_file_directory_suffix_bug() {
+fn link_target_trailing_separator_requires_a_directory() {
     let worktree = tempdir().unwrap();
     git(worktree.path(), &["init", "-q"]);
     fs::create_dir(worktree.path().join("directory")).unwrap();
@@ -244,14 +244,30 @@ fn accepts_directory_link_targets_and_exposes_file_directory_suffix_bug() {
     )
     .unwrap();
     symlink("directory/.", worktree.path().join("directory-dot")).unwrap();
-    symlink("plain-file/", worktree.path().join("file-trailing-slash")).unwrap();
-    symlink("plain-file/.", worktree.path().join("file-dot")).unwrap();
-
-    assert!(capture_worktree(worktree.path(), &CapturePolicy::default()).is_ok());
+    symlink(
+        "directory-trailing-slash/.",
+        worktree.path().join("directory-chain-dot"),
+    )
+    .unwrap();
+    symlink(
+        "directory-trailing-slash/",
+        worktree.path().join("directory-chain-slash"),
+    )
+    .unwrap();
     assert!(fs::metadata(worktree.path().join("directory-trailing-slash")).is_ok());
     assert!(fs::metadata(worktree.path().join("directory-dot")).is_ok());
+
+    symlink("plain-file/", worktree.path().join("file-trailing-slash")).unwrap();
     assert!(fs::metadata(worktree.path().join("file-trailing-slash")).is_err());
+    assert!(capture_worktree(worktree.path(), &CapturePolicy::default()).is_err());
+    fs::remove_file(worktree.path().join("file-trailing-slash")).unwrap();
+
+    symlink("plain-file/.", worktree.path().join("file-dot")).unwrap();
     assert!(fs::metadata(worktree.path().join("file-dot")).is_err());
+    assert!(capture_worktree(worktree.path(), &CapturePolicy::default()).is_err());
+    fs::remove_file(worktree.path().join("file-dot")).unwrap();
+
+    assert!(capture_worktree(worktree.path(), &CapturePolicy::default()).is_ok());
 }
 
 #[test]
@@ -322,6 +338,43 @@ fn refuses_symlinks_that_resolve_through_an_in_tree_link_into_excluded_paths() {
     fs::write(worktree.path().join("nested/.env"), b"secret").unwrap();
     symlink("nested", worktree.path().join("portal")).unwrap();
     symlink("portal/.env", worktree.path().join("indirect-secret-link")).unwrap();
+
+    assert!(capture_worktree(worktree.path(), &CapturePolicy::default()).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn refuses_link_targets_through_uncaptured_directories() {
+    let worktree = tempdir().unwrap();
+    git(worktree.path(), &["init", "-q"]);
+    fs::create_dir(worktree.path().join("omitted")).unwrap();
+    fs::write(worktree.path().join("captured-file"), b"captured").unwrap();
+    symlink(
+        "omitted/../captured-file",
+        worktree.path().join("through-omitted"),
+    )
+    .unwrap();
+
+    assert!(capture_worktree(worktree.path(), &CapturePolicy::default()).is_err());
+
+    fs::write(worktree.path().join("omitted/descendant"), b"captured").unwrap();
+    assert!(capture_worktree(worktree.path(), &CapturePolicy::default()).is_ok());
+}
+
+#[test]
+fn refuses_symlinked_ancestor_before_reading_tracked_payload() {
+    let worktree = tempdir().unwrap();
+    let outside = tempdir().unwrap();
+    git(worktree.path(), &["init", "-q"]);
+    fs::create_dir(worktree.path().join("inputs")).unwrap();
+    fs::write(worktree.path().join("inputs/payload"), b"workspace input").unwrap();
+    fs::write(outside.path().join("payload"), b"outside secret").unwrap();
+    git(worktree.path(), &["add", "inputs/payload"]);
+    fs::write(worktree.path().join(".gitignore"), b"inputs\n").unwrap();
+
+    fs::remove_file(worktree.path().join("inputs/payload")).unwrap();
+    fs::remove_dir(worktree.path().join("inputs")).unwrap();
+    symlink(outside.path(), worktree.path().join("inputs")).unwrap();
 
     assert!(capture_worktree(worktree.path(), &CapturePolicy::default()).is_err());
 }

@@ -49,7 +49,7 @@ profiling = ["dep:pprof"]
 # See `src/channel_state.rs` and `thegn_core::channel`.
 dev = []
 # Optional call-home transport; release and Nix builds enable it explicitly (THE-672).
-iroh = ["dep:iroh", "thegn-svc/iroh"]
+iroh = ["dep:iroh", "thegn-svc/iroh", "dep:qrcode"]
 # Native microphone + embedded Whisper ship by default. The feature is a no-op
 # on targets that cannot link it (musl static, Windows): `build.rs` only emits
 # `cfg(voice_native)` on Linux glibc and macOS, and thegn-voice compiles its
@@ -63,6 +63,8 @@ voice-metal = ["voice-native", "thegn-voice/metal"]
 [dependencies]
 url.workspace = true
 iroh = { workspace = true, optional = true }
+# Terminal QR code for direct invitations (src/qr.rs); only `pair direct` uses it.
+qrcode = { workspace = true, optional = true }
 clap = { workspace = true, features = ["derive"] }
 clap_complete.workspace = true
 thegn-core.workspace = true

@@ -637,6 +637,12 @@ staged and unstaged changes and SHALL leave the index unchanged.
   unstaged tracked changes
 - **AND** the index remains unchanged
 
+#### Scenario: Trailing diff whitespace is preserved
+
+- **WHEN** a working-tree comparison hunk ends in a blank context line or a
+  final added line with trailing whitespace
+- **THEN** the parsed diff keeps that final line and its whitespace
+
 ### Requirement: Review feedback can be handed to the active worktree's agent
 
 From a selected review-thread row in the PR view, `p` SHALL format that thread
