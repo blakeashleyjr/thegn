@@ -1835,6 +1835,9 @@ impl App {
             }
             // A click chooses the row; only Enter applies it.
             (Some(Overlay::Bindings(st)), SurfaceHit::Row(i)) => {
+                if st.selected != usize::from(i) {
+                    st.confirm = None;
+                }
                 st.selected = usize::from(i);
             }
             (Some(Overlay::Search(st)), SurfaceHit::Row(i)) => {
@@ -2179,7 +2182,11 @@ impl App {
                 );
             }
             Some(Overlay::Bindings(state)) => {
+                let old = state.selected;
                 state.scroll(delta, bindings_rows);
+                if state.selected != old {
+                    state.confirm = None;
+                }
             }
             Some(Overlay::Search(state)) => {
                 let count = super::search_global::list_len(state);

@@ -330,10 +330,29 @@ fn git_text(
 }
 
 fn has_gitlinks(worktree: &Path) -> std::result::Result<bool, thegn_core::git_run::GitTextError> {
-    let entries = git_text(worktree, &["ls-files", "--stage", "-z", "--"])?;
+    // Raw NUL-separated stage records: `-z` keeps path bytes untouched so a
+    // tracked file name that is not UTF-8 cannot fail the gate, and no path
+    // can forge an entry boundary. Scanning bytes also avoids octal quoting
+    // expanding high-byte names past the read cap.
+    let entries = util::git_out_raw(
+        worktree,
+        &[
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "submodule.recurse=false",
+            "ls-files",
+            "--stage",
+            "-z",
+            "--",
+        ],
+    )
+    .map_err(thegn_core::git_run::GitTextError::Failed)?;
     Ok(entries
-        .split('\0')
-        .any(|entry| entry.starts_with("160000 ")))
+        .split(|byte| *byte == 0)
+        .any(|entry| entry.starts_with(b"160000 ")))
 }
 
 fn observed_text(
@@ -725,6 +744,30 @@ mod tests {
         String::from_utf8_lossy(&output.stdout).trim().to_string()
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "fixture feeds git command input to build a large index"
+    )]
+    fn git_with_stdin(dir: &Path, args: &[&str], input: &[u8]) {
+        use std::io::Write as _;
+        let mut child = util::git_cmd(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(input).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
     fn repo() -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("repo");
@@ -926,6 +969,84 @@ mod tests {
         assert_eq!(runner_error.outcome, GateOutcome::Error);
         assert!(runner_error.reason.contains("runner error: runner crashed"));
         assert_eq!(db.gate_attestations_for(id, 10).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn gate_accepts_a_tracked_file_name_that_is_not_utf8() {
+        let Some(name) = crate::platform::test_non_utf8_file_name() else {
+            return;
+        };
+        let (_repo_dir, repo_path) = repo();
+        if let Err(error) = std::fs::write(repo_path.join(&name), "latin-1 name\n") {
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::InvalidInput | std::io::ErrorKind::Unsupported
+            ) {
+                return; // this filesystem rejects invalid UTF-8 names
+            }
+            panic!("writing non-UTF-8 fixture failed: {error}");
+        }
+        git(&repo_path, &["add", "-A"]);
+        git(
+            &repo_path,
+            &["-c", "commit.gpgsign=false", "commit", "-m", "latin-1 name"],
+        );
+        assert!(!super::has_gitlinks(&repo_path).unwrap());
+        let (db, id, cfg, _log_dir, logs) = setup(&repo_path);
+        let stored = gate_row(
+            &db,
+            &cfg,
+            id,
+            &logs,
+            &|_, _, _| Ok(GateVerdict::Passed),
+            &|| 100,
+        )
+        .unwrap();
+        assert_eq!(stored.outcome, GateOutcome::Passed);
+    }
+
+    #[test]
+    fn gitlink_scan_handles_an_index_larger_than_the_quoted_read_cap() {
+        let (_repo_dir, repo_path) = repo();
+        let head = git(&repo_path, &["rev-parse", "HEAD"]);
+        // Four 200-byte components of two-byte UTF-8 characters: raw stage
+        // records stay under the 64 MiB read cap, while quoted output expands
+        // every high byte to four ASCII characters and overflows it.
+        let component = "\u{e9}".repeat(100);
+        let mut prefix = String::new();
+        for _ in 0..4 {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(&component);
+        }
+        let mut index_info = String::new();
+        for i in 0..24_000 {
+            index_info.push_str(&format!("100644 {head} 0\t{prefix}/{i}\n"));
+        }
+        git_with_stdin(
+            &repo_path,
+            &["update-index", "--add", "--index-info"],
+            index_info.as_bytes(),
+        );
+
+        assert!(!super::has_gitlinks(&repo_path).unwrap());
+    }
+
+    #[test]
+    fn gitlink_scan_still_finds_a_gitlink_entry() {
+        let (_repo_dir, repo_path) = repo();
+        let head = git(&repo_path, &["rev-parse", "HEAD"]);
+        git(
+            &repo_path,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{head},modules/example"),
+            ],
+        );
+        assert!(super::has_gitlinks(&repo_path).unwrap());
     }
 
     #[test]

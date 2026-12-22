@@ -68,14 +68,17 @@ SHALL have no outgoing transitions.
 THE-2967-S1 owns this requirement. Core SHALL persist each lane's observed
 head, reviewed head, commit count, typed review verdict, verifier owner, lease
 generation, deadline, result and bounded diagnostic. A verifier may claim only
-a reviewed lane with commits above its base, an `ok` or `fixed` verdict, and a
-current head equal to the reviewed head. Claims SHALL select the newest eligible
-lane first. Expired claims SHALL return to `reviewed`, and completion SHALL be
+a reviewed lane with commits above its base, an `ok` or `fixed` verdict, a
+current head equal to the reviewed head, and a claim generation below its
+maximum value. Claims SHALL select the newest eligible lane first, skipping
+lanes whose claim generation is already exhausted so another eligible lane can
+be claimed. Expired claims SHALL return to `reviewed`, and completion SHALL be
 refused after lease expiry, owner or generation change, or head movement.
 Repeated identical reviews SHALL preserve a live claim or stored result.
 Diagnostics SHALL retain only error, warning, and source-location lines after
-terminal-control stripping and shared report-text sanitization, with bounded
-processing, a bounded line count, and a 16 KiB byte ceiling.
+credential redaction, terminal-control stripping and shared report-text
+sanitization, with bounded processing, a bounded line count, and a 16 KiB byte
+ceiling.
 
 #### Scenario: Concurrent workers cannot claim one lane twice
 
@@ -96,6 +99,13 @@ processing, a bounded line count, and a 16 KiB byte ceiling.
 
 - **WHEN** a lane has a rejected verdict, no verdict, or zero commits above base
 - **THEN** it is not claimable
+
+#### Scenario: Exhausted claim generation is skipped
+
+- **WHEN** the newest eligible lane has a claim generation at its maximum value
+  and an older eligible lane remains
+- **THEN** a claim selects the next eligible lane and leaves the exhausted lane
+  unchanged
 
 #### Scenario: Fixed reviews are claimable and rejected reviews are not
 
