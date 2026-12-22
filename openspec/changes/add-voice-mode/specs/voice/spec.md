@@ -92,8 +92,10 @@ Existing argv WAV-in/text-out command adapters SHALL remain final-only and accep
 external or native capture.
 The Hex preset SHALL invoke `hex transcribe <temporary WAV>` through the bounded
 command adapter, remove the temporary recording after transcription, and report
-when the `hex` executable is unavailable with installation guidance. Whisper
-SHALL remain the default provider.
+when the `hex` executable is unavailable with installation guidance. A
+temporary recording path that is not valid UTF-8 SHALL be refused with an
+error, without running `hex`, and the temporary recording SHALL be removed.
+Whisper SHALL remain the default provider.
 
 #### Scenario: HTTP live and final-only
 

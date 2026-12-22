@@ -139,7 +139,18 @@ impl CommandVoiceProvider {
         cancelled: &AtomicBool,
         on_reaped: impl Fn() + Send + Sync + 'static,
     ) -> Result<String, VoiceError> {
-        let on_reaped: Arc<dyn Fn() + Send + Sync> = Arc::new(on_reaped);
+        self.transcribe_in(wav, cancelled, Arc::new(on_reaped), None)
+    }
+
+    /// The transcription body. `temp_dir` overrides where the Hex temporary WAV is
+    /// created (the system temporary directory when `None`); it is a test seam.
+    fn transcribe_in(
+        &self,
+        wav: &[u8],
+        cancelled: &AtomicBool,
+        on_reaped: Arc<dyn Fn() + Send + Sync>,
+        temp_dir: Option<&std::path::Path>,
+    ) -> Result<String, VoiceError> {
         if wav.is_empty() {
             return Err(VoiceError::InvalidInput("capture produced no WAV".into()));
         }
@@ -162,11 +173,13 @@ impl CommandVoiceProvider {
         let file_input =
             self.cfg.kind == VoiceKind::Hex && command_argv.iter().any(|arg| arg == "{wav}");
         let wav_file = if file_input {
-            let mut file = tempfile::Builder::new()
-                .prefix("thegn-voice-")
-                .suffix(".wav")
-                .tempfile()
-                .map_err(|e| VoiceError::Failed(format!("create temporary WAV: {e}")))?;
+            let mut builder = tempfile::Builder::new();
+            builder.prefix("thegn-voice-").suffix(".wav");
+            let mut file = match temp_dir {
+                Some(dir) => builder.tempfile_in(dir),
+                None => builder.tempfile(),
+            }
+            .map_err(|e| VoiceError::Failed(format!("create temporary WAV: {e}")))?;
             file.write_all(wav)
                 .map_err(|e| VoiceError::Failed(format!("write temporary WAV: {e}")))?;
             Some(file)
@@ -452,7 +465,8 @@ impl TranscriberWorkers {
 fn wav_path_arg(path: &std::path::Path) -> Result<String, VoiceError> {
     path.to_str().map(str::to_owned).ok_or_else(|| {
         VoiceError::Failed(
-            "temporary WAV path is not valid UTF-8; set TMPDIR to a UTF-8 directory".into(),
+            "temporary WAV path is not valid UTF-8; use a temporary directory with a Unicode path"
+                .into(),
         )
     })
 }
@@ -616,17 +630,57 @@ mod tests {
         assert!(!std::path::Path::new(&used_path).exists());
     }
 
-    /// A non-UTF-8 temporary path must not reach the transcriber mangled
-    /// (U+FFFD in place of the raw bytes names a different, absent file).
+    /// A Hex temporary WAV in a non-UTF-8 directory is refused before the CLI
+    /// runs (a lossy path names a different, absent file) and is cleaned up.
     #[cfg(unix)]
     #[test]
-    fn non_utf8_temporary_wav_path_is_refused_not_mangled() {
+    fn hex_non_utf8_temporary_wav_path_is_refused_without_running_the_cli() {
         use std::os::unix::ffi::OsStrExt;
-        let path = std::path::Path::new(std::ffi::OsStr::from_bytes(b"/tmp/thegn-\xff.wav"));
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("hex");
+        let ran = dir.path().join("ran");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\n: > '{}'\nprintf nope\n", ran.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let bad_dir = dir
+            .path()
+            .join(std::ffi::OsStr::from_bytes(b"tmp-\xff"));
+        std::fs::create_dir(&bad_dir).unwrap();
+        let cfg = VoiceConfig {
+            kind: VoiceKind::Hex,
+            command: vec![
+                script.to_string_lossy().into_owned(),
+                "transcribe".into(),
+                "{wav}".into(),
+            ],
+            ..Default::default()
+        };
+        let provider = CommandVoiceProvider::new(cfg);
+        let result = provider.transcribe_in(
+            b"RIFF0000WAVE",
+            &AtomicBool::new(false),
+            Arc::new(|| {}),
+            Some(&bad_dir),
+        );
         assert!(matches!(
-            wav_path_arg(path),
+            result,
             Err(VoiceError::Failed(reason)) if reason.contains("not valid UTF-8")
         ));
+        assert!(!ran.exists(), "the CLI must not run");
+        assert_eq!(
+            std::fs::read_dir(&bad_dir).unwrap().count(),
+            0,
+            "the temporary WAV is removed"
+        );
+    }
+
+    #[test]
+    fn wav_path_arg_passes_utf8_paths_through() {
         assert_eq!(
             wav_path_arg(std::path::Path::new("/tmp/thegn-voice-1.wav")).unwrap(),
             "/tmp/thegn-voice-1.wav"
