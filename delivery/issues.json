@@ -1100,6 +1100,13 @@
       ]
     },
     {
+      "issue": "THE-2437",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "the-2437-private-forwards"
+      ]
+    },
+    {
       "issue": "THE-2467",
       "project": "Client API & Remote Access",
       "changes": [],
@@ -2100,6 +2107,13 @@
       ]
     },
     {
+      "issue": "THE-3137",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "the-3137-pair-direct-qr"
+      ]
+    },
+    {
       "issue": "THE-3141",
       "project": "Client API & Remote Access",
       "changes": [
@@ -2146,6 +2160,13 @@
       "project": "Client API & Remote Access",
       "changes": [
         "device-token-peer-binding"
+      ]
+    },
+    {
+      "issue": "THE-3152",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "device-me-policy-summary"
       ]
     },
     {
@@ -2682,6 +2703,12 @@
       ]
     },
     {
+      "issue": "THE-3665",
+      "project": "Workspace Product & Observability",
+      "changes": [],
+      "no_spec_rationale": "Already implemented in the lane base by 0a15825c5b, eaa2e9d075, and db54523f0b; this lane adds no implementation or spec change."
+    },
+    {
       "issue": "THE-3687",
       "project": "Client API & Remote Access",
       "changes": [
@@ -2700,6 +2727,13 @@
       "project": "Client API & Remote Access",
       "changes": [
         "harden-remote-sprites-journey"
+      ]
+    },
+    {
+      "issue": "THE-3895",
+      "project": "Runtime Security & Host Architecture",
+      "changes": [
+        "add-bridge-remote-git-owner"
       ]
     }
   ]

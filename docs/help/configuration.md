@@ -241,6 +241,19 @@ values do not yet share this lock.
   when it cannot read it completely. `thegn config validate` refuses a
   negative or non-finite limit and warns on an unknown provider key or a
   `warn_hourly` above `max_hourly`.
+- `[placement] max_monthly_spend` and `[placement.price]` — the monthly
+  compute cap and the hourly rates it is metered with. `thegn config validate`
+  refuses a negative or non-finite value in either: such a cap would read as
+  uncapped, and such a rate would meter a paid host at $0.
+- `[[placement.autoscale.managed]]` — the ordered lanes autoscale creates
+  hosts from. `thegn config validate` warns about a lane that can never
+  create a host (a provider that is not a sizable VPS kind, a `size` that is
+  not a valid plan slug, or a `cpu`/`memory` that does not parse), warns when
+  `size` is omitted or `"auto"` (the provider's default plan is created, the
+  declared `cpu`/`memory` is still used for capacity accounting, and no
+  concrete `provider:size` price entry can match), and warns about two entries
+  with the same provider and size, which count as one lane and share its host
+  count and create-failure cooldown even when their `region` differs.
 
 ### Issue autopilot
 
@@ -729,10 +742,13 @@ for an SSH or provider worktree:
   `CI_SERVER_FQDN`, `CI_JOB_TOKEN`) cleared. An SSH or provider worktree uses
   remote glab auth whose account is not verified by the local probe.
 - `env:GITLAB_TOKEN` (the shipped default, set): the token is passed to the
-  local glab; an SSH or provider worktree
+  local glab only when the local origin host matches `[ci.gitlab] host`, or
+  `gitlab.com` when `host` is empty; any other host is refused before glab
+  starts. An SSH or provider worktree
   uses remote glab auth whose account is not verified by the local probe.
-- A configured token that resolved: passed to the local glab; for an SSH or
-  provider worktree it is refused, never forwarded.
+- A configured token that resolved: passed to the local glab only for the
+  configured host (`gitlab.com` when `host` is empty); for any other host or
+  for an SSH or provider worktree it is refused, never forwarded.
 - A configured token that cannot be resolved: every GitLab call is refused.
 
 The shipped `env:GITLAB_TOKEN` default is the compatibility path for an
