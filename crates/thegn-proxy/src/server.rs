@@ -433,21 +433,34 @@ struct StatsQuery {
 async fn stats(State(state): State<SharedState>, Query(q): Query<StatsQuery>) -> Response {
     let now = now_ms();
     let since_ms = now.saturating_sub(q.since_secs.unwrap_or(86_400).max(0).saturating_mul(1000));
-    let loaded = match state.db.lock() {
-        Ok(g) => g
-            .model_proxy_requests_since(since_ms, 10_000)
-            .and_then(|rows| g.model_proxy_budget_states().map(|b| (rows, b))),
-        Err(_) => Err(anyhow::anyhow!("db lock poisoned")),
+    // Fold every row in the window: a fixed row cap would silently drop the
+    // oldest requests from the totals once a busy window outgrew it. Keep the
+    // scan and rollup on a blocking worker over a peer connection so neither
+    // occupies a Tokio worker nor holds the inference write-side DB mutex.
+    let db = state.db.clone();
+    let loaded = match tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+        let peer = {
+            let g = db.lock().map_err(|_| anyhow::anyhow!("db lock poisoned"))?;
+            g.open_peer()?
+        };
+        let mut builder = thegn_core::proxy::stats::RollupBuilder::default();
+        peer.for_each_model_proxy_request_since(since_ms, &mut |r| builder.push(r))?;
+        let budgets = peer.model_proxy_budget_states()?;
+        Ok((builder.finish(), budgets))
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(error) => Err(anyhow::anyhow!("stats worker failed: {error}")),
     };
     // A failed read must not masquerade as "no spend": report it.
-    let (rows, budgets) = match loaded {
+    let (rollup, budgets) = match loaded {
         Ok(v) => v,
         Err(e) => {
             tracing::warn!(target: "thegn::proxy", error = %e, "/stats read failed");
             return error_json(500, "stats unavailable", "proxy_error");
         }
     };
-    let rollup = thegn_core::proxy::stats::rollup(&rows);
     let health: Vec<Value> = state
         .health
         .status(now)
@@ -471,8 +484,9 @@ async fn stats(State(state): State<SharedState>, Query(q): Query<StatsQuery>) ->
 mod tests {
     use super::*;
     use rusqlite::Connection;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
     use tempfile::Builder;
     use thegn_core::config_model_proxy::{
         BudgetBreach, BudgetLimit, ModelProviderKind, ModelProxyConfig, ProviderEntry,
@@ -620,6 +634,95 @@ mod tests {
         let r = stats(State(state), Query(StatsQuery { since_secs: None })).await;
 
         assert_eq!(r.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[tokio::test]
+    async fn stats_rolls_up_every_row_in_a_window_larger_than_ten_thousand() {
+        let db = Db::open_memory().unwrap();
+        let now = crate::shared::now_ms();
+        let rows = 10_050_i64;
+        for i in 0..rows {
+            db.put_model_proxy_request(&thegn_core::store::ModelProxyRequestRow {
+                ts_ms: now - 1_000 - i,
+                route: "standard".into(),
+                backend: "openrouter".into(),
+                outcome: "ok".into(),
+                output_tokens: 2,
+                cost_usd: 0.5,
+                duration_ms: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        let config = crate::config::build(&ModelProxyConfig {
+            enabled: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let state = crate::state::AppState::new(config, Arc::new(Mutex::new(db)), now);
+
+        let r = stats(State(state), Query(StatsQuery { since_secs: None })).await;
+
+        assert_eq!(r.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(r.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        let totals = &body["stats"]["totals"];
+        assert_eq!(totals["requests"], json!(rows));
+        assert_eq!(totals["output_tokens"], json!(rows * 2));
+        let spend = totals["cost_usd"].as_f64().unwrap();
+        assert!((spend - rows as f64 * 0.5).abs() < 1e-9, "{spend}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn stats_read_does_not_stall_the_runtime_while_db_is_locked() {
+        let state = bare_state();
+        state
+            .db
+            .lock()
+            .unwrap()
+            .put_model_proxy_request(&thegn_core::store::ModelProxyRequestRow {
+                ts_ms: crate::shared::now_ms(),
+                route: "standard".into(),
+                backend: "openrouter".into(),
+                outcome: "ok".into(),
+                output_tokens: 2,
+                cost_usd: 0.5,
+                duration_ms: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let auto_released = Arc::new(AtomicBool::new(false));
+        let flag = auto_released.clone();
+        let holder_db = state.db.clone();
+        let holder = std::thread::spawn(move || {
+            let _guard = holder_db.lock().unwrap();
+            locked_tx.send(()).unwrap();
+            if release_rx.recv_timeout(Duration::from_secs(5)).is_err() {
+                flag.store(true, Ordering::SeqCst);
+            }
+        });
+        locked_rx.recv().unwrap();
+
+        let stats_task = tokio::spawn(stats(
+            State(state.clone()),
+            Query(StatsQuery { since_secs: None }),
+        ));
+        // Yield so the handler polls and reaches the blocked database read.
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drop(release_tx.send(()));
+        holder.join().unwrap();
+
+        let response = stats_task.await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            !auto_released.load(Ordering::SeqCst),
+            "stats blocked the async runtime while its DB read waited"
+        );
     }
 
     #[derive(Clone, Copy, Debug)]
