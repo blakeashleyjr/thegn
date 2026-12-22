@@ -4,6 +4,8 @@ use std::fs::File;
 use std::io;
 use std::path::{Component, Path};
 
+static NEXT_SHIM_STAGE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// A selected file whose later open must still identify the same regular file
 /// beneath the same permitted root.
 pub(crate) struct SelectedRegularFile {
@@ -280,6 +282,32 @@ pub(crate) fn open_dir_beneath(root: &Path, rel: &Path) -> io::Result<DirBeneath
     }
 }
 
+/// Open `path` itself as a pinned directory, refusing a symlink at its final
+/// component. Later operations run relative to the held descriptor on unix.
+pub(crate) fn open_dir(path: &Path) -> io::Result<DirBeneath> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let dir = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_CLOEXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(path)?;
+        Ok(DirBeneath { dir })
+    }
+    #[cfg(not(unix))]
+    {
+        if !std::fs::symlink_metadata(path)?.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "not a directory",
+            ));
+        }
+        Ok(DirBeneath {
+            path: path.to_path_buf(),
+        })
+    }
+}
+
 impl DirBeneath {
     /// Open or create a private regular file for append, relative to this
     /// pinned directory. Unix rejects symlinks and non-regular files without
@@ -415,6 +443,120 @@ impl DirBeneath {
                 Err(e)
             }
         }
+    }
+
+    /// Install an executable file at `name` from a fresh, exclusively created
+    /// stage in this pinned directory. Permissions are applied through the open
+    /// handle, so swapping the staging name for a link cannot chmod another
+    /// file, and the stage must still name that handle before it is renamed
+    /// over `name`. On failure only this invocation's stage is removed.
+    pub(crate) fn install_executable(
+        &self,
+        name: &std::ffi::OsStr,
+        bytes: &[u8],
+    ) -> io::Result<()> {
+        self.install_executable_with(name, bytes, |_| {})
+    }
+
+    #[cfg(test)]
+    pub(crate) fn install_executable_with_hook(
+        &self,
+        name: &std::ffi::OsStr,
+        bytes: &[u8],
+        after_stage: impl FnOnce(&std::ffi::OsStr),
+    ) -> io::Result<()> {
+        self.install_executable_with(name, bytes, after_stage)
+    }
+
+    fn install_executable_with(
+        &self,
+        name: &std::ffi::OsStr,
+        bytes: &[u8],
+        after_stage: impl FnOnce(&std::ffi::OsStr),
+    ) -> io::Result<()> {
+        use std::io::Write;
+        let label = name.to_string_lossy();
+        let pid = std::process::id();
+        for _ in 0..64 {
+            let serial = NEXT_SHIM_STAGE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let stage = std::ffi::OsString::from(format!(".{label}.{pid}.{serial}.tmp"));
+            let stage_name = stage.as_os_str();
+            let mut file = match self.create_new(stage_name) {
+                Ok(file) => file,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            };
+            let published = (|| -> io::Result<()> {
+                file.write_all(bytes)?;
+                after_stage(stage_name);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    file.set_permissions(std::fs::Permissions::from_mode(0o755))?;
+                }
+                if !self.stage_is_same_file(stage_name, &file)? {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "job shim staging file was replaced before publish",
+                    ));
+                }
+                self.rename(stage_name, name)
+            })();
+            if let Err(error) = published {
+                let still_ours = self.stage_is_same_file(stage_name, &file).unwrap_or(false);
+                drop(file);
+                if still_ours
+                    && let Err(cleanup) = self.remove(stage_name)
+                {
+                    tracing::debug!(
+                        %cleanup,
+                        "job shim staging file left behind after a failed install"
+                    );
+                }
+                return Err(error);
+            }
+            return Ok(());
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "could not allocate a job shim staging file",
+        ))
+    }
+
+    #[cfg(unix)]
+    fn stage_is_same_file(&self, name: &std::ffi::OsStr, file: &File) -> io::Result<bool> {
+        use std::os::fd::AsRawFd;
+        let name = component_cstring(name)?;
+        // SAFETY: `libc::stat` is a plain C struct valid when zeroed, and
+        // `file` stays open for the call.
+        let mut opened: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `file` is a live descriptor for the duration of the call.
+        if unsafe { libc::fstat(file.as_raw_fd(), &mut opened) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `libc::stat` is a plain C struct valid when zeroed.
+        let mut named: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: the pinned directory descriptor stays open for the call and
+        // `name` is one NUL-terminated component.
+        if unsafe {
+            libc::fstatat(
+                self.dir.as_raw_fd(),
+                name.as_ptr(),
+                &mut named,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(named.st_mode & libc::S_IFMT == libc::S_IFREG
+            && opened.st_dev == named.st_dev
+            && opened.st_ino == named.st_ino)
+    }
+
+    #[cfg(not(unix))]
+    fn stage_is_same_file(&self, _name: &std::ffi::OsStr, _file: &File) -> io::Result<bool> {
+        Ok(true)
     }
 
     /// Best-effort cleanup of a temp file after a failed replacement: the

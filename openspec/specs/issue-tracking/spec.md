@@ -355,6 +355,23 @@ closed and is never sent as a literal bearer token.
   resolver is installed
 - **THEN** the backend sends no bearer derived from the reference text
 
+### Requirement: Kaneo device login waits are bounded
+
+`thegn kaneo login` SHALL wait at most one hour for browser approval, even
+when the server supplies a longer `expires_in` value. When the server omits
+`expires_in` or supplies zero, the login SHALL use a 15-minute timeout.
+
+#### Scenario: Server omits or zeroes expires_in
+
+- **WHEN** the device-code response omits `expires_in` or sets it to zero
+- **THEN** `thegn kaneo login` waits at most 15 minutes for approval
+
+#### Scenario: Server supplies a longer expiry
+
+- **WHEN** the device-code response supplies an `expires_in` value above one
+  hour
+- **THEN** `thegn kaneo login` waits at most one hour for approval
+
 ### Requirement: Kaneo status reports the named instance's API key
 
 `thegn kaneo status` SHALL report whether an API key is configured for the
