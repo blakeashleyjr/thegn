@@ -37,12 +37,43 @@ fn resolves_windows_aliases_and_vendor_paths_but_not_unknown_names() {
 }
 
 #[test]
+fn vendor_path_tzid_resolution_is_linear_in_hostile_input() {
+    // The suffix search only needs IANA-depth candidates; this pins the
+    // depth assumption the bound relies on.
+    assert!(
+        chrono_tz::TZ_VARIANTS
+            .iter()
+            .all(|zone| zone.name().split('/').count() <= super::MAX_IANA_SEGMENTS)
+    );
+    // A remote feed controls the TZID parameter on DTSTART/DTEND up to the
+    // 1 MiB line cap. Rebuilding every suffix of a slash-dense path made
+    // this quadratic: hundreds of gigabytes of copying for one property.
+    let hostile = format!("/{}America/New_York", "x/".repeat(400_000));
+    let started = std::time::Instant::now();
+    assert_eq!(
+        resolve_tzid(&hostile).map(|zone| zone.name()),
+        Some("America/New_York")
+    );
+    let unknown = format!("/{}Nowhere", "x/".repeat(400_000));
+    assert_eq!(resolve_tzid(&unknown), None);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "vendor TZID resolution took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        resolve_tzid("/vendor/America/Argentina/Buenos_Aires").map(|zone| zone.name()),
+        Some("America/Argentina/Buenos_Aires")
+    );
+}
+
+#[test]
 fn no_iana_zone_name_exceeds_the_vendor_suffix_bound() {
-    use super::MAX_ZONE_SEGMENTS;
+    use super::MAX_IANA_SEGMENTS;
 
     for zone in chrono_tz::TZ_VARIANTS {
         assert!(
-            zone.name().split('/').count() <= MAX_ZONE_SEGMENTS,
+            zone.name().split('/').count() <= MAX_IANA_SEGMENTS,
             "{} has more segments than the vendor-path probe considers",
             zone.name()
         );
@@ -70,14 +101,14 @@ fn vendor_path_probes_stay_bounded_for_long_prefixes() {
 
 #[test]
 fn vendor_path_candidates_match_the_unbounded_suffix_walk() {
-    use super::{MAX_ZONE_SEGMENTS, vendor_path_candidates};
+    use super::{MAX_IANA_SEGMENTS, vendor_path_candidates};
 
     // The previous implementation, minus suffixes no IANA name can match.
     fn reference(name: &str) -> Vec<String> {
         let parts: Vec<&str> = name.trim_start_matches('/').split('/').collect();
         (0..parts.len().saturating_sub(1))
             .map(|start| parts[start..].join("/"))
-            .filter(|candidate| candidate.split('/').count() <= MAX_ZONE_SEGMENTS)
+            .filter(|candidate| candidate.split('/').count() <= MAX_IANA_SEGMENTS)
             .collect()
     }
 

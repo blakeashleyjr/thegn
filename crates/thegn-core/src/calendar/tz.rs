@@ -102,6 +102,10 @@ const WINDOWS_TZ_ALIASES: &[(&str, &str)] = &[
     ("China Standard Time", "Asia/Shanghai"),
 ];
 
+/// The deepest IANA zone name has three segments
+/// (`America/Argentina/Buenos_Aires`).
+const MAX_IANA_SEGMENTS: usize = 3;
+
 /// Resolve an iCalendar TZID, including a small set of CLDR Windows aliases
 /// and vendor paths that suffix an IANA zone with a provider namespace.
 pub fn resolve_tzid(name: &str) -> Option<Tz> {
@@ -123,14 +127,10 @@ pub fn resolve_tzid(name: &str) -> Option<Tz> {
     None
 }
 
-/// No IANA zone name has more than three `/`-separated segments
-/// (`America/Argentina/Buenos_Aires`), so a longer suffix can never match.
-const MAX_ZONE_SEGMENTS: usize = 3;
-
 /// The suffixes of a vendor TZID path (`/mozilla.org/20050126_1/America/New_York`)
 /// worth probing as IANA names, longest first.
 ///
-/// Only suffixes of two up to [`MAX_ZONE_SEGMENTS`] segments are returned, and
+/// Only suffixes of two up to [`MAX_IANA_SEGMENTS`] segments are returned, and
 /// they are found by scanning back from the end, so the cost does not grow with
 /// the length of the vendor prefix. Probing every suffix of an attacker-sized
 /// TZID parameter would cost a join and a full zone-table sweep per segment.
@@ -142,7 +142,7 @@ fn vendor_path_candidates(name: &str) -> Vec<&str> {
         .rmatch_indices('/')
         .map(|(i, _)| i + 1)
         .chain(std::iter::once(0))
-        .take(MAX_ZONE_SEGMENTS)
+        .take(MAX_IANA_SEGMENTS)
         .skip(1)
         .map(|start| &path[start..])
         .collect();
