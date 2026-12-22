@@ -1123,6 +1123,27 @@ mod tests {
         assert!(help.contains("regardless of the case option"));
     }
 
+    #[test]
+    fn headless_help_documents_the_search_scope_policy() {
+        // Compare across the formatter's line wrapping.
+        let help = include_str!("../../../docs/help/search-replace.md")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let query = crate::control::required_scope(crate::control::Verb::SearchQuery);
+        let replace = crate::control::required_scope(crate::control::Verb::SearchReplace);
+        assert_eq!(query, crate::control::Scope::Read);
+        assert_eq!(replace, crate::control::Scope::Git);
+        assert!(
+            help.contains(&format!(
+                "`search.query` needs the {} scope; `search.replace` needs the {} scope.",
+                query.as_str(),
+                replace.as_str()
+            )),
+            "docs/help/search-replace.md disagrees with required_scope"
+        );
+    }
+
     // ── regex matcher ───────────────────────────────────────────────────────
     #[test]
     fn regex_captures_recorded() {

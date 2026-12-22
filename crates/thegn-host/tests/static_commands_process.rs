@@ -1171,6 +1171,25 @@ fn search_apply_refusal_reaches_stderr_and_preserves_contents() {
     fixture.close();
 }
 
+#[test]
+fn theme_set_writes_the_selected_config_file() {
+    let mut fixture = Fixture::new();
+    let config = fixture.path("custom.toml");
+    fs::write(&config, "[theme]\npreset = \"storm\"\n").unwrap();
+
+    let output = fixture.run(&["theme", "set", "prism"], Some(&config), false);
+    assert!(output.status.success(), "stderr: {}", output.stderr);
+    let selected = fs::read_to_string(&config).unwrap();
+    assert!(selected.contains("preset = \"prism\""), "{selected}");
+    let default_config = fixture.path("config").join("thegn").join("config.toml");
+    assert!(
+        !default_config.exists(),
+        "theme set wrote {} instead of the selected --config file",
+        default_config.display()
+    );
+    fixture.close();
+}
+
 #[cfg(unix)]
 #[path = "static_cli_support/unix.rs"]
 mod unix;
