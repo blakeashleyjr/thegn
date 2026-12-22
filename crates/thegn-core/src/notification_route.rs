@@ -765,6 +765,7 @@ mod tests {
         // muted worktree regained its toast/desktop/sound whenever a kind-wide
         // route rule also matched.
         let mut cfg = base_cfg();
+        cfg.push.topic = "thegn-alerts".into();
         cfg.rules.push(NotificationRule {
             worktree: Some("*/scratch".into()),
             mute: true,
@@ -777,6 +778,7 @@ mod tests {
                 "desktop".into(),
                 "toast".into(),
                 "sound".into(),
+                "push".into(),
             ]),
             ..Default::default()
         });
@@ -792,6 +794,7 @@ mod tests {
         assert!(!d.desktop, "muted worktree stays off the desktop");
         assert!(!d.toast, "muted worktree raises no toast");
         assert_eq!(d.sound, None, "muted worktree stays silent");
+        assert!(d.push_sinks.is_empty(), "muted worktree does not push");
         // The route rule alone still applies to an unmuted worktree.
         let d2 = decide(
             NotificationKind::TestFailed,
@@ -803,6 +806,10 @@ mod tests {
         );
         assert!(d2.desktop && d2.toast);
         assert_eq!(d2.sound, Some(SoundEmit::Bell));
+        assert!(
+            d2.push_sinks.iter().any(|name| name == "ntfy"),
+            "unmuted worktree still pushes"
+        );
     }
 
     #[test]

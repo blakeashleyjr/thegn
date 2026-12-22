@@ -142,7 +142,7 @@ no matching selector are wildcards; evaluation MUST stop after a rule marked
 #### Scenario: A later route rule does not undo a mute
 
 - **WHEN** a muted worktree's notification also matches a later rule whose
-  `route` lists `desktop`, `toast`, or `sound`
+  `route` lists `desktop`, `toast`, `push`, or `sound`
 - **THEN** the route still decides whether the inbox records it, but the
   ephemeral channels stay muted
 

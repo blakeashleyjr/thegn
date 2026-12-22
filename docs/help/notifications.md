@@ -96,8 +96,10 @@ cannot be resolved is logged by name (never by URL) and its messages count as
 dead letters. Notification text can include branch names, issue titles,
 and log fragments, so route chat sinks with care. Generic webhook text escapes
 CommonMark HTML and entity syntax, and Discord text escapes masked-link syntax
-such as `[label](url)`. Push text drops bidi formatting controls (such as
-U+202E) and treats a CRLF line ending as one line break. `thegn doctor` performs an
+such as `[label](url)`. Rendered webhook, Discord, and Slack text drops bidi
+formatting controls (such as U+202E) and treats a CRLF line ending as one line
+break; ntfy publishes the raw notification body and does not yet apply this
+sanitization. `thegn doctor` performs an
 offline configuration/request-shape probe and never posts a test message.
 
 ## The notifications overlay
