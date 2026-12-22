@@ -282,7 +282,11 @@ pub const RELOAD_CLASSES: &[(&str, ReloadClass, ReloadHook)] = &[
     // Read when `thegn job run` starts and when the daemon reconciles at start.
     ("jobs.*", NextUse, H::None),
     ("pipeline.*", NextUse, H::None),
-    // Workflow selection, pause policy, and charts are read on the next run.
+    // The event loop publishes `current_config = new_cfg` on reload, so the
+    // pause switch is observed from the shared snapshot by the active workflow.
+    ("workflow.paused", Live, H::None),
+    // Workflow selection and charts are read on the next run; the pause switch
+    // is applied live from the shared config snapshot above.
     ("workflow.*", NextUse, H::None),
     ("workflows.*", NextUse, H::None),
     ("skills.*", NextUse, H::None),
@@ -416,7 +420,16 @@ fn as_table(value: &Value) -> MaybeTable<'_> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test-only: how many nodes the current thread's `diff_into` walk visited,
+    /// so a regression test can bound sibling traversal after the cap.
+    static DIFF_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn diff_into(path: &str, old: &Value, new: &Value, out: &mut Vec<String>) {
+    #[cfg(test)]
+    DIFF_VISITS.with(|visits| visits.set(visits.get() + 1));
     if out.len() > MAX_CHANGED_KEYS || old == new {
         return;
     }
@@ -440,6 +453,11 @@ fn diff_into(path: &str, old: &Value, new: &Value, out: &mut Vec<String>) {
     keys.sort();
     keys.dedup();
     for key in keys {
+        // Once the cap is exceeded the result will be truncated anyway: stop
+        // before looking up further siblings or building their joined paths.
+        if out.len() > MAX_CHANGED_KEYS {
+            break;
+        }
         let a = old_map.and_then(|map| map.get(key)).unwrap_or(&Value::Null);
         let b = new_map.and_then(|map| map.get(key)).unwrap_or(&Value::Null);
         diff_into(&join(path, key), a, b, out);
@@ -828,6 +846,12 @@ mod tests {
     }
 
     #[test]
+    fn workflow_pause_is_live_via_the_republished_config_snapshot() {
+        assert_eq!(class_for("workflow.paused"), Some((Live, H::None)));
+        assert_eq!(class_for("workflow.default"), Some((NextUse, H::None)));
+    }
+
+    #[test]
     fn diff_values_names_nested_leaves_and_compares_arrays_whole() {
         let old = json!({"a": 1, "t": {"x": 1, "y": [1, 2]}, "m": {"k1": {"v": 1}}});
         let new =
@@ -861,6 +885,26 @@ mod tests {
         assert!(plan.truncated);
         assert!(plan.runs(H::Weather));
         assert!(!plan.is_empty());
+    }
+
+    #[test]
+    fn diff_values_stops_traversing_siblings_once_the_cap_is_exceeded() {
+        let old = json!({});
+        let mut big = serde_json::Map::new();
+        for i in 0..2000 {
+            big.insert(format!("k{i:05}"), json!(i));
+        }
+        DIFF_VISITS.with(|visits| visits.set(0));
+        let keys = diff_values(&old, &Value::Object(big));
+        assert_eq!(keys.len(), MAX_CHANGED_KEYS);
+        assert_eq!(keys.last().map(String::as_str), Some(TRUNCATED));
+        // One visit for the root plus at most the entries needed to prove the
+        // overflow — not one per sibling in the 2000-key map.
+        let visits = DIFF_VISITS.with(|visits| visits.get());
+        assert!(
+            visits <= MAX_CHANGED_KEYS + 2,
+            "diff visited {visits} nodes for a 2000-key map"
+        );
     }
 
     fn parse(toml_text: &str) -> Config {

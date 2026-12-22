@@ -1539,6 +1539,27 @@ fn rejection_detail_preserves_quoted_separator_keys_and_location() {
 }
 
 #[test]
+fn rejection_detail_keeps_ssh_destination_key_and_redacts_value() {
+    let env = TestEnv::default();
+    let detail = rejection_detail(&LayerInputs {
+        defaults: Config::default(),
+        base: SourceInput::bytes(
+            "base",
+            false,
+            b"[sandbox.remote]\nhost = \"-oProxyCommand=id\"\n",
+        ),
+        profile: None,
+        env: &env,
+        overrides: &[],
+        paths: &path_context(),
+    })
+    .expect("invalid SSH destination detail");
+    assert!(detail.contains("sandbox.remote.host"), "{detail}");
+    assert!(detail.contains("(line 2, column 8)"), "{detail}");
+    assert!(!detail.contains("ProxyCommand"), "{detail}");
+}
+
+#[test]
 fn rejection_detail_names_semantically_invalid_client_scope_override() {
     let clean = TestEnv::default();
     let overrides = ["client.scope.media=both".to_string()];
@@ -1553,6 +1574,45 @@ fn rejection_detail_names_semantically_invalid_client_scope_override() {
     .expect("invalid client scope override detail");
     assert!(detail.contains("client.scope.media"), "{detail}");
     assert!(!detail.contains("=both"), "{detail}");
+}
+
+#[test]
+fn rejection_detail_names_invalid_spend_override() {
+    let clean = TestEnv::default();
+    for (override_value, expected) in [
+        (
+            "placement.max_monthly_spend=-5.0",
+            "--set placement.max_monthly_spend:",
+        ),
+        (
+            "placement.price.hetzner:cx32=-0.5",
+            "--set placement.price.hetzner:cx32:",
+        ),
+    ] {
+        let overrides = [override_value.to_string()];
+        let paths = path_context();
+        let inputs = || LayerInputs {
+            defaults: Config::default(),
+            base: SourceInput::bytes("base", false, b""),
+            profile: None,
+            env: &clean,
+            overrides: &overrides,
+            paths: &paths,
+        };
+        assert!(
+            matches!(
+                admit_layers(inputs()),
+                Err(ConfigAdmissionError::SemanticInvalid)
+            ),
+            "{override_value}"
+        );
+        let detail = rejection_detail(&inputs()).expect("invalid spend override detail");
+        assert!(detail.starts_with(expected), "{override_value}: {detail}");
+        assert!(
+            !detail.contains("configuration:"),
+            "{override_value}: {detail}"
+        );
+    }
 }
 
 #[test]
@@ -1983,4 +2043,156 @@ fn cli_override_with_an_empty_key_is_cli_invalid_not_oversized() {
     );
     let detail = super::rejection_detail(&inputs()).expect("a detail names the refusal");
     assert!(detail.starts_with("--set"), "{detail}");
+}
+
+#[test]
+fn admission_accepts_workflow_next_string_and_conditional_rules() {
+    let env = TestEnv::default();
+    let source = br#"
+[workflow]
+default = "pipeline"
+
+[workflows.named]
+[[workflows.named.steps]]
+name = "implement"
+kind = "implement"
+next = "gate"
+[[workflows.named.steps]]
+name = "gate"
+kind = "gate"
+tasks = ["check"]
+next = [{ if = { label = "ready" }, goto = "land" }, { goto = "land" }]
+[[workflows.named.steps]]
+name = "land"
+kind = "land"
+
+[[tasks]]
+name = "check"
+command = "true"
+"#;
+    let result = admit_layers(LayerInputs {
+        defaults: Config::default(),
+        base: SourceInput::bytes("base", false, source),
+        profile: Some(SourceInput::bytes("profile", true, b"[workflow]\npaused = true\n")),
+        env: &env,
+        overrides: &["workflow.default=named".to_string()],
+        paths: &path_context(),
+    });
+    assert!(
+        result.is_ok(),
+        "both supported next shapes should admit: {result:?}"
+    );
+}
+
+#[test]
+fn admission_preserves_legacy_pipeline_chart_through_unrelated_override() {
+    let env = TestEnv::default();
+    let overrides = ["update.check=true".to_string()];
+    let result = admit_layers(LayerInputs {
+        defaults: Config::default(),
+        base: SourceInput::bytes(
+            "base",
+            false,
+            b"[[agents]]\nname='worker'\ncommand='claude'\n\n[[pipeline.stages]]\nname='code'\nagent='worker'\nprompt='Implement.'\n",
+        ),
+        profile: None,
+        env: &env,
+        overrides: &overrides,
+        paths: &path_context(),
+    })
+    .expect("valid legacy chart plus unrelated override admits");
+    let workflow = &result.config().workflows["pipeline"];
+    assert!(workflow.reserved);
+    assert_eq!(workflow.steps.len(), 1);
+    assert_eq!(workflow.steps[0].name, "code");
+    assert_eq!(workflow.steps[0].prompt.as_deref(), Some("Implement."));
+    assert!(result.config().update.check.unwrap_or(false));
+}
+
+#[test]
+fn admission_rebuilds_legacy_chart_after_profile_changes_pipeline_stages() {
+    let env = TestEnv::default();
+    let result = admit_layers(LayerInputs {
+        defaults: Config::default(),
+        base: SourceInput::bytes(
+            "base",
+            false,
+            b"[[agents]]\nname='worker'\ncommand='claude'\n\n[[pipeline.stages]]\nname='code'\nagent='worker'\nprompt='Implement.'\n",
+        ),
+        profile: Some(SourceInput::bytes(
+            "profile",
+            true,
+            b"[[pipeline.stages]]\nname='review'\nagent='worker'\nprompt='Review.'\n",
+        )),
+        env: &env,
+        overrides: &[],
+        paths: &path_context(),
+    })
+    .expect("profile legacy chart admits");
+    let workflow = &result.config().workflows["pipeline"];
+    assert!(workflow.reserved);
+    assert_eq!(workflow.steps.len(), 1);
+    assert_eq!(workflow.steps[0].name, "review");
+    assert_eq!(workflow.steps[0].prompt.as_deref(), Some("Review."));
+}
+
+#[test]
+fn admission_rejects_user_pipeline_and_unknown_nested_workflow_fields() {
+    let env = TestEnv::default();
+    let sources: [&[u8]; 2] = [
+        b"[workflows.pipeline]\n[[workflows.pipeline.steps]]\nname='user'\nkind='land'\n",
+        b"[workflows.named]\n[[workflows.named.steps]]\nname='step'\nkind='land'\nunknown_nested=true\n",
+    ];
+    for source in sources {
+        let result = admit_layers(LayerInputs {
+            defaults: Config::default(),
+            base: SourceInput::bytes("base", false, source),
+            profile: None,
+            env: &env,
+            overrides: &[],
+            paths: &path_context(),
+        });
+        assert!(
+            matches!(
+                result,
+                Err(ConfigAdmissionError::SchemaInvalid | ConfigAdmissionError::SemanticInvalid)
+            ),
+            "invalid workflow configuration must be rejected: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn generated_config_schema_accepts_next_forms_and_rejects_invalid_next_shape() {
+    let schema = crate::schema_compat::RootSchema::for_type::<Config>();
+    let accepted = serde_json::json!({
+        "workflows": { "named": { "steps": [
+            { "name": "one", "kind": "agent", "next": "two" },
+            { "name": "two", "kind": "gate", "next": [
+                { "if": { "label": "ready" }, "goto": "land" },
+                { "goto": "land" }
+            ], "tasks": ["check"] },
+            { "name": "land", "kind": "land" }
+        ] } }
+    });
+    assert!(
+        crate::config_validate::validate_schema_value_with_root(&accepted, &schema).is_empty()
+    );
+
+    let rejected = serde_json::json!({
+        "workflows": { "named": { "steps": [
+            { "name": "one", "kind": "agent", "next": [
+                { "goto": "two" }
+            ] }
+        ] } }
+    });
+    let invalid_shape = serde_json::json!({
+        "workflows": { "named": { "steps": [
+            { "name": "one", "kind": "implement", "next": 7 }
+        ] } }
+    });
+    assert!(crate::config_validate::validate_schema_value_with_root(&rejected, &schema).is_empty());
+    assert!(
+        !crate::config_validate::validate_schema_value_with_root(&invalid_shape, &schema).is_empty()
+    );
 }

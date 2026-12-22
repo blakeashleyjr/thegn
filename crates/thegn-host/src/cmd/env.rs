@@ -2337,8 +2337,15 @@ pub(crate) fn resolve_for(
     let wt = super::resolve_worktree(worktree)
         .to_string_lossy()
         .into_owned();
+    resolve_for_resolved(cfg, &wt)
+}
+
+/// `resolve_for` for a worktree path the caller has already resolved, so a
+/// caller that also needs the path does not resolve it (and spawn
+/// `git rev-parse`) a second time.
+pub(crate) fn resolve_for_resolved(cfg: &Config, wt: &str) -> Result<thegn_core::env::Environment> {
     let db = Db::open_read_only_current()?;
-    resolve_for_with_db(cfg, &wt, db.as_ref())
+    resolve_for_with_db(cfg, wt, db.as_ref())
 }
 
 /// Resolve `wt` using the caller's read-only state snapshot. Fleet report

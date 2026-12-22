@@ -19,6 +19,17 @@ pub(crate) fn make_world_readable_for_test(path: &std::path::Path) -> io::Result
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644))
 }
 
+/// Columns of the terminal attached to stdout, when stdout is a terminal.
+#[cfg(feature = "iroh")]
+pub(crate) fn stdout_columns() -> Option<usize> {
+    // SAFETY: an all-zero `winsize` is a valid value of this plain C struct.
+    let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+    // SAFETY: TIOCGWINSZ only writes a `winsize` into the live struct we pass;
+    // a non-terminal stdout makes it fail with ENOTTY and leaves `ws` untouched.
+    let rc = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) };
+    (rc == 0 && ws.ws_col > 0).then_some(usize::from(ws.ws_col))
+}
+
 impl<R: std::io::Read + std::os::fd::AsRawFd> super::GatePipe for R {
     fn set_nonblocking(&self) -> io::Result<()> {
         // SAFETY: fcntl changes only the status flags on our owned pipe descriptor.

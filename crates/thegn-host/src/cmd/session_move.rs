@@ -339,7 +339,13 @@ fn source_migration_guard(
 }
 
 fn fill_bundle_audit(audit: &mut MigrationAudit, bundle: &MigrationBundle, history: HistoryPolicy) {
-    let imported = thegn_core::session_migration::imported_bundle(bundle, history);
+    // `imported_bundle(bundle, history)` copies the whole bundle (including
+    // scrollback) only to clear `notes` under Drop; count the kept note rows
+    // directly so the preflight audit never copies opaque payloads.
+    let dispatch_notes = match history {
+        HistoryPolicy::Include => bundle.notes.len(),
+        HistoryPolicy::Drop => 0,
+    };
     audit.groups = bundle
         .groups
         .iter()
@@ -351,7 +357,7 @@ fn fill_bundle_audit(audit: &mut MigrationAudit, bundle: &MigrationBundle, histo
         group_tabs: bundle.groups.iter().map(|group| group.tabs.len()).sum(),
         ui_state: bundle.ui_state.len(),
         dispatches: bundle.dispatches.len(),
-        dispatch_notes: imported.notes.len(),
+        dispatch_notes,
         attention: 0,
     };
 }
@@ -1483,6 +1489,27 @@ mod tests {
             "SECRET_PIN",
         ] {
             assert!(!encoded.contains(secret), "audit leaked {secret}");
+        }
+    }
+
+    #[test]
+    fn fill_bundle_audit_does_not_clone_large_scrollback() {
+        const PAYLOAD_BYTES: usize = 1024 * 1024;
+        let mut tab = migration_tab(0, "");
+        tab.scrollback_snapshot = "s".repeat(PAYLOAD_BYTES);
+        let bundle = migration_bundle_with_tabs(vec![tab]);
+        for policy in [HistoryPolicy::Drop, HistoryPolicy::Include] {
+            let mut audit = MigrationAudit::new("source", "target", "/worktree", false);
+            let (_, counts) = crate::proc_workload_alloc::measure(|| {
+                fill_bundle_audit(&mut audit, &bundle, policy);
+            });
+            assert_eq!(audit.counts.group_tabs, 1);
+            assert_eq!(audit.counts.dispatch_notes, 0);
+            assert!(
+                counts.requested_bytes < (PAYLOAD_BYTES / 4) as u64,
+                "{policy:?} audit allocated {} bytes for a {PAYLOAD_BYTES}-byte scrollback payload",
+                counts.requested_bytes
+            );
         }
     }
 

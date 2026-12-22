@@ -168,7 +168,7 @@ structural mode explains what is missing while the textual tiers keep working.
 
 Externally invokable search operations SHALL be `thegn_core::capability::CATALOG`
 rows gated by `required_scope(verb)`: `search.query` (read scope; the
-`thegn search` CLI verb with JSON output) and `search.replace` (write scope;
+`thegn search` CLI verb with JSON output) and `search.replace` (git scope;
 `thegn search --replace` prints a plan, `--apply` performs it through the
 guarded write path). No surface may carry a second policy table; the MCP
 projection of `search.replace` follows the write-MCP scope-gating work and is
@@ -198,9 +198,9 @@ recorded as a listed gap until it lands.
 The `--apply` flag requires `--replace`; it cannot be used by itself as a
 headless write request.
 
-#### Scenario: Apply requires the write scope
+#### Scenario: Apply requires the git scope
 
-- **WHEN** a caller holding only the read scope invokes the
-  `search.replace` verb
+- **WHEN** a caller holding only the read scope, or only the write scope,
+  invokes the `search.replace` verb
 - **THEN** the operation is refused by the scope check shared with every
   other catalog surface
