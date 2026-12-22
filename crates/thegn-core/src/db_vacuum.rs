@@ -1136,7 +1136,7 @@ mod tests {
             db.conn().execute("INSERT INTO notifications(kind,issue_id,message,created_at_ms,read,worktree_path) VALUES(?1,'1','m',?2,?3,'')", params![kind, old, read]).unwrap();
         }
         let counted = db.expired_read_notification_count(now).unwrap();
-        // The startup prune `thegn db vacuum` pre-counts for.
+        // The startup prune deletes the same rows.
         let pruned = db
             .prune_notifications(NOTIFICATION_READ_RETENTION_SECS)
             .unwrap();

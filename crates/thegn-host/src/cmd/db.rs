@@ -143,19 +143,16 @@ pub fn run(action: Action) -> Result<()> {
             tidy_failures_result(failed)
         }
         Action::Vacuum { dry_run, json } => {
-            let startup_pruned = if dry_run {
-                0
-            } else {
-                startup_prunable_notifications(
-                    &thegn_core::db::state_db_path(),
-                    thegn_core::util::now(),
-                )
-            };
             let db = if dry_run {
                 Db::open_read_only_current()?
                     .ok_or_else(|| anyhow::anyhow!("state database does not exist yet"))?
             } else {
                 Db::open()?
+            };
+            let startup_pruned = if dry_run {
+                0
+            } else {
+                db.startup_pruned_notifications()
             };
             let before = db.space()?;
             if !json {
@@ -225,6 +222,7 @@ fn open_read_only_current_or_immutable(path: &Path) -> Result<Option<Db>> {
 /// read-only view cannot open or query (no schema yet, a snapshot torn by a
 /// concurrent writer) counts as zero instead of failing the maintenance run,
 /// and the writable open that follows reports any real fault.
+#[cfg(test)]
 fn startup_prunable_notifications(path: &Path, now: i64) -> usize {
     let counted = open_read_only_current_or_immutable(path).and_then(|db| match db {
         Some(db) => db.expired_read_notification_count(now),

@@ -600,6 +600,32 @@ whose old start dates still generate current occurrences.
 - **THEN** non-recurring events that ended long ago are removed and recurring
   events are kept
 
+### Requirement: Startup pruning is best-effort under write contention
+
+The once-per-process startup prune SHALL run as a single immediate write
+transaction that gives up at once, without waiting out the SQLite busy
+timeout, when another connection holds the write lock. A skipped prune SHALL
+NOT fail the database open or delete any rows. The once-per-process flag SHALL
+still be consumed by a skipped attempt, so the same process does not retry it;
+a later process opening the database SHALL attempt the prune again. The growth
+bounds for expired read notifications, attention rows, and the event cache
+therefore remain best-effort: under sustained write contention expired rows may
+persist until a later open, but startup never stalls behind a writer. The
+retention predicates and recurrence-master protection are unchanged.
+
+#### Scenario: Another connection holds the write lock during startup
+
+- **WHEN** a process opens the state database while another connection holds
+  the write lock
+- **THEN** the startup prune returns without waiting, the open succeeds, and
+  the prune deletes nothing
+
+#### Scenario: A later process tries the skipped prune again
+
+- **WHEN** the next process opens the database after the write lock is released
+- **THEN** it attempts the startup prune again and removes expired rows within
+  the growth bounds
+
 ### Requirement: The PR queue is persisted in the state database
 
 The state database SHALL carry a `pr_queue` table keyed by repository and pull
