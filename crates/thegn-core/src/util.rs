@@ -1139,9 +1139,37 @@ pub const HOST_ENV_ALLOW_EXACT: &[&str] = &[
 /// - `NIX_*` — dev-shell plumbing (`NIX_PATH`, `NIX_PROFILES`, …).
 /// - `THEGN_*` — our own non-secret context markers (profile, sandbox flag).
 ///
-/// None of these families carry credentials; secrets ship under distinct names
-/// (`*_TOKEN`/`*_KEY`/…) that no family matches.
+/// A family match is not enough on its own: a credential-shaped name inside a
+/// family (`THEGN_INBOX_SECRET`, the documented inbox HMAC key, or
+/// `THEGN_SIGNING_KEY`) is dropped unless it is one of the instance-routing
+/// variables in [`crate::instance::INSTANCE_VARS`], which panes deliberately
+/// inherit. Exact names and explicit `extra` re-admits are unaffected.
 pub const HOST_ENV_ALLOW_PREFIX: &[&str] = &["LC_", "XDG_", "DBUS_", "NIX_", "THEGN_"];
+
+/// Whether a prefix family admits `key`: it must match a family, and a
+/// credential-shaped name must be an instance-routing variable.
+fn host_env_prefix_admits(key: &str) -> bool {
+    HOST_ENV_ALLOW_PREFIX.iter().any(|p| key.starts_with(p))
+        && (!host_env_credential_shaped(key) || crate::instance::INSTANCE_VARS.contains(&key))
+}
+
+/// Names that carry a secret value rather than infrastructure or a locator.
+fn host_env_credential_shaped(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    [
+        "TOKEN",
+        "SECRET",
+        "PASSWORD",
+        "PASSWD",
+        "CREDENTIAL",
+        "PRIVATE_KEY",
+    ]
+    .iter()
+    .any(|word| upper.contains(word))
+        || ["_KEY", "_APIKEY", "_AUTH", "_PASS"]
+            .iter()
+            .any(|suffix| upper.ends_with(suffix))
+}
 
 /// Process-global extra allowlist (config `[sandbox] host_env_allow`), set once
 /// at startup. Same write-once holder pattern as the render-time caps/palette:
@@ -1172,7 +1200,7 @@ where
     vars.into_iter()
         .filter(|(k, _)| {
             HOST_ENV_ALLOW_EXACT.contains(&k.as_str())
-                || HOST_ENV_ALLOW_PREFIX.iter().any(|p| k.starts_with(p))
+                || host_env_prefix_admits(k)
                 || extra.iter().any(|e| e == k)
         })
         .collect()
@@ -1188,9 +1216,7 @@ where
         .filter(|(key, _)| {
             key.to_str().is_some_and(|key| {
                 HOST_ENV_ALLOW_EXACT.contains(&key)
-                    || HOST_ENV_ALLOW_PREFIX
-                        .iter()
-                        .any(|prefix| key.starts_with(prefix))
+                    || host_env_prefix_admits(key)
                     || extra.iter().any(|allowed| allowed == key)
             })
         })
@@ -1578,7 +1604,7 @@ pub fn resync_ff_checkout(root: &Path, branch: &str, old: &str, new: &str) -> Re
     {
         return ResyncOutcome::Skipped("checkout has uncommitted changes");
     }
-    if git_ok(root, &["read-tree", "-m", "-u", old, new]) {
+    if git_ok_fenced(root, &["read-tree", "-m", "-u", old, new]) {
         ResyncOutcome::Healed
     } else {
         ResyncOutcome::Failed
@@ -1887,7 +1913,7 @@ pub fn resync_branch_checkouts(
             // heals instead of being reported as a manual chore. A genuine
             // overlap still refuses, and is reported.
             if outcome == ResyncOutcome::Skipped("checkout has uncommitted changes") {
-                outcome = if git_ok(&path, &["read-tree", "-m", "-u", old, new]) {
+                outcome = if git_ok_fenced(&path, &["read-tree", "-m", "-u", old, new]) {
                     ResyncOutcome::Healed
                 } else {
                     // git refused: the local edits genuinely overlap the landed
@@ -2766,6 +2792,15 @@ pub fn sh_join(argv: &[String]) -> String {
 /// Run `git -C <dir> <args...>`, returning success (stdout/stderr discarded).
 pub fn git_ok(dir: &Path, args: &[&str]) -> bool {
     git_ok_with_policy(dir, args, &bounded_git_read_policy())
+}
+
+/// [`git_ok`] for host-automatic mutations: repository hooks are fenced off
+/// (THE-225). `read-tree -m -u` runs the repository's `post-index-change` hook,
+/// and the checkout resync fires on its own after a ref move, so an unfenced
+/// run would execute whatever a worker planted in the shared hooks directory.
+fn git_ok_fenced(dir: &Path, args: &[&str]) -> bool {
+    let cancel = AtomicBool::new(false);
+    crate::git_run::git_run_fenced(dir, args, &bounded_git_read_policy(), &cancel).is_success()
 }
 
 fn git_ok_with_policy(dir: &Path, args: &[&str], policy: &crate::git_run::GitPolicy) -> bool {
@@ -4265,6 +4300,55 @@ mod tests {
     }
 
     #[test]
+    fn host_env_prefix_families_drop_credential_shaped_names() {
+        let input = vec![
+            ("THEGN_INBOX_SECRET".to_string(), "hmac-key".to_string()),
+            ("THEGN_SIGNING_KEY".to_string(), "k".to_string()),
+            ("THEGN_API_TOKEN".to_string(), "t".to_string()),
+            ("THEGN_SANDBOX_AUTH".to_string(), "a".to_string()),
+            (
+                "NIX_ACCESS_TOKENS".to_string(),
+                "github.com=ghp_x".to_string(),
+            ),
+            ("XDG_DB_PASSWORD".to_string(), "p".to_string()),
+            // Instance routing is a deliberate pane contract and stays.
+            ("THEGN_CONTROL_TOKEN".to_string(), "tgc_x".to_string()),
+            ("THEGN_CONTROL_ADDR".to_string(), "127.0.0.1:1".to_string()),
+            // Non-secret family members stay.
+            ("THEGN_PROFILE".to_string(), "work".to_string()),
+            ("XDG_RUNTIME_DIR".to_string(), "/run/user/1000".to_string()),
+            (
+                "THEGN_DATABASE_MIGRATION_AUTHORITY".to_string(),
+                "x".to_string(),
+            ),
+        ];
+        let kept = |out: Vec<(String, String)>| -> Vec<String> {
+            out.into_iter().map(|(k, _)| k).collect()
+        };
+        let expected = vec![
+            "THEGN_CONTROL_TOKEN".to_string(),
+            "THEGN_CONTROL_ADDR".to_string(),
+            "THEGN_PROFILE".to_string(),
+            "XDG_RUNTIME_DIR".to_string(),
+            "THEGN_DATABASE_MIGRATION_AUTHORITY".to_string(),
+        ];
+        assert_eq!(kept(filter_host_env(input.clone(), &[])), expected);
+        let os_input = input
+            .iter()
+            .map(|(k, v)| (OsString::from(k), OsString::from(v)));
+        let os_kept: Vec<String> = filter_host_env_os(os_input, &[])
+            .into_iter()
+            .map(|(k, _)| k.into_string().unwrap())
+            .collect();
+        assert_eq!(os_kept, expected);
+        // An explicit re-admit still wins for a name the operator chose.
+        assert_eq!(
+            kept(filter_host_env(input, &["THEGN_INBOX_SECRET".to_string()]))[0],
+            "THEGN_INBOX_SECRET"
+        );
+    }
+
+    #[test]
     fn host_env_filter_extra_readmits_named_var() {
         let input = vec![("SSH_AUTH_SOCK".to_string(), "/tmp/agent".to_string())];
         // Not admitted by default…
@@ -5231,6 +5315,58 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(dir.join("a.txt")).unwrap(),
             "MINE\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir); // best-effort: test cleanup: scratch removal must never fail the test
+    }
+
+    /// Plant a `post-index-change` hook that records each run in `.git/hook-ran`.
+    #[cfg(unix)]
+    fn plant_index_hook(dir: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let marker = dir.join(".git").join("hook-ran");
+        let hook = dir.join(".git").join("hooks").join("post-index-change");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        std::fs::write(
+            &hook,
+            format!("#!/bin/sh\necho ran >> '{}'\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        marker
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resync_ff_checkout_never_runs_repository_hooks() {
+        let (dir, c0, c1) = drifted_repo("hookfence");
+        let marker = plant_index_hook(&dir);
+        assert_eq!(
+            resync_ff_checkout(&dir, "main", &c0, &c1),
+            ResyncOutcome::Healed
+        );
+        assert!(dir.join("a.txt").exists());
+        assert!(
+            !marker.exists(),
+            "host-automatic read-tree must not run the post-index-change hook"
+        );
+        let _ = std::fs::remove_dir_all(&dir); // best-effort: test cleanup: scratch removal must never fail the test
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resync_branch_checkouts_dirty_retry_never_runs_repository_hooks() {
+        let (dir, c0, c1) = drifted_repo("hookfence-dirty");
+        let marker = plant_index_hook(&dir);
+        // An unrelated edit makes the guarded path skip, so the retry's own
+        // `read-tree -m -u` is the one that heals.
+        std::fs::write(dir.join("base.txt"), "MY EDIT\n").unwrap();
+        let results = resync_branch_checkouts(&dir, "main", &c0, &c1);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].outcome, ResyncOutcome::Healed);
+        assert!(dir.join("a.txt").exists());
+        assert!(
+            !marker.exists(),
+            "host-automatic read-tree must not run the post-index-change hook"
         );
         let _ = std::fs::remove_dir_all(&dir); // best-effort: test cleanup: scratch removal must never fail the test
     }
