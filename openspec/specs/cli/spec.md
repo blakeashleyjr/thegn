@@ -841,6 +841,34 @@ active), printed verbatim.
 - **THEN** the verb exits non-zero with the nothing-active message rather than
   waiting forever or returning instantly against a parked row
 
+### Requirement: Dispatch wait joins a set of rows
+
+`thegn dispatch wait --rows <id>,<id>,… --all` SHALL return only when the
+session behind every listed roster row has exited, and SHALL report each listed
+row's exit status. Every listed id SHALL name a roster row: an unknown row SHALL
+be refused before any waiting starts. A listed row already past
+spawning/running SHALL count as exited with the exit code the roster recorded;
+a queued row and a spawning/running row without a session SHALL be refused by
+name. `--rows` and `--all` SHALL be given together and SHALL NOT combine with
+`--row` or `--any`.
+
+#### Scenario: A join returns when the last row exits
+
+- **WHEN** `dispatch wait --rows 12,13,14 --all --json` targets three running
+  rows and their sessions exit one after another
+- **THEN** the verb returns after the last exit with exit code 0 and JSON whose
+  `rows` lists each row with its `exit_code`
+
+#### Scenario: A join that times out names the rows still running
+
+- **WHEN** `--timeout` elapses while some listed rows are still running
+- **THEN** the verb exits 2 and its output lists the rows still running
+
+#### Scenario: A join refuses an unknown row
+
+- **WHEN** one of the listed ids names no roster row
+- **THEN** the verb exits non-zero naming that id without waiting on any row
+
 ### Requirement: Dispatch commit concludes a pending merge and does not retry a plain hook rejection
 
 `thegn dispatch commit` SHALL conclude a pending merge even when staging leaves

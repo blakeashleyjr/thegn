@@ -307,6 +307,10 @@ pub enum Action {
     /// wake primitive). A session that already exited answers immediately from
     /// the daemon's tombstone; one reaped past the tombstone TTL reports as
     /// gone. Exit 0 on the wake, 2 (retryable) on timeout.
+    ///
+    /// `--rows 12,13,14 --all` is the join: it returns only once every listed
+    /// row's session has exited and reports each row's exit status. A timeout
+    /// exits 2 and lists the rows still running.
     Wait {
         /// The roster row to wait on (see `dispatch list`).
         #[arg(long)]
@@ -315,6 +319,19 @@ pub enum Action {
         /// default when neither flag is given; the first exit wakes.
         #[arg(long, conflicts_with = "row")]
         any: bool,
+        /// The roster rows to join, comma-separated; needs `--all`. A row
+        /// that already finished counts as exited; an unknown row is refused
+        /// before any waiting starts.
+        #[arg(
+            long,
+            value_delimiter = ',',
+            requires = "all",
+            conflicts_with_all = ["row", "any"]
+        )]
+        rows: Vec<i64>,
+        /// Wait until every row in `--rows` has exited, not just the first.
+        #[arg(long, requires = "rows", conflicts_with_all = ["row", "any"])]
+        all: bool,
         /// Milliseconds before giving up (exit 2). Omit to wait forever.
         #[arg(long)]
         timeout: Option<i64>,
@@ -746,10 +763,18 @@ fn run_with_db(cfg: &Config, action: Action, db_override: Option<&Db>) -> Result
         } => crate::cmd::dispatch_commit::run(cfg, id, &msg_file, &trailer, json),
         Action::Gate { id, json } => gate::run(cfg, id, json),
         Action::Wait {
+            rows,
+            all: true,
+            timeout,
+            json,
+            ..
+        } => wait_all(cfg, &rows, timeout, json),
+        Action::Wait {
             row,
             any,
             timeout,
             json,
+            ..
         } => wait(cfg, row, any, timeout, json),
         Action::Report { id, text, json } => report(cfg, id, &text, json),
         Action::Note { id, text, json } => note(id, &text, json),
@@ -4019,22 +4044,14 @@ where
     }
 }
 
-async fn wait_wake(
-    cfg: &Config,
+/// One daemon `exited` wait per target, each bounded by `timeout` when given.
+/// Dropping the returned set cancels the waits still pending.
+fn spawn_exit_waits(
+    client: thegn_svc::control::client::ControlClient,
     targets: Vec<FencedWaitTarget>,
     timeout: Option<i64>,
-    json: bool,
-) -> Result<()> {
-    let client = match crate::cmd::session::connect(cfg).await {
-        Ok(c) => c,
-        Err(e) => {
-            if json {
-                outln!("{}", serde_json::json!({ "error": "no_daemon" }));
-            }
-            return Err(e);
-        }
-    };
-    // One wait per target; the client is shared behind an Arc.
+) -> tokio::task::JoinSet<(FencedWaitTarget, anyhow::Result<serde_json::Value>)> {
+    // The client is shared behind an Arc.
     let client = std::sync::Arc::new(client);
     let mut set = tokio::task::JoinSet::new();
     for t in targets {
@@ -4065,6 +4082,25 @@ async fn wait_wake(
             (t, out)
         });
     }
+    set
+}
+
+async fn wait_wake(
+    cfg: &Config,
+    targets: Vec<FencedWaitTarget>,
+    timeout: Option<i64>,
+    json: bool,
+) -> Result<()> {
+    let client = match crate::cmd::session::connect(cfg).await {
+        Ok(c) => c,
+        Err(e) => {
+            if json {
+                outln!("{}", serde_json::json!({ "error": "no_daemon" }));
+            }
+            return Err(e);
+        }
+    };
+    let mut set = spawn_exit_waits(client, targets, timeout);
     // The first wake wins and dropping the set cancels the remaining waits
     // (JoinSet's cancel-on-drop). A `matched: false` is a timeout answer, not a
     // wake: keep listening for the others until every target has answered, so
@@ -4143,6 +4179,225 @@ async fn wait_wake(
         outln!("timeout waiting on the dispatch wake");
     }
     std::process::exit(crate::cmd::EXIT_RETRYABLE);
+}
+
+/// `dispatch wait --rows … --all` — the join. Like the single-row form, the
+/// roster read and the selection stay synchronous and before the connect, so
+/// an unknown row is refused before any waiting starts and a join whose rows
+/// all finished already answers from the roster without a daemon.
+fn wait_all(cfg: &Config, ids: &[i64], timeout: Option<i64>, json: bool) -> Result<()> {
+    if timeout.is_some_and(|ms| ms <= 0) {
+        return Err(crate::public_refusal(
+            "dispatch wait --timeout must be greater than zero milliseconds",
+        ));
+    }
+    let db = Db::open()?;
+    let (rows, live) = join_selection(&db, ids)?;
+    let rt = tokio::runtime::Runtime::new()?;
+    let rows = rt.block_on(wait_join(cfg, rows, live, timeout, json))?;
+    let infrastructure_unknown = rows
+        .iter()
+        .any(|r| r.handoff == Some(pipeline_run::HandoffOutcome::InfrastructureUnknown));
+    let running = join_running(&rows);
+    if json {
+        super::emit_json(&join_json(&rows))?;
+    } else {
+        for line in join_human(&rows) {
+            outln!("{line}");
+        }
+    }
+    if !running.is_empty() || infrastructure_unknown {
+        std::process::exit(crate::cmd::EXIT_RETRYABLE);
+    }
+    Ok(())
+}
+
+/// One listed row's state in a join.
+#[derive(Debug, Clone)]
+struct JoinRow {
+    target: WaitTarget,
+    /// False only for a row still running when the timeout fired.
+    exited: bool,
+    exit_code: Option<i64>,
+    /// The daemon had already reaped the session (HTTP 404 on the wait).
+    gone: bool,
+    handoff: Option<pipeline_run::HandoffOutcome>,
+    report: Option<String>,
+    artifact: Option<String>,
+}
+
+/// Read and select the listed rows: the per-row join state in listed order
+/// (finished rows already filled in from the roster) plus the fenced live
+/// targets still to be awaited.
+fn join_selection(db: &Db, ids: &[i64]) -> Result<(Vec<JoinRow>, Vec<FencedWaitTarget>)> {
+    let mut roster = Vec::new();
+    for &id in ids {
+        if !roster.iter().any(|r: &AgentDispatch| r.id == id) {
+            roster.extend(db.get_dispatch(id)?);
+        }
+    }
+    let selected = pipeline_run::wait_all_candidates(&roster, ids)
+        .map_err(|error| crate::public_refusal(error.to_string()))?;
+    let mut rows = Vec::new();
+    let mut live = Vec::new();
+    for selected in selected {
+        match selected {
+            pipeline_run::JoinTarget::Live(target) => {
+                live.push(target.clone());
+                rows.push(JoinRow {
+                    target,
+                    exited: false,
+                    exit_code: None,
+                    gone: false,
+                    handoff: None,
+                    report: None,
+                    artifact: None,
+                });
+            }
+            pipeline_run::JoinTarget::Exited { target, exit_code } => {
+                let row = roster.iter().find(|r| r.id == target.id);
+                rows.push(JoinRow {
+                    exited: true,
+                    exit_code,
+                    gone: false,
+                    handoff: None,
+                    report: row.and_then(|r| r.report.clone()),
+                    artifact: row.and_then(|r| r.artifact_path.clone()),
+                    target,
+                });
+            }
+        }
+    }
+    Ok((rows, fence_wait_targets(db, live)?))
+}
+
+/// Await every live target and fold its answer into `rows`. A target that
+/// answers `matched: false` (the timeout) stays `exited: false`; any control
+/// failure other than a reaped session is retryable, never a false exit.
+async fn wait_join(
+    cfg: &Config,
+    mut rows: Vec<JoinRow>,
+    live: Vec<FencedWaitTarget>,
+    timeout: Option<i64>,
+    json: bool,
+) -> Result<Vec<JoinRow>> {
+    if live.is_empty() {
+        return Ok(rows);
+    }
+    let client = match crate::cmd::session::connect(cfg).await {
+        Ok(c) => c,
+        Err(e) => {
+            if json {
+                outln!("{}", serde_json::json!({ "error": "no_daemon" }));
+            }
+            return Err(e);
+        }
+    };
+    let mut set = spawn_exit_waits(client, live, timeout);
+    while let Some(joined) = set.join_next().await {
+        let (t, outcome) = joined.map_err(|e| anyhow::anyhow!("wait task failed: {e}"))?;
+        let (matched, exit_code, gone) = classify_wait_outcome(outcome)
+            .map_err(|e| anyhow::Error::new(crate::cmd::Retryable(e)))?;
+        if !matched {
+            continue;
+        }
+        // The same wake-time read and fence as the single-row wake.
+        let (handoff, report, artifact) = if gone {
+            let (handoff, report, artifact) = wake_handoff(Db::open(), &t);
+            (Some(handoff), report, artifact)
+        } else {
+            let (report, artifact) = row_report_artifact(t.target.id)
+                .map_err(|e| anyhow::Error::new(crate::cmd::Retryable(e)))?;
+            (None, report, artifact)
+        };
+        if let Some(row) = rows.iter_mut().find(|r| r.target.id == t.target.id) {
+            row.exited = true;
+            row.exit_code = exit_code;
+            row.gone = gone;
+            row.handoff = handoff;
+            row.report = report;
+            row.artifact = artifact;
+        }
+    }
+    Ok(rows)
+}
+
+/// The listed rows still running, in listed order.
+fn join_running(rows: &[JoinRow]) -> Vec<i64> {
+    rows.iter()
+        .filter(|r| !r.exited)
+        .map(|r| r.target.id)
+        .collect()
+}
+
+/// The join's JSON answer: `matched` is true only when every row exited,
+/// `rows` carries each listed row's exit status and `running` names the rows
+/// a timeout left behind.
+fn join_json(rows: &[JoinRow]) -> serde_json::Value {
+    let running = join_running(rows);
+    let listed: Vec<serde_json::Value> = rows
+        .iter()
+        .map(|r| {
+            let session = (!r.target.session_id.is_empty()).then_some(&r.target.session_id);
+            let mut v = serde_json::json!({
+                "row": r.target.id,
+                "session": session,
+                "stage": r.target.stage,
+                "issue": r.target.issue_id,
+                "exited": r.exited,
+                "exit_code": r.exit_code,
+                "report": r.report,
+                "artifact": r.artifact,
+            });
+            if let Some(handoff) = r.handoff {
+                v["gone"] = serde_json::json!(r.gone);
+                v["handoff_outcome"] = serde_json::json!(handoff);
+                v["handoff_present"] = serde_json::json!(handoff.handoff_present());
+            }
+            v
+        })
+        .collect();
+    serde_json::json!({
+        "matched": running.is_empty(),
+        "all": true,
+        "rows": listed,
+        "running": running,
+    })
+}
+
+/// The join's human answer: one line per listed row (its report underneath),
+/// then the rows a timeout left running.
+fn join_human(rows: &[JoinRow]) -> Vec<String> {
+    let mut lines = Vec::new();
+    for r in rows {
+        let id = r.target.id;
+        let (stage, report) = wait_human_text(
+            r.target.stage.as_deref().unwrap_or("-"),
+            r.report.as_deref(),
+        );
+        lines.push(match (r.exited, r.handoff, r.exit_code) {
+            (false, _, _) => format!("dispatch {id} ({stage}) still running"),
+            (true, Some(handoff), _) => format!(
+                "dispatch {id} ({stage}) session is gone: {}",
+                handoff_message(handoff)
+            ),
+            (true, None, Some(code)) => format!("dispatch {id} ({stage}) exited {code}"),
+            (true, None, None) => format!("dispatch {id} ({stage}) exited ?"),
+        });
+        if let Some(text) = report {
+            lines.push("report:".to_string());
+            lines.push(text);
+        }
+    }
+    let running = join_running(rows);
+    if !running.is_empty() {
+        let ids: Vec<String> = running.iter().map(i64::to_string).collect();
+        lines.push(format!(
+            "timeout waiting on dispatch rows still running: {}",
+            ids.join(", ")
+        ));
+    }
+    lines
 }
 
 fn handoff_message(outcome: pipeline_run::HandoffOutcome) -> &'static str {
@@ -7162,6 +7417,8 @@ mod tests {
                 Action::Wait {
                     row: Some(1),
                     any: false,
+                    rows: Vec::new(),
+                    all: false,
                     timeout: None,
                     json: false,
                 },
@@ -8122,6 +8379,159 @@ mod tests {
             pipeline_run::wait_candidates(&done_rows, Some(done.id)),
             Err(pipeline_run::WaitSelectError::NotActive(id, _)) if id == done.id
         ));
+    }
+
+    #[test]
+    fn wait_all_cli_takes_a_comma_list_and_needs_both_flags() {
+        use clap::Parser as _;
+        let parse = |args: &[&str]| {
+            crate::Cli::try_parse_from(["thegn", "dispatch", "wait"].iter().chain(args))
+        };
+        assert!(parse(&["--rows", "12,13,14", "--all"]).is_ok());
+        assert!(parse(&["--rows", "12,13,14", "--all", "--timeout", "5", "--json"]).is_ok());
+        // Each flag needs the other, and the join excludes the first-wake forms.
+        assert!(parse(&["--rows", "12,13"]).is_err());
+        assert!(parse(&["--all", "--timeout", "5"]).is_err());
+        assert!(parse(&["--rows", "12", "--all", "--any"]).is_err());
+        assert!(parse(&["--rows", "12", "--all", "--row", "12"]).is_err());
+        assert!(parse(&["--rows", "12,x", "--all"]).is_err());
+    }
+
+    #[test]
+    fn wait_all_refuses_an_unknown_row_before_waiting() {
+        let (_dir, db) = db("wait-all-unknown-row");
+        let running = put(
+            &db,
+            NewDispatch {
+                session_id: Some("session-running"),
+                ..NewDispatch::new("linear:THE-3907", "/wt/running", "reviewer")
+            },
+        )
+        .unwrap();
+        db.update_dispatch_status(running.id, AgentDispatchStatus::Running)
+            .unwrap();
+        // Selection is the step before the daemon connect: a refusal here
+        // means nothing was waited on.
+        let error = join_selection(&db, &[running.id, 999_999]).unwrap_err();
+        let message = crate::user_error_message(&error);
+        assert!(message.contains("999999"), "{message}");
+        assert!(message.contains("does not exist"), "{message}");
+    }
+
+    #[test]
+    fn wait_all_selects_live_rows_to_await_and_finished_rows_from_the_roster() {
+        let (_dir, db) = db("wait-all-selection");
+        let running = put(
+            &db,
+            NewDispatch {
+                session_id: Some("session-running"),
+                ..NewDispatch::new("linear:THE-3907", "/wt/running", "reviewer")
+            },
+        )
+        .unwrap();
+        db.update_dispatch_status(running.id, AgentDispatchStatus::Running)
+            .unwrap();
+        let failed = put(
+            &db,
+            NewDispatch {
+                session_id: Some("session-failed"),
+                ..NewDispatch::new("linear:THE-3907", "/wt/failed", "reviewer")
+            },
+        )
+        .unwrap();
+        db.update_dispatch_status(failed.id, AgentDispatchStatus::Failed)
+            .unwrap();
+
+        let (rows, live) = join_selection(&db, &[failed.id, running.id, failed.id]).unwrap();
+        // Listed order, a repeated row once.
+        let ids: Vec<i64> = rows.iter().map(|r| r.target.id).collect();
+        assert_eq!(ids, vec![failed.id, running.id]);
+        assert!(rows[0].exited, "a finished row needs no wait");
+        assert!(!rows[1].exited, "a live row is not exited until its wake");
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].target.id, running.id);
+        assert_eq!(live[0].target.session_id, "session-running");
+        assert_eq!(join_running(&rows), vec![running.id]);
+    }
+
+    fn join_row(id: i64, exited: bool, exit_code: Option<i64>) -> JoinRow {
+        JoinRow {
+            target: WaitTarget {
+                id,
+                session_id: format!("s{id}"),
+                stage: Some("review".into()),
+                issue_id: "linear:THE-3907".into(),
+            },
+            exited,
+            exit_code,
+            gone: false,
+            handoff: None,
+            report: None,
+            artifact: None,
+        }
+    }
+
+    #[test]
+    fn wait_all_json_lists_every_rows_exit_status() {
+        let rows = vec![
+            join_row(12, true, Some(0)),
+            join_row(13, true, Some(3)),
+            join_row(14, true, None),
+        ];
+        let v = join_json(&rows);
+        assert_eq!(v["matched"], true);
+        assert_eq!(v["all"], true);
+        assert_eq!(v["running"], serde_json::json!([]));
+        let listed = v["rows"].as_array().unwrap();
+        assert_eq!(listed.len(), 3);
+        assert_eq!(listed[0]["row"], 12);
+        assert_eq!(listed[0]["exit_code"], 0);
+        assert_eq!(listed[0]["session"], "s12");
+        assert_eq!(listed[1]["exit_code"], 3);
+        assert!(listed[2]["exit_code"].is_null());
+        assert!(listed.iter().all(|r| r["exited"] == true));
+        assert_eq!(
+            join_human(&rows),
+            vec![
+                "dispatch 12 (review) exited 0",
+                "dispatch 13 (review) exited 3",
+                "dispatch 14 (review) exited ?",
+            ]
+        );
+    }
+
+    #[test]
+    fn wait_all_timeout_lists_the_rows_still_running() {
+        let rows = vec![
+            join_row(12, true, Some(0)),
+            join_row(13, false, None),
+            join_row(14, false, None),
+        ];
+        let v = join_json(&rows);
+        // Not matched is what sends the verb to exit 2.
+        assert_eq!(v["matched"], false);
+        assert_eq!(v["running"], serde_json::json!([13, 14]));
+        assert_eq!(v["rows"][0]["exited"], true);
+        assert_eq!(v["rows"][1]["exited"], false);
+        assert_eq!(join_running(&rows), vec![13, 14]);
+        let human = join_human(&rows);
+        assert_eq!(human[1], "dispatch 13 (review) still running");
+        assert_eq!(
+            human.last().unwrap(),
+            "timeout waiting on dispatch rows still running: 13, 14"
+        );
+    }
+
+    #[test]
+    fn wait_all_reports_a_reaped_session_with_its_handoff() {
+        let mut gone = join_row(12, true, None);
+        gone.gone = true;
+        gone.handoff = Some(pipeline_run::HandoffOutcome::Absent);
+        let v = join_json(&[gone.clone()]);
+        assert_eq!(v["matched"], true);
+        assert_eq!(v["rows"][0]["gone"], true);
+        assert_eq!(v["rows"][0]["handoff_present"], false);
+        assert!(join_human(&[gone])[0].contains("session is gone"));
     }
 
     #[test]

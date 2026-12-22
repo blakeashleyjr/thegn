@@ -775,6 +775,81 @@ pub fn wait_candidates(
     }
 }
 
+/// One row of a join (`dispatch wait --rows … --all`): either a live worker
+/// whose session exit must still be awaited, or a row whose worker is already
+/// gone according to the roster.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JoinTarget {
+    /// A spawning/running row with a session: wait for that session to exit.
+    Live(WaitTarget),
+    /// A row past spawning/running: its worker already finished, so the join
+    /// counts it as exited at once with whatever exit code the roster recorded
+    /// (`None` when no exit was stamped). `target.session_id` is empty when
+    /// the row never carried a session.
+    Exited {
+        target: WaitTarget,
+        exit_code: Option<i64>,
+    },
+}
+
+impl JoinTarget {
+    /// The row context shared by both variants.
+    pub fn target(&self) -> &WaitTarget {
+        match self {
+            JoinTarget::Live(target) | JoinTarget::Exited { target, .. } => target,
+        }
+    }
+}
+
+/// Select the rows a join (`dispatch wait --rows … --all`) covers, in the
+/// order they were listed; a repeated id is covered once.
+///
+/// Every id must name a roster row, so an unknown row is refused before any
+/// waiting starts. Unlike the single-row form, a row that is already past
+/// spawning/running is not an error: a join asks "have all of these finished",
+/// and a worker that finished before the join began has. Two rows still have
+/// nothing a join could ever observe and are refused by name: a `queued` row
+/// (no worker started) and a spawning/running row without a session.
+pub fn wait_all_candidates(
+    rows: &[crate::issue::AgentDispatch],
+    ids: &[i64],
+) -> Result<Vec<JoinTarget>, WaitSelectError> {
+    use crate::issue::AgentDispatchStatus as S;
+    if ids.is_empty() {
+        return Err(WaitSelectError::NoneActive);
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    for &id in ids {
+        if !seen.insert(id) {
+            continue;
+        }
+        let r = rows
+            .iter()
+            .find(|r| r.id == id)
+            .ok_or(WaitSelectError::NoSuchRow(id))?;
+        let session = r.session_id.as_deref().unwrap_or_default().trim();
+        let target = WaitTarget {
+            id: r.id,
+            session_id: session.to_string(),
+            stage: r.stage.clone(),
+            issue_id: r.issue_id.clone(),
+        };
+        out.push(match r.status {
+            S::Queued => return Err(WaitSelectError::NotActive(id, r.status.as_str())),
+            S::Spawning | S::Running if session.is_empty() => {
+                return Err(WaitSelectError::NoSession(id));
+            }
+            S::Spawning | S::Running => JoinTarget::Live(target),
+            _ => JoinTarget::Exited {
+                target,
+                exit_code: r.exit_code,
+            },
+        });
+    }
+    Ok(out)
+}
+
 /// `base` with its launch registry replaced from `fresh`: the
 /// agent/tool/pipeline registries, the `[env.*]` tables, and env selection
 /// (`sandbox.default_env`, `sandbox.main_env`).
@@ -1750,6 +1825,73 @@ mod tests {
         );
         // The happy path returns exactly that row.
         assert_eq!(wait_candidates(&rows, Some(1)).unwrap()[0].session_id, "s1");
+    }
+
+    #[test]
+    fn a_join_refuses_an_unknown_row_before_anything_is_waited_on() {
+        let rows = vec![
+            row(1, "linear:A-1", Some("review"), S::Running, Some("s1")),
+            row(2, "linear:A-1", Some("review"), S::Running, Some("s2")),
+        ];
+        // One unknown id poisons the whole selection, wherever it is listed.
+        assert_eq!(
+            wait_all_candidates(&rows, &[1, 99, 2]),
+            Err(WaitSelectError::NoSuchRow(99))
+        );
+        assert_eq!(
+            wait_all_candidates(&rows, &[]),
+            Err(WaitSelectError::NoneActive)
+        );
+    }
+
+    #[test]
+    fn a_join_keeps_listed_order_and_covers_a_repeated_row_once() {
+        let rows = vec![
+            row(1, "linear:A-1", Some("review"), S::Running, Some("s1")),
+            row(2, "linear:A-1", Some("review"), S::Spawning, Some("s2")),
+        ];
+        let got = wait_all_candidates(&rows, &[2, 1, 2]).unwrap();
+        let ids: Vec<i64> = got.iter().map(|t| t.target().id).collect();
+        assert_eq!(ids, vec![2, 1]);
+        assert!(got.iter().all(|t| matches!(t, JoinTarget::Live(_))));
+    }
+
+    #[test]
+    fn a_join_counts_a_finished_row_as_exited_with_its_recorded_code() {
+        let mut done = row(3, "linear:A-1", Some("review"), S::Done, Some("s3"));
+        done.exit_code = Some(1);
+        let rows = vec![
+            row(1, "linear:A-1", Some("review"), S::Running, Some("s1")),
+            row(2, "linear:A-1", Some("review"), S::WaitingHuman, None),
+            done,
+        ];
+        let got = wait_all_candidates(&rows, &[1, 2, 3]).unwrap();
+        assert!(matches!(&got[0], JoinTarget::Live(t) if t.session_id == "s1"));
+        // No exit stamp is "unknown", reported as no code rather than refused.
+        assert!(matches!(
+            &got[1],
+            JoinTarget::Exited { target, exit_code: None } if target.session_id.is_empty()
+        ));
+        assert!(matches!(
+            &got[2],
+            JoinTarget::Exited { target, exit_code: Some(1) } if target.id == 3
+        ));
+    }
+
+    #[test]
+    fn a_join_refuses_rows_whose_exit_could_never_be_observed() {
+        let rows = vec![
+            row(1, "linear:A-1", Some("review"), S::Queued, None),
+            row(2, "linear:A-1", Some("review"), S::Running, Some(" ")),
+        ];
+        assert_eq!(
+            wait_all_candidates(&rows, &[1]),
+            Err(WaitSelectError::NotActive(1, "queued"))
+        );
+        assert_eq!(
+            wait_all_candidates(&rows, &[2]),
+            Err(WaitSelectError::NoSession(2))
+        );
     }
 
     #[test]
