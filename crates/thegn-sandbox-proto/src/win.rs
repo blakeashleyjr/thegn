@@ -611,39 +611,20 @@ pub fn encode_request_env(req: &WinSandboxRequest) -> Result<Vec<(String, String
 pub fn decode_request_env(
     env: &mut Vec<(String, String)>,
 ) -> Result<WinSandboxRequest, ProtoError> {
-    let mut chunks = Vec::new();
-    env.retain_mut(|(name, value)| match chunk_index(name) {
-        Some(suffix) => {
-            chunks.push((suffix.to_owned(), std::mem::take(value)));
-            false
-        }
-        None => true,
-    });
+    let Scrubbed {
+        chunks: mut numbered,
+        seen,
+        error,
+    } = scrub_request_chunks(env);
 
-    if chunks.is_empty() {
+    if seen == 0 {
         return Err(ProtoError::MissingRequest);
     }
-    // The encoder ends a chunk on a char boundary, so a chunk can be up to three
-    // bytes short of REQ_CHUNK_BYTES; bound the count by that shortest chunk so
-    // the decoder never refuses its own encoder's output. The total-size check
-    // below still applies.
-    if chunks.len() > REQ_MAX_BYTES.div_ceil(REQ_CHUNK_BYTES - 3) {
+    if seen > REQ_MAX_CHUNKS {
         return Err(ProtoError::RequestTooLarge);
     }
-
-    let mut numbered = Vec::with_capacity(chunks.len());
-    for (suffix, value) in chunks {
-        // `usize::from_str` accepts a leading `+`; a chunk key is digits only.
-        if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(ProtoError::InvalidChunkKey);
-        }
-        let index = suffix
-            .parse::<usize>()
-            .map_err(|_| ProtoError::InvalidChunkKey)?;
-        if value.len() > REQ_CHUNK_BYTES {
-            return Err(ProtoError::ChunkTooLarge(index));
-        }
-        numbered.push((index, value));
+    if let Some(error) = error {
+        return Err(error);
     }
     numbered.sort_unstable_by_key(|(index, _)| *index);
     if let Some(pair) = numbered.windows(2).find(|pair| pair[0].0 == pair[1].0) {
@@ -677,6 +658,67 @@ pub fn decode_request_env(
         serde_json::from_str(&json).map_err(|_| ProtoError::InvalidJson)?;
     request.validate()?;
     Ok(request)
+}
+
+/// The most chunks a transport may carry. The encoder ends a chunk on a char
+/// boundary, so a chunk can be up to three bytes short of [`REQ_CHUNK_BYTES`];
+/// bounding the count by that shortest chunk means the decoder never refuses
+/// its own encoder's output. The total-size check still applies.
+const REQ_MAX_CHUNKS: usize = REQ_MAX_BYTES.div_ceil(REQ_CHUNK_BYTES - 3);
+
+/// What the scrub pass kept of the request-prefixed entries.
+struct Scrubbed {
+    /// The accepted chunks in environment order: at most [`REQ_MAX_CHUNKS`]
+    /// values of at most [`REQ_CHUNK_BYTES`] each.
+    chunks: Vec<(usize, String)>,
+    /// How many request-prefixed entries the environment held.
+    seen: usize,
+    /// The first malformed entry among the first [`REQ_MAX_CHUNKS`], if any.
+    error: Option<ProtoError>,
+}
+
+/// Remove every request-prefixed entry from `env`, keeping only what a valid
+/// transport could contain.
+///
+/// The count and per-value bounds are enforced here, as each entry is removed,
+/// so a hostile environment full of large prefixed variables is dropped entry
+/// by entry: nothing past the bounds, and nothing after the first malformed
+/// entry, is retained or copied.
+fn scrub_request_chunks(env: &mut Vec<(String, String)>) -> Scrubbed {
+    let mut scrubbed = Scrubbed {
+        chunks: Vec::new(),
+        seen: 0,
+        error: None,
+    };
+    env.retain_mut(|(name, value)| {
+        let Some(suffix) = chunk_index(name) else {
+            return true;
+        };
+        scrubbed.seen += 1;
+        if scrubbed.error.is_none() && scrubbed.seen <= REQ_MAX_CHUNKS {
+            match parse_chunk_key(suffix) {
+                None => scrubbed.error = Some(ProtoError::InvalidChunkKey),
+                Some(index) if value.len() > REQ_CHUNK_BYTES => {
+                    scrubbed.error = Some(ProtoError::ChunkTooLarge(index));
+                }
+                Some(index) => scrubbed.chunks.push((index, std::mem::take(value))),
+            }
+        }
+        false
+    });
+    if scrubbed.error.is_some() || scrubbed.seen > REQ_MAX_CHUNKS {
+        scrubbed.chunks = Vec::new();
+    }
+    scrubbed
+}
+
+/// A chunk key's decimal index, or `None` when the suffix is not digits only.
+fn parse_chunk_key(suffix: &str) -> Option<usize> {
+    // `usize::from_str` accepts a leading `+`; a chunk key is digits only.
+    if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    suffix.parse().ok()
 }
 
 /// The chunk-index suffix of a request-named environment entry, if `name` names
@@ -864,6 +906,77 @@ mod tests {
         // Windows environment names are case-insensitive; so is the scrub.
         env[1].0.make_ascii_lowercase();
         assert_eq!(decode_request_env(&mut env).unwrap(), request);
+        assert_eq!(env, [("KEEP".to_owned(), "value".to_owned())]);
+    }
+
+    #[test]
+    fn scrub_bounds_what_a_hostile_environment_can_make_it_hold() {
+        // Far more prefixed entries than a transport may carry, every value
+        // over the per-chunk bound, and a long non-numeric key.
+        let huge = "x".repeat(REQ_CHUNK_BYTES * 4);
+        let mut env = vec![("KEEP".to_owned(), "value".to_owned())];
+        env.extend((0..REQ_MAX_CHUNKS * 3).map(|i| (format!("{REQ_ENV_PREFIX}{i}"), huge.clone())));
+        env.push((
+            format!("{REQ_ENV_PREFIX}{}", "k".repeat(4096)),
+            huge.clone(),
+        ));
+        let scrubbed = scrub_request_chunks(&mut env);
+        assert_eq!(scrubbed.seen, REQ_MAX_CHUNKS * 3 + 1);
+        assert!(scrubbed.chunks.is_empty(), "no overflow value is retained");
+        assert_eq!(env, [("KEEP".to_owned(), "value".to_owned())]);
+
+        // Well-formed chunks past the count bound are discarded too.
+        let mut env: Vec<_> = (0..REQ_MAX_CHUNKS + 50)
+            .map(|i| (format!("{REQ_ENV_PREFIX}{i}"), "x".repeat(REQ_CHUNK_BYTES)))
+            .collect();
+        let scrubbed = scrub_request_chunks(&mut env);
+        assert_eq!(scrubbed.seen, REQ_MAX_CHUNKS + 50);
+        assert!(scrubbed.chunks.is_empty());
+        assert!(env.is_empty());
+
+        // Within the count bound, values are held only up to the first
+        // malformed entry, and never beyond the transport's own limits.
+        let mut env: Vec<_> = (0..REQ_MAX_CHUNKS)
+            .map(|i| (format!("{REQ_ENV_PREFIX}{i}"), "x".repeat(REQ_CHUNK_BYTES)))
+            .collect();
+        let scrubbed = scrub_request_chunks(&mut env);
+        assert_eq!(scrubbed.error, None);
+        assert_eq!(scrubbed.chunks.len(), REQ_MAX_CHUNKS);
+        assert!(
+            scrubbed
+                .chunks
+                .iter()
+                .all(|(_, value)| value.len() <= REQ_CHUNK_BYTES)
+        );
+    }
+
+    #[test]
+    fn request_env_limit_errors_keep_their_precedence_and_still_scrub() {
+        // Too many entries wins over a malformed one among them.
+        let mut env: Vec<_> = (0..=REQ_MAX_CHUNKS)
+            .map(|i| (format!("{REQ_ENV_PREFIX}{i}"), "x".to_owned()))
+            .collect();
+        env[1].0 = format!("{REQ_ENV_PREFIX}bogus");
+        env.push(("KEEP".to_owned(), "value".to_owned()));
+        assert_eq!(
+            decode_request_env(&mut env),
+            Err(ProtoError::RequestTooLarge)
+        );
+        assert_eq!(env, [("KEEP".to_owned(), "value".to_owned())]);
+
+        // Otherwise the first malformed entry in environment order is reported.
+        let mut env = vec![
+            (
+                format!("{REQ_ENV_PREFIX}7"),
+                "x".repeat(REQ_CHUNK_BYTES + 1),
+            ),
+            (format!("{REQ_ENV_PREFIX}bogus"), "x".to_owned()),
+            ("KEEP".to_owned(), "value".to_owned()),
+        ];
+        assert_eq!(
+            decode_request_env(&mut env),
+            Err(ProtoError::ChunkTooLarge(7))
+        );
         assert_eq!(env, [("KEEP".to_owned(), "value".to_owned())]);
     }
 
