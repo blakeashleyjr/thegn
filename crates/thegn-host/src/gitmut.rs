@@ -672,8 +672,10 @@ fn execute_at_with_db(
             synth_diff,
             indices,
         } => {
+            let mut intent_added = false;
             let res = (|| -> Result<()> {
                 g.intent_to_add(loc, &path)?;
+                intent_added = true;
                 let current = g.unstaged_diff(loc, &path)?;
                 let body = |diff: &str| {
                     crate::panel::staging::build(&path, diff)
@@ -688,6 +690,22 @@ fn execute_at_with_db(
                 }
                 g.stage_lines(loc, &current, &selection_of(&indices))
             })();
+            // The intent-to-add entry is only a means to stage the selected
+            // lines: a refused or failed stage must leave the file untracked,
+            // as it was, rather than half-added with nothing staged.
+            let res = res.map_err(|error| {
+                if !intent_added {
+                    return error;
+                }
+                match g.unstage_literal(loc, &path) {
+                    Ok(()) => error,
+                    Err(undo) => anyhow::anyhow!(
+                        "{}; intent-to-add of {path} could not be undone: {}",
+                        first_line(&error),
+                        first_line(&undo)
+                    ),
+                }
+            });
             match res {
                 Ok(()) => {
                     GitOpResult::Ok(Some(format!("staged {} line(s) in {path}", indices.len())))
@@ -715,9 +733,14 @@ fn execute_at_with_db(
         GitOp::DiscardFiles { paths } => {
             let n = paths.len();
             let mut err = None;
-            for (path, untracked) in &paths {
+            for (done_count, (path, untracked)) in paths.iter().enumerate() {
                 if let Err(e) = g.discard_file(loc, path, *untracked) {
-                    err = Some(first_line(&e));
+                    // Earlier paths are already discarded and cannot come
+                    // back: say how far the batch got, not just the error.
+                    err = Some(format!(
+                        "rolled back {done_count} of {n} file(s); {path}: {}",
+                        first_line(&e)
+                    ));
                     break;
                 }
             }
@@ -1842,6 +1865,14 @@ mod tests {
             ),
             GitOpResult::Err(message) if message.contains("file changed while staging; review and stage again")
         ));
+        // The refused stage must not leave an intent-to-add entry behind:
+        // the file is still untracked and nothing of it is in the index.
+        assert!(
+            git_out(dir, &["status", "--porcelain"]).contains("?? changed.txt"),
+            "{}",
+            git_out(dir, &["status", "--porcelain"])
+        );
+        assert!(git_out(dir, &["ls-files", "--", "changed.txt"]).is_empty());
     }
 
     #[test]
@@ -2106,6 +2137,42 @@ mod tests {
         // Tracked file restored to HEAD; untracked file deleted.
         assert_eq!(std::fs::read_to_string(dir.join("f.txt")).unwrap(), "one\n");
         assert!(!dir.join("new.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
+    }
+
+    #[test]
+    fn discard_files_failure_reports_how_far_the_batch_got() {
+        // A batch that fails part-way has already discarded the earlier
+        // paths irreversibly; the error must say so, not read as if nothing
+        // happened.
+        let dir = tmp_repo("rollback-partial");
+        let loc = GitLoc::Local(dir.clone());
+        std::fs::write(dir.join("f.txt"), "dirty\n").unwrap();
+        std::fs::write(dir.join("new.txt"), "scratch\n").unwrap();
+        let result = execute(
+            GitOp::DiscardFiles {
+                paths: vec![
+                    ("f.txt".into(), false),
+                    ("missing.txt".into(), false),
+                    ("new.txt".into(), true),
+                ],
+            },
+            &loc,
+            false,
+        );
+        assert!(
+            matches!(
+                &result,
+                GitOpResult::Err(message)
+                    if message.starts_with("rolled back 1 of 3 file(s); missing.txt: ")
+            ),
+            "{result:?}"
+        );
+        assert_eq!(std::fs::read_to_string(dir.join("f.txt")).unwrap(), "one\n");
+        assert!(
+            dir.join("new.txt").exists(),
+            "the batch stopped at the failure"
+        );
         let _ = std::fs::remove_dir_all(&dir); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
     }
 
