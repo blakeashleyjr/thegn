@@ -1016,6 +1016,22 @@ fn put_clipped_measures_joined_emoji_by_grid_cells() {
 }
 
 #[test]
+fn panel_badge_is_sized_by_grid_cells_for_joined_emoji() {
+    // The joined glyph is 2 cells to `UnicodeWidthStr` but 4 grid cells, so the
+    // badge must start at column 6 and the title must clip before it.
+    caps::test_override::with_unicode(UnicodeLevel::Full, || {
+        let mark = caps::glyph(Glyph::Ellipsis).chars().next().unwrap();
+        let corner = caps::glyph(Glyph::BoxRoundTr).chars().next().unwrap();
+        let mut grid = CellGrid::new(12, 3);
+        let _body = panel::panel(&mut grid, Rect::full(12, 3), "title", Some("👩‍🔬"));
+        let row = row_chars(&grid, 12);
+        assert_eq!(row[6..10], ['👩', '\0', '🔬', '\0']);
+        assert_eq!(row[2..5], ['t', 'i', mark]);
+        assert_eq!(row[11], corner);
+    });
+}
+
+#[test]
 fn put_clipped_skips_zero_width_chars_like_put_str() {
     // A zero-width char before the clip point must not occupy a cell of its own.
     caps::test_override::with_unicode(UnicodeLevel::Ascii, || {
