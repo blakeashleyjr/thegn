@@ -717,6 +717,30 @@ mod request_tests {
         );
     }
 
+    /// A click on the `⟨h⟩` keycap pages months just like `[` does, so the box
+    /// must refit the same way; it used to keep the old month's height.
+    #[test]
+    fn box_height_follows_the_week_count_when_clicking_month_keycaps() {
+        let mut ov = overlay((2026, 2));
+        if let super::super::DetailContent::Calendar(c) = &mut ov.content {
+            c.st.ui.six_weeks = false;
+        }
+        ov.cols = 44;
+        ov.note_screen(screen(60));
+        let mut heights = BTreeSet::new();
+        for _ in 0..13 {
+            let inner = ov.inner_rect(screen(60)).expect("popup interior");
+            // The `⟨h⟩` keycap is the first three cells of the header row.
+            ov.handle_click(inner.x + 1, inner.y, screen(60));
+            assert_eq!(ov.rows, cal_height(&ov), "click paging must refit the box");
+            heights.insert(ov.rows);
+        }
+        assert!(
+            heights.len() > 1,
+            "a year of months must include differing week counts: {heights:?}"
+        );
+    }
+
     /// THE-3441: a delivered month that fills the selected day's agenda grows
     /// the content; the box must grow with it (capped to the screen).
     #[test]

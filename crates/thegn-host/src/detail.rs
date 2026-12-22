@@ -1412,6 +1412,10 @@ impl DetailOverlay {
             _ => DetailOutcome::Pending,
         };
         self.note_screen(screen);
+        // A click can page the calendar or pick a day with a different agenda,
+        // exactly like a key or wheel notch; `note_screen` only refits when the
+        // screen height changed, so refit for the new content here too.
+        self.refit_calendar();
         out
     }
 
@@ -1445,9 +1449,34 @@ impl DetailOverlay {
             self.log_untail();
             self.sel = self.scroll;
         } else if self.actionable() {
-            self.sel = self.scroll;
+            self.wheel_follow_sel();
         }
         DetailOutcome::Pending
+    }
+
+    /// Re-point an actionable popup's cursor at the first row of the window a
+    /// wheel scroll just moved to.
+    ///
+    /// A Sections `scroll` is a *stacked* row offset, not a cursor-table row
+    /// index, so it is translated through the table's own offset and mirrored
+    /// into the painted `TableSection::sel` — otherwise Enter and the row
+    /// keys would act on a different row than the one highlighted. A list
+    /// cursor never parks on a dim group header.
+    fn wheel_follow_sel(&mut self) {
+        if let Some(row0) = self.sections_sel_offset().map(|off| off - self.sel) {
+            self.sel = self.scroll.saturating_sub(row0);
+            self.sync_sections_sel();
+            return;
+        }
+        let idx = self.selectable_indices();
+        if let Some(i) = idx
+            .iter()
+            .copied()
+            .find(|&i| i >= self.scroll)
+            .or_else(|| idx.last().copied())
+        {
+            self.sel = i;
+        }
     }
 }
 
