@@ -11,6 +11,12 @@
 
 set -euo pipefail
 
+# Explicit ownership state prevents inherited values from making EXIT cleanup
+# signal a PID that belongs to another harness invocation.
+PERF_SAMPLER_JOBS=""
+PERF_OWNED_DAEMON_PID=""
+PERF_OWNED_DAEMON_PIDFILE=""
+
 # Create the throwaway root and export the isolated environment. Caller is
 # responsible for cleanup (or use perf_trap_cleanup).
 perf_make_tmp() {
@@ -246,6 +252,41 @@ perf_watch_process_group() {
 # fixture. Podman overlay layers may be owned by its user namespace, so remove
 # them through `podman unshare` before trying ordinary rm.
 perf_cleanup() {
+  local owned_job owner
+  if [ -n "${PERF_SAMPLER_JOBS:-}" ]; then
+    for owned_job in $PERF_SAMPLER_JOBS; do
+      owner="$(ps -o ppid= -p "$owned_job" 2>/dev/null | tr -d ' ' || true)"
+      if [ "$owner" = "$$" ]; then
+        kill "$owned_job" 2>/dev/null || true
+        wait "$owned_job" 2>/dev/null || true
+      fi
+    done
+  fi
+  if [ -n "${PERF_OWNED_DAEMON_PID:-}" ]; then
+    if [ -n "${PERF_OWNED_DAEMON_BIN:-}" ]; then
+      "$PERF_OWNED_DAEMON_BIN" daemon stop >/dev/null 2>&1 || true
+    fi
+    if [ -n "${PERF_OWNED_DAEMON_PIDFILE:-}" ]; then
+      local daemon_pid daemon_tick daemon_owner
+      daemon_pid="$(cat "$PERF_OWNED_DAEMON_PIDFILE" 2>/dev/null || true)"
+      if [[ "$daemon_pid" =~ ^[0-9]+$ ]] && [ -d "/proc/$daemon_pid" ] &&
+        tr '\0' ' ' <"/proc/$daemon_pid/cmdline" 2>/dev/null | grep -Fq -- "${PERF_OWNED_DAEMON_SOCKET:-}"; then
+        kill -TERM "$daemon_pid" 2>/dev/null || true
+        for ((daemon_tick = 0; daemon_tick < 50; daemon_tick++)); do
+          kill -0 "$daemon_pid" 2>/dev/null || break
+          sleep 0.1
+        done
+        if kill -0 "$daemon_pid" 2>/dev/null; then
+          kill -KILL "$daemon_pid" 2>/dev/null || true
+        fi
+      fi
+    fi
+    owner="$(ps -o ppid= -p "$PERF_OWNED_DAEMON_PID" 2>/dev/null | tr -d ' ' || true)"
+    if [ "$owner" = "$$" ]; then
+      kill "$PERF_OWNED_DAEMON_PID" 2>/dev/null || true
+      wait "$PERF_OWNED_DAEMON_PID" 2>/dev/null || true
+    fi
+  fi
   local pgid ppid pidfile job tick
   for job in "${PERF_COLLECTORS[@]:-}"; do
     [ -n "$job" ] || continue
@@ -262,12 +303,11 @@ perf_cleanup() {
   for job in "${RSS_HOST_JOB:-}" "${RSS_DAEMON_JOB:-}" \
     "${DARWIN_HOST_JOB:-}" "${DARWIN_DAEMON_JOB:-}"; do
     if [ -n "$job" ]; then
-      if kill -0 "$job" 2>/dev/null; then
-        kill "$job" 2>/dev/null || true
-      fi
+      if kill -0 "$job" 2>/dev/null; then kill "$job" 2>/dev/null || true; fi
       wait "$job" 2>/dev/null || true
     fi
   done
+
   if [ "${#PERF_PROCESS_GROUPS[@]}" -gt 0 ]; then
     for pgid in "${PERF_PROCESS_GROUPS[@]}"; do
       ppid="$(ps -o ppid= -p "$pgid" 2>/dev/null | tr -d ' ' || true)"
@@ -301,10 +341,14 @@ perf_cleanup() {
   perf_kill_fixture_pauses
 }
 
+perf_forget_sampler_job() {
+  PERF_SAMPLER_JOBS="${PERF_SAMPLER_JOBS// $1/}"
+}
 PERF_COLLECTORS=()
 perf_register_collector() {
   PERF_COLLECTORS+=("$1")
 }
+
 
 # Kill only pause processes whose environment belongs to this fixture. The
 # first cleanup pass waits briefly for the namespace mount to be released;

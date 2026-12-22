@@ -1084,9 +1084,8 @@ fn counts_toward_cap(record: &VpsRecord, scope: ReserveScope, account: &str) -> 
         matches!(scope, ReserveScope::Provider(provider) if record.provider != provider);
     let other_account =
         !account.is_empty() && !record.account.is_empty() && record.account != account;
-    !other_provider
-        && !other_account
-        && !(record.provider == "sprites" && record.state == "disowned")
+    let disowned_sprite = record.provider == "sprites" && record.state == "disowned";
+    !(other_provider || other_account || disowned_sprite)
 }
 
 fn occupied_at(

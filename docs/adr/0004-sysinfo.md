@@ -30,10 +30,11 @@ Apple-specific thermal providers at their existing edges
 (`crates/thegn-metrics/src/lib.rs:1-24`). Feature trimming controls binary and
 build cost; MSRV 1.89 is already the workspace floor, and the dependency is
 already paid in the Linux/musl and cross-target leaves. Linux and musl retain
-the periodic metrics sampler; macOS retains sysinfo for hostname while using
-libproc for measured activity hot paths; mingw/Windows retains the sysinfo
-activity and metrics leaves. Replacing it would be a substantive migration
-with no measured gain.
+the periodic metrics sampler; macOS and Windows retain sysinfo for hostname and
+use native process scanners (libproc and the PEB respectively) for measured
+activity hot paths; other non-Linux targets keep the sysinfo activity fallback,
+and mingw/Windows retains its sysinfo metrics leaves. Replacing it would be a
+substantive migration with no measured gain.
 
 Sysinfo's public sampling API adds no new unsafe surface in thegn's callers;
 the maintenance boundary is the owned sampler, feature trim, and periodic

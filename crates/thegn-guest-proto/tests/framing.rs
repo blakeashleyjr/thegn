@@ -92,6 +92,56 @@ fn independent_protobuf_encoder_agrees_on_frame_and_handshake() {
 }
 
 #[test]
+fn negotiate_stays_linear_for_a_frame_sized_peer_capability_list() {
+    // THE-3815: a peer Hello near the frame cap carries ~100k capabilities.
+    // Nested `Vec::contains` made every local capability rescan that list.
+    let peer_caps: Vec<String> = (0..100_000).map(|i| format!("p{i:05}")).collect();
+    let mut local_caps: Vec<String> = (80_000..100_000).map(|i| format!("p{i:05}")).collect();
+    local_caps.push("pty".into());
+    let mut protocol_versions = vec![9; 100_000];
+    protocol_versions.push(PROTOCOL_PREVIOUS);
+    let mut spec_versions = vec!["thegn.dev/jobs/v9".to_owned(); 5_000];
+    spec_versions.push(SPEC_V0.into());
+    let peer = Hello {
+        agent_version: "peer".into(),
+        protocol_versions,
+        spec_versions,
+        capabilities: peer_caps,
+        max_frame_bytes: 4096,
+    };
+    let frame = Envelope {
+        body: Some(Body::Hello(peer.clone())),
+    };
+    write_frame(&mut Vec::new(), &frame, MAX_FRAME_BYTES).expect("peer hello fits in one frame");
+    let local = Hello {
+        agent_version: "host".into(),
+        protocol_versions: vec![PROTOCOL_CURRENT, PROTOCOL_PREVIOUS],
+        spec_versions: vec![SPEC_V0.into()],
+        capabilities: local_caps,
+        max_frame_bytes: 4096,
+    };
+    let started = std::time::Instant::now();
+    let mismatch = peer.negotiate(&local).unwrap_err();
+    let elapsed = started.elapsed();
+    assert_eq!(mismatch.len(), 1, "{mismatch:?}");
+    assert_eq!(mismatch[0].field, "capabilities");
+    assert_eq!(mismatch[0].detail, "missing pty");
+    // Quadratic matching performs ~2e9 string comparisons here and takes many
+    // seconds even optimised; the linear path takes milliseconds.
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "negotiate took {elapsed:?}"
+    );
+
+    let mut accepted = local.clone();
+    accepted.capabilities.pop();
+    let negotiated = peer.negotiate(&accepted).unwrap();
+    assert_eq!(negotiated.protocol_version, PROTOCOL_PREVIOUS);
+    assert_eq!(negotiated.spec_version, SPEC_V0);
+    assert_eq!(negotiated.capabilities, accepted.capabilities);
+}
+
+#[test]
 fn assignment_authentication_binds_attempt_and_epoch() {
     let key = [0x5a; 32];
     let mut assignment = Assignment {

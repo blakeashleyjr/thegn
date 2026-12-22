@@ -42,7 +42,7 @@ fn read_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<LaneRow> {
         pgid: row.get(10)?,
         started_ms: row.get(11)?,
         ended_ms: row.get(12)?,
-        attempt: row.get::<_, i64>(13)?.max(0) as u32,
+        attempt: u32::try_from(row.get::<_, i64>(13)?.max(0)).unwrap_or(u32::MAX),
         brief_path: row.get(14)?,
         priority: row.get(15)?,
         created_ms: row.get(16)?,
@@ -110,7 +110,7 @@ fn read_verification(row: &rusqlite::Row<'_>) -> rusqlite::Result<LaneVerificati
         lane_id: row.get(0)?,
         head_sha: row.get(1)?,
         reviewed_head_sha: row.get(2)?,
-        commits_ahead: row.get::<_, i64>(3)?.max(0) as u32,
+        commits_ahead: u32::try_from(row.get::<_, i64>(3)?.max(0)).unwrap_or(u32::MAX),
         review_verdict: ReviewVerdict::parse(&row.get::<_, String>(4)?).ok_or_else(|| {
             rusqlite::Error::InvalidColumnType(
                 4,
@@ -129,11 +129,21 @@ fn read_verification(row: &rusqlite::Row<'_>) -> rusqlite::Result<LaneVerificati
     })
 }
 
-/// Keep only compiler diagnostics, strip terminal controls, and cap output lines.
+/// Keep only compiler diagnostics, strip terminal controls, redact credentials,
+/// and cap output lines.
 pub fn filter_verification_diagnostic(input: &str, max_lines: usize) -> Option<String> {
     if max_lines == 0 {
         return None;
     }
+    // Redact a bounded prefix of the whole input before selecting or truncating
+    // lines: a credential cut at the byte ceiling would otherwise slip past the
+    // token patterns, and a multi-line PEM block must stay redacted as a block.
+    // The prefix leaves headroom beyond the processing ceiling so a token
+    // straddling that ceiling is still seen whole.
+    let redaction_window = MAX_VERIFICATION_DIAGNOSTIC_BYTES.saturating_mul(4);
+    let redaction_end = char_boundary_at_or_before(input, redaction_window);
+    let redacted = crate::ci_log::redact(&input[..redaction_end]);
+    let input = redacted.as_str();
     let mut kept = Vec::new();
     let mut kept_bytes: usize = 0;
     let mut processed_bytes = 0_usize;
@@ -205,6 +215,9 @@ impl Db {
     /// The boolean is true only when this call created the row.
     pub fn add_lane(&self, input: NewLane<'_>) -> Result<(LaneRow, bool)> {
         let issue = normalized_issue(input.issue)?;
+        if let Some(existing) = self.first_attempt(input.queue, &issue)? {
+            return Ok((existing, false));
+        }
         self.transaction_immediate(|db| db.add_lane_inner(&input, &issue))
     }
 
@@ -235,11 +248,15 @@ impl Db {
                 "INSERT INTO lane_events (lane_id, at_ms, kind) VALUES (?1, ?2, 'queued')",
                 params![lane_id, now],
             )?;
+            let lane = self
+                .lane(lane_id)?
+                .ok_or_else(|| anyhow::anyhow!("lane row for {issue:?} vanished after insert"))?;
+            return Ok((lane, true));
         }
         let lane = self
             .first_attempt(input.queue, issue)?
             .ok_or_else(|| anyhow::anyhow!("lane row for {issue:?} vanished after insert"))?;
-        Ok((lane, inserted))
+        Ok((lane, false))
     }
 
     /// The first attempt for a canonical issue id. Issue keys compare
@@ -247,18 +264,33 @@ impl Db {
     /// one lane while the stored spelling stays the canonical id every other
     /// roster table persists.
     fn first_attempt(&self, queue: &str, issue: &str) -> Result<Option<LaneRow>> {
-        let sql = format!(
-            "SELECT {LANE_COLUMNS} FROM lanes
-             WHERE queue=?1 AND attempt=0
-             ORDER BY id"
-        );
-        let mut statement = self.conn().prepare(&sql)?;
-        let rows = statement.query_map([queue], read_row)?;
-        let candidates = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        // Case-insensitive lookup for legacy or differently-cased spellings:
+        // read only the identity columns in id order so the oldest
+        // Unicode-equivalent row wins, then materialize only that row.
         let wanted = issue.to_lowercase();
-        Ok(candidates
-            .into_iter()
-            .find(|row| row.issue.to_lowercase() == wanted))
+        let matched_id = {
+            let mut statement = self.conn().prepare(
+                "SELECT id, issue FROM lanes
+                 WHERE queue=?1 AND attempt=0
+                 ORDER BY id",
+            )?;
+            let rows = statement.query_map([queue], |row| -> rusqlite::Result<(i64, String)> {
+                Ok((row.get(0)?, row.get(1)?))
+            })?;
+            let mut matched_id = None;
+            for row in rows {
+                let (id, candidate) = row?;
+                if candidate.to_lowercase() == wanted {
+                    matched_id = Some(id);
+                    break;
+                }
+            }
+            matched_id
+        };
+        match matched_id {
+            Some(id) => self.lane(id),
+            None => Ok(None),
+        }
     }
 
     /// Look up the first attempt for one normalized issue in a queue.
@@ -400,6 +432,7 @@ impl Db {
                      JOIN lanes l ON l.id=v.lane_id
                      WHERE v.state='reviewed' AND v.commits_ahead>0
                        AND v.review_verdict IN ('ok', 'fixed') AND v.head_sha=v.reviewed_head_sha
+                       AND v.claim_generation<9223372036854775807
                      ORDER BY l.created_ms DESC, v.lane_id DESC LIMIT 1",
                     [],
                     |row| row.get(0),
@@ -676,6 +709,97 @@ mod tests {
     }
 
     #[test]
+    fn unicode_equivalent_legacy_rows_resolve_to_oldest_lane() {
+        let db = Db::open_memory().unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO lanes (queue, issue, state, attempt, created_ms)
+                 VALUES ('default', 'ÉQUIPE-7', 'queued', 0, 1)",
+                [],
+            )
+            .unwrap();
+        let oldest_id = db.conn().last_insert_rowid();
+        db.conn()
+            .execute(
+                "INSERT INTO lanes (queue, issue, state, attempt, created_ms)
+                 VALUES ('default', 'équipe-7', 'queued', 0, 2)",
+                [],
+            )
+            .unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO lane_events (lane_id, at_ms, kind)
+                 VALUES (?1, 1, 'queued')",
+                [oldest_id],
+            )
+            .unwrap();
+        let events_before: i64 = db
+            .conn()
+            .query_row("SELECT COUNT(*) FROM lane_events", [], |row| row.get(0))
+            .unwrap();
+
+        for spelling in ["ÉQUIPE-7", "équipe-7"] {
+            let row = db
+                .lane_for_issue("default", spelling)
+                .unwrap()
+                .expect("legacy lane");
+            assert_eq!(row.id, oldest_id, "{spelling}");
+            let (row, inserted) = db.add_lane(lane(spelling)).unwrap();
+            assert!(!inserted, "{spelling}");
+            assert_eq!(row.id, oldest_id, "{spelling}");
+            assert_eq!(row.issue, "ÉQUIPE-7", "{spelling}");
+        }
+        let events_after: i64 = db
+            .conn()
+            .query_row("SELECT COUNT(*) FROM lane_events", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(events_after, events_before);
+        assert_eq!(db.lanes(Some("default")).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn exact_issue_lookup_does_not_read_unrelated_rows() {
+        let db = Db::open_memory().unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO lanes (queue, issue, state, attempt, priority, created_ms)
+                 VALUES ('default', 'BROKEN-1', 'queued', 0, X'FF', 1)",
+                [],
+            )
+            .unwrap();
+        let (first, _) = db.add_lane(lane("THE-1")).unwrap();
+        assert_eq!(db.lane_for_issue("default", "THE-1").unwrap(), Some(first));
+    }
+
+    #[test]
+    fn duplicate_add_lane_does_not_need_the_write_lock() {
+        use std::time::Duration;
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("lanes-lock.db");
+        let mut db = Db::open_at(&path).unwrap();
+        let (first, inserted) = db.add_lane(lane("THE-1")).unwrap();
+        assert!(inserted);
+        let events_before: i64 = db
+            .conn()
+            .query_row("SELECT COUNT(*) FROM lane_events", [], |row| row.get(0))
+            .unwrap();
+        db.conn_mut().busy_timeout(Duration::ZERO).unwrap();
+
+        let peer = rusqlite::Connection::open(&path).unwrap();
+        peer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let (again, inserted) = db.add_lane(lane("THE-1")).unwrap();
+        assert!(!inserted);
+        assert_eq!(again.id, first.id);
+        let events_after: i64 = db
+            .conn()
+            .query_row("SELECT COUNT(*) FROM lane_events", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(events_after, events_before);
+        peer.execute_batch("ROLLBACK").unwrap();
+    }
+
+    #[test]
     fn persisted_lane_rows_survive_reopen() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("lanes.db");
@@ -836,6 +960,70 @@ mod tests {
     }
 
     #[test]
+    fn read_clamps_out_of_range_attempt_and_commits_ahead() {
+        let db = Db::open_memory().unwrap();
+        let (lane, inserted) = db.add_lane(lane("THE-10")).unwrap();
+        assert!(inserted);
+        db.conn()
+            .execute(
+                "UPDATE lanes SET attempt=?1 WHERE id=?2",
+                params![i64::from(u32::MAX) + 1, lane.id],
+            )
+            .unwrap();
+        assert_eq!(
+            db.lane(lane.id).unwrap().unwrap().attempt,
+            u32::MAX,
+            "an out-of-range attempt must not wrap to zero"
+        );
+
+        let id = reviewed_lane(&db, "THE-11", ReviewVerdict::Ok, 1, &"5".repeat(40));
+        db.conn()
+            .execute(
+                "UPDATE lane_verifications SET commits_ahead=?1 WHERE lane_id=?2",
+                params![i64::from(u32::MAX) + 1, id],
+            )
+            .unwrap();
+        assert_eq!(
+            db.lane_verification(id).unwrap().unwrap().commits_ahead,
+            u32::MAX,
+            "an out-of-range commit count must not wrap to zero"
+        );
+    }
+
+    #[test]
+    fn claim_skips_a_generation_exhausted_lane_instead_of_blocking_others() {
+        let db = Db::open_memory().unwrap();
+        let exhausted = reviewed_lane(&db, "THE-8", ReviewVerdict::Ok, 1, &"3".repeat(40));
+        let eligible = reviewed_lane(&db, "THE-9", ReviewVerdict::Ok, 1, &"4".repeat(40));
+        db.conn()
+            .execute(
+                "UPDATE lane_verifications SET claim_generation=?1 WHERE lane_id=?2",
+                params![i64::MAX, exhausted],
+            )
+            .unwrap();
+        // Make the exhausted row the newest eligible lane so it is selected first.
+        db.conn()
+            .execute(
+                "UPDATE lanes SET created_ms=CASE id WHEN ?1 THEN 200 WHEN ?2 THEN 100 END
+                 WHERE id IN (?1, ?2)",
+                params![exhausted, eligible],
+            )
+            .unwrap();
+        let claim = db
+            .claim_lane_verification("example-host", 10, 100)
+            .unwrap()
+            .unwrap();
+        assert_eq!(claim.lane_id, eligible);
+        assert_eq!(
+            db.lane_verification(exhausted)
+                .unwrap()
+                .unwrap()
+                .claim_generation,
+            i64::MAX
+        );
+    }
+
+    #[test]
     fn rejected_and_zero_commit_reviews_are_not_claimed() {
         let db = Db::open_memory().unwrap();
         reviewed_lane(&db, "THE-3", ReviewVerdict::Rejected, 3, &"e".repeat(40));
@@ -890,6 +1078,24 @@ mod tests {
             super::filter_verification_diagnostic("plain output", 60),
             None
         );
+    }
+
+    #[test]
+    fn verification_diagnostic_redacts_credentials() {
+        let token = format!("ghp_{}", "A1b2C3d4".repeat(5));
+        let output = format!(
+            "error: assertion failed for {token}\nerror: -----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA\n-----END OPENSSH PRIVATE KEY-----\n--> src/lib.rs:1:1"
+        );
+        let diagnostic = super::filter_verification_diagnostic(&output, 60).unwrap();
+        assert!(diagnostic.contains("assertion failed"), "{diagnostic}");
+        assert!(diagnostic.contains(crate::ci_log::REDACTION_MARKER), "{diagnostic}");
+        assert!(!diagnostic.contains(&token), "token stored verbatim: {diagnostic}");
+        assert!(!diagnostic.contains("ghp_"), "token prefix survived: {diagnostic}");
+        assert!(
+            !diagnostic.contains("b3BlbnNzaC1rZXktdjEAAAAA"),
+            "PEM body survived: {diagnostic}"
+        );
+        assert!(diagnostic.ends_with("--> src/lib.rs:1:1"), "{diagnostic}");
     }
 
     #[test]
