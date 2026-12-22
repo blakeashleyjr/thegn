@@ -610,6 +610,39 @@ fn native_gate_unchanged_tracked_tree_passes_snapshot() {
 }
 
 #[test]
+fn workspace_input_check_walks_the_worktree_once_and_sees_untracked_and_ignored() {
+    let f = Fixture::new();
+    let mut calls = 0;
+    let mut counted = |root: &Path, args: &[&str]| {
+        calls += 1;
+        probe(root, args)
+    };
+    verify_no_workspace_inputs_with(&f.repo, &mut counted).unwrap();
+    assert_eq!(calls, 1, "a clean worktree must cost one ls-files walk");
+
+    std::fs::create_dir_all(f.repo.join(".git/info")).unwrap();
+    std::fs::write(f.repo.join(".git/info/exclude"), "/cache\n").unwrap();
+    std::fs::write(f.repo.join("cache"), "warm").unwrap();
+    let error = verify_no_workspace_inputs_with(&f.repo, probe).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("untracked or ignored workspace inputs"),
+        "ignored input must be refused: {error:#}"
+    );
+    std::fs::remove_file(f.repo.join("cache")).unwrap();
+
+    std::fs::write(f.repo.join("stray"), "new").unwrap();
+    let error = verify_no_workspace_inputs_with(&f.repo, probe).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("untracked or ignored workspace inputs"),
+        "untracked input must be refused: {error:#}"
+    );
+}
+
+#[test]
 fn native_gate_ignored_file_write_does_not_fail_snapshot() {
     let f = Fixture::new();
     if !posix_shell_gate_only() {
