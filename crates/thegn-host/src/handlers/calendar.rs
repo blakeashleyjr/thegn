@@ -288,9 +288,11 @@ mod tests {
     /// due reminder while the reminder check already held one, so a burst of
     /// reminders contended on the four-slot connection gate. It now claims on
     /// the connection it is handed.
-    #[cfg(unix)]
     #[test]
     fn raise_reminder_claims_on_the_callers_connection() {
+        if !crate::platform::sound_process::test_support::UNIX {
+            return;
+        }
         let db = Db::open_memory().unwrap();
         let (waker, _fixture) = crate::platform::sound_process::test_support::test_waker();
         let reminder = rem("handed-connection", 10, "", "");
