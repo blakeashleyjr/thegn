@@ -803,7 +803,13 @@ fn reap_generation_footprints(
                 );
                 continue;
             }
-            if !safe_directory(&profile_dir) || !safe_regular_file(&lock_path) {
+            // `target` itself must be a real directory: the checks below lstat
+            // only the last component, so a symlinked `target` (one a checkout
+            // can carry) would aim every removal at the link's destination.
+            if !safe_directory(&target)
+                || !safe_directory(&profile_dir)
+                || !safe_regular_file(&lock_path)
+            {
                 log_profile_round(
                     &profile_dir,
                     "skipped",
@@ -1856,6 +1862,34 @@ mod generation_tests {
         assert!(profile.join("deps/libpkgx-a.rlib").exists());
         assert_eq!(before, 3);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Regression: a worktree whose `target` is a symlink (a checkout can carry
+    /// one) must not have the link's destination pruned. Only the profile
+    /// directory's last component was lstat'd, so the prune followed `target`
+    /// into another tree and deleted its generations.
+    #[test]
+    fn symlinked_target_is_not_generation_pruned() {
+        if !crate::platform::test_symlink_supported() {
+            return;
+        }
+        let (elsewhere, profile) = profile_tree();
+        let worktree = tempfile::tempdir().unwrap();
+        crate::platform::test_symlink(&elsewhere.join("target"), &worktree.path().join("target"))
+            .unwrap();
+        let removed = reap_generation_footprints(
+            &[(
+                worktree.path().to_string_lossy().into_owned(),
+                thegn_core::disk::DiskUsage::default(),
+            )],
+            0,
+            u64::MAX,
+        );
+        assert_eq!(removed, 0);
+        assert!(profile.join(".fingerprint/pkg-a").exists());
+        assert!(profile.join("deps/libpkg-a.rlib").exists());
+        assert!(profile.join("incremental/pkg-a/cache").exists());
+        fs::remove_dir_all(elsewhere).unwrap();
     }
 
     #[test]
