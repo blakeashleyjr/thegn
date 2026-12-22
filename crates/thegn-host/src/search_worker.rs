@@ -26,7 +26,9 @@ use ignore::WalkBuilder;
 use termwiz::terminal::TerminalWaker;
 use tokio::sync::mpsc::UnboundedSender;
 
-use thegn_core::search_replace::{Match, Matcher, SearchSpec, WalkFilter, scan_content};
+use thegn_core::search_replace::{
+    Match, Matcher, SearchSpec, WalkFilter, scan_content, scan_content_capped,
+};
 
 /// How many matches to accumulate before flushing a batch to the loop.
 const BATCH: usize = 64;
@@ -36,13 +38,13 @@ const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
 /// A NUL in this prefix window ⇒ treat the file as binary and skip it.
 const BINARY_SNIFF: usize = 8_192;
 
-fn read_bounded(mut reader: impl Read) -> std::io::Result<Option<Vec<u8>>> {
+fn read_bounded(mut reader: impl Read, max_file_bytes: u64) -> std::io::Result<Option<Vec<u8>>> {
     let mut bytes = Vec::new();
     reader
         .by_ref()
-        .take(MAX_FILE_BYTES.saturating_add(1))
+        .take(max_file_bytes.saturating_add(1))
         .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_FILE_BYTES {
+    if bytes.len() as u64 > max_file_bytes {
         Ok(None)
     } else {
         Ok(Some(bytes))
@@ -96,7 +98,23 @@ where
     F: FnMut(String, String) -> bool,
     C: Fn() -> bool,
 {
-    walk_with_open(root, filter, on_file, cancelled, |path: &Path| {
+    walk_capped(root, filter, MAX_FILE_BYTES, on_file, cancelled)
+}
+
+/// [`walk`] with the per-file size cap chosen by the caller (the daemon's
+/// remote-facing search reads far less than the interactive overlay does).
+fn walk_capped<F, C>(
+    root: &Path,
+    filter: &WalkFilter,
+    max_file_bytes: u64,
+    on_file: F,
+    cancelled: C,
+) -> usize
+where
+    F: FnMut(String, String) -> bool,
+    C: Fn() -> bool,
+{
+    walk_with_open(root, filter, max_file_bytes, on_file, cancelled, |path: &Path| {
         std::fs::File::open(path)
     })
 }
@@ -104,6 +122,7 @@ where
 fn walk_with_open<F, C, O>(
     root: &Path,
     filter: &WalkFilter,
+    max_file_bytes: u64,
     mut on_file: F,
     cancelled: C,
     mut open_file: O,
@@ -174,12 +193,12 @@ where
         };
         if file
             .metadata()
-            .map(|metadata| metadata.len() > MAX_FILE_BYTES)
+            .map(|metadata| metadata.len() > max_file_bytes)
             .unwrap_or(false)
         {
             continue;
         }
-        let bytes = match read_bounded(file) {
+        let bytes = match read_bounded(file, max_file_bytes) {
             Ok(Some(bytes)) => bytes,
             Ok(None) => continue,
             Err(_) => {
@@ -210,6 +229,22 @@ pub fn search_collect(
     filter: &WalkFilter,
     max_results: usize,
 ) -> Result<(Vec<Match>, bool, usize), String> {
+    search_collect_cancellable(root, spec, filter, max_results, || false)
+}
+
+/// Synchronous search with a caller-owned cancellation predicate. The daemon
+/// binds it to the HTTP request lifetime so a disconnected client stops the
+/// walk at the next file boundary.
+pub fn search_collect_cancellable<C>(
+    root: &Path,
+    spec: &SearchSpec,
+    filter: &WalkFilter,
+    max_results: usize,
+    cancelled: C,
+) -> Result<(Vec<Match>, bool, usize), String>
+where
+    C: Fn() -> bool,
+{
     let matcher = Matcher::build(spec)?;
     let mut all: Vec<Match> = Vec::new();
     let mut truncated = false;
@@ -225,7 +260,7 @@ pub fn search_collect(
             all.extend(hits);
             !truncated
         },
-        || false,
+        cancelled,
     );
     if max_results != 0 && all.len() > max_results {
         all.truncate(max_results);
@@ -233,6 +268,96 @@ pub fn search_collect(
     }
     Ok((all, truncated, skipped_errors))
 }
+
+/// Resource bounds for a search whose caller is a remote client. Every bound
+/// is a hard stop, never a hint: a search that hits one returns what it has
+/// with `truncated` set and never keeps walking.
+#[derive(Debug, Clone, Copy)]
+pub struct BoundedSearch {
+    /// Stop after this many matches.
+    pub max_results: usize,
+    /// Stop once the accumulated match text (clipped line + captures) passes
+    /// this many bytes; checked after every file.
+    pub max_match_bytes: usize,
+    /// Skip files larger than this.
+    pub max_file_bytes: u64,
+    /// Longest `line_text` a hit carries.
+    pub line_cap: usize,
+}
+
+/// What [`search_collect_bounded`] found.
+#[derive(Debug, Default)]
+pub struct BoundedOutcome {
+    pub matches: Vec<Match>,
+    /// SHA-256 of the exact bytes each hit file was scanned from, by relative
+    /// path: a replacement plan binds these, so the plan describes the same
+    /// bytes the matches were computed from (not a second read of the file).
+    pub file_digests: std::collections::BTreeMap<String, [u8; 32]>,
+    /// A bound was hit: more matches may exist than are returned.
+    pub truncated: bool,
+}
+
+/// Synchronous walk+scan with hard resource bounds, for the daemon's remote
+/// search routes. `cancelled` is polled between files (it carries both the
+/// client-went-away flag and the wall-clock deadline).
+pub fn search_collect_bounded<C>(
+    root: &Path,
+    spec: &SearchSpec,
+    filter: &WalkFilter,
+    bounds: BoundedSearch,
+    cancelled: C,
+) -> Result<BoundedOutcome, String>
+where
+    C: Fn() -> bool,
+{
+    use sha2::{Digest, Sha256};
+    let matcher = Matcher::build(spec)?;
+    // Every capture group copies its text into every match: bound the fan-out
+    // so a pattern cannot multiply a long match by a thousand groups.
+    if matcher.capture_groups() > MAX_CAPTURE_GROUPS {
+        return Err(format!(
+            "regex has {} capture groups; at most {MAX_CAPTURE_GROUPS} are allowed",
+            matcher.capture_groups()
+        ));
+    }
+    let mut out = BoundedOutcome::default();
+    let mut bytes = 0usize;
+    walk_capped(
+        root,
+        filter,
+        bounds.max_file_bytes,
+        |rel, content| {
+            let remaining = bounds.max_results.saturating_sub(out.matches.len());
+            if remaining == 0 {
+                out.truncated = true;
+                return false;
+            }
+            let hits = scan_content_capped(&rel, &content, &matcher, remaining, bounds.line_cap);
+            if !hits.is_empty() {
+                out.file_digests
+                    .insert(rel, Sha256::digest(content.as_bytes()).into());
+                bytes = bytes.saturating_add(
+                    hits.iter()
+                        .map(|m| {
+                            m.line_text.len() + m.captures.iter().map(String::len).sum::<usize>()
+                        })
+                        .sum::<usize>(),
+                );
+                out.matches.extend(hits);
+            }
+            if out.matches.len() >= bounds.max_results || bytes > bounds.max_match_bytes {
+                out.truncated = true;
+                return false;
+            }
+            true
+        },
+        cancelled,
+    );
+    Ok(out)
+}
+
+/// Most capture groups a remote-facing regex may record per match.
+pub const MAX_CAPTURE_GROUPS: usize = 16;
 
 /// Spawn the streamed, cancellable search worker (the overlay path). `sg` is
 /// this search's generation; `current` is the shared token the overlay bumps on
@@ -576,6 +701,7 @@ mod tests {
         let skipped_errors = walk_with_open(
             &root,
             &WalkFilter::default(),
+            MAX_FILE_BYTES,
             |rel, content| {
                 matches.extend(scan_content(&rel, &content, &matcher, 0));
                 true
@@ -619,7 +745,142 @@ mod tests {
             remaining: MAX_FILE_BYTES + 1024,
             consumed: 0,
         };
-        assert!(read_bounded(&mut reader).unwrap().is_none());
+        assert!(
+            read_bounded(&mut reader, MAX_FILE_BYTES)
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(reader.consumed, MAX_FILE_BYTES + 1);
+    }
+
+    fn bounds() -> BoundedSearch {
+        BoundedSearch {
+            max_results: 50,
+            max_match_bytes: 1 << 20,
+            max_file_bytes: 1 << 20,
+            line_cap: 16,
+        }
+    }
+
+    #[test]
+    fn bounded_search_clips_previews_and_digests_the_scanned_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let long = format!("{}needle", "y".repeat(200));
+        std::fs::write(dir.path().join("a.txt"), &long).unwrap();
+        let out = search_collect_bounded(
+            dir.path(),
+            &spec("needle"),
+            &WalkFilter::default(),
+            bounds(),
+            || false,
+        )
+        .unwrap();
+        assert_eq!(out.matches.len(), 1);
+        assert_eq!(out.matches[0].line_text.len(), 16);
+        assert_eq!(out.matches[0].byte_start, 200);
+        assert!(!out.truncated);
+        use sha2::{Digest, Sha256};
+        let want: [u8; 32] = Sha256::digest(long.as_bytes()).into();
+        assert_eq!(out.file_digests["a.txt"], want);
+    }
+
+    #[test]
+    fn bounded_search_stops_on_results_bytes_file_size_and_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "x ".repeat(500)).unwrap();
+        let out = search_collect_bounded(
+            dir.path(),
+            &spec("x"),
+            &WalkFilter::default(),
+            bounds(),
+            || false,
+        )
+        .unwrap();
+        assert_eq!(out.matches.len(), 50);
+        assert!(out.truncated);
+
+        // A byte budget smaller than one file's hits stops after that file.
+        let tight = BoundedSearch {
+            max_match_bytes: 8,
+            ..bounds()
+        };
+        let out = search_collect_bounded(
+            dir.path(),
+            &spec("x"),
+            &WalkFilter::default(),
+            tight,
+            || false,
+        )
+        .unwrap();
+        assert!(out.truncated);
+
+        // A file over the size cap is skipped, not read.
+        let small = BoundedSearch {
+            max_file_bytes: 10,
+            ..bounds()
+        };
+        let out = search_collect_bounded(
+            dir.path(),
+            &spec("x"),
+            &WalkFilter::default(),
+            small,
+            || false,
+        )
+        .unwrap();
+        assert!(out.matches.is_empty() && !out.truncated);
+
+        // A cancelled search reads nothing.
+        let out = search_collect_bounded(
+            dir.path(),
+            &spec("x"),
+            &WalkFilter::default(),
+            bounds(),
+            || true,
+        )
+        .unwrap();
+        assert!(out.matches.is_empty());
+    }
+
+    #[test]
+    fn bounded_regex_with_too_many_capture_groups_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let many = "(a)".repeat(MAX_CAPTURE_GROUPS + 1);
+        let spec = SearchSpec {
+            query: many,
+            mode: SearchMode::Regex,
+            case_sensitive: true,
+            whole_word: false,
+        };
+        let err =
+            search_collect_bounded(dir.path(), &spec, &WalkFilter::default(), bounds(), || {
+                false
+            })
+            .unwrap_err();
+        assert!(err.contains("capture groups"), "{err}");
+    }
+
+    #[test]
+    fn bounded_search_never_follows_a_symlink_out_of_the_tree() {
+        if !crate::platform::test_symlink_supported() {
+            return;
+        }
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret.txt"), "needle\n").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        crate::platform::test_symlink(outside.path(), &dir.path().join("link")).unwrap();
+        crate::platform::test_symlink(
+            &outside.path().join("secret.txt"),
+            &dir.path().join("file-link"),
+        )
+        .unwrap();
+        let out = search_collect_bounded(
+            dir.path(),
+            &spec("needle"),
+            &WalkFilter::default(),
+            bounds(),
+            || false,
+        )
+        .unwrap();
+        assert!(out.matches.is_empty(), "{:?}", out.matches);
     }
 }

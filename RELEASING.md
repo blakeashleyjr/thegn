@@ -80,7 +80,7 @@ thegn versions follow SemVer with pre-release tags: `0.1.0-alpha.N` →
    `workflow_dispatch` CI run on its resolved commit before admitting any
    release operation, so a missing or failed Darwin result also blocks release
    admission. While `ci.yml` is disabled, a native `cargo build -p thegn-host
-   --bin thegn` on a Mac at that commit can stand in: record it with
+--bin thegn` on a Mac at that commit can stand in: record it with
    `gh api repos/OWNER/thegn/statuses/<sha> -f state=success -f context=darwin-native-build`. `just smoke` remains
    the ordinary local and pre-push gate; the container-only release check is
    run by this pre-tag workflow so ordinary Linux development does not require
@@ -265,18 +265,22 @@ thegn versions follow SemVer with pre-release tags: `0.1.0-alpha.N` →
    (schema 116 at `main` 5f8110ee1); otherwise the stable binary refuses the
    existing state.
 
-9. **Publish generated external metadata only after the draft is published.**
-   After the verified release is published, run one `publish-external` dispatch.
-   That paired operation prepares both Homebrew and AUR intents before either
-   publisher can push, and pushes the formula to `blakeashleyjr/homebrew-thegn`
-   when its protected environment is approved.
+9. **Publish AUR metadata only after the draft is published.**
+   The `publish-release` operation automatically verifies and publishes the
+   formula to `blakeashleyjr/homebrew-thegn` in the same workflow run. Approve
+   the `package-publication-homebrew` environment when prompted. It durably
+   records and verifies Homebrew's own intent and outcome; it does not wait for
+   an AUR intent. To publish AUR, run one `publish-external` dispatch; it
+   prepares both Homebrew and AUR intents before either paired publisher can
+   push, and safely resumes the Homebrew generation already recorded by
+   `publish-release`.
    These operations are isolated from `create-release`, so they cannot change
    any release asset. Each publisher refuses to proceed unless the release
    manifest is present, its attestation verifies, it names the requested tag,
    and its formula or `PKGBUILD` entry matches the downloaded file's digest.
-   Approve the `package-publication-homebrew` environment for Homebrew when
-   prompted (and `package-publication-aur` when publishing AUR). Each has a
-   required reviewer and only its matching deploy key.
+   Approve the `package-publication-aur` environment when publishing AUR. Each
+   protected environment has a required reviewer and only its matching deploy
+   key.
 
    The credential-free `aur-srcinfo` job downloads `PKGBUILD` from the
    published release and runs `makepkg --printsrcinfo`, then passes `PKGBUILD`
@@ -321,7 +325,7 @@ thegn versions follow SemVer with pre-release tags: `0.1.0-alpha.N` →
      ruleset does not match this policy. Because the token has repository-wide
      contents access, protect other source refs so this writer cannot update
      them.
-   - The `homebrew-thegn` tap repository exists. Create the AUR package
+   - The public `homebrew-thegn` tap repository exists. Create the AUR package
      repository named `thegn-bin`.
    - Add separate write-enabled deploy keys scoped only to the tap and AUR
      package repositories. They are not artifact-signing keys and have no write
@@ -333,17 +337,19 @@ thegn versions follow SemVer with pre-release tags: `0.1.0-alpha.N` →
    - Create the `release-retirement` environment with required reviewers. Do
      not grant its approval role to routine release automation.
    - Set `HOMEBREW_TAP_REPOSITORY` to `<owner>/homebrew-thegn` in the
-     `package-publication-homebrew` environment, but leave
-     `PACKAGE_PUBLICATION_ENABLED` unset.
+     `package-publication-homebrew` environment.
    - Rehearse both generated outputs locally: install from a disposable local
      tap and run `makepkg --printsrcinfo` plus `makepkg` in a disposable AUR
      checkout.
    - Add the `aur.archlinux.org` host key to `.github/known_hosts` after
      checking it against the fingerprints published on the AUR home page with
      `ssh-keygen -lf`.
-   - Only after the rehearsal passes, set repository variable
-     `PACKAGE_PUBLICATION_ENABLED=true`. Then dispatch `publish-external` once
-     for the tag to create both approved intents and run both publishers.
+   - Only after the Homebrew rehearsal passes, set repository variable
+     `PACKAGE_PUBLICATION_ENABLED=true`; the next `publish-release` operation
+     will publish the formula and record a Homebrew-only ledger intent and
+     outcome. After AUR rehearsal, `publish-external` records the AUR intent,
+     requires both intents before either paired update, and safely verifies
+     Homebrew against its previously recorded generation.
 
    If any flag, repository, or credential is absent, the workflow emits an
    explicit warning containing this setup checklist and pushes nothing. It

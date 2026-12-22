@@ -17,6 +17,13 @@ pub(crate) fn prepare_group(cmd: &mut tokio::process::Command) {
 #[cfg(not(unix))]
 pub(crate) fn prepare_group(_cmd: &mut tokio::process::Command) {}
 
+/// Effective uid of this process, used to authenticate local IPC peers.
+#[cfg(unix)]
+pub(crate) fn effective_uid() -> u32 {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    unsafe { libc::geteuid() as u32 }
+}
+
 /// SIGKILL the helper's process group. Callers must only pass the pid of a
 /// leader that has NOT been reaped yet: after `wait` the pgid may be recycled.
 #[cfg(unix)]

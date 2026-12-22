@@ -14,4 +14,5 @@ roadmap J 125.
       bounded failure, in-process custom relay connectivity, and URL redaction.
 - [x] Add opt-in client relay dialing with default refusal, custom URL
       validation, and relay-only pairing/reconnect coverage.
+- [ ] Report the selected direct/relay path from `pair direct me` (THE-3136)
 - [ ] Run `just ci` (central CI verification; this lane cannot build or test).

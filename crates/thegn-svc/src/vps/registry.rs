@@ -72,9 +72,26 @@ impl ScopedKey {
     pub fn name(&self) -> &str {
         &self.name
     }
+
+    pub fn provider(&self) -> &str {
+        &self.provider
+    }
+
+    pub fn authority(&self) -> &str {
+        &self.authority
+    }
+
+    pub fn account(&self) -> &str {
+        &self.account
+    }
+
+    pub fn controller(&self) -> &str {
+        &self.controller
+    }
 }
 
 /// Scoped identity paired with the existing lifecycle payload.
+/// Fly's key uses its canonical app name while the payload keeps the sandbox name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScopedRecord {
     pub key: ScopedKey,
@@ -92,10 +109,8 @@ pub struct LegacyMigrationProof {
 
 impl ScopedRecord {
     pub fn new(key: ScopedKey, record: VpsRecord) -> Result<Self> {
-        anyhow::ensure!(
-            record.name == key.name,
-            "vps registry: scoped key name mismatch"
-        );
+        validate_key_payload_name(&key, &record)?;
+        checked_name(&record.name)?;
         anyhow::ensure!(
             record.provider == key.provider,
             "vps registry: scoped provider mismatch"
@@ -117,10 +132,8 @@ fn validate_scoped_record(row: &ScopedRecord) -> Result<()> {
         &row.key.name,
     )?;
     anyhow::ensure!(key == row.key, "vps registry: malformed scoped identity");
-    anyhow::ensure!(
-        row.record.name == key.name,
-        "vps registry: scoped key name mismatch"
-    );
+    validate_key_payload_name(&key, &row.record)?;
+    checked_name(&row.record.name)?;
     anyhow::ensure!(
         row.record.provider == key.provider,
         "vps registry: scoped provider mismatch"
@@ -128,6 +141,19 @@ fn validate_scoped_record(row: &ScopedRecord) -> Result<()> {
     anyhow::ensure!(
         row.record.account == key.account,
         "vps registry: scoped account mismatch"
+    );
+    Ok(())
+}
+
+fn validate_key_payload_name(key: &ScopedKey, record: &VpsRecord) -> Result<()> {
+    let expected = if key.provider == "fly" {
+        crate::fly::app_name(&record.name)
+    } else {
+        record.name.clone()
+    };
+    anyhow::ensure!(
+        key.name == expected,
+        "vps registry: scoped key name mismatch"
     );
     Ok(())
 }
@@ -284,9 +310,10 @@ pub struct VpsRecord {
     pub name: String,
     /// Provider kind, e.g. `"hetzner"`.
     pub provider: String,
-    /// `"creating"` (intent written, instance may not exist yet) | `"ready"`.
+    /// `"creating"` (intent written) | `"ready"` | `"disowned"` (non-owning
+    /// handover marker).
     pub state: String,
-    /// The provider's instance id (empty while `creating`).
+    /// The provider's instance id (empty while `creating` or `disowned`).
     pub instance_id: String,
     /// Public IPv4 (empty while `creating`).
     pub ip: String,
@@ -638,6 +665,40 @@ pub fn read_scoped_at(d: &Path, key: &ScopedKey) -> Result<Option<ScopedRecord>>
     read_scoped_locked(&root, key)
 }
 
+/// Read every valid scoped row while holding the shared registry lock.
+pub fn list_scoped_at(d: &Path) -> Result<Vec<ScopedRecord>> {
+    let Some(root) = open_root(d, false)? else {
+        return Ok(Vec::new());
+    };
+    let _lock = lock_ledger(&root)?;
+    let Some(directory) = open_scoped_dir(&root, false)? else {
+        return Ok(Vec::new());
+    };
+    let mut rows = Vec::new();
+    for file_name in directory.file_names()? {
+        let Some(file_name) = file_name.to_str() else {
+            continue;
+        };
+        if Path::new(file_name)
+            .extension()
+            .is_none_or(|extension| extension != "json")
+        {
+            continue;
+        }
+        let mut file = directory.open_regular_nofollow(file_name)?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        let row: ScopedRecord = serde_json::from_slice(&bytes)?;
+        validate_scoped_record(&row)?;
+        anyhow::ensure!(
+            scoped_path(&row.key)? == file_name,
+            "scoped record path mismatch"
+        );
+        rows.push(row);
+    }
+    Ok(rows)
+}
+
 fn read_scoped_locked(
     root: &thegn_core::fsperm::PrivateDir,
     key: &ScopedKey,
@@ -672,14 +733,19 @@ pub fn reserve_scoped_at(
             row.key.name
         )));
     }
-    let legacy_conflict = read_checked_in(&root, &row.key.name).map_err(ReserveError::Store)?;
+    let legacy_name = if row.key.provider == "fly" {
+        row.record.name.as_str()
+    } else {
+        row.key.name.as_str()
+    };
+    let legacy_conflict = read_checked_in(&root, legacy_name).map_err(ReserveError::Store)?;
     if legacy_conflict
         .as_ref()
         .is_some_and(|legacy| legacy_may_match_scope(legacy, &row.key))
     {
         return Err(ReserveError::Store(anyhow::anyhow!(
             "legacy resource name {} requires scoped migration before reservation",
-            row.key.name
+            legacy_name
         )));
     }
     let occupied = scoped_occupied_at(&root, &directory, &row.key).map_err(ReserveError::Store)?;
@@ -818,6 +884,13 @@ pub fn compare_remove_scoped_at(
         return Ok(false);
     }
     directory.remove_file(&scoped_path(key)?)?;
+    if let Some(pin_name) = scoped_known_hosts_path(key)?
+        .file_name()
+        .and_then(|name| name.to_str())
+        && let Err(error) = remove_pin_in(&root, d, pin_name)
+    {
+        tracing::debug!(target: "thegn::vps", %error, name = key.name(), "unable to remove scoped VPS known_hosts pin");
+    }
     Ok(true)
 }
 
@@ -1011,7 +1084,8 @@ fn counts_toward_cap(record: &VpsRecord, scope: ReserveScope, account: &str) -> 
         matches!(scope, ReserveScope::Provider(provider) if record.provider != provider);
     let other_account =
         !account.is_empty() && !record.account.is_empty() && record.account != account;
-    !other_provider && !other_account
+    let disowned_sprite = record.provider == "sprites" && record.state == "disowned";
+    !(other_provider || other_account || disowned_sprite)
 }
 
 fn occupied_at(
@@ -2870,7 +2944,12 @@ mod tests {
         controller: &str,
         name: &str,
     ) -> ScopedRecord {
-        let key = ScopedKey::new(provider, authority, account, controller, name).unwrap();
+        let key_name = if provider == "fly" {
+            crate::fly::app_name(name)
+        } else {
+            name.to_owned()
+        };
+        let key = ScopedKey::new(provider, authority, account, controller, &key_name).unwrap();
         let mut record = rec(name, "creating");
         record.provider = provider.to_owned();
         record.account = account.to_owned();
@@ -2912,6 +2991,49 @@ mod tests {
                 .count(),
             5
         );
+    }
+
+    #[test]
+    fn fly_scoped_key_must_match_the_payload_sandbox_app_mapping() {
+        let key = ScopedKey::new(
+            "fly",
+            "https://api.example",
+            "acct-a",
+            "ctl-a",
+            &crate::fly::app_name("sandbox-a"),
+        )
+        .unwrap();
+        let mismatched = VpsRecord {
+            name: "sandbox-b".into(),
+            provider: "fly".into(),
+            account: "acct-a".into(),
+            ..rec("sandbox-b", "ready")
+        };
+        assert!(ScopedRecord::new(key.clone(), mismatched.clone()).is_err());
+
+        let forged = ScopedRecord {
+            key: key.clone(),
+            record: mismatched,
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let valid = ScopedRecord::new(
+            key.clone(),
+            VpsRecord {
+                name: "sandbox-a".into(),
+                provider: "fly".into(),
+                account: "acct-a".into(),
+                ..rec("sandbox-a", "ready")
+            },
+        )
+        .unwrap();
+        reserve_scoped_at(tmp.path(), &valid, 1).unwrap();
+        let directory = tmp.path().join(SCOPED_RECORDS_DIR);
+        std::fs::write(
+            directory.join(scoped_path(&key).unwrap()),
+            serde_json::to_vec(&forged).unwrap(),
+        )
+        .unwrap();
+        assert!(read_scoped_at(tmp.path(), &key).is_err());
     }
 
     #[test]
@@ -3005,6 +3127,44 @@ mod tests {
         );
         assert!(matches!(
             reserve_scoped_at(dir, &blocked, 4),
+            Err(ReserveError::Store(_))
+        ));
+    }
+
+    #[test]
+    fn fly_reservation_checks_the_legacy_sandbox_name_under_the_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let mut foreign = rec("same-sandbox", "ready");
+        foreign.provider = "fly".into();
+        foreign.account = "acct-foreign".into();
+        write_at(dir, &foreign).unwrap();
+        let allowed = scoped_row(
+            "fly",
+            "https://api.example",
+            "acct-current",
+            "ctl-a",
+            "same-sandbox",
+        );
+        reserve_scoped_at(dir, &allowed, 5).unwrap();
+
+        let conflict_dir = tmp.path().join("late-legacy");
+        let matching = VpsRecord {
+            provider: "fly".into(),
+            account: "acct-current".into(),
+            ..rec("same-sandbox", "ready")
+        };
+        reserve_scoped_at(&conflict_dir, &allowed, 5).unwrap();
+        write_at(&conflict_dir, &matching).unwrap();
+        let second = scoped_row(
+            "fly",
+            "https://api.example",
+            "acct-current",
+            "ctl-b",
+            "same-sandbox",
+        );
+        assert!(matches!(
+            reserve_scoped_at(&conflict_dir, &second, 5),
             Err(ReserveError::Store(_))
         ));
     }

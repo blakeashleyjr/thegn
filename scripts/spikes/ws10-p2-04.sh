@@ -21,7 +21,7 @@ export CARGO_TARGET_DIR="$SP_OUT/$item/target"
 sp_on_exit "rm -rf '$CARGO_TARGET_DIR'"
 cargo build --release --manifest-path "$work/Cargo.toml" >"$SP_OUT/$item/build.log" 2>&1 ||
   sp_die "probe build failed, see $SP_OUT/$item/build.log"
-bin="$CARGO_TARGET_DIR/release/plugin-framing"
+bin="$CARGO_TARGET_DIR/release/plugin-framing-spike"
 
 sp_kv rustc "$(rustc -V)"
 sp_kv python "$(python3 --version 2>&1)"

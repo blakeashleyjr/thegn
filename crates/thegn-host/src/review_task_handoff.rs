@@ -93,7 +93,8 @@ fn handle_loaded(
         return format!("review task is {}, not queued", task.status.as_str());
     }
     if let Some(reason) = crate::agent_run::headless_unsupported() {
-        return format!("review handoff held: {reason}");
+        return thegn_core::agent_task::HeadlessCapabilityCode::UnsupportedHeadlessPlatform
+            .hold_detail(&format!("review handoff held: {reason}"));
     }
     if task.worktree_path.trim().is_empty() {
         return "review task has no worktree to handle".into();
@@ -216,8 +217,12 @@ fn handle_loaded(
             AgentDispatchStatus::Queued,
         ) {
             Ok(true) => {}
-            Ok(false) => return describe_current_task(db, task.id, "review task changed while running"),
-            Err(error) => return format!("review task was revised but could not be requeued: {error}"),
+            Ok(false) => {
+                return describe_current_task(db, task.id, "review task changed while running");
+            }
+            Err(error) => {
+                return format!("review task was revised but could not be requeued: {error}");
+            }
         }
         return "review task changed while running; latest revision requeued".into();
     }
@@ -243,7 +248,8 @@ fn handle_loaded(
             if pending_feedback {
                 match db.promote_review_task_pending(task.id) {
                     Ok(true) => {
-                        return "review task changed while running; latest revision requeued".into();
+                        return "review task changed while running; latest revision requeued"
+                            .into();
                     }
                     Ok(false) => match db.get_review_task(task.id) {
                         Ok(Some(latest))
@@ -262,7 +268,9 @@ fn handle_loaded(
                         }
                     },
                     Err(error) => {
-                        return format!("review task was revised but could not be requeued: {error}");
+                        return format!(
+                            "review task was revised but could not be requeued: {error}"
+                        );
                     }
                 }
             }
@@ -277,22 +285,22 @@ fn handle_loaded(
     // never resolve the old prompt/thread against it.
     if pending_feedback {
         match db.promote_review_task_pending(task.id) {
-            Ok(true) => return "review task changed while running; latest revision requeued".into(),
+            Ok(true) => {
+                return "review task changed while running; latest revision requeued".into();
+            }
             Ok(false) => match db.get_review_task(task.id) {
                 Ok(Some(latest))
                     if latest.status == AgentDispatchStatus::Running
                         && latest.source_revision == task.source_revision
                         && latest.pending_source_revision.is_none() => {}
                 Ok(_) => {
-                    return describe_current_task(
-                        db,
-                        task.id,
-                        "review task changed while running",
-                    );
+                    return describe_current_task(db, task.id, "review task changed while running");
                 }
                 Err(error) => return format!("review task could not be reloaded: {error}"),
             },
-            Err(error) => return format!("review task was revised but could not be requeued: {error}"),
+            Err(error) => {
+                return format!("review task was revised but could not be requeued: {error}");
+            }
         }
     }
 
@@ -785,7 +793,10 @@ mod tests {
     fn refresh_resolution_is_not_reopened_by_handoff_error_parking() {
         let db = Db::open_memory().unwrap();
         let queued = task(&db);
-        assert!(db.claim_review_task(queued.id, &queued.source_revision).unwrap());
+        assert!(
+            db.claim_review_task(queued.id, &queued.source_revision)
+                .unwrap()
+        );
         let transition = ReviewTaskResolution {
             dispatch_id: queued.id,
             source_key: queued.source_key.clone(),
@@ -802,12 +813,8 @@ mod tests {
         };
         assert!(db.resolve_review_task(&transition).unwrap());
 
-        let message = park_after_forge_error(
-            &db,
-            &queued,
-            "post-agent PR refresh",
-            &ForgeError::Offline,
-        );
+        let message =
+            park_after_forge_error(&db, &queued, "post-agent PR refresh", &ForgeError::Offline);
         assert!(message.contains("resolved"));
         let current = db.get_review_task(queued.id).unwrap().unwrap();
         assert_eq!(current.status, AgentDispatchStatus::Done);
@@ -819,6 +826,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = Db::open_at(&dir.path().join("handle.db")).unwrap();
         let task = task(&db);
+        let before = task.clone();
         let message = handle_loaded(
             &db,
             &Config::default(),
@@ -829,10 +837,7 @@ mod tests {
             task.clone(),
         );
         assert!(message.contains("could not be resolved"));
-        assert_eq!(
-            db.get_review_task(task.id).unwrap().unwrap().status,
-            AgentDispatchStatus::Queued
-        );
+        assert_eq!(db.get_review_task(task.id).unwrap().unwrap(), before);
         assert!(db.get_unread_notifications().unwrap().is_empty());
     }
 
@@ -841,6 +846,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = Db::open_at(&dir.path().join("handle.db")).unwrap();
         let task = task(&db);
+        let before = task.clone();
         let _unsupported = crate::agent_run::force_headless_unsupported();
         let message = handle_loaded(
             &db,
@@ -853,9 +859,16 @@ mod tests {
         );
         assert!(message.contains("THE-235"));
         assert_eq!(
-            db.get_review_task(task.id).unwrap().unwrap().status,
-            AgentDispatchStatus::Queued
+            thegn_core::agent_task::HeadlessCapabilityCode::from_hold_detail(&message),
+            Some(thegn_core::agent_task::HeadlessCapabilityCode::UnsupportedHeadlessPlatform)
         );
+        let projection = crate::handlers::pr_queue::review_task_outcome(task.id, message.clone());
+        assert!(matches!(
+            projection,
+            crate::handlers::pr_queue::PrqMsg::ReviewTaskHeld { task_id, ref detail }
+                if task_id == task.id && detail == &message
+        ));
+        assert_eq!(db.get_review_task(task.id).unwrap().unwrap(), before);
         assert!(db.get_unread_notifications().unwrap().is_empty());
     }
 
@@ -923,7 +936,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = Db::open_at(&dir.path().join("resolve.db")).unwrap();
         let task = task(&db);
-        db.claim_review_task(task.id, &task.source_revision).unwrap();
+        db.claim_review_task(task.id, &task.source_revision)
+            .unwrap();
         let unsupported = park_after_forge_error(
             &db,
             &task,
@@ -939,7 +953,8 @@ mod tests {
         db.update_review_task_status(task.id, AgentDispatchStatus::Queued)
             .unwrap();
         let current = db.get_review_task(task.id).unwrap().unwrap();
-        db.claim_review_task(task.id, &current.source_revision).unwrap();
+        db.claim_review_task(task.id, &current.source_revision)
+            .unwrap();
         let current = db.get_review_task(task.id).unwrap().unwrap();
         park_after_forge_error(
             &db,

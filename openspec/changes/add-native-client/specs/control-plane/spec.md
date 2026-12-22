@@ -140,6 +140,19 @@ daemon's idle behaviour SHALL be unchanged from a daemon without this feature.
 - **THEN** it starts no hydration task, file watcher or forge poller on behalf
   of the view stream
 
+#### Scenario: Git changes in a live pane refresh subscribed views
+
+- **WHEN** a user commits or checks out a branch in a live pane while the
+  sidebar or that worktree's Git panel is subscribed
+- **THEN** the daemon publishes the updated Git state and current branch on the
+  matching sidebar row without a control API mutation or periodic Git poll
+
+#### Scenario: Git observations are refreshed when watcher coverage resumes
+
+- **WHEN** a worktree loses Git watcher coverage and later regains it
+- **THEN** its cached Git observations are discarded before they can answer a
+  rebuild, including observations read before a concurrent invalidation
+
 #### Scenario: A client misses a delta
 
 - **WHEN** a delta's base revision differs from the client's current revision

@@ -2,7 +2,8 @@
 //! (handed over by the host via `THEGN_MODEL_PROXY_CONFIG`, a temp file holding
 //! the serialized `[model_proxy]` section — SecretRefs travel by reference and
 //! are resolved here), then serves until signalled. The listen socket is the
-//! single-instance lock, so a duplicate launch exits 0.
+//! single-instance lock: a duplicate launch fails closed instead of claiming
+//! the listener, and the supervisor verifies an incumbent's identity.
 
 use anyhow::Result;
 

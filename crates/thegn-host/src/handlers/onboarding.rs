@@ -279,14 +279,16 @@ pub(crate) fn spawn_wire_offer(
 /// Read startup markers from the already-open handle. A missing DB or a failed
 /// marker read is not treated as first run, matching the broken-DB fallback.
 fn startup_db_state(db: Option<&thegn_core::db::Db>) -> (bool, Option<String>) {
+    // The remembered keymap preset is a client preference (this seat's
+    // choice), so it is read from the client preferences, not the handle.
+    let remembered_preset = crate::client_prefs::keymap_preset();
     let Some(db) = db else {
-        return (false, None);
+        return (false, remembered_preset);
     };
     let first_run = matches!(
         db.get_ui_state("", crate::onboarding::UI_STATE_KEY),
         Ok(None)
     );
-    let remembered_preset = db.get_ui_state("", "keymap_preset").ok().flatten();
     (first_run, remembered_preset)
 }
 
@@ -590,8 +592,10 @@ fn mark_done(db: &thegn_core::db::Db, completed: bool) -> anyhow::Result<()> {
     // the one-time keymap picker would return on the next launch (the marker
     // above already retired first run). Record the default unless a choice is
     // already remembered; an explicit pick is persisted by `apply_keymap_preset`.
-    if db.get_ui_state("", "keymap_preset")?.is_none() {
-        db.set_ui_state("", "keymap_preset", "default")?;
+    // The remembered preset is this seat's client preference (see
+    // `startup_db_state`), not a row in the shared handle.
+    if crate::client_prefs::keymap_preset().is_none() {
+        super::remember_keymap_preset("default");
     }
     Ok(())
 }
@@ -1153,16 +1157,22 @@ mod tests {
     }
 
     #[test]
-    fn startup_db_state_reads_the_passed_handle() {
+    fn startup_db_state_reads_the_marker_from_the_handle_and_the_preset_from_prefs() {
+        crate::client_prefs::reset_for_test();
+        crate::handlers::remember_keymap_preset("vim");
         let db = thegn_core::db::Db::open_memory().unwrap();
         db.set_ui_state("", crate::onboarding::UI_STATE_KEY, "1")
             .unwrap();
-        db.set_ui_state("", "keymap_preset", "vim").unwrap();
         assert_eq!(startup_db_state(Some(&db)), (false, Some("vim".into())));
 
         let empty = thegn_core::db::Db::open_memory().unwrap();
-        assert_eq!(startup_db_state(Some(&empty)), (true, None));
+        assert_eq!(startup_db_state(Some(&empty)), (true, Some("vim".into())));
+        // No handle: not a first run, but the remembered preset still applies.
+        assert_eq!(startup_db_state(None), (false, Some("vim".into())));
+
+        crate::client_prefs::reset_for_test();
         assert_eq!(startup_db_state(None), (false, None));
+        assert_eq!(startup_db_state(Some(&empty)), (true, None));
     }
 
     #[test]
@@ -1196,6 +1206,7 @@ mod tests {
             std::env::var_os("THEGN_SKIP_ONBOARDING").is_none(),
             "unset THEGN_SKIP_ONBOARDING: it suppresses the first-run surface"
         );
+        crate::client_prefs::reset_for_test();
         let db = thegn_core::db::Db::open_memory().unwrap();
         let mut cfg = Config::default();
         let mut menu: Option<crate::menu::MenuOverlay> = None;
@@ -1246,8 +1257,9 @@ mod tests {
     /// overwrite a remembered choice with the default.
     #[test]
     fn closing_the_tour_keeps_an_explicit_remembered_preset() {
+        crate::client_prefs::reset_for_test();
         let db = thegn_core::db::Db::open_memory().unwrap();
-        db.set_ui_state("", "keymap_preset", "vscode").unwrap();
+        crate::handlers::remember_keymap_preset("vscode");
         mark_done(&db, true).unwrap();
         assert_eq!(
             startup_db_state(Some(&db)),

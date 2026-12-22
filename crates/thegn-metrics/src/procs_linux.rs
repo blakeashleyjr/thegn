@@ -591,13 +591,25 @@ fn initial_metadata<F: ProcFs>(
 /// rather than an error: the stat and cmdline reads that precede it have
 /// already established that the process exists, and a process that did exit
 /// in between is pruned by the next pass's stat read.
+///
+/// A read that fills the whole buffer may have cut the last line short. The
+/// unified `0::` line is printed last, so that partial line is dropped rather
+/// than reported as a truncated (wrong) path.
 fn read_cgroup<F: ProcFs>(fs: &mut F, pid: u32) -> io::Result<Option<Vec<u8>>> {
     let bytes = match read_small_capped(fs, pid, "cgroup") {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
-    Ok(crate::procs_parse::unified_cgroup_path(&bytes).map(<[u8]>::to_vec))
+    let complete = if bytes.len() >= SMALL_FILE_CAP {
+        bytes
+            .iter()
+            .rposition(|byte| *byte == b'\n')
+            .map_or(&bytes[..0], |newline| &bytes[..newline])
+    } else {
+        &bytes[..]
+    };
+    Ok(crate::procs_parse::unified_cgroup_path(complete).map(<[u8]>::to_vec))
 }
 
 fn is_process_gone(error: &io::Error) -> bool {

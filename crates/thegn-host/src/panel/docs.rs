@@ -91,12 +91,11 @@ pub struct PanelDocs {
     /// refreshed off-loop on the ticker. Feeds the far-right status chip + its
     /// modal.
     pub daemon: crate::chrome::DaemonStatus,
-    /// The daemon's live session list, fetched over the control socket when the
-    /// user opens the status modal (never on a timer — see
-    /// `handlers::status::probe_sessions`).
+    /// The daemon's live session list, updated from the shared sessions view
+    /// stream and shown in the status modal.
     pub daemon_sessions: crate::detail::DaemonSessions,
-    /// When the session list last landed (`None` until a probe answers) — the
-    /// modal's "as of N ago" staleness marker.
+    /// When the session list last landed (`None` until the first view body) —
+    /// the modal's "as of N ago" staleness marker.
     pub daemon_sessions_at: Option<std::time::Instant>,
     /// Cheatsheet groups from the effective keymap, refreshed on config
     /// reload (the keys section's content).
