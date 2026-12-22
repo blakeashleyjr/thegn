@@ -584,7 +584,7 @@ fn proc_stat_state_pgrp(stat: &[u8]) -> Option<(u8, libc::pid_t)> {
 #[cfg(target_os = "linux")]
 fn proc_stat_is_live(stat: &[u8]) -> Option<bool> {
     let (state, _) = proc_stat_state_pgrp(stat)?;
-    Some(state != b'Z' && state != b'X')
+    Some(state != b'Z' && state != b'X' && state != b'x')
 }
 
 #[cfg(target_os = "linux")]
@@ -613,7 +613,7 @@ fn global_group_scan(proc_root: &Path, pid: libc::pid_t) -> bool {
         let Some((state, pgrp)) = proc_stat_state_pgrp(&stat) else {
             return true;
         };
-        let live = state != b'Z' && state != b'X';
+        let live = state != b'Z' && state != b'X' && state != b'x';
         if live && ((member == pid) || pgrp == pid) {
             return true;
         }
@@ -643,7 +643,7 @@ fn owner_group_scan(proc_root: &Path, pid: libc::pid_t) -> Option<bool> {
             Err(_) => return None,
         };
         let (state, pgrp) = proc_stat_state_pgrp(&stat)?;
-        if state != b'Z' && state != b'X' && pgrp == pid {
+        if state != b'Z' && state != b'X' && state != b'x' && pgrp == pid {
             return Some(true);
         }
     }
@@ -757,7 +757,13 @@ fn proc_stat_live_in_session_group(
     let _ppid = fields.next()?;
     let pgrp: libc::pid_t = std::str::from_utf8(fields.next()?).ok()?.parse().ok()?;
     let member_session: libc::pid_t = std::str::from_utf8(fields.next()?).ok()?.parse().ok()?;
-    Some(state != b'Z' && state != b'X' && pgrp == pid && member_session == session)
+    Some(
+        state != b'Z'
+            && state != b'X'
+            && state != b'x'
+            && pgrp == pid
+            && member_session == session,
+    )
 }
 
 /// Fresh (uncached) `/proc` walk for a live process in group `pid` and session
@@ -2428,6 +2434,19 @@ mod tests {
             assert!(Instant::now() < deadline, "the group never drained");
             thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn lowercase_x_state_is_dead_in_all_linux_liveness_scans() {
+        let root = tempfile::tempdir().unwrap();
+        let pid = 400;
+        let stat = fake_proc_stat(pid, 'x', pid);
+        assert_eq!(proc_stat_is_live(stat.as_bytes()), Some(false));
+        fake_proc_process(root.path(), pid, &stat, "");
+        assert!(!global_group_scan(root.path(), pid));
+        assert_eq!(owner_group_scan(root.path(), pid), Some(false));
+        assert!(!group_confirmed_in(root.path(), pid, 0), "dead x member");
     }
 
     #[cfg(target_os = "linux")]
