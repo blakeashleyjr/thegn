@@ -503,7 +503,14 @@ fn a_nested_shell_long_option_value_is_not_a_command() {
     // Regression: `--rcfile` (and any long option holding a `c`) was taken for
     // `-c`, so its value was scanned as a script and a host shell whose rcfile
     // is named `container` was labelled an Apple container.
-    for script in ["bash --rcfile ~/.config/container", "bash --norc docker"] {
+    for script in [
+        "bash --rcfile ~/.config/container",
+        "bash --norc docker",
+        "bash --norc ./worker.sh -c docker",
+        "bash --rcfile -c ./docker",
+        "bash --init-file -c ./docker",
+        "bash -- -c docker",
+    ] {
         let argv = ["sh", "-lc", script]
             .into_iter()
             .map(str::to_string)
