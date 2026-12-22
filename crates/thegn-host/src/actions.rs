@@ -430,6 +430,95 @@ pub(crate) fn open_url_detached(url: &str) -> Result<(), OpenError> {
     open_url_with(url, "")
 }
 
+/// Open `url` on the blocking pool so process creation (one spawn per opener
+/// candidate, each waiting on the child-exec pipe) never runs on the event
+/// loop, then deliver the `open_status` line through the refresh channel as
+/// `RefreshKind::PrActionStatus` and pulse the waker. `browser` is the explicit
+/// opener command (`[forward] browser`), or empty for `$BROWSER`/the OS opener.
+/// `ok` is the status shown once a child has actually been spawned.
+pub(crate) fn spawn_open_url(
+    url: String,
+    browser: String,
+    ok: String,
+    refresh_tx: &UnboundedSender<RefreshKind>,
+    waker: &TerminalWaker,
+) {
+    spawn_open_url_with_note(url, browser, ok, String::new(), refresh_tx, waker);
+}
+
+/// Open `url` on the blocking pool and append `note` to either the success or
+/// failure status delivered to the event loop.
+pub(crate) fn spawn_open_url_with_note(
+    url: String,
+    browser: String,
+    ok: String,
+    note: String,
+    refresh_tx: &UnboundedSender<RefreshKind>,
+    waker: &TerminalWaker,
+) {
+    let waker = waker.clone();
+    spawn_open_url_with(
+        url,
+        (ok, note),
+        refresh_tx.clone(),
+        move |url| open_url_with(url, &browser),
+        move || {
+            // best-effort: waker pulse: the status is already queued and is
+            // applied on the loop's next wake either way.
+            let _ = waker.wake();
+        },
+    );
+}
+
+/// Testable core of `spawn_open_url`: the opener and the wake are seams so a
+/// test can observe where the open runs and what status is delivered.
+fn spawn_open_url_with(
+    url: String,
+    ok_and_note: (String, String),
+    refresh_tx: UnboundedSender<RefreshKind>,
+    open: impl FnOnce(&str) -> Result<(), OpenError> + Send + 'static,
+    wake: impl FnOnce() + Send + 'static,
+) {
+    let (ok, note) = ok_and_note;
+    drop(tokio::task::spawn_blocking(move || {
+        let status = format!("{}{note}", open_status(open(&url), || ok));
+        match refresh_tx.send(RefreshKind::PrActionStatus(status)) {
+            Ok(()) => wake(),
+            Err(error) => {
+                tracing::debug!(target: "thegn::actions", %error, "browser open status consumer is gone");
+            }
+        }
+    }));
+}
+
+/// Open a help URL off-loop, copying it only after the opener reports failure.
+pub(crate) fn spawn_help_url(url: String) {
+    spawn_help_url_with(
+        url,
+        |url| open_url_detached(url),
+        |url| crate::clipboard::copy(url).map_err(|error| error.to_string()),
+    );
+}
+
+fn spawn_help_url_with(
+    url: String,
+    open: impl FnOnce(&str) -> Result<(), OpenError> + Send + 'static,
+    copy: impl FnOnce(&str) -> Result<(), String> + Send + 'static,
+) {
+    drop(tokio::task::spawn_blocking(move || {
+        if let Err(error) = open(&url) {
+            tracing::debug!(
+                target: "thegn::help",
+                error = error.label(),
+                "opening help URL failed; copying it instead"
+            );
+            if let Err(error) = copy(&url) {
+                tracing::debug!(target: "thegn::clipboard", %error, "clipboard request rejected");
+            }
+        }
+    }));
+}
+
 /// Status line for an open attempt: `ok` on success, the truthful failure
 /// otherwise.
 pub(crate) fn open_status(result: Result<(), OpenError>, ok: impl FnOnce() -> String) -> String {
@@ -991,453 +1080,10 @@ fn run_ci_detail_request(request: &CiDetailRequest) {
     }
 }
 
-/// Gather AI-account usage off the loop (each account's local credential home:
-/// Codex rollup files offline, Claude/Antigravity via their on-disk OAuth token
-/// plus a live fetch when `[usage] allow_network`) and deliver it via
-/// `RefreshKind::Usage` — into the model, which feeds the statusbar badge and the
-/// panel section, and into the overlay when it's open. `thegn_svc::usage::gather`
-/// never errors: unreadable accounts come back `Unavailable`.
-///
-/// `interactive` distinguishes the user opening the overlay (which already
-/// painted a loading shell and is waiting on this) from the periodic poll. It
-/// only affects logging: both run on the blocking pool directly.
-///
-/// Deliberately NOT through [`crate::sched::spawn_bg`]. That lane *silently
-/// skips* work when it is saturated, on the assumption that a periodic trigger
-/// will retry shortly — which is true of the 2s model refresh and false here.
-/// The lane is busiest during startup, which is exactly when the one-shot first
-/// poll fires, so the badge stayed empty until the next tick a full
-/// `poll_interval_secs` (300s by default) later. The thing the lane protects
-/// against is a background refresh starving interactive hydration; one
-/// network-bound task every five minutes, out of 32 blocking threads, is not
-/// that.
-/// Rolls up the last 7 days of model-proxy audit rows for the usage panel's
-/// spend block. Runs off-loop (inside the usage `spawn_blocking`); a DB failure
-/// yields `None` (no block), never an error on the loop.
-fn proxy_spend_rollup() -> Option<thegn_core::proxy::stats::Rollup> {
-    use thegn_core::store::ModelProxyStore;
-    let db = thegn_core::db::Db::open().ok()?;
-    let since_ms = chrono::Utc::now().timestamp_millis() - 7 * 86_400_000;
-    let rows = db.model_proxy_requests_since(since_ms, 50_000).ok()?;
-    if rows.is_empty() {
-        return None;
-    }
-    Some(thegn_core::proxy::stats::rollup(&rows))
-}
-
-/// Project configured model-proxy cap breaches into the common notification
-/// route. This runs only from an off-loop usage or proxy-budget worker.
-fn notify_proxy_budget_breaches(budget: &thegn_core::config::BudgetConfig) {
-    let db = match thegn_core::db::Db::open() {
-        Ok(db) => db,
-        Err(error) => {
-            tracing::warn!(
-                target: "thegn::usage",
-                %error,
-                "model-proxy budget alerts unavailable: database open failed"
-            );
-            return;
-        }
-    };
-    notify_proxy_budget_breaches_in(&db, budget);
-}
-
-fn notify_proxy_budget_breaches_in(
-    db: &thegn_core::db::Db,
-    budget: &thegn_core::config::BudgetConfig,
-) {
-    use thegn_core::store::ModelProxyStore;
-
-    let rows = match db.model_proxy_budget_states() {
-        Ok(rows) => rows,
-        Err(error) => {
-            tracing::warn!(
-                target: "thegn::usage",
-                %error,
-                "model-proxy budget alerts unavailable: state read failed"
-            );
-            return;
-        }
-    };
-    let facts =
-        thegn_core::budget_alert::classify_breaches(budget, &rows, thegn_core::util::now_ms());
-    for fact in &facts {
-        let alert = crate::usage_budget::notification(fact);
-        if let Err(error) = crate::automation_events::emit_once(
-            db,
-            alert.kind,
-            &alert.source_ref,
-            &alert.message,
-            &alert.worktree,
-        ) {
-            tracing::debug!(
-                target: "thegn::usage",
-                %error,
-                scope = %fact.scope,
-                dimension = fact.dimension.as_str(),
-                "model-proxy budget notification cache write failed"
-            );
-        }
-    }
-}
-
-pub(crate) fn spawn_usage(
-    refresh_tx: &UnboundedSender<RefreshKind>,
-    waker: &TerminalWaker,
-    cfg: thegn_core::config::UsageConfig,
-    interactive: bool,
-    proxy_enabled: bool,
-    proxy_budget: thegn_core::config::BudgetConfig,
-) {
-    spawn_usage_with_generation(
-        refresh_tx,
-        waker,
-        cfg,
-        interactive,
-        proxy_enabled,
-        proxy_budget,
-        None,
-    );
-}
-
-pub(crate) fn spawn_usage_with_generation(
-    refresh_tx: &UnboundedSender<RefreshKind>,
-    waker: &TerminalWaker,
-    cfg: thegn_core::config::UsageConfig,
-    interactive: bool,
-    proxy_enabled: bool,
-    proxy_budget: thegn_core::config::BudgetConfig,
-    generation: Option<crate::hydrate_schedule::ScheduleFence>,
-) {
-    let tx = refresh_tx.clone();
-    let cfg_for_rollup = cfg.clone();
-    let waker_for_work = waker.clone();
-    let generation_for_work = generation.clone();
-    let work = move || {
-        let waker = waker_for_work;
-        let started = std::time::Instant::now();
-        let accounts = thegn_svc::usage::gather(&cfg);
-        // Errors surface, never swallow: `gather` degrades every failure to an
-        // `Unavailable` row by contract, so without this a missing badge is a
-        // mystery. `THEGN_LOG=thegn::usage=debug` explains it — the same lesson
-        // the media watcher records in its module doc.
-        if tracing::enabled!(target: "thegn::usage", tracing::Level::DEBUG) {
-            for a in &accounts {
-                tracing::debug!(
-                    target: "thegn::usage",
-                    provider = %a.provider,
-                    account = %a.account_label,
-                    state = ?a.state,
-                    windows = a.windows.len(),
-                    note = a.note.as_deref().unwrap_or(""),
-                    home = ?a.home,
-                    "usage account"
-                );
-            }
-        }
-        let ok = accounts
-            .iter()
-            .filter(|a| a.state == thegn_core::usage::UsageState::Ok)
-            .count();
-        tracing::debug!(
-            target: "thegn::usage",
-            accounts = accounts.len(),
-            readable = ok,
-            interactive,
-            elapsed_ms = started.elapsed().as_millis() as u64,
-            "usage gather"
-        );
-        if !crate::hydrate_schedule::generation_is_current(generation_for_work.as_ref()) {
-            return;
-        }
-        let history = record_usage_history(&cfg, &accounts, generation_for_work.as_ref());
-        if proxy_enabled
-            && proxy_budget.enabled
-            && crate::hydrate_schedule::generation_is_current(generation_for_work.as_ref())
-        {
-            notify_proxy_budget_breaches(&proxy_budget);
-        }
-        // Proxy spend rolls up from the audit tables off-loop, on this same
-        // cadence. Best-effort: a DB error just yields no block, never a stall.
-        let proxy_spend = proxy_enabled.then(proxy_spend_rollup).flatten();
-        let payload = crate::detail::UsagePayload {
-            accounts,
-            history,
-            proxy_spend,
-        };
-        let result = RefreshKind::Usage(Box::new(payload));
-        let result = generation_for_work
-            .as_ref()
-            .map_or(result.clone(), |(_, generation)| RefreshKind::Scheduled {
-                generation: *generation,
-                kind: Box::new(result),
-            });
-        if crate::hydrate_schedule::generation_is_current(generation_for_work.as_ref())
-            && tx.send(result).is_ok()
-        {
-            let _ = waker.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
-        }
-    };
-    tokio::task::spawn_blocking(work);
-    // The transcript rollup is a SEPARATE task on purpose. It reads up to two
-    // thousand files, and running it before the send above meant the windows —
-    // the whole point of the feature — waited on a scan that outlasted the
-    // first minute, leaving the badge blank. Nothing the gauge shows depends on
-    // it, so it must never be in front of it.
-    spawn_usage_rollup(refresh_tx, waker, cfg_for_rollup, generation);
-}
-
-/// Check proxy budgets on the blocking pool when account usage tracking is
-/// disabled. This path deliberately does not call the account gatherer.
-pub(crate) fn spawn_proxy_budget_notifications(
-    budget: thegn_core::config::BudgetConfig,
-    generation: Option<crate::hydrate_schedule::ScheduleFence>,
-) {
-    tokio::task::spawn_blocking(move || {
-        if crate::hydrate_schedule::generation_is_current(generation.as_ref()) {
-            notify_proxy_budget_breaches(&budget);
-        }
-    });
-}
-
-/// Refresh the host-wide transcript token rollup after startup, at most once
-/// per [`ROLLUP_INTERVAL`]. Delivered on its own `RefreshKind` so a slow scan
-/// can never delay the per-account windows.
-fn spawn_usage_rollup(
-    refresh_tx: &UnboundedSender<RefreshKind>,
-    waker: &TerminalWaker,
-    cfg: thegn_core::config::UsageConfig,
-    generation: Option<crate::hydrate_schedule::ScheduleFence>,
-) {
-    if !cfg.token_rollups || !usage_rollup_due() {
-        return;
-    }
-    let tx = refresh_tx.clone();
-    let waker = waker.clone();
-    tokio::task::spawn_blocking(move || {
-        let mut reservation = UsageRollupReservation::new(usage_rollup_schedule());
-        let started = std::time::Instant::now();
-        let Some(r) = thegn_svc::usage::token_rollup(&cfg) else {
-            return;
-        };
-        reservation.succeed();
-        tracing::debug!(
-            target: "thegn::usage",
-            records = r.rollup.records,
-            skipped = r.skipped,
-            elapsed_ms = started.elapsed().as_millis() as u64,
-            "usage token rollup"
-        );
-        let view = crate::detail::TokenRollupView {
-            rollup: r.rollup,
-            skipped: r.skipped,
-        };
-        let result = RefreshKind::UsageTokens(Box::new(view));
-        let result = generation
-            .as_ref()
-            .map_or(result.clone(), |(_, generation)| RefreshKind::Scheduled {
-                generation: *generation,
-                kind: Box::new(result),
-            });
-        if crate::hydrate_schedule::generation_is_current(generation.as_ref())
-            && tx.send(result).is_ok()
-        {
-            let _ = waker.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
-        }
-    });
-}
-
-/// Keep transcript scans out of the launch window. Far longer than the
-/// startup path needs, and still short enough that an opt-in token overlay
-/// gets its first totals promptly after the app has settled.
-const ROLLUP_STARTUP_DELAY: std::time::Duration = std::time::Duration::from_secs(60);
-
-/// Minimum wall-clock gap between transcript rollup scans. Far longer than the
-/// usage poll: the scan reads thousands of files, and token totals move slowly
-/// enough that an hour-old number is not misleading.
-const ROLLUP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3600);
-
-/// Whether this gather should also refresh the transcript rollup. True the first
-/// time, then once per [`ROLLUP_INTERVAL`]. Process-global rather than per-call
-/// so an interactive refresh and the ticker share one budget — otherwise
-/// opening the overlay repeatedly would rescan every time.
-fn usage_rollup_due() -> bool {
-    use std::sync::OnceLock;
-    static STARTED: OnceLock<std::time::Instant> = OnceLock::new();
-    let Ok(mut schedule) = usage_rollup_schedule().lock() else {
-        return false; // poisoned: skip the expensive work, never panic the task
-    };
-    let now = std::time::Instant::now();
-    let started = *STARTED.get_or_init(|| now);
-    usage_rollup_begin_at(&mut schedule, started, now)
-}
-
-#[derive(Default)]
-struct UsageRollupSchedule {
-    last: Option<std::time::Instant>,
-    in_flight: bool,
-}
-
-fn usage_rollup_schedule() -> &'static std::sync::Mutex<UsageRollupSchedule> {
-    static SCHEDULE: std::sync::OnceLock<std::sync::Mutex<UsageRollupSchedule>> =
-        std::sync::OnceLock::new();
-    SCHEDULE.get_or_init(|| std::sync::Mutex::new(UsageRollupSchedule::default()))
-}
-
-fn usage_rollup_begin_at(
-    schedule: &mut UsageRollupSchedule,
-    started: std::time::Instant,
-    now: std::time::Instant,
-) -> bool {
-    if schedule.in_flight || !usage_rollup_due_at(started, schedule.last, now) {
-        return false;
-    }
-    schedule.in_flight = true;
-    true
-}
-
-fn usage_rollup_finish_at(
-    schedule: &mut UsageRollupSchedule,
-    now: std::time::Instant,
-    succeeded: bool,
-) {
-    if succeeded {
-        schedule.last = Some(now);
-    }
-    schedule.in_flight = false;
-}
-
-/// Record the interval only after the transcript scan returned a rollup.
-struct UsageRollupReservation<'a> {
-    schedule: &'a std::sync::Mutex<UsageRollupSchedule>,
-    succeeded: bool,
-}
-
-impl<'a> UsageRollupReservation<'a> {
-    fn new(schedule: &'a std::sync::Mutex<UsageRollupSchedule>) -> Self {
-        Self {
-            schedule,
-            succeeded: false,
-        }
-    }
-
-    fn succeed(&mut self) {
-        self.succeeded = true;
-    }
-}
-
-impl Drop for UsageRollupReservation<'_> {
-    fn drop(&mut self) {
-        if let Ok(mut schedule) = self.schedule.lock() {
-            usage_rollup_finish_at(&mut schedule, std::time::Instant::now(), self.succeeded);
-        }
-    }
-}
-
-fn usage_rollup_due_at(
-    started: std::time::Instant,
-    last: Option<std::time::Instant>,
-    now: std::time::Instant,
-) -> bool {
-    now.duration_since(started) >= ROLLUP_STARTUP_DELAY
-        && last.is_none_or(|t| now.duration_since(t) >= ROLLUP_INTERVAL)
-}
-
-/// Persist this gather's windows and read back the recent history for each.
-///
-/// Best-effort throughout: the DB is a cache here (the provider is the source of
-/// truth), so a failed open or write costs a sparkline, never the gather. Runs
-/// off-loop, inside the same background task as the gather itself.
-fn record_usage_history(
-    cfg: &thegn_core::config::UsageConfig,
-    accounts: &[thegn_core::usage::AccountUsage],
-    generation: Option<&crate::hydrate_schedule::ScheduleFence>,
-) -> std::collections::BTreeMap<String, Vec<(i64, f32)>> {
-    if cfg.history_days == 0 {
-        return std::collections::BTreeMap::new();
-    }
-    let Ok(db) = thegn_core::db::Db::open() else {
-        return std::collections::BTreeMap::new();
-    };
-    let now = thegn_core::util::now();
-    let can_write = crate::hydrate_schedule::generation_is_current(generation);
-    record_usage_history_in_store(&db, cfg, accounts, now, can_write)
-}
-
-fn record_usage_history_in_store(
-    db: &dyn thegn_core::store::UsageStore,
-    cfg: &thegn_core::config::UsageConfig,
-    accounts: &[thegn_core::usage::AccountUsage],
-    now: i64,
-    can_write: bool,
-) -> std::collections::BTreeMap<String, Vec<(i64, f32)>> {
-    use thegn_core::store::UsageSample;
-    let mut out = std::collections::BTreeMap::new();
-    if cfg.history_days == 0 {
-        return out;
-    }
-    let windows = usage_history_windows(accounts);
-    let samples: Vec<UsageSample> = accounts
-        .iter()
-        // Only readable accounts are observations. Recording a zero for an
-        // account we simply could not reach would draw a cliff in its trend and
-        // then read as a "reset" to the forecast.
-        .filter(|a| usage_account_can_record(a))
-        .flat_map(|a| {
-            a.windows.iter().map(move |w| UsageSample {
-                account_key: a.key.clone(),
-                window: w.label.clone(),
-                used_percent: w.used_percent,
-                resets_at: w.resets_at,
-                sampled_at: now,
-            })
-        })
-        .collect();
-    let since = now.saturating_sub(i64::from(cfg.history_days) * 86_400);
-    // Prune BEFORE inserting so the put's dedupe compares against the retained
-    // window: an unchanged account whose only row has aged out must get a fresh
-    // row this poll, not have the put skip it and the prune then delete it.
-    if can_write {
-        let _ = db.prune_usage_samples(since); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
-        // best-effort: history is a nicety; a write failure must not fail the poll.
-        let _ = db.put_usage_samples(&samples);
-    }
-    for (account_key, window) in windows {
-        let hist = db
-            .usage_history(&account_key, &window, since)
-            .unwrap_or_default();
-        out.insert(
-            crate::detail::history_key(&account_key, &window),
-            hist.into_iter()
-                .map(|h| (h.sampled_at, h.used_percent))
-                .collect(),
-        );
-    }
-    out
-}
-
-fn usage_history_windows(accounts: &[thegn_core::usage::AccountUsage]) -> Vec<(String, String)> {
-    accounts
-        .iter()
-        .filter(|account| account.state == thegn_core::usage::UsageState::Ok)
-        .flat_map(|account| {
-            account
-                .windows
-                .iter()
-                .map(move |window| (account.key.clone(), window.label.clone()))
-        })
-        .collect()
-}
-
-fn usage_account_can_record(account: &thegn_core::usage::AccountUsage) -> bool {
-    account.state == thegn_core::usage::UsageState::Ok
-        && !(account.provider == "codex" && account.observed_at.is_none())
-}
-
 /// Run a full-screen PR-view action off the loop, posting an in-progress status
 /// and pulsing a `RefreshKind::Pr` on completion (which re-hydrates the panel
 /// cache and, if the view is open, re-fetches its diff + conversation). Mirrors
-/// `run.rs`'s `spawn_pr_action`; `OpenUrl` is handled inline (no `gh`).
+/// `run.rs`'s `spawn_pr_action`; `OpenUrl` runs on a blocking worker.
 pub(crate) fn run_pr_view_action(
     session: &Session,
     refresh_tx: &UnboundedSender<RefreshKind>,
@@ -1449,7 +1095,13 @@ pub(crate) fn run_pr_view_action(
     use thegn_core::forge::{ForgeError, LineComment, PrRef, RepoRef};
 
     if let A::OpenUrl(url) = &action {
-        model.status = open_status(open_url_detached(url), || "Opened PR in the browser".into());
+        spawn_open_url(
+            url.clone(),
+            String::new(),
+            "Opened PR in the browser".into(),
+            refresh_tx,
+            waker,
+        );
         return;
     }
     let (label, status): (&'static str, &'static str) = match &action {
@@ -1893,6 +1545,67 @@ pub(crate) fn panel_pr_action_key(key: char, ctx: &mut PanelPrActionCtx<'_>) -> 
     true
 }
 
+/// Build the view payload without duplicating the large conversation/diff
+/// bodies. When the review snapshot carries them, leave the mirror fields
+/// `None`: `PrView::apply_data` takes both halves from the snapshot.
+#[allow(clippy::too_many_arguments)]
+fn build_pr_view_data(
+    generation: u64,
+    cache_key: String,
+    branch: String,
+    number: u64,
+    head_oid: String,
+    target: thegn_core::forge::PrRef,
+    live_complete: bool,
+    cached: Option<thegn_core::review::PrReviewSnapshot>,
+    conversation: Option<thegn_core::forge::model::PrConversation>,
+    diff: Option<thegn_core::forge::model::PrDiff>,
+) -> PrViewData {
+    use thegn_core::forge::PrRef;
+    let had_cached = cached.is_some();
+    let (conversation, diff, review) = match (conversation, diff) {
+        (Some(conversation), Some(diff)) if target == PrRef::Current => (
+            None,
+            None,
+            Some(thegn_core::review::PrReviewSnapshot {
+                worktree_key: cache_key,
+                branch,
+                pr_number: number,
+                head_oid,
+                fetched_at: thegn_core::util::now(),
+                conversation,
+                diff,
+            }),
+        ),
+        (conversation, diff) => {
+            let review = if target == PrRef::Current {
+                cached
+            } else {
+                None
+            };
+            let (conversation, diff) = if review.is_some() {
+                (None, None)
+            } else {
+                (conversation, diff)
+            };
+            (conversation, diff, review)
+        }
+    };
+    PrViewData {
+        generation,
+        conversation,
+        diff,
+        review,
+        review_status: if live_complete {
+            None
+        } else if had_cached {
+            Some("showing cached PR review".into())
+        } else {
+            Some("PR review unavailable or unsupported".into())
+        },
+    }
+}
+
 /// Fetch the full-screen PR view's async data (conversation + diff) off the
 /// loop and deliver it over `tx`. Single-flight via `generation` — the loop
 /// drops deliveries from a stale generation. Best-effort: a failed fetch leaves
@@ -1949,57 +1662,30 @@ pub(crate) fn spawn_pr_view_fetch(
             }
         };
         let live_complete = conversation.is_some() && diff.is_some();
-        let review = if target == thegn_core::forge::PrRef::Current {
-            match (conversation.clone(), diff.clone()) {
-                (Some(conversation), Some(diff)) => {
-                    let snapshot = thegn_core::review::PrReviewSnapshot {
-                        worktree_key: cache_key,
-                        branch,
-                        pr_number: number,
-                        head_oid,
-                        fetched_at: thegn_core::util::now(),
-                        conversation,
-                        diff,
-                    };
-                    // Branch/head are filled by the panel identity in the loop;
-                    // an incomplete identity is intentionally not cached or
-                    // presented as a current snapshot.
-                    Some(snapshot)
-                }
-                _ => cached.clone(),
-            }
-        } else {
-            None
-        };
-        let data = PrViewData {
+        let data = build_pr_view_data(
             generation,
-            conversation: review
-                .as_ref()
-                .map(|r| r.conversation.clone())
-                .or(conversation),
-            diff: review.as_ref().map(|r| r.diff.clone()).or(diff),
-            review,
-            review_status: if live_complete {
-                None
-            } else if cached.is_some() {
-                Some("showing cached PR review".into())
-            } else {
-                Some("PR review unavailable or unsupported".into())
-            },
-        };
+            cache_key,
+            branch,
+            number,
+            head_oid,
+            target,
+            live_complete,
+            cached,
+            conversation,
+            diff,
+        );
         // A complete remote result is delivered to the modal. The identity
         // fields are stamped by the caller's current PR facts before the
         // cache write, so a transient/partial fetch leaves the old row intact.
         if target == thegn_core::forge::PrRef::Current
             && live_complete
-            && let Some(snapshot) = data
-                .review
-                .clone()
-                .filter(|s| !s.branch.is_empty() && !s.head_oid.is_empty())
+            && let Some(snapshot) = data.review.as_ref()
+            && !snapshot.branch.is_empty()
+            && !snapshot.head_oid.is_empty()
             && let Ok(db) = thegn_core::db::Db::open()
             && crate::hydrate_schedule::generation_is_current(schedule_fence.as_ref())
         {
-            let _ = db.put_pr_review_cache(&snapshot);
+            let _ = db.put_pr_review_cache(snapshot);
             if let Some(result) = crate::hydrate_schedule::scheduled_delivery(
                 schedule_fence.as_ref(),
                 RefreshKind::Model,
@@ -2493,7 +2179,10 @@ pub(crate) fn apply_diff_view_delivery(view: Option<&mut DiffView>, data: DiffVi
 }
 
 /// Pager argv for the raw log. Build structured argv so the path remains one
-/// literal argument regardless of the host shell's quoting rules.
+/// literal argument regardless of the host shell's quoting rules. A relative
+/// path that starts with `-` or `+` is anchored with `./` so pagers that parse
+/// option/command arguments (less treats `+cmd` as a startup command) cannot
+/// interpret a configured log path as an option.
 fn log_pager_argv(pager: Option<&str>, path: &std::path::Path) -> Vec<String> {
     let mut argv: Vec<String> = pager
         .filter(|value| !value.trim().is_empty())
@@ -2501,8 +2190,14 @@ fn log_pager_argv(pager: Option<&str>, path: &std::path::Path) -> Vec<String> {
         .split_ascii_whitespace()
         .map(str::to_owned)
         .collect();
+    let path = path.to_string_lossy();
+    let path = if path.starts_with('-') || path.starts_with('+') {
+        format!("./{path}")
+    } else {
+        path.into_owned()
+    };
     argv.push("+G".to_owned());
-    argv.push(path.to_string_lossy().into_owned());
+    argv.push(path);
     argv
 }
 
@@ -2531,6 +2226,7 @@ pub(crate) struct CiActionCtx<'a> {
     pub cfg: &'a thegn_core::config::Config,
     pub refresh_tx: &'a UnboundedSender<RefreshKind>,
     pub waker: &'a TerminalWaker,
+    pub pipeline_lane: Option<String>,
 }
 
 impl CiActionCtx<'_> {
@@ -2538,9 +2234,12 @@ impl CiActionCtx<'_> {
     /// section's `display_runs` (one row per workflow), NOT raw `ci_runs`, so
     /// the action hits exactly the run the user sees on the cursor row.
     fn run_id_at(&self, cursor: usize) -> Option<String> {
-        crate::panel::sections::ci::display_runs(&self.model.panel)
-            .get(cursor)
-            .map(|r| r.id.clone())
+        crate::panel::sections::ci::display_runs_for_lane(
+            &self.model.panel,
+            self.pipeline_lane.as_deref(),
+        )
+        .get(cursor)
+        .map(|r| r.id.clone())
     }
 
     /// Kick the off-loop fetch that fills a CI-run drill (the overlay already
@@ -2649,10 +2348,17 @@ impl CiActionCtx<'_> {
     ) -> Option<crate::detail::DetailOverlay> {
         let keep = action.keeps_overlay();
         match action {
+            // Intercepted by the loop's Act arm, which owns the host input
+            // overlay; this context has no repository-prompt wiring.
+            DetailAction::ExplainConfig { .. } => {}
             DetailAction::OpenUrl(u) => {
-                self.model.status = open_status(open_url_detached(&u), || {
-                    "Opened CI run in the browser".into()
-                });
+                spawn_open_url(
+                    u,
+                    String::new(),
+                    "Opened CI run in the browser".into(),
+                    self.refresh_tx,
+                    self.waker,
+                );
             }
             // Intercepted by the loop's Act arm, which owns the monitor slot
             // and the saved prefs this needs. Unreachable here.
@@ -2879,12 +2585,15 @@ impl CiActionCtx<'_> {
         cursor: usize,
         overlay: &mut Option<crate::detail::DetailOverlay>,
     ) {
-        if let Some(run) = crate::panel::sections::ci::display_runs(&self.model.panel)
-            .get(cursor)
-            .map(|run| (*run).clone())
+        if let Some(run) = crate::panel::sections::ci::display_runs_for_lane(
+            &self.model.panel,
+            self.pipeline_lane.as_deref(),
+        )
+        .get(cursor)
+        .map(|run| (*run).clone())
         {
             *overlay = Some(crate::detail::overlay_for_run(&run));
-            self.drill_ci_detail(run.clone(), overlay.as_mut());
+            self.drill_ci_detail(run, overlay.as_mut());
         }
     }
 
@@ -2909,21 +2618,31 @@ impl CiActionCtx<'_> {
                 true
             }
             KeyCode::Char('o') => {
-                if let Some(url) = crate::panel::sections::ci::display_runs(&self.model.panel)
-                    .get(cursor)
-                    .map(|r| r.url.clone())
+                if let Some(url) = crate::panel::sections::ci::display_runs_for_lane(
+                    &self.model.panel,
+                    self.pipeline_lane.as_deref(),
+                )
+                .get(cursor)
+                .map(|r| r.url.clone())
                     && !url.is_empty()
                 {
-                    self.model.status = open_status(open_url_detached(&url), || {
-                        "Opened CI run in the browser".into()
-                    });
+                    spawn_open_url(
+                        url,
+                        String::new(),
+                        "Opened CI run in the browser".into(),
+                        self.refresh_tx,
+                        self.waker,
+                    );
                 }
                 true
             }
             KeyCode::Char('t') => {
-                let workflow = crate::panel::sections::ci::display_runs(&self.model.panel)
-                    .get(cursor)
-                    .map(|run| run.name.clone());
+                let workflow = crate::panel::sections::ci::display_runs_for_lane(
+                    &self.model.panel,
+                    self.pipeline_lane.as_deref(),
+                )
+                .get(cursor)
+                .map(|run| run.name.clone());
                 if let Some(action) = ci_trigger_action(workflow) {
                     self.spawn_mutation(action);
                 }
@@ -3018,6 +2737,15 @@ mod tests {
     }
 
     #[test]
+    fn log_pager_argv_anchors_relative_option_like_paths() {
+        for raw in ["-o/tmp/pwn.log", "+!/tmp/pwn.log"] {
+            let argv = log_pager_argv(Some("less"), std::path::Path::new(raw));
+            let expected = format!("./{raw}");
+            assert_eq!(argv, vec!["less".to_string(), "+G".to_string(), expected]);
+        }
+    }
+
+    #[test]
     fn log_pager_path_uses_configured_log_directory() {
         let cfg = thegn_core::config::LogConfig {
             dir: "/tmp/custom logs".to_owned(),
@@ -3049,324 +2777,6 @@ mod tests {
         assert!(matches!(
             &children[0].child,
             crate::center::CenterTree::Split { .. }
-        ));
-    }
-
-    #[test]
-    fn proxy_budget_breach_is_notified_without_usage_account_gathering() {
-        use thegn_core::store::{ModelProxyStore, NotificationStore};
-
-        let temp = tempfile::tempdir().unwrap();
-        let db = thegn_core::db::Db::open_at(&temp.path().join("proxy-budget.db")).unwrap();
-        let now = thegn_core::util::now_ms();
-        db.add_model_proxy_spend("global", 4, 0.0, now, 60_000)
-            .unwrap();
-        let budget = thegn_core::config::BudgetConfig {
-            enabled: true,
-            window_secs: 60,
-            scopes: std::collections::BTreeMap::from([(
-                "global".into(),
-                thegn_core::config::BudgetLimit {
-                    tokens: Some(5),
-                    cost_usd: None,
-                },
-            )]),
-            ..Default::default()
-        };
-        // This worker accepts only proxy state and budget config; it has no
-        // account config or gatherer to call.
-        let notification_count = || {
-            db.get_all_notifications(100)
-                .unwrap()
-                .iter()
-                .filter(|notification| {
-                    notification
-                        .source_ref
-                        .starts_with("model-proxy-budget:global:")
-                })
-                .count()
-        };
-
-        notify_proxy_budget_breaches_in(&db, &budget);
-        assert_eq!(notification_count(), 0, "below-cap poll emits no alert");
-
-        db.add_model_proxy_spend("global", 1, 0.0, now + 1, 60_000)
-            .unwrap();
-        notify_proxy_budget_breaches_in(&db, &budget);
-        assert_eq!(notification_count(), 1, "at-cap poll persists one alert");
-
-        db.add_model_proxy_spend("global", 2, 0.0, now + 2, 60_000)
-            .unwrap();
-        notify_proxy_budget_breaches_in(&db, &budget);
-        assert_eq!(
-            notification_count(),
-            1,
-            "increased spend in the same window does not duplicate the alert"
-        );
-    }
-
-    /// THE-3359: an account whose usage has not changed for longer than
-    /// `history_days` must still have a history point after the poll.
-    #[test]
-    fn steady_usage_older_than_history_window_still_has_history_after_poll() {
-        use thegn_core::store::{UsageSample, UsageStore};
-
-        let temp = tempfile::tempdir().unwrap();
-        let db = thegn_core::db::Db::open_at(&temp.path().join("usage.db")).unwrap();
-        let now = 1_800_000_000;
-        let resets_at = Some(now + 3600);
-        db.put_usage_samples(&[UsageSample {
-            account_key: "claude-fixture".into(),
-            window: "5h".into(),
-            used_percent: 25.0,
-            resets_at,
-            sampled_at: now - 10 * 86_400,
-        }])
-        .unwrap();
-        let mut account = thegn_core::usage::AccountUsage::ok(
-            "claude",
-            "Claude fixture",
-            None,
-            vec![thegn_core::usage::UsageWindow::new("5h", 25.0, resets_at)],
-        );
-        account.key = "claude-fixture".into();
-
-        let history = record_usage_history_in_store(
-            &db,
-            &thegn_core::config::UsageConfig {
-                history_days: 7,
-                ..Default::default()
-            },
-            &[account],
-            now,
-            true,
-        );
-        assert_eq!(history["claude-fixture#5h"], vec![(now, 25.0)]);
-    }
-
-    #[test]
-    fn usage_forecast_uses_retained_plateau_endpoint() {
-        use thegn_core::store::{UsageSample, UsageStore};
-
-        let temp = tempfile::tempdir().unwrap();
-        let db = thegn_core::db::Db::open_at(&temp.path().join("usage.db")).unwrap();
-        let now = 1_800_000_000;
-        let reset = now + 3 * 3600;
-        db.put_usage_samples(&[
-            UsageSample {
-                account_key: "claude-fixture".into(),
-                window: "5h".into(),
-                used_percent: 40.0,
-                resets_at: Some(reset),
-                sampled_at: now - 11 * 3600,
-            },
-            UsageSample {
-                account_key: "claude-fixture".into(),
-                window: "5h".into(),
-                used_percent: 40.0,
-                resets_at: Some(reset),
-                sampled_at: now - 3600,
-            },
-            UsageSample {
-                account_key: "claude-fixture".into(),
-                window: "5h".into(),
-                used_percent: 60.0,
-                resets_at: Some(reset),
-                sampled_at: now,
-            },
-        ])
-        .unwrap();
-
-        let stored = db
-            .usage_history("claude-fixture", "5h", now - 24 * 3600)
-            .unwrap();
-        let points: Vec<(i64, f32)> = stored
-            .iter()
-            .map(|sample| (sample.sampled_at, sample.used_percent))
-            .collect();
-        assert_eq!(
-            thegn_core::usage::forecast_exhaustion(&points, now, Some(reset)),
-            Some(now + 2 * 3600)
-        );
-    }
-
-    #[test]
-    fn usage_retention_prunes_before_equal_sample_deduplication() {
-        use thegn_core::store::{UsageSample, UsageStore};
-
-        let temp = tempfile::tempdir().unwrap();
-        let db = thegn_core::db::Db::open_at(&temp.path().join("usage.db")).unwrap();
-        let now = 1_800_000_000;
-        let since = now - 7 * 86_400;
-        db.put_usage_samples(&[
-            UsageSample {
-                account_key: "claude-fixture".into(),
-                window: "5h".into(),
-                used_percent: 25.0,
-                resets_at: None,
-                sampled_at: since - 1,
-            },
-            UsageSample {
-                account_key: "claude-fixture".into(),
-                window: "5h".into(),
-                used_percent: 25.0,
-                resets_at: None,
-                sampled_at: since + 1,
-            },
-        ])
-        .unwrap();
-        let mut account = thegn_core::usage::AccountUsage::ok(
-            "claude",
-            "Claude fixture",
-            None,
-            vec![thegn_core::usage::UsageWindow::new("5h", 25.0, None)],
-        );
-        account.key = "claude-fixture".into();
-
-        let history = record_usage_history_in_store(
-            &db,
-            &thegn_core::config::UsageConfig {
-                history_days: 7,
-                ..Default::default()
-            },
-            &[account],
-            now,
-            true,
-        );
-        assert_eq!(
-            history["claude-fixture#5h"],
-            vec![(since + 1, 25.0), (now, 25.0)]
-        );
-    }
-
-    #[test]
-    fn undated_codex_keeps_existing_history_without_recording_a_poll_sample() {
-        use thegn_core::store::{UsageSample, UsageStore};
-
-        let temp = tempfile::tempdir().unwrap();
-        let db = thegn_core::db::Db::open_at(&temp.path().join("usage.db")).unwrap();
-        let now = 1_800_000_000;
-        db.put_usage_samples(&[UsageSample {
-            account_key: "codex-fixture".into(),
-            window: "session".into(),
-            used_percent: 31.0,
-            resets_at: None,
-            sampled_at: now - 60,
-        }])
-        .unwrap();
-        let mut codex = thegn_core::usage::AccountUsage::ok(
-            "codex",
-            "Codex fixture",
-            None,
-            vec![thegn_core::usage::UsageWindow::new("session", 42.0, None)],
-        );
-        codex.key = "codex-fixture".into();
-        codex.observed_at = None;
-
-        let history = record_usage_history_in_store(
-            &db,
-            &thegn_core::config::UsageConfig {
-                history_days: 7,
-                ..Default::default()
-            },
-            &[codex.clone()],
-            now,
-            true,
-        );
-        assert_eq!(history["codex-fixture#session"], vec![(now - 60, 31.0)]);
-        assert_eq!(
-            db.usage_history("codex-fixture", "session", now - 7 * 86_400)
-                .unwrap()
-                .len(),
-            1
-        );
-        let view = thegn_core::usage_view::build(
-            &[codex],
-            &history,
-            &thegn_core::usage_view::ViewOpts {
-                now,
-                warn_percent: 70.0,
-                crit_percent: 90.0,
-                peak_only: false,
-            },
-        );
-        assert_eq!(
-            view.accounts[0].rows[0].history_key,
-            "codex-fixture#session"
-        );
-    }
-
-    #[test]
-    fn usage_token_rollup_waits_until_startup_window_has_passed() {
-        let started = std::time::Instant::now();
-        assert!(
-            !usage_rollup_due_at(
-                started,
-                None,
-                started + ROLLUP_STARTUP_DELAY - std::time::Duration::from_secs(1)
-            ),
-            "the rollup must not be due during the first minute"
-        );
-        assert!(usage_rollup_due_at(
-            started,
-            None,
-            started + ROLLUP_STARTUP_DELAY
-        ));
-    }
-
-    #[test]
-    fn usage_token_rollup_respects_hourly_interval_after_startup() {
-        let started = std::time::Instant::now();
-        let first = started + ROLLUP_STARTUP_DELAY;
-        assert!(usage_rollup_due_at(started, None, first));
-        assert!(!usage_rollup_due_at(
-            started,
-            Some(first),
-            first + ROLLUP_INTERVAL - std::time::Duration::from_secs(1)
-        ));
-        assert!(usage_rollup_due_at(
-            started,
-            Some(first),
-            first + ROLLUP_INTERVAL
-        ));
-    }
-
-    #[test]
-    fn failed_usage_token_rollup_does_not_consume_hourly_interval() {
-        let started = std::time::Instant::now();
-        let first = started + ROLLUP_STARTUP_DELAY;
-        let mut schedule = UsageRollupSchedule::default();
-        assert!(usage_rollup_begin_at(&mut schedule, started, first));
-        assert!(!usage_rollup_begin_at(&mut schedule, started, first));
-        usage_rollup_finish_at(&mut schedule, first, false);
-        assert!(usage_rollup_begin_at(&mut schedule, started, first));
-        usage_rollup_finish_at(&mut schedule, first, true);
-        assert!(!usage_rollup_begin_at(&mut schedule, started, first));
-        assert!(usage_rollup_begin_at(
-            &mut schedule,
-            started,
-            first + ROLLUP_INTERVAL
-        ));
-    }
-
-    #[test]
-    fn unwound_usage_token_rollup_releases_reservation_for_next_gather() {
-        let started = std::time::Instant::now();
-        let first = started + ROLLUP_STARTUP_DELAY;
-        let schedule = std::sync::Mutex::new(UsageRollupSchedule::default());
-        assert!(usage_rollup_begin_at(
-            &mut schedule.lock().unwrap(),
-            started,
-            first
-        ));
-        let _ = std::panic::catch_unwind(|| {
-            let _reservation = UsageRollupReservation::new(&schedule);
-            panic!("simulate a token rollup panic");
-        });
-        assert!(usage_rollup_begin_at(
-            &mut schedule.lock().unwrap(),
-            started,
-            first
         ));
     }
 
@@ -3684,6 +3094,137 @@ mod tests {
         }
     }
 
+    /// THE-3819: the browser spawn must not run on the caller (the event loop).
+    /// The opener is held until the test releases it; the call has to return
+    /// first, and the truthful status then arrives through the refresh channel.
+    #[tokio::test]
+    async fn spawn_open_url_runs_off_the_caller_and_delivers_status() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (wake_tx, wake_rx) = tokio::sync::oneshot::channel();
+        let opened = Arc::new(AtomicBool::new(false));
+        let caller = std::thread::current().id();
+        let opened_in = opened.clone();
+        spawn_open_url_with(
+            "https://example.com/pr/1".into(),
+            ("Opened PR in the browser".into(), String::new()),
+            tx.clone(),
+            move |url| {
+                assert_eq!(url, "https://example.com/pr/1");
+                assert_ne!(std::thread::current().id(), caller, "opener ran inline");
+                // Inline, this would hold the caller for the full timeout.
+                let _ = release_rx.recv_timeout(std::time::Duration::from_secs(5));
+                opened_in.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+            move || {
+                let _ = wake_tx.send(());
+            },
+        );
+        assert!(
+            !opened.load(Ordering::SeqCst),
+            "spawn_open_url returned only after the opener finished"
+        );
+        release_tx.send(()).unwrap();
+        match tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv()).await {
+            Ok(Some(RefreshKind::PrActionStatus(status))) => {
+                assert_eq!(status, "Opened PR in the browser");
+            }
+            other => panic!("expected a status, got {other:?}"),
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(10), wake_rx)
+            .await
+            .expect("wake callback did not run")
+            .expect("wake acknowledgment sender was dropped");
+
+        // A spawn failure is reported truthfully, never as "Opened".
+        spawn_open_url_with(
+            "https://example.com/".into(),
+            ("Opened".into(), String::new()),
+            tx,
+            |_| Err(OpenError::Spawn),
+            || {},
+        );
+        match tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv()).await {
+            Ok(Some(RefreshKind::PrActionStatus(status))) => {
+                assert_eq!(status, "Could not open link: could not start a browser");
+            }
+            other => panic!("expected a status, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn help_url_opener_runs_off_loop_and_copies_after_failure() {
+        let caller = std::thread::current().id();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let open_tx = tx.clone();
+        spawn_help_url_with(
+            "https://example.com/help".into(),
+            move |url| {
+                assert_eq!(url, "https://example.com/help");
+                assert_ne!(std::thread::current().id(), caller);
+                open_tx.send("open").unwrap();
+                Err(OpenError::Spawn)
+            },
+            move |url| {
+                assert_eq!(url, "https://example.com/help");
+                // The test observes the open before this callback, proving
+                // clipboard fallback remains ordered after opener failure.
+                tx.send("copy").unwrap();
+                Ok(())
+            },
+        );
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv())
+                .await
+                .expect("opener did not run"),
+            Some("open")
+        );
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv())
+                .await
+                .expect("clipboard fallback did not run"),
+            Some("copy")
+        );
+    }
+
+    #[tokio::test]
+    async fn open_url_note_is_kept_on_success_and_failure() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        for (result, note, expected) in [
+            (
+                Ok(()),
+                " (server stopped)",
+                "Opened preview (server stopped)",
+            ),
+            (
+                Err(OpenError::Spawn),
+                " (server stopped)",
+                "Could not open link: could not start a browser (server stopped)",
+            ),
+            (
+                Err(OpenError::Spawn),
+                " (not answering yet)",
+                "Could not open link: could not start a browser (not answering yet)",
+            ),
+        ] {
+            spawn_open_url_with(
+                "https://example.com/preview".into(),
+                ("Opened preview".into(), note.into()),
+                tx.clone(),
+                move |_| result,
+                || {},
+            );
+            match tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv()).await {
+                Ok(Some(RefreshKind::PrActionStatus(status))) => assert_eq!(status, expected),
+                other => panic!("expected preview status, got {other:?}"),
+            }
+        }
+    }
+
     #[test]
     fn status_for_describes_ci_mutations_only() {
         assert_eq!(
@@ -3722,6 +3263,24 @@ mod tests {
             Some(DetailAction::CiTrigger {
                 workflow: "build.yml".into()
             })
+        );
+    }
+
+    /// THE-3817: `open_view_at` hands the owned run to `drill_ci_detail`
+    /// instead of cloning it again after building the overlay from a borrow.
+    #[test]
+    fn open_view_at_moves_the_selected_ci_run_into_drill_ci_detail() {
+        let production = include_str!("actions.rs")
+            .split_once("\nmod tests {")
+            .map(|(production, _)| production)
+            .unwrap();
+        assert!(
+            production.contains("self.drill_ci_detail(run, overlay.as_mut())"),
+            "open_view_at should move the selected run into drill_ci_detail"
+        );
+        assert!(
+            !production.contains("self.drill_ci_detail(run.clone(), overlay.as_mut())"),
+            "open_view_at must not clone the selected run a second time"
         );
     }
 
@@ -3778,6 +3337,64 @@ mod tests {
             &panel,
             &remote_named_snapshot
         ));
+    }
+
+    #[test]
+    fn complete_pr_view_fetch_is_carried_once_by_the_review_snapshot() {
+        let data = build_pr_view_data(
+            9,
+            "wt-key".into(),
+            "feature".into(),
+            17,
+            "abc123".into(),
+            thegn_core::forge::PrRef::Current,
+            true,
+            None,
+            Some(thegn_core::forge::model::PrConversation::default()),
+            Some(thegn_core::forge::model::PrDiff::default()),
+        );
+        assert_eq!(data.generation, 9);
+        assert!(data.conversation.is_none());
+        assert!(data.diff.is_none());
+        assert!(data.review_status.is_none());
+        let review = data.review.expect("complete fetch builds a snapshot");
+        assert_eq!(review.worktree_key, "wt-key");
+        assert_eq!(review.branch, "feature");
+        assert_eq!(review.head_oid, "abc123");
+    }
+
+    #[test]
+    fn partial_pr_view_fetch_uses_the_cached_snapshot_without_duplicate_fields() {
+        let cached = thegn_core::review::PrReviewSnapshot {
+            worktree_key: "cached-key".into(),
+            branch: "feature".into(),
+            pr_number: 17,
+            head_oid: "head".into(),
+            fetched_at: 1,
+            ..Default::default()
+        };
+        let data = build_pr_view_data(
+            3,
+            "wt-key".into(),
+            "feature".into(),
+            17,
+            "head".into(),
+            thegn_core::forge::PrRef::Current,
+            false,
+            Some(cached),
+            Some(thegn_core::forge::model::PrConversation::default()),
+            None,
+        );
+        assert!(data.conversation.is_none());
+        assert!(data.diff.is_none());
+        assert_eq!(
+            data.review_status.as_deref(),
+            Some("showing cached PR review")
+        );
+        assert_eq!(
+            data.review.expect("cached snapshot").worktree_key,
+            "cached-key"
+        );
     }
 
     /// The shared reaper must actually reap, and must not park a thread per

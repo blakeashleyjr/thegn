@@ -1,0 +1,10 @@
+# App/update, app/, view/, surfaces/ and ui/ are deterministic state
+# transitions: no direct clock reads (use injected time), environment reads
+# or random values. Move the dependency to an injected input and delete its
+# path; the coordinator seeds today's baseline with `just ratchet-update`.
+#
+# The baseline is EMPTY: every clock read reaches the state machine as an
+# argument (`App::update_at(ev, now, wall_ms)`). `gui/thegn-gui/src/clocked.rs`
+# is the one sanctioned clock edge; it sits outside the scanned paths by design
+# (gui_purity_paths in the justfile), so it is not, and must not be, pinned here.
+

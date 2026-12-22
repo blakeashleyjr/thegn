@@ -1,4 +1,4 @@
-# Files in crates/thegn-core/src (outside termcaps.rs / sandbox*) that carry a
+# Files in crates/thegn-core/src (outside sandbox*) that carry a
 # platform #[cfg]. thegn-core is substrate-agnostic; per-OS behaviour should be
 # data handed in by the host or a platform table. Debt to burn down.
 #
@@ -109,3 +109,15 @@ log_trace.rs
 # key regression only means anything on Windows path semantics; production
 # normalization is platform-free.
 command_authority.rs
+# TEST-ONLY cfg(unix) (THE-1993): the custody rename regression relies on a
+# held Unix directory handle surviving a path swap (Windows anchors opens to
+# the path), and the directory-fsync fault fixture injects a Unix dir sync;
+# production custody I/O routes through fsperm and is platform-free.
+managed_ssh.rs
+managed_ssh_durability_tests.rs
+
+# TEST-ONLY cfg(unix) (usage wire): one fixture builds a raw non-UTF-8 home path
+# with std::os::unix::ffi::OsStringExt to prove it crosses the wire lossily
+# instead of being dropped. std has no portable way to construct invalid
+# UTF-8 OsStrings; the production codec (to_string_lossy) is platform-free.
+usage_wire_tests.rs

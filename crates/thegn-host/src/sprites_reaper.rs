@@ -111,6 +111,7 @@ fn is_sprites_provider_env(env: &EnvConfig) -> bool {
     env.placement == PlacementMode::Provider && env.provider.provider.trim() == KIND
 }
 
+#[cfg(test)]
 fn opts_in(env: &EnvConfig) -> bool {
     is_sprites_provider_env(env)
         && env.provider.lifetime_reap
@@ -118,9 +119,9 @@ fn opts_in(env: &EnvConfig) -> bool {
         && env.provider.max_lifetime_secs <= thegn_core::time_policy::MAX_DURATION_SECS
 }
 
-/// One throttled reaper pass. Returns at once when no env opts in.
+/// One throttled reaper and ownership-lease pass. Returns when Sprites is absent.
 pub fn tick(cfg: &Config) {
-    if !reaper_enabled(cfg) {
+    if !cfg.env.values().any(is_sprites_provider_env) {
         return;
     }
     static GATE: crate::reaper_policy::ReaperGate = crate::reaper_policy::ReaperGate::new();
@@ -151,6 +152,7 @@ pub fn tick(cfg: &Config) {
 }
 
 /// Whether any env opts into the background lifetime reaper (pure config scan).
+#[cfg(test)]
 pub(crate) fn reaper_enabled(cfg: &Config) -> bool {
     cfg.env.values().any(opts_in)
 }
@@ -165,6 +167,8 @@ pub(crate) trait ReapApi {
     fn listing(&self) -> Listing;
     /// `SpritesProvider::destroy`: its own ownership proof, then DELETE.
     fn destroy(&self, name: &str) -> Result<()>;
+    /// Refreshes a listed running sprite's marker after rechecking ownership.
+    fn renew_marker(&self, name: &str) -> Result<()>;
 }
 
 /// An account listing with its completeness explicit.
@@ -195,6 +199,10 @@ impl ReapApi for LiveSprites<'_> {
 
     fn destroy(&self, name: &str) -> Result<()> {
         self.rt.block_on(self.provider.destroy(name))
+    }
+
+    fn renew_marker(&self, name: &str) -> Result<()> {
+        self.rt.block_on(self.provider.renew_owned_marker(name))
     }
 }
 
@@ -349,7 +357,7 @@ pub(crate) fn classify(
             let Ok(limit) = i64::try_from(lifetime_secs) else {
                 return Decision::Keep;
             };
-            if limit <= 0 || !age_secs.is_some_and(|age| age > limit) {
+            if limit <= 0 || age_secs.is_none_or(|age| age <= limit) {
                 return Decision::Keep;
             }
             match row.state.as_deref().map(str::trim) {
@@ -467,9 +475,6 @@ pub(crate) fn pass(envs: &[ReapEnv<'_>], bound: &BoundSet, now_ms: i64) -> Summa
         } else {
             account_lifetime(&account.policy)
         };
-        if !account.policy.iter().any(|&(reap, _)| reap) {
-            continue; // no env of this account opts in
-        }
         // List first, so a create racing this pass has already written its
         // intent when the ledger is read below.
         let rows = match account.api.listing() {
@@ -490,6 +495,16 @@ pub(crate) fn pass(envs: &[ReapEnv<'_>], bound: &BoundSet, now_ms: i64) -> Summa
             rows.iter().map(|row| (row.id.as_str(), row)).collect();
         for record in &owned.recorded {
             let row = by_name.get(record.name.as_str()).copied();
+            if record.state == "ready"
+                && row.is_some_and(|row| {
+                    row.state
+                        .as_deref()
+                        .is_some_and(|state| state.trim().eq_ignore_ascii_case("running"))
+                })
+                && let Err(error) = account.api.renew_marker(&record.name)
+            {
+                tracing::debug!(target: "thegn::provider", sprite = %record.name, %error, "sprites ownership lease renewal failed");
+            }
             match classify(record, row, lifetime, now_ms) {
                 Decision::Keep => {}
                 Decision::SkipRunning => summary.running.push(record.name.clone()),
@@ -750,21 +765,9 @@ mod tests {
     }
 
     #[test]
-    fn tick_without_an_opted_in_sprites_env_starts_no_thread() {
+    fn tick_without_a_sprites_env_starts_no_thread() {
         let before = PASSES_STARTED.load(Ordering::Relaxed);
         tick(&Config::default());
-        tick(&cfg_with(env_with(
-            PlacementMode::Provider,
-            "sprites",
-            false,
-            60,
-        )));
-        tick(&cfg_with(env_with(
-            PlacementMode::Provider,
-            "sprites",
-            true,
-            0,
-        )));
         assert_eq!(PASSES_STARTED.load(Ordering::Relaxed), before);
     }
 
@@ -775,10 +778,33 @@ mod tests {
         assert!(first_running_warning("sx-test-warn-other"));
     }
 
+    #[test]
+    fn pass_renews_running_owned_sprite_without_lifetime_reaping() {
+        let _state = crate::testenv::IsolatedState::new();
+        write("sx-live-renew", "ready", NOW_S, "ctl-a");
+        let fake = fake(Listing::Complete(vec![row(
+            "sx-live-renew",
+            Some("running"),
+        )]));
+
+        let summary = pass(
+            &[reap_env("sx-renew", &fake, false, 0)],
+            &BoundSet::default(),
+            NOW_MS,
+        );
+
+        assert_eq!(
+            fake.renewals.lock().unwrap().as_slice(),
+            &["sx-live-renew"]
+        );
+        assert!(summary.destroyed.is_empty());
+    }
+
     struct Fake {
         scope: Option<OwnerScope>,
         listing: Mutex<Option<Listing>>,
         destroys: Mutex<Vec<String>>,
+        renewals: Mutex<Vec<String>>,
         lists: std::sync::atomic::AtomicUsize,
     }
 
@@ -804,6 +830,10 @@ mod tests {
             }
             Ok(())
         }
+        fn renew_marker(&self, name: &str) -> Result<()> {
+            self.renewals.lock().unwrap().push(name.to_string());
+            Ok(())
+        }
     }
 
     fn scope() -> OwnerScope {
@@ -818,6 +848,7 @@ mod tests {
             scope: Some(scope()),
             listing: Mutex::new(Some(listing)),
             destroys: Mutex::new(Vec::new()),
+            renewals: Mutex::new(Vec::new()),
             lists: std::sync::atomic::AtomicUsize::new(0),
         })
     }
@@ -916,6 +947,7 @@ mod tests {
                 scope: None,
                 listing: Mutex::new(Some(Listing::Complete(Vec::new()))),
                 destroys: Mutex::new(Vec::new()),
+                renewals: Mutex::new(Vec::new()),
                 lists: std::sync::atomic::AtomicUsize::new(0),
             })) as Box<dyn ReapApi>),
             lifetime_reap: false,
@@ -1134,12 +1166,13 @@ mod tests {
     }
 
     #[test]
-    fn pass_with_no_scope_or_no_opt_in_does_no_io() {
+    fn pass_without_scope_skips_api_but_scoped_non_reaping_env_lists_for_renewal() {
         let _state = crate::testenv::IsolatedState::new();
         let unscoped = Arc::new(Fake {
             scope: None,
             listing: Mutex::new(None),
             destroys: Mutex::new(Vec::new()),
+            renewals: Mutex::new(Vec::new()),
             lists: std::sync::atomic::AtomicUsize::new(0),
         });
         let off = fake(Listing::Complete(Vec::new()));
@@ -1152,7 +1185,7 @@ mod tests {
             NOW_MS,
         );
         assert_eq!(unscoped.lists.load(Ordering::Relaxed), 0);
-        assert_eq!(off.lists.load(Ordering::Relaxed), 0);
+        assert_eq!(off.lists.load(Ordering::Relaxed), 1);
         assert_eq!(summary, Summary::default());
     }
 
@@ -1170,6 +1203,7 @@ mod tests {
                 scope: None,
                 listing: Mutex::new(None),
                 destroys: Mutex::new(Vec::new()),
+                renewals: Mutex::new(Vec::new()),
                 lists: std::sync::atomic::AtomicUsize::new(0),
             });
             let b = if b_api == "no provider" {

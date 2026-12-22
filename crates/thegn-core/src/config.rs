@@ -49,13 +49,9 @@ impl PathExpansionContext {
     }
 
     pub(crate) fn expand_tilde(&self, path: &str) -> String {
-        if path == "~" {
-            self.home.to_string_lossy().into_owned()
-        } else if let Some(rest) = path.strip_prefix("~/") {
-            self.home.join(rest).to_string_lossy().into_owned()
-        } else {
-            path.to_string()
-        }
+        util::expand_tilde_path_in(path, &self.home)
+            .to_string_lossy()
+            .into_owned()
     }
 }
 
@@ -1187,6 +1183,8 @@ impl Default for MergeQueueConfig {
 /// resolved (normally none). A dead network mount could block that stat; the
 /// probe is therefore never run just to display something.
 fn live_main_checkout(path: &str) -> Option<String> {
+    #[cfg(test)]
+    LIVE_CHECKOUT_PROBES.with(|probes| probes.set(probes.get() + 1));
     let path = Path::new(path);
     let git_dir = path.join(".git");
     if git_dir.is_dir() {
@@ -1609,7 +1607,10 @@ impl Default for ReplayConfig {
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct RecordingConfig {
-    /// Where `.cast` files are written. Empty ⇒ the per-profile default
+    /// Where `.cast` files are written. A nonblank value is trimmed and used
+    /// as the directory, with a leading `~` or `~/` expanded against `$HOME`
+    /// and the remainder kept beneath it (`~//casts` is `$HOME/casts`). Empty
+    /// or whitespace-only ⇒ the per-profile default
     /// `$XDG_STATE_HOME/thegn/recordings` (directory `0700`, files `0600`).
     pub dir: String,
     /// Size cap per recording, in bytes. When a recording reaches this the
@@ -1629,15 +1630,18 @@ impl Default for RecordingConfig {
 
 impl RecordingConfig {
     /// The directory `.cast` files are written to: the configured `dir` if set,
-    /// else the per-profile default `$XDG_STATE_HOME/thegn/recordings`. Shared by
-    /// the daemon recorder and the replay-ring export so both land in one place.
+    /// else the per-profile default `$XDG_STATE_HOME/thegn/recordings`. A
+    /// leading `~` / `~/` is expanded against `$HOME`, keeping the result
+    /// beneath it even when the value repeats separators (`~//casts`). Shared
+    /// by the daemon recorder and the replay-ring export so both land in one
+    /// place.
     pub fn resolved_dir(&self) -> std::path::PathBuf {
         if self.dir.trim().is_empty() {
             crate::util::xdg_state_home()
                 .join("thegn")
                 .join("recordings")
         } else {
-            std::path::PathBuf::from(self.dir.trim())
+            crate::util::expand_tilde_path(self.dir.trim())
         }
     }
 }
@@ -1657,6 +1661,24 @@ mod recording_config_tests {
         // Empty ⇒ the per-profile recordings dir.
         let cfg = RecordingConfig::default();
         assert!(cfg.resolved_dir().ends_with("thegn/recordings"));
+    }
+
+    #[test]
+    fn resolved_dir_expands_a_leading_tilde() {
+        // `dir = "~/casts"` used to become the literal relative path `~/casts`
+        // under the daemon's working directory; repeated separators used to
+        // escape the home prefix (`~//casts` became the absolute `/casts`).
+        let home = crate::util::home();
+        let resolve = |raw: &str| {
+            let cfg = RecordingConfig {
+                dir: raw.to_string(),
+                max_bytes: 0,
+            };
+            cfg.resolved_dir()
+        };
+        assert_eq!(resolve(" ~/casts "), home.join("casts"));
+        assert_eq!(resolve(" ~//casts "), home.join("casts"));
+        assert_eq!(resolve(" ~///casts/z "), home.join("casts").join("z"));
     }
 }
 
@@ -2501,8 +2523,8 @@ pub struct GitCommand {
 // UI and sidebar presentation settings live in the `config_ui` sibling module;
 // re-exported so the canonical `config::UiConfig` path keeps working.
 pub use crate::config_ui::{
-    DetailEntry, DetailField, DetailWhen, FocusDetail, HarnessWorktrees, SidebarConfig,
-    SidebarEmphasis, TerminalsSection, UiConfig, WorkspaceSort,
+    DetailEntry, DetailField, DetailWhen, FocusDetail, HarnessWorktrees, InactiveWorkspaces,
+    SidebarConfig, SidebarEmphasis, TerminalsSection, UiConfig, WorkspaceSort,
 };
 /// Git behavior knobs for the panel's write operations (`[git]`).
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
@@ -3095,12 +3117,17 @@ pub struct SecretsConfig {
     /// scheme → command template (`pass = "pass show {ref}"`).
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub resolvers: std::collections::BTreeMap<String, String>,
+    /// Optional managed-store key source (`env:NAME` or `file:PATH`).
+    /// Environment sources are removed from the host process after startup
+    /// reads them; file sources must be owner-only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_source: Option<String>,
 }
 
 impl SecretsConfig {
-    /// True when no resolvers are configured (so serialization skips the table).
+    /// True when no resolvers or managed-store key source are configured.
     pub fn is_empty(&self) -> bool {
-        self.resolvers.is_empty()
+        self.resolvers.is_empty() && self.key_source.is_none()
     }
 }
 
@@ -4047,6 +4074,8 @@ impl Default for LogConfig {
 
 impl LogConfig {
     /// The resolved log directory (default under `$XDG_STATE_HOME/thegn`).
+    /// A nonblank `dir` is used literally, trailing whitespace included, so an
+    /// existing destination keeps naming the same directory.
     pub fn dir_path(&self) -> PathBuf {
         if self.dir.trim().is_empty() {
             util::xdg_state_home().join("thegn/logs")
@@ -6241,6 +6270,7 @@ pub struct ConfigOverlay {
     pub worktree_auto_suspend_secs: Option<u64>,
     pub repo_scan_depth: Option<usize>,
     pub profile: Option<String>,
+    pub sidebar_inactive_workspaces: Option<InactiveWorkspaces>,
     pub palette_atuin_history: Option<bool>,
     pub accent: Option<String>,
     pub focus_border: Option<String>,
@@ -6344,6 +6374,10 @@ impl ConfigOverlay {
         );
         set!(base.repo_scan_depth, self.repo_scan_depth);
         set!(base.profile, self.profile);
+        set!(
+            base.sidebar.inactive_workspaces,
+            self.sidebar_inactive_workspaces
+        );
         set!(base.palette.atuin_history, self.palette_atuin_history);
         set!(base.theme.accent, self.accent);
         set!(base.theme.focus_border, self.focus_border);
@@ -6486,6 +6520,15 @@ pub fn env_overlay(env: &dyn EnvSource) -> ConfigOverlay {
             }
         }
     };
+    // `n as u32` would wrap an oversized count (`4294967296` → `0`, which for
+    // `[disk] idle_clean_days` means "off"); warn and skip it like a bad number.
+    let parse_u32 = |raw: String, key: &str| -> Option<u32> {
+        let parsed = u32::try_from(parse_num(raw, key)?);
+        if parsed.is_err() {
+            crate::config_diagnostics::warn_supplied(key, "number");
+        }
+        parsed.ok()
+    };
     /// One env-provided enum override: warn on an invalid value instead of
     /// silently keeping the default (parity with `parse_float`/`parse_bool`).
     fn parse_enum_env<T>(raw: &str, key: &str, parse: fn(&str) -> Result<T, String>) -> Option<T> {
@@ -6598,6 +6641,13 @@ pub fn env_overlay(env: &dyn EnvSource) -> ConfigOverlay {
         o.repo_scan_depth = parse_num(v, "THEGN_REPO_SCAN_DEPTH").map(|n| n as usize);
     }
     o.profile = env.get("THEGN_PROFILE");
+    if let Some(v) = env.get("THEGN_SIDEBAR_INACTIVE_WORKSPACES") {
+        o.sidebar_inactive_workspaces = parse_enum_env(
+            &v,
+            "THEGN_SIDEBAR_INACTIVE_WORKSPACES",
+            InactiveWorkspaces::from_str_validated,
+        );
+    }
     if let Some(v) = env.get("THEGN_PALETTE_ATUIN_HISTORY") {
         o.palette_atuin_history = parse_bool(&v, "THEGN_PALETTE_ATUIN_HISTORY");
     }
@@ -6720,7 +6770,7 @@ pub fn env_overlay(env: &dyn EnvSource) -> ConfigOverlay {
         o.disk_scan_interval_secs = parse_num(v, "THEGN_DISK_SCAN_INTERVAL_SECS");
     }
     if let Some(v) = env.get("THEGN_DISK_MAX_SCAN_PER_ROUND") {
-        o.disk_max_scan_per_round = parse_num(v, "THEGN_DISK_MAX_SCAN_PER_ROUND").map(|n| n as u32);
+        o.disk_max_scan_per_round = parse_u32(v, "THEGN_DISK_MAX_SCAN_PER_ROUND");
     }
     if let Some(v) = env.get("THEGN_DISK_AUTO_CLEAN_ON_MERGE") {
         o.disk_auto_clean_on_merge = parse_bool(&v, "THEGN_DISK_AUTO_CLEAN_ON_MERGE");
@@ -6729,11 +6779,10 @@ pub fn env_overlay(env: &dyn EnvSource) -> ConfigOverlay {
         o.disk_clean_on_pr_closed = parse_bool(&v, "THEGN_DISK_CLEAN_ON_PR_CLOSED");
     }
     if let Some(v) = env.get("THEGN_DISK_IDLE_CLEAN_DAYS") {
-        o.disk_idle_clean_days = parse_num(v, "THEGN_DISK_IDLE_CLEAN_DAYS").map(|n| n as u32);
+        o.disk_idle_clean_days = parse_u32(v, "THEGN_DISK_IDLE_CLEAN_DAYS");
     }
     if let Some(v) = env.get("THEGN_DISK_GENERATION_MIN_AGE_DAYS") {
-        o.disk_generation_min_age_days =
-            parse_num(v, "THEGN_DISK_GENERATION_MIN_AGE_DAYS").map(|n| n as u32);
+        o.disk_generation_min_age_days = parse_u32(v, "THEGN_DISK_GENERATION_MIN_AGE_DAYS");
     }
     if let Some(v) = env.get("THEGN_DISK_RECLAIM_ON_LOW_DISK") {
         o.disk_reclaim_on_low_disk = parse_bool(&v, "THEGN_DISK_RECLAIM_ON_LOW_DISK");
@@ -6752,7 +6801,7 @@ pub fn env_overlay(env: &dyn EnvSource) -> ConfigOverlay {
         o.loc_scan_interval_secs = parse_num(v, "THEGN_LOC_SCAN_INTERVAL_SECS");
     }
     if let Some(v) = env.get("THEGN_LOC_MAX_SCAN_PER_ROUND") {
-        o.loc_max_scan_per_round = parse_num(v, "THEGN_LOC_MAX_SCAN_PER_ROUND").map(|n| n as u32);
+        o.loc_max_scan_per_round = parse_u32(v, "THEGN_LOC_MAX_SCAN_PER_ROUND");
     }
     if let Some(v) = env.get("THEGN_LOC_WATCH_INVALIDATE_SECS") {
         o.loc_watch_invalidate_secs = parse_num(v, "THEGN_LOC_WATCH_INVALIDATE_SECS");
@@ -6917,6 +6966,10 @@ pub(crate) fn apply_json_overlay(
     cfg: &mut Config,
     overlay: serde_json::Value,
 ) -> Result<(), String> {
+    let explicitly_overlays_pipeline_chart = overlay
+        .get("workflows")
+        .and_then(serde_json::Value::as_object)
+        .is_some_and(|workflows| workflows.contains_key("pipeline"));
     let explicit_model_credentials: Vec<String> = cfg
         .env
         .iter()
@@ -6931,6 +6984,9 @@ pub(crate) fn apply_json_overlay(
     let explicit = overlay.clone();
     deep_merge_json(&mut base, overlay);
     *cfg = serde_json::from_value(base).map_err(|e| e.to_string())?;
+    if !explicitly_overlays_pipeline_chart {
+        crate::config_workflow::install_pipeline_workflow(cfg);
+    }
     for name in explicit_model_credentials {
         if let Some(env) = cfg.env.get_mut(&name) {
             env.provider.mark_model_credentials_explicit();
@@ -7025,8 +7081,14 @@ impl Config {
             config_warn(diagnostic);
         }
         let mut cfg: Config = toml::from_str(&normalized.body).map_err(|e| format!("{e}"))?;
-        if let Ok(raw) = toml::from_str::<serde_json::Value>(&normalized.body) {
-            crate::config_env_tables::mark_model_credentials_explicit(&mut cfg, &raw);
+        // The marker only ever lands on a parsed `[env.<name>]`, so a file
+        // with none skips this second full parse of the body.
+        if !cfg.env.is_empty() {
+            #[cfg(test)]
+            MODEL_CREDENTIALS_RAW_PARSES.with(|parses| parses.set(parses.get() + 1));
+            if let Ok(raw) = toml::from_str::<serde_json::Value>(&normalized.body) {
+                crate::config_env_tables::mark_model_credentials_explicit(&mut cfg, &raw);
+            }
         }
         for diagnostic in crate::config_duration::errors_for_base(&cfg, &normalized.body) {
             config_warn(&format!(
@@ -7307,28 +7369,26 @@ impl Config {
             }
         }
 
-        let assigned_tree = tree.clone();
         let mut new_cfg: Config =
             serde_json::from_value(tree).map_err(|e| format!("Type error on {}: {}", key, e))?;
         crate::config_workflow::preserve_internal_pipeline(cfg, &mut new_cfg, &key);
         // Reject a typo'd LEAF key: serde silently drops an unknown struct field,
         // so the override would vanish without a word. Re-serialize and confirm
-        // the path survived the round-trip. A valid map/HashMap key (e.g.
-        // `theme.colors.bg1`) survives; a struct-field typo does not. Intermediate
-        // segments were already validated against the pre-image above.
+        // the path survived the round-trip. A known leaf (including an optional
+        // struct field like `theme.colors.bg1`) survives; a struct-field typo
+        // does not. Intermediate segments were already validated against the
+        // pre-image above.
         let check = serde_json::to_value(&new_cfg).map_err(|e| e.to_string())?;
         let mut cur = &check;
-        let mut assigned = &assigned_tree;
         for part in &parts {
-            assigned = assigned
-                .get(part)
-                .ok_or_else(|| format!("Invalid path: {}", key))?;
             match cur.get(part) {
                 Some(v) => cur = v,
                 None => return Err(format!("Invalid path: {}", key)),
             }
         }
-        if !assigned.is_null() && cur.is_null() {
+        // `value` is exactly what was written at the path above, so the
+        // assigned side needs no copy of the whole pre-image tree.
+        if !value.is_null() && cur.is_null() {
             return Err(format!(
                 "Invalid value for {}: it cannot be represented by the config field",
                 key
@@ -7381,6 +7441,7 @@ impl Config {
     }
 
     fn post_process_inner(&mut self, emit_runtime_effects: bool, paths: &PathExpansionContext) {
+        crate::config_workflow::install_pipeline_workflow(self);
         if emit_runtime_effects {
             crate::config_drawer::warn_policy_issues(self);
         }
@@ -7523,7 +7584,13 @@ impl Config {
             .iter()
             .map(|r| paths.expand_tilde(r))
             .collect();
-        self.metrics.interval_secs = self.metrics.interval_secs.max(1.0);
+        // Capped as well as floored: the legacy loader retains an over-range
+        // cadence (`1e300`, `inf`), which `Duration::from_secs_f64` panics on.
+        self.metrics.interval_secs = self
+            .metrics
+            .interval_secs
+            .max(1.0)
+            .min(crate::time_policy::MAX_CADENCE_SECS as f64);
         self.metrics.timeout_ms = self.metrics.timeout_ms.clamp(100, 30_000);
         self.metrics.max_body_bytes = self.metrics.max_body_bytes.max(1);
         self.preview.normalize();
@@ -7914,12 +7981,27 @@ impl Config {
     /// (GitHub is auto-scoped to the repo's remote). `repo_root` is `None`
     /// outside a workspace, in which case the global config is returned verbatim.
     pub fn repo_issues(&self, repo_root: Option<&std::path::Path>) -> IssuesConfig {
+        match repo_root {
+            Some(root) => {
+                let overlay = load_repo_overlay(root).map(|overlay| overlay.issues);
+                self.repo_issues_with_overlay(root, overlay)
+            }
+            None => self.issues.clone(),
+        }
+    }
+
+    /// [`Self::repo_issues`] for an overlay the caller already loaded, so one
+    /// resolution reads and parses the repo's `.thegn.*` file once.
+    fn repo_issues_with_overlay(
+        &self,
+        root: &std::path::Path,
+        overlay: Option<crate::config_issues::IssuesOverlay>,
+    ) -> IssuesConfig {
         let mut issues = self.issues.clone();
-        if let Some(root) = repo_root
-            && let Some(overlay) = load_repo_overlay(root)
-            && !overlay.issues.is_empty()
+        if let Some(overlay) = overlay
+            && !overlay.is_empty()
         {
-            let refused = overlay.issues.apply(&mut issues);
+            let refused = overlay.apply(&mut issues);
             crate::config_issues::warn_refusals_once(root, &refused);
         }
         issues
@@ -7928,9 +8010,14 @@ impl Config {
     /// Whether this repo supplies an explicit tracker scope, which takes
     /// precedence over scope inferred from branch and issue-link history.
     pub fn repo_has_explicit_issue_scope(&self, repo_root: &std::path::Path) -> bool {
-        self.repo_has_explicit_issue_selection(repo_root)
+        // One overlay read answers both halves of the question.
+        let Some(overlay) = load_repo_overlay(repo_root) else {
+            return false;
+        };
+        overlay.issues.accounts.is_some()
+            || overlay.issues.providers.is_some()
             || !self
-                .repo_explicit_issue_scope_accounts(repo_root)
+                .explicit_issue_scope_accounts(repo_root, overlay.issues)
                 .is_empty()
     }
 
@@ -7950,8 +8037,18 @@ impl Config {
         let Some(overlay) = load_repo_overlay(repo_root) else {
             return std::collections::HashSet::new();
         };
-        let scope = overlay.issues;
-        let effective = self.repo_issues(Some(repo_root));
+        self.explicit_issue_scope_accounts(repo_root, overlay.issues)
+    }
+
+    /// [`Self::repo_explicit_issue_scope_accounts`] for an overlay the caller
+    /// already loaded. Resolving the effective accounts reuses that overlay
+    /// instead of reading the repo file a second time.
+    fn explicit_issue_scope_accounts(
+        &self,
+        repo_root: &std::path::Path,
+        scope: crate::config_issues::IssuesOverlay,
+    ) -> std::collections::HashSet<String> {
+        let effective = self.repo_issues_with_overlay(repo_root, Some(scope.clone()));
         effective
             .active_accounts()
             .into_iter()
@@ -8134,15 +8231,24 @@ impl Config {
                 repo_path: path.to_string(),
             });
         }
+        // Every bound block is compared against the same registered root, so
+        // probe that root at most once instead of once per block; a root that
+        // is not a live main checkout can match nothing, so the block's own
+        // probe is skipped too. Still lazy: no bound block, no stat.
+        let root_identity = std::cell::OnceCell::new();
         let same = |bound: &Path, root: &Path| {
-            crate::workspace_overlay::lexical_same_path(bound, root)
-                || matches!(
-                    (
-                        bound.to_str().and_then(live_main_checkout),
-                        root.to_str().and_then(live_main_checkout)
-                    ),
-                    (Some(a), Some(b)) if a == b
-                )
+            if crate::workspace_overlay::lexical_same_path(bound, root) {
+                return true;
+            }
+            let Some(root_identity) =
+                root_identity.get_or_init(|| root.to_str().and_then(live_main_checkout))
+            else {
+                return false;
+            };
+            bound
+                .to_str()
+                .and_then(live_main_checkout)
+                .is_some_and(|bound_identity| &bound_identity == root_identity)
         };
         let base =
             crate::workspace_overlay::resolve_for_root(&self.workspace, Path::new(path), same);
@@ -8415,10 +8521,10 @@ impl Config {
 
     /// The accent as "#rrggbb" (validated; falls back to the default teal).
     pub fn accent_hex(&self) -> String {
-        match parse_hex_rgb(&self.theme.accent) {
-            Some(_) => self.theme.accent.to_ascii_lowercase(),
-            None => "#6ee7d8".into(),
-        }
+        // Rebuild from the parsed channels: the raw spelling may be the `#rgb`
+        // shorthand or carry whitespace, neither of which is the `#rrggbb`
+        // consumers (the generated yazi theme) are promised.
+        crate::theme_resolve::normalize_hex(&self.theme.accent).unwrap_or_else(|| "#6ee7d8".into())
     }
 
     /// Resolve the full chrome palette: built-in defaults overlaid with any
@@ -8703,7 +8809,24 @@ fn repo_overlay_with_automations(repo_root: &std::path::Path) -> Option<PathBuf>
 /// candidates are refused; parse errors warn and are ignored so a malformed
 /// repo file never blocks opening a worktree.
 pub(crate) fn load_repo_overlay(repo_root: &std::path::Path) -> Option<RepoConfigFile> {
+    #[cfg(test)]
+    REPO_OVERLAY_LOADS.with(|loads| loads.set(loads.get() + 1));
     crate::config_repo::load_repo_overlay(repo_root)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Repo overlay loads made on this thread through the `Config` accessors,
+    /// so a test can pin how many disk reads one resolution costs.
+    pub(crate) static REPO_OVERLAY_LOADS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+    /// Filesystem probes made by the tab-slug resolver on this thread.
+    pub(crate) static LIVE_CHECKOUT_PROBES: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+    /// Raw TOML re-parses attempted for the explicit-credentials marker on
+    /// this thread.
+    pub(crate) static MODEL_CREDENTIALS_RAW_PARSES: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
 }
 
 /// Load only the lifecycle-hook portion of a repo overlay for the host

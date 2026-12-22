@@ -1,0 +1,4 @@
+window "thegn"
+  dialog "Confirm git Push" [modal] -- "Worktree: /home/demo/code/thegn/merry-stream Branch: tg/merry-stream Remote: origin"
+    button "Cancel" [focused, default] (actionable)
+    button "Push" (actionable)

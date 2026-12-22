@@ -1963,6 +1963,25 @@ mod tests {
     }
 
     #[test]
+    fn placement_inspection_dry_run_does_not_reserve_or_record_a_decision() {
+        use thegn_core::store::{PlacementStore, WorkspaceStore};
+
+        let _state = crate::testenv::IsolatedState::new();
+        let db = Db::open().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let wt = dir.path().join("wt").to_string_lossy().into_owned();
+        db.put_worktree("app/wt", "/x/app", &wt, "tg/wt", None, None)
+            .unwrap();
+        let before_events = db.placement_events(Some(&wt), 10).unwrap();
+        let before_tenancy = db.tenancy_for(&wt).unwrap();
+
+        assert!(plan(&Config::default(), &wt).unwrap().is_none());
+
+        assert_eq!(db.placement_events(Some(&wt), 10).unwrap(), before_events);
+        assert_eq!(db.tenancy_for(&wt).unwrap(), before_tenancy);
+    }
+
+    #[test]
     fn plan_selection_refuses_an_unreadable_selection_when_a_provider_env_is_configured() {
         let cfg = Config {
             env: std::collections::BTreeMap::from([(

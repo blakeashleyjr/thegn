@@ -1,5 +1,7 @@
 //! Borrowed parser and mount grouping helpers for `/proc/*/mountinfo`.
-use super::{fields, parse_u64};
+use std::collections::HashMap;
+
+use super::parse_u64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MountLine<'a> {
@@ -19,7 +21,7 @@ pub fn parse_line(line: &[u8]) -> Option<MountLine<'_>> {
     let sep = line.windows(3).position(|w| w == b" - ")?;
     let (left, right_with_sep) = line.split_at(sep);
     let right = &right_with_sep[3..];
-    let mut left = fields(left);
+    let mut left = left.split(|byte| *byte == b' ');
     let mount_id = u32::try_from(parse_u64(left.next()?)?).ok()?;
     let parent_id = u32::try_from(parse_u64(left.next()?)?).ok()?;
     let (major, minor) = super::cgroup::maj_min(left.next()?)?;
@@ -78,19 +80,28 @@ pub struct MountRow {
     pub fstype: String,
     pub source: String,
 }
+fn decode_string(bytes: &[u8]) -> String {
+    if !bytes.contains(&b'\\')
+        && let Ok(text) = std::str::from_utf8(bytes)
+    {
+        return text.to_owned();
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    unescape_into(bytes, &mut out);
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 pub fn parse_mountinfo(text: &str) -> Vec<MountRow> {
     text.lines()
         .filter_map(|line| {
             let row = parse_line(line.as_bytes())?;
-            let mut mount = Vec::with_capacity(row.mount_point.len());
-            unescape_into(row.mount_point, &mut mount);
-            let mut source = Vec::with_capacity(row.source.len());
-            unescape_into(row.source, &mut source);
+            let mount = decode_string(row.mount_point);
+            let source = decode_string(row.source);
             Some(MountRow {
                 major_minor: format!("{}:{}", row.major, row.minor),
-                mount: String::from_utf8_lossy(&mount).into_owned(),
+                mount,
                 fstype: String::from_utf8_lossy(row.fstype).into_owned(),
-                source: String::from_utf8_lossy(&source).into_owned(),
+                source,
             })
         })
         .collect()
@@ -124,23 +135,23 @@ pub fn hidden(fstype: &str, mount: &str, source: &str) -> bool {
         || source.starts_with("sunrpc")
 }
 pub fn group_mounts(rows: Vec<MountRow>) -> Vec<(Vec<MountRow>, u32)> {
-    let mut groups: Vec<(String, Vec<MountRow>)> = Vec::new();
+    let mut groups: Vec<Vec<MountRow>> = Vec::new();
+    let mut group_index: HashMap<String, usize> = HashMap::new();
     for row in rows
         .into_iter()
         .filter(|r| !hidden(&r.fstype, &r.mount, &r.source))
     {
-        if let Some((_, group)) = groups
-            .iter_mut()
-            .find(|(device, _)| *device == row.major_minor)
-        {
-            group.push(row);
+        let existing = group_index.get(row.major_minor.as_str()).copied();
+        if let Some(index) = existing {
+            groups[index].push(row);
         } else {
-            groups.push((row.major_minor.clone(), vec![row]));
+            group_index.insert(row.major_minor.clone(), groups.len());
+            groups.push(vec![row]);
         }
     }
     groups
         .into_iter()
-        .filter_map(|(_, mut group)| {
+        .filter_map(|mut group| {
             group.sort_by_key(|r| r.mount.len());
             let extra_mounts = group.len().saturating_sub(1) as u32;
             (!group.is_empty()).then_some((group, extra_mounts))
@@ -151,6 +162,18 @@ pub fn group_mounts(rows: Vec<MountRow>) -> Vec<(Vec<MountRow>, u32)> {
 #[cfg(test)]
 mod tests {
     use super::{group_mounts, parse_line, parse_mountinfo, unescape_into};
+    #[test]
+    fn left_fields_preserve_carriage_returns_and_form_feeds() {
+        let parsed =
+            parse_line(b"1 0 8:1 / /mnt/a\rb rw - ext4 /dev/sda1 rw").unwrap();
+        assert_eq!(parsed.mount_point, b"/mnt/a\rb");
+        assert_eq!(parsed.options, b"rw");
+        let form_feed =
+            parse_line(b"2 0 8:1 / /mnt/a\x0cb rw,ro - ext4 /dev/sda1 rw").unwrap();
+        assert_eq!(form_feed.mount_point, b"/mnt/a\x0cb");
+        assert_eq!(form_feed.options, b"rw,ro");
+    }
+
     #[test]
     fn borrowed_parser_handles_optional_fields_escape_and_bad_prefixes() {
         let line = b"1 0 0:35 /@home /mnt/a\\040b rw - overlay overlay rw";

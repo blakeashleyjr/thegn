@@ -48,6 +48,7 @@ pub struct Interner {
     entries: HashMap<String, Entry>,
     by_id: Vec<Option<String>>,
     clock: u64,
+    live: usize,
     truncated: bool,
 }
 impl Interner {
@@ -57,18 +58,23 @@ impl Interner {
             entries: HashMap::new(),
             by_id: Vec::new(),
             clock: 0,
+            live: 0,
             truncated: false,
         }
     }
     pub fn intern(&mut self, key: &str) -> Interned {
-        let live = self.live();
         if let Some(entry) = self.entries.get_mut(key) {
-            if !entry.live && live >= self.family.cap() {
+            if entry.live {
+                return Interned::Id(entry.id);
+            }
+            if self.live >= self.family.cap() {
                 self.truncated = true;
                 return Interned::Other;
             }
             entry.live = true;
-            return Interned::Id(entry.id);
+            let id = entry.id;
+            self.live += 1;
+            return Interned::Id(id);
         }
         let id = if self.by_id.len() < self.family.cap() {
             let Ok(id) = u16::try_from(self.by_id.len()) else {
@@ -108,11 +114,17 @@ impl Interner {
                 retired_at: 0,
             },
         );
+        self.live += 1;
         Interned::Id(id)
     }
     pub fn retire(&mut self, id: InstanceId) {
         self.clock = self.clock.saturating_add(1);
-        if let Some(entry) = self.entries.values_mut().find(|entry| entry.id == id) {
+        if let Some(key) = self.by_id.get(usize::from(id.0)).and_then(Option::as_deref)
+            && let Some(entry) = self.entries.get_mut(key)
+        {
+            if entry.live {
+                self.live = self.live.saturating_sub(1);
+            }
             entry.live = false;
             entry.retired_at = self.clock;
         }
@@ -121,7 +133,7 @@ impl Interner {
         self.truncated
     }
     pub fn live(&self) -> usize {
-        self.entries.values().filter(|entry| entry.live).count()
+        self.live
     }
     pub fn key(&self, id: InstanceId) -> Option<&str> {
         self.by_id.get(usize::from(id.0)).and_then(Option::as_deref)
@@ -167,6 +179,59 @@ mod tests {
         assert!(usize::from(new_id.0) < Family::Gpu.cap());
         assert_eq!(interner.key(first_id), Some("new"));
         assert_eq!(interner.live(), Family::Gpu.cap());
+    }
+
+    #[test]
+    fn repeated_intern_hits_do_not_rescan_all_entries() {
+        let mut interner = Interner::new(Family::Core);
+        let keys: Vec<_> = (0..Family::Core.cap())
+            .map(|index| format!("core{index}"))
+            .collect();
+        for key in &keys {
+            assert!(matches!(interner.intern(key), Interned::Id(_)));
+        }
+        let started = std::time::Instant::now();
+        for _ in 0..1_000_000 {
+            assert_eq!(interner.intern(&keys[0]), Interned::Id(InstanceId(0)));
+        }
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(3),
+            "repeated intern hits took {elapsed:?}"
+        );
+        assert_eq!(interner.live(), Family::Core.cap());
+    }
+
+    #[test]
+    fn repeated_retire_and_reactivate_keeps_cached_live_count_and_ids() {
+        let mut interner = Interner::new(Family::Gpu);
+        let cap = Family::Gpu.cap();
+        let keys: Vec<_> = (0..cap).map(|index| format!("gpu{index}")).collect();
+        let ids: Vec<_> = keys
+            .iter()
+            .map(|key| match interner.intern(key) {
+                Interned::Id(id) => id,
+                Interned::Other => panic!("unexpected truncation"),
+            })
+            .collect();
+        assert_eq!(interner.live(), cap);
+        for _ in 0..100 {
+            for (key, id) in keys.iter().zip(&ids) {
+                interner.retire(*id);
+                assert_eq!(interner.live(), cap - 1);
+                assert_eq!(interner.intern(key), Interned::Id(*id));
+                assert_eq!(interner.live(), cap);
+            }
+            for id in &ids {
+                interner.retire(*id);
+            }
+            assert_eq!(interner.live(), 0);
+            for (key, id) in keys.iter().zip(&ids) {
+                assert_eq!(interner.intern(key), Interned::Id(*id));
+            }
+            assert_eq!(interner.live(), cap);
+            assert!(!interner.truncated());
+        }
     }
 
     #[test]

@@ -21,6 +21,7 @@ ratatui = { version = "0.30", default-features = false, features = [
   "unstable-rendered-line-info",
 ] }
 serde = { version = "1", features = ["derive"] }
+thegn-proto = { path = "../thegn-proto" }
 toml = "1.2"
 anyhow = { version = "1", optional = true }
 # Exact named-preset resolution. OFF by default so a standalone app links

@@ -26,7 +26,31 @@ pub(crate) struct InfoPayload {
     pub title: String,
     /// The ticket of the open this report belongs to; see `next_ticket`.
     pub ticket: u64,
+    pub config_repo: Option<String>,
     pub report: Result<InfoReport, String>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ConfigExplainPayload {
+    pub request_id: u64,
+    pub repo: String,
+    pub title: String,
+    pub text: String,
+}
+
+pub(crate) fn config_explain_is_current(
+    payload: &ConfigExplainPayload,
+    request_id: u64,
+    requested_repo: Option<&str>,
+    selected_repo: Option<&str>,
+) -> bool {
+    payload.request_id == request_id
+        && requested_repo == Some(payload.repo.as_str())
+        && selected_repo == Some(payload.repo.as_str())
+}
+
+pub(crate) fn config_explain_title(key: &str) -> String {
+    format!("Config: {}", info_model::clean(key, 80))
 }
 
 /// Resolve the row under the cursor (or the active worktree fallback) into
@@ -162,12 +186,17 @@ pub(crate) fn spawn(
     title: String,
     ticket: u64,
 ) {
+    let config_repo = target
+        .worktree
+        .clone()
+        .or_else(|| (!target.repo_root.is_empty()).then(|| target.repo_root.clone()));
     tokio::task::spawn_blocking(move || {
         let report = build_report(&cfg, target, facts).map_err(|error| format!("{error:#}"));
 
         if let Err(error) = tx.send(RefreshKind::Info(Box::new(InfoPayload {
             title,
             ticket,
+            config_repo,
             report,
         }))) {
             tracing::debug!(target: "thegn::info", %error, "info result receiver is gone");
@@ -178,17 +207,48 @@ pub(crate) fn spawn(
     });
 }
 
+pub(crate) fn spawn_config_explain(
+    tx: UnboundedSender<RefreshKind>,
+    waker: TerminalWaker,
+    cfg: Config,
+    key: String,
+    repo: String,
+    request_id: u64,
+) {
+    tokio::task::spawn_blocking(move || {
+        let title = config_explain_title(&key);
+        let text = crate::cmd::config::explain_for_ui(
+            &cfg,
+            &key,
+            Path::new(&repo),
+            crate::hydrate::config_source_path().unwrap_or_else(Config::path),
+        );
+        if let Err(error) = tx.send(RefreshKind::ConfigExplain(Box::new(ConfigExplainPayload {
+            request_id,
+            repo,
+            title,
+            text,
+        }))) {
+            tracing::debug!(target: "thegn::info", %error, "config explanation receiver is gone");
+        }
+        if let Err(error) = waker.wake() {
+            tracing::debug!(target: "thegn::info", %error, "config explanation wake failed");
+        }
+    });
+}
+
 fn build_report(
     cfg: &Config,
     mut target: InfoTarget,
     facts: LiveFacts,
 ) -> anyhow::Result<InfoReport> {
+    // One connection for both the target lookup and the report.
+    let db = thegn_core::db::Db::open()?;
     if target.repo_root.is_empty() {
         let worktree = target
             .worktree
             .clone()
             .ok_or_else(|| anyhow::anyhow!("Info target has no worktree path"))?;
-        let db = thegn_core::db::Db::open()?;
         target = thegn_core::info_facts::resolve_target(
             &db,
             None,
@@ -196,11 +256,12 @@ fn build_report(
             Path::new(&worktree),
         )?;
     }
-    crate::cmd::info::gather(
+    crate::cmd::info::gather_with_db(
         cfg,
         Some(crate::hydrate::config_source_path().unwrap_or_else(thegn_core::config::Config::path)),
         &target,
         facts,
+        &db,
     )
 }
 
@@ -241,26 +302,78 @@ pub(crate) fn apply(
                     sel: None,
                 }));
             }
+            if payload.config_repo.is_some() {
+                sections.push(Section::Heading {
+                    label: "c: explain a configuration key".into(),
+                    note: None,
+                });
+            }
             sections
         }
-        Err(error) => vec![
-            Section::Heading {
-                label: "could not build the Info screen".into(),
-                note: None,
-            },
-            Section::Table(TableSection {
-                header: vec![],
-                rows: vec![vec![super::Cell::Text(
-                    info_model::clean(&error, 200),
-                    Tok::Slot(S::Text),
-                )]],
-                sel: None,
-            }),
-        ],
+        Err(error) => {
+            let mut sections = vec![
+                Section::Heading {
+                    label: "could not build the Info screen".into(),
+                    note: None,
+                },
+                Section::Table(TableSection {
+                    header: vec![],
+                    rows: vec![vec![super::Cell::Text(
+                        info_model::clean(&error, 200),
+                        Tok::Slot(S::Text),
+                    )]],
+                    sel: None,
+                }),
+            ];
+            if payload.config_repo.is_some() {
+                sections.push(Section::Heading {
+                    label: "c: explain a configuration key".into(),
+                    note: None,
+                });
+            }
+            sections
+        }
     };
     let mut overlay = super::sections(&payload.title, 100, sections, Placement::Center, screen);
     overlay.info_ticket = Some(payload.ticket);
-    *slot = Some(overlay);
+    *slot = Some(match payload.config_repo {
+        Some(repo) => overlay.with_info_repo(repo),
+        None => overlay,
+    });
+    true
+}
+
+pub(crate) fn apply_config_explain(
+    slot: &mut Option<DetailOverlay>,
+    payload: ConfigExplainPayload,
+    screen: crate::compositor::Rect,
+) -> bool {
+    if slot
+        .as_ref().is_none_or(|open| open.title() != payload.title)
+    {
+        return false;
+    }
+    let sections = vec![Section::Table(TableSection {
+        header: vec![],
+        rows: payload
+            .text
+            .lines()
+            .map(|line| {
+                vec![super::Cell::Text(
+                    info_model::clean(line, 240),
+                    Tok::Slot(S::Text),
+                )]
+            })
+            .collect(),
+        sel: None,
+    })];
+    *slot = Some(super::sections(
+        &payload.title,
+        100,
+        sections,
+        Placement::Center,
+        screen,
+    ));
     true
 }
 
@@ -269,6 +382,54 @@ fn line_tone(tone: Tone) -> Tok {
         Tone::Normal => Tok::Slot(S::Text),
         Tone::Muted => Tok::Slot(S::Ghost),
         Tone::Warn => Tok::Hue(Hue::Amber),
+    }
+}
+
+#[cfg(test)]
+mod config_explain_tests {
+    use super::*;
+
+    #[test]
+    fn config_explanation_result_is_discarded_after_repository_change() {
+        let payload = ConfigExplainPayload {
+            request_id: 7,
+            repo: "/repo/first".into(),
+            title: "Config: theme.accent".into(),
+            text: "theme.accent = blue".into(),
+        };
+        assert!(!config_explain_is_current(
+            &payload,
+            7,
+            Some("/repo/first"),
+            Some("/repo/second"),
+        ));
+        assert!(!config_explain_is_current(
+            &payload,
+            8,
+            Some("/repo/first"),
+            Some("/repo/first"),
+        ));
+        assert!(config_explain_is_current(
+            &payload,
+            7,
+            Some("/repo/first"),
+            Some("/repo/first"),
+        ));
+    }
+
+    #[test]
+    fn info_popup_shortcut_requests_a_key_for_its_repository() {
+        let mut overlay = loading("Info: project", 1, crate::compositor::Rect::full(120, 40))
+            .with_info_repo("/repo/project".into());
+        assert_eq!(
+            overlay.handle_key(
+                &termwiz::input::KeyCode::Char('c'),
+                termwiz::input::Modifiers::NONE
+            ),
+            crate::detail::DetailOutcome::Act(crate::detail::DetailAction::ExplainConfig {
+                repo: "/repo/project".into(),
+            })
+        );
     }
 }
 
@@ -300,6 +461,32 @@ mod tests {
         }
     }
 
+    /// Regression: a sidebar row without a repo root resolved its target on
+    /// one connection, dropped it, and opened another for the report.
+    #[test]
+    fn build_report_resolves_and_gathers_on_one_connection() {
+        let _state = crate::testenv::IsolatedState::new();
+        let (_dir, root) = crate::cmd::info::seed_worktree_fixture();
+
+        let before = thegn_core::db_open_stats::total_opens();
+        let report = build_report(
+            &Config::default(),
+            InfoTarget {
+                repo_root: String::new(),
+                worktree: Some(root.clone()),
+            },
+            LiveFacts::default(),
+        )
+        .unwrap();
+        assert_eq!(report.target.repo_root, root);
+        assert_eq!(
+            thegn_core::db_open_stats::total_opens() - before,
+            1,
+            // This exact count relies on nextest running each test in its own process.
+            "one Info report must open the state database once"
+        );
+    }
+
     #[test]
     fn apply_ignores_other_title_and_replaces_matching_overlay() {
         let screen = crate::compositor::Rect::full(120, 40);
@@ -309,6 +496,7 @@ mod tests {
             InfoPayload {
                 title: "Info: other".into(),
                 ticket: 7,
+                config_repo: None,
                 report: Ok(report()),
             },
             screen,
@@ -322,6 +510,7 @@ mod tests {
             InfoPayload {
                 title: "Info: app".into(),
                 ticket: 7,
+                config_repo: Some("/repo".into()),
                 report: Ok(report()),
             },
             screen,
@@ -330,9 +519,11 @@ mod tests {
         let DetailContent::Sections(SectionsDetail { sections, .. }) = &overlay.content else {
             panic!("expected sections");
         };
-        assert_eq!(sections.len(), 2);
+        assert_eq!(sections.len(), 3);
         assert!(matches!(sections[0], Section::Heading { .. }));
         assert!(matches!(sections[1], Section::Table(_)));
+        assert!(matches!(sections[2], Section::Heading { .. }));
+        assert_eq!(overlay.info_repo.as_deref(), Some("/repo"));
     }
 
     /// THE-3442: titles are not unique, so a slow worker from an earlier open
@@ -352,6 +543,7 @@ mod tests {
             InfoPayload {
                 title: "Info: app".into(),
                 ticket: b,
+                config_repo: None,
                 report: Ok(report()),
             },
             screen,
@@ -362,6 +554,7 @@ mod tests {
             InfoPayload {
                 title: "Info: app".into(),
                 ticket: a,
+                config_repo: None,
                 report: Err("stale A".into()),
             },
             screen,
@@ -386,6 +579,7 @@ mod tests {
             InfoPayload {
                 title: "Info: app".into(),
                 ticket: 7,
+                config_repo: None,
                 report: Err("bad config".into()),
             },
             screen,

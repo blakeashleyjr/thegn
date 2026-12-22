@@ -566,10 +566,10 @@ pub fn typed_kind_refusal(
     }
 }
 
-/// The typed trust class a row with this stage/artifact pair belongs to (mirrors
-/// the v110 migration CASE): a non-blank stage with a non-blank artifact is
-/// "stage"; a non-blank stage with a blank artifact is "legacy_held" (never
-/// plain); no stage is "plain".
+/// The typed trust class a row with this stage/artifact pair belongs to (shared
+/// with the v110 migration's backfill): a non-blank stage with a non-blank
+/// artifact is "stage"; a non-blank stage with a blank artifact is
+/// "legacy_held" (never plain); no stage is "plain".
 pub fn classify_dispatch_kind(stage: Option<&str>, artifact: Option<&str>) -> &'static str {
     let blank = |v: Option<&str>| v.is_none_or(|s| s.trim().is_empty());
     if blank(stage) {
@@ -632,6 +632,8 @@ impl std::fmt::Display for WaitSelectError {
         }
     }
 }
+
+impl std::error::Error for WaitSelectError {}
 
 /// What a roster row's status plus its recorded exit actually say about it.
 ///
