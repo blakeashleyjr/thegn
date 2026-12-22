@@ -1464,6 +1464,8 @@ impl Db {
 
     /// Pipeline rows for either spelling of a worktree path, newest first.
     /// Plain dispatch rows are excluded because they have no pipeline gate.
+    /// Typed pipeline rows stay included even when their stage or artifact
+    /// identity is incomplete, so they cannot fall back to the plain class.
     pub fn pipeline_rows_for_worktree(
         &self,
         raw: &str,
@@ -1472,8 +1474,11 @@ impl Db {
         let conn = self.conn();
         let mut stmt = conn.prepare(&format!(
             "SELECT {DISPATCH_COLS} FROM agent_dispatches \
-             WHERE worktree_path IN (?1, ?2) AND stage IS NOT NULL AND TRIM(stage) <> '' \
-             AND artifact_path IS NOT NULL AND TRIM(artifact_path) <> '' ORDER BY id DESC"
+             WHERE worktree_path IN (?1, ?2) AND ( \
+               (stage IS NOT NULL AND TRIM(stage) <> '') \
+               OR (dispatch_kind IS NOT NULL AND TRIM(dispatch_kind) <> '' \
+                   AND dispatch_kind <> 'plain') \
+             ) ORDER BY id DESC"
         ))?;
         Ok(stmt
             .query_map([raw, canonical], map_dispatch)?
@@ -1486,7 +1491,9 @@ impl Db {
         let conn = self.conn();
         let mut stmt = conn.prepare(
             "SELECT DISTINCT worktree_path FROM agent_dispatches \
-             WHERE stage IS NOT NULL AND TRIM(stage) <> '' \
+             WHERE (stage IS NOT NULL AND TRIM(stage) <> '') \
+               OR (dispatch_kind IS NOT NULL AND TRIM(dispatch_kind) <> '' \
+                   AND dispatch_kind <> 'plain') \
              ORDER BY worktree_path",
         )?;
         Ok(stmt
@@ -1494,7 +1501,9 @@ impl Db {
             .collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
-    /// Pipeline rows under any supplied spelling, newest first.
+    /// Pipeline rows under any supplied spelling, newest first. Typed pipeline
+    /// history (including legacy-held rows with a missing artifact) stays in
+    /// the roster even when its stage identity is incomplete.
     pub fn pipeline_rows_for_worktree_paths(
         &self,
         paths: &[&str],
@@ -1512,8 +1521,11 @@ impl Db {
             .join(", ");
         let sql = format!(
             "SELECT {DISPATCH_COLS} FROM agent_dispatches \
-             WHERE worktree_path IN ({placeholders}) AND stage IS NOT NULL AND TRIM(stage) <> '' \
-             AND artifact_path IS NOT NULL AND TRIM(artifact_path) <> '' ORDER BY id DESC"
+             WHERE worktree_path IN ({placeholders}) AND ( \
+               (stage IS NOT NULL AND TRIM(stage) <> '') \
+               OR (dispatch_kind IS NOT NULL AND TRIM(dispatch_kind) <> '' \
+                   AND dispatch_kind <> 'plain') \
+             ) ORDER BY id DESC"
         );
         let conn = self.conn();
         let mut stmt = conn.prepare(&sql)?;

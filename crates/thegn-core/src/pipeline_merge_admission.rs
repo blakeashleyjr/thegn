@@ -20,12 +20,13 @@ pub enum GatingRow<'a> {
     NoFinishedRow(&'a AgentDispatch),
 }
 
-/// Select the newest pipeline row, ignoring failed and abandoned history.
+/// Select the newest pipeline row, skipping failed, abandoned and superseded
+/// history when an applicable row exists.
 ///
-/// Skipped history only yields to a newer row: when every pipeline row was
-/// skipped, the result is [`GatingRow::NoFinishedRow`], never
-/// [`GatingRow::None`], so failing a stage cannot turn a gated worktree back
-/// into an ungated legacy one.
+/// Failed, abandoned and superseded rows do not control admission while any
+/// other row does. When every pipeline row ended unsuccessfully, the result is
+/// [`GatingRow::NoFinishedRow`], never [`GatingRow::None`], so failing a stage
+/// cannot turn a gated worktree back into an ungated legacy one.
 pub fn gating_row(rows_newest_first: &[AgentDispatch]) -> GatingRow<'_> {
     for row in rows_newest_first {
         match row.status {
@@ -163,7 +164,8 @@ mod tests {
         // Regression: a worktree whose every pipeline row failed (the reaper
         // marks uncommitted work failed on its own) used to select
         // `GatingRow::None`, the legacy no-pipeline answer, so merge admission
-        // and the land gate skipped the trusted gate entirely.
+        // skipped the trusted gate entirely. The old land path still refused
+        // attestation reuse and fell back to the normal gate.
         assert_eq!(gating_row(&[]), GatingRow::None);
         let rows = [
             dispatch(AgentDispatchStatus::Failed, "/wt", Some("code"), Some("a")),
@@ -280,6 +282,33 @@ mod tests {
             db.pipeline_worktree_paths().unwrap(),
             ["/wt/./a", "/wt/a", "/wt/b", "/wt/legacy"]
         );
+        let legacy_rows = db
+            .pipeline_rows_for_worktree_paths(&["/wt/legacy"])
+            .unwrap();
+        assert_eq!(legacy_rows.len(), 1);
+        assert_eq!(legacy_rows[0].id, legacy_id);
+    }
+
+    #[test]
+    fn pipeline_rows_for_worktree_paths_keep_incomplete_typed_stage_identity() {
+        let db = Db::open_memory().unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO agent_dispatches \
+                   (issue_id,worktree_path,agent_name,dispatched_at_ms,status,stage,artifact_path,dispatch_kind) \
+                 VALUES ('linear:THE-1204-typed','/wt/typed','fixture',1,'running',NULL,NULL,'stage')",
+                [],
+            )
+            .unwrap();
+        let rows = db
+            .pipeline_rows_for_worktree_paths(&["/wt/typed"])
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].status, AgentDispatchStatus::Running);
+        assert!(matches!(
+            gating_row(&rows),
+            GatingRow::Unfinished(found) if found.id == rows[0].id
+        ));
     }
 
     #[test]
