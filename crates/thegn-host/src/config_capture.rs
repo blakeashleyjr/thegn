@@ -616,6 +616,17 @@ impl ConfigCaptureSeed {
             &requested_name,
             thegn_core::profile::MAX_NEW_PROFILE_NAME,
         );
+        // A startup that rerooted into a legacy `head--hash` directory rewrites
+        // THEGN_PROFILE with that marker. Normalizing the marker for selector
+        // binding collapses `--`, so recognize the legacy identity only when
+        // the raw startup marker names the resolved profile itself and its
+        // normalized form is the selected short name.
+        let resolved_legacy_marker = env_profile.as_deref().is_some_and(|marker| {
+            marker == resolved_profile.name.as_str()
+                && marker.len() == thegn_core::profile::MAX_NEW_PROFILE_NAME
+                && marker.contains("--")
+                && thegn_core::util::slugify(marker) == requested_name
+        });
         if resolved_profile
             .root
             .as_os_str()
@@ -626,7 +637,8 @@ impl ConfigCaptureSeed {
             || (requested_name != "default"
                 && resolved_profile.name != requested_name
                 && resolved_profile.name != requested_capped
-                && requested_legacy_capped.as_deref() != Some(resolved_profile.name.as_str()))
+                && requested_legacy_capped.as_deref() != Some(resolved_profile.name.as_str())
+                && !resolved_legacy_marker)
         {
             return Err(CaptureInputError::ProfileBindingMismatch);
         }
