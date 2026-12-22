@@ -310,9 +310,11 @@ fn matches_term(term: &Term, row: &impl QueryRow) -> Option<bool> {
         Term::Not(term) => matches_term(term, row).map(|matched| !matched),
         Term::Ignored => None,
         Term::Field { field, op, value } => match (field, value) {
+            // The sampled value is an f32, so round the typed value to f32 too:
+            // `cpu=12.3` must match a 12.3f32 row, which f64 equality never does.
             (Field::Cpu, Value::Number(expected)) => row
                 .cpu_pct()
-                .map(|actual| compare(f64::from(actual), *expected, *op)),
+                .map(|actual| compare(f64::from(actual), f64::from(*expected as f32), *op)),
             (Field::Mem, Value::Number(expected)) => row
                 .rss_bytes()
                 .map(|actual| compare(actual as f64, *expected, *op)),
@@ -521,6 +523,17 @@ mod tests {
             pane: None,
             wt: None,
         }
+    }
+
+    #[test]
+    fn cpu_equality_matches_an_f32_sample() {
+        let r = FakeRow {
+            cpu: Some(12.3),
+            ..row()
+        };
+        assert!(Query::parse("cpu=12.3").matches(&r));
+        assert!(Query::parse("cpu:12.3").matches(&r));
+        assert!(!Query::parse("cpu=12.4").matches(&r));
     }
 
     #[test]
