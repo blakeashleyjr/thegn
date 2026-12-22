@@ -368,6 +368,13 @@ fn portable_example_requires_one_offering_to_support_every_feature() {
         ["cache-volume", "junit"]
     );
     assert_eq!(spec.missing_features(&offerings[1]), ["shm", "services"]);
+    // A broker can build the required set once and reuse it per offering.
+    for offered in &offerings {
+        assert_eq!(
+            JobSpec::unmet_features(&required, offered),
+            spec.missing_features(offered)
+        );
+    }
     let complete = required
         .into_iter()
         .map(|f| f.wire_name().to_owned())
@@ -488,6 +495,52 @@ fn schemas_and_a_terminal_result_are_available_without_a_daemon() {
     let result: JobResult = serde_json::from_value(fixture.clone()).unwrap();
     assert!(result.shards.is_empty());
     assert_eq!(serde_json::to_value(result).unwrap(), fixture);
+}
+
+#[test]
+fn result_ingestion_rejects_unconfined_artifact_paths() {
+    use thegn_job_spec::JobResult;
+
+    let artifact = |path: &str| {
+        serde_json::json!({
+            "shard": 1,
+            "runId": "run-1",
+            "path": path,
+            "digest": {
+                "hash": "0000000000000000000000000000000000000000000000000000000000000000",
+                "sizeBytes": 0
+            }
+        })
+    };
+    let component_too_long = "a".repeat(256);
+    let total_too_long = vec!["a".repeat(255); 5].join("/");
+    for path in [
+        "../../../../home/user/.ssh/authorized_keys",
+        "/tmp/result.xml",
+        "",
+        ".",
+        "reports/./result.xml",
+        "reports//result.xml",
+        "reports\\result.xml",
+        "C:/reports/result.xml",
+        "reports/bad\nname.xml",
+        component_too_long.as_str(),
+        total_too_long.as_str(),
+    ] {
+        let mut result: serde_json::Value =
+            serde_json::from_str(include_str!("fixtures/rejected.json")).unwrap();
+        result["artifacts"] = serde_json::json!([artifact(path)]);
+        assert!(
+            serde_json::from_value::<JobResult>(result).is_err(),
+            "unsafe artifact path was accepted: {path:?}"
+        );
+    }
+
+    let mut result: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/rejected.json")).unwrap();
+    result["artifacts"] = serde_json::json!([artifact("reports/junit/result.xml")]);
+    let result: JobResult = serde_json::from_value(result).unwrap();
+    assert_eq!(result.artifacts[0].path, "reports/junit/result.xml");
 }
 
 #[test]
@@ -961,6 +1014,34 @@ fn cache_key_interpolation_hashes_only_a_snapshot_file() {
     let invalid = EXAMPLE.replace("hash(package-lock.json)", "hash(test-results/)");
     assert_ne!(invalid, EXAMPLE);
     assert!(JobSpec::parse_yaml(&invalid).is_err(), "{invalid}");
+}
+
+#[test]
+fn cache_key_hash_argument_cannot_nest_or_reuse_expression_delimiters() {
+    // THE-3878: the validator reads up to the first `}`, so a nested `${` or
+    // a stray delimiter in the file argument would let a brace-matching or
+    // recursive parser derive a different key expression.
+    for file in [
+        "a${hash(b)",
+        "a${hash(b))",
+        "a$b",
+        "a{b",
+        "a(b",
+        "a)b",
+        "${hash(b)}",
+    ] {
+        let invalid = EXAMPLE.replace("hash(package-lock.json)", &format!("hash({file})"));
+        assert_ne!(invalid, EXAMPLE);
+        assert!(JobSpec::parse_yaml(&invalid).is_err(), "{invalid}");
+    }
+    for key in [
+        "pw-${hash(package-lock.json)}",
+        "pw-${hash(a/b.lock)}-${hash(c.lock)}-v1",
+    ] {
+        let valid = EXAMPLE.replace("playwright-${hash(package-lock.json)}", key);
+        assert_ne!(valid, EXAMPLE);
+        JobSpec::parse_yaml(&valid).unwrap();
+    }
 }
 
 #[test]

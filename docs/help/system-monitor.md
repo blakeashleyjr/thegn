@@ -394,7 +394,9 @@ readings show `—`, never a made-up `0`.
 The popups list only worktrees with live processes, heaviest first, at most
 eight. Idle worktrees fold into one summary line ("N idle worktrees", with
 "+N more" when live ones were cut), so hundreds of worktrees never push the
-useful rows off screen. The `cpu`, `mem` and `disk` popups share one width and
+useful rows off screen. While per-pane totals are missing (no full process
+sample has arrived) the line reads "N unsampled worktrees" instead: nothing
+was measured, so nothing is called idle. The `cpu`, `mem` and `disk` popups share one width and
 a compact three-line graph, and each opens directly under its masthead chip.
 
 Attribution uses the same ancestry walk as the `owner` column: a process
@@ -402,8 +404,9 @@ belongs to the pane whose shell it descends from. Per-pane totals come from
 the complete process map on Linux, macOS, and Windows, before the bounded
 display rows are selected. Panes closed since the last sample fold into
 "unattributed panes". The list is capped at 64 rows —
-processes are trimmed first, then gate/agent job rows nested under `thegn`,
-then panes, behind a "+N more" row; workspaces and worktrees always show. Like
+processes are trimmed first, then gate/agent job rows listed under a worktree,
+then panes, behind a "+N more" row; workspaces, worktrees and the `thegn` group
+(its job rows included) always show. Like
 the Processes tab, sampling happens only while the popup is open.
 
 While the popup is open each row also shows a short CPU trend (the last

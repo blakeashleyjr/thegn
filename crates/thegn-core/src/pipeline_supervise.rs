@@ -112,6 +112,11 @@ pub struct LaneFacts {
     /// four already-landed lanes as findings needing review, because a merged
     /// lane shows no diff and therefore looked like an empty change.
     pub merged_into_target: bool,
+    /// The lane's ancestry against the target could not be established
+    /// (checkout discovery, target resolution or the comparison failed), so
+    /// `merged_into_target == false` proves nothing. The planner holds rather
+    /// than acting on an unresolved tree.
+    pub merge_ancestry_unknown: bool,
     /// The lane is already on the merge queue awaiting a fold.
     pub enqueued: bool,
     /// The row's handoff artifact is committed in `HEAD` and unchanged there.
@@ -424,6 +429,12 @@ fn plan_one(
     //    an empty, suspicious change.
     if lane.merged_into_target {
         return hold(row, "already merged into the target branch");
+    }
+
+    // 1b. An unresolved ancestry check is not "not merged": holding keeps
+    //     failed checkout/target/ancestry discovery from authorizing actions.
+    if lane.merge_ancestry_unknown {
+        return hold(row, "could not determine the lane's ancestry against the target branch");
     }
 
     // 2. Never touch a lane whose worker may still be writing to it. An absent
@@ -804,6 +815,7 @@ mod tests {
             worker_live: false,
             head_sha: HEAD.into(),
             merged_into_target: false,
+            merge_ancestry_unknown: false,
             enqueued: false,
             artifact_tracked: true,
             worktree_unknown: false,
@@ -1391,6 +1403,15 @@ mod tests {
         let mut l = lane("code");
         l.merged_into_target = true;
         l.validations.clear();
+        let action = one(l);
+        assert_eq!(action.token(), "hold");
+        assert!(!action.is_mutating());
+    }
+
+    #[test]
+    fn a_lane_with_unresolved_ancestry_is_held() {
+        let mut l = lane("code");
+        l.merge_ancestry_unknown = true;
         let action = one(l);
         assert_eq!(action.token(), "hold");
         assert!(!action.is_mutating());
