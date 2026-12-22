@@ -257,3 +257,63 @@ fn explicit_decisions_produce_a_dispatchable_chunk() {
     assert!(out.contains("**READY — every conflict has an explicit decision.**"));
     assert!(!out.contains("_(state it)_"));
 }
+
+#[test]
+fn a_heading_underline_in_the_base_is_not_the_separator() {
+    // Regression: markers were matched by prefix, so a reStructuredText
+    // underline (`==========`) in the base section was taken for the `=======`
+    // separator. The base then looked empty and a rewrite of existing text was
+    // reported as a concurrent addition, with the rest of the base and the
+    // real separator folded into "their" side.
+    let rst = "\
+<<<<<<< HEAD
+Usage (new)
+||||||| base
+==========
+Old usage text
+=======
+Usage (theirs)
+>>>>>>> main
+";
+    let hunks = classify_file(rst);
+    assert_eq!(hunks.len(), 1);
+    assert_eq!(hunks[0].class, HunkClass::Restructure);
+    assert_eq!(hunks[0].ours_hint, "Usage (new)");
+    assert_eq!(hunks[0].theirs_hint, "Usage (theirs)");
+}
+
+#[test]
+fn a_heading_underline_on_our_side_keeps_the_base_section() {
+    let rst = "\
+<<<<<<< HEAD
+Title
+==========
+||||||| base
+=======
+Other title
+>>>>>>> main
+";
+    let hunks = classify_file(rst);
+    assert_eq!(hunks.len(), 1);
+    assert_eq!(hunks[0].class, HunkClass::ConcurrentAdd);
+    assert_eq!(hunks[0].theirs_hint, "Other title");
+}
+
+#[test]
+fn a_larger_conflict_marker_size_pairs_its_own_markers() {
+    // `conflict-marker-size=9`: every marker of the hunk is nine wide, and a
+    // seven-wide run inside the hunk is content.
+    let wide = "\
+<<<<<<<<< HEAD
+ours
+||||||||| base
+=======
+=========
+theirs
+>>>>>>>>> main
+";
+    let hunks = classify_file(wide);
+    assert_eq!(hunks.len(), 1);
+    assert_eq!(hunks[0].class, HunkClass::Restructure);
+    assert_eq!(hunks[0].theirs_hint, "theirs");
+}

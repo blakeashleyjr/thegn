@@ -124,6 +124,17 @@ fn hint(section: &[&str]) -> String {
     }
 }
 
+/// The length of the conflict marker of `ch` that opens `line`: a run of at
+/// least seven `ch` followed by the end of the line or whitespace (the label).
+/// A longer run of content, such as a reStructuredText `==========` heading
+/// underline, is a marker only when its length equals the hunk's marker size.
+fn marker_len(line: &str, ch: char) -> Option<usize> {
+    let n = line.chars().take_while(|c| *c == ch).count();
+    // `ch` is ASCII, so `n` chars are `n` bytes.
+    let rest = &line[n..];
+    (n >= 7 && (rest.is_empty() || rest.starts_with(char::is_whitespace))).then_some(n)
+}
+
 /// Parse and classify every conflict hunk in one file's contents.
 ///
 /// Returns an empty vec for a file with no markers. A malformed/truncated hunk
@@ -140,10 +151,14 @@ pub fn classify_file(contents: &str) -> Vec<Hunk> {
     let mut out = Vec::new();
     let mut i = 0usize;
     while i < lines.len() {
-        if !lines[i].starts_with("<<<<<<<") {
+        // Git sizes every marker of a hunk alike (`conflict-marker-size`,
+        // default 7); matching that exact size keeps content lines such as a
+        // `==========` heading underline from being read as a separator.
+        let Some(size) = marker_len(lines[i], '<') else {
             i += 1;
             continue;
-        }
+        };
+        let is_marker = |line: &str, ch: char| marker_len(line, ch) == Some(size);
         let start = i;
         let mut base_start: Option<usize> = None;
         let mut sep: Option<usize> = None;
@@ -151,11 +166,11 @@ pub fn classify_file(contents: &str) -> Vec<Hunk> {
         let mut j = i + 1;
         while j < lines.len() {
             let l = lines[j];
-            if l.starts_with("|||||||") && base_start.is_none() && sep.is_none() {
+            if is_marker(l, '|') && base_start.is_none() && sep.is_none() {
                 base_start = Some(j);
-            } else if l.starts_with("=======") && sep.is_none() {
+            } else if is_marker(l, '=') && sep.is_none() {
                 sep = Some(j);
-            } else if l.starts_with(">>>>>>>") {
+            } else if is_marker(l, '>') {
                 end = Some(j);
                 break;
             } else if l.starts_with("<<<<<<<") {
