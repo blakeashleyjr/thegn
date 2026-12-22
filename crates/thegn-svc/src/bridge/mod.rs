@@ -2011,20 +2011,27 @@ fn serve_with_admission(
                     let req_id = req.id;
                     let expiry_writer = w.clone();
                     let method = req.method.clone();
+                    let owner_cancel = cancel.clone();
                     let result = admission.submit_expiring(
                         cancel.clone(),
                         move || {
                             let response = (|| -> Result<serde_json::Value> {
+                                if method == "git.owner.acquire" {
+                                    // Acquire runs Git and waits for a contended
+                                    // mutation lock, so it takes the owners mutex
+                                    // only around admission and install, and
+                                    // stops waiting once the connection is gone.
+                                    return Ok(serde_json::to_value(git_owner::acquire(
+                                        &owners,
+                                        serde_json::from_value::<git_owner::AcquireParams>(
+                                            req.params,
+                                        )?,
+                                        &owner_cancel,
+                                    )?)?);
+                                }
                                 let mut owners =
                                     owners.lock().unwrap_or_else(PoisonError::into_inner);
                                 match method.as_str() {
-                                    "git.owner.acquire" => {
-                                        Ok(serde_json::to_value(owners.acquire(
-                                            serde_json::from_value::<git_owner::AcquireParams>(
-                                                req.params,
-                                            )?,
-                                        )?)?)
-                                    }
                                     "git.owner.verify" => {
                                         Ok(serde_json::to_value(owners.verify(
                                             serde_json::from_value::<git_owner::VerifyParams>(
@@ -3674,6 +3681,51 @@ mod tests {
         client
             .release_git_owner(registration.capability.as_str())
             .unwrap();
+    }
+
+    /// THE-3897: serve teardown must not wait out a contended owner acquire.
+    #[test]
+    fn disconnect_does_not_wait_for_a_contended_owner_acquire() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_string_lossy().into_owned();
+        let status = thegn_core::util::git_cmd(dir.path())
+            .args(["init", "-q"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        // Another thegn holder keeps the repository's mutation lock busy.
+        let busy = thegn_core::util::try_lock_git_mutations(dir.path()).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (served, serve_returned) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            if let Ok((socket, _)) = listener.accept() {
+                serve_with_admission(socket.try_clone().unwrap(), socket, bridge_admission());
+            }
+            let _ = served.send(()); // receiver may have failed the test already
+        });
+        let socket = TcpStream::connect(addr).unwrap();
+        let client =
+            BridgeClient::new(socket.try_clone().unwrap(), socket.try_clone().unwrap()).unwrap();
+        let (answered, answer) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = answered.send(client.acquire_git_owner(&path).is_ok());
+        });
+        // Let the worker inspect the worktree and settle into the lock wait.
+        assert!(
+            answer.recv_timeout(Duration::from_millis(500)).is_err(),
+            "acquire must still be waiting for the busy repository"
+        );
+
+        let disconnected = Instant::now();
+        socket.shutdown(std::net::Shutdown::Both).unwrap();
+        serve_returned
+            .recv_timeout(Duration::from_secs(5))
+            .expect("teardown must not wait out the 20 s owner lock budget");
+        assert!(disconnected.elapsed() < Duration::from_secs(5));
+        assert_eq!(answer.recv_timeout(Duration::from_secs(5)), Ok(false));
+        drop(busy);
     }
 
     #[test]
