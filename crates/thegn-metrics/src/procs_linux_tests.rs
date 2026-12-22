@@ -384,6 +384,115 @@ fn transient_fresh_open_error_clears_previous_cpu_delta() {
 }
 
 #[test]
+fn debug_output_redacts_command_lines() {
+    let mut fs = FakeProcFs::new();
+    let mut secret = process(1, 10, 3);
+    secret.cmdline = b"curl\0-H\0Authorization: Bearer s3cr3t-token\0".to_vec();
+    fs.insert(1, secret);
+    let mut table = ProcTable::with_kept_max(fs, 8);
+    table.pass(Duration::from_secs(1), &[1]).unwrap();
+    assert!(!table.entries()[0].cmdline.is_empty());
+
+    let entry = format!("{:?}", table.entries()[0]);
+    let rows = format!("{:?}", table.entries());
+
+    for rendered in [&entry, &rows] {
+        assert!(!rendered.contains("s3cr3t"), "{rendered}");
+        // Byte-array form of the derived `Debug` (`[99, 117, 114, 108, ...]`).
+        assert!(!rendered.contains("99, 117, 114, 108"), "{rendered}");
+    }
+    assert!(entry.contains("cmdline_len: 43"), "{entry}");
+}
+
+#[test]
+fn real_small_reads_use_the_held_root_not_its_path() {
+    use super::RealProcFs;
+    use crate::procs_fs::ProcFs;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("proc");
+    std::fs::create_dir_all(root.join("7")).unwrap();
+    std::fs::write(root.join("7/cmdline"), b"original\0").unwrap();
+    let mut fs = RealProcFs::at(&root).unwrap();
+
+    // Replace the tree at the same path after it was opened.
+    std::fs::rename(&root, dir.path().join("moved")).unwrap();
+    std::fs::create_dir_all(root.join("7")).unwrap();
+    std::fs::write(root.join("7/cmdline"), b"swapped\0").unwrap();
+
+    let mut buf = [0u8; 64];
+    let count = fs.read_small(7, "cmdline", &mut buf).unwrap();
+    assert_eq!(&buf[..count], b"original\0");
+}
+
+#[test]
+fn real_small_reads_do_not_follow_a_symlinked_file() {
+    use super::RealProcFs;
+    use crate::procs_fs::ProcFs;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("proc");
+    std::fs::create_dir_all(root.join("7")).unwrap();
+    let outside = dir.path().join("outside");
+    std::fs::write(&outside, b"outside\0").unwrap();
+    std::os::unix::fs::symlink(&outside, root.join("7/cmdline")).unwrap();
+    let mut fs = RealProcFs::at(&root).unwrap();
+
+    let mut buf = [0u8; 64];
+    let error = fs.read_small(7, "cmdline", &mut buf).unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(libc::ELOOP));
+}
+
+#[test]
+fn real_reads_do_not_follow_a_symlinked_pid_directory() {
+    use super::RealProcFs;
+    use crate::procs_fs::ProcFs;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("proc");
+    std::fs::create_dir_all(&root).unwrap();
+    let outside = dir.path().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("cmdline"), b"outside\0").unwrap();
+    std::fs::write(
+        outside.join("stat"),
+        b"7 (p7) S 1 1 1 0 0 0 0 0 0 0 3 0 0 0 0 0 1 0 10 1 1",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(&outside, root.join("7")).unwrap();
+    let mut fs = RealProcFs::at(&root).unwrap();
+
+    let mut buf = [0u8; 64];
+    let error = fs.read_small(7, "cmdline", &mut buf).unwrap_err();
+    assert!(matches!(
+        error.raw_os_error(),
+        Some(libc::ELOOP) | Some(libc::ENOTDIR)
+    ));
+    let error = fs.open_stat(7).unwrap_err();
+    assert!(matches!(
+        error.raw_os_error(),
+        Some(libc::ELOOP) | Some(libc::ENOTDIR)
+    ));
+}
+
+#[test]
+fn real_small_reads_reject_parent_traversal() {
+    use super::RealProcFs;
+    use crate::procs_fs::ProcFs;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("proc");
+    std::fs::create_dir_all(root.join("7")).unwrap();
+    std::fs::create_dir_all(root.join("8")).unwrap();
+    std::fs::write(root.join("8/cmdline"), b"outside\0").unwrap();
+    let mut fs = RealProcFs::at(&root).unwrap();
+
+    let mut buf = [0u8; 64];
+    let error = fs.read_small(7, "../8/cmdline", &mut buf).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+}
+
+#[test]
 fn cgroup_file_longer_than_the_read_cap_never_reports_a_truncated_path() {
     // Hybrid hierarchies print the unified `0::` line last. When the file
     // outgrows the small-file cap, that line is cut mid-path; the reader must
