@@ -4025,6 +4025,41 @@ fn owned_containers_bind_the_backend_and_fail_closed() {
 }
 
 #[test]
+fn owned_containers_skip_worktrees_that_cannot_prove_ownership() {
+    // The host rebuilds this set on the event loop for every hydrate and
+    // container refresh. Worktrees without an observed OCI backend can never
+    // own a listed container, so they must not cost three name digests each.
+    let mut worktrees: Vec<(String, Option<&str>)> = (0..200)
+        .map(|i| (format!("/wt/unsandboxed-{i}"), None))
+        .collect();
+    worktrees.push(("/wt/bwrap".into(), Some("bwrap")));
+    worktrees.push(("/wt/feat".into(), Some("podman")));
+    worktrees.push(("/wt/both".into(), Some("docker")));
+    let owned = OwnedContainers::new(
+        "default",
+        worktrees
+            .iter()
+            .map(|(path, backend)| (path.as_str(), *backend)),
+    );
+    assert_eq!(owned.identity_count(), 6);
+    let feat = container_name("/wt/feat");
+    assert!(owned.owns(&feat, "podman"));
+    assert!(owned.owns(&agent_container_name(&feat), "podman"));
+    assert!(!owned.owns(&feat, "docker"));
+    assert!(owned.owns(&container_name("/wt/both"), "docker"));
+    assert!(!owned.owns(&container_name("/wt/bwrap"), "podman"));
+    assert!(!owned.owns(&container_name("/wt/unsandboxed-0"), "podman"));
+
+    // The same worktree observed on two engines stays proven on both.
+    let twice = OwnedContainers::new(
+        "default",
+        [("/wt/feat", Some("podman")), ("/wt/feat", Some("docker"))],
+    );
+    assert!(twice.owns(&feat, "podman"));
+    assert!(twice.owns(&feat, "docker"));
+}
+
+#[test]
 fn stamp_only_lowers_ours() {
     let own = container_name("/wt/feat");
     let mut rows = parse_podman_ps(&format!(
@@ -6404,6 +6439,39 @@ fn split_image_line_survives_docker_double_trailing_newline() {
     // A missing image line still yields no id, never a guessed one.
     let (_, none) = split_image_line("RUNNING\n0\nfp\n/wt\n\n");
     assert_eq!(none, None);
+}
+
+#[test]
+fn sealed_view_judges_each_mount_once() {
+    // The verdict canonicalizes paths, so a dropped mount must not make every
+    // mount's filesystem checks run a second time.
+    let mut s = spec(Backend::Podman);
+    s.seal_home = Some("/home/u".into());
+    s.mounts = ["/wt/feat", "/home/u/.gnupg", "/srv/data"]
+        .into_iter()
+        .map(|path| Mount {
+            host: path.into(),
+            dest: path.into(),
+            ro: false,
+            cache: false,
+        })
+        .collect();
+    let mut judged = Vec::new();
+    let view = sealed_view_with(&s, |m| {
+        judged.push(m.host.clone());
+        m.host != "/home/u/.gnupg"
+    });
+    assert_eq!(judged, ["/wt/feat", "/home/u/.gnupg", "/srv/data"]);
+    let kept: Vec<&str> = view.mounts.iter().map(|m| m.host.as_str()).collect();
+    assert_eq!(kept, ["/wt/feat", "/srv/data"]);
+
+    let mut calls = 0;
+    let view = sealed_view_with(&s, |_| {
+        calls += 1;
+        true
+    });
+    assert_eq!(calls, 3);
+    assert!(matches!(view, std::borrow::Cow::Borrowed(_)));
 }
 
 #[test]
