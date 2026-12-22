@@ -26146,23 +26146,13 @@ async fn event_loop<T: Terminal>(
                                 } else if let Some(page) = key.strip_prefix("help:") {
                                     // Reuse the loop's registry: rebuilding parses
                                     // every embedded page on the event loop.
-                                    let registry = crate::help::loaded_or_build(
+                                    help_overlay = crate::help::open_palette_topic(
                                         &help_registry,
                                         &current_config,
+                                        page,
+                                        mode,
+                                        keymap.keybind_layers(),
                                     );
-                                    if registry.page(page).is_some() {
-                                        let badge = crate::keymap::chord_hint_for_mode_with_layers(
-                                            "help",
-                                            mode,
-                                            keymap.keybind_layers(),
-                                        )
-                                        .unwrap_or_else(|| "help".to_string());
-                                        help_overlay = Some(crate::help::HelpOverlay::new(
-                                            registry,
-                                            page.to_string(),
-                                            badge,
-                                        ));
-                                    }
                                     palette = None;
                                     dirty = true;
                                     continue;

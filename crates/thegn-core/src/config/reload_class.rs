@@ -310,6 +310,9 @@ pub const RELOAD_CLASSES: &[(&str, ReloadClass, ReloadHook)] = &[
     ("placement.*", NextUse, H::None),
     ("keybinds.*", Live, H::Keymap),
     // --- map-keyed tables ---
+    // The active profile's keybind layer folds into the effective keymap page
+    // and the panel's key cheatsheet, so a profile keybind edit rebuilds them.
+    ("profiles.*.keybinds", Live, H::Keymap),
     ("profiles.*", NextUse, H::None),
     ("profile_order", NextUse, H::None),
     ("identities.*", NextUse, H::None),
