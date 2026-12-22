@@ -512,9 +512,10 @@ mod tests {
 
     #[test]
     fn option_shaped_native_ids_are_refused() {
-        // Regression: `session_id_ok` admits `-`, so a caller-supplied id like
-        // this one became `claude --resume --dangerously-skip-permissions
-        // --fork-session` — a flag smuggled into the vendor command.
+        // Regression: `session_id_ok` used to admit `-`, so a caller-supplied
+        // id like this one became `claude --resume
+        // --dangerously-skip-permissions --fork-session` — a flag smuggled
+        // into the vendor command.
         for harness in ["claude", "codex"] {
             for id in ["--dangerously-skip-permissions", "-c"] {
                 assert_eq!(
