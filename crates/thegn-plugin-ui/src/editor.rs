@@ -351,27 +351,41 @@ impl Editor {
         text_changed || (self.cursor, self.anchor) != before
     }
     pub fn line_column(&self) -> (usize, usize) {
-        let before = &self.text[..self.cursor];
-        let line = before.bytes().filter(|b| *b == b'\n').count();
-        let col = display_width(before.rsplit('\n').next().unwrap_or(""));
+        let (line, col, _, _) = self.caret_metrics();
         (line, col)
     }
-    pub fn follow_caret(&mut self, width: usize, height: usize) {
+    /// Caret line, terminal column, width of the caret's whole line and the
+    /// total line count, from one scan of the text.
+    fn caret_metrics(&self) -> (usize, usize, usize, usize) {
+        let before = &self.text[..self.cursor];
+        let after = &self.text[self.cursor..];
+        let line = before.bytes().filter(|b| *b == b'\n').count();
+        let col = display_width(before.rsplit('\n').next().unwrap_or(""));
+        let tail = after.split('\n').next().unwrap_or("");
+        let line_width = if tail.is_empty() {
+            col
+        } else {
+            col + display_width(tail)
+        };
+        let lines = line + 1 + after.bytes().filter(|b| *b == b'\n').count();
+        (line, col, line_width, lines)
+    }
+    /// Scrolls the caret into view and returns its `(line, column)` so callers
+    /// do not rescan the text for the same position.
+    pub fn follow_caret(&mut self, width: usize, height: usize) -> (usize, usize) {
+        let (line, col, line_width, lines) = self.caret_metrics();
         // Preparing a hidden or not-yet-sized widget must preserve its visible
         // editing context until the host supplies a real viewport.
         if width == 0 || height == 0 {
-            return;
+            return (line, col);
         }
-        let (line, col) = self.line_column();
         if line < self.scroll_line {
             self.scroll_line = line;
         }
         if line >= self.scroll_line.saturating_add(height) {
             self.scroll_line = line + 1 - height;
         }
-        self.scroll_line = self
-            .scroll_line
-            .min(self.text.split('\n').count().saturating_sub(height));
+        self.scroll_line = self.scroll_line.min(lines.saturating_sub(height));
         if col < self.scroll_column {
             self.scroll_column = col;
         }
@@ -380,10 +394,10 @@ impl Editor {
         }
         // Expanding a viewport reveals preceding content when the whole line
         // now fits. Reserve one column for a caret at the end of the line.
-        let line_width = self.text.split('\n').nth(line).map_or(0, display_width);
         self.scroll_column = self
             .scroll_column
             .min(line_width.max(col).saturating_add(1).saturating_sub(width));
+        (line, col)
     }
 }
 
@@ -409,6 +423,20 @@ mod tests {
         assert_eq!((editor.scroll_column, editor.scroll_line), (3, 2));
         editor.follow_caret(20, 3);
         assert_eq!((editor.scroll_column, editor.scroll_line), (0, 0));
+    }
+    #[test]
+    fn follow_caret_returns_the_caret_position_for_a_large_field() {
+        let mut editor = Editor::new("wide 界 line\n".repeat(2000) + "tail\n");
+        editor.cursor = editor.text.find("tail").unwrap_or(0) + 2;
+        let expected = editor.line_column();
+        assert_eq!(expected, (2000, 2));
+        assert_eq!(editor.follow_caret(0, 0), expected);
+        assert_eq!(editor.follow_caret(10, 3), expected);
+        assert_eq!(editor.scroll_line, 2000 + 1 - 3);
+        // The trailing empty line counts as a line.
+        editor.cursor = editor.text.len();
+        assert_eq!(editor.follow_caret(10, 3), (2001, 0));
+        assert_eq!(editor.scroll_line, 2001 + 1 - 3);
     }
     #[test]
     fn deletion_and_selection_preserve_extended_graphemes() {

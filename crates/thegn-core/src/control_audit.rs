@@ -53,6 +53,18 @@ pub fn is_audited(verb: Verb) -> bool {
     required_scope(verb) != Scope::Read
 }
 
+/// Longest audit target kept in a record, in bytes. Mirrors the HTTP adapter's
+/// resource cap so no transport can log an unbounded request target.
+const MAX_AUDIT_TARGET_BYTES: usize = 256;
+
+fn bounded_target(target: &str) -> &str {
+    let mut end = target.len().min(MAX_AUDIT_TARGET_BYTES);
+    while !target.is_char_boundary(end) {
+        end -= 1;
+    }
+    &target[..end]
+}
+
 /// One audit record. Borrows its strings — built at the handler and emitted
 /// immediately, never stored.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,7 +99,7 @@ impl<'a> AuditRecord<'a> {
             pairing_id,
             label,
             capability,
-            target,
+            target: bounded_target(target),
             scope: required_scope(verb),
             outcome,
         }
@@ -142,5 +154,25 @@ mod tests {
     #[test]
     fn device_policy_outcome_has_a_stable_string() {
         assert_eq!(AuditOutcome::DevicePolicy.as_str(), "device_policy");
+    }
+
+    #[test]
+    fn audit_record_target_is_bounded_on_a_char_boundary() {
+        let short =
+            AuditRecord::for_verb("p", "l", Verb::GitCommit, "/w/feature", AuditOutcome::Ok);
+        assert_eq!(short.target, "/w/feature");
+
+        let long = "a".repeat(MAX_AUDIT_TARGET_BYTES + 44);
+        let bounded = AuditRecord::for_verb("p", "l", Verb::GitCommit, &long, AuditOutcome::Ok);
+        assert_eq!(bounded.target.len(), MAX_AUDIT_TARGET_BYTES);
+        assert!(long.starts_with(bounded.target));
+
+        // A three-byte character straddling the byte cap is dropped whole.
+        let multibyte = "€".repeat(100);
+        let bounded =
+            AuditRecord::for_verb("p", "l", Verb::GitCommit, &multibyte, AuditOutcome::Ok);
+        assert_eq!(bounded.target.len(), 255);
+        assert_eq!(bounded.target.chars().count(), 85);
+        assert!(multibyte.starts_with(bounded.target));
     }
 }

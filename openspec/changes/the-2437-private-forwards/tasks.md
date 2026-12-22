@@ -1,0 +1,6 @@
+- [x] Add SSH private TCP forwarding with typed unsupported capability results.
+- [x] Fence private lookup, stop, expiry, restart retirement, and preview ownership cleanup by generation.
+- [x] Keep private binds loopback-only and legacy OCI lookup/removal isolated.
+- [x] Own bridge tasks so stop, expiry, and preview cleanup close active streams.
+- [x] Cover fake transport traffic, reconnect, expiry, retirement, and ownership cleanup.
+- [ ] Integrate selected-service browser open/copy behavior in a later THE-2437 lane.

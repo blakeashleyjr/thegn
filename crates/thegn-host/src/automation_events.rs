@@ -9,16 +9,26 @@ use thegn_core::notification::{NotificationKind, Priority};
 use thegn_core::notification_route::{RouteCtx, RouteDecision};
 use thegn_core::store::NotificationStore;
 
-static ROUTE_CONFIG: std::sync::OnceLock<std::sync::Mutex<thegn_core::config::Config>> =
-    std::sync::OnceLock::new();
+type RouteConfigSlot = std::sync::Mutex<std::sync::Arc<thegn_core::config::Config>>;
+
+static ROUTE_CONFIG: std::sync::OnceLock<RouteConfigSlot> = std::sync::OnceLock::new();
 
 /// Publish the effective non-TUI routing configuration. The live TUI state
 /// remains authoritative when present because it also carries focus and DND
 /// state; daemon and one-shot producers use this snapshot instead of silently
 /// bypassing notification rules.
 pub fn install_route_config(cfg: &thegn_core::config::Config) {
-    let slot = ROUTE_CONFIG.get_or_init(|| std::sync::Mutex::new(cfg.clone()));
-    *slot.lock().expect("notification route config lock") = cfg.clone();
+    let cfg = std::sync::Arc::new(cfg.clone());
+    let slot = ROUTE_CONFIG.get_or_init(|| std::sync::Mutex::new(std::sync::Arc::clone(&cfg)));
+    *slot.lock().expect("notification route config lock") = cfg;
+}
+
+/// The installed config as a shared snapshot. The slot lock is held only for
+/// the `Arc` clone: a routing decision reads the repo's `.thegn.*` overlay
+/// from disk, and that must not serialize every other emitter (or a
+/// concurrent [`install_route_config`]) behind the global lock.
+fn route_config_snapshot(slot: &RouteConfigSlot) -> std::sync::Arc<thegn_core::config::Config> {
+    std::sync::Arc::clone(&slot.lock().expect("notification route config lock"))
 }
 
 #[derive(Debug, Clone, Default)]
@@ -480,7 +490,7 @@ fn fallback_decision(kind: &str, source_ref: &str, message: &str, worktree: &str
         .into_iter()
         .find(|candidate| candidate.as_str() == kind);
     if let (Some(kind), Some(slot)) = (parsed, ROUTE_CONFIG.get()) {
-        let cfg = slot.lock().expect("notification route config lock");
+        let cfg = route_config_snapshot(slot);
         let repo_root = (!worktree.is_empty()).then(|| std::path::Path::new(worktree));
         let effective = cfg.effective_notifications(repo_root);
         return thegn_core::notification_route::decide(
@@ -540,6 +550,31 @@ mod tests {
         let second = event_id(kind, "worktree:/wt", 1_700_000_000);
         assert_ne!(first, second);
         assert!(first.starts_with("ae-1700000000-"));
+    }
+
+    /// Regression: `fallback_decision` used to hold the global route-config
+    /// lock across the repo-overlay disk read and the whole route decision.
+    /// The snapshot must leave the lock free while it is in use, and a
+    /// concurrent install must not disturb a decision already in flight.
+    #[test]
+    fn route_config_snapshot_does_not_hold_the_slot_lock() {
+        let first = thegn_core::config::Config {
+            profile: "first".into(),
+            ..Default::default()
+        };
+        let slot: RouteConfigSlot = std::sync::Mutex::new(std::sync::Arc::new(first));
+        let snapshot = route_config_snapshot(&slot);
+        assert!(
+            slot.try_lock().is_ok(),
+            "the slot lock must be released while a decision uses the snapshot"
+        );
+        let second = thegn_core::config::Config {
+            profile: "second".into(),
+            ..Default::default()
+        };
+        *slot.try_lock().expect("install while a snapshot is live") = std::sync::Arc::new(second);
+        assert_eq!(snapshot.profile, "first");
+        assert_eq!(route_config_snapshot(&slot).profile, "second");
     }
 
     #[test]
