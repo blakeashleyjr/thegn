@@ -282,7 +282,7 @@ impl CalendarDocs {
                 show_agenda: cfg.show_agenda,
                 agenda_rows: cfg.agenda_rows.max(1),
                 show_markers: cfg.show_event_markers,
-                has_sources: !cfg.active_accounts().is_empty(),
+                has_sources: cfg.has_active_accounts(),
             },
             clocks,
             home,

@@ -2800,7 +2800,7 @@ async fn server_calendar_reminders(
         tokio::select! {
             _ = shutdown.cancelled() => return,
             _ = tick.tick() => {
-                if !cfg.calendar.reminders_enabled || cfg.calendar.active_accounts().is_empty() {
+                if !cfg.calendar.reminders_enabled || !cfg.calendar.has_active_accounts() {
                     last_checked_ms = chrono::Utc::now().timestamp_millis();
                     continue;
                 }

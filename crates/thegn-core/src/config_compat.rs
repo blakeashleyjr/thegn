@@ -149,29 +149,34 @@ fn normalize_project_tables(
     root: &mut toml::map::Map<String, toml::Value>,
     diagnostics: &mut Vec<String>,
 ) {
-    let Some(legacy) = root.remove("workspace") else {
-        return;
-    };
-    let Some(legacy_table) = legacy.as_table() else {
-        // Leave malformed legacy values visible to strict validation rather
-        // than changing the error into a compatibility diagnostic.
-        root.insert("workspace".to_string(), legacy);
-        return;
+    // Own the legacy table: its values move into `project` below, so a
+    // config that still spells every project `workspace.*` is not deep-copied
+    // on each load.
+    let legacy_table = match root.remove("workspace") {
+        None => return,
+        Some(toml::Value::Table(table)) => table,
+        Some(other) => {
+            // Leave malformed legacy values visible to strict validation
+            // rather than changing the error into a compatibility diagnostic.
+            root.insert("workspace".to_string(), other);
+            return;
+        }
     };
 
-    let canonical = root
+    if root.get("project").is_some_and(|value| !value.is_table()) {
+        root.insert("workspace".to_string(), toml::Value::Table(legacy_table));
+        return;
+    }
+    let Some(canonical_table) = root
         .entry("project")
-        .or_insert_with(|| toml::Value::Table(toml::map::Map::new()));
-    let Some(canonical_table) = canonical.as_table_mut() else {
-        root.insert(
-            "workspace".to_string(),
-            toml::Value::Table(legacy_table.clone()),
-        );
+        .or_insert_with(|| toml::Value::Table(toml::map::Map::new()))
+        .as_table_mut()
+    else {
         return;
     };
 
     // BTreeMap makes diagnostics deterministic while retaining TOML values.
-    let entries: BTreeMap<_, _> = legacy_table.clone().into_iter().collect();
+    let entries: BTreeMap<_, _> = legacy_table.into_iter().collect();
     if entries.is_empty() {
         push_diagnostic(
             diagnostics,
@@ -325,6 +330,115 @@ mod tests {
             assert!(serialized.len() <= bound, "source={source:?} bound={bound}");
             assert!(normalize_admission(source).is_ok());
         }
+    }
+
+    #[test]
+    fn legacy_project_tables_move_whole_and_malformed_shapes_stay_visible() {
+        // Nested legacy values arrive under `project` intact, in sorted
+        // diagnostic order, and the canonical table wins a shared slug.
+        let out = normalize(
+            r#"[project.shared]
+root = "canonical"
+[workspace.zeta]
+root = "/z"
+[workspace.zeta.env]
+KEY = "value"
+[workspace.alpha]
+tags = ["a", "b"]
+[workspace.shared]
+root = "legacy"
+"#,
+        )
+        .unwrap();
+        let value: toml::Value = toml::from_str(&out.body).unwrap();
+        assert!(value.get("workspace").is_none(), "{}", out.body);
+        let project = value
+            .get("project")
+            .and_then(toml::Value::as_table)
+            .unwrap();
+        assert_eq!(project["shared"]["root"].as_str(), Some("canonical"));
+        assert_eq!(project["zeta"]["root"].as_str(), Some("/z"));
+        assert_eq!(project["zeta"]["env"]["KEY"].as_str(), Some("value"));
+        assert_eq!(project["alpha"]["tags"].as_array().map(Vec::len), Some(2));
+        assert_eq!(out.diagnostics.len(), 3, "{:?}", out.diagnostics);
+        assert!(out.diagnostics[0].contains("`workspace.alpha`"));
+        assert!(out.diagnostics[1].contains("duplicate config tables `project.shared`"));
+        assert!(out.diagnostics[2].contains("`workspace.zeta`"));
+
+        // A non-table `project` keeps the legacy table where strict
+        // validation can see it, unchanged and undiagnosed.
+        let out = normalize("project = 1\n[workspace.a]\nroot = \"/a\"\n").unwrap();
+        let value: toml::Value = toml::from_str(&out.body).unwrap();
+        assert_eq!(value["project"].as_integer(), Some(1));
+        assert_eq!(value["workspace"]["a"]["root"].as_str(), Some("/a"));
+        assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
+
+        // So does a non-table legacy value.
+        let out = normalize("workspace = 1\n").unwrap();
+        let value: toml::Value = toml::from_str(&out.body).unwrap();
+        assert_eq!(value["workspace"].as_integer(), Some(1));
+        assert!(value.get("project").is_none());
+        assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
+    }
+
+    #[test]
+    fn normalize_project_tables_moves_legacy_values_without_copying_them() {
+        let mut value: toml::Value = toml::from_str(
+            r#"[workspace.zeta]
+root = "/z"
+[workspace.zeta.env]
+KEY = "nested-value"
+"#,
+        )
+        .unwrap();
+        let root_ptr = value["workspace"]["zeta"]["root"]
+            .as_str()
+            .unwrap()
+            .as_ptr();
+        let key_ptr = value["workspace"]["zeta"]["env"]["KEY"]
+            .as_str()
+            .unwrap()
+            .as_ptr();
+        let mut diagnostics = Vec::new();
+        normalize_project_tables(value.as_table_mut().unwrap(), &mut diagnostics);
+        assert!(value.get("workspace").is_none());
+        assert_eq!(
+            value["project"]["zeta"]["root"]
+                .as_str()
+                .unwrap()
+                .as_ptr(),
+            root_ptr,
+            "moving the legacy table must move its owned strings, not clone them"
+        );
+        assert_eq!(
+            value["project"]["zeta"]["env"]["KEY"]
+                .as_str()
+                .unwrap()
+                .as_ptr(),
+            key_ptr
+        );
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+
+        // Restoring a legacy table beside a malformed `project` moves it back
+        // without cloning while the original allocation is still live.
+        let mut value: toml::Value =
+            toml::from_str("project = 1\n[workspace.zeta]\nroot = \"/z\"\n").unwrap();
+        let root_ptr = value["workspace"]["zeta"]["root"]
+            .as_str()
+            .unwrap()
+            .as_ptr();
+        let mut diagnostics = Vec::new();
+        normalize_project_tables(value.as_table_mut().unwrap(), &mut diagnostics);
+        assert_eq!(value["project"].as_integer(), Some(1));
+        assert_eq!(
+            value["workspace"]["zeta"]["root"]
+                .as_str()
+                .unwrap()
+                .as_ptr(),
+            root_ptr,
+            "restoring the legacy table must move it, not clone it"
+        );
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
     }
 
     #[test]
