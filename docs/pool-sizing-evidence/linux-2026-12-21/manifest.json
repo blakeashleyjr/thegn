@@ -1,0 +1,41 @@
+{
+  "issue": "THE-655",
+  "harness": "crates/thegn-host/examples/pool_admission_matrix.rs",
+  "driver": "scripts/perf/pool-admission-matrix.sh",
+  "source_head": "36214796e074afc7638f0d63474c20b067eaac2b",
+  "source_dirty": false,
+  "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+  "profile": "release (workspace profile), --locked",
+  "platform": "Linux-6.18.44-fc-v3140-x86_64-with-glibc2.39",
+  "cpu": "Intel(R) Xeon(R) Processor @ 2.30GHz",
+  "online_cpus": 4,
+  "memory": "16473124 kB",
+  "cgroup_cpu_max": null,
+  "reps": 5,
+  "cpu_sets": [
+    "0",
+    "0-1",
+    "0-3"
+  ],
+  "phases": [
+    "cold",
+    "warm"
+  ],
+  "phase_ms": 3000,
+  "gap_ms": 4000,
+  "configs": {
+    "cur": "4 workers / 8 blocking / 8 bg permits / 45 s keep-alive (production)",
+    "bg6": "4 / 8 / 6 bg / 45 s: two blocking threads not reachable by bg work",
+    "b16": "4 / 16 / 8 bg / 45 s: headroom by more blocking threads",
+    "ka3": "4 / 8 / 8 / 3 s keep-alive: keep-alive churn only",
+    "w8b32": "8 / 32 / 8 / 3 s: the values the issue text cites",
+    "wpar": "workers = available parallelism / 8 / 8 / 45 s",
+    "lane": "production pool, interactive on one dedicated thread (separate-runtime proxy)"
+  },
+  "workload": {
+    "interactive": "every 40 ms +-25% deterministic jitter; 1.5M-iteration CPU loop + 10 ms blocking wait; direct spawn_blocking; result to event-loop channel",
+    "background": "every 200 ms a burst of 10 try_acquire submissions; 3/5 are 500 ms blocking waits, 2/5 submit 8 x 20M-iteration scans to the native scan pool and wait",
+    "direct": "every 50 ms one 30 ms blocking wait via spawn_blocking outside the cap",
+    "scan_pool_cap": "clamp(available_parallelism / 2, 1, 2), persistent threads"
+  }
+}

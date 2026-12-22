@@ -54,11 +54,13 @@ pub fn parse(bytes: &[u8], out: &mut InterruptsTable) -> bool {
             if id < MAX_CPUS as u64 && out.cpu_count < MAX_CPUS {
                 out.cpu_ids[out.cpu_count] = id as u16;
                 out.cpu_count += 1;
+            } else {
+                out.truncated = true;
             }
             columns += 1;
         }
     }
-    out.truncated = columns > MAX_CPUS;
+    out.truncated |= columns > MAX_CPUS;
     if out.cpu_count == 0 {
         return false;
     }
@@ -205,6 +207,20 @@ mod tests {
         assert_eq!(table.named[2].counts.as_slice(), &[6, 7, 8]);
         assert!(table.named.iter().any(|row| row.hash == name_hash(b"XYZ")));
         assert_eq!(table.numeric.len(), 1);
+    }
+
+    #[test]
+    fn sparse_high_cpu_id_marks_capture_truncated() {
+        let mut table = InterruptsTable::with_capacity();
+        assert!(parse(
+            b" CPU0 CPU512\nRES: 10 100\n7: 10 100 dev\n",
+            &mut table
+        ));
+        assert_eq!(table.cpu_count, 1);
+        assert_eq!(table.cpu_ids[0], 0);
+        assert!(table.truncated);
+        assert_eq!(table.named[0].counts.as_slice(), &[10]);
+        assert_eq!(table.numeric[0].counts.as_slice(), &[10]);
     }
 
     #[test]

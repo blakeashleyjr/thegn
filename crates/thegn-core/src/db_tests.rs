@@ -7660,6 +7660,66 @@ fn is_transient_lock_classifies_busy_and_locked() {
     assert!(!is_transient_lock(&anyhow::anyhow!("disk I/O error")));
     assert!(is_transient_lock(&busy.context("wrapped read")));
 }
+/// Capture `thegn::db` warnings emitted while `f` runs.
+fn capture_db_warnings<R>(f: impl FnOnce() -> R) -> (R, String) {
+    #[derive(Clone)]
+    struct Capture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Capture {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let writer = Capture(buf.clone());
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .without_time()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let out = tracing::subscriber::with_default(subscriber, f);
+    let log = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+    (out, log)
+}
+
+#[test]
+fn undecodable_notification_rows_are_logged_not_silently_dropped() {
+    // THE-3458: a legacy/hand-edited row whose INTEGER column holds text (or
+    // whose TEXT column holds a blob) used to vanish from the inbox, unread
+    // feed and badge counts with nothing logged.
+    let db = db();
+    db.put_notification("status_changed", "good", "m", "/wt-good")
+        .unwrap();
+    db.put_notification("status_changed", "bad", "m", "/wt-bad")
+        .unwrap();
+    db.conn()
+        .execute(
+            "UPDATE notifications SET created_at_ms='not-a-number', worktree_path=X'00ff' \
+             WHERE issue_id='bad'",
+            [],
+        )
+        .unwrap();
+
+    let (list, log) = capture_db_warnings(|| db.get_unread_notifications());
+    assert!(list.is_err(), "an undecodable row must surface as an error");
+    assert!(
+        log.contains("thegn::db") && log.contains("failed to decode"),
+        "undecodable list row must be logged: {log}"
+    );
+
+    let (counts, log) = capture_db_warnings(|| {
+        db.get_unread_counts_by_worktree(&["status_changed"])
+    });
+    assert!(counts.is_err(), "an undecodable count row must surface as an error");
+    assert!(
+        log.contains("thegn::db") && log.contains("unread_counts"),
+        "undecodable count row must be logged: {log}"
+    );
+}
 
 #[test]
 fn recent_repos_propagates_row_errors() {
@@ -7694,4 +7754,151 @@ fn live_handles_count_until_dropped() {
     let db = Db::open_memory().unwrap();
     assert!(live_db_handles() >= 1);
     drop(db);
+}
+
+#[cfg(unix)]
+fn non_utf8_state_path(name: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+    use std::os::unix::ffi::OsStrExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let dir = root
+        .path()
+        .join(std::ffi::OsStr::from_bytes(b"state-\xff\xfe"));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join(name);
+    assert!(path.to_str().is_none(), "fixture must be non-UTF-8");
+    (root, path)
+}
+
+#[cfg(unix)]
+#[test]
+fn file_path_and_peer_survive_a_non_utf8_state_directory() {
+    let (_root, path) = non_utf8_state_path("thegn.db");
+    let db = Db::open_at(&path).unwrap();
+    db.set_ui_state("peer_probe", "/wt/p", "x").unwrap();
+
+    let reported = db
+        .file_path()
+        .expect("a file-backed database must report its path");
+    assert_eq!(
+        std::fs::canonicalize(&reported).unwrap(),
+        std::fs::canonicalize(&path).unwrap()
+    );
+    let peer = db.open_peer().expect("a peer must open on the same file");
+    assert_eq!(
+        peer.get_ui_state("peer_probe", "/wt/p").unwrap(),
+        Some("x".into())
+    );
+    assert_eq!(Db::open_memory().unwrap().file_path(), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn file_path_and_peer_ignore_a_shadowing_pragma_database_list_table() {
+    let (_root, path) = non_utf8_state_path("shadow.db");
+    let original = Db::open_at(&path).unwrap();
+    original
+        .set_ui_state("shadow_probe", "/wt/p", "original")
+        .unwrap();
+    drop(original);
+
+    let decoy_dir = tempfile::tempdir().unwrap();
+    let decoy_path = decoy_dir.path().join("decoy.db");
+    let decoy = Db::open_at(&decoy_path).unwrap();
+    decoy
+        .set_ui_state("shadow_probe", "/wt/p", "decoy")
+        .unwrap();
+    drop(decoy);
+
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch("CREATE TABLE pragma_database_list (name TEXT, file TEXT)")
+        .unwrap();
+    conn.execute(
+        "INSERT INTO pragma_database_list (name, file) VALUES ('main', ?1)",
+        rusqlite::params![decoy_path.to_str().unwrap()],
+    )
+    .unwrap();
+    drop(conn);
+
+    let db = Db::open_existing_write_at(&path).unwrap().unwrap();
+    let reported = db
+        .file_path()
+        .expect("a file-backed database must report its path");
+    assert_eq!(
+        std::fs::canonicalize(&reported).unwrap(),
+        std::fs::canonicalize(&path).unwrap()
+    );
+    let peer = db.open_peer().expect("a peer must open on the same file");
+    assert_eq!(
+        peer.get_ui_state("shadow_probe", "/wt/p").unwrap(),
+        Some("original".into())
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn file_path_and_peer_survive_a_utf16_database_at_a_non_utf8_path() {
+    let (_root, path) = non_utf8_state_path("utf16.db");
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(&format!(
+            "PRAGMA encoding = 'UTF-16le';
+             CREATE TABLE ui_state (
+               scope TEXT NOT NULL,
+               key   TEXT NOT NULL,
+               value TEXT,
+               PRIMARY KEY (scope, key)
+             );
+             PRAGMA user_version = {SCHEMA_VERSION};"
+        ))
+        .unwrap();
+        let encoding: String = conn
+            .query_row("PRAGMA encoding", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(encoding, "UTF-16le");
+    }
+
+    let db = Db::open_existing_write_at(&path).unwrap().unwrap();
+    db.set_ui_state("utf16_probe", "/wt/p", "utf16").unwrap();
+    let reported = db
+        .file_path()
+        .expect("a file-backed database must report its path");
+    assert_eq!(
+        std::fs::canonicalize(&reported).unwrap(),
+        std::fs::canonicalize(&path).unwrap()
+    );
+    let peer = db.open_peer().expect("a peer must open on the same file");
+    assert_eq!(
+        peer.get_ui_state("utf16_probe", "/wt/p").unwrap(),
+        Some("utf16".into())
+    );
+}
+
+#[test]
+fn write_and_compatible_opens_distinguish_absence_from_a_non_file_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let absent = dir.path().join("absent.db");
+    assert!(Db::open_existing_write_at(&absent).unwrap().is_none());
+    assert!(
+        Db::open_compatible_at(&absent, SchemaOperation::LandRemoteTargetGuard)
+            .unwrap()
+            .is_none()
+    );
+
+    let wrong_type = dir.path().join("thegn.db");
+    std::fs::create_dir(&wrong_type).unwrap();
+    let error = match Db::open_existing_write_at(&wrong_type) {
+        Ok(_) => panic!("a directory at the database path must be rejected"),
+        Err(error) => error,
+    };
+    assert!(error.to_string().contains("not a regular file"), "{error}");
+    let error = match Db::open_compatible_at(&wrong_type, SchemaOperation::LandRemoteTargetGuard) {
+        Ok(_) => panic!("a directory at the database path must be rejected"),
+        Err(error) => error,
+    };
+    assert!(error.to_string().contains("not a regular file"), "{error}");
+    assert!(
+        !schema_lock_path(&wrong_type).exists(),
+        "a refused open must not leave a schema lease file"
+    );
 }

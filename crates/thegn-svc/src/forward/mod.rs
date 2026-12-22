@@ -199,8 +199,13 @@ pub fn exec_bridge_argv(rt_prefix: &[String], container: &str, port: u16) -> Vec
 /// exists, not by its exit status: socat exits non-zero when a bridged
 /// connection ends with a reset, and an `||` chain would then open a second,
 /// unrequested connection to the same port through `nc`.
+///
+/// socat runs without `-d0`: releases before 1.8 (still what Debian 12 and
+/// Ubuntu 22.04 images install) reject that option with a usage error and
+/// exit 1, which would end every bridged connection before it dialled. Its
+/// diagnostics are discarded through the stderr redirect instead.
 fn bridge_script(port: u16) -> String {
     format!(
-        "if command -v socat >/dev/null 2>&1; then socat -d0 STDIO TCP:127.0.0.1:{port} 2>/dev/null; status=$?; if [ \"$status\" -eq 126 ] || [ \"$status\" -eq 127 ]; then exec nc 127.0.0.1 {port}; fi; exit \"$status\"; else exec nc 127.0.0.1 {port}; fi"
+        "if command -v socat >/dev/null 2>&1; then socat STDIO TCP:127.0.0.1:{port} 2>/dev/null; status=$?; if [ \"$status\" -eq 126 ] || [ \"$status\" -eq 127 ]; then exec nc 127.0.0.1 {port}; fi; exit \"$status\"; else exec nc 127.0.0.1 {port}; fi"
     )
 }

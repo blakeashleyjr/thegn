@@ -1197,7 +1197,13 @@ pub(crate) fn dispatch_identity(issue_id: &str, worktree: &str) -> Result<(Strin
             worktree
         );
     }
-    Ok((issue, canonical.to_string_lossy().into_owned()))
+    let canonical_text = canonical.to_str().ok_or_else(|| {
+        anyhow::anyhow!(
+            "worktree '{}' resolves to a path that cannot be represented as UTF-8; a pipeline row needs a UTF-8 worktree path",
+            worktree
+        )
+    })?;
+    Ok((issue, canonical_text.to_owned()))
 }
 
 #[cfg(test)]
@@ -2372,6 +2378,8 @@ fn verify_facts_observed(
             report_commit_binding: pipeline_run::ReportCommitBinding::Unbound,
         };
     };
+    #[cfg(test)]
+    VERIFY_GIT_PASSES.with(|passes| passes.set(passes.get() + 1));
     let wt = std::path::Path::new(&row.worktree_path);
     let head_before = observe_head(wt);
     // `symlink_metadata`, not `is_file`/`exists`: the final component must be
@@ -2540,6 +2548,23 @@ fn verify_facts_observed(
         facts.artifact_snapshot_moved = true;
     }
     facts
+}
+
+// How many times this thread ran the Git-backed half of
+// `verify_facts_observed`: a test seam for callers that must not shell out.
+#[cfg(test)]
+thread_local! {
+    static VERIFY_GIT_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    // Live-session membership probes a reap plan made: a test seam that
+    // catches per-row scans of the roster.
+    static REAP_SESSION_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether `session` is in the plan's shared live-session set.
+fn reap_session_is_live(live: &std::collections::HashSet<&str>, session: &str) -> bool {
+    #[cfg(test)]
+    REAP_SESSION_PROBES.with(|probes| probes.set(probes.get() + 1));
+    live.contains(session)
 }
 
 fn observe_head(wt: &std::path::Path) -> Option<String> {
@@ -2907,30 +2932,86 @@ fn reap_facts(
     }
 }
 
+/// The facts for a row whose verdict never reads the artifact or report: every
+/// artifact fact is the "nothing observed" value and only `worker` is real.
+fn reap_facts_without_artifact(worker: pipeline_reap::WorkerLiveness) -> pipeline_reap::ReapFacts {
+    pipeline_reap::ReapFacts {
+        worker,
+        artifact_exists: false,
+        artifact_tracked: false,
+        artifact_probe_unknown: false,
+        artifact_snapshot_moved: false,
+        artifact_ok: false,
+        report_present: false,
+        report_verdict: pipeline_report::Verdict::None,
+        report_gate_valid: false,
+        worktree_unknown: false,
+        trusted_gate_ok: false,
+    }
+}
+
+/// What the daemon's live roster and the row's exit stamp say about its worker.
+fn reap_worker_liveness(
+    row: &AgentDispatch,
+    live: Option<&std::collections::HashSet<&str>>,
+) -> pipeline_reap::WorkerLiveness {
+    if row
+        .session_id
+        .as_deref()
+        .is_some_and(|s| live.is_some_and(|ids| reap_session_is_live(ids, s)))
+    {
+        pipeline_reap::WorkerLiveness::Live
+    } else if row.exit_code.is_some()
+        || row.exited_at_ms.is_some()
+        || (row.status == AgentDispatchStatus::WaitingHuman
+            && row.stage.is_none()
+            && row
+                .session_id
+                .as_deref()
+                .is_some_and(|session| !session.is_empty())
+            && live.is_some())
+    {
+        pipeline_reap::WorkerLiveness::Exited
+    } else {
+        pipeline_reap::WorkerLiveness::Unknown
+    }
+}
+
+/// Whether `pipeline_reap::classify` reads the artifact, report or worktree
+/// facts for this row. It does so only for a spawning or running row whose
+/// worker has positively exited; a live or unknown worker, and every other
+/// status, is decided from the row and its liveness alone, so gathering the
+/// facts for those rows would spend about ten `git` subprocesses on a result
+/// nobody reads.
+fn reap_reads_artifact_facts(row: &AgentDispatch, worker: pipeline_reap::WorkerLiveness) -> bool {
+    worker == pipeline_reap::WorkerLiveness::Exited
+        && matches!(
+            row.status,
+            AgentDispatchStatus::Spawning | AgentDispatchStatus::Running
+        )
+}
+
 /// Plan from a caller-owned row snapshot. The periodic daemon uses this form
 /// so no database mutex is held while `verify_facts` performs filesystem and
-/// git reads for each row.
+/// git reads for each row. Only rows whose worker has exited are verified
+/// against the filesystem and git.
 pub(crate) fn reap_plan_rows(
     rows: &[AgentDispatch],
     live_ids: Option<&[String]>,
     evidence: &HashMap<i64, ReapRowEvidence>,
 ) -> Vec<pipeline_reap::Reap> {
+    // One set for the whole roster: a membership scan per row is quadratic in
+    // a roster where most rows have a live session.
+    let live: Option<std::collections::HashSet<&str>> =
+        live_ids.map(|ids| ids.iter().map(String::as_str).collect());
     let mut bindings = HashMap::new();
     let mut plan = pipeline_reap::plan(rows, |r| {
         if is_daemon_parked_row(r) {
-            return pipeline_reap::ReapFacts {
-                worker: pipeline_reap::WorkerLiveness::Unknown,
-                artifact_exists: false,
-                artifact_tracked: false,
-                artifact_probe_unknown: false,
-                artifact_snapshot_moved: false,
-                artifact_ok: false,
-                report_present: false,
-                report_verdict: pipeline_report::Verdict::None,
-                report_gate_valid: false,
-                worktree_unknown: false,
-                trusted_gate_ok: false,
-            };
+            return reap_facts_without_artifact(pipeline_reap::WorkerLiveness::Unknown);
+        }
+        let worker = reap_worker_liveness(r, live.as_ref());
+        if !reap_reads_artifact_facts(r, worker) {
+            return reap_facts_without_artifact(worker);
         }
         let mut verify_row = r.clone();
         if let Some(fence) = evidence.get(&r.id).and_then(|e| e.done_fence.as_ref()) {
@@ -2946,25 +3027,6 @@ pub(crate) fn reap_plan_rows(
                 .and_then(|fence| fence.report_head_oid.as_deref()),
         );
         bindings.insert(r.id, facts.report_commit_binding);
-        let worker = if r
-            .session_id
-            .as_deref()
-            .is_some_and(|s| live_ids.is_some_and(|ids| ids.iter().any(|id| id == s)))
-        {
-            pipeline_reap::WorkerLiveness::Live
-        } else if r.exit_code.is_some()
-            || r.exited_at_ms.is_some()
-            || (r.status == AgentDispatchStatus::WaitingHuman
-                && r.stage.is_none()
-                && r.session_id
-                    .as_deref()
-                    .is_some_and(|session| !session.is_empty())
-                && live_ids.is_some())
-        {
-            pipeline_reap::WorkerLiveness::Exited
-        } else {
-            pipeline_reap::WorkerLiveness::Unknown
-        };
         let trusted_gate_ok = if facts.tracked
             && facts.report_present
             && facts.report_gate_valid
@@ -2985,14 +3047,17 @@ pub(crate) fn reap_plan_rows(
         if !is_daemon_parked_row(row) {
             continue;
         }
-        reap.verdict = match live_ids {
+        reap.verdict = match live.as_ref() {
             None => pipeline_reap::ReapVerdict::Unknown {
                 why: "daemon liveness is unavailable; retry `thegn dispatch reap` when the daemon is reachable",
             },
             Some(ids)
-                if row.session_id.as_deref().is_some_and(|session| {
-                    !session.is_empty() && ids.iter().any(|id| id == session)
-                }) =>
+                if row
+                    .session_id
+                    .as_deref()
+                    .is_some_and(|session| {
+                        !session.is_empty() && reap_session_is_live(ids, session)
+                    }) =>
             {
                 pipeline_reap::ReapVerdict::Live
             }
@@ -3104,7 +3169,7 @@ fn reap(cfg: &Config, apply: bool, json: bool) -> Result<()> {
     if !apply {
         return Ok(());
     }
-    apply_reap_plan(&db, &plan, &run_refs, &evidence)
+    apply_reap_plan_with_output(&db, &plan, &run_refs, &evidence, !json)
 }
 
 pub(crate) fn apply_reap_plan(
@@ -3113,24 +3178,39 @@ pub(crate) fn apply_reap_plan(
     run_refs: &HashMap<i64, thegn_core::issue::DispatchRunRef>,
     evidence: &HashMap<i64, ReapRowEvidence>,
 ) -> Result<()> {
+    apply_reap_plan_with_output(db, plan, run_refs, evidence, true)
+}
+
+fn apply_reap_plan_with_output(
+    db: &Db,
+    plan: &[pipeline_reap::Reap],
+    run_refs: &HashMap<i64, thegn_core::issue::DispatchRunRef>,
+    evidence: &HashMap<i64, ReapRowEvidence>,
+    emit: bool,
+) -> Result<()> {
+    let say = |line: String| {
+        if emit {
+            outln!("{line}");
+        }
+    };
     for r in plan {
         match &r.verdict {
             pipeline_reap::ReapVerdict::CloseDone => {
                 // Plain, gated `done`: it passes unforced precisely because the
                 // artifact is committed and a report exists.
                 let Some(run) = run_refs.get(&r.id) else {
-                    outln!(
+                    say(format!(
                         "dispatch {} skipped (run changed or spawning; decide by hand)",
                         r.id
-                    );
+                    ));
                     continue;
                 };
                 let Some(fence) = evidence.get(&r.id).and_then(|row| row.done_fence.as_ref())
                 else {
-                    outln!(
+                    say(format!(
                         "dispatch {} skipped (done-gate evidence changed or unavailable)",
                         r.id
-                    );
+                    ));
                     continue;
                 };
                 if db.compare_and_set_dispatch_status_run_fenced(
@@ -3139,20 +3219,20 @@ pub(crate) fn apply_reap_plan(
                     fence,
                     None,
                 )? {
-                    outln!("dispatch {} → done", r.id);
+                    say(format!("dispatch {} → done", r.id));
                 } else {
-                    outln!(
+                    say(format!(
                         "dispatch {} skipped (run changed or spawning; decide by hand)",
                         r.id
-                    );
+                    ));
                 }
             }
             pipeline_reap::ReapVerdict::MarkFailed { why } => {
                 let Some(run) = run_refs.get(&r.id) else {
-                    outln!(
+                    say(format!(
                         "dispatch {} skipped (run changed or spawning; decide by hand)",
                         r.id
-                    );
+                    ));
                     continue;
                 };
                 let note = format!("reaped: {why}");
@@ -3172,12 +3252,12 @@ pub(crate) fn apply_reap_plan(
                     )?,
                 };
                 if applied {
-                    outln!("dispatch {} → failed", r.id);
+                    say(format!("dispatch {} → failed", r.id));
                 } else {
-                    outln!(
+                    say(format!(
                         "dispatch {} skipped (run changed or spawning; decide by hand)",
                         r.id
-                    );
+                    ));
                 }
             }
             _ => {}
@@ -3509,6 +3589,14 @@ fn note_json(id: i64, note: &DispatchNote) -> serde_json::Value {
     })
 }
 
+/// How many newest notes `dispatch status` loads per row. Row mode prints the
+/// newest 20; the roster forms show only the latest note of each row (the count
+/// comes from its own query), so loading 20 bodies for every row of a roster
+/// page would read text that is never shown.
+fn status_note_fetch_limit(row_mode: bool) -> usize {
+    if row_mode { 20 } else { 1 }
+}
+
 /// The row-mode status display is bounded to the newest notes. The digest
 /// itself receives the bounded suffix; `read_status` supplies the full
 /// matching count separately from SQL.
@@ -3571,12 +3659,7 @@ fn read_status(
 
     let row_mode = row.is_some();
     let overrides = db.dispatch_overrides()?;
-    let mut notes_map: HashMap<i64, Vec<DispatchNote>> = HashMap::new();
-    let mut note_counts = HashMap::new();
-    for r in &rows {
-        note_counts.insert(r.id, db.dispatch_note_count(r.id, since_ms)?);
-        notes_map.insert(r.id, db.newest_dispatch_notes(r.id, since_ms, 20)?);
-    }
+    let (notes_map, note_counts) = load_status_notes(db, &rows, since_ms, row_mode)?;
     let mut digests = pipeline_report::digest(&rows, &notes_map, since_ms);
     for digest in &mut digests {
         digest.note_count = note_counts.get(&digest.id).copied().unwrap_or_default();
@@ -3661,6 +3744,25 @@ fn read_status(
         thegn_core::msg::warn(&hint);
     }
     Ok(())
+}
+
+/// Load the bounded notes and full matching counts for one status page. Row
+/// mode gets the newest 20 notes for its one row; roster forms get only the
+/// latest note per row (the count comes from its own query).
+fn load_status_notes(
+    db: &Db,
+    rows: &[AgentDispatch],
+    since_ms: Option<i64>,
+    row_mode: bool,
+) -> Result<(HashMap<i64, Vec<DispatchNote>>, HashMap<i64, usize>)> {
+    let note_limit = status_note_fetch_limit(row_mode);
+    let mut notes_map = HashMap::with_capacity(rows.len());
+    let mut note_counts = HashMap::with_capacity(rows.len());
+    for r in rows {
+        note_counts.insert(r.id, db.dispatch_note_count(r.id, since_ms)?);
+        notes_map.insert(r.id, db.newest_dispatch_notes(r.id, since_ms, note_limit)?);
+    }
+    Ok((notes_map, note_counts))
 }
 
 fn attach_note_quota_status(value: &mut serde_json::Value, notes_total: usize, notes_shown: usize) {
@@ -5108,6 +5210,88 @@ mod tests {
         assert_eq!(shown.first().map(|n| n.id), Some(1));
         assert_eq!(shown.last().map(|n| n.id), Some(20));
         assert_eq!(notes.len(), 21);
+    }
+
+    /// The shared note load feeds both display modes: roster mode materializes
+    /// one note per row, row mode keeps the newest 20, and the digest carries
+    /// the full matching count and latest note from the same fetch.
+    #[test]
+    fn status_note_loading_matches_roster_row_and_digest_contract() {
+        assert_eq!(status_note_fetch_limit(true), 20);
+        assert_eq!(status_note_fetch_limit(false), 1);
+
+        let (_d, db) = db("status-note-limit");
+        let long = put(&db, NewDispatch::new("linear:A", "/wt/a", "claude")).unwrap();
+        for i in 0..25 {
+            write_note(&db, long.id, &format!("note-{i:02}"), false).unwrap();
+        }
+        let short = put(&db, NewDispatch::new("linear:B", "/wt/b", "claude")).unwrap();
+        for text in ["first", "second", "third"] {
+            write_note(&db, short.id, text, false).unwrap();
+        }
+        let rows = vec![
+            db.get_dispatch(long.id).unwrap().unwrap(),
+            db.get_dispatch(short.id).unwrap().unwrap(),
+        ];
+
+        let (roster_notes, roster_counts) =
+            load_status_notes(&db, &rows, None, false).unwrap();
+        assert_eq!(roster_notes[&long.id].len(), 1);
+        assert_eq!(roster_notes[&long.id][0].text, "note-24");
+        assert_eq!(roster_notes[&short.id].len(), 1);
+        assert_eq!(roster_notes[&short.id][0].text, "third");
+        assert_eq!(roster_counts[&long.id], 25);
+        assert_eq!(roster_counts[&short.id], 3);
+
+        let mut roster_digests = pipeline_report::digest(&rows, &roster_notes, None);
+        for digest in &mut roster_digests {
+            digest.note_count = roster_counts.get(&digest.id).copied().unwrap_or_default();
+        }
+        assert_eq!(roster_digests[0].note_count, 25);
+        assert_eq!(
+            roster_digests[0]
+                .latest_note
+                .as_ref()
+                .map(|(_, text)| text.as_str()),
+            Some("note-24")
+        );
+        assert_eq!(roster_digests[1].note_count, 3);
+        assert_eq!(
+            roster_digests[1]
+                .latest_note
+                .as_ref()
+                .map(|(_, text)| text.as_str()),
+            Some("third")
+        );
+
+        let row_rows = std::slice::from_ref(&rows[0]);
+        let (row_notes, row_counts) = load_status_notes(&db, row_rows, None, true).unwrap();
+        let page = &row_notes[&long.id];
+        assert_eq!(page.len(), 20);
+        assert_eq!(page.first().map(|n| n.text.as_str()), Some("note-05"));
+        assert_eq!(page.last().map(|n| n.text.as_str()), Some("note-24"));
+        assert_eq!(row_counts[&long.id], 25);
+        let mut row_digest = pipeline_report::digest(row_rows, &row_notes, None);
+        row_digest[0].note_count = row_counts[&long.id];
+        assert_eq!(row_digest[0].note_count, 25);
+        assert_eq!(
+            row_digest[0]
+                .latest_note
+                .as_ref()
+                .map(|(_, text)| text.as_str()),
+            Some("note-24")
+        );
+
+        read_status(&db, None, None, false, HistoryPage::default(), false).unwrap();
+        read_status(
+            &db,
+            Some(long.id),
+            None,
+            false,
+            HistoryPage::default(),
+            false,
+        )
+        .unwrap();
     }
 
     #[test]
@@ -6636,6 +6820,131 @@ mod tests {
             db.get_dispatch(row.id).unwrap().unwrap().status,
             AgentDispatchStatus::Failed
         );
+    }
+
+    /// A live or unknown worker is decided without the artifact facts, so the
+    /// plan must not shell out to git for it: only the exited row is verified.
+    #[test]
+    fn reap_plan_verifies_only_rows_whose_worker_has_exited() {
+        let (_d, root) = git_repo("reap-skip-live");
+        commit_artifact(&root);
+        let row = |id: i64, session: &str, exit_code: Option<i64>| {
+            let mut row = row_in(&root, Some(ARTIFACT));
+            row.id = id;
+            row.session_id = Some(session.into());
+            row.exit_code = exit_code;
+            row
+        };
+        let rows = vec![
+            row(1, "live-session", None),
+            row(2, "absent-session", None),
+            row(3, "exited-session", Some(0)),
+        ];
+        let live_ids = vec!["live-session".to_string()];
+        let passes = || VERIFY_GIT_PASSES.with(std::cell::Cell::get);
+
+        let before = passes();
+        let plan = reap_plan_rows(&rows, Some(&live_ids), &HashMap::new());
+        assert_eq!(
+            passes() - before,
+            1,
+            "only the exited row's worktree may be read through git"
+        );
+        let tokens: Vec<_> = plan.iter().map(|reap| reap.verdict.token()).collect();
+        // The exited row's artifact is committed but it has no report.
+        assert_eq!(tokens, ["live", "unknown", "needs-decision"]);
+
+        // Without a daemon roster nothing is live, and the rows without an
+        // exit stamp are still decided without git.
+        let before = passes();
+        let plan = reap_plan_rows(&rows, None, &HashMap::new());
+        assert_eq!(passes() - before, 1);
+        let tokens: Vec<_> = plan.iter().map(|reap| reap.verdict.token()).collect();
+        assert_eq!(tokens, ["unknown", "unknown", "needs-decision"]);
+    }
+
+    #[test]
+    fn reap_plan_uses_one_live_set_lookup_per_row() {
+        let live_ids: Vec<String> = (0..16).map(|i| format!("live-{i}")).collect();
+        let mut rows = Vec::new();
+        let mut expected = Vec::new();
+        let mut id = 0;
+        for live in [true, false] {
+            for i in 0..16 {
+                id += 1;
+                let mut row = row_in(std::path::Path::new("/unused"), None);
+                row.id = id;
+                row.status = AgentDispatchStatus::Running;
+                row.session_id = Some(if live {
+                    format!("live-{i}")
+                } else {
+                    format!("gone-{i}")
+                });
+                rows.push(row);
+                expected.push(if live { "live" } else { "unknown" });
+            }
+        }
+        for live in [true, false] {
+            for i in 0..16 {
+                id += 1;
+                let mut row = row_in(std::path::Path::new("/unused"), None);
+                row.id = id;
+                row.status = AgentDispatchStatus::WaitingHuman;
+                row.session_id = Some(if live {
+                    format!("live-{i}")
+                } else {
+                    format!("gone-{i}")
+                });
+                row.note = Some("reaped (daemon): worker exited without a handoff".into());
+                rows.push(row);
+                expected.push(if live { "live" } else { "mark-failed" });
+            }
+        }
+
+        let before = REAP_SESSION_PROBES.with(std::cell::Cell::get);
+        let plan = reap_plan_rows(&rows, Some(&live_ids), &HashMap::new());
+        assert_eq!(
+            REAP_SESSION_PROBES.with(std::cell::Cell::get) - before,
+            rows.len(),
+            "one shared-set lookup per row, not a roster scan"
+        );
+        let tokens: Vec<_> = plan.iter().map(|reap| reap.verdict.token()).collect();
+        assert_eq!(tokens, expected);
+    }
+
+    #[test]
+    fn reap_worker_liveness_and_fact_need_follow_the_classifier() {
+        use pipeline_reap::WorkerLiveness;
+        let live: std::collections::HashSet<&str> = ["s-live"].into_iter().collect();
+        let mut row = row_in(std::path::Path::new("/wt/none"), Some(ARTIFACT));
+        row.session_id = Some("s-live".into());
+        assert_eq!(
+            reap_worker_liveness(&row, Some(&live)),
+            WorkerLiveness::Live
+        );
+        assert_eq!(reap_worker_liveness(&row, None), WorkerLiveness::Unknown);
+        row.session_id = Some("s-gone".into());
+        assert_eq!(
+            reap_worker_liveness(&row, Some(&live)),
+            WorkerLiveness::Unknown
+        );
+        row.exited_at_ms = Some(1);
+        assert_eq!(
+            reap_worker_liveness(&row, Some(&live)),
+            WorkerLiveness::Exited
+        );
+
+        assert!(reap_reads_artifact_facts(&row, WorkerLiveness::Exited));
+        assert!(!reap_reads_artifact_facts(&row, WorkerLiveness::Live));
+        assert!(!reap_reads_artifact_facts(&row, WorkerLiveness::Unknown));
+        // A parked plain row is failed or kept on liveness alone.
+        row.status = AgentDispatchStatus::WaitingHuman;
+        row.stage = None;
+        assert_eq!(
+            reap_worker_liveness(&row, Some(&live)),
+            WorkerLiveness::Exited
+        );
+        assert!(!reap_reads_artifact_facts(&row, WorkerLiveness::Exited));
     }
 
     #[test]
@@ -8172,6 +8481,34 @@ mod tests {
             std::path::PathBuf::from(worktree),
             std::fs::canonicalize(root).unwrap()
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn dispatch_identity_rejects_non_utf8_canonical_worktree_path() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir
+            .path()
+            .join(OsString::from_vec(b"non-utf8-\xff".to_vec()));
+        std::fs::create_dir_all(&repo).unwrap();
+        assert!(git_ok(&repo, &["init", "-q"]), "git init");
+        assert!(git_ok(&repo, &["config", "user.email", "t@t"]));
+        assert!(git_ok(&repo, &["config", "user.name", "t"]));
+        assert!(git_ok(&repo, &["config", "commit.gpgsign", "false"]));
+        assert!(git_ok(
+            &repo,
+            &["commit", "--allow-empty", "-q", "-m", "init"]
+        ));
+        let alias = dir.path().join("utf8-alias");
+        std::os::unix::fs::symlink(&repo, &alias).unwrap();
+
+        let error = dispatch_identity("linear:X-1", alias.to_str().unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("UTF-8"), "{error}");
     }
 
     #[test]
