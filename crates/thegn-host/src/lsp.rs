@@ -698,6 +698,9 @@ impl LspInner {
             if let Ok(mut state) = self.clients.lock() {
                 let same_cell = matches!(state.map.get(&map_key), Some(ClientSlot::Starting { cell: existing, .. }) if Arc::ptr_eq(existing, &cell));
                 if same_cell {
+                    // The Starting slot becomes a negative-cache entry: keep
+                    // that cache inside its bound like every other insert.
+                    make_negative_cache_room(&mut state.map);
                     state.map.insert(
                         map_key,
                         ClientSlot::Failed {
@@ -2087,9 +2090,13 @@ impl LspDiagnostics {
             for key in &stored {
                 self.remember_document(key);
             }
-            if let Some(loss) = self.loss_entry(stream.clone()) {
-                loss.stream_wide = true;
-            }
+            let Some(loss) = self.loss_entry(stream.clone()) else {
+                // Untracked (`loss_overflow` is set): without an entry no
+                // complete publication could ever clear an escalation flag,
+                // so a stale flag would later pin a zombie entry.
+                continue;
+            };
+            loss.stream_wide = true;
             if let Some(state) = self.by_root.get_mut(&stream.root) {
                 for (key, file) in &mut state.files {
                     if key.is_stream(&stream) {
@@ -3230,6 +3237,55 @@ mod tests {
     }
 
     #[test]
+    fn restart_backoff_keeps_the_negative_cache_within_its_bound() {
+        let (inner, _rx) = enabled_inner();
+        {
+            let mut state = inner.clients.lock().unwrap();
+            for index in 0..MAX_NEGATIVE_CACHE_ENTRIES {
+                state.map.insert(
+                    (PathBuf::from(format!("/cached/{index}")), "missing".into()),
+                    ClientSlot::Unavailable,
+                );
+            }
+        }
+        let first = inner
+            .client_with(Path::new("/storm"), "rust", fake_client)
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !first.is_closed() && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert!(first.is_closed(), "fixture client reached EOF");
+        // A second fast closure is what enters restart backoff.
+        if let Some(ClientSlot::Live { failures, .. }) = inner
+            .clients
+            .lock()
+            .unwrap()
+            .map
+            .get_mut(&(PathBuf::from("/storm"), "rust".to_string()))
+        {
+            *failures = 1;
+        }
+        assert!(matches!(
+            inner.client_with(Path::new("/storm"), "rust", |_, _, _, _| panic!("backoff must not start")),
+            Err(LspError::Protocol(message)) if message == "LSP start backoff active"
+        ));
+        let state = inner.clients.lock().unwrap();
+        assert!(matches!(
+            state
+                .map
+                .get(&(PathBuf::from("/storm"), "rust".to_string())),
+            Some(ClientSlot::Failed { failures: 2, .. })
+        ));
+        let negative_count = state
+            .map
+            .values()
+            .filter(|slot| matches!(slot, ClientSlot::Unavailable | ClientSlot::Failed { .. }))
+            .count();
+        assert_eq!(negative_count, MAX_NEGATIVE_CACHE_ENTRIES);
+    }
+
+    #[test]
     fn stale_client_teardown_runs_after_the_client_map_lock_is_released() {
         let (inner, _rx) = enabled_inner();
         let root = Path::new("/stale-cap");
@@ -4223,6 +4279,45 @@ mod tests {
         assert!(store.active_loss(Path::new("/p")) > 0);
         store.retain_streams(&HashSet::new());
         assert_eq!(store.active_loss(Path::new("/p")), 0);
+    }
+
+    #[test]
+    fn untracked_stream_loss_leaves_no_flag_that_pins_a_later_entry() {
+        let mut store = LspDiagnostics::new();
+        store.apply(pd("/p", "/p/a.rs", vec![diag(0, LspSeverity::Error, "a")]));
+        store.apply(pd("/p", "/p/b.rs", vec![diag(0, LspSeverity::Error, "b")]));
+        let stream = StreamKey {
+            root: PathBuf::from("/p"),
+            server_identity: "test".into(),
+            generation: 1,
+        };
+        // The loss table has no room: the stream-wide loss goes untracked.
+        store.loss_bytes = MAX_LOSS_MARK_BYTES;
+        store.mark_streams_incomplete([stream.clone()], Path::new("/p"));
+        assert!(store.loss_overflow);
+        assert!(store.loss.is_empty());
+        // No loss remains anywhere, so the overflow ends.
+        store.retain_streams(&HashSet::from([stream]));
+        assert!(!store.loss_overflow);
+
+        // A later, tracked document loss on the same stream recovers fully
+        // once that document is republished complete.
+        let key = DiagnosticKey {
+            root: PathBuf::from("/p"),
+            server_identity: "test".into(),
+            generation: 1,
+            path: PathBuf::from("/p/b.rs"),
+        };
+        store.mark_incomplete([key], Path::new("/p"));
+        assert!(store.active_loss(Path::new("/p")) > 0);
+        store.apply(pd("/p", "/p/b.rs", vec![diag(0, LspSeverity::Error, "b2")]));
+        assert_eq!(store.active_loss(Path::new("/p")), 0);
+        assert!(
+            store.loss.is_empty(),
+            "no zombie loss entry may outlive its marks: {:?}",
+            store.loss
+        );
+        assert_store_conserved(&store);
     }
 
     #[test]
