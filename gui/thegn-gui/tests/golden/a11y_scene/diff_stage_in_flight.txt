@@ -1,0 +1,33 @@
+window "thegn"
+  dialog "Git diff" [modal]
+    button "Close" (actionable)
+    button "Stage file" [disabled] -- "unavailable: stage hunk is in progress"
+    button "Stage hunk" [disabled] -- "unavailable: stage hunk is in progress"
+    button "Stage lines" [disabled] -- "unavailable: stage hunk is in progress"
+    button "Discard…" [disabled] -- "unavailable: stage hunk is in progress"
+    button "Fetch" [disabled] -- "unavailable: stage hunk is in progress"
+    button "Pull" [disabled] -- "unavailable: stage hunk is in progress"
+    button "Push" [disabled] -- "unavailable: stage hunk is in progress"
+    button "Commit" [disabled] -- "unavailable: stage hunk is in progress"
+    button "Branch" [disabled] -- "unavailable: wait for the operation in progress to finish"
+    button "Unstaged" [selected, disabled] -- "unavailable: wait for the operation in progress to finish"
+    button "Staged" [disabled] -- "unavailable: wait for the operation in progress to finish"
+    button "Side by side" (actionable)
+    listbox "Changed files"
+      listboxoption "Modified src/main.rs, 6 added, 3 removed" [focused, selected] (actionable)
+      listboxoption "Added src/view/diff.rs, 120 added, 0 removed" (actionable)
+      listboxoption "Modified README.md, 2 added, 2 removed" (actionable)
+      listboxoption "Deleted Cargo.toml, 0 added, 4 removed" (actionable)
+    listbox "Diff lines"
+      listboxoption "Line 1, context: fn main() {" (actionable)
+      listboxoption "Line 2, context:     let cfg = Config::load();" (actionable)
+      listboxoption "Line 3, removed:     let client = Client::new(cfg.url);" (actionable)
+      listboxoption "Line 4, removed:     client.connect().unwrap();" (actionable)
+      listboxoption "Line 5, added:     let client = Client::with_retry(cfg.url, 3);" (actionable)
+      listboxoption "Line 6, added:     client.connect().await?;" (actionable)
+      listboxoption "Line 7, added:     client.hello().await?;" (actionable)
+      listboxoption "Line 8, context:     run(client, cfg);" (actionable)
+      listboxoption "Line 9, context: }" (actionable)
+      listboxoption "Line 10, context: " (actionable)
+    text "stage hunk…"
+    textfield "Commit message, subject up to 72 characters" -- "Keyboard focus: diff navigation. Ctrl+G switches focus to the commit editor." = "feat(gui): improve diff review\n\nKeep the operation visible while the diff is open."

@@ -196,6 +196,24 @@ const PUSH_NONCE_TTL_MS: i64 = 24 * 60 * 60 * 1_000;
 /// The push title every approval push carries.
 const PUSH_TITLE: &str = "thegn approval";
 
+/// Every configured ntfy topic must carry an `env:`/`file:` token ref that
+/// resolves in this environment before a phone approval nonce may ride it.
+/// Public topics and unresolved or refused refs keep ordinary push working
+/// but disable phone approvals.
+fn approval_push_protected(push: &thegn_core::config::PushConfig) -> bool {
+    let has_resolved_token = |token: &str| {
+        let token = token.trim();
+        (token.starts_with("env:") || token.starts_with("file:"))
+            && thegn_core::config::expand_env_ref(token).is_some()
+    };
+    let legacy_protected = push.topic.trim().is_empty() || has_resolved_token(&push.token);
+    let sinks_protected = push
+        .sinks
+        .iter()
+        .all(|sink| sink.topic.trim().is_empty() || has_resolved_token(&sink.token));
+    legacy_protected && sinks_protected
+}
+
 /// What happens after a request is recorded (6a): when the row is new and
 /// `[notifications.push]` is configured, mint a 128-bit single-use nonce,
 /// store its hash bound to the request triple for 24 h, and push the TRUSTED
@@ -205,25 +223,16 @@ pub(crate) async fn after_request(svc: &DaemonService, req: &ApprovalRequest, in
     if !inserted {
         return;
     }
-    let Some(provider) = thegn_svc::push::provider_for(&svc.config.notifications.push) else {
-        return;
-    };
     // An unauthenticated ntfy topic is readable (and publishable) by anyone who
     // knows it, the Lead included: never put a redeemable nonce on one.
-    let is_ref = |t: &str| {
-        let t = t.trim();
-        t.starts_with("env:") || t.starts_with("file:")
-    };
     let push = &svc.config.notifications.push;
-    if (!push.topic.trim().is_empty() && !is_ref(&push.token))
-        || push
-            .sinks
-            .iter()
-            .any(|s| !s.topic.trim().is_empty() && !is_ref(&s.token))
-    {
-        tracing::info!(target: "thegn::approval", "approval push skipped: a push topic has no secret-ref token (answer in the panel or CLI)");
+    if !approval_push_protected(push) {
+        tracing::info!(target: "thegn::approval", "approval push skipped: a push topic has no resolved secret-ref token (answer in the panel or CLI)");
         return;
     }
+    let Some(provider) = thegn_svc::push::provider_for(push) else {
+        return;
+    };
     let mut bytes = [0u8; push_approval::NONCE_BYTES];
     if let Err(error) = getrandom::fill(&mut bytes) {
         tracing::warn!(target: "thegn::approval", %error, "approval push skipped: no OS randomness");
@@ -444,6 +453,54 @@ mod tests {
         assert!(!full_commit_id(&"g".repeat(40)));
         assert!(full_commit_id(SHA));
         assert!(full_commit_id(&"a1".repeat(32)));
+    }
+
+    #[test]
+    fn approval_push_requires_resolved_secret_ref_tokens() {
+        use thegn_core::config::PushConfig;
+        use thegn_core::config_push::PushSinkConfig;
+
+        let public = PushConfig {
+            topic: "alerts".into(),
+            ..Default::default()
+        };
+        assert!(!approval_push_protected(&public));
+
+        let unset = PushConfig {
+            topic: "alerts".into(),
+            token: "env:THEGN_APPROVAL_NONCE_TOKEN_UNSET_9081".into(),
+            ..Default::default()
+        };
+        assert!(
+            !approval_push_protected(&unset),
+            "an unresolved ref must not authorize a redeemable approval nonce"
+        );
+        assert!(
+            thegn_svc::push::provider_for(&unset).is_none(),
+            "no unauthenticated provider may publish an approval nonce"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ntfy-token");
+        std::fs::write(&path, "tok\n").unwrap();
+        thegn_core::fsperm::restrict_to_owner(&path).unwrap();
+        let resolved = PushConfig {
+            topic: "alerts".into(),
+            token: format!("file:{}", path.display()),
+            ..Default::default()
+        };
+        assert!(approval_push_protected(&resolved));
+
+        let named_public = PushConfig {
+            sinks: vec![PushSinkConfig {
+                name: "phone".into(),
+                kind: thegn_core::config::PushKind::Ntfy,
+                topic: "alerts".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(!approval_push_protected(&named_public));
     }
 
     #[test]

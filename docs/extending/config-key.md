@@ -13,8 +13,11 @@
    named `THEGN_<SECTION>_<KEY>`, and a pair in the
    `env_overlay_covers_every_knob` test. Otherwise pin the key in
    `test/env-overlay-ratchet.txt` with a reason.
-4. **home-manager (optional):** add the option and its `snake_key = cfg.camelKey`
-   line in `nix/hm-module.nix`.
+4. **home-manager:** expose stable user-owned keys in `nix/hm-module.nix`, or
+   add a reasoned omission to the tested `OMITTED` ledger in
+   `crates/thegn-core/tests/hm_module_drift.rs`. Secret-bearing values need
+   secret references with activation-time materialization; executable-bearing
+   values need a documented omission rationale.
 5. **Tests** for any logic (thegn-core is 95%-line gated).
 
 **Gates:** `config_example` (undocumented key), `env_overlay_coverage`

@@ -143,13 +143,7 @@ pub fn classify_attempt(evidence: AttemptEvidence<'_>) -> FailureClassification 
         };
         confirmed_success |= structured_success(&harness, &value);
         if let Some((class, reset)) = classify_structured(&harness, &value) {
-            let reset = reset.or_else(|| {
-                value
-                    .get("reset_at")
-                    .or_else(|| value.get("resets_at"))
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned)
-            });
+            let reset = reset.or_else(|| structured_reset_marker(&value));
             structured.push((class, reset));
         }
     }
@@ -168,16 +162,14 @@ pub fn classify_attempt(evidence: AttemptEvidence<'_>) -> FailureClassification 
         };
     }
 
-    let tail = evidence
+    let mut tail_lines: Vec<&str> = evidence
         .output_tail
         .lines()
         .rev()
         .take(evidence.tail_lines)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect::<Vec<_>>()
-        .join("\n");
+        .collect();
+    tail_lines.reverse();
+    let tail = tail_lines.join("\n");
     if let Some(class) = classify_text_for_harness(&harness, &tail) {
         let reset_at = find_reset_marker(&tail);
         return FailureClassification { class, reset_at };
@@ -234,6 +226,10 @@ fn classify_structured(
         _ => return None,
     };
     let mut text = String::new();
+    if let Some(field) = error.as_str() {
+        text.push_str(field);
+        text.push('\n');
+    }
     for key in ["type", "subtype", "code", "error_type", "name"] {
         if let Some(field) = error.get(key).and_then(serde_json::Value::as_str) {
             text.push_str(field);
@@ -244,17 +240,22 @@ fn classify_structured(
         text.push_str(field);
     }
     let code = error
-        .get("code")
-        .and_then(serde_json::Value::as_str)
+        .as_str()
+        .or_else(|| error.get("code").and_then(serde_json::Value::as_str))
         .or_else(|| error.get("type").and_then(serde_json::Value::as_str));
     let class = code
         .and_then(classify_api_code)
         .or_else(|| classify_text(&text))?;
-    let reset = ["reset_at", "resets_at", "resetAt", "resetsAt"]
+    Some((class, structured_reset_marker(error)))
+}
+
+/// Reset timestamp on a structured record, accepting both the snake_case and
+/// camelCase spellings harnesses emit.
+fn structured_reset_marker(record: &serde_json::Value) -> Option<String> {
+    ["reset_at", "resets_at", "resetAt", "resetsAt"]
         .iter()
-        .find_map(|key| error.get(key).and_then(serde_json::Value::as_str))
-        .map(str::to_owned);
-    Some((class, reset))
+        .find_map(|key| record.get(key).and_then(serde_json::Value::as_str))
+        .map(str::to_owned)
 }
 
 fn classify_api_code(code: &str) -> Option<FailureClass> {
@@ -291,7 +292,10 @@ fn strongest_class(
 }
 
 fn classify_text(text: &str) -> Option<FailureClass> {
-    let haystack = text.to_ascii_lowercase();
+    classify_lowercase_text(&text.to_ascii_lowercase())
+}
+
+fn classify_lowercase_text(haystack: &str) -> Option<FailureClass> {
     FAILURE_CLASSES.iter().find_map(|(class, signatures)| {
         signatures
             .iter()
@@ -301,39 +305,52 @@ fn classify_text(text: &str) -> Option<FailureClass> {
 }
 
 fn classify_text_for_harness(harness: &str, text: &str) -> Option<FailureClass> {
-    let class = classify_text(text)?;
+    let haystack = text.to_ascii_lowercase();
+    let class = classify_lowercase_text(&haystack)?;
     if !matches!(class, FailureClass::Quota | FailureClass::RateLimit) {
         return Some(class);
     }
-    let signatures: &[&str] = match harness {
-        "claude" => &[
-            "you've hit your weekly limit",
-            "you've hit your limit",
-            "usage limit reached",
-            "rate limit exceeded",
-            "out of extra usage",
-        ],
-        "codex" => &[
-            "rate_limit_exceeded",
-            "you've hit your usage limit",
-            "usage limit reached",
-            "quota exceeded",
-            "insufficient_quota",
-        ],
-        "pi" => &[
-            "quota exceeded",
-            "rate limit exceeded",
-            "usage limit reached",
-            "insufficient_quota",
-            "out of credits",
-        ],
+    let (quota, rate_limit): (&[&str], &[&str]) = match harness {
+        "claude" => (
+            &[
+                "you've hit your weekly limit",
+                "you've hit your limit",
+                "usage limit reached",
+                "out of extra usage",
+            ],
+            &["rate limit exceeded"],
+        ),
+        "codex" => (
+            &[
+                "you've hit your usage limit",
+                "usage limit reached",
+                "quota exceeded",
+                "insufficient_quota",
+            ],
+            &["rate_limit_exceeded"],
+        ),
+        "pi" => (
+            &[
+                "quota exceeded",
+                "usage limit reached",
+                "insufficient_quota",
+                "out of credits",
+            ],
+            &["rate limit exceeded"],
+        ),
         _ => return None,
     };
     let haystack = text.to_ascii_lowercase();
-    signatures
-        .iter()
-        .any(|signature| haystack.contains(*signature))
-        .then_some(class)
+    // Match only the phrases accepted for this harness, then derive the class
+    // from the matching phrase rather than from an unaccepted occurrence.
+    // Quota takes precedence when both accepted classes appear.
+    if quota.iter().any(|phrase| haystack.contains(phrase)) {
+        return Some(FailureClass::Quota);
+    }
+    if rate_limit.iter().any(|phrase| haystack.contains(phrase)) {
+        return Some(FailureClass::RateLimit);
+    }
+    None
 }
 
 fn find_reset_marker(text: &str) -> Option<String> {
@@ -425,6 +442,20 @@ impl AgentErrorSignatures {
     }
 }
 
+/// Whether an already-lowercased `haystack` contains `needle`
+/// case-insensitively. Already-lowercase ASCII signatures — the common case —
+/// search without allocating; other signatures use one lowercased copy and the
+/// standard substring search.
+fn contains_lowercased(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    if needle.is_ascii() && !needle.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        return haystack.contains(needle);
+    }
+    haystack.contains(&needle.to_lowercase())
+}
+
 /// Classify one output line. `None` means that the line is not an agent-level
 /// error. Matching is case-insensitive substring matching.
 pub fn classify_error_line(line: &str, sig: &AgentErrorSignatures) -> Option<AgentErrorKind> {
@@ -439,7 +470,7 @@ pub fn classify_error_line(line: &str, sig: &AgentErrorSignatures) -> Option<Age
         // Invalid empty entries are rejected by strict config validation. Do
         // not let one nevertheless classify every line when callers construct
         // the pure value directly or use a leniently loaded config.
-        .find(|signature| !signature.trim().is_empty() && line.contains(&signature.to_lowercase()))
+        .find(|signature| !signature.trim().is_empty() && contains_lowercased(&line, signature))
         .map(|_| AgentErrorKind::HarnessBanner)
 }
 
@@ -519,6 +550,18 @@ mod tests {
         }
     }
 
+    #[test]
+    fn harness_matching_does_not_promote_an_unaccepted_limit_phrase() {
+        // Claude rejects `insufficient_quota`, but accepts `rate limit exceeded`;
+        // the unaccepted quota phrase must not turn this into Quota.
+        let result = classify_attempt(evidence(
+            "claude",
+            "insufficient_quota then rate limit exceeded",
+            Some(1),
+        ));
+        assert_eq!(result.class, FailureClass::RateLimit);
+    }
+
     fn evidence<'a>(
         harness: &'a str,
         output_tail: &'a str,
@@ -576,6 +619,30 @@ mod tests {
         });
         assert_eq!(result.class, FailureClass::RateLimit);
         assert_eq!(result.reset_at.as_deref(), Some("2026-12-12T15:00:00+01:00"));
+    }
+
+    #[test]
+    fn structured_limit_preserves_top_level_camel_case_reset_marker() {
+        for key in ["resetAt", "resetsAt", "reset_at", "resets_at"] {
+            let line = format!(
+                r#"{{"type":"result","subtype":"error","is_error":true,"error":{{"type":"rate_limit_exceeded","message":"slow down"}},"{key}":"2026-12-12T15:00:00Z"}}"#
+            );
+            let result = classify_attempt(AttemptEvidence {
+                harness: "claude",
+                structured_output: &line,
+                output_tail: "",
+                exit_code: Some(1),
+                timed_out: false,
+                tool_error_storm: false,
+                tail_lines: 8,
+            });
+            assert_eq!(result.class, FailureClass::RateLimit, "{key}");
+            assert_eq!(
+                result.reset_at.as_deref(),
+                Some("2026-12-12T15:00:00Z"),
+                "{key}"
+            );
+        }
     }
 
     #[test]
@@ -641,6 +708,31 @@ mod tests {
     }
 
     #[test]
+    fn string_structured_error_payloads_are_classified() {
+        for (payload, expected) in [
+            (
+                r#"{"type":"error","error":"insufficient_quota"}"#,
+                FailureClass::Quota,
+            ),
+            (
+                r#"{"type":"error","error":"rate_limit_error"}"#,
+                FailureClass::RateLimit,
+            ),
+        ] {
+            let result = classify_attempt(AttemptEvidence {
+                harness: "pi",
+                structured_output: payload,
+                output_tail: "",
+                exit_code: Some(1),
+                timed_out: false,
+                tool_error_storm: false,
+                tail_lines: 8,
+            });
+            assert_eq!(result.class, expected, "{payload}");
+        }
+    }
+
+    #[test]
     fn deadline_overrides_tail_signature_and_unknown_exit_fails_closed() {
         let mut timed_out = evidence("codex", "connection refused", Some(1));
         timed_out.timed_out = true;
@@ -675,6 +767,22 @@ mod tests {
             classify_error_line("CONNECTION ERROR.", &signatures),
             Some(AgentErrorKind::HarnessBanner)
         );
+    }
+
+    #[test]
+    fn configured_signatures_match_ascii_and_unicode_case_insensitively() {
+        let signatures = AgentErrorSignatures {
+            signatures: vec!["Usage LIMIT".into(), "GRENZE ÜBERSCHRITTEN".into()],
+        };
+        assert_eq!(
+            classify_error_line("weekly usage limit reached", &signatures),
+            Some(AgentErrorKind::HarnessBanner)
+        );
+        assert_eq!(
+            classify_error_line("grenze überschritten", &signatures),
+            Some(AgentErrorKind::HarnessBanner)
+        );
+        assert_eq!(classify_error_line("ordinary output", &signatures), None);
     }
 
     #[test]

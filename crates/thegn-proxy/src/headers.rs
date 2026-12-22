@@ -43,7 +43,10 @@ pub fn retry_after_ms(headers: &HeaderMap, now_ms: i64) -> Option<i64> {
         return None;
     }
     let dt = chrono::DateTime::parse_from_rfc2822(v).ok()?;
-    let ts = dt.timestamp_millis();
+    let max_deadline = now_ms.saturating_add(
+        i64::try_from(thegn_core::time_policy::MAX_DURATION_MILLIS).unwrap_or(i64::MAX),
+    );
+    let ts = dt.timestamp_millis().min(max_deadline);
     (ts > now_ms).then_some(ts)
 }
 
@@ -93,9 +96,20 @@ mod tests {
 
     #[test]
     fn retry_after_http_date() {
-        // A date in the future relative to now_ms=0.
+        // A far-future date is capped at the shared duration ceiling from now.
         let got = retry_after_ms(&hm("retry-after", "Wed, 21 Oct 2065 07:28:00 GMT"), 0).unwrap();
-        assert!(got > 3_000_000_000_000); // past year 2065 in epoch ms
+        assert_eq!(
+            got,
+            i64::try_from(thegn_core::time_policy::MAX_DURATION_MILLIS).unwrap()
+        );
+        // A future date inside the ceiling is honored exactly.
+        let near = chrono::DateTime::parse_from_rfc3339("1975-01-01T00:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        assert_eq!(
+            retry_after_ms(&hm("retry-after", "Wed, 01 Jan 1975 00:00:00 GMT"), 0),
+            Some(near)
+        );
         // A past date yields nothing.
         assert_eq!(
             retry_after_ms(

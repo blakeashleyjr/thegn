@@ -11,38 +11,10 @@
 
 use ratatui::style::{Color, Style};
 use serde::Deserialize;
+pub use thegn_proto::theme::StyleName as Tok;
 
 /// An sRGB triple.
 pub type Rgb = (u8, u8, u8);
-
-/// A semantic color slot. Names mirror the thegn `Palette` fields so the
-/// host conversion is a field-by-field copy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Tok {
-    Bg0,
-    Bg1,
-    Panel,
-    Panel2,
-    Raise,
-    Border,
-    Focus,
-    Text,
-    Dim,
-    Faint,
-    Ghost,
-    Ghost2,
-    Ghost3,
-    Accent,
-    ChipFg,
-    Teal,
-    Magenta,
-    Purple,
-    Green,
-    Amber,
-    Red,
-    Blue,
-    Orange,
-}
 
 /// The resolved palette an app tile renders with.
 #[derive(Debug, Clone, PartialEq, Eq)]

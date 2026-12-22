@@ -312,6 +312,7 @@ mod tests {
         let (model, mut ui) = collection_fixture(0);
         ui.media.health = MediaHealth::Degraded;
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 40,
@@ -334,6 +335,7 @@ mod tests {
         let mut ui = crate::panel::PanelUi::default();
         ui.media.health = MediaHealth::Unavailable;
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 40,
@@ -352,6 +354,7 @@ mod tests {
     fn fresh_health_shows_no_stale_marker() {
         let (model, ui) = collection_fixture(0);
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 40,
@@ -450,6 +453,7 @@ mod tests {
         let mut rows = |width| {
             ui.width = width;
             let ctx = SectionCtx {
+                pipeline_lane: None,
                 model: &model,
                 ui: &ui,
                 cols: 40,
@@ -517,6 +521,7 @@ mod tests {
                 .collect()),
         );
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 40,
@@ -560,6 +565,7 @@ mod tests {
 
         ui.cursor = 0;
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 80,
@@ -582,6 +588,7 @@ mod tests {
 
         ui.cursor = sources + 400;
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 80,
@@ -754,6 +761,7 @@ mod tests {
             .set_sources_result(request, model.panel.media.as_ref(), Err("x".into()));
         let unavailable = {
             let ctx = SectionCtx {
+                pipeline_lane: None,
                 model: &model,
                 ui: &ui,
                 cols: 40,
@@ -786,6 +794,7 @@ mod tests {
             .set_sources_result(request, model.panel.media.as_ref(), Err("x".into()));
         let stale = {
             let ctx = SectionCtx {
+                pipeline_lane: None,
                 model: &model,
                 ui: &ui,
                 cols: 40,

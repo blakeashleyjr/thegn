@@ -16,6 +16,17 @@ pub(crate) const PLUGIN_APP_DRAFTS: &str = "plugin-app-drafts";
 const MAX_REQUESTS: usize = 8;
 const MAX_RECOVERY_BYTES: usize = 8 * 1024 * 1024;
 
+#[cfg(test)]
+thread_local! {
+    static EVENT_WIRE_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn event_wire(params: &AppEventParams) -> serde_json::Value {
+    #[cfg(test)]
+    EVENT_WIRE_BUILDS.with(|builds| builds.set(builds.get() + 1));
+    serde_json::json!({"kind":"App","payload": params})
+}
+
 #[derive(Clone)]
 struct Pending {
     event: AppEventParams,
@@ -293,7 +304,7 @@ impl AppState {
         event.validate()?;
         let session = self.session.ok_or("plugin is unavailable")?;
         let writer = self.writer.as_ref().ok_or("plugin is unavailable")?;
-        let wire = serde_json::json!({"kind":"App","payload": event});
+        let wire = event_wire(&event);
         let bytes = serde_json::to_vec(&wire)
             .map_err(|error| error.to_string())?
             .len();
@@ -432,12 +443,18 @@ impl PluginTile {
             self.ui.delivery_failed(error);
             return;
         }
-        let wire = serde_json::json!({"kind":"App","payload":params});
         if params.event.reliable() {
-            if let AppEvent::Submit(submission) = &params.event {
+            let submission = if let AppEvent::Submit(submission) = &params.event {
                 self.ui
                     .mark_submitted(&submission.widget, &submission.instance);
-            }
+                Some((
+                    params.state_scope.clone(),
+                    submission.widget.clone(),
+                    submission.instance.clone(),
+                ))
+            } else {
+                None
+            };
             state
                 .requests
                 .lock()
@@ -447,16 +464,12 @@ impl PluginTile {
                     self.surface.clone(),
                     (self.ui.dirty_records(), self.ui.retained_bytes()),
                 );
-            match state.request_event(params.clone()) {
+            match state.request_event(params) {
                 Ok(_) => {}
                 Err(error) => {
-                    if let AppEvent::Submit(submission) = &params.event {
-                        self.ui.submission_failed(
-                            &params.state_scope,
-                            &submission.widget,
-                            &submission.instance,
-                            &error,
-                        );
+                    if let Some((state_scope, widget, instance)) = submission {
+                        self.ui
+                            .submission_failed(&state_scope, &widget, &instance, &error);
                     } else {
                         self.ui.delivery_failed(error);
                     }
@@ -472,6 +485,7 @@ impl PluginTile {
                 }
             }
         } else {
+            let wire = event_wire(&params);
             let result = match &params.event {
                 AppEvent::Change(change) => writer.notify_coalesced(
                     PluginCallback::OnEvent,
@@ -1142,6 +1156,30 @@ mod tests {
             ninth.session = state.writer.as_ref().unwrap().session_token().to_owned();
             let error = state.request_event(ninth).unwrap_err();
             assert!(error.contains("8 requests / 8 MiB"));
+        });
+    }
+
+    #[test]
+    fn reliable_event_builds_wire_once() {
+        with_writer(|writer, _messages| {
+            let mut state = AppState::new(false);
+            state.session = Some(1);
+            state.writer = Some(writer);
+            state.ready = true;
+            let mut tile = tile(state);
+
+            EVENT_WIRE_BUILDS.with(|builds| builds.set(0));
+            tile.send(request().event);
+            let builds = EVENT_WIRE_BUILDS.with(|builds| builds.get());
+            assert_eq!(
+                builds, 1,
+                "reliable event must build its wire payload once, not eagerly and again on admission"
+            );
+
+            EVENT_WIRE_BUILDS.with(|builds| builds.set(0));
+            tile.send(AppEvent::Focus { focused: true });
+            let builds = EVENT_WIRE_BUILDS.with(|builds| builds.get());
+            assert_eq!(builds, 1, "non-reliable event still builds one wire payload");
         });
     }
 

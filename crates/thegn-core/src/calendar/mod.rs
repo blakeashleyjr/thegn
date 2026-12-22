@@ -26,6 +26,7 @@ pub mod recur;
 pub mod reminders;
 pub mod tz;
 pub mod validate;
+pub mod zone_math;
 
 pub use admission::{
     AdmissionBudget, AdmissionError, AdmissionLease, AdmissionLimit, AdmissionMeter, AdmissionPool,
@@ -191,6 +192,8 @@ impl fmt::Display for ExpansionError {
         }
     }
 }
+
+impl std::error::Error for ExpansionError {}
 
 impl fmt::Display for ExpansionLimit {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1127,6 +1130,12 @@ const BUCKET_KEY_BYTES: usize = std::mem::size_of::<NaiveDate>()
     + std::mem::size_of::<Vec<Arc<CalEvent>>>()
     + MAP_ENTRY_OVERHEAD;
 
+/// Conservative retained bytes of one detached-instance index entry: the outer
+/// map key, the inner set slot, and its normalized recurrence key.
+const DETACHED_INDEX_BYTES: usize = 2 * std::mem::size_of::<&str>()
+    + 2 * std::mem::size_of::<String>()
+    + 2 * MAP_ENTRY_OVERHEAD;
+
 /// DTEND − DTSTART in the event's own frame: calendar days for Date, wall
 /// time for Zoned, and elapsed UTC time for Instant. `None` for a mixed-shape,
 /// inverted, or unrepresentable span.
@@ -1302,9 +1311,17 @@ pub fn expand_calendar_with_budget(
     let mut out: BTreeMap<NaiveDate, Vec<Arc<CalEvent>>> = BTreeMap::new();
     let mut unique = Vec::new();
     let mut skipped = 0usize;
+    let remaining_visits = budget
+        .max_source_visits
+        .saturating_sub(budget.used_source_visits());
+    if events.len() > remaining_visits {
+        return Err(ExpansionError::Budget(ExpansionLimit::SourceVisits));
+    }
     let mut overrides: HashMap<(&str, &str), HashSet<String>> = HashMap::new();
     for event in events {
+        budget.source_visit()?;
         if let Some(recurrence_id) = &event.recurrence_id {
+            budget.bytes(DETACHED_INDEX_BYTES)?;
             overrides
                 .entry((event.source.as_str(), event.uid.as_str()))
                 .or_default()
@@ -1312,7 +1329,6 @@ pub fn expand_calendar_with_budget(
         }
     }
     for e in events {
-        budget.source_visit()?;
         if e.recurrence_id.is_some() && e.status == EventStatus::Cancelled {
             continue;
         }
@@ -1352,10 +1368,9 @@ pub fn expand_calendar_with_budget(
             unique.push(placed.occurrence.event);
         }
     }
-    for v in out.values_mut() {
-        v.sort_by(|a, b| occurrence_order(a, b, home));
-    }
-    unique.sort_by(|a, b| occurrence_order(a, b, home));
+    order_expansion(&mut unique, &mut out, |e| {
+        e.start.instant_in(home, GapPolicy::ShiftForward)
+    });
     Ok(ExpandedCalendar {
         by_date: out,
         occurrences: unique,
@@ -1363,14 +1378,45 @@ pub fn expand_calendar_with_budget(
     })
 }
 
-fn occurrence_order(a: &CalEvent, b: &CalEvent, home: chrono_tz::Tz) -> std::cmp::Ordering {
+/// Sort the unique occurrence list, then every date bucket, by
+/// [`occurrence_order`].
+///
+/// `start_instant` runs exactly once per unique occurrence. Resolving it
+/// inside the comparator instead costs two zone resolutions per comparison,
+/// O(n log n) of them across a saturated expansion. Buckets hold handles to
+/// the same occurrences, inserted in the same relative order, so ordering
+/// each bucket by its members' rank in the sorted list matches a stable
+/// per-bucket sort exactly, ties included.
+fn order_expansion(
+    unique: &mut Vec<Arc<CalEvent>>,
+    by_date: &mut BTreeMap<NaiveDate, Vec<Arc<CalEvent>>>,
+    mut start_instant: impl FnMut(&CalEvent) -> Option<DateTime<Utc>>,
+) {
+    let mut keyed: Vec<(Option<DateTime<Utc>>, Arc<CalEvent>)> = unique
+        .drain(..)
+        .map(|event| (start_instant(&event), event))
+        .collect();
+    keyed.sort_by(|(a_start, a), (b_start, b)| occurrence_order(a, *a_start, b, *b_start));
+    let rank: HashMap<*const CalEvent, usize> = keyed
+        .iter()
+        .enumerate()
+        .map(|(i, (_, event))| (Arc::as_ptr(event), i))
+        .collect();
+    unique.extend(keyed.into_iter().map(|(_, event)| event));
+    for bucket in by_date.values_mut() {
+        bucket.sort_by_key(|event| rank.get(&Arc::as_ptr(event)).copied().unwrap_or(usize::MAX));
+    }
+}
+
+fn occurrence_order(
+    a: &CalEvent,
+    a_start: Option<DateTime<Utc>>,
+    b: &CalEvent,
+    b_start: Option<DateTime<Utc>>,
+) -> std::cmp::Ordering {
     b.all_day()
         .cmp(&a.all_day())
-        .then_with(|| {
-            a.start
-                .instant_in(home, GapPolicy::ShiftForward)
-                .cmp(&b.start.instant_in(home, GapPolicy::ShiftForward))
-        })
+        .then_with(|| a_start.cmp(&b_start))
         .then_with(|| a.title.cmp(&b.title))
         .then_with(|| a.uid.cmp(&b.uid))
         .then_with(|| {
