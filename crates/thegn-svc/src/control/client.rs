@@ -164,7 +164,13 @@ pub(crate) fn registry_endpoint_fits(endpoint: &str, max: usize, windows: bool) 
 /// string) that is missing or a socket owned by the current user. THE-246 default (A).
 pub(crate) fn registry_endpoint_trusted(endpoint: &str) -> bool {
     let path = std::path::Path::new(endpoint);
-    if endpoint.is_empty() || endpoint.contains('\0') || !path.has_root() {
+    if endpoint.is_empty()
+        || endpoint.contains('\0')
+        || !path.has_root()
+        || endpoint
+            .chars()
+            .any(thegn_core::terminal_text::is_terminal_sensitive)
+    {
         return false;
     }
     matches!(
@@ -5922,6 +5928,18 @@ mod tests {
         assert!(!registry_endpoint_fits(&"a".repeat(104), 103, false));
         assert!(!registry_endpoint_fits(&"\u{1F600}".repeat(40), 107, false));
         assert!(registry_endpoint_fits(&"a".repeat(4096), 107, true));
+    }
+
+    #[test]
+    fn registry_endpoint_trusted_rejects_terminal_control_paths() {
+        assert!(!registry_endpoint_trusted("/run/thegn/daemon\nforged.sock"));
+        assert!(!registry_endpoint_trusted(
+            "/run/thegn/daemon\u{1b}[2J.sock"
+        ));
+        assert!(!registry_endpoint_trusted("/run/thegn/daemon\u{202e}.sock"));
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let normal = temp.path().join("missing.sock");
+        assert!(registry_endpoint_trusted(normal.to_str().unwrap()));
     }
 
     #[test]
