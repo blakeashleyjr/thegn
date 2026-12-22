@@ -2057,7 +2057,9 @@ fn attest_runtime(
         );
     }
     if !inspection.ids.is_empty() && !labels_match {
-        report.compose_unverified = Some("Compose runtime inspection did not confirm the expected policy label for every listed container".into());
+        report.compose_unverified.get_or_insert_with(|| {
+            "Compose runtime inspection did not confirm the expected policy label for every listed container".into()
+        });
     }
     let policy_mismatch = inspection.inspect.as_deref().and_then(|inspect| {
         let containers = serde_json::from_str::<serde_json::Value>(inspect).ok()?;
@@ -2235,6 +2237,33 @@ pub fn compose_admission_isolation(spec: &SandboxSpec) -> crate::capabilities::I
     }
 }
 
+fn default_docker_endpoint() -> &'static str {
+    if cfg!(windows) {
+        "npipe:////./pipe/docker_engine"
+    } else {
+        "unix:///var/run/docker.sock"
+    }
+}
+
+/// Read `DOCKER_HOST` as Docker does: any non-empty value, including
+/// whitespace-only, is an explicit host override, while a non-Unicode value is
+/// an error instead of an unset variable.
+fn docker_host_from_var(
+    value: Result<String, std::env::VarError>,
+) -> anyhow::Result<Option<String>> {
+    match value {
+        Ok(host) if !host.is_empty() => Ok(Some(host)),
+        Ok(_) | Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            anyhow::bail!("DOCKER_HOST is not valid Unicode; refusing to resolve Docker endpoint")
+        }
+    }
+}
+
+fn docker_host_from_env() -> anyhow::Result<Option<String>> {
+    docker_host_from_var(std::env::var("DOCKER_HOST"))
+}
+
 fn remote_docker_endpoint(spec: &SandboxSpec) -> Option<String> {
     if let Some(host) = spec
         .oci_host
@@ -2245,23 +2274,31 @@ fn remote_docker_endpoint(spec: &SandboxSpec) -> Option<String> {
     {
         return Some("sandbox.oci_host selects a non-local endpoint".into());
     }
-    if spec.backend == Backend::Docker
-        && spec.oci_host.is_none()
-        && std::env::var("DOCKER_CONTEXT").is_err()
-        && let Ok(host) = std::env::var("DOCKER_HOST")
-    {
-        let endpoint = host.trim();
-        if !(endpoint.starts_with("unix://") || endpoint.starts_with("npipe://")) {
-            return Some("DOCKER_HOST selects a non-local or unverifiable endpoint".into());
+    if spec.backend == Backend::Docker && spec.oci_host.is_none() {
+        let host = match docker_host_from_env() {
+            Ok(host) => host,
+            Err(error) => return Some(error.to_string()),
+        };
+        if let Some(host) = host {
+            let endpoint = host.trim();
+            let endpoint = if endpoint.is_empty() {
+                default_docker_endpoint()
+            } else {
+                endpoint
+            };
+            if !(endpoint.starts_with("unix://") || endpoint.starts_with("npipe://")) {
+                return Some("DOCKER_HOST selects a non-local or unverifiable endpoint".into());
+            }
         }
     }
     None
 }
 
 fn resolve_docker_target(target: &mut ComposeTarget, spec: &SandboxSpec) -> anyhow::Result<()> {
-    let host = match std::env::var("DOCKER_HOST") {
-        Ok(host) if !host.trim().is_empty() => Some(host),
-        Ok(_) | Err(_) => None,
+    let host = if spec.backend == Backend::Docker && spec.oci_host.is_none() {
+        docker_host_from_env()?
+    } else {
+        None
     };
     resolve_docker_target_with(
         target,
@@ -2297,16 +2334,13 @@ fn resolve_docker_target_with(
         return Ok(());
     }
     let hardening_required = compose_hardening_required(spec);
-    // Match the Docker CLI: a non-empty `DOCKER_HOST` selects the default
+    // Match the Docker CLI: any non-empty `DOCKER_HOST` selects the default
     // context and wins over `DOCKER_CONTEXT`, and an empty variable is unset.
     // Otherwise Compose would reach a different daemon than plain `docker`
     // commands (teardown, legacy adoption probes) use.
-    let no_explicit_host = match host.as_deref() {
-        Some(host) => host.trim().is_empty(),
-        None => true,
-    };
-    let context = context.filter(|context| !context.trim().is_empty());
-    let context_name = if !no_explicit_host {
+    let explicit_host = host.filter(|host| !host.is_empty());
+    let context = context.filter(|context| !context.is_empty());
+    let context_name = if explicit_host.is_some() {
         None
     } else if let Some(context) = context {
         Some(context)
@@ -2346,8 +2380,13 @@ fn resolve_docker_target_with(
             return Ok(());
         };
         endpoint.trim().to_owned()
-    } else if let Some(host) = host.as_deref().filter(|host| !host.trim().is_empty()) {
-        host.trim().to_owned()
+    } else if let Some(host) = explicit_host.as_deref() {
+        let endpoint = host.trim();
+        if endpoint.is_empty() {
+            default_docker_endpoint().to_owned()
+        } else {
+            endpoint.to_owned()
+        }
     } else {
         if hardening_required {
             anyhow::bail!("Docker daemon endpoint could not be resolved before Compose inspection");
@@ -2689,6 +2728,25 @@ fn lower_trust_report(report: EnsureReport) -> EnsureReport {
     }
 }
 
+/// Finalize a Compose launch report. Runtime attestation supplies the reason
+/// when config inspection succeeded, while a config-inspection failure remains
+/// first; the open-profile trust notice is only a fallback.
+fn finalize_compose_report(
+    target: &ComposeTarget,
+    compose: &ComposeSpec,
+    project: &str,
+    guard: &ComposeGuard,
+    spec: &SandboxSpec,
+    report: EnsureReport,
+) -> anyhow::Result<EnsureReport> {
+    let report = attest_runtime(target, compose, project, guard, spec, report)?;
+    if compose_hardening_required(spec) {
+        Ok(report)
+    } else {
+        Ok(lower_trust_report(report))
+    }
+}
+
 fn inspection_failure(outcome: &crate::sandbox::proc::ProcOutcome) -> String {
     use crate::sandbox::proc::ProcOutcome;
 
@@ -2866,12 +2924,7 @@ pub(crate) fn up_and_verify(
             })
         },
     )?;
-    let report = if hardening_required {
-        report
-    } else {
-        lower_trust_report(report)
-    };
-    attest_runtime(&target, &labelled, &project, guard, spec, report)
+    finalize_compose_report(&target, &labelled, &project, guard, spec, report)
 }
 
 /// `docker compose … exec [-it] --index 1 [--workdir wd] <service> /bin/sh -lc <script>`.
@@ -3202,6 +3255,62 @@ mod tests {
     }
 
     #[test]
+    fn whitespace_only_docker_host_wins_over_docker_context_with_default_endpoint() {
+        let spec = SandboxSpec {
+            backend: Backend::Docker,
+            network: crate::config::Network::Nat,
+            ..SandboxSpec::default()
+        };
+        let mut target = ComposeTarget {
+            engine: vec!["docker".into(), "compose".into()],
+            placement: Placement::Local,
+            profiles: Vec::new(),
+        };
+        resolve_docker_target_with(
+            &mut target,
+            &spec,
+            Some(" ".into()),
+            Some("workbox".into()),
+            |argv| {
+                panic!("whitespace-only DOCKER_HOST selects the default endpoint; no context lookup: {argv:?}")
+            },
+        )
+        .expect("whitespace-only DOCKER_HOST uses Docker's default endpoint");
+        let expected_endpoint = if cfg!(windows) {
+            "npipe:////./pipe/docker_engine"
+        } else {
+            "unix:///var/run/docker.sock"
+        };
+        assert_eq!(
+            target.engine,
+            vec!["docker", "-H", expected_endpoint, "compose"],
+            "Compose must reach the default daemon when DOCKER_HOST is whitespace-only"
+        );
+    }
+
+    #[test]
+    fn non_unicode_docker_host_is_not_treated_as_unset() {
+        let error = docker_host_from_var(Err(std::env::VarError::NotUnicode(
+            std::ffi::OsString::from("not unicode"),
+        )))
+        .expect_err("non-Unicode DOCKER_HOST must not silently select a context");
+        assert!(error.to_string().contains("not valid Unicode"));
+        assert_eq!(
+            docker_host_from_var(Ok(String::new())).expect("empty DOCKER_HOST is unset"),
+            None
+        );
+        assert_eq!(
+            docker_host_from_var(Err(std::env::VarError::NotPresent))
+                .expect("absent DOCKER_HOST is unset"),
+            None
+        );
+        assert_eq!(
+            docker_host_from_var(Ok(" ".into())).expect("whitespace DOCKER_HOST is explicit"),
+            Some(" ".into())
+        );
+    }
+
+    #[test]
     fn empty_docker_context_is_treated_as_unset() {
         let spec = SandboxSpec {
             backend: Backend::Docker,
@@ -3294,6 +3403,52 @@ mod tests {
                 .as_deref(),
             Some("open Compose profile uses user supplied policy at lower trust")
         );
+    }
+
+    #[test]
+    fn open_profile_final_report_keeps_config_failure_else_uses_runtime_reason() {
+        let spec = SandboxSpec {
+            backend: Backend::Docker,
+            network: crate::config::Network::Nat,
+            compose: Some("compose.yml".into()),
+            ..SandboxSpec::default()
+        };
+        assert!(!compose_hardening_required(&spec));
+        let target = ComposeTarget {
+            engine: vec!["docker".into(), "compose".into()],
+            placement: Placement::Local,
+            profiles: Vec::new(),
+        };
+        let compose = ComposeSpec::decode("compose.yml");
+        let guard = ComposeGuard::default();
+        let successful = finalize_compose_report(
+            &target,
+            &compose,
+            "proj",
+            &guard,
+            &spec,
+            EnsureReport::default(),
+        )
+        .expect("open profile launch is reported, not refused");
+        assert_eq!(
+            successful.compose_unverified.as_deref(),
+            Some("Docker Compose runtime inspection is unsupported")
+        );
+
+        let reason = "Compose config failed: timed out";
+        let failed = finalize_compose_report(
+            &target,
+            &compose,
+            "proj",
+            &guard,
+            &spec,
+            EnsureReport {
+                compose_unverified: Some(reason.into()),
+                compose_container_id: None,
+            },
+        )
+        .expect("open profile launch is reported, not refused");
+        assert_eq!(failed.compose_unverified.as_deref(), Some(reason));
     }
 
     #[test]
