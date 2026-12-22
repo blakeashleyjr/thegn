@@ -1165,10 +1165,11 @@ fn mask_set_for_platform(
             continue;
         }
         let dir = std::fs::canonicalize(&dir).unwrap_or(dir);
-        if state_masked.iter().any(|m| dir.starts_with(m)) {
-            continue;
+        // Keep nested state masks too: a later re-exposed repo beneath an
+        // outer mask needs them to re-apply the nested mask after its bind.
+        if !state_masked.contains(&dir) {
+            state_masked.push(dir);
         }
-        state_masked.push(dir);
     }
     for file in lead_sandbox::state_masked_files(home) {
         if std::fs::metadata(&file).is_ok_and(|m| !m.is_dir()) {
@@ -1184,9 +1185,7 @@ fn mask_set_for_platform(
         && std::fs::metadata(dir).is_ok_and(|m| m.is_dir())
     {
         let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-        if (platform != "linux" || !dir.starts_with("/tmp"))
-            && !state_masked.iter().any(|m| dir.starts_with(m))
-        {
+        if !state_masked.contains(&dir) {
             state_masked.push(dir.clone());
         }
         if std::fs::metadata(&host.config_path).is_ok_and(|m| m.is_file())
@@ -1490,6 +1489,7 @@ mod tests {
         _tmp: tempfile::TempDir,
         root: PathBuf,
         cfg: Config,
+        config_path: PathBuf,
         /// The Lead listener address the injected MCP plan reports.
         listener: Option<std::net::SocketAddr>,
         /// What the injected `PATH` lookup and `current_exe` answer.
@@ -1506,6 +1506,7 @@ mod tests {
             .tempdir_in(env!("CARGO_MANIFEST_DIR"))
             .unwrap();
         let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let config_path = root.join("config/thegn/config.toml");
         let exe = root.join("thegn-fixture");
         std::fs::create_dir_all(root.join("state")).unwrap();
         std::fs::create_dir_all(root.join("home")).unwrap();
@@ -1524,6 +1525,7 @@ mod tests {
             _tmp: tmp,
             root,
             cfg,
+            config_path,
             listener: Some("127.0.0.1:4242".parse().unwrap()),
             program: None,
             program_word: None,
@@ -1616,7 +1618,7 @@ mod tests {
                 cache_home: fx.root.join("cache"),
                 home: Some(fx.root.join("home")),
                 thegn_dir: fx.root.join("thegn-home"),
-                config_path: fx.root.join("config/thegn/config.toml"),
+                config_path: fx.config_path.clone(),
                 agent_program: &agent_program,
                 current_exe: &current_exe,
             },
@@ -2440,6 +2442,38 @@ mod tests {
         );
     }
 
+    /// A config dir beneath a repo beneath a state mask must stay masked
+    /// after the repo's read-only re-bind; otherwise backups and signing keys
+    /// in it leak through the repo grant.
+    #[test]
+    fn a_config_dir_nested_under_a_reexposed_repo_stays_masked_after_the_rebind() {
+        let mut fx = fixture();
+        let thegn_home = fx.root.join("thegn-home");
+        let repo = thegn_home.join("repos/r");
+        let config_dir = repo.join("config");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::write(config_dir.join("config.toml"), "").unwrap();
+        fx.config_path = config_dir.join("config.toml");
+        let spec = run(&fx, true, vec![repo.clone()], vec![]).unwrap();
+        let thegn_home_s = thegn_home.display().to_string();
+        let repo_s = repo.display().to_string();
+        let config_s = config_dir.display().to_string();
+        let pos = |needle: &[&str]| {
+            spec.argv
+                .windows(needle.len())
+                .position(|w| w.iter().map(String::as_str).eq(needle.iter().copied()))
+                .unwrap_or_else(|| panic!("{needle:?} not in {:?}", spec.argv))
+        };
+        let mask = pos(&["--tmpfs", &thegn_home_s]);
+        let ro = pos(&["--ro-bind", &repo_s, &repo_s]);
+        let remask = pos(&["--tmpfs", &config_s]);
+        assert!(mask < ro, "the repo is re-exposed after the outer state mask");
+        assert!(
+            ro < remask,
+            "the nested config dir is masked again after the repo re-bind"
+        );
+    }
+
     #[test]
     fn the_config_dir_is_masked_with_only_config_toml_and_file_secrets_hidden() {
         let mut fx = fixture();
@@ -2590,7 +2624,7 @@ mod tests {
                 cache_home: fx.root.join("cache"),
                 home: Some(fx.root.join("home")),
                 thegn_dir: fx.root.join("thegn-home"),
-                config_path: fx.root.join("config/thegn/config.toml"),
+                config_path: fx.config_path.clone(),
                 agent_program: &none,
                 current_exe: &no_exe,
             },
@@ -2656,6 +2690,21 @@ mod tests {
         // Read-only: a missing mount point is neither created nor listed.
         assert!(!home.join(".codex").exists());
         assert!(!roots.contains(&home.join(".codex")));
+    }
+
+    #[test]
+    fn mask_set_keeps_a_nested_state_mask_under_an_outer_state_mask() {
+        if !crate::platform::test_symlink_supported() {
+            return;
+        }
+        let fx = fixture();
+        let outer = fx.root.join("thegn-home");
+        let nested = outer.join("claude");
+        std::fs::create_dir_all(&nested).unwrap();
+        crate::platform::test_symlink(&nested, &fx.root.join("home/.claude")).unwrap();
+        let masks = fixture_masks(&fx, vec![]);
+        assert!(masks.state_dirs.contains(&outer), "{masks:?}");
+        assert!(masks.state_dirs.contains(&nested), "{masks:?}");
     }
 
     #[test]
