@@ -508,8 +508,9 @@ mod tests {
 
     /// Neighbor warms move their panel into the cache (no paint), while the
     /// active cold-switch fast-fill both seeds the cache and paints the live
-    /// frame. Pins the move-instead-of-clone split in `drain_prefetch_results`
-    /// so the paint-free path cannot regress into dropping or painting data.
+    /// frame. Pins the move-instead-of-clone split in `drain_prefetch_results`:
+    /// the cached allocations keep the source addresses, which only holds when
+    /// the paint-free path moves instead of cloning.
     #[test]
     fn drain_seeds_neighbors_without_painting_and_paints_the_pending_active_fill() {
         use crate::session::{GroupKind, Session, WorktreeGroup};
@@ -534,8 +535,35 @@ mod tests {
         let lsp = crate::lsp::LspDiagnostics::default();
         let mut loop_perf = crate::perf::LoopPerf::default();
 
-        tx.send(prefetched("/tmp/app-feat", generation, "feat"))
-            .unwrap();
+        let neighbor_result = PrefetchResult {
+            path: "/tmp/app-feat".into(),
+            generation,
+            panel: crate::panel::PanelData {
+                branch: "feat".into(),
+                ..Default::default()
+            },
+            loc: Some(thegn_core::loc::LocReport::from_langs(vec![
+                thegn_core::loc::LocLang {
+                    name: "Rust".into(),
+                    files: 1,
+                    lines: 10,
+                    code: 7,
+                    comments: 2,
+                    blanks: 1,
+                },
+            ])),
+            disk: Some(64),
+            successful: true,
+            error: None,
+        };
+        let branch_ptr = neighbor_result.panel.branch.as_ptr();
+        let loc_langs_ptr = neighbor_result
+            .loc
+            .as_ref()
+            .expect("neighbor result carries a LOC report")
+            .langs
+            .as_ptr();
+        tx.send(neighbor_result).unwrap();
         assert!(!drain_prefetch_results(
             &mut rx,
             &mut cache,
@@ -547,7 +575,22 @@ mod tests {
         ));
         let warmed = &cache[neighbor];
         assert_eq!(warmed.panel.branch, "feat");
+        assert_eq!(
+            warmed.panel.branch.as_ptr(),
+            branch_ptr,
+            "neighbor warm moves the branch allocation into the cache instead of cloning it"
+        );
         assert_eq!(warmed.loc.as_ref().map(|r| r.total_code), Some(7));
+        assert_eq!(
+            warmed
+                .loc
+                .as_ref()
+                .expect("cached slice carries the LOC report")
+                .langs
+                .as_ptr(),
+            loc_langs_ptr,
+            "neighbor warm moves the LOC rows into the cache instead of cloning them"
+        );
         assert_eq!(warmed.disk, Some(64));
         assert!(warmed.is_fresh());
         assert!(model.panel_pending, "a neighbor warm never paints");
