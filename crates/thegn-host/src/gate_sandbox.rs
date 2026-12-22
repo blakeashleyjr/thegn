@@ -358,15 +358,21 @@ fn sealed_env_allowed(key: &str, keep: &[&str]) -> bool {
 }
 
 /// A sealed gate command's env: cleared, then only allowlisted inherited
-/// or explicitly set variables (`keep`: the spec's own env keys).
+/// or explicitly set variables (`keep`: the spec's own env keys). A variable
+/// the caller already removed from `command` stays removed.
 pub(crate) fn scrub_sealed_env(command: &mut std::process::Command, keep: &[(String, String)]) {
     let keep: Vec<&str> = keep.iter().map(|(key, _)| key.as_str()).collect();
-    let explicit: Vec<(std::ffi::OsString, std::ffi::OsString)> = command
-        .get_envs()
-        .filter_map(|(key, value)| value.map(|value| (key.to_os_string(), value.to_os_string())))
-        .collect();
+    let mut explicit: Vec<(std::ffi::OsString, std::ffi::OsString)> = Vec::new();
+    let mut removed: Vec<std::ffi::OsString> = Vec::new();
+    for (key, value) in command.get_envs() {
+        match value {
+            Some(value) => explicit.push((key.to_os_string(), value.to_os_string())),
+            None => removed.push(key.to_os_string()),
+        }
+    }
     command.env_clear();
-    for (key, value) in std::env::vars_os().chain(explicit) {
+    let inherited = std::env::vars_os().filter(|(key, _)| !removed.contains(key));
+    for (key, value) in inherited.chain(explicit) {
         if key.to_str().is_some_and(|k| sealed_env_allowed(k, &keep)) {
             command.env(&key, &value);
         }
@@ -997,6 +1003,24 @@ mod tests {
         assert_eq!(value("THEGN_GATE").as_deref(), Some("1"));
         assert_eq!(value("CARGO_TARGET_DIR").as_deref(), Some("/t"));
         assert_eq!(value("PATH").as_deref(), Some("/bin"));
+    }
+
+    #[test]
+    fn the_sealed_env_scrub_keeps_a_removed_variable_removed() {
+        // PATH is allowlisted and set in any test process: a caller that
+        // removed it must not have the scrub copy it back from the parent.
+        assert!(std::env::var_os("PATH").is_some(), "fixture needs PATH");
+        let mut command = std::process::Command::new("true");
+        command.env_remove("PATH").env("THEGN_GATE", "1");
+        scrub_sealed_env(&mut command, &[]);
+        let path = command
+            .get_envs()
+            .find(|(key, _)| *key == std::ffi::OsStr::new("PATH"))
+            .and_then(|(_, value)| value);
+        assert_eq!(path, None, "a removed variable stays removed");
+        assert!(command.get_envs().any(|(key, value)| {
+            key == std::ffi::OsStr::new("THEGN_GATE") && value == Some(std::ffi::OsStr::new("1"))
+        }));
     }
 
     #[test]
