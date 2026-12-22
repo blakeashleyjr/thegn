@@ -493,8 +493,9 @@ pub(crate) fn on_drag_move(
             // band goes stale the moment the gesture starts.
             let hits = hit_rows(model, rect);
             match hits.iter().find(|h| h.pin_key == src.pin_key()) {
-                Some(h) if my >= h.y && my < h.y + h.height => {
-                    // Still inside the pressed row: sub-row jitter is a click.
+                Some(h) if rect.contains(mx, my) && my >= h.y && my < h.y + h.height => {
+                    // Still inside the pressed row and the sidebar rect:
+                    // sub-row jitter is a click.
                     ui.drag = DragPhase::Pressed { src };
                     true
                 }
@@ -598,7 +599,19 @@ pub(crate) enum ReleaseOut {
 }
 
 /// Button release: end the gesture and say what (if anything) to drop.
-pub(crate) fn on_release(ui: &mut MouseUi, model: &mut FrameModel) -> ReleaseOut {
+///
+/// `rect` is the sidebar's current rectangle (`None` when the sidebar is
+/// absent) and `(mx, my)` is the release cell. A drag is re-resolved against
+/// them rather than trusting the last motion sample's cached spot: SGR
+/// releases carry their own coordinates, so a release outside the sidebar must
+/// cancel even after a motion sample inside it.
+pub(crate) fn on_release(
+    ui: &mut MouseUi,
+    model: &mut FrameModel,
+    rect: Option<crate::compositor::Rect>,
+    mx: usize,
+    my: usize,
+) -> ReleaseOut {
     let phase = std::mem::take(&mut ui.drag);
     ui.lock = None;
     model.sidebar_drag = None;
@@ -606,7 +619,13 @@ pub(crate) fn on_release(ui: &mut MouseUi, model: &mut FrameModel) -> ReleaseOut
     match phase {
         DragPhase::Idle => ReleaseOut::NotOurs,
         DragPhase::Pressed { .. } => ReleaseOut::Click,
-        DragPhase::Dragging { src, spot } => ReleaseOut::Drop { src, spot },
+        DragPhase::Dragging { src, .. } => {
+            let spot = match rect {
+                Some(r) => spot_at_cell(model, r, &src, mx, my),
+                None => Spot::Invalid,
+            };
+            ReleaseOut::Drop { src, spot }
+        }
     }
 }
 
@@ -1541,7 +1560,45 @@ mod tests {
                 }
             ));
         }
-        match on_release(&mut ui, &mut model) {
+        match on_release(&mut ui, &mut model, Some(rect), rect.x + rect.cols, y) {
+            ReleaseOut::Drop { spot, .. } => assert_eq!(spot, Spot::Invalid),
+            other => panic!("expected a drop, got {other:?}"),
+        }
+    }
+
+    /// A release carries its own cell coordinates. After a valid motion sample
+    /// over `app/zeta`, releasing over the center pane (or a hidden sidebar)
+    /// must cancel instead of reusing the cached `Spot::Reorder`.
+    #[test]
+    fn release_outside_the_sidebar_cancels_after_a_valid_motion_sample() {
+        let (mut model, base) = fixture();
+        let rect = crate::compositor::Rect { x: 4, ..base };
+        let mut sb = SidebarState::default();
+        let mut ui = MouseUi {
+            drag: DragPhase::Pressed { src: src_feat() },
+            ..Default::default()
+        };
+        let y = y_of(&model, rect, "app/zeta");
+        assert!(on_drag_move(&mut ui, &mut sb, &mut model, rect, rect.x + 1, y));
+        assert!(
+            matches!(
+                &ui.drag,
+                DragPhase::Dragging {
+                    spot: Spot::Reorder { .. },
+                    ..
+                }
+            ),
+            "the last motion sample is a valid drop target inside the rect"
+        );
+        match on_release(&mut ui, &mut model, Some(rect), rect.x + rect.cols, y) {
+            ReleaseOut::Drop { spot, .. } => assert_eq!(spot, Spot::Invalid),
+            other => panic!("expected a drop, got {other:?}"),
+        }
+
+        ui.drag = DragPhase::Pressed { src: src_feat() };
+        assert!(on_drag_move(&mut ui, &mut sb, &mut model, rect, rect.x + 1, y));
+        assert!(matches!(ui.drag, DragPhase::Dragging { .. }));
+        match on_release(&mut ui, &mut model, None, rect.x + 1, y) {
             ReleaseOut::Drop { spot, .. } => assert_eq!(spot, Spot::Invalid),
             other => panic!("expected a drop, got {other:?}"),
         }
@@ -1581,31 +1638,38 @@ mod tests {
 
     #[test]
     fn release_after_plain_press_is_a_click_and_clears_state() {
-        let (mut model, _rect) = fixture();
+        let (mut model, rect) = fixture();
         let mut ui = MouseUi {
             drag: DragPhase::Pressed { src: src_feat() },
             ..Default::default()
         };
-        assert_eq!(on_release(&mut ui, &mut model), ReleaseOut::Click);
+        assert_eq!(
+            on_release(&mut ui, &mut model, Some(rect), rect.x, rect.y),
+            ReleaseOut::Click
+        );
         assert_eq!(ui.drag, DragPhase::Idle);
         assert!(model.sidebar_drag.is_none());
         assert!(model.sidebar_drag_lock.is_none());
         // Idle release is not a sidebar gesture.
-        assert_eq!(on_release(&mut ui, &mut model), ReleaseOut::NotOurs);
-        // A drag hands back the drop for the caller to execute.
-        let spot = Spot::Unfile {
-            workspace_pin_key: "app".into(),
-            viz_index: 1,
-        };
+        assert_eq!(
+            on_release(&mut ui, &mut model, Some(rect), rect.x, rect.y),
+            ReleaseOut::NotOurs
+        );
+        // A drag hands back the drop for the caller to execute, resolved from
+        // the release cell rather than the cached motion sample.
         ui.drag = DragPhase::Dragging {
             src: src_feat(),
-            spot: spot.clone(),
+            spot: Spot::Invalid,
         };
+        let y = y_of(&model, rect, "app");
         assert_eq!(
-            on_release(&mut ui, &mut model),
+            on_release(&mut ui, &mut model, Some(rect), rect.x, y),
             ReleaseOut::Drop {
                 src: src_feat(),
-                spot
+                spot: Spot::Unfile {
+                    workspace_pin_key: "app".into(),
+                    viz_index: 0,
+                },
             }
         );
     }
@@ -1639,7 +1703,10 @@ mod tests {
         assert!(!cancel_drag(&mut ui, &mut model));
         assert!(!on_drag_move(&mut ui, &mut sb, &mut model, rect, rect.x, y));
         // …and a late release is inert.
-        assert_eq!(on_release(&mut ui, &mut model), ReleaseOut::NotOurs);
+        assert_eq!(
+            on_release(&mut ui, &mut model, Some(rect), rect.x, y),
+            ReleaseOut::NotOurs
+        );
     }
 
     #[test]
@@ -2418,7 +2485,7 @@ mod tests {
         );
 
         // The freeze lifts with the gesture.
-        on_release(&mut ui, &mut model);
+        on_release(&mut ui, &mut model, Some(rect), rect.x, ty);
         assert!(ui.layout_lock().is_none());
     }
 
@@ -2819,7 +2886,7 @@ mod tests {
         assert!(on_drag_move(&mut ui, &mut sb, &mut m, rect, mx, away));
         assert!(matches!(ui.drag, DragPhase::Dragging { .. }));
         assert!(matches!(
-            on_release(&mut ui, &mut m),
+            on_release(&mut ui, &mut m, Some(rect), mx, away),
             ReleaseOut::Drop { .. }
         ));
 
@@ -2839,6 +2906,70 @@ mod tests {
         assert!(
             !sb.view.collapsed.contains("app/folder:1"),
             "the press after a drag is a single click and must not fold"
+        );
+    }
+
+    /// Moving sideways out of the sidebar on the source row's own screen line
+    /// is still a drag: the press must not stay armed as a click, or the next
+    /// press on the same header would fold it as a double-click.
+    #[test]
+    fn sideways_motion_outside_the_sidebar_is_a_drag_not_a_click() {
+        let (model, base) = fixture();
+        let rect = crate::compositor::Rect { x: 4, ..base };
+        let _state = crate::testenv::IsolatedState::new();
+        let session = crate::session::Session::default();
+        let mut ui = MouseUi::default();
+        let mut sb = SidebarState::default();
+        let y = y_of(&model, rect, "app/folder:1");
+        // Off the caret cell, so only the double-click rule can fold.
+        let mx = rect.x + rect.cols - 1;
+        let t0 = Instant::now();
+        let mut m = model.clone();
+        on_left_press(&mut ui, &mut sb, &mut m, &session, rect, mx, y, false, t0);
+        assert!(
+            matches!(ui.drag, DragPhase::Pressed { .. }),
+            "a folder header arms a drag"
+        );
+        // Sub-row jitter inside the sidebar stays a potential click.
+        assert!(on_drag_move(&mut ui, &mut sb, &mut m, rect, mx, y));
+        assert!(matches!(ui.drag, DragPhase::Pressed { .. }));
+
+        // Same screen row, but now in the center pane beyond the sidebar.
+        let outside_x = rect.x + rect.cols;
+        assert!(on_drag_move(&mut ui, &mut sb, &mut m, rect, outside_x, y));
+        assert!(
+            matches!(
+                &ui.drag,
+                DragPhase::Dragging {
+                    spot: Spot::Invalid,
+                    ..
+                }
+            ),
+            "sideways motion beyond the sidebar is a drag outside the drop target"
+        );
+        assert!(matches!(
+            on_release(&mut ui, &mut m, Some(rect), outside_x, y),
+            ReleaseOut::Drop {
+                spot: Spot::Invalid,
+                ..
+            }
+        ));
+
+        let mut m = model.clone();
+        on_left_press(
+            &mut ui,
+            &mut sb,
+            &mut m,
+            &session,
+            rect,
+            mx,
+            y,
+            false,
+            t0 + std::time::Duration::from_millis(100),
+        );
+        assert!(
+            !sb.view.collapsed.contains("app/folder:1"),
+            "the press after a sideways drag is a single click and must not fold"
         );
     }
 

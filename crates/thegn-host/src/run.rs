@@ -22482,6 +22482,9 @@ async fn event_loop<T: Terminal>(
                     match crate::handlers::sidebar_mouse::on_release(
                         &mut sidebar_mouse_ui,
                         &mut model,
+                        chrome.sidebar,
+                        mx,
+                        my,
                     ) {
                         crate::handlers::sidebar_mouse::ReleaseOut::NotOurs => {}
                         crate::handlers::sidebar_mouse::ReleaseOut::Click => {
