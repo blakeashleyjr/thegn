@@ -855,7 +855,9 @@ source; disk maps Warming and Denied readings to its state marks.
 The power monitor SHALL reset ETA smoothing when effective battery power
 changes between charging and discharging. It SHALL omit the ETA when the current
 frame has no battery power reading. A no-history charge footer SHALL only use a
-body row that is not occupied by battery draw or adapter details.
+body row that is not occupied by battery draw or adapter details. Battery
+history graphs SHALL shrink, or be omitted, rather than paint over battery,
+draw or adapter rows.
 
 #### Scenario: Battery power reverses direction
 
@@ -875,6 +877,14 @@ body row that is not occupied by battery draw or adapter details.
   row
 - **THEN** the footer is omitted and the battery or adapter detail remains
   visible
+
+#### Scenario: Battery panel lists many supplies
+
+- **WHEN** battery, draw and adapter rows fill the top of a battery panel tall
+  enough for history graphs
+- **THEN** the graphs use only the rows below that text, or are omitted when
+  too few rows remain
+- **AND** every battery and adapter row remains visible
 
 ### Requirement: The deep monitor sampler exists only while the monitor is open
 
