@@ -4181,7 +4181,7 @@ mod tests {
         unsafe {
             command.pre_exec(move || {
                 // SAFETY: setpgid only changes the forked child's own group.
-                if unsafe { libc::setpgid(0, anchor_group) } == 0 {
+                if libc::setpgid(0, anchor_group) == 0 {
                     Ok(())
                 } else {
                     Err(io::Error::last_os_error())

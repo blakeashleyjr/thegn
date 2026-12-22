@@ -1109,6 +1109,7 @@ struct RawEventSpan {
 /// When `collect_master_spans` is set, also remember each recurring master's
 /// occurrence length by UID (bounded) so window admission can recognise a
 /// detached override whose original occurrence reaches into the window.
+#[allow(clippy::type_complexity)]
 fn prescan_timezones(
     input: &str,
     check: &mut impl FnMut() -> Result<(), AdmissionError>,
