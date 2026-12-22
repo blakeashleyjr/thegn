@@ -103,8 +103,8 @@ pub(crate) fn spawn_scan_with_generation(
     let now = thegn_core::util::now();
     let fp = loc_fingerprint(&cfg);
     let gate_revision = super::LOC_GATE.revision();
-    // A pump coalesced with a watch event is a Watch round; the gate stays
-    // open, so the next pump still sweeps. Kick versus Pump is told apart by
+    // A pump coalesced with an eligible (not debounced) watch event is a Watch
+    // round; the gate stays open, so the next pump still sweeps. Kick versus Pump is told apart by
     // the gate's kick latch, never by a new `RefreshKind` variant.
     let active = super::active_key(active.as_deref());
     // The watch pre-gate: a path counted inside its debounce window stays
