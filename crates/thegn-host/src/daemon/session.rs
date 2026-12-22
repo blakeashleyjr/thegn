@@ -4162,8 +4162,10 @@ mod tests {
             Some(EventFrame::PaneSnapshot { seq: 3, .. })
         ));
 
-        // The resync went out in the same actor turn, so anything owed to the
-        // healthy subscriber is already queued.
+        // The actor sends the slow subscriber its snapshot first; probe as a
+        // mailbox barrier so the recovery turn finishes before we check the
+        // healthy receiver for an unwanted second snapshot.
+        probe(&h).await;
         assert!(
             matches!(
                 healthy.frames.try_recv(),
@@ -5052,12 +5054,19 @@ mod tests {
         assert!(cleared, "stdin answers the raised hand");
     }
 
-    /// A PTY writer that blocks every write until the test releases it.
-    struct GatedWriter(std::sync::mpsc::Receiver<()>);
+    /// A PTY writer that blocks every write until the test releases it, and
+    /// signals once it has entered its first `write`.
+    struct GatedWriter {
+        gate: std::sync::mpsc::Receiver<()>,
+        entered: Option<oneshot::Sender<()>>,
+    }
 
     impl std::io::Write for GatedWriter {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0
+            if let Some(entered) = self.entered.take() {
+                let _ = entered.send(());
+            }
+            self.gate
                 .recv()
                 .map_err(|_| std::io::Error::other("writer gate closed"))?;
             Ok(bytes.len())
@@ -5081,12 +5090,25 @@ mod tests {
             harness: h,
         } = build_actor_cfg("sleep 30", None, "claude", Config::default());
         let (gate_tx, gate_rx) = std::sync::mpsc::channel();
-        actor.pty.writer = Box::new(GatedWriter(gate_rx));
+        let (entered_tx, entered_rx) = oneshot::channel();
+        actor.pty.writer = Box::new(GatedWriter {
+            gate: gate_rx,
+            entered: Some(entered_tx),
+        });
         tokio::spawn(actor.run(pane_rx, msg_rx));
 
-        // One chunk parks the writer thread inside `write`; the rest fill the
-        // bounded queue behind it. None of this raises or lowers anything.
-        for _ in 0..=crate::pane_writer::STDIN_CHANNEL_CAP {
+        // One chunk parks the writer thread inside `write`. Wait until it has
+        // actually entered that write so the queue starts empty before the
+        // fillers are enqueued; then fill every slot behind it.
+        h.msg_tx
+            .send(SessionMsg::Stdin(b"x".to_vec()))
+            .await
+            .expect("actor alive");
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered_rx)
+            .await
+            .expect("writer enters its first write")
+            .expect("writer entry signal");
+        for _ in 0..crate::pane_writer::STDIN_CHANNEL_CAP {
             h.msg_tx
                 .send(SessionMsg::Stdin(b"x".to_vec()))
                 .await
