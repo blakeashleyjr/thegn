@@ -343,6 +343,13 @@ impl MenuOverlay {
     /// Content width: the widest `❯ [k] label … note` row (or the body),
     /// before open_layer's clamp-to-screen.
     fn content_cols(&self) -> usize {
+        self.content_cols_for(usize::MAX)
+    }
+
+    /// [`Self::content_cols`] with each label measured only up to `max_label`
+    /// cells: `open_layer` clamps to the screen anyway, so a row wider than
+    /// the screen need not be scanned to its end every frame.
+    fn content_cols_for(&self, max_label: usize) -> usize {
         // Terminal cells, not chars: a wide (CJK/emoji) label or branch name
         // occupies two cells per char, and sizing by char count clipped it.
         let cells = thegn_core::ui_text::text_cells;
@@ -354,7 +361,7 @@ impl MenuOverlay {
             .saturating_add(3);
         let row = |it: &MenuItem| {
             2 + it.key.map_or(0, |key| cells(&format!(" {key} ")) + 1)
-                + cells(&it.label)
+                + cells_capped(&it.label, max_label)
                 + it.note.as_ref().map_or(0, |n| 2 + cells(n))
         };
         self.items
@@ -376,7 +383,7 @@ impl MenuOverlay {
         let spec = LayerSpec {
             title: crate::chrome_text::chrome_safe_text(&self.title).into_owned(),
             badge: Some(" menu ".into()),
-            cols: self.content_cols(),
+            cols: self.content_cols_for(screen.cols),
             rows: body_rows + self.items.len(),
             anchor: Anchor::Center,
             ..LayerSpec::default()
@@ -451,7 +458,7 @@ impl MenuOverlay {
             } else {
                 Tok::Slot(S::Dim)
             };
-            let mut label = seg(label_fg, it.label.clone());
+            let mut label = seg(label_fg, fit_prefix(&it.label, inner.cols).to_string());
             if selected {
                 label = label.bold();
             }
@@ -1744,13 +1751,13 @@ pub fn branch_actions_menu_held(name: &str, is_head: bool, held_by_sibling: bool
 pub fn output_menu(title: impl Into<String>, text: &str) -> MenuOverlay {
     const CAP: usize = 30;
     // Captured output can reach 1 MiB: count the hidden tail instead of
-    // collecting every line, and keep only a screen-wide prefix of each row
-    // so the per-frame sizing and painting stay bounded.
+    // collecting every line. Rows keep their full text; sizing and painting
+    // only look at a screen-wide prefix (`cells_capped` / `fit_prefix`).
     let mut lines = text.lines();
     let mut items: Vec<MenuItem> = lines
         .by_ref()
         .take(CAP)
-        .map(|l| item(None, clip_output_line(l), MenuChoice::Dismiss))
+        .map(|l| item(None, l, MenuChoice::Dismiss))
         .collect();
     let more = lines.count();
     if more > 0 {
@@ -1766,15 +1773,35 @@ pub fn output_menu(title: impl Into<String>, text: &str) -> MenuOverlay {
     MenuOverlay::new(MenuKindTag::CustomCommands, title, items)
 }
 
-/// Chars of one output line kept as a row label. Wider than any terminal (a
-/// char is at least one cell), so the clip is never visible on screen.
-const OUTPUT_LINE_CHARS: usize = 512;
-
-fn clip_output_line(line: &str) -> String {
-    match line.char_indices().nth(OUTPUT_LINE_CHARS) {
-        Some((at, _)) => format!("{}…", &line[..at]),
-        None => line.to_string(),
+/// Display cells of `text`, but stop scanning once `cap` cells are reached:
+/// the result is exact below `cap` and at least `cap` otherwise. Keeps the
+/// per-frame sizing of a megabyte-long row proportional to the screen width.
+fn cells_capped(text: &str, cap: usize) -> usize {
+    use unicode_width::UnicodeWidthChar;
+    let mut cells = 0usize;
+    for (at, c) in text.char_indices() {
+        cells += c.width().unwrap_or(0);
+        if cells >= cap {
+            return thegn_core::ui_text::text_cells(&text[..at + c.len_utf8()]).max(cap);
+        }
     }
+    thegn_core::ui_text::text_cells(text)
+}
+
+/// The longest prefix of `text` that fits in `cols` cells (zero-width marks
+/// stay with their base character; a wide char that would straddle the edge is
+/// left out), so painting never clones or re-clips the whole row.
+fn fit_prefix(text: &str, cols: usize) -> &str {
+    use unicode_width::UnicodeWidthChar;
+    let mut cells = 0usize;
+    for (at, c) in text.char_indices() {
+        let w = c.width().unwrap_or(0);
+        if cells + w > cols {
+            return &text[..at];
+        }
+        cells += w;
+    }
+    text
 }
 
 /// Commit-input toggles (item 328) carried by the commit message overlay:
@@ -2975,24 +3002,60 @@ mod tests {
     }
 
     #[test]
-    fn output_menu_clips_huge_lines_so_render_work_stays_bounded() {
+    fn output_menu_huge_lines_keep_text_but_bound_per_frame_work() {
         // A captured popup can hold up to 1 MiB on one line (minified JSON):
-        // the row label is re-measured and repainted every frame, so it must
-        // keep only a screen-wide prefix rather than the whole line.
+        // the row keeps its full text, while sizing and painting only look at
+        // a screen-wide prefix.
         let huge = "é".repeat(1 << 19);
         let m = output_menu("output", &format!("{huge}\nshort"));
         assert_eq!(m.items().len(), 2);
-        let label = &m.items()[0].label;
-        assert_eq!(label.chars().count(), OUTPUT_LINE_CHARS + 1);
-        assert!(label.ends_with('…'));
-        assert!(label.starts_with("éé"));
+        assert_eq!(m.items()[0].label, huge);
         assert_eq!(m.items()[1].label, "short");
-        assert!(m.content_cols() <= OUTPUT_LINE_CHARS + 8);
+        assert!(m.content_cols_for(80) <= 80 + 8);
+        assert_eq!(cells_capped(&huge, 80), 80);
+        assert_eq!(fit_prefix(&huge, 80).chars().count(), 80);
+        assert_eq!(cells_capped("abc", 80), 3);
+        assert_eq!(fit_prefix("abc", 80), "abc");
+        // A wide char straddling the edge is left out, not split.
+        assert_eq!(fit_prefix("a界", 2), "a");
+    }
 
-        // A line exactly at the cap is kept whole, without an ellipsis.
-        let exact = "x".repeat(OUTPUT_LINE_CHARS);
-        let m = output_menu("output", &exact);
-        assert_eq!(m.items()[0].label, exact);
+    #[test]
+    fn output_menu_renders_suffix_after_zero_width_marks() {
+        let line = format!("{}FAILED", "e\u{301}".repeat(256));
+        let m = output_menu("output", &line);
+        let mut surface = Surface::new(300, 10);
+        m.render(
+            &mut surface,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 300,
+                rows: 10,
+            },
+        );
+        assert!(surface.screen_chars_to_string().contains("FAILED"));
+    }
+
+    #[test]
+    fn output_menu_wide_screen_shows_long_row_and_grows_on_resize() {
+        let line = format!("{}ENDMARK", "x".repeat(600));
+        let m = output_menu("output", &line);
+        let draw = |cols: usize| {
+            let mut surface = Surface::new(cols, 10);
+            m.render(
+                &mut surface,
+                Rect {
+                    x: 0,
+                    y: 0,
+                    cols,
+                    rows: 10,
+                },
+            );
+            surface.screen_chars_to_string()
+        };
+        assert!(!draw(100).contains("ENDMARK"));
+        assert!(draw(700).contains("ENDMARK"));
     }
 
     #[test]
