@@ -199,7 +199,7 @@ mod tests {
             max_delay_ms: 3_000,
         };
         assert_eq!(capped.backoff(10).unwrap().as_millis(), 3000, "cap holds");
-        assert_eq!(capped.backoff(25).unwrap().as_millis(), 3000, "shift clamp");
+        assert_eq!(capped.backoff(25).unwrap().as_millis(), 3000, "cap holds");
     }
 
     #[test]

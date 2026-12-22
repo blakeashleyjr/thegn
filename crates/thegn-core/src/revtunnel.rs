@@ -60,7 +60,7 @@ pub enum SyncOutcome {
     Synced { skipped: usize, preview: Vec<u8> },
     /// The marker has not arrived yet — feed more bytes and call again.
     NeedMore,
-    /// Scanned past `max_skip` bytes without the marker — treat as fatal.
+    /// No marker was found within the accepted `max_skip` bound — treat as fatal.
     Overflow,
 }
 
@@ -531,6 +531,15 @@ mod tests {
             d.sync_to(SYNC_MAGIC, 32),
             SyncOutcome::Synced { skipped: 32, .. }
         ));
+    }
+
+    #[test]
+    fn sync_to_saturates_the_bound_without_overflowing() {
+        // `max_skip + marker.len()` overflowed for `usize::MAX`; the saturated
+        // bound must keep a marker-free partial buffer waiting for more bytes.
+        let mut d = FrameDecoder::new();
+        d.push(&[b'x'; 64]);
+        assert_eq!(d.sync_to(SYNC_MAGIC, usize::MAX), SyncOutcome::NeedMore);
     }
 
     #[test]

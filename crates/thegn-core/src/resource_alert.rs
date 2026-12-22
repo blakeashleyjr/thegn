@@ -350,9 +350,10 @@ impl AlertState {
         let mut out = Vec::new();
         let sustain_ms = u64::from(cfg.sustain_secs) * 1000;
         let repeat_ms = u64::from(cfg.repeat_secs) * 1000;
-        // TOML accepts `nan`/`inf`; `f32::clamp` passes NaN through, which
-        // would make every clear comparison below false and latch a standing
-        // alert forever. Fall back to the default margin for non-finite input.
+        // A direct caller can supply a non-finite margin. `f32::clamp`
+        // preserves NaN, which would make every clear comparison below false
+        // and latch a standing alert forever (infinities clamp to 0.9/0.0);
+        // fall back to the default margin for non-finite input.
         let margin = if cfg.clear_margin.is_finite() {
             cfg.clear_margin.clamp(0.0, 0.9)
         } else {
