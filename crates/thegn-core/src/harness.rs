@@ -420,8 +420,12 @@ pub fn harness(id: &str) -> Option<&'static dyn Harness> {
 /// bounded, and only the characters real harness ids use (uuids, iso stamps).
 /// Resume ids cross MCP/HTTP/CLI as untrusted input, so an id that fails this is
 /// refused rather than interpolated (the resume command shell-quotes on top).
+/// A leading `-` is refused too: shell quoting does not stop the vendor CLI
+/// parsing `codex resume '--dangerously-bypass-approvals-and-sandbox'` as a
+/// flag, and no real harness id starts with one.
 pub fn session_id_ok(id: &str) -> bool {
     !id.is_empty()
+        && !id.starts_with('-')
         && id.len() <= 256
         && id
             .bytes()
@@ -430,8 +434,9 @@ pub fn session_id_ok(id: &str) -> bool {
 
 /// Whether an id is safe to pass as a native fork operand.
 ///
-/// In addition to [`session_id_ok`], reject leading `-` because vendor option
-/// parsing may treat it as another flag after the fork/resume option.
+/// Explicitly rejects a leading `-` (vendor option parsing may treat it as
+/// another flag after the fork/resume option); [`session_id_ok`] now refuses
+/// it as well, so this stays as the fork call sites' named check.
 pub fn fork_session_id_ok(id: &str) -> bool {
     session_id_ok(id) && !id.starts_with('-')
 }
@@ -1413,6 +1418,26 @@ mod tests {
         assert!(!session_id_ok("with/slash"));
         assert!(!session_id_ok("semi;colon"));
         assert!(!session_id_ok(&"x".repeat(257)));
+    }
+
+    #[test]
+    fn option_shaped_session_ids_are_refused_for_every_resume_form() {
+        // Regression: `session_id_ok` admitted a leading `-`, so an untrusted
+        // resume id (MCP/HTTP/CLI) such as this one became
+        // `codex resume '--dangerously-bypass-approvals-and-sandbox'` — shell
+        // quoting keeps it one word, but the vendor CLI still parses a flag.
+        for id in [
+            "--dangerously-bypass-approvals-and-sandbox",
+            "--dangerously-skip-permissions",
+            "-c",
+            "-",
+        ] {
+            assert!(!session_id_ok(id), "{id}");
+            assert!(!fork_session_id_ok(id), "{id}");
+        }
+        // Real ids keep passing: UUIDs and ISO-stamp ids with interior dashes.
+        assert!(session_id_ok("0c1f2e3d-4a5b-4c6d-8e7f-0123456789ab"));
+        assert!(session_id_ok("2026-08-25T10_00_00-abc"));
     }
 
     // --- home / login facts ------------------------------------------------
