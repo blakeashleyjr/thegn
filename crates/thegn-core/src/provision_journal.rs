@@ -517,10 +517,8 @@ pub fn read_initial_result(sandbox: &str) -> io::Result<Option<InitialAttempt>> 
     if !valid_id(sandbox) {
         return Ok(None);
     }
-    let private = match open_initial_dir() {
-        Ok(private) => private,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
+    let Some(private) = open_existing(&default_initial_dir())? else {
+        return Ok(None);
     };
     read_initial_private(&private, sandbox)
 }
@@ -752,6 +750,18 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn reading_default_initial_result_does_not_create_state_directories() {
+        let root = tempfile::tempdir().expect("temporary state home");
+        let root_path = root.path().to_str().expect("utf-8 temporary path");
+        let _env = crate::testenv::EnvGuard::set(&[
+            ("XDG_STATE_HOME", root_path),
+            ("LOCALAPPDATA", root_path),
+        ]);
+        assert_eq!(read_initial_result("sandbox-1").unwrap(), None);
+        assert!(!root.path().join("thegn").exists());
     }
 
     #[test]

@@ -476,7 +476,9 @@ pub fn versioned_receipt(
         && cache_total.is_none_or(|cache| usage.input.is_some_and(|input| cache > input));
     let mut list_n = 0u128;
     let mut list_d = 1u128;
-    let mut missing = false;
+    // A tariff with no rates cannot price anything: keep the estimate unknown
+    // instead of reporting every category as free.
+    let mut missing = tariff.rates.is_empty();
     let mut overflow =
         invalid_overlap || local_discount.1 == 0 || local_discount.0 > local_discount.1;
     for (category, count) in counters {
@@ -796,6 +798,15 @@ mod versioned_tests {
             old.rates.iter().map(|(category, rate)| (*category, *rate)),
         );
         assert_ne!(old.revision(), same_rates_new_window.revision());
+    }
+
+    #[test]
+    fn empty_tariff_does_not_price_unknown_usage_as_free() {
+        let empty = TariffRevision::new(0, "no-rates", []);
+        let receipt = versioned_receipt(&empty, ProviderUsage::default(), None, (1, 1), false);
+        assert_eq!(receipt.estimate_micro_usd, None);
+        assert_eq!(receipt.local_billed_micro_usd, None);
+        assert_eq!(receipt.cost_source, ReceiptCostSource::Unknown);
     }
 
     #[test]

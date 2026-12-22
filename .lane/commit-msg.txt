@@ -1,1 +1,9 @@
-Use the current RootedDir::read_regular API for both anchored builder image digests, preserving the held-parent security behavior covered by the swap regression test.
+fix(core): harden proxy classification and journal/credential edges
+
+Fix a structured-error availability-keyword false positive in response
+classification, avoid pricing an empty tariff as free usage, stop
+reading the default initial-attempt record from creating or chmodding
+state directories, split key lists on all Unicode whitespace, and
+document Vercel's lowercase provider-id validation.
+
+Refs: HUNT2-bug-core-81

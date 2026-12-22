@@ -113,9 +113,16 @@ pub fn classify_response(status_code: u16, body: &[u8]) -> (FailKind, String) {
             "forbidden",
         ];
         let availability = if bare_string_error {
-            clear_bare_string_signals.iter().any(|kw| m.contains(kw))
+            clear_bare_string_signals
+                .iter()
+                .copied()
+                .any(|keyword| contains_availability_keyword(m, keyword))
         } else {
-            AVAILABILITY_KEYWORDS.iter().any(|kw| m.contains(kw))
+            AVAILABILITY_KEYWORDS
+                .iter()
+                .copied()
+                .chain(clear_bare_string_signals.iter().copied())
+                .any(|keyword| contains_availability_keyword(m, keyword))
         };
         if availability {
             return (
@@ -162,6 +169,29 @@ pub fn is_auth_exhaustion_reason(reason: &str) -> bool {
         || r.contains("unauthorized")
         || r.contains("forbidden")
         || r.contains("invalid api key")
+}
+
+/// Whether `keyword` appears as a word/phrase rather than inside a longer
+/// identifier such as `credit_card_number` or `quota_limit`. A plural `s` is
+/// accepted so `insufficient credit` still matches `insufficient credits`.
+fn contains_availability_keyword(haystack: &str, keyword: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let is_identifier = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+    haystack.match_indices(keyword).any(|(start, _)| {
+        let before_ok = start == 0 || !is_identifier(bytes[start - 1]);
+        if !before_ok {
+            return false;
+        }
+        let end = start + keyword.len();
+        match bytes.get(end) {
+            None => true,
+            Some(&byte) if !is_identifier(byte) => true,
+            Some(&b's') => bytes
+                .get(end + 1)
+                .is_none_or(|&next| !is_identifier(next)),
+            Some(_) => false,
+        }
+    })
 }
 
 /// Whether `code` appears in `haystack` as a standalone number, not as part of
@@ -217,6 +247,30 @@ mod tests {
         assert_eq!(kind, FailKind::Exhausted);
         assert_eq!(reason, "HTTP 401 (auth)");
         assert!(!reason.contains("private-fixture"));
+    }
+
+    #[test]
+    fn structured_field_mentions_are_soft_but_availability_signals_exhaust() {
+        let (kind, _) = classify_response(
+            400,
+            br#"{"error":{"message":"field credit_card_number must be a string","type":"invalid_request_error"}}"#,
+        );
+        assert_eq!(kind, FailKind::Soft);
+        let (kind, _) = classify_response(
+            400,
+            br#"{"error":{"message":"quota_limit must be a number"}}"#,
+        );
+        assert_eq!(kind, FailKind::Soft);
+        let (kind, _) = classify_response(
+            400,
+            br#"{"error":{"message":"You exceeded your current quota","code":"insufficient_quota"}}"#,
+        );
+        assert_eq!(kind, FailKind::Exhausted);
+        let (kind, _) = classify_response(
+            400,
+            br#"{"error":{"message":"Rate limit exceeded","code":"rate_limit_exceeded"}}"#,
+        );
+        assert_eq!(kind, FailKind::Exhausted);
     }
 
     #[test]
