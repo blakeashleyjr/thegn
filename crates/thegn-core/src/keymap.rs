@@ -780,7 +780,15 @@ const RESERVED: &[&str] = &["Ctrl c", "Ctrl d", "Ctrl z"];
 
 // ─── Resolution: builtins + overrides + custom ──────────────────────────────
 
+/// Counts builtin chord strings parsed, so a test can pin that the builtin
+/// table is parsed once per process rather than on every resolution.
+#[cfg(test)]
+static BUILTIN_CHORD_PARSES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 fn parse_chords(strs: &[&str], id: &str) -> Vec<Chord> {
+    #[cfg(test)]
+    BUILTIN_CHORD_PARSES.fetch_add(strs.len(), std::sync::atomic::Ordering::SeqCst);
     strs.iter()
         .filter_map(|s| match Chord::parse(s) {
             Ok(c) => Some(c),
@@ -791,6 +799,57 @@ fn parse_chords(strs: &[&str], id: &str) -> Vec<Chord> {
             }
         })
         .collect()
+}
+
+/// The parsed default chords of every builtin, in table order. The table is
+/// `const`, so it is parsed once per process: the host resolves the registry on
+/// every event-loop pass (statusbar hints), and re-parsing ~100 static chords
+/// there was pure repeated work.
+fn builtin_chords() -> &'static [Vec<Chord>] {
+    static PARSED: std::sync::OnceLock<Vec<Vec<Chord>>> = std::sync::OnceLock::new();
+    PARSED.get_or_init(|| {
+        BUILTINS
+            .iter()
+            .map(|a| parse_chords(a.chords, a.id))
+            .collect()
+    })
+}
+
+/// Most distinct config warnings remembered before the memo is reset, so a
+/// long session that edits its config many times stays bounded.
+const WARN_ONCE_CAP: usize = 256;
+
+#[cfg(test)]
+thread_local! {
+    /// Warnings this thread actually emitted through `warn_once`.
+    static WARNED_IN_THREAD: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Emit a user-config warning once per process. Registry resolution runs on
+/// every host event-loop pass, so a single bad `[keybinds]` chord or
+/// `[[actions]]` entry otherwise logged the same line on every frame.
+fn warn_once(message: String) {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+
+    static SEEN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    {
+        let mut seen = SEEN
+            .get_or_init(|| Mutex::new(HashSet::new()))
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if seen.contains(&message) {
+            return;
+        }
+        if seen.len() >= WARN_ONCE_CAP {
+            seen.clear();
+        }
+        seen.insert(message.clone());
+    }
+    crate::msg::warn(&message);
+    #[cfg(test)]
+    WARNED_IN_THREAD.with(|warned| warned.borrow_mut().push(message));
 }
 
 /// Pre-alpha ids still accepted in `[keybinds]` — the registry was renamed to
@@ -849,9 +908,10 @@ pub fn effective_with_keybind_layers(
 ) -> Vec<Resolved> {
     let mut out: Vec<Resolved> = BUILTINS
         .iter()
-        .map(|a| Resolved {
+        .zip(builtin_chords())
+        .map(|(a, chords)| Resolved {
             id: a.id.to_string(),
-            chords: parse_chords(a.chords, a.id),
+            chords: chords.clone(),
             menu_label: a.menu_label.to_string(),
             hint: a.hint.to_string(),
             invocation: a.invocation.clone(),
@@ -873,9 +933,7 @@ pub fn effective_with_keybind_layers(
             if let Some(r) = out.iter_mut().find(|r| r.id == id) {
                 match Chord::parse_loose(chord) {
                     Ok(c) => r.chords = vec![c],
-                    Err(e) => {
-                        crate::msg::warn(&format!("[keybinds] {id}: {e}; keeping previous binding"))
-                    }
+                    Err(e) => warn_once(format!("[keybinds] {id}: {e}; keeping previous binding")),
                 }
             }
         }
@@ -895,14 +953,14 @@ pub fn effective_with_keybind_layers(
                 params: a.params.clone(),
             },
             (Some(_), Some(_)) => {
-                crate::msg::warn(&format!(
+                warn_once(format!(
                     "[[actions]] {}: set exactly one of `run` or `action`; skipped",
                     a.name
                 ));
                 continue;
             }
             (None, None) => {
-                crate::msg::warn(&format!(
+                warn_once(format!(
                     "[[actions]] {}: needs a `run` command or an `action`; skipped",
                     a.name
                 ));
@@ -912,7 +970,7 @@ pub fn effective_with_keybind_layers(
         let chords = match Chord::parse_loose(&a.key) {
             Ok(c) => vec![c],
             Err(e) => {
-                crate::msg::warn(&format!("[[actions]] {}: {e}; skipped", a.name));
+                warn_once(format!("[[actions]] {}: {e}; skipped", a.name));
                 continue;
             }
         };
@@ -1496,6 +1554,44 @@ mod tests {
                 assert!(Chord::parse(c).is_ok(), "{}: bad chord {c:?}", a.id);
             }
         }
+    }
+
+    #[test]
+    fn builtin_chords_are_parsed_once_per_process() {
+        // The host resolves the registry on every event-loop pass; the static
+        // builtin chords must not be re-parsed each time.
+        let total: usize = BUILTINS.iter().map(|a| a.chords.len()).sum();
+        for _ in 0..3 {
+            let acts = effective(&Config::default());
+            let nw = acts.iter().find(|a| a.id == "new-worktree").unwrap();
+            assert_eq!(nw.chords[0].to_kdl(), "Alt w");
+        }
+        assert_eq!(
+            BUILTIN_CHORD_PARSES.load(std::sync::atomic::Ordering::SeqCst),
+            total
+        );
+    }
+
+    #[test]
+    fn bad_user_keybind_warns_once_across_repeated_resolution() {
+        // A bad rebind used to log one warning per resolution, i.e. per host
+        // frame. The probe text is unique to this test.
+        let mut cfg = Config::default();
+        cfg.keybinds
+            .insert("new-worktree".into(), "Bogus warnonceprobe".into());
+        for _ in 0..3 {
+            let acts = effective(&cfg);
+            let nw = acts.iter().find(|a| a.id == "new-worktree").unwrap();
+            assert_eq!(nw.chords[0].to_kdl(), "Alt w");
+        }
+        let hits = WARNED_IN_THREAD.with(|warned| {
+            warned
+                .borrow()
+                .iter()
+                .filter(|m| m.contains("warnonceprobe"))
+                .count()
+        });
+        assert_eq!(hits, 1);
     }
 
     #[test]
