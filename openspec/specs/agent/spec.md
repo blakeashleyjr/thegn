@@ -234,6 +234,24 @@ an `env` option may alter the executable or clear the injected credential home.
 - **THEN** its managed home component is a bounded hashed name and the home
   can be created
 
+### Requirement: Missing local credential homes are created owner-only
+
+When a local pane launch needs a provider credential home directory that does
+not exist (for example an agent entry's `CODEX_HOME` or `CLAUDE_CONFIG_DIR`
+override, or the active bundle's provider account home), thegn SHALL create
+every missing directory with owner-only permissions (mode `0700` on Unix)
+rather than inheriting the host process umask, before the pane or sandbox can
+write credentials there. Existing directories SHALL keep their permissions;
+creation is best-effort for the agent-entry mount path, and a real failure
+still surfaces through the ordinary mount or launch refusal.
+
+#### Scenario: A fresh provider home is private under a permissive umask
+
+- **WHEN** a local launch creates a missing `CODEX_HOME` under a process umask
+  that would otherwise leave a new directory group- or world-readable
+- **THEN** the created directory has mode `0700` before the pane or sandbox
+  starts
+
 ### Requirement: Remote panes do not inherit host provider-home paths
 
 An agent entry's provider-home env override (such as `CODEX_HOME`) SHALL be
@@ -389,8 +407,10 @@ When a worktree's interactive process runs in a provider sandbox, thegn SHALL
 upload the relevant agents' host config/credential files so the agent is
 logged in there. Auth-critical files (a small explicit allowlist) MUST always
 be uploaded first without a budget check; the remaining config tree is
-uploaded best-effort under a time budget with bounded concurrency, and
-executable bits MUST be preserved. Every non-executable file carried into the
+uploaded best-effort under a time budget with bounded concurrency. The
+budget MUST start before Phase 2 host preparation (directory walk, file reads,
+content hash) and bound that preparation, archive packing and shipping; a
+stalled host filesystem call MUST NOT hold provisioning past it. Executable bits MUST be preserved. Every non-executable file carried into the
 sandbox — auth-critical, the rest of the config tree (per-file or archive
 members) and each `[[accounts]]` credential home — MUST land owner-only
 (mode 0600 where the provider supports modes).
@@ -411,6 +431,14 @@ discard the staging directory, even when the upload step budget has expired.
   config tree cannot finish within the budget
 - **THEN** the auth-critical allowlist has already been uploaded, so the agent
   is authenticated and usable; only non-critical extras may be missing
+
+#### Scenario: Budget expiry during host preparation
+
+- **WHEN** the Phase 2 budget expires while walking, reading, hashing or
+  packing the host config tree
+- **THEN** the sync is reported incomplete, no complete-set hash marker is
+  written (the next run re-syncs), and the auth-critical files uploaded in
+  Phase 1 are unaffected
 
 ### Requirement: Agent session attribution reads state without mutation
 

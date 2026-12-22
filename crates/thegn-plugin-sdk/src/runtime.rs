@@ -43,7 +43,7 @@ impl SessionContext {
     pub fn activate(&mut self, params: &Value) -> anyhow::Result<()> {
         let id = params["session"]
             .as_str()
-            .filter(|s| !s.is_empty() && s.len() <= 256)
+            .filter(|s| !s.is_empty() && s.len() <= 256 && !s.chars().any(char::is_control))
             .ok_or_else(|| anyhow::anyhow!("activation omitted session identity"))?;
         if self.session.as_deref().is_some_and(|old| old != id) {
             anyhow::bail!("plugin process cannot adopt a different session");
@@ -167,6 +167,16 @@ mod tests {
         assert_eq!(s.receipt_key(&json!(3)).unwrap(), "first:3");
         s.stop();
         assert!(s.receipt_key(&json!(3)).is_err());
+    }
+    #[test]
+    fn activation_rejects_control_characters_in_session_identity() {
+        let mut s = SessionContext::default();
+        for bad in ["line\nsession", "nul\0session"] {
+            assert!(s.activate(&json!({"session": bad})).is_err());
+            assert!(s.identity().is_none());
+        }
+        s.activate(&json!({"session": "current"})).unwrap();
+        assert_eq!(s.receipt_key(&json!(9)).unwrap(), "current:9");
     }
     #[test]
     fn typed_dispatch_rejects_wrong_session_before_handler_and_acks_local_result() {
