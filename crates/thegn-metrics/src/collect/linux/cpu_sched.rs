@@ -175,7 +175,7 @@ mod tests {
     use std::fs;
     #[test]
     fn unknown_version_is_absent_and_rate_uses_counter_deltas() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::collect::linux::private_tempdir();
         let path = dir.path().join("schedstat");
         fs::write(&path, b"version 99\n").unwrap();
         let mut collector = CpuSchedCollector::at(&path);

@@ -199,6 +199,9 @@ Tasks appear under their PR with role, status, and revision. Select a queued
 task and press `h` (**handle**), or choose `pr-review-task-handle` / “PR review
 task: handle queued” in the palette. Refresh only creates or revises roster
 tasks; it never launches their agents automatically.
+If the platform has no headless runner, the action reports the typed
+`unsupported_headless_platform` hold and reason. The task stays queued, and its
+row displays the hold until the next model refresh.
 
 Handling runs the saved prompt off the event loop with the configured role.
 An agent exit alone is not success: thegn verifies that the PR head moved from
@@ -215,6 +218,22 @@ recorded in notifications; durable task creation/revision also emits the
 bounded `pr.thread_unresolved` event. Review refresh shares the existing
 `poll_interval_secs` cadence (60 seconds by default, floored at 15), so this
 feature adds no second timer.
+
+## With no window open
+
+The queue is normally driven by the terminal UI's ticker, so it stops when the
+last window closes. Two things keep it moving without one:
+
+- `thegn serve` drives an enabled PR queue itself. A server has no UI to do
+  it, so `[pr_queue] enabled = true` is enough there; nothing else needs
+  setting.
+- A local pane daemon drives it when `[daemon] headless_producers = true`
+  (see `thegn help automations`).
+
+Either way one process drives the queue at a time: while the daemon holds the
+PR queue lease, an open UI makes no forge call and only reloads the rows the
+daemon writes. A daemon pass hands a blocker to an agent only under
+`[pr_queue] agent_sandbox`; otherwise it reports the blocker and leaves it.
 
 ## Working on a team
 

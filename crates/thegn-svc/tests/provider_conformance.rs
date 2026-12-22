@@ -437,6 +437,9 @@ fn delete_counter(
 fn fly_fake() -> (String, Requests, Arc<Mutex<bool>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
+    let base = format!("http://127.0.0.1:{port}");
+    let authority = thegn_svc::provider::authority_key(&format!("{base}/v1")).unwrap();
+    let account = registry::account_fingerprint("fly", &authority, "mock-token");
     let requests: Requests = Arc::new(Mutex::new(Vec::new()));
     let deleted = Arc::new(Mutex::new(HashSet::new()));
     let hold_after_delete = Arc::new(Mutex::new(false));
@@ -444,10 +447,12 @@ fn fly_fake() -> (String, Requests, Arc<Mutex<bool>>) {
     let deleted_server = deleted.clone();
     let hold_server = hold_after_delete.clone();
     thread::spawn(move || {
+        let account = account;
         for stream in listener.incoming().flatten() {
             let shared = shared.clone();
             let deleted = deleted_server.clone();
             let hold_after_delete = hold_server.clone();
+            let account = account.clone();
             thread::spawn(move || {
                 let Some((method, path, body)) = read_request(&stream) else {
                     return;
@@ -457,7 +462,15 @@ fn fly_fake() -> (String, Requests, Arc<Mutex<bool>>) {
                     .unwrap()
                     .push((method.clone(), path.clone(), body.clone()));
                 let managed = r#"{"managed-by":"thegn","tg-host":"h1"}"#;
-                let resp = if path == "/graphql" {
+                let controller = thegn_svc::vps::controller::controller_id().unwrap();
+                let resp = if method == "GET" && path.contains("/machines") {
+                    Some(format!(
+                        r#"[{{"id":"90810","name":"tg-fly-1","state":"started","config":{{"metadata":{{"managed-by":"thegn","tg-host":"h1","{}":"{}","tg-account":"{}"}}}}}}]"#,
+                        thegn_svc::vps::CONTROLLER_KEY,
+                        controller,
+                        account
+                    ))
+                } else if path == "/graphql" {
                     Some(if body.contains("allocateIpAddress") {
                         r#"{"data":{"allocateIpAddress":{"ipAddress":{"id":"ip_x","address":"137.0.0.99","type":"v4"}}}}"#.to_string()
                     } else {
@@ -488,11 +501,7 @@ fn fly_fake() -> (String, Requests, Arc<Mutex<bool>>) {
             });
         }
     });
-    (
-        format!("http://127.0.0.1:{port}"),
-        requests,
-        hold_after_delete,
-    )
+    (base, requests, hold_after_delete)
 }
 
 #[tokio::test]
@@ -521,6 +530,17 @@ async fn fly_passes_the_conformance_suite() {
     let p = Provider::Fly(fly);
     // The suite's sandbox must exist (and be in the ledger) up front.
     p.create().await.expect("fly create");
+    let authority = thegn_svc::provider::authority_key(&format!("{base}/v1")).unwrap();
+    let account = registry::account_fingerprint("fly", &authority, "mock-token");
+    let controller = thegn_svc::vps::controller::controller_id().unwrap();
+    let scoped_key = registry::ScopedKey::new(
+        "fly",
+        &authority,
+        &account,
+        &controller,
+        &thegn_svc::fly::app_name("tg-fly-1"),
+    )
+    .unwrap();
     let fx = Fixture {
         created: "tg-fly-1".into(),
         missing: "tgconf-missing".into(),
@@ -537,8 +557,13 @@ async fn fly_passes_the_conformance_suite() {
         hold_after_delete: Some(Box::new(move |_name, held| {
             *hold_after_delete.lock().unwrap() = held;
         })),
-        recorded: Some(Box::new(|name| {
-            thegn_svc::vps::registry::read(name).is_some()
+        recorded: Some(Box::new(move |name| {
+            name == "tg-fly-1"
+                && thegn_svc::vps::registry::read_scoped_at(
+                    &thegn_svc::vps::registry::dir(),
+                    &scoped_key,
+                )
+                .is_ok_and(|record| record.is_some())
         })),
         drop_exit: None,
         refuse_runs_stopped: None,

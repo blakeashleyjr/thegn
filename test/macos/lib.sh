@@ -64,3 +64,48 @@ macos_ws05_network_verdict() {
     printf '%s\n' "inconclusive: network setup, positive controls, or internal denial could not be verified; inspect per-case rows"
   fi
 }
+
+macos_ws05_nproc_verdict() {
+  python3 - "$1" "$2" "$3" "$4" "$5" <<'PY'
+import sys
+
+limited_rc, limited_count, control_rc, control_count, user = sys.argv[1:]
+try:
+    limited_rc = int(limited_rc)
+    control_rc = int(control_rc)
+    limited_count = int(limited_count)
+    control_count = int(control_count)
+except ValueError:
+    print("inconclusive: bounded nproc or unrestricted control did not report a process count")
+    raise SystemExit(0)
+if control_rc != 0:
+    print("inconclusive: unrestricted control failed; nproc effect cannot be compared")
+elif limited_rc != 0:
+    print("inconclusive: limited invocation failed before nproc effect could be classified")
+elif limited_count <= 70 and limited_count < control_count:
+    print(f"effective: nproc invocation accepted and stopped at {limited_count}; unrestricted control reached {control_count}; user={user}")
+else:
+    print(f"accepted but not shown effective: limited={limited_count}, unrestricted={control_count}, user={user}")
+PY
+}
+
+macos_ws05_podman_no_machine_state() {
+  python3 - "$1" "$2" <<'PY'
+import json, sys
+
+path, rc = sys.argv[1:]
+if int(rc) != 0:
+    print("pending: Podman machine list failed")
+    raise SystemExit(0)
+try:
+    with open(path, encoding="utf-8") as capture:
+        machines = json.load(capture)
+except (OSError, UnicodeError, json.JSONDecodeError):
+    print("inconclusive: Podman machine list was not valid JSON")
+    raise SystemExit(0)
+if isinstance(machines, list) and not machines:
+    print("verified-no-machine")
+else:
+    print("pending: Podman reports a configured machine; capture no-machine state on an owner-controlled Mac")
+PY
+}

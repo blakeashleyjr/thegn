@@ -1,0 +1,7 @@
+window "thegn"
+  dialog "Pipeline board" [modal]
+    button "Close" (actionable)
+    text "Refused: This pairing cannot read pipeline. Re-pair with --allow-topic pipeline."
+  status "Notifications"
+    status "Error notification: refused (forbidden_topic:pipeline): denied" [live] (actionable)
+    button "Dismiss notification: refused (forbidden_topic:pipeline): denied" (actionable)

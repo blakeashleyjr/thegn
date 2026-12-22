@@ -6,13 +6,14 @@ Published package SHA-256:
 `4676b37242ccbd1aabf56edb093a4827dc49086c0ffd764a5705899e0f35f8f7`.
 The upstream MIT license is retained in `LICENSE.md`.
 
-Only `src/terminal/unix.rs` and `src/terminal/windows.rs` production code differs:
-destructor cleanup ignores individual I/O/mode errors and continues attempting
-all restoration and signal cleanup. `src/terminal/unix_drop_tests.rs` adds real
-PTY tests; the Unix module includes it only in test builds. This fixes the
-observed Unix `write.flush().unwrap()` EIO panic and the equivalent unchecked
-Windows destructor operations. Windows runtime behavior requires Windows CI;
-Linux PTY evidence is not a Windows compatibility claim.
+`src/terminal/unix.rs` and `src/terminal/windows.rs` production code differ for
+destructor cleanup: individual I/O/mode errors are ignored while restoration and
+signal cleanup continue. `src/terminal/unix_drop_tests.rs` adds real PTY tests;
+the Unix module includes it only in test builds. This fixes the observed Unix
+`write.flush().unwrap()` EIO panic and the equivalent unchecked Windows
+destructor operations. Windows runtime behavior requires Windows CI; Linux PTY
+evidence is not a Windows compatibility claim. Other local production edits are
+listed in the changelog below.
 
 `Cargo.toml` additionally carries a `[lints.rust]` table allowing
 `mismatched_lifetime_syntaxes`. Cargo applies `--cap-lints allow` to registry
@@ -25,13 +26,15 @@ byte-identical to the published package; applying the compiler's `cargo fix`
 suggestion would edit 13 source sites instead. Drop the table if a later
 upstream release fixes the signatures.
 
-THE-2753b: `src/input.rs` gains an opt-in `set_hold_partial_csi`/`has_pending_csi`/
-`flush_pending` trio and `src/terminal/unix.rs` enables it with a 40 ms flush. A short
-read that ended inside an SGR mouse report (`ESC [ <65;..`) used to be flushed with
-`maybe_more = false`, decoding `ESC [` as Alt+`[` (the previous-app chord). Default
-parser behaviour is unchanged; a lone ESC still resolves immediately. An expired hold
-polls the tty without blocking before flushing, so a late `poll_input` under load
-completes the report instead of emitting Alt+`[`.
+THE-2753b and THE-3702: `src/input.rs` gains an opt-in partial CSI hold. The Unix
+terminal keeps an ambiguous ESC/CSI introducer for 40 ms, holds a structurally valid
+split SGR mouse report through a five-second safety cap, and discards it if still
+incomplete at that cap. A late poll reads ready tty bytes before resolving an expired
+ambiguous introducer. A lone ESC is held for the short disambiguation deadline so a
+following `[` can complete the report; a standalone ESC is then emitted. Default
+parser behaviour is unchanged. The normal `thegn-host` test target now exercises the
+production Unix polling path with a PTY across a 100 ms gap; vendored parser unit tests
+cover lone ESC, safety-cap discard, and split reads.
 
 THE-2753c: the hold also applies when `maybe_more` is true. `unix.rs` reads 64 bytes
 at a time and passes `maybe_more = n == 64`, so during a trackpad wheel burst every
@@ -84,3 +87,8 @@ Alternatives considered:
   the buffer length). It now advances by the raw index. Tests:
   `bracketed_paste_with_invalid_utf8_keeps_following_input`,
   `bracketed_paste_markers_split_across_reads`.
+- THE-3702: `src/input.rs` retains opted-in structurally valid SGR mouse prefixes,
+  including lone ESC, through split reads; `src/terminal/unix.rs` uses a short
+  ambiguity deadline and a five-second discard cap. The host's normal PTY test
+  exercises production polling. Parser tests cover split boundaries, standalone
+  Escape expiry, and cap discard.

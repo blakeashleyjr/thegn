@@ -57,7 +57,7 @@ pub fn fit(vals: &[f32], cols: usize) -> Vec<f32> {
 /// `cols`-wide [`sparkline`] consumes.
 ///
 /// The eighth-block styles draw one value per CELL where the braille styles
-/// draw two, so [`fit`]'s dot-column budget over-supplies a sparkline twofold.
+/// draw two, so [`fit`]’s dot-column budget over-supplies a sparkline twofold.
 /// The surplus then comes off whichever end the renderer trims, and for a
 /// right-aligned series that is the newest sample — the present, which is the
 /// one thing a live plot may not drop.

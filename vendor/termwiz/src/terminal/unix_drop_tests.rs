@@ -81,6 +81,39 @@ fn terminal(slave: &std::fs::File) -> UnixTerminal {
 }
 
 #[test]
+fn split_sgr_mouse_report_survives_polling_through_100ms_gap() {
+    use std::io::Write;
+    use std::time::{Duration, Instant};
+
+    let (master, slave) = pty();
+    let mut terminal = terminal(&slave);
+    let mut master_writer = &*master._file;
+    master_writer.write_all(b"\x1b[<65;40;").unwrap();
+    assert_eq!(
+        terminal.poll_input(Some(Duration::from_millis(250))).unwrap(),
+        None
+    );
+
+    let gap_started = Instant::now();
+    while gap_started.elapsed() < Duration::from_millis(100) {
+        assert_eq!(
+            terminal.poll_input(Some(Duration::from_millis(10))).unwrap(),
+            None
+        );
+    }
+    master_writer.write_all(b"12M").unwrap();
+    let event = terminal
+        .poll_input(Some(Duration::from_millis(250)))
+        .unwrap()
+        .expect("completed SGR mouse report");
+    assert!(matches!(&event, InputEvent::Mouse(_)), "{:?}", event);
+    assert_eq!(
+        terminal.poll_input(Some(Duration::from_millis(20))).unwrap(),
+        None
+    );
+}
+
+#[test]
 fn healthy_drop_restores_saved_terminal_modes() {
     let (_master, slave) = pty();
     let saved = unsafe {

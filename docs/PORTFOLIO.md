@@ -170,10 +170,12 @@ verification-gated work. Live totals are derived with
 `python3 scripts/delivery_state.py report`; this document does not copy them.
 
 The alpha changes map to the issue ledger above. The shipped-path signing fix
-is complete; `add-scm-workflow-customization` remains active only for four
-separately bounded, deferred greenfield workflows. The prior outside-Linear
-change set is represented in the Post-Alpha Roadmap rather than silently
-expanding alpha scope.
+is complete; the four implementation slices in
+`add-scm-workflow-customization` are closed historical evidence, while THE-2459
+owns shared qualification. The change remains active pending its fixture,
+documentation, and final-gate results. The prior outside-Linear change set is
+represented in the Post-Alpha Roadmap rather than silently expanding alpha
+scope.
 Overlapping or superseded changes share a consolidation/retirement owner rather
 than producing duplicate work.
 

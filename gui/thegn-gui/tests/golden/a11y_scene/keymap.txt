@@ -1,0 +1,19 @@
+window "thegn"
+  dialog "Key bindings" [modal]
+    button "Close" (actionable)
+    textfield "Filter key bindings" (actionable)
+    listbox "Key bindings"
+      listboxoption "Split right, Ctrl+Shift+E · Alt+\\ · Ctrl+Shift+Space E · Ctrl+Shift+Space \\" [focused, selected] (actionable)
+      listboxoption "Split down, Ctrl+Shift+O · Alt+- · Ctrl+Shift+Space O · Ctrl+Shift+Space -" (actionable)
+      listboxoption "New pane (split the longer side), Ctrl+Shift+Space D" (actionable)
+      listboxoption "Pull current branch, Ctrl+Shift+Space Shift+L" (actionable)
+      listboxoption "Sidebar: new shell in worktree, Plus · Shift+Plus" (actionable)
+      listboxoption "Panel: stage file, S" (actionable)
+      listboxoption "Search pane history, Ctrl+Shift+S" (actionable)
+      listboxoption "Panel: next section, PageDown" (actionable)
+      listboxoption "Resize pane left, Ctrl+Shift+Space Shift+Left" (actionable)
+      listboxoption "Swap pane left, Ctrl+Shift+Space Ctrl+Left" (actionable)
+      listboxoption "Quit, Ctrl+Shift+Q · Ctrl+Shift+Space Q" (actionable)
+      listboxoption "Command palette, Ctrl+Shift+P · Ctrl+K · F1 · Alt+P · Ctrl+Shift+Space P" (actionable)
+      listboxoption "Zoom in (terminal font), Ctrl+Shift+Plus · Ctrl+Shift+= · Ctrl+= · Ctrl+Plus · Ctrl+Shift+Space = · Ctrl+Shift+Space Shift+Plus" (actionable)
+      listboxoption "Focus pane left, Alt+Left · Ctrl+Shift+Space H · Ctrl+Shift+Space Left" (actionable)

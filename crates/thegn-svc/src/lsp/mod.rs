@@ -989,6 +989,15 @@ pub fn scan_envelope(input: &[u8]) -> Envelope {
     while i < input.len() {
         match input[i] {
             b'{' | b'[' => {
+                if key_is(key, 1, b"id") {
+                    env.id = None;
+                    env.string_id = None;
+                } else if key_is(key, 1, b"method") {
+                    env.has_method = false;
+                    env.publishes_diagnostics = false;
+                } else if in_params && key_is(key, 2, b"uri") {
+                    env.params_uri = None;
+                }
                 if input[i] == b'{' && depth == 1 && key_is(key, 1, b"params") {
                     in_params = true;
                 }
@@ -998,6 +1007,15 @@ pub fn scan_envelope(input: &[u8]) -> Envelope {
                 i += 1;
             }
             b'}' | b']' => {
+                if key_is(key, 1, b"id") {
+                    env.id = None;
+                    env.string_id = None;
+                } else if key_is(key, 1, b"method") {
+                    env.has_method = false;
+                    env.publishes_diagnostics = false;
+                } else if in_params && key_is(key, 2, b"uri") {
+                    env.params_uri = None;
+                }
                 if depth == 2 {
                     in_params = false;
                 }
@@ -1029,16 +1047,20 @@ pub fn scan_envelope(input: &[u8]) -> Envelope {
                         if end < input.len() {
                             env.string_id = Some((start - 1, end + 1));
                             env.id = None;
+                        } else {
+                            env.id = None;
+                            env.string_id = None;
                         }
                     } else if key_is(key, 1, b"method") {
                         env.has_method = true;
-                        env.publishes_diagnostics |=
-                            json_str_eq(&input[start..end], b"textDocument/publishDiagnostics");
-                    } else if in_params
-                        && key_is(key, 2, b"uri")
-                        && (!escaped || unescape_solidus(&input[start..end]).is_some())
-                    {
-                        env.params_uri = Some((start, end));
+                        env.publishes_diagnostics = json_str_eq(
+                            &input[start..end],
+                            b"textDocument/publishDiagnostics",
+                        );
+                    } else if in_params && key_is(key, 2, b"uri") {
+                        env.params_uri = (end < input.len()
+                            && (!escaped || unescape_solidus(&input[start..end]).is_some()))
+                        .then_some((start, end));
                     }
                     key = None;
                 } else {
@@ -1047,7 +1069,19 @@ pub fn scan_envelope(input: &[u8]) -> Envelope {
             }
             b':' => {
                 if let Some((start, end, _)) = last_string.take() {
-                    key = Some((depth, start, end));
+                    let pending = Some((depth, start, end));
+                    if key_is(pending, 1, b"id") {
+                        env.id = None;
+                        env.string_id = None;
+                    } else if key_is(pending, 1, b"method") {
+                        env.has_method = false;
+                        env.publishes_diagnostics = false;
+                    } else if key_is(pending, 1, b"params")
+                        || (in_params && key_is(pending, 2, b"uri"))
+                    {
+                        env.params_uri = None;
+                    }
+                    key = pending;
                 }
                 i += 1;
             }
@@ -1068,11 +1102,25 @@ pub fn scan_envelope(input: &[u8]) -> Envelope {
                 if key_is(key, 1, b"id") {
                     env.id = parse_json_integer(input, start, i);
                     env.string_id = None;
+                } else if key_is(key, 1, b"method") {
+                    env.has_method = false;
+                    env.publishes_diagnostics = false;
+                } else if in_params && key_is(key, 2, b"uri") {
+                    env.params_uri = None;
                 }
                 key = None;
             }
             byte => {
                 if !byte.is_ascii_whitespace() {
+                    if key_is(key, 1, b"id") {
+                        env.id = None;
+                        env.string_id = None;
+                    } else if key_is(key, 1, b"method") {
+                        env.has_method = false;
+                        env.publishes_diagnostics = false;
+                    } else if in_params && key_is(key, 2, b"uri") {
+                        env.params_uri = None;
+                    }
                     key = None;
                 }
                 i += 1;
@@ -1194,15 +1242,12 @@ pub fn path_to_uri(path: &str) -> String {
 /// Typed file-URL conversion for an OS path. This preserves Unix filename
 /// bytes and uses the platform's drive/UNC rules on Windows.
 pub fn path_to_uri_os(path: &Path) -> String {
-    if path.as_os_str().as_encoded_bytes().len() > limits::MAX_IDENTITY_BYTES
-        || path
-            .as_os_str()
-            .as_encoded_bytes()
-            .iter()
-            .any(|byte| *byte < 0x20 || *byte == 0x7f)
-        || path
-            .to_str()
-            .is_some_and(|path| path.chars().any(char::is_control))
+    let bytes = path.as_os_str().as_encoded_bytes();
+    if bytes.len() > limits::MAX_IDENTITY_BYTES
+        || bytes.iter().any(|byte| *byte < 0x20 || *byte == 0x7f)
+        || String::from_utf8_lossy(bytes)
+            .chars()
+            .any(char::is_control)
     {
         return String::new();
     }
@@ -1387,9 +1432,9 @@ fn valid_decoded_path(path: &[u8]) -> bool {
     {
         return false;
     }
-    String::from_utf8(path.to_vec())
-        .map(|path| !path.chars().any(char::is_control))
-        .unwrap_or(true)
+    !String::from_utf8_lossy(path)
+        .chars()
+        .any(char::is_control)
 }
 
 fn windows_drive_path(path: &str) -> Option<String> {
@@ -1614,11 +1659,14 @@ fn project_symbols(
         let Some(name) = bounded_string(raw_name, limits::MAX_SCALAR_STRING_BYTES, health) else {
             continue;
         };
-        let location = if let Some(loc) = item
-            .get("location")
-            .and_then(|location| location_from_json(location, root))
-        {
-            loc
+        let location = if let Some(raw_location) = item.get("location") {
+            match location_from_json(raw_location, root) {
+                Some(location) => location,
+                None => {
+                    health.invalid = true;
+                    continue;
+                }
+            }
         } else {
             let range = item
                 .get("selectionRange")
@@ -3373,7 +3421,15 @@ fn dispatch(msg: &Value, ctx: &ReaderContext) {
                 diag_tx.record(health);
                 if let Some(pd) = pd {
                     diag_tx.publish(pd);
+                } else {
+                    diag_tx.mark_lost(root, server_identity, generation, None);
                 }
+            } else {
+                diag_tx.record(LspHealth {
+                    invalid: 1,
+                    ..LspHealth::default()
+                });
+                diag_tx.mark_lost(root, server_identity, generation, None);
             }
         }
         _ => {}
@@ -5008,6 +5064,18 @@ mod tests {
         assert_eq!(path_to_uri_os(Path::new("/tmp/a\u{0085}b.rs")), "");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_paths_cannot_smuggle_unicode_control_characters() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let path = PathBuf::from(std::ffi::OsString::from_vec(
+            b"/tmp/a\xff\xc2\x85b.rs".to_vec(),
+        ));
+        assert_eq!(path_to_uri_os(&path), "");
+        assert_eq!(uri_to_path_os("file:///tmp/a%FF%C2%85b.rs"), None);
+    }
+
     #[test]
     fn file_uri_rejects_remote_authorities_components_and_encoded_separators() {
         let mut rejected = vec![
@@ -5343,6 +5411,28 @@ mod tests {
         );
         assert_eq!(symbols.len(), limits::MAX_RESULT_ITEMS);
         assert!(!health.truncated);
+    }
+
+    #[test]
+    fn malformed_symbol_location_is_rejected_not_attributed_to_fallback() {
+        let tree = json!([{
+            "name": "bad",
+            "kind": 12,
+            "location": {
+                "uri": "https://example.test/evil.rs",
+                "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 1 } }
+            },
+            "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 1 } }
+        }]);
+        let mut health = ProjectionHealth::default();
+        let symbols = project_symbols(
+            &tree,
+            Path::new("/safe.rs"),
+            &mut health,
+            Some(Path::new("/safe")),
+        );
+        assert!(symbols.is_empty());
+        assert!(health.invalid, "malformed location records projection loss");
     }
 
     #[test]
@@ -5801,6 +5891,41 @@ mod tests {
     }
 
     #[test]
+    fn envelope_scan_duplicate_fields_clear_stale_identity() {
+        let env = scan_envelope(
+            br#"{"method":"textDocument/publishDiagnostics","method":"window/logMessage"}"#,
+        );
+        assert!(env.has_method);
+        assert!(!env.publishes_diagnostics);
+
+        let env = scan_envelope(br#"{"method":"textDocument/publishDiagnostics","method":true}"#);
+        assert!(!env.has_method);
+        assert!(!env.publishes_diagnostics);
+
+        let env = scan_envelope(
+            br#"{"method":"textDocument/publishDiagnostics","params":{"uri":"file:///fixture/a.rs","uri":true}}"#,
+        );
+        assert!(env.publishes_diagnostics);
+        assert_eq!(env.params_uri, None);
+
+        let env = scan_envelope(
+            br#"{"method":"textDocument/publishDiagnostics","params":{"uri":"file:///fixture/a.rs","uri":"file:///b.rs"#,
+        );
+        assert_eq!(env.params_uri, None);
+
+        let env = scan_envelope(
+            br#"{"method":"textDocument/publishDiagnostics","params":{"uri":"file:///fixture/a.rs","uri":"file:\u002Fb.rs"}}"#,
+        );
+        assert_eq!(env.params_uri, None);
+
+        let env = scan_envelope(
+            br#"{"method":"textDocument/publishDiagnostics","params":{"uri":"file:///fixture/a.rs"},"params":{"version":1}}"#,
+        );
+        assert!(env.publishes_diagnostics);
+        assert_eq!(env.params_uri, None);
+    }
+
+    #[test]
     fn envelope_scan_rejects_non_integer_id_tokens() {
         for body in [
             &br#"{"id":1.5,"result":null}"#[..],
@@ -5957,6 +6082,80 @@ mod tests {
             waiter_rx.try_recv(),
             Ok(Ok(Value::String(value))) if value == "kept"
         ));
+    }
+
+    #[test]
+    fn malformed_duplicate_id_does_not_fail_pending_request() {
+        let big = "x".repeat(limits::MAX_JSON_STRING_BYTES + 1);
+        let bodies = [
+            format!(r#"{{"jsonrpc":"2.0","id":1,"id":true,"result":"{big}"}}"#),
+            r#"{"jsonrpc":"2.0","id":1,"id":,"result":null}"#.to_string(),
+            r#"{"jsonrpc":"2.0","id":1,"id":"#.to_string(),
+        ];
+        for body in bodies {
+            assert_eq!(scan_envelope(body.as_bytes()).id, None, "{body}");
+            let (waiter_tx, waiter_rx) = mpsc::channel();
+            let pending: Pending = Arc::new(Mutex::new(HashMap::from([(1, waiter_tx)])));
+            let mut wire = framing::encode(&body);
+            wire.extend(framing::encode(
+                r#"{"jsonrpc":"2.0","id":1,"result":"kept"}"#,
+            ));
+            reader_replies(pending, wire);
+            assert!(
+                matches!(
+                    waiter_rx.try_recv(),
+                    Ok(Ok(Value::String(value))) if value == "kept"
+                ),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn duplicate_params_publication_marks_stream_lost() {
+        let big = "x".repeat(limits::MAX_JSON_STRING_BYTES + 1);
+        let body = format!(
+            r#"{{"method":"textDocument/publishDiagnostics","params":{{"uri":"file:///fixture/a.rs"}},"params":null,"x":"{big}"}}"#
+        );
+        assert!(preflight_json(body.as_bytes()).is_err());
+        let env = scan_envelope(body.as_bytes());
+        assert!(env.publishes_diagnostics);
+        assert_eq!(env.params_uri, None);
+        let (diag_tx, diag_rx) = diagnostics_channel();
+        let generation = diag_tx.register(Path::new("/fixture"), "fixture").unwrap();
+        let mut ctx = fixture_ctx(
+            Arc::new(Mutex::new(HashMap::new())),
+            diag_tx,
+            Arc::new(Mutex::new(Box::new(std::io::sink()))),
+        );
+        ctx.generation = generation;
+        reader_loop(Box::new(std::io::Cursor::new(framing::encode(&body))), ctx);
+        let marks = diag_rx.take_loss_marks();
+        assert_eq!(marks.streams.len(), 1);
+        assert!(marks.documents.is_empty(), "{marks:?}");
+        assert_eq!(diag_rx.health().invalid, 1);
+    }
+
+    #[test]
+    fn malformed_publication_marks_stream_lost() {
+        for body in [
+            r#"{"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{"uri":"https://example.test/a.rs","diagnostics":[]}}"#,
+            r#"{"jsonrpc":"2.0","method":"textDocument/publishDiagnostics"}"#,
+        ] {
+            let (diag_tx, diag_rx) = diagnostics_channel();
+            let generation = diag_tx.register(Path::new("/fixture"), "fixture").unwrap();
+            let mut ctx = fixture_ctx(
+                Arc::new(Mutex::new(HashMap::new())),
+                diag_tx,
+                Arc::new(Mutex::new(Box::new(std::io::sink()))),
+            );
+            ctx.generation = generation;
+            reader_loop(Box::new(std::io::Cursor::new(framing::encode(body))), ctx);
+            let marks = diag_rx.take_loss_marks();
+            assert_eq!(marks.streams.len(), 1, "{body}");
+            assert!(marks.documents.is_empty(), "{body}");
+            assert_eq!(diag_rx.health().invalid, 1, "{body}");
+        }
     }
 
     #[test]
