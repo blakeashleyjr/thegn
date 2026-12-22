@@ -141,10 +141,12 @@ pub fn pack_eligible(h: &HostSnapshot, r: &PlacementRequest) -> Result<(), Ineli
 }
 
 /// May `r` take `h` as a DEDICATED host? (Exclusive: the host must be empty.
-/// A spec-less host has no fits requirement — exclusivity is the resource
-/// guarantee — but a host whose DECLARED spec cannot hold the request's floor
-/// is out: the reservation is guarded by those same ceilings, so choosing it
-/// would fail every round and starve the autoscale lane.)
+/// Beyond the state, architecture and occupancy gates, a host with NO
+/// capacity spec has no fits requirement — exclusivity is the resource
+/// guarantee — but a host whose EFFECTIVE capacity (declared or probe-derived
+/// spec, with overcommit, headroom and safety haircuts) cannot hold the
+/// request's floor is out: the reservation is guarded by those same ceilings,
+/// so choosing it would fail every round and starve the autoscale lane.)
 pub fn dedicated_eligible(h: &HostSnapshot, r: &PlacementRequest) -> Result<(), Ineligible> {
     base_eligible(h, r)?;
     if h.tenants > 0 || h.has_dedicated_tenant {
@@ -633,6 +635,10 @@ mod tests {
         let mut specless = snap("specless");
         specless.capacity.spec = None;
         assert_eq!(dedicated_eligible(&specless, &r), Ok(()));
+        // A request that fits only because of overcommit stays eligible.
+        let mut scaled = snap("scaled");
+        scaled.capacity.overcommit_cpu_pct = 150;
+        assert_eq!(dedicated_eligible(&scaled, &r), Ok(()));
 
         // Auto: the too-small empty host must not pre-empt a fitting lane.
         let mut i = inputs(vec![snap("small")]);

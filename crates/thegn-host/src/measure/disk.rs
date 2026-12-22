@@ -296,7 +296,8 @@ pub(crate) fn spawn_scan(
         // how many rows the round may *look at*, which after the lazy gate is
         // mostly six `stat`s apiece, and `lane_shape` sizes it to the registry
         // so the lane always reaches an idle round (stretching the effective
-        // TTL only past `scan_sched::EXAMINE_CEILING`).
+        // TTL only once the cap — `scan_sched::EXAMINE_CEILING`, or the walk
+        // budget when larger — cannot cover the registry).
         let walk_budget = cfg.max_scan_per_round as usize;
         let params = scan_sched::LaneParams {
             ttl_secs: cfg.scan_interval_secs,

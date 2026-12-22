@@ -214,8 +214,9 @@ impl Saturation {
             Self::Saturated { rows, capacity } => Some(format!(
                 "this lane tracks {rows} rows but its walk budget alone covers only \
                  {capacity} within one scan_interval_secs window; the scheduler \
-                 widens how many rows a round examines (cheap probes) and, past \
-                 {EXAMINE_CEILING} rows a round, stretches the effective TTL, so \
+                 widens how many rows a round examines (cheap probes) and, once \
+                 that reaches its cap ({EXAMINE_CEILING} rows, or the walk budget \
+                 when larger), stretches the effective TTL, so \
                  the lane still goes idle (about {} walk(s) a round would be \
                  needed if every row changed)",
                 rows.div_ceil(PUMPS_PER_TTL - 1).max(1)
@@ -302,11 +303,13 @@ pub struct LaneShape {
     pub ttl_secs: u64,
 }
 
-/// Rows examined per round never exceed this, whatever the registry size.
+/// Registry-driven widening of the rows examined per round stops at this.
 ///
-/// Past `EXAMINE_CEILING * sweep_pumps` rows [`lane_shape`] stretches the
-/// effective TTL instead of examining more per round, so a pathological
-/// registry costs a bounded number of `stat`s per pump and still idles.
+/// A configured walk budget larger than this raises the cap to the budget
+/// (`max_scan_per_round` keeps meaning "walks per round"). Past
+/// `examine_cap * sweep_pumps` rows [`lane_shape`] stretches the effective TTL
+/// instead of examining more per round, so a pathological registry costs a
+/// bounded number of `stat`s per pump and still idles.
 pub const EXAMINE_CEILING: usize = 512;
 
 /// Real seconds between pumps: a quarter of the TTL, floored.
@@ -330,7 +333,8 @@ pub fn pumps_per_ttl(ttl_secs: u64, pump_secs: u64) -> usize {
 /// Derive a lane's shape for a registry of `rows`.
 ///
 /// `examine_cap = max(walk_budget * EXAMINE_PER_WALK, rows.div_ceil(sweep_pumps))`
-/// capped at [`EXAMINE_CEILING`] (but never below `walk_budget`), where `sweep_pumps = max(1, pumps_per_ttl / 2)`
+/// capped at [`EXAMINE_CEILING`] (but never below `walk_budget`, so a larger
+/// configured budget overrides the ceiling), where `sweep_pumps = max(1, pumps_per_ttl / 2)`
 /// so a sweep takes at most half a window. The TTL is stretched only when even
 /// the ceiling cannot cover the registry in `sweep_pumps` rounds:
 /// `ttl = ttl_secs * rows.div_ceil(examine_cap * sweep_pumps).max(1)`.
