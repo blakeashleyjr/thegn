@@ -8889,29 +8889,7 @@ fn launch_spec_full_with_db_impl(
                 &dir,
                 !loc.is_remote(),
             );
-            for failed in &preparation.failed {
-                let failed = failed.to_string_lossy();
-                resolved.mounts.retain(|mount| mount.dest != failed);
-            }
-            let (pins, _) = thegn_core::sandbox_mounts::agent_exec_config_paths(provider.id, &dir);
-            for path in pins {
-                let path = path.to_string_lossy().into_owned();
-                if preparation
-                    .failed
-                    .iter()
-                    .any(|failed| failed.to_string_lossy() == path)
-                {
-                    continue;
-                }
-                if !resolved.mounts.iter().any(|mount| mount.dest == path) {
-                    resolved.mounts.push(thegn_core::sandbox::Mount {
-                        host: path.clone(),
-                        dest: path,
-                        ro: true,
-                        cache: false,
-                    });
-                }
-            }
+            crate::agent_exec_config::apply_prepared_mounts(&mut resolved.mounts, &preparation);
             for notice in preparation.notices {
                 crate::launch_notice::post(worktree, &notice);
             }
