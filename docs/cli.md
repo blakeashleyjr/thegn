@@ -358,13 +358,16 @@ Classification is evidence-based, and every row prints its reason:
 
 - **Owner** — checkout lanes use their own git checkout (`HEAD`'s branch), read
   from a `.git` directory or a linked worktree's `gitdir:` file. Bare target
-  lanes use a `.thegn-lane-owner` JSON marker with `creator_path`, `worktree_id`,
-  `created_at` and `last_used_at` (Unix seconds). A marked bare lane is eligible
-  only if its creator path is absolute, its parent exists, the creator is gone,
-  the marker is older than the recent-activity window, and the lane has no
-  `.git`, `Cargo.toml`, `src/` or `.rs` file. Missing or unreadable markers and
-  unverifiable creators remain unknown. Symlinked lane entries are listed as
-  unknown and never followed.
+  lanes use a `.thegn-lane-owner` regular JSON file with `creator_path`,
+  `worktree_id`, `created_at` and `last_used_at` (Unix seconds), read without
+  following symlinks and bounded in size. The host refuses to publish a marker
+  over that size limit and keeps any existing marker when it refuses. A marked
+  bare lane is eligible only if its creator path is absolute, its parent
+  exists, the creator is gone, the marker is older than the recent-activity
+  window, and the lane has no `.git`, `Cargo.toml`, `src/` or `.rs` file.
+  Missing, unreadable, symlinked, oversized, unregistered or mismatched markers
+  and unverifiable creators remain unknown. Symlinked lane entries are listed
+  as unknown and never followed.
 - **Activity** — Cargo's per-profile `.cargo-lock` first (a `try_lock` that
   fails means a build is running; the probe never waits and releases
   immediately), then the newest write anywhere in the lane, compared against the

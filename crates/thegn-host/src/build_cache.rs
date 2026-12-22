@@ -184,6 +184,32 @@ fn compiler_cache_mounts(existing: &[Mount], dirs: &CompilerCacheDirs) -> Vec<Mo
     out
 }
 
+/// Longest fallback line the doctor reports. The host-written wrapper emits a
+/// short fixed ASCII sentence, so anything longer is not its output.
+const FALLBACK_LINE_MAX_CHARS: usize = 160;
+
+/// Reduce one line of a sandbox-writable fallback log to text that is safe to
+/// print on the operator's terminal. The log directory is the one part of the
+/// wrapper plumbing a sandbox may write, so its content is untrusted: control
+/// bytes (ESC, BEL, CR) would otherwise reach `thegn doctor` output verbatim and
+/// drive the host terminal. Only printable ASCII survives; every other
+/// character becomes `?`, and the result is trimmed and length-capped.
+fn display_safe_fallback_line(raw: &str) -> String {
+    raw.trim()
+        .chars()
+        .take(FALLBACK_LINE_MAX_CHARS)
+        .map(|c| {
+            if c == ' ' || c.is_ascii_graphic() {
+                c
+            } else {
+                '?'
+            }
+        })
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
 /// The newest runtime-fallback line any sandbox has recorded under `base`.
 /// Every sandbox writes its own log, so the doctor reports the most recent one.
 fn latest_fallback_line(base: &Path) -> Option<String> {
@@ -196,8 +222,10 @@ fn latest_fallback_line(base: &Path) -> Option<String> {
             let bytes = read_bounded_regular_file(&log, 4096)?;
             let text = String::from_utf8(bytes).ok()?;
             // The sandbox owns this file, and the doctor prints the line on
-            // the host terminal: keep it plain text of a bounded length.
+            // the host terminal. Apply shared control/bidi/whitespace
+            // sanitization, then enforce the stricter printable-ASCII cap.
             let line = thegn_core::inbox::sanitize_text(text.lines().last()?, FALLBACK_LINE_CHARS);
+            let line = display_safe_fallback_line(&line);
             if line.is_empty() {
                 return None;
             }
@@ -1063,6 +1091,36 @@ mod tests {
     }
 
     #[test]
+    fn fallback_line_from_a_sandbox_cannot_carry_terminal_controls() {
+        // The fallback log is sandbox-writable. A hostile sandbox plants escape
+        // sequences in it; the doctor prints the line on the host terminal.
+        let base = tempfile::tempdir().unwrap();
+        let dir = base.path().join("hostile").join(LOG_DIR);
+        std::fs::create_dir_all(&dir).unwrap();
+        let hostile = format!(
+            "first line\n\u{1b}]0;owned\u{7}\u{1b}[2J\rsccache ok\u{202e}\u{9b}31m {}\n",
+            "x".repeat(4000)
+        );
+        assert!(hostile.len() <= 4096, "fixture must fit the read cap");
+        std::fs::write(dir.join(FALLBACK_LOG), hostile).unwrap();
+
+        let line = latest_fallback_line(base.path()).expect("a line is still reported");
+        assert!(
+            line.chars().all(|c| c == ' ' || c.is_ascii_graphic()),
+            "{line:?}"
+        );
+        assert!(line.contains("sccache ok"), "{line:?}");
+        assert!(line.chars().count() <= FALLBACK_LINE_MAX_CHARS);
+
+        // The wrapper's own sentence is reported unchanged.
+        let genuine = "sccache transport unavailable after exit 2; retried compiler directly";
+        assert_eq!(display_safe_fallback_line(genuine), genuine);
+        // A line of nothing but controls is still a recorded fallback, shown inert.
+        assert_eq!(display_safe_fallback_line("\u{1b}\u{7}"), "??");
+        assert_eq!(display_safe_fallback_line(" \t "), "");
+    }
+
+    #[test]
     fn fallback_reader_requires_regular_file_and_caps_bytes() {
         let temp = tempfile::tempdir().unwrap();
         let regular = temp.path().join("fallback.log");
@@ -1842,7 +1900,10 @@ mod tests {
 
         std::fs::write(dir.join(FALLBACK_LOG), "x".repeat(4000)).unwrap();
         let line = latest_fallback_line(base.path()).unwrap();
-        assert_eq!(line.chars().count(), FALLBACK_LINE_CHARS);
+        assert_eq!(
+            line.chars().count(),
+            FALLBACK_LINE_CHARS.min(FALLBACK_LINE_MAX_CHARS)
+        );
 
         // A line with nothing printable is no fallback at all.
         std::fs::write(dir.join(FALLBACK_LOG), "\x1b\x07\n").unwrap();

@@ -180,7 +180,7 @@ pub fn lanes(worktree_arg: Option<String>, json: bool, apply: bool) -> Result<()
         return super::emit_json(&report);
     }
     if report.lanes.is_empty() {
-        outln!("No build lanes under {}.", report.root);
+        outln!("No build lanes under {}.", terminal_line(&report.root));
         return Ok(());
     }
     outln!(
@@ -191,15 +191,7 @@ pub fn lanes(worktree_arg: Option<String>, json: bool, apply: bool) -> Result<()
         "ELIGIBILITY"
     );
     for lane in &report.lanes {
-        outln!(
-            "{:>10}  {:>10}  {:<9}  {:<11}  {} — {}",
-            disk::human(lane.bytes),
-            disk::human(lane.build_bytes),
-            lane.activity,
-            lane.eligibility,
-            lane_label(lane),
-            lane.reason
-        );
+        outln!("{}", lane_display_line(lane));
     }
     outln!(
         "{} lane(s): {} total, {} build output, {} eligible; scan {} ms (apparent file bytes)",
@@ -747,20 +739,15 @@ fn run_lane_apply(root: &std::path::Path, report: &LaneReport, now: u64, json: b
         return Ok(());
     }
     if report.lanes.is_empty() {
-        outln!("No build lanes under {}.", report.root);
+        outln!("No build lanes under {}.", terminal_line(&report.root));
         return Ok(());
     }
-    outln!("Build lane cleanup in {}", report.root);
+    outln!("Build lane cleanup in {}", terminal_line(&report.root));
     for removal in &applied.removed {
-        outln!(
-            "reclaimed {}  {} — {}",
-            disk::human(removal.bytes),
-            removal.lane,
-            removal.path
-        );
+        outln!("{}", removed_display_line(removal));
     }
     for skipped in &applied.skipped {
-        outln!("skipped   {} — {}", skipped.lane, skipped.reason);
+        outln!("{}", skipped_display_line(skipped));
     }
     outln!(
         "Reclaimed {} apparent bytes across {} lane(s); {} lane(s) left untouched; apply {} ms.",
@@ -1016,6 +1003,42 @@ fn lane_label(lane: &LaneRow) -> String {
         None if lane.owner.is_some() => format!("{} (detached)", lane.lane),
         None => format!("{} (owner unknown)", lane.lane),
     }
+}
+
+/// Neutralize terminal controls in one human-readable output line. Lane names,
+/// branches, owner paths and parser errors all come from directories or marker
+/// files a sandbox can write; the JSON form escapes controls itself and keeps
+/// the exact identities the filesystem and registry checks use.
+fn terminal_line(line: &str) -> String {
+    thegn_core::terminal_text::display_text(line).into_owned()
+}
+
+/// Render one lane row for the terminal.
+fn lane_display_line(lane: &LaneRow) -> String {
+    terminal_line(&format!(
+        "{:>10}  {:>10}  {:<9}  {:<11}  {} — {}",
+        disk::human(lane.bytes),
+        disk::human(lane.build_bytes),
+        lane.activity,
+        lane.eligibility,
+        lane_label(lane),
+        lane.reason
+    ))
+}
+
+/// Render one `--apply` removal line for the terminal.
+fn removed_display_line(removal: &LaneRemoval) -> String {
+    terminal_line(&format!(
+        "reclaimed {}  {} — {}",
+        disk::human(removal.bytes),
+        removal.lane,
+        removal.path
+    ))
+}
+
+/// Render one `--apply` skip line for the terminal.
+fn skipped_display_line(skipped: &LaneSkip) -> String {
+    terminal_line(&format!("skipped   {} — {}", skipped.lane, skipped.reason))
 }
 
 /// `thegn disk [--worktree P] [--all]` — measure and print worktree sizes,
@@ -1901,6 +1924,59 @@ mod lane_tests {
         );
         assert!(applied.reclaimed_bytes > 0);
         assert!(!lane.exists());
+    }
+
+    #[test]
+    fn a_hostile_owner_marker_cannot_inject_terminal_controls_into_human_output() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("target").join("lanes");
+        let lane = bare_lane(&root, "bare");
+        let hostile = "\u{1b}]0;owned\u{7}";
+        let owner = thegn_core::disk::LaneOwner {
+            creator_path: hostile.to_string(),
+            worktree_id: hostile.to_string(),
+            created_at: 1,
+            last_used_at: 1,
+        };
+        thegn_core::disk::write_lane_owner(&lane, &owner).unwrap();
+        backdate(&root, three_days_ago());
+        let now = u64::try_from(thegn_core::util::now()).unwrap();
+        let report = report_for(&root, now);
+        let bare = row(&report.lanes, "bare");
+        assert_eq!(bare.eligibility, "unknown");
+        assert!(
+            bare.reason.contains(hostile),
+            "the exact owner identity must reach the reason: {}",
+            bare.reason
+        );
+
+        let report_line = lane_display_line(bare);
+        assert!(
+            !report_line.chars().any(char::is_control),
+            "{report_line:?}"
+        );
+        assert!(!report_line.contains('\u{1b}'), "{report_line:?}");
+
+        let skip = LaneSkip {
+            lane: bare.lane.clone(),
+            eligibility: bare.eligibility.to_string(),
+            reason: bare.reason.clone(),
+        };
+        let skip_line = skipped_display_line(&skip);
+        assert!(!skip_line.chars().any(char::is_control), "{skip_line:?}");
+
+        let removal = LaneRemoval {
+            lane: bare.lane.clone(),
+            path: format!("{}/{hostile}", bare.path),
+            bytes: 17,
+        };
+        let removal_line = removed_display_line(&removal);
+        assert!(
+            !removal_line.chars().any(char::is_control),
+            "{removal_line:?}"
+        );
+        // best-effort: test cleanup: scratch removal must never fail the test
+        let _ = std::fs::remove_dir_all(temp.path());
     }
 
     #[test]
