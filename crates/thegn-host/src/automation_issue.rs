@@ -153,7 +153,7 @@ pub(crate) fn emit_matched(
     if !wanted(&config_rules, &lead_rules, autopilot_enabled) {
         return;
     }
-    let overflow = core::overflow_count(old, new, ctx.had_cache);
+    let (changed, overflow) = core::matched_candidates_with_overflow(old, new, ctx.had_cache);
     if overflow > 0 {
         tracing::info!(
             target: "thegn::automation",
@@ -163,7 +163,6 @@ pub(crate) fn emit_matched(
         );
     }
     let now = thegn_core::util::now();
-    let changed = core::matched_candidates(old, new, ctx.had_cache);
     // Keep the legacy refresh driver's retry behavior: paused or budget-
     // refused issues have no once-per-key transition, so submit them again on
     // the next refresh. Select eligible issues before applying the cap, or an

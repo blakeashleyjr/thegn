@@ -145,6 +145,8 @@ fn os_supported(family: MetricFamily) -> bool {
     match family {
         // Linux-only: `/proc/vmstat pgsteal_direct`.
         MetricFamily::Reclaim => cfg!(target_os = "linux"),
+        // The shared cpufreq policy reader is currently Linux-only.
+        MetricFamily::Frequency => cfg!(target_os = "linux"),
         // Unix-only: `getloadavg`.
         MetricFamily::Load => cfg!(unix),
         // Everything else is attempted on every supported OS (GPU tries sysfs,
@@ -457,6 +459,25 @@ mod tests {
         assert_eq!(
             coverage_with_collectors(&snapshot, &health),
             coverage(&snapshot)
+        );
+    }
+
+    #[test]
+    fn explicit_frequency_platform_absence_reaches_coverage() {
+        use crate::collect::{
+            COLLECTORS, CollectorId,
+            health::{Absent, Health},
+        };
+
+        let snapshot = StatsSnapshot::default();
+        let mut health = [Health::Absent(Absent::NotImplemented); COLLECTORS];
+        health[CollectorId::CpuFreq.index()] = Health::Absent(Absent::NotOnThisOs);
+        assert_eq!(
+            cov(
+                &coverage_with_collectors(&snapshot, &health),
+                MetricFamily::Frequency
+            ),
+            Coverage::Absent(AbsentReason::NotOnThisOs)
         );
     }
 

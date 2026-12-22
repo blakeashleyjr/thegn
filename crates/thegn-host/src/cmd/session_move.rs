@@ -22,6 +22,8 @@ use thegn_svc::control::SessionInfo;
 use thegn_svc::control::client::ControlClient;
 
 use super::session::SessionAction;
+use super::session_move_prefs::{self as prefs_leg, PrefsAudit, PrefsLeg};
+use crate::client_prefs::FileStore;
 
 const OPAQUE_PAYLOAD_WARNING: &str = "opaque pane commands, scrollback, dispatch reports, and notes are carried unchanged and are not included in this audit";
 const HISTORY_DROPPED_NOTICE: &str = "content history is dropped by default (pass --include-history to include it); history contents are not included in this audit";
@@ -81,6 +83,9 @@ struct MigrationAudit {
     include_history: bool,
     opaque_payload_warning: String,
     notification: NotificationAudit,
+    /// Sidebar pins and collapse marks, which live in the client preferences
+    /// rather than the database.
+    client_prefs: PrefsAudit,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
 }
@@ -114,6 +119,7 @@ impl MigrationAudit {
                 status: "not_attempted".to_string(),
                 warning: None,
             },
+            client_prefs: PrefsAudit::nothing(),
             error: None,
         }
     }
@@ -157,7 +163,25 @@ pub async fn run(_cfg: &Config, action: SessionAction) -> Result<()> {
         Db::open().context("open source profile database")?
     };
     let session = thegn_core::db::session();
-    let bundle = source_db.migration_snapshot(&source.name, &target.name, &session, &worktree)?;
+    let mut bundle =
+        source_db.migration_snapshot(&source.name, &target.name, &session, &worktree)?;
+    // Each profile's client preferences, read without writing. A profile whose
+    // document already imported the legacy sidebar rows keeps its pins and
+    // collapse marks there, so the database copies are dead: neither carried
+    // nor allowed to conflict.
+    let source_side = prefs_leg::Side::read(FileStore::in_dir(
+        thegn_core::util::xdg_state_home().join("thegn"),
+    ));
+    let target_side = prefs_leg::Side::read(FileStore::in_dir(
+        target_db_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_default(),
+    ));
+    if source_side.sidebar_migrated() {
+        bundle.ui_state.clear();
+        bundle.ui_state_in_prefs = true;
+    }
     let history = if include_history {
         HistoryPolicy::Include
     } else {
@@ -192,11 +216,19 @@ pub async fn run(_cfg: &Config, action: SessionAction) -> Result<()> {
         })?
     };
 
-    let target_state = target_db
+    let mut target_state = target_db
         .as_ref()
         .map(|db| db.migration_target_snapshot(&session, &worktree))
         .transpose()?
         .unwrap_or_default();
+    if target_side.sidebar_migrated() {
+        target_state.ui_state.clear();
+    }
+    let group_names: Vec<String> = bundle
+        .groups
+        .iter()
+        .map(|group| group.name.clone())
+        .collect();
     let plan = match plan_migration(bundle, target_state, history) {
         Ok(plan) => plan,
         Err(conflict) => return fail(&mut audit, json, &conflict.to_string(), false),
@@ -213,6 +245,16 @@ pub async fn run(_cfg: &Config, action: SessionAction) -> Result<()> {
         }
     };
     audit.resumed = plan.resumed;
+
+    let selection = source_side.selection(&group_names).unwrap_or_default();
+    let leg_plan = prefs_leg::plan(
+        &selection,
+        &source_side,
+        &target_side,
+        profile::instance_running_at(&target),
+    );
+    let prefs_move = PrefsLeg::new(leg_plan, selection, source_side, target_side);
+    audit.client_prefs = prefs_move.audit();
 
     let (source_client, listed) = source_daemon(&source_db, &refs).await?;
     let live_ids = live_session_ids(&listed, &refs, &worktree);
@@ -260,10 +302,15 @@ pub async fn run(_cfg: &Config, action: SessionAction) -> Result<()> {
             target_db_path.display()
         )
     })?;
-    if let Err(error) = commit_target_then_cleanup(&source_db, &target_db, &plan, &mut audit) {
+    if let Err(error) =
+        commit_target_then_cleanup(&source_db, &target_db, &plan, &mut audit, &mut |audit| {
+            prefs_move.carry(&mut audit.client_prefs)
+        })
+    {
         let retryable = audit.target_committed;
-        return fail(&mut audit, json, &error.to_string(), retryable);
+        return fail(&mut audit, json, &format!("{error:#}"), retryable);
     }
+    prefs_move.release(&mut audit.client_prefs);
 
     audit.notification = notify_target(
         &target_db_path,
@@ -292,7 +339,13 @@ fn source_migration_guard(
 }
 
 fn fill_bundle_audit(audit: &mut MigrationAudit, bundle: &MigrationBundle, history: HistoryPolicy) {
-    let imported = thegn_core::session_migration::imported_bundle(bundle, history);
+    // `imported_bundle(bundle, history)` copies the whole bundle (including
+    // scrollback) only to clear `notes` under Drop; count the kept note rows
+    // directly so the preflight audit never copies opaque payloads.
+    let dispatch_notes = match history {
+        HistoryPolicy::Include => bundle.notes.len(),
+        HistoryPolicy::Drop => 0,
+    };
     audit.groups = bundle
         .groups
         .iter()
@@ -304,16 +357,20 @@ fn fill_bundle_audit(audit: &mut MigrationAudit, bundle: &MigrationBundle, histo
         group_tabs: bundle.groups.iter().map(|group| group.tabs.len()).sum(),
         ui_state: bundle.ui_state.len(),
         dispatches: bundle.dispatches.len(),
-        dispatch_notes: imported.notes.len(),
+        dispatch_notes,
         attention: 0,
     };
 }
 
+/// Target import, read-back confirmation, then `carry_prefs` (the client
+/// preferences leg), and only then the source cleanup: every step that can
+/// fail and be retried runs while the source is still intact.
 fn commit_target_then_cleanup(
     source_db: &dyn SessionMigrationStore,
     target_db: &dyn SessionMigrationStore,
     plan: &thegn_core::session_migration::MigrationPlan,
     audit: &mut MigrationAudit,
+    carry_prefs: &mut dyn FnMut(&mut MigrationAudit) -> Result<()>,
 ) -> Result<()> {
     let imported = target_db
         .import_migration(plan)
@@ -334,6 +391,9 @@ fn commit_target_then_cleanup(
         bail!("target import read-back did not match its sanitized fingerprint");
     }
     audit.target_confirmed = true;
+
+    carry_prefs(audit)
+        .context("client preferences were not carried; the source is intact, rerun the move")?;
 
     let cleanup = source_db
         .cleanup_migration(&plan.bundle)
@@ -708,6 +768,13 @@ fn human_report(audit: &MigrationAudit) -> String {
         "  opaque payload warning: {}",
         audit.opaque_payload_warning
     ));
+    lines.push(format!(
+        "  client prefs: {} (pins={} collapsed={})",
+        audit.client_prefs.status, audit.client_prefs.pins, audit.client_prefs.collapsed
+    ));
+    if let Some(warning) = &audit.client_prefs.warning {
+        lines.push(format!("  prefs warning: {}", terminal_safe(warning)));
+    }
     lines.push(format!("  notification: {}", audit.notification.status));
     if let Some(warning) = &audit.notification.warning {
         lines.push(format!("  warning: {}", terminal_safe(warning)));
@@ -1097,7 +1164,8 @@ mod tests {
         let target = FakeStore::new(Arc::clone(&events));
         let mut audit = MigrationAudit::new("source", "target", "/worktree", false);
 
-        commit_target_then_cleanup(&source, &target, &empty_plan(), &mut audit).unwrap();
+        commit_target_then_cleanup(&source, &target, &empty_plan(), &mut audit, &mut |_| Ok(()))
+            .unwrap();
         assert_eq!(
             *events.lock().unwrap(),
             vec!["target_import", "target_confirm", "source_cleanup"]
@@ -1105,6 +1173,68 @@ mod tests {
         assert!(audit.target_committed);
         assert!(audit.target_confirmed);
         assert!(audit.source_deleted);
+    }
+
+    #[test]
+    fn client_prefs_are_carried_after_confirmation_and_before_source_cleanup() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let source = FakeStore::new(Arc::clone(&events));
+        let target = FakeStore::new(Arc::clone(&events));
+        let mut audit = MigrationAudit::new("source", "target", "/worktree", false);
+        let log = Arc::clone(&events);
+
+        commit_target_then_cleanup(&source, &target, &empty_plan(), &mut audit, &mut |_| {
+            log.lock().unwrap().push("prefs_carry");
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                "target_import",
+                "target_confirm",
+                "prefs_carry",
+                "source_cleanup"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_failed_prefs_carry_leaves_the_source_intact_and_the_move_retryable() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let source = FakeStore::new(Arc::clone(&events));
+        let target = FakeStore::new(Arc::clone(&events));
+        let mut audit = MigrationAudit::new("source", "target", "/worktree", false);
+
+        let error =
+            commit_target_then_cleanup(&source, &target, &empty_plan(), &mut audit, &mut |_| {
+                bail!("disk full")
+            })
+            .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("client preferences were not carried"));
+        assert!(message.contains("disk full"));
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["target_import", "target_confirm"]
+        );
+        assert!(audit.target_confirmed);
+        assert!(!audit.source_deleted);
+    }
+
+    #[test]
+    fn the_human_and_json_audit_report_the_prefs_leg() {
+        let mut audit = MigrationAudit::new("source", "target", "/worktree", false);
+        audit.client_prefs.status = "carried".into();
+        audit.client_prefs.pins = 2;
+        audit.client_prefs.collapsed = 1;
+        audit.client_prefs.warning = Some("careful\nforged".into());
+        let human = human_report(&audit);
+        assert!(human.contains("client prefs: carried (pins=2 collapsed=1)"));
+        assert!(human.contains("prefs warning: careful\\nforged"));
+        let json = serde_json::to_value(&audit).unwrap();
+        assert_eq!(json["client_prefs"]["status"], "carried");
+        assert_eq!(json["client_prefs"]["pins"], 2);
     }
 
     #[test]
@@ -1117,8 +1247,14 @@ mod tests {
         };
         let mut audit = MigrationAudit::new("source", "target", "/worktree", false);
 
-        let error =
-            commit_target_then_cleanup(&source, &target, &empty_plan(), &mut audit).unwrap_err();
+        let error = commit_target_then_cleanup(
+            &source,
+            &target,
+            &empty_plan(),
+            &mut audit,
+            &mut |_| Ok(()),
+        )
+        .unwrap_err();
         assert!(error.to_string().contains("read-back"));
         assert_eq!(
             *events.lock().unwrap(),
@@ -1139,8 +1275,14 @@ mod tests {
         let target = FakeStore::new(Arc::clone(&events));
         let mut audit = MigrationAudit::new("source", "target", "/worktree", false);
 
-        let error =
-            commit_target_then_cleanup(&source, &target, &empty_plan(), &mut audit).unwrap_err();
+        let error = commit_target_then_cleanup(
+            &source,
+            &target,
+            &empty_plan(),
+            &mut audit,
+            &mut |_| Ok(()),
+        )
+        .unwrap_err();
         assert!(error.to_string().contains("database busy"));
         assert!(audit.target_confirmed);
         assert!(!audit.source_deleted);
@@ -1299,6 +1441,7 @@ mod tests {
                 }],
             }],
             ui_state: Vec::new(),
+            ui_state_in_prefs: false,
             dispatches: vec![MigrationDispatch {
                 source_id: 1,
                 issue_id: "issue".into(),
@@ -1346,6 +1489,27 @@ mod tests {
             "SECRET_PIN",
         ] {
             assert!(!encoded.contains(secret), "audit leaked {secret}");
+        }
+    }
+
+    #[test]
+    fn fill_bundle_audit_does_not_clone_large_scrollback() {
+        const PAYLOAD_BYTES: usize = 1024 * 1024;
+        let mut tab = migration_tab(0, "");
+        tab.scrollback_snapshot = "s".repeat(PAYLOAD_BYTES);
+        let bundle = migration_bundle_with_tabs(vec![tab]);
+        for policy in [HistoryPolicy::Drop, HistoryPolicy::Include] {
+            let mut audit = MigrationAudit::new("source", "target", "/worktree", false);
+            let (_, counts) = crate::proc_workload_alloc::measure(|| {
+                fill_bundle_audit(&mut audit, &bundle, policy);
+            });
+            assert_eq!(audit.counts.group_tabs, 1);
+            assert_eq!(audit.counts.dispatch_notes, 0);
+            assert!(
+                counts.requested_bytes < (PAYLOAD_BYTES / 4) as u64,
+                "{policy:?} audit allocated {} bytes for a {PAYLOAD_BYTES}-byte scrollback payload",
+                counts.requested_bytes
+            );
         }
     }
 
@@ -1495,6 +1659,7 @@ mod tests {
                 tabs,
             }],
             ui_state: Vec::new(),
+            ui_state_in_prefs: false,
             dispatches: Vec::new(),
             notes: Vec::new(),
             pin_state: None,

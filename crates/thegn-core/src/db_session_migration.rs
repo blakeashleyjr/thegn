@@ -318,12 +318,18 @@ impl SessionMigrationStore for Db {
         // IMMEDIATE for the same reason as `import_migration`: the equality
         // check and the deletes must share one write-locked snapshot.
         self.transaction_immediate(|db| {
-            let current = db.migration_snapshot(
+            let mut current = db.migration_snapshot(
                 &bundle.source_profile,
                 &bundle.target_profile,
                 &bundle.session_name,
                 &bundle.worktree_path,
             )?;
+            if bundle.ui_state_in_prefs {
+                // The bundle excluded the (dead) database sidebar rows; compare
+                // like with like. Only rows the bundle lists are ever deleted.
+                current.ui_state.clear();
+                current.ui_state_in_prefs = true;
+            }
             if current != *bundle {
                 anyhow::bail!("source migration state changed after preflight; refusing cleanup");
             }
@@ -1328,6 +1334,48 @@ mod tests {
             )
             .unwrap();
         assert_eq!(remaining, 1);
+    }
+
+    #[test]
+    fn cleanup_ignores_dead_sidebar_rows_when_the_bundle_excluded_them() {
+        let source = Db::open_memory().unwrap();
+        source
+            .conn()
+            .execute_batch(
+                "INSERT INTO tab_groups(session_name,name,kind,worktree,ordinal,active_tab)
+                   VALUES('default','g','worktree','/w',0,0);
+                 INSERT INTO ui_state(scope,key,value) VALUES
+                   ('sidebar','collapse:g','1'),('sidebar','pin:g','1');",
+            )
+            .unwrap();
+        let mut bundle = source
+            .migration_snapshot("default", "target", "default", "/w")
+            .unwrap();
+        assert_eq!(
+            bundle.ui_state.len(),
+            2,
+            "the snapshot selects the group's rows"
+        );
+
+        // Without the marker, a bundle whose sidebar rows were dropped no
+        // longer matches the source and cleanup refuses.
+        bundle.ui_state.clear();
+        let error = source.cleanup_migration(&bundle).unwrap_err();
+        assert!(error.to_string().contains("changed after preflight"));
+
+        // With it (the profile's pins live in client preferences), cleanup
+        // removes the group and leaves the dead rows alone.
+        bundle.ui_state_in_prefs = true;
+        source.cleanup_migration(&bundle).unwrap();
+        let (groups, rows): (i64, i64) = source
+            .conn()
+            .query_row(
+                "SELECT (SELECT count(*) FROM tab_groups), (SELECT count(*) FROM ui_state)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((groups, rows), (0, 2));
     }
 
     #[test]

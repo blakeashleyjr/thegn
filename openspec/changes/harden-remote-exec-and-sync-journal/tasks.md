@@ -16,5 +16,8 @@
 ## 3. Live verification
 
 - [ ] 3.1 Sync journal pulls back after a UI restart on a real sprite
+  - Evidence status (2026-12-18): no matching sanitized receipt was found in the tracked worktree's provider-live audits or issue handoff. The intended test-account configuration and authorization for a paid check are not available here. Keep this unchecked; run on that account when authorized and attach the sanitized receipt with the case output and inventory result.
 - [ ] 3.2 Two-account `sprite-exec` routes to the owning account
+  - Evidence status (2026-12-18): no matching sanitized receipt was found in the tracked worktree's provider-live audits or issue handoff. The intended test-account configuration and authorization for a paid check are not available here. Keep this unchecked; run on that account when authorized and attach the sanitized receipt with the case output and inventory result.
 - [ ] 3.3 A failed provision shows stderr
+  - Evidence status (2026-12-18): no matching sanitized receipt was found in the tracked worktree's provider-live audits or issue handoff. The intended test-account configuration and authorization for a paid check are not available here. Keep this unchecked; run on that account when authorized and attach the sanitized receipt with the case output and inventory result.

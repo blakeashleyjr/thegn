@@ -40,6 +40,36 @@ when apply/run exits with an ordinary already-exists error.
 - **THEN** the helper remains running, while a command that exceeds its
   deadline still has its process group terminated
 
+### Requirement: Selected worktree placement inspection is read-only and selection-bound
+
+thegn SHALL expose a fresh broker dry-run and the latest recorded placement
+decision for the exact selected worktree through a read-only control route and
+the native GUI. The GUI SHALL show the worktree identity, chosen placement,
+and every eligible or excluded candidate reason. It SHALL distinguish the
+fresh plan, the last recorded decision, and unavailable data. Replies for a
+worktree that is no longer selected MUST be discarded. Inspection MUST NOT
+reserve capacity or append a placement event.
+
+#### Scenario: Fresh plan and recorded decision are distinct
+
+- **WHEN** a selected worktree has an available planner and a recorded event
+- **THEN** the GUI labels and renders the fresh dry-run separately from the
+  latest persisted decision and its candidate reasons
+
+#### Scenario: Planner disabled and history empty
+
+- **WHEN** the placement engine is disabled and no decision exists for the
+  selected worktree
+- **THEN** the GUI reports that the fresh plan is unavailable and that no
+  decision has been recorded
+
+#### Scenario: Selection changes before the reply
+
+- **WHEN** the user selects another worktree while placement inspection is in
+  flight
+- **THEN** the reply for the former selection does not open or replace the
+  current inspection
+
 ### Requirement: Placement decisions are pure, deterministic, and explainable
 
 thegn SHALL compute every placement decision (dedicated / packed /
@@ -82,9 +112,11 @@ co-tenancy, and dedicated exclusivity, so that two concurrent spawns racing
 for the last slot resolve to exactly one winner; the loser MUST re-rank and
 retry bounded times before falling to the exhaustion policy. A reservation
 whose driver dies MUST be swept after a TTL.
-Memory floors and optional memory ceilings MUST be persisted exactly; values
-outside SQLite's signed integer range MUST be rejected before the ledger is
-modified, including for forced pinned reservations.
+Memory floors MUST be persisted exactly, and values outside SQLite's signed
+integer range MUST be rejected before the ledger is modified, including for
+forced pinned reservations. Optional memory ceilings MUST round-trip bit-exact
+as `u64` through the ledger, including values above `i64::MAX`, and guarded
+release MUST compare the observed ceiling using the same bit-exact encoding.
 
 #### Scenario: Two spawns race for the last slot
 
@@ -111,10 +143,17 @@ numeric boundary and is not covered by this in-memory guarantee.
 
 #### Scenario: Unrepresentable memory request leaves the ledger unchanged
 
-- **WHEN** a reservation or forced pin requests a memory floor or optional
-  ceiling greater than `i64::MAX`
+- **WHEN** a reservation or forced pin requests a memory floor greater than
+  `i64::MAX`
 - **THEN** the request is rejected without inserting or replacing a tenancy
   row, and existing reserved totals remain intact
+
+#### Scenario: Oversized optional memory ceiling round-trips and releases
+
+- **WHEN** a reservation or forced pin requests an optional memory ceiling
+  greater than `i64::MAX`
+- **THEN** the stored tenancy reads the ceiling back as the exact same `u64`
+  and a compare-and-swap release matching the observed row succeeds
 
 ### Requirement: Hosts with unknown specs never pack
 
@@ -159,6 +198,32 @@ The controller ceiling MUST compose with the provider's independent
 per-account create ceiling; configuring `max_hosts` MUST NOT replace or weaken
 the provider ceiling. An explicit provider refusal before submission retires
 the controller admission, while an ambiguous create result retains it.
+
+Config validation SHALL warn about a template lane that can never create a
+host: a provider that is not a sizable VPS kind, a `size` that is not a valid
+plan slug, or a `cpu` or `memory` that does not parse. It SHALL warn when an
+entry omits `size` or sets it to `"auto"`: the provider's default plan is
+created, the declared `cpu`/`memory` is still used for capacity accounting,
+and no concrete `provider:size` price entry can match. It SHALL also warn when
+two entries share a provider and size, because a lane is keyed by provider and
+size alone and the two entries then share one host count and one create-failure
+cooldown.
+
+#### Scenario: Inert template lane is reported by config validation
+
+- **WHEN** a `[[placement.autoscale.managed]]` entry has an invalid `size`
+  slug, has an unparseable `cpu` or `memory`, names a provider that is not a
+  sizable VPS kind, or repeats an earlier entry's provider and size
+- **THEN** config validation reports a warning naming
+  `placement.autoscale.managed[<index>]`
+
+#### Scenario: Default-size template lane is reported by config validation
+
+- **WHEN** a `[[placement.autoscale.managed]]` entry omits `size` or sets it
+  to `"auto"`
+- **THEN** config validation reports a warning naming
+  `placement.autoscale.managed[<index>].size` that the provider's default plan
+  is created and capacity/price accounting expects an explicit plan
 
 #### Scenario: Lane failure fails over and fails back
 
@@ -692,6 +757,13 @@ finite, non-negative amount in USD; zero means uncapped. Config validation and
 checked host config admission MUST reject negative or non-finite values and
 name `zone.<name>.budget.limit_compute_cost` in the diagnostic.
 
+The global `[placement] max_monthly_spend` cap and every `[placement.price]`
+rate MUST likewise be finite, non-negative amounts in USD. Config validation
+and checked host config admission MUST reject a negative or non-finite value
+and name `placement.max_monthly_spend` or `placement.price.<key>` in the
+diagnostic, because such a cap reads as uncapped and such a rate meters a paid
+host at zero.
+
 The background placement sync and `placement budget` CLI MUST apply the same
 config reconciliation: positive global and zone caps are written, while
 non-positive global caps, configured zones without a positive cap, and capped
@@ -747,6 +819,13 @@ Provider and worktree ledger scopes are not changed by config reconciliation.
 - **WHEN** a zone's `budget.limit_compute_cost` is negative, NaN, or infinite
 - **THEN** config validation and checked host config admission reject it with
   `zone.<name>.budget.limit_compute_cost` in the diagnostic
+
+#### Scenario: Invalid global spend cap or price rate is refused by config validation
+
+- **WHEN** `[placement] max_monthly_spend` or a `[placement.price]` rate is
+  negative, NaN, or infinite
+- **THEN** config validation rejects it with `placement.max_monthly_spend` or
+  `placement.price.<key>` in the diagnostic
 
 #### Scenario: Relative placement target resolves to its Git worktree root
 

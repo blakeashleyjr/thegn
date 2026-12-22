@@ -1,0 +1,10 @@
+window "thegn"
+  dialog "Shares" [modal]
+    button "Close" (actionable)
+    text "Live: Shares data is current"
+    listbox "Shares and forwards"
+      listboxoption "share · port 3000, https://preview.example.test/app · owner merry-stream · expires in 1m" [focused, selected] (actionable)
+      listboxoption "forward · 8080 → 18080, no browser URL · owner quiet-river" (actionable)
+      listboxoption "share · port 5173, https://docs.example.test/preview/very/long/path/that/keeps/going · owner bright-field · expires in 60m" (actionable)
+    link "Open share URL: https://preview.example.test/app" (actionable)
+    link "Open share URL: https://docs.example.test/preview/very/long/path/that/keeps/going" (actionable)

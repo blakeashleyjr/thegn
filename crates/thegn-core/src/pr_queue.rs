@@ -1038,6 +1038,8 @@ mod tests {
         PrStatus {
             number: 7,
             title: "t".into(),
+            body: None,
+            labels: Vec::new(),
             state: "OPEN".into(),
             url: "u".into(),
             author: None,

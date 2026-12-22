@@ -80,6 +80,28 @@ Every bindable action id SHALL be claimed by some non-generated page's `actions:
 - **WHEN** a page claims an id its body never mentions
 - **THEN** the prose ratchet fails
 
+### Requirement: Help pages drop author comments from rendering and search
+
+Help page bodies SHALL treat a line whose first non-space text is `<!--` as an
+author comment opener. A comment MUST be dropped through the first line
+containing `-->`, or to the end of the body when unclosed, and MUST NOT appear
+in rendered text or help search. A comment line MUST end a paragraph, table or
+list run so an adjacent comment is not consumed as a table row or list
+continuation. Inside a fenced code block, comment text MUST be preserved
+verbatim.
+
+#### Scenario: Standalone and adjacent author comments
+
+- **WHEN** a page has an HTML comment after a paragraph, immediately after a
+  table row, or indented immediately after a list item, or an unclosed comment
+- **THEN** parsing drops the comment text, keeps the table row and list item
+  intact, and the rendered and searched text contains no comment text
+
+#### Scenario: Comment inside fenced code
+
+- **WHEN** an HTML comment appears inside a fenced code block
+- **THEN** the code block preserves it verbatim
+
 ### Requirement: Docked Help exposes corpus search
 
 The docked Help section SHALL show a right-aligned search field in its header.
