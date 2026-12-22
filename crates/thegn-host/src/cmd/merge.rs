@@ -1061,17 +1061,39 @@ fn add_with(
 }
 
 fn rm(cfg: &Config, worktree: Option<String>) -> Result<()> {
-    // Same normalization the enqueue used, or the row won't be found.
-    let wt = crate::merge_ops::canonical_worktree(&super::resolve_worktree(worktree));
-    let wt_s = wt.to_string_lossy().to_string();
     let db = Db::open()?;
+    rm_in(cfg, &db, worktree)
+}
+
+fn rm_in(cfg: &Config, db: &Db, worktree: Option<String>) -> Result<()> {
+    let explicit = worktree.is_some();
+    let resolved = super::resolve_worktree(worktree);
+    let queue = db.list_merge_queue()?;
+    // An explicitly supplied path that is itself a stored queue key (a remote
+    // row, or a legacy non-canonical row) is removed as stored: canonicalizing
+    // it could miss the row, or delete a different row's canonical key.
+    let literal = resolved.to_string_lossy().into_owned();
+    let stored = explicit && queue.iter().any(|r| r.worktree == literal);
+    // Otherwise use the same normalization the enqueue used, or the row won't
+    // be found.
+    let wt = if stored {
+        resolved
+    } else {
+        crate::merge_ops::canonical_worktree(&resolved)
+    };
+    let wt_s = wt.to_string_lossy().to_string();
     // Check membership before deleting so "not queued" is a distinct, non-zero
     // outcome — otherwise `rm` reports success (exit 0) even when it removed
     // nothing, which scripting/CI can't distinguish from a real removal.
-    let was_queued = db.list_merge_queue()?.iter().any(|r| r.worktree == wt_s);
+    let was_queued = queue.iter().any(|r| r.worktree == wt_s);
     // Dequeue AND un-file from the lifecycle folder, so `rm` doesn't strand the
     // worktree in "Merging"/"Needs attention" (the sidebar/queue de-sync).
-    if let Err(error) = crate::merge_ops::dequeue_worktree(cfg, &db, &wt) {
+    let dequeued = if stored {
+        crate::merge_ops::dequeue_stored_row(cfg, db, &wt_s)
+    } else {
+        crate::merge_ops::dequeue_worktree(cfg, db, &wt)
+    };
+    if let Err(error) = dequeued {
         if error
             .chain()
             .any(|cause| cause.is::<thegn_core::store::MergeClaimActive>())
@@ -2842,6 +2864,30 @@ mod claim_conflict_tests {
     #[test]
     fn rm_names_the_drain() {
         assert!(rm_claimed_message("/r/a").contains("being worked by a drain"));
+    }
+
+    #[test]
+    fn rm_removes_the_literal_stored_key_and_keeps_the_canonical_row() {
+        let temp = thegn_core::testenv::symlinked_tempdir();
+        if temp.path() == temp.real_path() {
+            // Directory symlinks are unavailable to unprivileged Windows tests.
+            return;
+        }
+        let alias = temp.path().to_string_lossy().into_owned();
+        let real = temp.real_path().to_string_lossy().into_owned();
+        let db = Db::open_memory().unwrap();
+        db.enqueue_merge(&alias, "remote", "main").unwrap();
+        db.enqueue_merge(&real, "local", "main").unwrap();
+
+        rm_in(&Config::default(), &db, Some(alias)).unwrap();
+        let left = db.list_merge_queue().unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].worktree, real);
+
+        // A local alias with no literal row still resolves to the canonical row.
+        let alias = temp.path().to_string_lossy().into_owned();
+        rm_in(&Config::default(), &db, Some(alias)).unwrap();
+        assert!(db.list_merge_queue().unwrap().is_empty());
     }
 }
 

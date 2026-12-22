@@ -1085,7 +1085,7 @@ pub(crate) fn section_key(key: char, cursor: usize, ctx: MqKeyCtx) -> bool {
                 // Dequeue + un-file, so removing from the queue also pulls the
                 // worktree out of its "Merging"/"Needs attention" folder.
                 note.send(match Db::open() {
-                    Ok(db) => match crate::merge_ops::dequeue_worktree(&mq, &db, Path::new(&wt)) {
+                    Ok(db) => match crate::merge_ops::dequeue_stored_row(&mq, &db, &wt) {
                         Ok(()) => "Removed from queue".to_string(),
                         Err(e) => format!("Remove failed: {e}"),
                     },

@@ -1100,21 +1100,20 @@ pub(crate) fn commit_remote_enqueue_with_lead(
 /// and guarded host-side to lifecycle-managed folders; dropping the row is the
 /// operation that can fail.
 pub fn dequeue_worktree(cfg: &Config, db: &Db, worktree: &Path) -> Result<()> {
-    // Callers such as `clear_repo` and the panel's Remove pass a row's stored
-    // key. A key that is not its own canonical form (a remote row's path that
-    // resolves through a local symlink, or a legacy pre-canonical row) must be
-    // removed as stored: canonicalizing it would delete nothing and still
-    // report success, leaving the row queued.
-    let literal = worktree.to_string_lossy().into_owned();
-    let has_literal_row = db
-        .list_merge_queue()?
-        .iter()
-        .any(|row| row.worktree == literal);
-    let worktree = &if has_literal_row {
-        worktree.to_path_buf()
-    } else {
-        canonical_worktree(worktree)
-    };
+    dequeue_row_key(cfg, db, &canonical_worktree(worktree))
+}
+
+/// Dequeue the row stored under exactly `key`, without canonicalizing it.
+/// Callers holding a stored row's key (`clear_repo`, the panel's Remove, `merge
+/// rm` of a literal stored key) use this: a remote row's path may resolve
+/// through a local symlink to a different row's key, and an absent key is an
+/// idempotent no-op in `remove_merge_entry`, so no queue scan can race a
+/// concurrent removal into deleting another row.
+pub fn dequeue_stored_row(cfg: &Config, db: &Db, key: &str) -> Result<()> {
+    dequeue_row_key(cfg, db, Path::new(key))
+}
+
+fn dequeue_row_key(cfg: &Config, db: &Db, worktree: &Path) -> Result<()> {
     let wt_s = worktree.to_string_lossy().to_string();
     db.remove_merge_entry(&wt_s)?;
     // `apply` only needs the worktree + repo root for a dequeue (the branch is
@@ -1234,9 +1233,7 @@ fn clear_rows(
 /// lifecycle folder. Claimed rows remain queued and are named in a typed error.
 pub fn clear_repo(cfg: &Config, db: &Db, root: &Path) -> Result<usize> {
     let rows = rows_for_repo(db, root)?;
-    clear_rows(&rows, |row| {
-        dequeue_worktree(cfg, db, Path::new(&row.worktree))
-    })
+    clear_rows(&rows, |row| dequeue_stored_row(cfg, db, &row.worktree))
 }
 
 /// Read token-free claim views for the listed rows. A failed observation is
@@ -2469,30 +2466,45 @@ mod tests {
 
     #[test]
     fn dequeue_removes_a_row_stored_under_a_non_canonical_key() {
-        let dir = tempfile::tempdir_in("/tmp").unwrap();
-        let real = dir.path().join("real");
-        std::fs::create_dir(&real).unwrap();
-        let alias = dir.path().join("alias");
-        std::os::unix::fs::symlink(&real, &alias).unwrap();
-        let key = alias.to_string_lossy().into_owned();
-        let db = db_with_row(&key).unwrap();
-        dequeue_worktree(&Config::default(), &db, Path::new(&key)).unwrap();
-        assert!(db.list_merge_queue().unwrap().is_empty());
+        let temp = thegn_core::testenv::symlinked_tempdir();
+        if temp.path() == temp.real_path() {
+            // Directory symlinks are unavailable to unprivileged Windows tests.
+            return;
+        }
+        let alias = temp.path().to_string_lossy().into_owned();
+        let real = temp.real_path().to_string_lossy().into_owned();
+        // A selected alias row plus a distinct surviving canonical row.
+        let db = db_with_row(&alias).unwrap();
+        db.enqueue_merge(&real, "other", "main").unwrap();
+        dequeue_stored_row(&Config::default(), &db, &alias).unwrap();
+        let left = db.list_merge_queue().unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].worktree, real);
 
+        // The alias row is already gone (a concurrent removal): the stored-key
+        // path must not follow the symlink and delete the canonical row.
         let rows = [MergeQueueRow {
-            worktree: key.clone(),
+            worktree: alias.clone(),
             ..land_row("queued", None, "local", "feature")
         }];
-        let db = db_with_row(&key).unwrap();
         let removed = clear_rows(&rows, |row| {
-            dequeue_worktree(&Config::default(), &db, Path::new(&row.worktree))
+            dequeue_stored_row(&Config::default(), &db, &row.worktree)
         })
         .unwrap();
         assert_eq!(removed, 1);
-        assert!(
-            db.list_merge_queue().unwrap().is_empty(),
-            "clear must not report a row removed while it stays queued"
-        );
+        assert_eq!(db.list_merge_queue().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn dequeue_worktree_still_canonicalizes_a_local_alias() {
+        let temp = thegn_core::testenv::symlinked_tempdir();
+        if temp.path() == temp.real_path() {
+            return;
+        }
+        let real = temp.real_path().to_string_lossy().into_owned();
+        let db = db_with_row(&real).unwrap();
+        dequeue_worktree(&Config::default(), &db, temp.path()).unwrap();
+        assert!(db.list_merge_queue().unwrap().is_empty());
     }
 
     fn db_with_row(key: &str) -> Result<Db> {
@@ -2665,7 +2677,7 @@ mod operand_tests {
 
     #[test]
     fn push_target_pushes_the_branch_when_a_tag_shares_its_name() {
-        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let dir = tempfile::tempdir().unwrap();
         let origin = dir.path().join("origin.git");
         let repo = dir.path().join("repo");
         std::fs::create_dir_all(&origin).unwrap();
