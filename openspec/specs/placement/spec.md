@@ -467,14 +467,16 @@ NOT be treated as zero spend. The refusal SHALL name the configured ceiling.
 #### Scenario: Partial Sprites usage window is a lower bound
 
 - **WHEN** the Sprites usage API marks any of the account usage windows
-  (today, month to date, recent) as `partial`
-- **THEN** the account-usage spend is still priced from the readings, but the
+  (today, month to date, recent) as `partial`, or a day, month-to-date or
+  recent usage read fails
+- **THEN** the account-usage spend is still priced from the available
+  readings (a failed read contributes zero) and is marked partial, so the
   masthead `fleet` widget prefixes its burn with `≥`, its popup shows a
   "sprites usage: partial window: lower bound" total, `thegn fleet cost`
   appends "partial usage window (lower bound)" to its sprites line, and the
   JSON report sets `cost.sprites.partial` to `true`; the widget rounds a
-  partial hourly lower bound down to cents and keeps a zero-valued partial
-  reading visible, even when the fleet has no rows
+  partial hourly lower bound down to cents and keeps a zero-valued partial or
+  failed reading visible, even when the fleet has no rows
 
 #### Scenario: Fleet list hides down records by default
 
@@ -498,7 +500,9 @@ thegn SHALL include Sprites account usage in the fleet cost report and the
 `[placement.fleet_budget.sprites]` provisioning gate when no usable
 `[placement.price]` override prices the Sprites rows. The report SHALL show
 today and month-to-date usage totals and derive its hourly estimate from the
-recent usage window. Provisioning SHALL compare only that recent-window burn
+recent usage window. A failed day, month-to-date or recent reporting read SHALL
+contribute zero and mark the report partial so it is shown as a lower bound.
+Provisioning SHALL compare only that recent-window burn
 with `max_hourly`; the recent window MUST be complete before admitting a new
 sprite. Failures in the day or month-to-date reporting reads MUST NOT prevent
 admission when the recent window and fleet inventory are complete. A usable
@@ -516,14 +520,18 @@ reusable without a usage read or budget refusal.
 
 - **WHEN** the day or month-to-date usage read fails but the recent usage
   window and fleet inventory are complete
-- **THEN** the report retains available usage totals and provisioning evaluates
-  the recent-window estimate
+- **THEN** the report retains available usage totals (the failed window
+  contributes zero) and marks the spend partial, so even a zero-valued failed
+  reading shows the lower-bound marker, and provisioning evaluates the
+  complete recent-window estimate
 
 #### Scenario: Recent Sprites usage is incomplete
 
-- **WHEN** the usage API marks the recent window partial
+- **WHEN** the usage API marks the recent window partial or the recent usage
+  read fails
 - **THEN** the report does not use that window as a complete hourly estimate
-  and provisioning refuses a new sprite
+  (a failed read contributes zero and marks the spend partial) and
+  provisioning refuses a new sprite
 
 #### Scenario: Configured Sprites price and existing sprite
 

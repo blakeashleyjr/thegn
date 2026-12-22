@@ -26,31 +26,36 @@ pub(crate) fn raise_fd_limit() -> Option<(u64, u64)> {
         if libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) != 0 {
             return None;
         }
-        // Already at the ceiling — nothing to do.
-        if lim.rlim_cur < lim.rlim_max {
+        let soft = raise_soft_limit(lim.rlim_cur as u64, lim.rlim_max as u64, |cur, max| {
             let want = libc::rlimit {
-                rlim_cur: lim.rlim_max,
-                rlim_max: lim.rlim_max,
+                rlim_cur: cur as libc::rlim_t,
+                rlim_max: max as libc::rlim_t,
             };
-            if libc::setrlimit(libc::RLIMIT_NOFILE, &want) == 0 {
-                lim.rlim_cur = lim.rlim_max;
-            } else if let Some(capped) =
-                fallback_soft_limit(lim.rlim_cur as u64, lim.rlim_max as u64)
-            {
-                // macOS refuses a soft limit above OPEN_MAX (including an
-                // unlimited hard limit, launchd's default); retry capped.
-                let want = libc::rlimit {
-                    rlim_cur: capped as libc::rlim_t,
-                    rlim_max: lim.rlim_max,
-                };
-                // best-effort: on failure the inherited soft limit stays in force.
-                if libc::setrlimit(libc::RLIMIT_NOFILE, &want) == 0 {
-                    lim.rlim_cur = want.rlim_cur;
-                }
-            }
-        }
-        Some((lim.rlim_cur as u64, lim.rlim_max as u64))
+            libc::setrlimit(libc::RLIMIT_NOFILE, &want) == 0
+        });
+        lim.rlim_cur = soft as libc::rlim_t;
+        Some((soft, lim.rlim_max as u64))
     }
+}
+
+/// Raise logic over an injected `setrlimit`: try the hard limit, then retry
+/// capped at `FALLBACK_SOFT_CAP` when that is refused (macOS refuses a soft
+/// limit above `OPEN_MAX`, including an unlimited hard limit). Returns the
+/// resulting soft limit; a refused retry keeps the inherited soft limit.
+#[cfg(unix)]
+fn raise_soft_limit(soft: u64, hard: u64, mut setrlimit: impl FnMut(u64, u64) -> bool) -> u64 {
+    if soft >= hard {
+        return soft;
+    }
+    if setrlimit(hard, hard) {
+        return hard;
+    }
+    if let Some(capped) = fallback_soft_limit(soft, hard)
+        && setrlimit(capped, hard)
+    {
+        return capped;
+    }
+    soft
 }
 
 /// Darwin's `OPEN_MAX`: `setrlimit(RLIMIT_NOFILE)` there rejects a soft limit
@@ -112,6 +117,32 @@ mod tests {
         // Never a lowering or a no-op retry.
         assert_eq!(fallback_soft_limit(FALLBACK_SOFT_CAP, infinity), None);
         assert_eq!(fallback_soft_limit(20_000, infinity), None);
+
+        // The raise itself: the first attempt at the hard limit is refused,
+        // the capped retry is accepted, and both attempted limits are visible.
+        let mut attempts = Vec::new();
+        let soft = raise_soft_limit(256, infinity, |cur, max| {
+            attempts.push((cur, max));
+            attempts.len() == 2
+        });
+        assert_eq!(soft, FALLBACK_SOFT_CAP);
+        assert_eq!(
+            attempts,
+            vec![(infinity, infinity), (FALLBACK_SOFT_CAP, infinity)]
+        );
+
+        // A refused retry leaves the inherited soft limit in force.
+        let soft = raise_soft_limit(256, infinity, |_, _| false);
+        assert_eq!(soft, 256);
+
+        // A direct raise to a finite hard limit succeeds without a retry.
+        let mut attempts = Vec::new();
+        let soft = raise_soft_limit(256, 4096, |cur, max| {
+            attempts.push((cur, max));
+            true
+        });
+        assert_eq!(soft, 4096);
+        assert_eq!(attempts, vec![(4096, 4096)]);
     }
 
     #[test]

@@ -79,21 +79,17 @@ pub(crate) fn priced_with_sprites(cfg: &Config, view: &FleetView, now_ms: i64) -
 }
 
 /// Read every configured Sprites account's usage. Returns the readings and
-/// how many accounts could not be read (each logged at debug).
+/// how many accounts' recent usage could not be read (each logged at debug).
 fn sprites_account_usage(
     cfg: &Config,
     now_secs: i64,
 ) -> (Vec<fleet_cost::SpritesAccountUsage>, usize) {
-    use thegn_svc::sprites::usage::{month_start_utc, usage_window_start};
     let channel = crate::channel_state::current();
     let rfc = |secs: i64| {
         chrono::DateTime::<chrono::Utc>::from_timestamp(secs, 0)
             .unwrap_or_default()
             .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
     };
-    let day_start = now_secs - now_secs.rem_euclid(86_400);
-    let recent_start = usage_window_start(now_secs - SPRITES_RECENT_BACK_SECS);
-    let window_hours = (now_secs - recent_start) as f64 / 3600.0;
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
     let mut failed = 0;
@@ -117,64 +113,76 @@ fn sprites_account_usage(
         if !seen.insert(account) {
             continue;
         }
-        let read = |since: i64| {
+        let (usage, recent_failed) = sprites_account_usage_from_reads(now_secs, name, |since| {
             let start = rfc(since);
             crate::agent::block_on_provider(|| async {
                 tokio::time::timeout(INVENTORY_TIMEOUT, provider.account_usage_since(&start))
                     .await
                     .map_err(|_| anyhow::anyhow!("timed out"))?
             })
-        };
-        let day_usage = match read(day_start) {
-            Ok(day) => day.usage,
-            Err(error) => {
-                tracing::debug!(
-                    target: "thegn::fleet",
-                    env = %name,
-                    error = %format!("{error:#}"),
-                    "sprites daily reporting usage read failed"
-                );
-                unread_usage()
-            }
-        };
-        let month_usage = match read(month_start_utc(now_secs)) {
-            Ok(month) => month.usage,
-            Err(error) => {
-                tracing::debug!(
-                    target: "thegn::fleet",
-                    env = %name,
-                    error = %format!("{error:#}"),
-                    "sprites monthly reporting usage read failed"
-                );
-                unread_usage()
-            }
-        };
-        let recent = read(recent_start);
-        match recent {
-            Ok(recent) => out.push(usage_from_readings(
-                &day_usage,
-                &month_usage,
-                &recent.usage,
-                window_hours,
-            )),
-            Err(error) => {
-                failed += 1;
-                tracing::debug!(
-                    target: "thegn::fleet",
-                    env = %name,
-                    error = %format!("{error:#}"),
-                    "sprites recent usage read failed"
-                );
-                out.push(usage_from_readings(
-                    &day_usage,
-                    &month_usage,
-                    &unread_usage(),
-                    0.0,
-                ));
-            }
+        });
+        if recent_failed {
+            failed += 1;
         }
+        out.push(usage);
     }
     (out, failed)
+}
+
+/// Shape one Sprites account's day, month and recent usage read through
+/// `read` (start epoch seconds -> `UsageReading`). A failed day or month read
+/// contributes a zero partial reading; a failed recent read does too and is
+/// reported as `recent_failed` so capped provisioning refuses it. Returns the
+/// shaped usage and whether the recent read failed.
+fn sprites_account_usage_from_reads(
+    now_secs: i64,
+    env_name: &str,
+    mut read: impl FnMut(i64) -> Result<thegn_svc::sprites::usage::UsageReading>,
+) -> (fleet_cost::SpritesAccountUsage, bool) {
+    use thegn_svc::sprites::usage::{month_start_utc, usage_window_start};
+    let day_start = now_secs - now_secs.rem_euclid(86_400);
+    let recent_start = usage_window_start(now_secs - SPRITES_RECENT_BACK_SECS);
+    let window_hours = (now_secs - recent_start) as f64 / 3600.0;
+    let day_usage = match read(day_start) {
+        Ok(day) => day.usage,
+        Err(error) => {
+            tracing::debug!(
+                target: "thegn::fleet",
+                env = %env_name,
+                error = %format!("{error:#}"),
+                "sprites daily reporting usage read failed"
+            );
+            unread_usage()
+        }
+    };
+    let month_usage = match read(month_start_utc(now_secs)) {
+        Ok(month) => month.usage,
+        Err(error) => {
+            tracing::debug!(
+                target: "thegn::fleet",
+                env = %env_name,
+                error = %format!("{error:#}"),
+                "sprites monthly reporting usage read failed"
+            );
+            unread_usage()
+        }
+    };
+    let (recent_usage, recent_failed) = match read(recent_start) {
+        Ok(recent) => (recent.usage, false),
+        Err(error) => {
+            tracing::debug!(
+                target: "thegn::fleet",
+                env = %env_name,
+                error = %format!("{error:#}"),
+                "sprites recent usage read failed"
+            );
+            (unread_usage(), true)
+        }
+    };
+    (
+        usage_from_readings(&day_usage, &month_usage, &recent_usage, window_hours),
+        recent_failed,
+    )
 }
 
 /// The stand-in for a usage reading that failed: zero, but marked `partial`
@@ -197,8 +205,8 @@ fn sprites_usage_account_key(
 }
 
 /// Shape three usage readings (today, month to date, recent window) into the
-/// cost input. Any reading the API marked `partial` makes the whole input
-/// partial (its numbers are a lower bound). Pure.
+/// cost input. Any reading marked `partial` (including a failed read folded in
+/// as zero) makes the whole input partial (its numbers are a lower bound). Pure.
 pub(crate) fn usage_from_readings(
     day: &thegn_svc::sprites::usage::SpriteUsage,
     month: &thegn_svc::sprites::usage::SpriteUsage,
@@ -283,7 +291,7 @@ fn priced_with_usage(
 /// env using it must be under the cap. An inventory that cannot be read, or
 /// is incomplete, refuses ("cannot verify fleet budget"). For `sprites` the
 /// burn includes the account usage estimate (Sprites rows carry no bundled
-/// rate), and an account whose usage cannot be read also refuses. Blocking.
+/// rate), and an account whose recent usage cannot be read also refuses. Blocking.
 pub(crate) fn admit_new_sandbox(
     cfg: &Config,
     env_name: &str,
@@ -642,26 +650,144 @@ mod tests {
         }
     }
 
+    fn sprites_usage_reading(
+        cpu_seconds: f64,
+        reserved_gb_hours: f64,
+    ) -> thegn_svc::sprites::usage::UsageReading {
+        thegn_svc::sprites::usage::UsageReading {
+            usage: thegn_svc::sprites::usage::SpriteUsage {
+                cpu_seconds,
+                reserved_gb_hours,
+                partial: false,
+            },
+            reported: true,
+            ..thegn_svc::sprites::usage::UsageReading::default()
+        }
+    }
+
+    /// Run the three-window read with `fail` (0 day, 1 month, 2 recent)
+    /// returning an error.
+    fn sprites_usage_with_failed_read(
+        fail: Option<usize>,
+        day: &thegn_svc::sprites::usage::UsageReading,
+        month: &thegn_svc::sprites::usage::UsageReading,
+        recent: &thegn_svc::sprites::usage::UsageReading,
+    ) -> (fleet_cost::SpritesAccountUsage, bool) {
+        let mut call = 0usize;
+        sprites_account_usage_from_reads(1_700_000_000, "s", |_| {
+            let index = call;
+            call += 1;
+            if fail == Some(index) {
+                return Err(anyhow::anyhow!("simulated usage read failure"));
+            }
+            Ok(match index {
+                0 => (*day).clone(),
+                1 => (*month).clone(),
+                2 => (*recent).clone(),
+                _ => panic!("unexpected usage window {index}"),
+            })
+        })
+    }
+
+    fn sprites_cost_for(usage: &fleet_cost::SpritesAccountUsage) -> FleetCost {
+        let view = FleetView::default();
+        let mut cost =
+            fleet_cost::fleet_cost(&view, fleet_cost::BUNDLED_PRICES, &BTreeMap::new(), 0);
+        fleet_cost::apply_sprites_usage(&mut cost, &view, &[*usage]);
+        cost
+    }
+
     /// Regression: a failed day, month or recent Sprites read was folded in
     /// as a complete zero reading, so the widget showed $0 with no lower-bound
-    /// mark. A failed read must make the spend partial.
+    /// mark. Failed reads now contribute zero but mark the spend partial;
+    /// day/month failures keep the complete recent burn for admission, while a
+    /// recent failure still makes capped provisioning refuse.
     #[test]
     fn failed_sprites_usage_read_marks_the_spend_partial() {
-        let complete = thegn_svc::sprites::usage::SpriteUsage::default();
-        let unread = unread_usage();
-        for (day, month, recent) in [
-            (&unread, &complete, &complete),
-            (&complete, &unread, &complete),
-            (&complete, &complete, &unread),
-        ] {
-            let usage = usage_from_readings(day, month, recent, 2.0);
-            assert!(usage.partial);
-            let view = FleetView::default();
-            let mut cost =
-                fleet_cost::fleet_cost(&view, fleet_cost::BUNDLED_PRICES, &BTreeMap::new(), 0);
-            fleet_cost::apply_sprites_usage(&mut cost, &view, &[usage]);
-            assert!(cost.sprites.is_some_and(|spend| spend.partial));
+        let day = sprites_usage_reading(3_600.0, 2.0);
+        let month = sprites_usage_reading(7_200.0, 5.0);
+        let recent = sprites_usage_reading(1_000_000.0, 1.0);
+        let recent_cpu_hours = 1_000_000.0 / 3600.0;
+
+        let (complete, recent_failed) =
+            sprites_usage_with_failed_read(None, &day, &month, &recent);
+        assert!(!recent_failed);
+        assert!(!complete.partial);
+        assert!((complete.today_cpu_hours - 1.0).abs() < 1e-9);
+        assert!((complete.today_gb_hours - 2.0).abs() < 1e-9);
+        assert!((complete.mtd_cpu_hours - 2.0).abs() < 1e-9);
+        assert!((complete.mtd_gb_hours - 5.0).abs() < 1e-9);
+        assert!((complete.recent_cpu_hours - recent_cpu_hours).abs() < 1e-9);
+        assert!((complete.recent_gb_hours - 1.0).abs() < 1e-9);
+        assert!(complete.recent_window_hours > 0.0);
+
+        let cases = [
+            // fail window, today cpu, today gb, mtd cpu, mtd gb, recent kept
+            (0usize, 0.0, 0.0, 2.0, 5.0, true),
+            (1, 1.0, 2.0, 0.0, 0.0, true),
+            (2, 1.0, 2.0, 2.0, 5.0, false),
+        ];
+        for (fail, today_cpu, today_gb, mtd_cpu, mtd_gb, recent_kept) in cases {
+            let (usage, recent_failed) =
+                sprites_usage_with_failed_read(Some(fail), &day, &month, &recent);
+            assert!(usage.partial, "window {fail} failure is a lower bound");
+            assert!((usage.today_cpu_hours - today_cpu).abs() < 1e-9, "{fail}");
+            assert!((usage.today_gb_hours - today_gb).abs() < 1e-9, "{fail}");
+            assert!((usage.mtd_cpu_hours - mtd_cpu).abs() < 1e-9, "{fail}");
+            assert!((usage.mtd_gb_hours - mtd_gb).abs() < 1e-9, "{fail}");
+            if recent_kept {
+                assert!((usage.recent_cpu_hours - recent_cpu_hours).abs() < 1e-9);
+                assert!((usage.recent_gb_hours - 1.0).abs() < 1e-9);
+                assert!(usage.recent_window_hours > 0.0);
+            } else {
+                assert_eq!(usage.recent_window_hours, 0.0);
+                assert_eq!(usage.recent_cpu_hours, 0.0);
+                assert_eq!(usage.recent_gb_hours, 0.0);
+            }
+            assert_eq!(recent_failed, !recent_kept);
+            let cost = sprites_cost_for(&usage);
+            let spend = cost.sprites.expect("sprites spend is priced");
+            assert!(spend.partial);
+            if recent_kept {
+                assert!(spend.burn_usd_per_hour > 0.0);
+            } else {
+                assert_eq!(spend.burn_usd_per_hour, 0.0);
+            }
         }
+
+        // Day/month failures keep the complete recent burn, so capped
+        // provisioning still evaluates (and here refuses at) max_hourly.
+        let cfg = sprites_budget_cfg();
+        for fail in [0usize, 1] {
+            let (usage, recent_failed) =
+                sprites_usage_with_failed_read(Some(fail), &day, &month, &recent);
+            assert!(!recent_failed);
+            let err = admit_with(
+                &cfg,
+                "s",
+                "new",
+                |_| Ok(running_sprites(&["a"])),
+                || Ok(vec![usage]),
+            )
+            .unwrap_err();
+            assert!(err.contains("max_hourly $1.00/h"), "window {fail}: {err}");
+        }
+        // A failed recent read is incomplete for capped provisioning.
+        let (usage, recent_failed) =
+            sprites_usage_with_failed_read(Some(2), &day, &month, &recent);
+        assert!(recent_failed);
+        let err = admit_with(
+            &cfg,
+            "s",
+            "new",
+            |_| Ok(running_sprites(&["a"])),
+            || Ok(vec![usage]),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("recent Sprites usage window is incomplete"),
+            "{err}"
+        );
     }
 
     #[test]

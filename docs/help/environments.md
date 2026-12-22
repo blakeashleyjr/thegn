@@ -428,7 +428,7 @@ N`, or `not found`; exit 75 when the session is gone). A detached command has
 - **Cost.** `thegn fleet cost` also prices Sprites from the account usage
   API (today, month to date, and an `est.` burn from recent usage at the
   published rates, including sprites this host did not record); an incomplete
-  usage window adds "partial usage window (lower bound)" to that line. It shows a Sprites block with CPU hours and
+  usage window or failed usage read adds "partial usage window (lower bound)" to that line. It shows a Sprites block with CPU hours and
   reserved GB-hours per recorded sprite, read from the Sprites usage API only
   when you run that verb. It is priced only when `[placement.price]` has a
   `sprites` entry; otherwise it is labelled "usage from the Sprites API;
