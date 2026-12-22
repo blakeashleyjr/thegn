@@ -1183,17 +1183,19 @@ fn xdg_mount_root(
 /// assembled in `existing`. Returns `true` to keep it.
 ///
 /// The tightest already-mounted parent wins:
-/// - not covered by any parent → keep;
 /// - exact duplicate of an existing mount → drop;
-/// - a read-write **directory or existing file** strictly under a **read-only**
-///   parent → keep: it overmounts the parent read-write (e.g. `~/tmp` or
-///   `~/.gnupg`, or a history *file* like `~/.zsh_history`, under a read-only
-///   `$HOME`). The mountpoint already exists inside the ro parent bind, so bwrap
-///   binds over the existing inode without creating anything. This is what makes
-///   the writable carve-outs work;
-/// - anything else already covered (a read-only entry, a read-write path under
-///   a read-write parent, or a mountpoint that doesn't exist on the host so
-///   bwrap can't create it inside the ro parent) → drop.
+/// - a path-preserving parent (an existing mount shows `m`'s host path at
+///   `m`'s destination): a read-write **directory or existing file** strictly
+///   under a **read-only** parent → keep because it overmounts the parent
+///   read-write (e.g. `~/tmp` or `~/.gnupg`, or a history *file* like
+///   `~/.zsh_history`, under a read-only `$HOME`). The mountpoint already
+///   exists inside the ro parent bind, so bwrap binds over the existing inode
+///   without creating anything. This is what makes the writable carve-outs
+///   work; anything else already covered (a read-only entry, a read-write path
+///   under a read-write parent, or a mountpoint that doesn't exist) → drop;
+/// - an explicit remap to another destination → keep unless the destination
+///   lies inside an existing read-only bind and its mountpoint does not exist
+///   in that bind's host tree (bwrap cannot create it there).
 pub fn keep_cfg_mount(existing: &[Mount], m: &Mount) -> bool {
     let mpath = std::path::Path::new(&m.host);
     let m_dest = std::path::Path::new(&m.dest);
@@ -1219,8 +1221,29 @@ pub fn keep_cfg_mount(existing: &[Mount], m: &Mount) -> bool {
         })
         .max_by_key(|e| e.host.len());
     match parent {
-        None => true,
         Some(p) => !m.ro && p.ro && (mpath.is_dir() || mpath.is_file()),
+        None => {
+            // An explicit remap can land inside an existing bind too. bwrap
+            // can overmount such a destination only when the mountpoint
+            // already exists in that bind's host tree; it cannot create one
+            // inside a read-only bind.
+            let dest_parent = existing
+                .iter()
+                .filter_map(|e| {
+                    m_dest
+                        .strip_prefix(Path::new(&e.dest))
+                        .ok()
+                        .map(|rel| (e, rel))
+                })
+                .max_by_key(|(e, _)| e.dest.len());
+            match dest_parent {
+                Some((e, rel)) if e.ro && !rel.as_os_str().is_empty() => {
+                    let mountpoint = Path::new(&e.host).join(rel);
+                    mountpoint.is_dir() || mountpoint.is_file()
+                }
+                _ => true,
+            }
+        }
     }
 }
 
@@ -3503,6 +3526,34 @@ mod tests {
     }
 
     #[test]
+    fn keep_cfg_mount_drops_remap_to_missing_destination_under_ro_home() {
+        // An explicit remap retained by the covered-source rule must still be
+        // mountable: bwrap cannot create a missing destination inside the
+        // read-only `$HOME` bind.
+        let td = tempfile::tempdir().unwrap();
+        let home = td.path().to_string_lossy().into_owned();
+        let data = td.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let existing = [Mount {
+            host: home.clone(),
+            dest: home.clone(),
+            ro: true,
+            cache: false,
+        }];
+        let remap = Mount {
+            host: data.to_string_lossy().into_owned(),
+            dest: td.path().join("alias").to_string_lossy().into_owned(),
+            ro: true,
+            cache: false,
+        };
+        assert!(!keep_cfg_mount(&existing, &remap));
+        // Once the destination exists inside the read-only bind, the remap is
+        // available and retained.
+        std::fs::create_dir_all(td.path().join("alias")).unwrap();
+        assert!(keep_cfg_mount(&existing, &remap));
+    }
+
+    #[test]
     fn keep_cfg_mount_rw_file_overmounts_ro_parent() {
         // A read-write *existing file* strictly under a read-only parent is kept
         // (bwrap overmounts the existing inode). Use a real file under a
@@ -3551,14 +3602,16 @@ mod tests {
     fn checked_mount_host_expands_against_the_given_home() {
         // The diagnostic form validates against `home`; the path it returns
         // must be expanded against that same home, not the process `$HOME`.
-        let home = Path::new("/build-host-1/acct");
+        let td = tempfile::tempdir().unwrap();
+        let home = td.path();
+        assert_ne!(home, crate::util::home().as_path());
         assert_eq!(
             checked_mount_host("~/.gnupg:ro", home),
-            Some(PathBuf::from("/build-host-1/acct/.gnupg"))
+            Some(home.join(".gnupg"))
         );
         assert_eq!(
-            checked_mount_host("~/src:/work:rw", home),
-            Some(PathBuf::from("/build-host-1/acct/src"))
+            checked_mount_host("~/src:~/work:rw", home),
+            Some(home.join("src"))
         );
         assert_eq!(checked_mount_host("relative/path", home), None);
     }
