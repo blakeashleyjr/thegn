@@ -353,7 +353,9 @@ pub fn mark_unrecorded(view: &mut FleetView, ours: impl Fn(&FleetRow) -> Option<
 /// inventory was complete and no env listed it.
 pub fn join(inventory: Vec<EnvInventory>, recorded: Vec<RecordedSandbox>) -> FleetView {
     let mut view = FleetView::default();
-    let mut seen = BTreeSet::new();
+    // `(provider, id)` → index into `view.rows`: dedupes listings and binds
+    // records in O(log n) each instead of a linear scan per record.
+    let mut index: BTreeMap<(String, String), usize> = BTreeMap::new();
     let mut complete_envs = BTreeSet::new();
     for env in inventory {
         match &env.completeness {
@@ -368,8 +370,11 @@ pub fn join(inventory: Vec<EnvInventory>, recorded: Vec<RecordedSandbox>) -> Fle
             }
         }
         for row in env.rows {
-            if !seen.insert((row.provider.clone(), row.id.clone())) {
-                continue;
+            match index.entry((row.provider.clone(), row.id.clone())) {
+                std::collections::btree_map::Entry::Occupied(_) => continue,
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    slot.insert(view.rows.len());
+                }
             }
             view.rows.push(FleetRow {
                 provider: row.provider,
@@ -386,10 +391,9 @@ pub fn join(inventory: Vec<EnvInventory>, recorded: Vec<RecordedSandbox>) -> Fle
         }
     }
     for rec in recorded {
-        match view
-            .rows
-            .iter_mut()
-            .find(|row| row.provider == rec.provider && row.id == rec.id)
+        match index
+            .get(&(rec.provider.clone(), rec.id.clone()))
+            .and_then(|&i| view.rows.get_mut(i))
         {
             Some(row) => {
                 if row.worktree.is_none() {
@@ -1121,6 +1125,52 @@ mod tests {
                 },
             ]
         );
+    }
+
+    /// HUNT2-perf-core-76: `join` binds records through a `(provider, id)`
+    /// index instead of scanning every row per record. Pins the semantics
+    /// the index must keep on a large fleet: binding by provider *and* id
+    /// (the same id under another provider is a different sandbox), first
+    /// record wins, listing order kept, and unbound rows stay orphans.
+    #[test]
+    fn join_indexes_records_by_provider_and_id_on_a_large_fleet() {
+        const N: usize = 4_000;
+        let mut rows: Vec<SandboxRow> = (0..N).map(|i| sandbox("a", &format!("m{i}"))).collect();
+        // A same-id row from another provider must not absorb fly records.
+        rows.push(SandboxRow {
+            provider: "vercel".into(),
+            ..sandbox("a", "m0")
+        });
+        let inventory = vec![EnvInventory {
+            env: "a".into(),
+            provider: "fly".into(),
+            completeness: Completeness::Complete,
+            rows,
+        }];
+        // Bind every even row, in reverse order, then a second (losing)
+        // record for row 0 and one for a sandbox nobody listed.
+        let mut records: Vec<RecordedSandbox> = (0..N)
+            .rev()
+            .filter(|i| i % 2 == 0)
+            .map(|i| recorded(&format!("/wt/{i}"), "a", &format!("m{i}")))
+            .collect();
+        records.push(recorded("/wt/late", "a", "m0"));
+        records.push(recorded("/wt/gone", "a", "absent"));
+        let view = join(inventory, records);
+        assert_eq!(view.rows.len(), N + 1);
+        for (i, row) in view.rows.iter().take(N).enumerate() {
+            assert_eq!(row.id, format!("m{i}"), "listing order kept");
+            let want = (i % 2 == 0).then(|| format!("/wt/{i}"));
+            assert_eq!(row.worktree, want, "row {i}");
+        }
+        let other = &view.rows[N];
+        assert_eq!(
+            (other.provider.as_str(), other.id.as_str()),
+            ("vercel", "m0")
+        );
+        assert!(other.is_orphan(), "another provider's id is not bound");
+        assert_eq!(view.orphans, N / 2 + 1);
+        assert_eq!(view.missing, vec![recorded("/wt/gone", "a", "absent")]);
     }
 
     #[test]
