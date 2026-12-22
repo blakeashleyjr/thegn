@@ -289,6 +289,17 @@ host` with the caveat that the pane runs with no sandbox, the choice pins
 - **THEN** the sandbox halt reports the remote host as unreachable rather than
   claiming that no runtime is installed
 
+#### Scenario: Doctor freshly probes SSH hosts after an earlier persistence failure
+
+- **WHEN** `thegn doctor` reports the remote sandbox runtime for an ssh
+  `[host.*]` whose persistence probe failed earlier in the same run
+- **THEN** the first backend in its sandbox chain is still freshly probed, not
+  synthesized from the persistence result
+- **AND** when that fresh probe returns `Unreachable`, later backends in the
+  chain are not probed and are reported as
+  `unreachable (not probed: earlier backend probe was unreachable)` in text and
+  `"unreachable (not probed)"` in JSON, distinct from an observed `unreachable`
+
 #### Scenario: Doctor bounds ControlMaster and systemd slice checks
 
 - **WHEN** `thegn doctor` checks SSH ControlMaster status or the live
@@ -653,8 +664,14 @@ running while closing only the supervisor's stdin writer.
 SSHFS mount and unmount commands and remote sync transports SHALL run through
 the shared bounded subprocess runner, with a finite deadline, concurrently
 drained bounded diagnostics, and process-tree termination on timeout or
-cancellation. Projection transport commands SHALL refuse to start on platforms
-where the runner cannot terminate the whole process tree.
+cancellation. Transport diagnostics SHALL neutralize terminal control and
+format characters before reaching errors or logs. Projection transport commands
+SHALL refuse to start on platforms where the runner cannot terminate the whole
+process tree. An SSH projection destination SHALL be a `[user@]host` name whose user and
+host components do not begin with `-` and contain no whitespace, control
+characters, path or operand separators; a colon or brackets are allowed only in
+a valid IPv6 literal (bare or bracketed). A destination that does not match
+this grammar SHALL be refused before any manifest or mountpoint side effect.
 
 ### Requirement: Staged sync pulls preserve displaced working copies
 
@@ -688,8 +705,10 @@ A `sync` projection SHALL stage its initial pull before replacing the empty
 local working copy. It SHALL refuse to pull into a working copy that already
 exists, including a claimed working copy, because it has no durable baseline to
 distinguish unchanged cached files from local edits and cannot exclude writes
-from an already-open pane during a transfer. The refusal SHALL list the local
-paths found and SHALL leave the local and remote trees untouched.
+from an already-open pane during a transfer. The refusal SHALL list a bounded,
+terminal-safe subset of the local paths found and SHALL leave the local and
+remote trees untouched. Before pushing on refresh or close, it SHALL refuse a
+working copy that is missing, a symlink, or not owned by the current user.
 
 #### Scenario: A cached file was deleted remotely
 
@@ -780,6 +799,31 @@ Isolation SHALL be configurable per worktree and MUST NOT be a single global set
   zone-membership diagnostic rather than running without the zone policy
 - **AND** when no `[zone.*]` policy is configured, membership need not be read
   and this guard does not block launch
+
+### Requirement: Forge tokens are withheld from sandboxes by default
+
+Sandbox environment passthrough, local launches, remote sandboxes, and
+provider provisioning SHALL withhold host forge token variables (`GH_TOKEN`,
+`GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN`,
+`GITLAB_TOKEN`, `GITLAB_ACCESS_TOKEN`, `GL_TOKEN`, and glab's `OAUTH_TOKEN`
+alias) unless the sandbox git policy is `mode = "full"` with an explicit
+`credential = "repo-token"` or `"user-token"` grant. Other environment
+variables SHALL remain unaffected.
+
+#### Scenario: GitLab token aliases are withheld by default
+
+- **WHEN** a sandbox has the default `credential = "none"` and its
+  `env_passthrough` lists `GITLAB_TOKEN`, `GITLAB_ACCESS_TOKEN`, or
+  `OAUTH_TOKEN` while those variables are exported on the host
+- **THEN** none of those variables is forwarded into local launches, remote
+  sandboxes, or provider provisioning
+
+#### Scenario: Full mode with token credential admits forge tokens
+
+- **WHEN** `[sandbox.git]` sets `mode = "full"` with `credential = "repo-token"`
+  or `"user-token"`
+- **THEN** the listed forge token variables are admitted for local and remote
+  sandbox environment passthrough
 
 ### Requirement: Shared .git/config is mounted read-only inside the sandbox
 
@@ -2893,7 +2937,9 @@ provider tool for provisioning). A local flake SHALL use an absolute path, be
 resolved to its canonical root, and be uploaded to the VM before rebuilding.
 Remote refs SHALL use a supported `github:`, `gitlab:`, or `sourcehut:` source
 with a 40- or 64-digit hexadecimal revision; mutable branches, tags, and
-unrecognized ref forms SHALL be rejected before deployment. A failed apply
+unrecognized ref forms SHALL be rejected before deployment. An explicit empty
+or whitespace-only output attribute after `#` SHALL be rejected on both local
+and remote refs. A failed apply
 SHALL fail create loudly and leave the VM for debugging. A cached host-side
 provisioning attestation SHALL match the vendor VM ID, canonical MCP provider
 authority, controller ID, and immutable flake identity before provisioning is
@@ -2915,13 +2961,14 @@ legacy record is absent or invalid.
 
 #### Scenario: A NixOS env without a provision flake skips the rebuild
 
-- **WHEN** `provision_flake` is empty
+- **WHEN** `provision_flake` is empty or whitespace-only
 - **THEN** create performs no `nixos-rebuild` step and returns the running VM
 
 #### Scenario: Mutable or ambiguous flake refs are refused
 
 - **WHEN** a machine0 `provision_flake` uses a relative local path, an unpinned
-  remote branch or tag, or an unsupported remote URL
+  remote branch or tag, an unsupported remote URL, or an explicit empty or
+  whitespace-only output attribute after `#` on a local or remote ref
 - **THEN** provisioning fails before upload or `nixos-rebuild`
 
 ### Requirement: machine0 supports snapshots and scale-to-zero
@@ -2962,7 +3009,9 @@ restore <image>` is later invoked
 thegn SHALL route a machine0 env's interactive pane AND its chrome git/fs
 control reads to the VM through a `machine0-ssh` self-bridge (the role `vps-ssh`
 plays for VPS), so `control_command_template` yields a non-empty prefix and the
-persisted `GitLoc::Provider` resolves into the VM rather than the host. The
+persisted `GitLoc::Provider` resolves into the VM rather than the host. Provider
+kind matching SHALL be case-insensitive, so a spelling such as `MACHINE0`
+selects the same `machine0-ssh` prefix. The
 bridge SHALL resolve the VM address + ssh user via the provider (`vm_get`),
 waking a suspended VM only for an interactive attach (resume-on-open) and never
 for a control read (which serves cached state when the VM is parked).
@@ -2976,6 +3025,11 @@ provider resolve SHALL take precedence over an older in-flight failure.
 - **WHEN** a worktree bound to a `provider = "machine0"` env opens its pane
 - **THEN** `thegn machine0-ssh <id>` resolves the VM's IP + ssh user and execs an
   interactive shell ON THE VM (waking it first if it was parked), not on the host
+
+#### Scenario: An uppercase provider spelling selects the machine0 bridge
+
+- **WHEN** an env sets `provider = "MACHINE0"` with no custom exec command
+- **THEN** `control_command_template` returns the `machine0-ssh` bridge prefix
 
 #### Scenario: An idle machine0 VM is explicitly parked
 

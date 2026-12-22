@@ -9,5 +9,7 @@
 
 ## 2. Server
 
-- [x] 2.1 Authenticate `POST /usage` with the signed attribution key.
+- [x] 2.1 Original THE-3320 task: authenticate `POST /usage` with the signed
+      attribution key. Superseded by THE-3890, which requires a host-only
+      usage-push token.
 - [x] 2.2 Emit HELP/TYPE for every cooling-backend metric family.

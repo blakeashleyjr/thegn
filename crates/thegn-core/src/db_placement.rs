@@ -387,10 +387,9 @@ impl PlacementStore for Db {
                 observed.req.cpu_floor_milli as i64,
                 sql_u64(observed.req.mem_floor_mb),
                 observed.req.cpu_ceiling_milli.map(|v| v as i64),
-                // `tenancy_reserve`/`tenancy_force` persist optional ceilings
-                // bit-exactly through the signed SQLite column; bind the same
-                // two's-complement representation so a ceiling above i64::MAX
-                // still matches its own row.
+                // Reserve/force persist optional ceilings bit-exactly through
+                // the signed SQLite column; bind the same two's-complement
+                // representation so a ceiling above i64::MAX matches its row.
                 observed.req.mem_ceiling_mb.map(|v| v as i64),
                 now,
             ],
@@ -874,13 +873,14 @@ mod tests {
     }
 
     #[test]
-    fn release_if_matches_releases_a_reserved_oversized_memory_ceiling() {
+    fn release_if_matches_handles_an_oversized_optional_memory_ceiling() {
         let db = db();
         let host = HostId::named("box");
-        let mut reserved = ten("limited", &host, "", TenancyMode::Packed, 1, 1);
-        reserved.req.mem_ceiling_mb = Some(i64::MAX as u64 + 1);
-        db.tenancy_reserve(&reserved, (100, 100), 1).unwrap();
+        let mut request = ten("limited", &host, "", TenancyMode::Packed, 1, 1);
+        request.req.mem_ceiling_mb = Some(i64::MAX as u64 + 1);
+        db.tenancy_reserve(&request, (100, 100), 1).unwrap();
         let observed = db.tenancy_for("limited").unwrap().unwrap();
+
         assert!(db.tenancy_release_if_matches(&observed, 2).unwrap());
         assert_eq!(
             db.tenancy_for("limited").unwrap().unwrap().state,
@@ -1325,6 +1325,26 @@ mod tests {
             db.health_get(&m.key).unwrap().unwrap().consecutive,
             0,
             "a corrupt negative count must not wrap to u32::MAX"
+        );
+        let cooling = db.health_cooling(4000).unwrap();
+        assert_eq!(cooling.len(), 1);
+        assert_eq!(cooling[0].consecutive, 0);
+    }
+
+    #[test]
+    fn a_negative_stored_consecutive_reads_as_zero() {
+        let db = db();
+        db.conn()
+            .execute(
+                "INSERT INTO placement_health(key, kind, reason, since_ms, retry_at_ms, consecutive)
+                 VALUES('tpl:hetzner/bad', 'create_failure', '', 1000, 5000, -1)",
+                [],
+            )
+            .unwrap();
+
+        assert_eq!(
+            db.health_get("tpl:hetzner/bad").unwrap().unwrap().consecutive,
+            0
         );
         let cooling = db.health_cooling(4000).unwrap();
         assert_eq!(cooling.len(), 1);

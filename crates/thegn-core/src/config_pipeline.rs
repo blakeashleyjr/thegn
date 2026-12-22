@@ -890,9 +890,17 @@ fn validate_supervisor(cfg: &Config) -> Vec<String> {
         // stage nothing advances into can never satisfy one. Reported per
         // stage, naming the remedy, because the usual cause is a requirement
         // written on the entry stage by analogy with the others.
+        //
+        // An unnamed stage is skipped: nothing can point at it, and comparing
+        // its missing name with a terminal stage's missing `next` would make
+        // every terminal stage (itself included) look like its parent. The
+        // missing name is already an error of its own.
+        let Some(name) = s.stage_name() else {
+            continue;
+        };
         let parents: Vec<&PipelineStage> = stages
             .iter()
-            .filter(|p| p.next_name() == s.stage_name())
+            .filter(|p| p.next_name() == Some(name))
             .collect();
         if parents.is_empty() {
             out.push(format!(
@@ -1768,6 +1776,28 @@ permissions = ["Read", "Edit", "Bash(git:*)"]
         assert!(
             errs.iter().any(|e| e.contains("has no parent")),
             "an unsatisfiable requirement was accepted: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn an_unnamed_stage_is_not_given_the_terminal_stages_as_parents() {
+        // An unnamed stage has no name for a `next` to point at. Its missing
+        // name used to compare equal to a terminal stage's missing `next`, so
+        // every terminal stage — the unnamed one included — was reported as
+        // its parent, and the operator was told to add `validate` to stages
+        // that do not lead here.
+        let code = stage("code", None);
+        let mut unnamed = stage("", None);
+        unnamed.requires = vec!["validation:green".into()];
+        let errs = validate_pipeline(&cfg_with_task(vec![code, unnamed]));
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("pipeline.stages[1].name: required")),
+            "the missing name is the error to report: {errs:?}"
+        );
+        assert!(
+            !errs.iter().any(|e| e.contains("requires the parent stage")),
+            "no stage is this one's parent: {errs:?}"
         );
     }
 

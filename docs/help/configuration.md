@@ -241,6 +241,19 @@ values do not yet share this lock.
   when it cannot read it completely. `thegn config validate` refuses a
   negative or non-finite limit and warns on an unknown provider key or a
   `warn_hourly` above `max_hourly`.
+- `[placement] max_monthly_spend` and `[placement.price]` — the monthly
+  compute cap and the hourly rates it is metered with. `thegn config validate`
+  refuses a negative or non-finite value in either: such a cap would read as
+  uncapped, and such a rate would meter a paid host at $0.
+- `[[placement.autoscale.managed]]` — the ordered lanes autoscale creates
+  hosts from. `thegn config validate` warns about a lane that can never
+  create a host (a provider that is not a sizable VPS kind, a `size` that is
+  not a valid plan slug, or a `cpu`/`memory` that does not parse), warns when
+  `size` is omitted or `"auto"` (the provider's default plan is created, the
+  declared `cpu`/`memory` is still used for capacity accounting, and no
+  concrete `provider:size` price entry can match), and warns about two entries
+  with the same provider and size, which count as one lane and share its host
+  count and create-failure cooldown even when their `region` differs.
 
 ### Issue autopilot
 
