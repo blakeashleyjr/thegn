@@ -1357,6 +1357,18 @@
       "summary": "Zone policy and config shipped; sidebar, palette, and detail discoverability remain."
     },
     {
+      "change": "add-worktree-resource-reader",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2427",
+          "project": "Runtime Security & Host Architecture"
+        }
+      ],
+      "summary": "Serve revision-consistent original bytes for one selected local resource; browser transport integration remains open."
+    },
+    {
       "change": "admit-set-only-pane-clipboard",
       "archive_path": "openspec/changes/archive/2026-10-21-admit-set-only-pane-clipboard/",
       "lifecycle": "archived",

@@ -293,6 +293,7 @@ mod replay;
 mod replay_overlay;
 mod repo_index;
 mod repo_issues;
+mod resource_reader;
 mod review_handoff;
 mod review_rows;
 mod review_task_handoff;
