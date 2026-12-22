@@ -455,9 +455,7 @@ pub fn live_duplicates(
     rows: &[(String, String)],
     live: impl Fn(&str) -> Option<String>,
 ) -> Vec<String> {
-    // `live` is a filesystem probe; our own identity only matters once another
-    // row is a live candidate, which a uniquely named repository never has.
-    let mut own_identity: Option<String> = None;
+    let own_identity = live(own).unwrap_or_else(|| own.to_string());
     let mut seen = std::collections::BTreeSet::new();
     let mut out: Vec<String> = Vec::new();
     for (path, _) in rows {
@@ -467,9 +465,7 @@ pub fn live_duplicates(
         let Some(identity) = live(path) else {
             continue;
         };
-        let own_identity =
-            own_identity.get_or_insert_with(|| live(own).unwrap_or_else(|| own.to_string()));
-        if identity != *own_identity && seen.insert(identity) {
+        if identity != own_identity && seen.insert(identity) {
             out.push(path.clone());
         }
     }
@@ -692,31 +688,6 @@ mod tests {
         // A bind mount of our own checkout shares its identity.
         let same = |p: &str| matches!(p, "/code/foo" | "/tmp/foo").then(|| "dev:1".to_string());
         assert!(live_duplicates("foo", "/code/foo", &r, same).is_empty());
-    }
-
-    #[test]
-    fn live_duplicates_does_not_probe_its_own_checkout_without_a_candidate() {
-        use std::cell::RefCell;
-
-        let r = rows(&[
-            ("/code/foo", "foo"),
-            ("/code/bar", "bar"),
-            ("/gone/foo", "foo-2"),
-        ]);
-        let probed = RefCell::new(Vec::new());
-        let live = |p: &str| {
-            probed.borrow_mut().push(p.to_string());
-            (p == "/code/foo").then(|| "dev:1".to_string())
-        };
-        assert!(live_duplicates("foo", "/code/foo", &r, live).is_empty());
-        // Only the same-key row is probed; with no live candidate our own
-        // checkout's identity is never needed, so it is not stat'ed.
-        assert_eq!(*probed.borrow(), vec!["/gone/foo".to_string()]);
-
-        probed.borrow_mut().clear();
-        let unique = rows(&[("/code/foo", "foo"), ("/code/bar", "bar")]);
-        assert!(live_duplicates("foo", "/code/foo", &unique, live).is_empty());
-        assert!(probed.borrow().is_empty(), "{:?}", probed.borrow());
     }
 
     #[test]
