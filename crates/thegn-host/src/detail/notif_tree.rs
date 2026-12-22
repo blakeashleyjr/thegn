@@ -327,12 +327,27 @@ impl NotifTree {
         }
     }
 
-    /// Rows + parallel entries for the current state.
-    fn build(&self) -> (Vec<DetailRow>, Vec<Entry>) {
+    /// The entries for the current state, without materialising their rows
+    /// (a position lookup needs only these).
+    fn entries(&self) -> Vec<Entry> {
         let mut entries = layout(&self.leaves, &self.expanded, &self.filter);
         entries.extend((0..self.tail.len()).map(Entry::Static));
+        entries
+    }
+
+    /// Rows + parallel entries for the current state.
+    fn build(&self) -> (Vec<DetailRow>, Vec<Entry>) {
+        let entries = self.entries();
         let rows = entries.iter().map(|e| self.row_for(e)).collect();
         (rows, entries)
+    }
+
+    /// Drop every leaf whose key is in `keys`. The keys go into a set first,
+    /// so a `D` over thousands of stale leaves (the inbox holds up to 2000
+    /// unread rows) costs leaves + keys, not leaves × keys, on the loop.
+    fn remove_keys(&mut self, keys: &[String]) {
+        let gone: HashSet<&str> = keys.iter().map(String::as_str).collect();
+        self.leaves.retain(|l| !gone.contains(l.key.as_str()));
     }
 
     fn row_for(&self, e: &Entry) -> DetailRow {
@@ -550,8 +565,7 @@ impl DetailOverlay {
                 // Land on the (now collapsed) group row itself.
                 let anchor = format!("g:{group}");
                 let pos = t
-                    .build()
-                    .1
+                    .entries()
                     .iter()
                     .position(|e| t.entry_id(e).as_deref() == Some(anchor.as_str()));
                 if let Some(p) = pos {
@@ -568,7 +582,7 @@ impl DetailOverlay {
     pub(crate) fn remove_notif_leaves(&mut self, keys: &[String]) {
         let anchor = self.notif_anchor();
         if let Some(t) = self.notif.as_mut() {
-            t.leaves.retain(|l| !keys.contains(&l.key));
+            t.remove_keys(keys);
             self.rebuild_notif_from(anchor);
         }
     }
@@ -591,7 +605,7 @@ impl DetailOverlay {
             }
             Some(Entry::Group { members, .. }) => {
                 let keys: Vec<String> = members.iter().map(|&i| t.leaves[i].key.clone()).collect();
-                t.leaves.retain(|l| !keys.contains(&l.key));
+                t.remove_keys(&keys);
             }
             Some(Entry::Static(j)) => {
                 t.tail.remove(j);
@@ -763,6 +777,55 @@ mod tests {
         );
         assert_eq!(e.len(), 5, "summary, header, group, two members");
         assert!(layout(&leaves, &HashSet::new(), "zzz").is_empty());
+    }
+
+    /// A `D` over a full inbox of stale leaves removes exactly the dismissed
+    /// keys (every leaf sharing a dismissed key, none other) through the
+    /// set-backed `remove_keys`, at the inbox's 2000-row fetch cap.
+    #[test]
+    fn remove_keys_prunes_exactly_the_dismissed_keys_at_inbox_scale() {
+        let n = 2000;
+        let mut leaves: Vec<Leaf> = (0..n)
+            .map(|i| {
+                leaf(
+                    &format!("n{i}"),
+                    NKind::Info,
+                    "Pipeline b1",
+                    STALE_AFTER_SECS + 1 + i,
+                )
+            })
+            .collect();
+        // A second leaf under an already-used key goes with it, as before.
+        leaves.push(leaf("n7", NKind::Info, "", 5));
+        leaves.push(leaf("keep", NKind::Failed, "", 5));
+        let mut tree = NotifTree::new(leaves, Vec::new());
+        let stale: Vec<usize> = tree.stale_members();
+        assert_eq!(stale.len(), usize::try_from(n).unwrap());
+        let DetailAction::DismissBatch { keys, .. } = dismissal(&tree.leaves, &stale) else {
+            panic!("batch");
+        };
+        tree.remove_keys(&keys);
+        let left: Vec<&str> = tree.leaves.iter().map(|l| l.key.as_str()).collect();
+        assert_eq!(left, ["keep"]);
+        tree.remove_keys(&[]);
+        assert_eq!(tree.leaves.len(), 1, "an empty batch removes nothing");
+    }
+
+    /// `entries` is the layout `build` renders, so the `←` position lookup
+    /// (which no longer builds rows) agrees with the rows on screen.
+    #[test]
+    fn entries_match_the_built_layout() {
+        let leaves = vec![
+            leaf("p1", NKind::NeedsInput, "Pipeline b1", 10),
+            leaf("p2", NKind::NeedsInput, "Pipeline b1", 20),
+            leaf("o1", NKind::Info, "", STALE_AFTER_SECS + 5),
+        ];
+        let mut tree = NotifTree::new(leaves, vec![DetailRow::header("Logs")]);
+        tree.expanded.insert("needs/Pipeline b1".into());
+        let (rows, built) = tree.build();
+        assert_eq!(tree.entries(), built);
+        assert_eq!(rows.len(), built.len());
+        assert_eq!(built.last(), Some(&Entry::Static(0)));
     }
 
     #[test]
