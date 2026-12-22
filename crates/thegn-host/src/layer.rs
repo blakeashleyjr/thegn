@@ -353,10 +353,14 @@ pub fn open_layer(surface: &mut Surface, screen: Rect, spec: &LayerSpec) -> Opti
         )
     });
     chrome::fill(surface, boxr, bg);
+    // Titles carry remote and child-controlled text (PR titles, diff and
+    // detail headers). The card border writes them as raw surface text, which
+    // the renderer emits verbatim, so terminal controls must not survive.
+    let title = crate::chrome_text::chrome_safe_text(&spec.title);
     crate::borders::draw_card(
         surface,
         boxr,
-        &spec.title,
+        &title,
         &crate::borders::CardStyle {
             border,
             title: title_col,
@@ -366,8 +370,9 @@ pub fn open_layer(surface: &mut Surface, screen: Rect, spec: &LayerSpec) -> Opti
     // Key-chip badge in the top border, right-aligned.
     if let Some(badge) = &spec.badge {
         let chip = Seg::key(badge.clone());
-        // Display cells, not chars: a wide glyph occupies two columns.
-        let bl = thegn_core::ui_text::text_cells(badge);
+        // Display cells, not chars: a wide glyph occupies two columns. Measure
+        // the sanitized chip text that is actually painted.
+        let bl = chip.width();
         if bw > bl + 4 {
             seg::draw_line(
                 surface,
@@ -818,6 +823,42 @@ mod tests {
             .take(inner.cols)
             .collect();
         assert_eq!(mid.trim(), "");
+    }
+
+    #[test]
+    fn hostile_layer_title_and_badge_cannot_reach_the_terminal_as_controls() {
+        // A GitHub PR title is remote input that `pr_view` passes straight to
+        // `open_layer`; an OSC 52 clipboard write must not reach a cell.
+        let mut s = surface_with_text(60, 12, &" ".repeat(60));
+        let screen = Rect {
+            x: 0,
+            y: 0,
+            cols: 60,
+            rows: 12,
+        };
+        let spec = LayerSpec {
+            title: "pr\u{1b}]52;c;cGF5bG9hZA==\u{7}x\r\ny\u{9b}".into(),
+            badge: Some(" \u{1b}[2J ".into()),
+            cols: 40,
+            rows: 4,
+            ..LayerSpec::default()
+        };
+        let boxr = box_rect(&spec, screen).expect("box fits");
+        open_layer(&mut s, screen, &spec).expect("layer fits");
+        let cells = s.screen_cells();
+        for row in cells.iter() {
+            for cell in row.iter() {
+                assert!(
+                    !cell.str().chars().any(char::is_control),
+                    "control character painted: {:?}",
+                    cell.str()
+                );
+            }
+        }
+        let top: String = cells[boxr.y].iter().map(|cell| cell.str()).collect();
+        assert!(top.contains("pr\u{FFFD}]52"), "{top:?}");
+        assert!(top.contains("\u{FFFD}[2J"), "{top:?}");
+        assert_eq!(top.chars().filter(|&ch| ch == '╮').count(), 1, "{top:?}");
     }
 
     #[test]
