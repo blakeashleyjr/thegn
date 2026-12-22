@@ -460,7 +460,7 @@ pub fn verify_report(f: &VerifyFacts) -> VerifyReport {
                 "artifact path must be relative to the worktree and stay inside it (got {a:?})"
             ),
         );
-    } else if !f.exists {
+    } else if !f.exists && !f.artifact_snapshot_moved {
         refuse(
             &mut reasons,
             &mut kinds,
@@ -1471,14 +1471,14 @@ mod tests {
     }
 
     #[test]
-    fn an_existing_artifact_path_that_escapes_the_worktree_is_refused() {
-        for escaping in ["/tmp/handoff.md", "../handoff.md", "./handoff.md"] {
+    fn an_existing_artifact_path_that_is_invalid_or_noncanonical_is_refused() {
+        for invalid in ["/tmp/handoff.md", "../handoff.md", "./handoff.md"] {
             let mut f = good_stage_facts();
-            f.artifact = Some(escaping.into());
+            f.artifact = Some(invalid.into());
             f.exists = true;
             f.tracked = true;
             let report = verify_report(&f);
-            assert!(!report.ok, "{escaping:?} was accepted: {report:?}");
+            assert!(!report.ok, "{invalid:?} was accepted: {report:?}");
             assert!(
                 report.refusals.contains(&VerifyRefusal::Absent),
                 "{report:?}"
@@ -1513,6 +1513,35 @@ mod tests {
         assert!(
             moved.refusals.contains(&VerifyRefusal::WorktreeUnknown),
             "{moved:?}"
+        );
+    }
+
+    #[test]
+    fn a_moved_snapshot_that_saw_no_artifact_refuses_as_unobservable() {
+        let mut f = good_stage_facts();
+        f.exists = false;
+        f.tracked = false;
+        f.artifact_snapshot_moved = true;
+        let report = verify_report(&f);
+        assert!(!report.ok);
+        assert!(
+            report.refusals.contains(&VerifyRefusal::WorktreeUnknown),
+            "{report:?}"
+        );
+        assert!(
+            !report.refusals.contains(&VerifyRefusal::Absent),
+            "a moved snapshot must not be reported as a missing artifact: {report:?}"
+        );
+        assert!(
+            !report.refusals.contains(&VerifyRefusal::Uncommitted),
+            "{report:?}"
+        );
+        assert!(
+            !report
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("does not exist")),
+            "{report:?}"
         );
     }
 

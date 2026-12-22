@@ -1,10 +1,10 @@
-fix(core): hold closed lanes and refuse unobservable handoffs
+fix(core): treat a moved snapshot as unobservable, not missing
 
-pipeline_supervise holds closed lane dispositions (landed, superseded,
-keep) and unrecognized statuses instead of planning a validation run for a
-lane nobody should touch. pipeline_run's verify_report now rejects escaping
-artifact paths even when the supplied facts claim they exist, and reports an
-unknown Git probe or moved snapshot as an unobservable snapshot rather than
-an uncommitted artifact. Adds regressions and an OpenSpec scenario.
+verify_report no longer emits the filesystem-absence refusal when the
+verification snapshot moved, so a handoff committed mid-observation is
+reported only as worktree-unknown with a retry rather than a definitive
+"does not exist". Adds the core regression, documents the completion
+verification scenario in the agent spec, and corrects the path-policy and
+liveness wording from the earlier pass.
 
 Refs: HUNT2-bug-core-74
