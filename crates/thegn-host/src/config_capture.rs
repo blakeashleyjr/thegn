@@ -612,6 +612,10 @@ impl ConfigCaptureSeed {
             &requested_name,
             thegn_core::profile::MAX_NEW_PROFILE_NAME,
         );
+        let requested_legacy_capped = thegn_core::profile::legacy_cap_name(
+            &requested_name,
+            thegn_core::profile::MAX_NEW_PROFILE_NAME,
+        );
         if resolved_profile
             .root
             .as_os_str()
@@ -621,7 +625,8 @@ impl ConfigCaptureSeed {
             || (requested_name == "default" && resolved_profile.name != "default")
             || (requested_name != "default"
                 && resolved_profile.name != requested_name
-                && resolved_profile.name != requested_capped)
+                && resolved_profile.name != requested_capped
+                && requested_legacy_capped.as_deref() != Some(resolved_profile.name.as_str()))
         {
             return Err(CaptureInputError::ProfileBindingMismatch);
         }

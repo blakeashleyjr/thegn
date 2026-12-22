@@ -271,9 +271,28 @@ pub fn cap_name(name: &str, max: usize) -> String {
         return name.to_string();
     }
     // `slugify` output is ASCII, so byte-slicing is char-safe here.
-    const SUFFIX: usize = 6;
-    let keep = max.saturating_sub(SUFFIX + 1);
-    format!("{}-{}", &name[..keep], util::short_hash(name, SUFFIX))
+    let keep = max.saturating_sub(CAP_SUFFIX + 1);
+    // Drop a dash at the cut: `slugify` collapses `--`, so a capped name with
+    // one would not survive re-normalization when a child process reads it
+    // back from `THEGN_PROFILE`, and the child would reroot into a different,
+    // freshly created profile.
+    let head = name[..keep].trim_end_matches('-');
+    format!("{head}-{}", util::short_hash(name, CAP_SUFFIX))
+}
+
+/// Length of the [`util::short_hash`] suffix [`cap_name`] appends.
+const CAP_SUFFIX: usize = 6;
+
+/// The capped name an older thegn created for `name` when the cut fell right
+/// after a dash (`head--hash`), or `None` when it equals [`cap_name`]'s.
+/// Only used to keep such an already-created profile directory in use.
+pub fn legacy_cap_name(name: &str, max: usize) -> Option<String> {
+    if name.len() <= max {
+        return None;
+    }
+    let keep = max.saturating_sub(CAP_SUFFIX + 1);
+    let legacy = format!("{}-{}", &name[..keep], util::short_hash(name, CAP_SUFFIX));
+    (legacy != cap_name(name, max)).then_some(legacy)
 }
 
 /// The filesystem root for a named profile under `base` (a pre-reroot
@@ -416,7 +435,19 @@ pub fn default_state_home() -> PathBuf {
 /// name forever; only new ones are bounded.
 fn on_disk_name(base: &std::path::Path, name: &str) -> String {
     match profile_root(base, name) {
-        Some(root) if !root.exists() => cap_name(name, MAX_NEW_PROFILE_NAME),
+        Some(root) if !root.exists() => {
+            let capped = cap_name(name, MAX_NEW_PROFILE_NAME);
+            // A profile an older thegn capped as `head--hash` keeps its root.
+            match legacy_cap_name(name, MAX_NEW_PROFILE_NAME) {
+                Some(legacy)
+                    if !base.join("profiles").join(&capped).exists()
+                        && base.join("profiles").join(&legacy).exists() =>
+                {
+                    legacy
+                }
+                _ => capped,
+            }
+        }
         // Already on disk (or the default profile): leave it exactly as-is.
         _ => name.to_string(),
     }
@@ -1481,6 +1512,48 @@ mod tests {
 
         // `default` is never rerooted, so never capped.
         assert_eq!(on_disk_name(&base, "default"), "default");
+        let _ = std::fs::remove_dir_all(&base); // best-effort: test cleanup: scratch removal must never fail the test
+    }
+
+    #[test]
+    fn capped_name_survives_renormalization_when_the_cut_follows_a_dash() {
+        // Regression: the cut at byte 25 landed right after a dash, so the
+        // capped name was `aaa…a--<hash>`. A child process reads it back from
+        // `THEGN_PROFILE` through `slugify`, which collapses `--`, and then
+        // rerooted into a different, freshly created profile directory.
+        let long = format!("{}-{}", "a".repeat(24), "b".repeat(20));
+        let capped = cap_name(&long, MAX_NEW_PROFILE_NAME);
+        assert!(capped.len() <= MAX_NEW_PROFILE_NAME, "{capped}");
+        assert!(!capped.contains("--"), "{capped}");
+        assert_eq!(validate_selector(Some(&capped)).unwrap().name, capped);
+
+        let base = std::env::temp_dir().join(format!("thegn-prof-cut-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base); // best-effort: test cleanup: scratch removal must never fail the test
+        std::fs::create_dir_all(base.join("profiles").join(&capped)).unwrap();
+        let reread = validate_selector(Some(&capped)).unwrap().name;
+        assert_eq!(on_disk_name(&base, &reread), capped);
+        let _ = std::fs::remove_dir_all(&base); // best-effort: test cleanup: scratch removal must never fail the test
+    }
+
+    #[test]
+    fn on_disk_name_keeps_a_legacy_double_dash_capped_profile() {
+        let long = format!("{}-{}", "a".repeat(24), "b".repeat(20));
+        let legacy = legacy_cap_name(&long, MAX_NEW_PROFILE_NAME).expect("cut follows a dash");
+        assert!(legacy.contains("--"), "{legacy}");
+        assert_eq!(
+            legacy_cap_name("client-acme-frontend-migration-squad-two", 32),
+            None
+        );
+        assert_eq!(legacy_cap_name("work", 32), None);
+
+        let base = std::env::temp_dir().join(format!("thegn-prof-legacy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base); // best-effort: test cleanup: scratch removal must never fail the test
+        assert_eq!(
+            on_disk_name(&base, &long),
+            cap_name(&long, MAX_NEW_PROFILE_NAME)
+        );
+        std::fs::create_dir_all(base.join("profiles").join(&legacy)).unwrap();
+        assert_eq!(on_disk_name(&base, &long), legacy);
         let _ = std::fs::remove_dir_all(&base); // best-effort: test cleanup: scratch removal must never fail the test
     }
 
