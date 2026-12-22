@@ -199,18 +199,6 @@ pub(crate) fn in_sandbox_paths(
 
 type Canonicalize<'a> = &'a dyn Fn(&Path) -> std::io::Result<PathBuf>;
 
-/// Resolve each mount host once; every control directory is matched against
-/// the same resolved list instead of re-walking the host path per pair.
-fn canonical_mount_hosts(
-    mounts: &[(&Path, &Path)],
-    canonicalize: Canonicalize<'_>,
-) -> Vec<Option<PathBuf>> {
-    mounts
-        .iter()
-        .map(|(host, _)| canonicalize(host).ok())
-        .collect()
-}
-
 fn in_sandbox_paths_with(
     control_dirs: &[PathBuf],
     mounts: &[(&Path, &Path)],
@@ -219,13 +207,19 @@ fn in_sandbox_paths_with(
     if control_dirs.is_empty() {
         return (Vec::new(), None);
     }
-    let canonical_hosts = canonical_mount_hosts(mounts, canonicalize);
+    // Each mount host is resolved at most once, lazily on first use, so a
+    // refusal stops before touching unrelated mounts on later filesystems.
+    let mut canonical_hosts: Vec<Option<Option<PathBuf>>> = vec![None; mounts.len()];
     let mut translated = Vec::new();
     for control_dir in control_dirs {
         let canonical_control = canonicalize_with_missing_tail_with(control_dir, canonicalize);
-        for ((host, dest), canonical_host) in mounts.iter().zip(&canonical_hosts) {
+        for (index, (host, dest)) in mounts.iter().enumerate() {
+            if canonical_hosts[index].is_none() {
+                canonical_hosts[index] = Some(canonicalize(host).ok());
+            }
+            let canonical_host = canonical_hosts[index].as_ref().and_then(Option::as_ref);
             let (Some(control_path), Some(host_path)) =
-                (canonical_control.as_ref(), canonical_host.as_ref())
+                (canonical_control.as_ref(), canonical_host)
             else {
                 if control_dir.starts_with(host) {
                     return (
@@ -261,14 +255,18 @@ fn mount_inside_control_dir_with(
     if control_dirs.is_empty() {
         return None;
     }
-    let canonical_hosts = canonical_mount_hosts(mounts, canonicalize);
+    let mut canonical_hosts: Vec<Option<Option<PathBuf>>> = vec![None; mounts.len()];
     control_dirs.iter().find_map(|control_dir| {
         let canonical_control = canonicalize_with_missing_tail_with(control_dir, canonicalize);
         mounts
             .iter()
-            .zip(&canonical_hosts)
-            .find_map(|((host, dest), canonical_host)| {
-                let strictly_inside = match (canonical_control.as_ref(), canonical_host.as_ref()) {
+            .enumerate()
+            .find_map(|(index, (host, dest))| {
+                if canonical_hosts[index].is_none() {
+                    canonical_hosts[index] = Some(canonicalize(host).ok());
+                }
+                let canonical_host = canonical_hosts[index].as_ref().and_then(Option::as_ref);
+                let strictly_inside = match (canonical_control.as_ref(), canonical_host) {
                     (Some(control), Some(host)) => host != control && host.starts_with(control),
                     _ => host.starts_with(control_dir.as_path()) && *host != control_dir.as_path(),
                 };
@@ -963,6 +961,65 @@ mod tests {
         assert!(
             calls.borrow().is_empty(),
             "no control dirs means no host lookups"
+        );
+    }
+
+    #[test]
+    fn in_sandbox_paths_refuses_without_resolving_trailing_mounts() {
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        std::fs::create_dir_all(root.path().join("example")).unwrap();
+        let control = root.path().join("example/missing/thegn");
+        let missing_host = root.path().join("example/missing");
+        let trailing_host = root.path().join("trailing");
+        std::fs::create_dir_all(&trailing_host).unwrap();
+        let mounts = [
+            (missing_host.as_path(), Path::new("/missing")),
+            (trailing_host.as_path(), Path::new("/trailing")),
+        ];
+        let calls = std::cell::RefCell::new(Vec::new());
+        let canonicalize = recording_canonicalize(&calls);
+
+        let (translated, refusal) =
+            in_sandbox_paths_with(std::slice::from_ref(&control), &mounts, &canonicalize);
+        assert!(translated.is_empty());
+        assert_eq!(
+            refusal,
+            Some(ControlExposure {
+                control_dir: control,
+                visible_through: PathBuf::from("/missing"),
+            })
+        );
+        assert!(
+            !calls.borrow().iter().any(|path| path == &trailing_host),
+            "refusal must stop before resolving unrelated trailing mounts"
+        );
+    }
+
+    #[test]
+    fn mount_inside_control_dir_refuses_without_resolving_trailing_mounts() {
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let control = root.path().join("control");
+        let inside_host = control.join("key");
+        let trailing_host = root.path().join("trailing");
+        std::fs::create_dir_all(&inside_host).unwrap();
+        std::fs::create_dir_all(&trailing_host).unwrap();
+        let mounts = [
+            (inside_host.as_path(), Path::new("/inside")),
+            (trailing_host.as_path(), Path::new("/trailing")),
+        ];
+        let calls = std::cell::RefCell::new(Vec::new());
+        let canonicalize = recording_canonicalize(&calls);
+
+        assert_eq!(
+            mount_inside_control_dir_with(std::slice::from_ref(&control), &mounts, &canonicalize),
+            Some(ControlExposure {
+                control_dir: control,
+                visible_through: PathBuf::from("/inside"),
+            })
+        );
+        assert!(
+            !calls.borrow().iter().any(|path| path == &trailing_host),
+            "refusal must stop before resolving unrelated trailing mounts"
         );
     }
 }
