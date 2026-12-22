@@ -2478,7 +2478,10 @@ mod paste_image_process_tests {
         let elapsed = started.elapsed();
 
         assert!(outcome.success, "stderr: {}", outcome.stderr);
-        assert_eq!(outcome.stdout.trim(), "/remote/img.png");
+        assert_eq!(
+            String::from_utf8_lossy(&outcome.stdout).trim(),
+            "/remote/img.png"
+        );
         assert!(elapsed < Duration::from_secs(10), "elapsed: {elapsed:?}");
     }
 
@@ -2525,7 +2528,10 @@ mod paste_image_process_tests {
             !outcome.success,
             "a truncated remote file must not be pasted"
         );
-        assert!(outcome.stdout.trim().is_empty(), "no path on failure");
+        assert!(
+            String::from_utf8_lossy(&outcome.stdout).trim().is_empty(),
+            "no path on failure"
+        );
         assert_eq!(std::fs::read(dir.path().join(name)).unwrap(), &payload[..3]);
     }
 }

@@ -90,8 +90,10 @@ pub fn remote_dir_expr(dir: &str) -> String {
 /// 3. only after setup and path resolution succeed, writes stdin to the
 ///    generated-name file under `umask 077` (⇒ 0600), checks the received byte
 ///    count against the payload size, and
-/// 4. prints the resolved absolute path on stdout (so the host learns the exact
-///    remote path to paste, without a second round-trip to resolve `$HOME`).
+/// 4. prints the resolved absolute path on stdout framed by NUL bytes
+///    (`\0<path>\0`), so a newline in the directory name or in shell startup
+///    output cannot be mistaken for a record boundary (so the host learns the
+///    exact remote path to paste, without a second round-trip to resolve `$HOME`).
 ///
 /// `name` is thegn-generated (safe charset), but it is shell-quoted regardless.
 pub fn remote_drop_script(dir: &str, name: &str, keep_hours: u64, expected_bytes: usize) -> String {
@@ -109,7 +111,7 @@ pub fn remote_drop_script(dir: &str, name: &str, keep_hours: u64, expected_bytes
          {{ find \"$d\" -maxdepth 1 -type f -name {glob_q} -mmin +{mins} -delete 2>/dev/null || :; }} && \
          umask 077 && cat > \"$d\"/{name_q} && \
          [ \"$(wc -c < \"$d\"/{name_q})\" -eq {expected_bytes} ] && \
-         printf '%s\\n' \"$d\"/{name_q}"
+         printf '\\000%s\\000' \"$d\"/{name_q}"
     )
 }
 
@@ -132,6 +134,14 @@ pub fn human_bytes(n: u64) -> String {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[cfg(unix)]
+    fn unframe(output: &[u8]) -> &[u8] {
+        assert!(output.len() >= 2, "missing NUL frame: {output:?}");
+        assert_eq!(output[0], 0, "missing opening NUL: {output:?}");
+        assert_eq!(output[output.len() - 1], 0, "missing closing NUL: {output:?}");
+        &output[1..output.len() - 1]
+    }
 
     #[test]
     fn generated_name_is_img_ms_token_png() {
@@ -190,8 +200,9 @@ mod tests {
         assert!(s.contains("-eq 123"));
         // Sweep is confined: maxdepth 1, regular files, the img-*.png glob only.
         assert!(s.contains("-maxdepth 1 -type f -name 'img-*.png' -mmin +1440 -delete"));
-        // The path is echoed so the host can paste the resolved absolute path.
-        assert!(s.contains("printf '%s\\n' \"$d\"/img-1-ab.png"));
+        // The path is NUL-framed so a banner or a newline in the dir cannot be
+        // mistaken for the record boundary.
+        assert!(s.contains("printf '\\000%s\\000' \"$d\"/img-1-ab.png"));
         // No literal `~` survives into the remote command (it would not expand
         // inside the quoted `$d`).
         assert!(!s.contains('~'));
@@ -224,8 +235,8 @@ mod tests {
         child.stdin.take().unwrap().write_all(b"png").unwrap();
         let out = child.wait_with_output().unwrap();
         assert!(out.status.success(), "{out:?}");
-        let printed = String::from_utf8(out.stdout).unwrap();
-        let printed = std::path::Path::new(printed.trim_end());
+        let printed = unframe(&out.stdout);
+        let printed = std::path::Path::new(std::str::from_utf8(printed).unwrap());
         assert!(printed.is_absolute(), "{printed:?}");
         let expected = login_dir
             .path()
@@ -264,9 +275,38 @@ mod tests {
         child.stdin.take().unwrap().write_all(b"png").unwrap();
         let out = child.wait_with_output().unwrap();
         assert!(out.status.success(), "{out:?}");
-        let printed = String::from_utf8(out.stdout).unwrap();
+        let printed = unframe(&out.stdout);
         let expected = worktree.canonicalize().unwrap().join("paste/img-1-ab.png");
-        assert_eq!(std::path::Path::new(printed.trim_end()), expected);
+        assert_eq!(std::path::Path::new(std::str::from_utf8(printed).unwrap()), expected);
+    }
+
+    /// A legal directory name with an embedded newline is printed as one
+    /// NUL-framed record, so the host pastes the full path instead of a suffix.
+    #[cfg(unix)]
+    #[test]
+    fn remote_script_frames_a_dir_name_with_an_embedded_newline() {
+        use std::process::{Command, Stdio};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("team\n/paste");
+        let script = remote_drop_script(dir.to_str().unwrap(), "img-1-aa.png", 24, 3);
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg(&script)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(b"png").unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let expected = tmp
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("team\n/paste/img-1-aa.png");
+        assert_eq!(unframe(&out.stdout), expected.to_str().unwrap().as_bytes());
+        assert_eq!(std::fs::read(&expected).unwrap(), b"png");
     }
 
     /// A failed directory resolution must stop before `cat`.
