@@ -1077,12 +1077,15 @@ fn fetch_from_custody(
             ),
         };
     }
-    let tmp_s = tmp.path().to_string_lossy().to_string();
     let staging_ref = format!("{target_ref}{STAGING_SUFFIX}");
     // The random generation makes this an isolated fetch destination. The final
     // ref is published separately with an all-zero old OID, making it create-only.
     let refspec = format!("refs/heads/{branch}:{staging_ref}");
-    let outcome = run_fetch_cancellable(target.git_command(&["fetch", &tmp_s, &refspec]), deadline);
+    // The custody path is passed as an OsStr (the target is local): a lossy
+    // conversion would point git at a different path under a non-UTF-8 temp dir.
+    let mut fetch = target.git_command(&["fetch"]);
+    fetch.arg(tmp.path()).arg(&refspec);
+    let outcome = run_fetch_cancellable(fetch, deadline);
     if !outcome.is_success() {
         let outcome_text = outcome.to_string();
         if let Err(error) = remove_staging_ref(target, &staging_ref) {
@@ -1123,7 +1126,11 @@ fn fetch_from_custody(
         if let Err(error) = ref_update(target, &["update-ref", "-d", &staging_ref, &fetch_head]) {
             tracing::warn!(ref_name = %staging_ref, error = %error, "failed to remove mismatched bundle staging ref");
         }
-        tmp.finish().context("cleanup mismatched fetched bundle")?;
+        if let Err(cleanup) = tmp.finish() {
+            anyhow::bail!(
+                "bundled tip differs from the branch-host tip; retry; bundle custody cleanup failed: {cleanup}"
+            );
+        }
         anyhow::bail!("bundled tip differs from the branch-host tip; retry");
     }
     let zero_oid = "0".repeat(expected.len());
@@ -2321,6 +2328,62 @@ mod tests {
         assert!(list_refs(&fixture.target).contains(&ingested.ref_name));
         assert!(list_refs(&fixture.target).contains(&unrelated));
         drop(ingested);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fetch_from_custody_reads_a_bundle_under_a_non_utf8_temp_dir() {
+        use std::os::unix::ffi::OsStrExt;
+        let fixture = stores("source");
+        let temp_root = fixture
+            ._root
+            .path()
+            .join(std::ffi::OsStr::from_bytes(b"bundle-\xff-temp"));
+        std::fs::create_dir(&temp_root).unwrap();
+        let (custody, generated) = custody_for_fixture(&fixture, &temp_root);
+        assert!(custody.path().to_str().is_none());
+        fetch_from_custody(
+            &GitLoc::Local(fixture.target.clone()),
+            "feat",
+            custody,
+            &generated,
+            &fixture.oid,
+            crate::integrate::DRIVER_SUBPROCESS_TIMEOUT,
+        )
+        .unwrap();
+        assert_eq!(
+            thegn_core::util::git_out(&fixture.target, &["rev-parse", &generated]).as_deref(),
+            Some(fixture.oid.as_str())
+        );
+        assert_eq!(std::fs::read_dir(&temp_root).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tip_mismatch_survives_a_custody_cleanup_failure() {
+        let fixture = stores("source");
+        let temp_root = fixture._root.path().join("bundle-temp");
+        std::fs::create_dir(&temp_root).unwrap();
+        let (custody, generated) = custody_for_fixture(&fixture, &temp_root);
+        // A stray entry beside the leaf makes the nonrecursive parent removal fail.
+        let parent = custody.path().parent().unwrap().to_path_buf();
+        std::fs::write(parent.join("stray"), b"x").unwrap();
+        let wrong = "0".repeat(fixture.oid.len());
+        let Err(error) = fetch_from_custody(
+            &GitLoc::Local(fixture.target.clone()),
+            "feat",
+            custody,
+            &generated,
+            &wrong,
+            crate::integrate::DRIVER_SUBPROCESS_TIMEOUT,
+        ) else {
+            panic!("a mismatched bundle tip must fail");
+        };
+        let text = format!("{error:#}");
+        assert!(text.contains("bundled tip differs"), "{text}");
+        assert!(text.contains("cleanup failed"), "{text}");
+        assert!(list_refs(&fixture.target).is_empty());
+        std::fs::remove_file(parent.join("stray")).unwrap();
     }
 
     #[test]
