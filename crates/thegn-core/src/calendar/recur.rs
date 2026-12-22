@@ -1046,6 +1046,11 @@ fn expand_rule(
                 budget.expanded_local()?;
                 out.push(dt);
             }
+            if r.count.is_some_and(|c| emitted >= c) {
+                // The last counted occurrence is the rule's final instance;
+                // COUNT has already used up every later period.
+                return Ok(out);
+            }
         }
         // Stop once a whole period is past the window. A period's candidates
         // can start up to a week before its nominal date (a WKST-aligned week,
@@ -1266,6 +1271,11 @@ fn expand_subdaily(
             if t.date() >= window.from {
                 budget.expanded_local()?;
                 out.push(t);
+            }
+            if r.count.is_some_and(|c| emitted >= c) {
+                // Stop once the final counted occurrence has been processed,
+                // even when it lies before the window.
+                break;
             }
         }
         // The end of the representable calendar: nothing later exists.
