@@ -350,6 +350,7 @@ fn launch_spec_with(
     prepare_masks(host, cfg)?;
     let masks = mask_set(host, cfg)?;
     let kept = reexposed_repos(&repo_roots, &masks.state_dirs);
+    refuse_masked_dirs_overlapping_reexposed_repos(&masks.dirs, &kept)?;
     let mut reexposed = writable.clone();
     reexposed.extend(kept.iter().cloned());
     let program_name = lead_program_arg(&command)?;
@@ -1006,11 +1007,13 @@ pub(crate) fn masked_roots(cfg: &Config) -> anyhow::Result<Vec<PathBuf>> {
     Ok(mask_set(&host_paths(), cfg)?.roots())
 }
 
-/// Key files and forge tokens under `$HOME`: the Lead never pushes, and the
-/// read-only root would otherwise expose them. Masked together with every
-/// `sandbox_hidden::STANDARD_CREDENTIAL_PATHS` entry (cloud CLI logins,
-/// password stores, keyrings): the Lead must hide at least what a `standard`
-/// worker pane hides.
+/// Key files, forge tokens and credentials under `$HOME`: the Lead never
+/// pushes and the read-only root would otherwise expose them. Masked together
+/// with every `sandbox_hidden::STANDARD_CREDENTIAL_PATHS` entry (the portable
+/// credential list a `standard` pane hides on every platform: cloud CLI
+/// logins, token files, password stores, keyrings and portable browser
+/// profiles). The macOS-only `MACOS_CREDENTIAL_PATHS` and configurable Atuin
+/// credential directories are not in this list.
 const HOME_CREDENTIALS: &[&str] = &[
     ".ssh",
     ".gnupg",
@@ -1159,7 +1162,14 @@ fn mask_set_for_platform(
             }
             Ok(_) => {
                 let target = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-                if !masked.iter().any(|m| target.starts_with(m)) && !masked_files.contains(&path) {
+                let target_masked = masked.iter().any(|m| target.starts_with(m));
+                if !target_masked && !masked_files.contains(&target) {
+                    masked_files.push(target);
+                }
+                if !target_masked
+                    && !masked.iter().any(|m| path.starts_with(m))
+                    && !masked_files.contains(&path)
+                {
                     masked_files.push(path);
                 }
             }
@@ -1266,6 +1276,31 @@ fn mask_set_for_platform(
 /// `thegn_dir()/worktrees` is the default worktree root: every registered
 /// repo beneath a state mask comes back read-only (never writable). Outermost
 /// only.
+/// Refuse a launch when a masked directory overlaps a repo that comes back
+/// read-only beneath a state mask: `normalize_masks` drops the inner tmpfs
+/// under its parent mask, so the repo re-bind would expose the credentials
+/// again.
+fn refuse_masked_dirs_overlapping_reexposed_repos(
+    dirs: &[PathBuf],
+    kept: &[PathBuf],
+) -> anyhow::Result<()> {
+    for dir in dirs {
+        if let Some(repo) = kept
+            .iter()
+            .find(|repo| dir.starts_with(repo) || repo.starts_with(dir))
+        {
+            bail!(
+                "the Lead sandbox cannot re-expose the repo {} read-only while it overlaps the \
+                 masked directory {}; move the credential directory outside the repo or \
+                 unregister it",
+                repo.display(),
+                dir.display()
+            );
+        }
+    }
+    Ok(())
+}
+
 fn reexposed_repos(repo_roots: &[PathBuf], state_masked: &[PathBuf]) -> Vec<PathBuf> {
     let mut repos: Vec<PathBuf> = repo_roots
         .iter()
@@ -2682,6 +2717,46 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_symlinked_credential_file_is_hidden_at_its_target() {
+        if !crate::platform::test_symlink_supported() {
+            return;
+        }
+        let fx = fixture();
+        let home = fx.root.join("home");
+        std::fs::create_dir_all(home.join(".gnupg")).unwrap();
+        let target = home.join(".local/share/private-key.gpg");
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(&target, "key").unwrap();
+        crate::platform::test_symlink(&target, &home.join(".gnupg/secring.gpg")).unwrap();
+        let masks = fixture_masks(&fx, Vec::new());
+        assert!(masks.dirs.contains(&home.join(".gnupg")), "{masks:?}");
+        assert!(masks.files.contains(&target), "{masks:?}");
+        let spec = run(&fx, true, vec![], vec![]).unwrap();
+        let target_s = target.display().to_string();
+        assert!(
+            has(&spec.argv, &["--ro-bind", "/dev/null", &target_s]),
+            "{:?}",
+            spec.argv
+        );
+    }
+
+    #[test]
+    fn a_credential_dir_inside_a_reexposed_repo_is_refused() {
+        if !crate::platform::test_symlink_supported() {
+            return;
+        }
+        let fx = fixture();
+        let thegn_home = fx.root.join("thegn-home");
+        let repo = thegn_home.join("worktrees/r");
+        let credentials = repo.join("aws");
+        std::fs::create_dir_all(&credentials).unwrap();
+        std::fs::write(credentials.join("credentials"), "[default]\n").unwrap();
+        crate::platform::test_symlink(&credentials, &fx.root.join("home/.aws")).unwrap();
+        let err = run(&fx, true, vec![repo], vec![]).unwrap_err().to_string();
+        assert!(err.contains("cannot re-expose the repo"), "{err}");
     }
 
     #[test]

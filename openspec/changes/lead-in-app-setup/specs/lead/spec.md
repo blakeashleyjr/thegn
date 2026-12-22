@@ -53,10 +53,10 @@ the config writer, confirm before restarting the daemon, run the agent and MCP l
 - **THEN** the server's configured argv runs from the login's fresh temporary directory, never the
   operator's working directory
 
-#### Scenario: Lead hides standard-profile credentials and account-home secret files
+#### Scenario: Lead hides portable standard-profile credentials and account-home secret files
 
-- **WHEN** the Lead launches and `~/.aws`, `~/.kube`, `~/.docker/config.json` or any other
-  location the `standard` profile hides exists
+- **WHEN** the Lead launches and `~/.aws`, `~/.kube`, `~/.docker/config.json` or another
+  entry in the portable credential list that every `standard` pane hides exists
 - **THEN** each is masked inside the Lead sandbox
 - **AND** a `file:~/...` secret reference is masked at the account home as well as at `$HOME`
 
