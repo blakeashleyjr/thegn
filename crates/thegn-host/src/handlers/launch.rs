@@ -127,7 +127,7 @@ fn resolve_off_loop(
 }
 
 /// The pure-ish off-loop body: compose the launch specs for `req`.
-fn resolve(
+pub(crate) fn resolve(
     cfg: &Config,
     group: String,
     worktree: &str,

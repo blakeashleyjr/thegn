@@ -29,10 +29,12 @@ with one `write_all` call and become unusable after any output error. Encoding
 errors caused by invalid JSON data SHALL be distinguishable from its size
 budget. A late response SHALL leave its request pending until `expire` reports
 the request ID. Stopped sessions SHALL receive a distinct denial from a
-different-session denial. The SDK's private-state names SHALL reject its
-filesystem helper's temporary-file prefix and Windows-invalid filename
-characters and device names. Browser opener reaping SHALL log wait failures,
-and failure to start the reaper SHALL be returned without launching an opener.
+different-session denial. SDK session activation SHALL reject missing, empty,
+oversized, or control-bearing session identities. The SDK's private-state names
+SHALL reject its filesystem helper's temporary-file prefixes (`.secret.tmp-`
+and `.thegn-tmp-`) and Windows-invalid filename characters and device names.
+Browser opener reaping SHALL log wait failures, and failure to start the reaper
+SHALL be returned without launching an opener.
 
 #### Scenario: A partial frame write cannot corrupt the next frame
 
@@ -99,6 +101,8 @@ required surface capability or control scope, permitted mode, and owner for
 reserved work. Loader negotiation, `plugin check`, schema/docs assertions, and
 runtime dispatch MUST agree with it. Decoding an enum variant MUST NOT by itself
 mark that surface supported.
+For host verbs, `modes` lists only modes that may enter live dispatch; reserved
+verbs have no permitted modes, even when their wire vocabulary is decodable.
 
 #### Scenario: Reserved PanelSection is declared
 
@@ -193,10 +197,13 @@ matrix and SHALL be refused with an `unsupported` RPC error naming it as
 reserved before dispatch, until the host has a bounded implementation that
 performs the requested operation. A request MUST NOT produce a success-shaped
 response for work that did not occur.
-The capability a network `IoRequest` requires SHALL be `network:<host>`, where
-`<host>` is the URL authority's host without userinfo or port, lowercased, with
-an IPv6 literal kept whole in brackets (`http://[::1]:8080/` requires
-`network:[::1]`).
+The current host MUST refuse `io` before evaluating its payload or any grants.
+`IoRequest::required_capability` is legacy vocabulary and has no live
+authorization role while the verb is reserved. Enabling I/O requires THE-536's
+bounded target and operation contract, exact egress enforcement through
+resolution and redirects, byte, time, and cancellation budgets, and typed
+terminal outcomes for performed, denied, unsupported, timed-out, or cancelled
+work. Network and command requests are both covered by this requirement.
 
 #### Scenario: An I/O request has no implementation
 
@@ -210,6 +217,9 @@ The `host.value` host verb SHALL be advertised as `reserved` in the host verb
 support matrix and SHALL be refused with an `unsupported` RPC error naming it as
 reserved before dispatch, until the host seeds the values it answers. A request
 MUST NOT receive a success-shaped `null` for a value the host never provides.
+The current host MUST refuse the verb before evaluating its payload or any
+grants. Activation requires explicit provenance, initialization and refresh
+rules, redaction behavior, and an absence policy for every value.
 
 #### Scenario: A plugin reads a host value
 
@@ -242,10 +252,11 @@ plugin's own directory and program (read-only), its private state directory
 (read-write) and the paths named by its `fs:/path` / `fs:rw:/path`
 capabilities bound back; a private network
 namespace unless it declares `network:any`; and its own PID namespace and
-session, dying with its launcher. For bwrap, a relative configured `cwd`
-SHALL resolve against the host working directory; the sandbox SHALL start the
-plugin in that directory and bind the resolved plugin start directory
-read-only. Admission and launch SHALL refuse such a plugin, naming the missing
+session, dying with its launcher. For a config-declared plugin, a relative
+configured `cwd` SHALL resolve against the host working directory; bwrap
+SHALL start the plugin in that directory and bind the resolved plugin start
+directory read-only, while sandbox-exec SHALL start there without adding a
+Seatbelt path grant. Admission and launch SHALL refuse such a plugin, naming the missing
 piece and the `trusted_native = true` escape hatch,
 when no sandbox backend is usable on the host or when it declares a capability
 the sandbox cannot enforce (a
@@ -257,17 +268,30 @@ manifest SHALL NOT grant trust.
 
 #### Scenario: bwrap resolves a relative plugin cwd
 
-- **WHEN** a sandboxed plugin configures a relative `cwd`
+- **WHEN** a config-declared sandboxed plugin configures a relative `cwd`
 - **THEN** bwrap resolves it against the host working directory and starts the
   plugin in the resolved directory
 - **AND** the resolved plugin start directory is bound read-only
+
+#### Scenario: sandbox-exec starts in a relative plugin cwd
+
+- **WHEN** a config-declared sandboxed plugin configures a relative `cwd`
+- **THEN** sandbox-exec starts the plugin in that directory resolved against
+  the host working directory
+- **AND** the relative `cwd` does not become an extra Seatbelt path grant
+- **AND** a resolved `cwd` overlapping a hidden control or private directory
+  is refused before launch
 
 For sandboxed plugins, manifest environment variables SHALL be applied only
 inside the operating-system sandbox. The outer launcher SHALL receive only the
 fixed ambient environment allowlist; Linux bwrap and macOS Seatbelt SHALL start
 a helper inside containment that applies manifest values before executing the
 plugin. Sandboxed manifests SHALL reject `LD_*` and `DYLD_*` environment keys
-because they configure dynamic loaders.
+because they configure dynamic loaders. The repo-targeting Git variables
+(`GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_COMMON_DIR`,
+`GIT_NAMESPACE`, `GIT_OBJECT_DIRECTORY`, `GIT_ALTERNATE_OBJECT_DIRECTORIES`)
+and `SSH_AUTH_SOCK` SHALL be removed from a sandboxed launch even when the
+manifest configures them.
 
 Every own path (the effective cwd, plugin directory and resolved program)
 SHALL be refused when it overlaps a hidden control or private directory or a

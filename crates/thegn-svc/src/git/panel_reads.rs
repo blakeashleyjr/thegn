@@ -817,6 +817,56 @@ mod tests {
     }
 
     #[test]
+    fn panel_submodule_scan_joins_metadata_on_complete_spaced_submodule_path() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join(".gitmodules"),
+            "[submodule \"my lib\"]\n\tpath = vendor/my lib\n\turl = ./vendor/my-lib\n",
+        )
+        .unwrap();
+        let loc = GitLoc::Local(dir.path().to_path_buf());
+        let old_sha = "a".repeat(40);
+        let new_sha = "b".repeat(40);
+        let recorded_sha = "c".repeat(40);
+        let diff_output = format!(":160000 160000 {old_sha} {new_sha} M\0vendor/my lib\0");
+        let stage_output = format!("160000 {recorded_sha} 0\tvendor/my lib\0");
+        let cancel = AtomicBool::new(false);
+        let result = panel_submodule_scan_with(&loc, "HEAD", &policy(), &cancel, |args| {
+            if args.contains(&"diff") {
+                Ok(diff_output.clone())
+            } else if args.contains(&"--stage") {
+                Ok(stage_output.clone())
+            } else {
+                Ok(String::new())
+            }
+        });
+        let PanelGitRead::Ready(scan) = result else {
+            panic!("expected a ready submodule scan, got {result:?}");
+        };
+        assert_eq!(
+            scan.diffs.unwrap(),
+            vec![thegn_core::submodule::SubmoduleDiff {
+                path: "vendor/my lib".into(),
+                old_sha,
+                new_sha,
+                kind: thegn_core::submodule::SubmoduleDiffKind::Changed,
+            }]
+        );
+        assert_eq!(
+            scan.states.unwrap(),
+            vec![SubmoduleState {
+                path: "vendor/my lib".into(),
+                recorded_sha,
+                checked_out_sha: String::new(),
+                initialized: false,
+                dirty: true,
+                untracked: false,
+                pointer: thegn_core::submodule::SubmodulePointer::Moved,
+            }]
+        );
+    }
+
+    #[test]
     fn panel_submodule_scan_distinguishes_absent_and_unreadable_gitmodules() {
         let absent = tempfile::tempdir().unwrap();
         init_repo(absent.path());

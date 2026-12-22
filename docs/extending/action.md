@@ -16,6 +16,13 @@
 6. **Help**: claim the id in a `docs/help/<page>.md` frontmatter `actions:`
    list **and** mention it in the body (chord, id, or a distinctive label
    word).
+7. **CLI parity**: when an action represents a CLI verb, include the exact
+   command and its short alias in `keywords` (for example, `thegn wt rm` and
+   `wt rm`). Add a focused search regression alongside the action specs.
+8. **Context and safety**: for row-scoped mutations, carry the selected row's
+   stable identity into the typed request. Reuse the existing confirmation and
+   mutation path, and cover keyboard, palette, pointer, cancellation and
+   failure behavior with the surface's existing fixtures.
 
 **Gates:** `every_action_key_has_a_spec_and_round_trips` (variant without a
 spec, or `key`/`from_key` disagree), `declared_default_chords_actually_dispatch`

@@ -1,0 +1,20 @@
+window "thegn"
+  dialog "Settings" [modal]
+    button "Close" (actionable)
+    tablist "Settings sections"
+      tab "Theme" [selected] (actionable)
+      tab "Display" (actionable)
+      tab "Terminal" (actionable)
+      tab "Keyboard" (actionable)
+    listbox "Themes"
+      listboxoption "prism" (actionable)
+      listboxoption "storm" (actionable)
+      listboxoption "light" (actionable)
+      listboxoption "abyss" [focused, selected] (actionable)
+      listboxoption "ember" (actionable)
+      listboxoption "aurora" (actionable)
+      listboxoption "catppuccin-macchiato" (actionable)
+      listboxoption "nord" (actionable)
+      listboxoption "dracula" (actionable)
+      listboxoption "gruvbox-dark" (actionable)
+      listboxoption "tokyo-night" (actionable)

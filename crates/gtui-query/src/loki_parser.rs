@@ -1,8 +1,10 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use gtui_core::datasource::QueryError;
 use gtui_core::frame::{Field, FieldType, Frame};
 use serde::Deserialize;
+
+const MAX_DIAGNOSTIC_CHARS: usize = 500;
 
 #[derive(Deserialize, Debug)]
 pub struct LokiResponse {
@@ -57,14 +59,17 @@ impl<'de> Deserialize<'de> for LokiValueTuple {
 /// Parse Loki stream responses. Rows with timestamps that are not valid
 /// nanosecond integers are skipped; valid rows retain their original order.
 pub fn parse_loki_response(json: &str) -> Result<Vec<Frame>, QueryError> {
-    let resp: LokiResponse =
-        serde_json::from_str(json).map_err(|e| QueryError::Syntax(e.to_string()))?;
+    let resp: LokiResponse = serde_json::from_str(json)
+        .map_err(|error| QueryError::Syntax(sanitize_diagnostic(&error.to_string())))?;
 
     if resp.status != "success" {
-        return Err(QueryError::Other(
-            resp.error
-                .unwrap_or_else(|| "Unknown Loki error".to_string()),
-        ));
+        let message = resp
+            .error
+            .as_deref()
+            .map(sanitize_diagnostic)
+            .filter(|message| !message.is_empty())
+            .unwrap_or_else(|| "Unknown Loki error".to_string());
+        return Err(QueryError::Other(message));
     }
 
     let data = resp
@@ -73,7 +78,7 @@ pub fn parse_loki_response(json: &str) -> Result<Vec<Frame>, QueryError> {
     if data.result_type != "streams" {
         return Err(QueryError::Syntax(format!(
             "unsupported Loki resultType '{}' (expected 'streams')",
-            data.result_type
+            sanitize_diagnostic(&data.result_type)
         )));
     }
     let serde_json::Value::Array(items) = data.result else {
@@ -84,8 +89,9 @@ pub fn parse_loki_response(json: &str) -> Result<Vec<Frame>, QueryError> {
     let results = items
         .into_iter()
         .map(|item| {
-            serde_json::from_value::<LokiResult>(item)
-                .map_err(|error| QueryError::Syntax(error.to_string()))
+            serde_json::from_value::<LokiResult>(item).map_err(|error| {
+                QueryError::Syntax(sanitize_diagnostic(&error.to_string()))
+            })
         })
         .collect::<Result<Vec<_>, _>>()?;
 
@@ -160,10 +166,11 @@ fn series_names(results: &[LokiResult]) -> Vec<String> {
     let mut names = Vec::with_capacity(results.len());
     for (index, result) in results.iter().enumerate() {
         let base = bases[index];
+        let display_base = escape_control_chars(base);
         let group = &groups[base];
         let distinguishing = &distinguishing_by_base[base];
         let name = if !base.is_empty() && group.len() == 1 {
-            base.to_string()
+            display_base.clone()
         } else if result.stream.is_empty() {
             format!("stream_{index}")
         } else {
@@ -179,14 +186,15 @@ fn series_names(results: &[LokiResult]) -> Vec<String> {
             keys.retain(|key| result.stream.contains_key(*key));
             keys.sort_unstable();
             if !base.is_empty() && keys.is_empty() {
-                names.push(base.to_string());
+                names.push(display_base.clone());
                 continue;
             }
             let label_set = keys
                 .iter()
                 .map(|key| {
                     format!(
-                        "{key}=\"{}\"",
+                        "{}=\"{}\"",
+                        escape_control_chars(key),
                         escape_label_value(result.stream.get(*key).unwrap())
                     )
                 })
@@ -195,24 +203,75 @@ fn series_names(results: &[LokiResult]) -> Vec<String> {
             if base.is_empty() {
                 format!("{{{label_set}}}")
             } else {
-                format!("{base}{{{label_set}}}")
+                format!("{display_base}{{{label_set}}}")
             }
         };
         names.push(name);
     }
+    let mut used: HashSet<String> = HashSet::new();
     let mut seen: HashMap<String, usize> = HashMap::new();
     names
         .into_iter()
         .map(|name| {
-            let count = seen.entry(name.clone()).or_default();
-            *count += 1;
-            if *count == 1 {
-                name
-            } else {
-                format!("{name} #{}", *count)
+            if used.insert(name.clone()) {
+                return name;
+            }
+            let count = seen.entry(name.clone()).or_insert(1);
+            loop {
+                *count += 1;
+                let candidate = format!("{name} #{}", *count);
+                if used.insert(candidate.clone()) {
+                    return candidate;
+                }
             }
         })
         .collect()
+}
+
+fn sanitize_diagnostic(input: &str) -> String {
+    let mut output = String::with_capacity(MAX_DIAGNOSTIC_CHARS);
+    let mut output_chars = 0;
+    for character in input.trim().chars() {
+        let escaped = match character {
+            '\n' => "\\n".to_owned(),
+            '\r' => "\\r".to_owned(),
+            '\t' => "\\t".to_owned(),
+            ch if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') => {
+                format!("\\u{{{:x}}}", ch as u32)
+            }
+            ch => ch.to_string(),
+        };
+        let escaped_chars = escaped.chars().count();
+        if output_chars + escaped_chars > MAX_DIAGNOSTIC_CHARS {
+            break;
+        }
+        output.push_str(&escaped);
+        output_chars += escaped_chars;
+    }
+    output
+}
+
+fn push_escaped_control(character: char, escaped: &mut String) -> bool {
+    match character {
+        '\n' => escaped.push_str("\\n"),
+        '\r' => escaped.push_str("\\r"),
+        '\t' => escaped.push_str("\\t"),
+        ch if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') => {
+            escaped.push_str(&format!("\\u{{{:x}}}", ch as u32));
+        }
+        _ => return false,
+    }
+    true
+}
+
+fn escape_control_chars(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for character in value.chars() {
+        if !push_escaped_control(character, &mut escaped) {
+            escaped.push(character);
+        }
+    }
+    escaped
 }
 
 fn escape_label_value(value: &str) -> String {
@@ -221,8 +280,11 @@ fn escape_label_value(value: &str) -> String {
         match character {
             '\\' => escaped.push_str("\\\\"),
             '"' => escaped.push_str("\\\""),
-            '\n' => escaped.push_str("\\n"),
-            other => escaped.push(other),
+            other => {
+                if !push_escaped_control(other, &mut escaped) {
+                    escaped.push(other);
+                }
+            }
         }
     }
     escaped
@@ -276,8 +338,46 @@ mod tests {
         let json = r#"{"status":"success","data":{"resultType":"matrix","result":[{"metric":{"__name__":"up"},"value":[1,"1"]}]}}"#;
         assert!(matches!(
             parse_loki_response(json),
-            Err(QueryError::Syntax(message)) if message.contains("matrix")
+            Err(QueryError::Syntax(message))
+                if message == "unsupported Loki resultType 'matrix' (expected 'streams')"
         ));
+    }
+
+    #[test]
+    fn unsupported_result_type_diagnostic_is_escaped_and_bounded() {
+        let result_type = format!("\u{1b}[31m{}", "a".repeat(1_000));
+        let json = serde_json::json!({
+            "status": "success",
+            "data": {"resultType": result_type, "result": []},
+        })
+        .to_string();
+        let error = parse_loki_response(&json).unwrap_err();
+        let QueryError::Syntax(message) = error else {
+            panic!("expected QueryError::Syntax");
+        };
+        assert!(message.contains(r"\u{1b}[31m"));
+        assert!(message.chars().all(|character| !character.is_control()));
+        let remote_chars = message.matches('a').count();
+        assert!(remote_chars <= MAX_DIAGNOSTIC_CHARS);
+        assert!(remote_chars < 1_000);
+    }
+
+    #[test]
+    fn serde_type_error_diagnostic_is_escaped_and_bounded() {
+        let backend = format!("\u{1b}[31m{}", "b".repeat(1_000));
+        let json = serde_json::json!({
+            "status": "success",
+            "data": backend,
+        })
+        .to_string();
+        let error = parse_loki_response(&json).unwrap_err();
+        let QueryError::Syntax(message) = error else {
+            panic!("expected QueryError::Syntax");
+        };
+        assert!(message.chars().all(|character| !character.is_control()));
+        let backend_chars = message.matches('b').count();
+        assert!(backend_chars <= MAX_DIAGNOSTIC_CHARS);
+        assert!(backend_chars < 1_000);
     }
 
     #[test]
@@ -293,5 +393,83 @@ mod tests {
         let frames = parse_loki_response(json).unwrap();
         assert_eq!(frames[0].fields[0].floats(), &[2.0]);
         assert_eq!(frames[0].fields[1].strings()[0], "kept");
+    }
+
+    #[test]
+    fn unique_filename_escapes_terminal_controls() {
+        let json = r#"{"status":"success","data":{"resultType":"streams","result":[{"stream":{"filename":"/logs/\u001b[31mapp","job":"web"},"values":[["1000000000","line"]]}]}}"#;
+        let frames = parse_loki_response(json).unwrap();
+        let name = &frames[0].fields[1].name;
+        assert!(name.chars().all(|character| !character.is_control()));
+        assert_eq!(name, r#"/logs/\u{1b}[31mapp"#);
+    }
+
+    #[test]
+    fn stream_label_values_escape_terminal_controls() {
+        let json = r#"{"status":"success","data":{"resultType":"streams","result":[{"stream":{"filename":"/logs/app","job":"\u001b]0;pwn\u0007"},"values":[["1000000000","line"]]},{"stream":{"filename":"/logs/app","job":"web"},"values":[["2000000000","line"]]}]}}"#;
+        let frames = parse_loki_response(json).unwrap();
+        let names: Vec<_> = frames
+            .iter()
+            .map(|frame| frame.fields[1].name.as_str())
+            .collect();
+        assert!(names
+            .iter()
+            .all(|name| name.chars().all(|character| !character.is_control())));
+        assert_eq!(
+            names,
+            vec![
+                r#"/logs/app{job="\u{1b}]0;pwn\u{7}"}"#,
+                r#"/logs/app{job="web"}"#,
+            ]
+        );
+    }
+
+    #[test]
+    fn stream_label_keys_escape_terminal_controls() {
+        let json = r#"{"status":"success","data":{"resultType":"streams","result":[{"stream":{"\u001b[31m":"x"},"values":[["1000000000","line"]]}]}}"#;
+        let frames = parse_loki_response(json).unwrap();
+        assert_eq!(frames[0].fields[1].name, r#"{\u{1b}[31m="x"}"#);
+    }
+
+    #[test]
+    fn escaped_stream_names_never_collide_with_suffixes() {
+        let json = r#"{"status":"success","data":{"resultType":"streams","result":[{"stream":{"filename":"x\u001b"},"values":[["1000000000","a"]]},{"stream":{"filename":"x\\u{1b}"},"values":[["2000000000","b"]]},{"stream":{"filename":"x\\u{1b} #2"},"values":[["3000000000","c"]]}]}}"#;
+        let frames = parse_loki_response(json).unwrap();
+        let names: Vec<_> = frames
+            .iter()
+            .map(|frame| frame.fields[1].name.clone())
+            .collect();
+        assert!(names
+            .iter()
+            .all(|name| name.chars().all(|character| !character.is_control())));
+        assert_eq!(
+            names,
+            vec![
+                r"x\u{1b}".to_string(),
+                r"x\u{1b} #2".to_string(),
+                r"x\u{1b} #2 #2".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn error_diagnostics_escape_controls_and_are_bounded() {
+        let json = r#"{"status":"error","error":"\u001b[31mboom\u001b[0m"}"#;
+        let error = parse_loki_response(json).unwrap_err();
+        let QueryError::Other(message) = error else {
+            panic!("expected QueryError::Other");
+        };
+        assert_eq!(message, r#"\u{1b}[31mboom\u{1b}[0m"#);
+        assert!(message.chars().all(|character| !character.is_control()));
+
+        let long = format!(
+            r#"{{"status":"error","error":"{}"}}"#,
+            "a".repeat(600)
+        );
+        let error = parse_loki_response(&long).unwrap_err();
+        let QueryError::Other(message) = error else {
+            panic!("expected QueryError::Other");
+        };
+        assert_eq!(message.chars().count(), MAX_DIAGNOSTIC_CHARS);
     }
 }

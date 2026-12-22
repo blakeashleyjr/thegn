@@ -465,7 +465,7 @@ pub struct PluginSpec {
     /// `exec` / `admin`). Write, Git, and Exec are independent; Admin implies
     /// all of them. Plugin `merge.add` is currently refused because the daemon
     /// cannot bind the plugin session to its canonical worktree and branch.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_plugin_scopes")]
     pub scopes: Vec<crate::control::Scope>,
     #[serde(default)]
     pub mode: PluginMode,
@@ -489,6 +489,25 @@ pub enum NativeTrust {
     Ungated,
     Trusted,
     Refused { gated_by: Vec<String> },
+}
+
+/// A manifest is user-authored, so a scope it names that this build does not
+/// know is an error, not a silently empty grant. (On the wire `Scope` decodes
+/// an unknown value to `Scope::Unknown`, which grants nothing; that tolerance
+/// is for a newer daemon's reply, not for a typo in a plugin's `scopes`.)
+fn deserialize_plugin_scopes<'de, D>(
+    deserializer: D,
+) -> Result<Vec<crate::control::Scope>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let scopes = Vec::<crate::control::Scope>::deserialize(deserializer)?;
+    if scopes.contains(&crate::control::Scope::Unknown) {
+        return Err(serde::de::Error::custom(
+            "unknown scope (expected read, write, git, merge_add, exec or admin)",
+        ));
+    }
+    Ok(scopes)
 }
 
 impl PluginSpec {
@@ -613,6 +632,8 @@ impl Display for PluginApiError {
         }
     }
 }
+
+impl std::error::Error for PluginApiError {}
 
 /// A negotiated load session: the host's answer to the manifest.
 #[derive(Debug, Clone, Default)]
@@ -2465,6 +2486,12 @@ pub struct HostVerbSupport {
     pub owner: &'static str,
 }
 
+impl HostVerbSupport {
+    pub fn mode_names(&self) -> Vec<&'static str> {
+        self.modes.iter().map(|mode| mode.wire_name()).collect()
+    }
+}
+
 const BOTH_MODES: &[PluginMode] = &[PluginMode::OneShot, PluginMode::Resident];
 const RESIDENT_MODE: &[PluginMode] = &[PluginMode::Resident];
 const ON_DEMAND_INTERVAL: &[CadenceKind] = &[CadenceKind::OnDemand, CadenceKind::Interval];
@@ -2868,7 +2895,7 @@ pub static HOST_VERB_SUPPORT: &[HostVerbSupport] = &[
         verb: HostVerb::Subscribe,
         since: ApiVersion::new(0, 1, 0),
         state: SupportState::Wired,
-        authority: "none",
+        authority: "accepted WorktreeField contribution with valid caps",
         modes: RESIDENT_MODE,
         owner: "event bridge",
     },
@@ -2892,8 +2919,8 @@ pub static HOST_VERB_SUPPORT: &[HostVerbSupport] = &[
         verb: HostVerb::Io,
         since: ApiVersion::new(0, 1, 0),
         state: SupportState::Reserved,
-        authority: "declared scheme:target capability",
-        modes: BOTH_MODES,
+        authority: "none",
+        modes: &[],
         owner: "THE-162 (no bounded I/O implementation)",
     },
     HostVerbSupport {
@@ -2933,7 +2960,7 @@ pub static HOST_VERB_SUPPORT: &[HostVerbSupport] = &[
         since: ApiVersion::new(0, 2, 0),
         state: SupportState::Reserved,
         authority: "none",
-        modes: RESIDENT_MODE,
+        modes: &[],
         owner: "THE-162 (the host seeds no host values)",
     },
     HostVerbSupport {
@@ -2966,6 +2993,21 @@ pub enum RpcErrorCode {
     Other,
 }
 
+impl std::fmt::Display for RpcErrorCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Unsupported => "unsupported",
+            Self::NotFound => "not_found",
+            Self::Denied => "denied",
+            Self::Auth => "auth",
+            Self::RateLimited => "rate_limited",
+            Self::Timeout => "timeout",
+            Self::Invalid => "invalid",
+            Self::Other => "other",
+        })
+    }
+}
+
 impl RpcErrorCode {
     /// The seam classification of this code.
     pub fn class(self) -> crate::seam::ErrorClass {
@@ -2988,6 +3030,14 @@ pub struct RpcError {
     #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
     pub data: serde_json::Value,
 }
+
+impl std::fmt::Display for RpcError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for RpcError {}
 
 impl RpcError {
     pub fn new(code: RpcErrorCode, message: impl Into<String>) -> Self {
@@ -3542,6 +3592,23 @@ command = ["true"]
                 "{api}: {error}"
             );
         }
+    }
+
+    #[test]
+    fn a_plugin_manifest_with_an_unknown_scope_is_refused_not_emptied() {
+        let error = toml::from_str::<PluginSpec>(
+            r#"
+id = "p"
+name = "P"
+version = "1"
+api = "0.2.0"
+command = ["p"]
+scopes = ["read", "wirte"]
+"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("unknown scope"), "{error}");
     }
 
     #[test]
@@ -4951,9 +5018,11 @@ timeout_secs = 5
                 .with_grants([Capability::new("surface", "unknown")])
                 .negotiate_spec(&spec)
                 .unwrap();
-            assert!(negotiated
-                .granted
-                .contains(&Capability::new("surface", "unknown")));
+            assert!(
+                negotiated
+                    .granted
+                    .contains(&Capability::new("surface", "unknown"))
+            );
             let surface = spec.manifest.contributions[0].surface.clone().unwrap();
             let mut runtime = PluginRuntime::new(negotiated);
 
@@ -5097,6 +5166,8 @@ timeout_secs = 5
             .expect("io has a host support row");
 
         assert_eq!(row.state, SupportState::Reserved);
+        assert_eq!(row.authority, "none");
+        assert!(row.modes.is_empty());
         assert!(row.owner.contains("THE-162"));
     }
 
@@ -5110,7 +5181,24 @@ timeout_secs = 5
             .expect("host.value has a host support row");
 
         assert_eq!(row.state, SupportState::Reserved);
+        assert_eq!(row.authority, "none");
+        assert!(row.modes.is_empty());
         assert!(row.owner.contains("THE-162"));
+    }
+
+    #[test]
+    fn subscribe_authority_requires_an_accepted_worktree_field() {
+        let row = HOST_VERB_SUPPORT
+            .iter()
+            .find(|row| row.verb == HostVerb::Subscribe)
+            .expect("subscribe has a host support row");
+
+        assert_eq!(row.state, SupportState::Wired);
+        assert_eq!(
+            row.authority,
+            "accepted WorktreeField contribution with valid caps"
+        );
+        assert_eq!(row.modes, RESIDENT_MODE);
     }
 
     #[test]

@@ -1819,6 +1819,15 @@ fn resolve_rm_matches<'a>(
         .collect()
 }
 
+/// The control API's `worktrees.remove` (delete leg): the same transaction as
+/// `wt rm --yes`, never prompting and never printing. The caller has already
+/// confirmed; `force` keeps its `wt rm --force` meaning (through
+/// [`rm_action_policy`]: hooks may not block and a bound sandbox is discarded).
+pub(crate) fn rm_for_control(cfg: &Config, target: &str, force: bool) -> Result<()> {
+    let (yes, discard_sandbox, legacy_force) = rm_action_policy(true, false, force);
+    rm_with(cfg, target, false, yes, discard_sandbox, legacy_force, false)
+}
+
 /// `rm` with control over the stdout `removed <path>` line (`wt prune --json`
 /// keeps stdout to a single JSON object).
 pub(super) fn rm_with(

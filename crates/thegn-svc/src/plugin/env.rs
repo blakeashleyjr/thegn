@@ -152,7 +152,7 @@ fn resolve_launch_env_with(
     state_anchor: &Path,
     resolve: impl FnMut(&SecretRef, &str) -> Option<String>,
 ) -> Result<BTreeMap<String, String>, SpecProblem> {
-    let mut env = resolve_env_with(plugin, resolve)?;
+    let mut env = resolve_env_entries(plugin, resolve, true)?;
     let path = ensure_plugin_state_dir(state_anchor, plugin.spec.manifest.id.as_str())?;
     let path = path.to_str().ok_or_else(|| {
         private_state_refusal(
@@ -167,7 +167,15 @@ fn resolve_launch_env_with(
 
 fn resolve_env_with(
     plugin: &LoadedPlugin,
+    resolve: impl FnMut(&SecretRef, &str) -> Option<String>,
+) -> Result<BTreeMap<String, String>, SpecProblem> {
+    resolve_env_entries(plugin, resolve, false)
+}
+
+fn resolve_env_entries(
+    plugin: &LoadedPlugin,
     mut resolve: impl FnMut(&SecretRef, &str) -> Option<String>,
+    ignore_state_dir: bool,
 ) -> Result<BTreeMap<String, String>, SpecProblem> {
     let id = plugin.spec.manifest.id.as_str();
     let consumer = format!("plugin:{id}");
@@ -184,6 +192,9 @@ fn resolve_env_with(
                 ),
                 rejection_kind: None,
             });
+        }
+        if ignore_state_dir && plugin.dir.is_none() && key == PLUGIN_STATE_DIR_ENV {
+            continue;
         }
         let reference = SecretRef::parse(raw, BareAs::Literal);
         if reference.is_literal() {
@@ -546,5 +557,45 @@ mod tests {
             resolved[PLUGIN_STATE_DIR_ENV],
             anchor.join("plugins/hello").to_str().unwrap()
         );
+    }
+
+    #[test]
+    fn launch_env_ignores_configured_state_dir_secret_reference() {
+        let tmp = tempfile::tempdir().unwrap();
+        let anchor = tmp.path().join("state");
+        let plugin = make_plugin(&[(PLUGIN_STATE_DIR_ENV, "env:UNSET")], None);
+        let mut called = false;
+        let resolved = resolve_launch_env_with(&plugin, &anchor, |_, _| {
+            called = true;
+            None
+        })
+        .unwrap();
+        assert!(!called);
+        assert_eq!(
+            resolved[PLUGIN_STATE_DIR_ENV],
+            anchor.join("plugins/hello").to_str().unwrap()
+        );
+    }
+
+    #[test]
+    fn launch_env_refuses_directory_manifest_state_dir_reference() {
+        let tmp = tempfile::tempdir().unwrap();
+        let anchor = tmp.path().join("state");
+        let plugin = make_plugin(
+            &[(PLUGIN_STATE_DIR_ENV, "keyring:work")],
+            Some("plugin-dir".into()),
+        );
+        let mut called = false;
+        let result = resolve_launch_env_with(&plugin, &anchor, |_, _| {
+            called = true;
+            Some("unexpected".into())
+        });
+        assert!(!called);
+        let Err(problem) = result else {
+            panic!("directory manifest state-dir reference was accepted")
+        };
+        assert!(problem.problem.contains(PLUGIN_STATE_DIR_ENV));
+        assert!(problem.problem.contains("plugin.toml"));
+        assert!(problem.problem.contains("[[plugins]]"));
     }
 }

@@ -40,7 +40,7 @@ belong to one zone and one program simultaneously.
 
 thegn SHALL create a feature across a program's member repos in one action:
 it resolves exactly one final branch name (the configured branch prefix +
-slug, applied once — per-repo prefix overrides are not re-applied) and creates
+literal feature name, applied once — per-repo prefix overrides are not re-applied) and creates
 that branch and a worktree in every member repo, or in an explicitly named
 subset. Each member creation runs the existing per-repo pipeline
 independently; the action MUST report a per-member outcome, MUST NOT roll

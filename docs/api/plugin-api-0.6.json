@@ -2811,7 +2811,7 @@
       "verb": "subscribe",
       "since": "0.1.0",
       "state": "wired",
-      "authority": "none",
+      "authority": "accepted WorktreeField contribution with valid caps",
       "modes": [
         "resident"
       ],
@@ -2843,11 +2843,8 @@
       "verb": "io",
       "since": "0.1.0",
       "state": "reserved",
-      "authority": "declared scheme:target capability",
-      "modes": [
-        "one_shot",
-        "resident"
-      ],
+      "authority": "none",
+      "modes": [],
       "owner": "THE-162 (no bounded I/O implementation)"
     },
     {
@@ -2895,9 +2892,7 @@
       "since": "0.2.0",
       "state": "reserved",
       "authority": "none",
-      "modes": [
-        "resident"
-      ],
+      "modes": [],
       "owner": "THE-162 (the host seeds no host values)"
     },
     {

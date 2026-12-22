@@ -139,32 +139,34 @@ fn power_u16(buf: &[u8], limit: usize, off: usize, scale: u32) -> Option<u32> {
     u32::from(rd_u16(buf, limit, off)?).checked_mul(scale)
 }
 
-/// Decode one `gpu_metrics` read. The target is reset even for unsupported or
-/// malformed input, so values from a prior revision can never leak forward.
-pub fn decode(buf: &[u8], target: &mut GpuMetrics) -> Decoded {
-    *target = GpuMetrics::default();
+/// Decode one `gpu_metrics` read into freshly initialized metrics. The value is
+/// reset even for unsupported or malformed input, so values from a prior
+/// revision can never leak forward.
+pub fn decode(buf: &[u8]) -> (Decoded, GpuMetrics) {
+    let mut target = GpuMetrics::default();
     let Some(header) = parse_header(buf) else {
-        return Decoded::NoHeader;
+        return (Decoded::NoHeader, target);
     };
     target.header = Some(header);
     let limit = usize::from(header.structure_size).min(buf.len());
     let truncated = usize::from(header.structure_size) > buf.len();
     let result = match (header.format, header.content) {
-        (1, 0) => decode_v1_0(buf, limit, target),
-        (1, 1..=3) => decode_v1(buf, limit, header.content, target),
-        (2, 0) => decode_v2_0(buf, limit, target),
-        (2, 1..=2) => decode_v2_1(buf, limit, header.format, header.content, target),
-        (3, 0) => decode_v3(buf, limit, target),
-        _ => return Decoded::Unsupported,
+        (1, 0) => decode_v1_0(buf, limit, &mut target),
+        (1, 1..=3) => decode_v1(buf, limit, header.content, &mut target),
+        (2, 0) => decode_v2_0(buf, limit, &mut target),
+        (2, 1..=2) => decode_v2_1(buf, limit, header.format, header.content, &mut target),
+        (3, 0) => decode_v3(buf, limit, &mut target),
+        _ => return (Decoded::Unsupported, target),
     };
     if !result {
-        return Decoded::Unsupported;
+        return (Decoded::Unsupported, target);
     }
-    if truncated {
+    let decoded = if truncated {
         Decoded::Truncated
     } else {
         Decoded::Full
-    }
+    };
+    (decoded, target)
 }
 
 fn decode_v1_0(buf: &[u8], limit: usize, m: &mut GpuMetrics) -> bool {
@@ -406,8 +408,8 @@ mod tests {
 
     #[test]
     fn captured_v3_blob_decodes_values_and_ignores_padding() {
-        let mut metrics = GpuMetrics::default();
-        assert_eq!(decode(&V3_0_BLOB, &mut metrics), Decoded::Full);
+        let (decoded, metrics) = decode(&V3_0_BLOB);
+        assert_eq!(decoded, Decoded::Full);
         assert!(metrics.layout_verified);
         assert_eq!(metrics.temperature_gfx, Some(7712));
         assert_eq!(metrics.temperature_soc, Some(8638));
@@ -462,31 +464,36 @@ mod tests {
         for offset in [102, 118, 226, 260, 261, 262, 263] {
             padded[offset] = 0x12;
         }
-        assert_eq!(decode(&padded, &mut metrics), Decoded::Full);
+        let (decoded, metrics) = decode(&padded);
+        assert_eq!(decoded, Decoded::Full);
         assert_eq!(metrics, expected);
     }
 
     #[test]
     fn truncation_unknown_headers_and_all_prefixes_are_safe() {
-        let mut metrics = GpuMetrics::default();
-        assert_eq!(decode(&V3_0_BLOB[..100], &mut metrics), Decoded::Truncated);
+        let (decoded, metrics) = decode(&V3_0_BLOB[..100]);
+        assert_eq!(decoded, Decoded::Truncated);
         assert_eq!(metrics.temperature_gfx, Some(7712));
         assert_eq!(metrics.power_socket, None);
         assert_eq!(metrics.alpha, None);
         for prefix in 0..=V3_0_BLOB.len() {
-            let _decoded = decode(&V3_0_BLOB[..prefix], &mut metrics);
+            let _decoded = decode(&V3_0_BLOB[..prefix]);
         }
-        assert_eq!(decode(&V3_0_BLOB[..3], &mut metrics), Decoded::NoHeader);
+        let (decoded, metrics) = decode(&V3_0_BLOB[..3]);
+        assert_eq!(decoded, Decoded::NoHeader);
+        assert_eq!(metrics, GpuMetrics::default());
         let mut unknown = V3_0_BLOB;
         unknown[2] = 9;
-        assert_eq!(decode(&unknown, &mut metrics), Decoded::Unsupported);
+        let (decoded, mut metrics) = decode(&unknown);
+        assert_eq!(decoded, Decoded::Unsupported);
         let header = metrics.header;
         assert_eq!(header.unwrap().format, 9);
         metrics.header = None;
         assert_eq!(metrics, GpuMetrics::default());
         let mut future = V3_0_BLOB;
         future[3] = 1;
-        assert_eq!(decode(&future, &mut metrics), Decoded::Unsupported);
+        let (decoded, mut metrics) = decode(&future);
+        assert_eq!(decoded, Decoded::Unsupported);
         metrics.header = None;
         assert_eq!(metrics, GpuMetrics::default());
     }
@@ -508,16 +515,18 @@ mod tests {
         put16(&mut v13, 72, 1234);
         put16(&mut v13, 104, 900);
         put64(&mut v13, 112, 0x1234);
-        let mut metrics = GpuMetrics::default();
-        assert_eq!(decode(&v13, &mut metrics), Decoded::Full);
+        let (decoded, metrics) = decode(&v13);
+        assert_eq!(decoded, Decoded::Full);
         assert!(!metrics.layout_verified);
         assert_eq!(metrics.temperature_edge, Some(6500));
         assert_eq!(metrics.power_socket, Some(180000));
         assert_eq!(metrics.fan_rpm, Some(1234));
         assert_eq!(metrics.indep_throttle_status, Some(0x1234));
         assert_eq!(metrics.voltage_soc, Some(900));
-        assert_eq!(decode(&V3_0_BLOB, &mut metrics), Decoded::Full);
-        assert_eq!(decode(&v13, &mut metrics), Decoded::Full);
+        let (decoded, _metrics) = decode(&V3_0_BLOB);
+        assert_eq!(decoded, Decoded::Full);
+        let (decoded, metrics) = decode(&v13);
+        assert_eq!(decoded, Decoded::Full);
         assert_eq!(metrics.temperature_skin, None);
         assert_eq!(metrics.temperature_core[0], None);
         let mut v10 = [0_u8; 80];
@@ -527,7 +536,8 @@ mod tests {
         put16(&mut v10, 16, 65);
         v10[74] = u8::MAX;
         v10[75] = 7;
-        assert_eq!(decode(&v10, &mut metrics), Decoded::Full);
+        let (decoded, metrics) = decode(&v10);
+        assert_eq!(decoded, Decoded::Full);
         assert_eq!(metrics.temperature_edge, Some(6500));
         assert_eq!(metrics.system_clock_counter, Some(0x1234));
         assert_ne!(metrics.temperature_edge, Some(999));
@@ -540,7 +550,8 @@ mod tests {
         put16(&mut v22, 4, 55);
         put16(&mut v22, 40, 700);
         put64(&mut v22, 120, 0x55);
-        assert_eq!(decode(&v22, &mut metrics), Decoded::Full);
+        let (decoded, metrics) = decode(&v22);
+        assert_eq!(decoded, Decoded::Full);
         assert_eq!(metrics.temperature_gfx, Some(55));
         assert_eq!(metrics.power_socket, Some(700));
         assert_eq!(metrics.indep_throttle_status, Some(0x55));
@@ -552,8 +563,8 @@ mod tests {
         v20[0..4].copy_from_slice(&[128, 0, 2, 0]);
         put16(&mut v20, 108, 1400);
         put16(&mut v20, 110, 1500);
-        let mut metrics = GpuMetrics::default();
-        assert_eq!(decode(&v20, &mut metrics), Decoded::Full);
+        let (decoded, metrics) = decode(&v20);
+        assert_eq!(decoded, Decoded::Full);
         assert_eq!(metrics.current_l3clk, [Some(1400), Some(1500)]);
         assert_eq!(metrics.current_coreclk, [None; 16]);
 
@@ -561,11 +572,13 @@ mod tests {
         v21[0..4].copy_from_slice(&[120, 0, 2, 1]);
         put16(&mut v21, 104, 1600);
         put16(&mut v21, 106, 1700);
-        assert_eq!(decode(&v21, &mut metrics), Decoded::Full);
+        let (decoded, metrics) = decode(&v21);
+        assert_eq!(decoded, Decoded::Full);
         assert_eq!(metrics.current_l3clk, [Some(1600), Some(1700)]);
         assert_eq!(metrics.current_coreclk, [None; 16]);
 
-        assert_eq!(decode(&V3_0_BLOB, &mut metrics), Decoded::Full);
+        let (decoded, metrics) = decode(&V3_0_BLOB);
+        assert_eq!(decoded, Decoded::Full);
         assert_eq!(metrics.avg_gfxclk, Some(619));
         assert_eq!(metrics.avg_vpeclk, Some(800));
         assert_eq!(metrics.avg_ipuclk, Some(0));

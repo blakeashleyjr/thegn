@@ -2,6 +2,21 @@
 
 ## ADDED Requirements
 
+### Requirement: Usage is separated into navigable tabs
+
+The usage dashboard SHALL provide keyboard- and mouse-accessible Overview,
+Providers, and History tabs. Overview SHALL sort reporting accounts globally
+by peak usage and place loading/unavailable rows last. Providers SHALL preserve
+provider grouping. History SHALL label available-history and limit graphs,
+show source and freshness, and compare only compatible units. Every tab SHALL
+show the active account and time range.
+
+#### Scenario: A forecast is unavailable
+
+- **WHEN** an account has limit data but insufficient or flat history
+- **THEN** its limit graph remains available without requiring an exhaustion
+  forecast
+
 ### Requirement: The usage overlay is compact and worst-first by default
 
 The AI-account usage overlay SHALL default to one row per account — account
