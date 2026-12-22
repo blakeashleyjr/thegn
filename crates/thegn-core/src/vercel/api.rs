@@ -833,6 +833,26 @@ mod tests {
     }
 
     #[test]
+    fn take_data_bytes_reuses_the_string_buffer() {
+        let mut value = json!({"data": "a nonempty output payload"});
+        let original_ptr = value
+            .get("data")
+            .and_then(serde_json::Value::as_str)
+            .unwrap()
+            .as_ptr();
+        let expected = value
+            .get("data")
+            .and_then(serde_json::Value::as_str)
+            .unwrap()
+            .as_bytes()
+            .to_vec();
+
+        let bytes = take_data_bytes(&mut value).unwrap();
+        assert_eq!(bytes.as_ptr(), original_ptr);
+        assert_eq!(bytes, expected);
+    }
+
+    #[test]
     fn ndjson_rejects_bad_lines() {
         let truncated = br#"{"stream":"stdout","da"#;
         assert!(parse_log_line(truncated).is_err());

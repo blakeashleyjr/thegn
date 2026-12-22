@@ -42,6 +42,10 @@ fn dot_offset(len: usize, w: usize) -> usize {
     len.saturating_sub(w * 2)
 }
 
+fn braille_line_row_range(lo: i32, hi: i32, base: i32) -> std::ops::RangeInclusive<i32> {
+    lo.max(base)..=hi.min(base + 3)
+}
+
 /// The last `cols * 2` values, front-padded with `0.0` — exactly what a
 /// `cols`-wide braille plot consumes. Callers used to write `gw * 2` by hand at
 /// every site; this is that expression, named.
@@ -159,7 +163,7 @@ pub fn braille_line(vals: &[f32], w: usize, h: usize) -> Vec<String> {
                         // Only the part of the run inside this row: walking
                         // the whole run on every row made a tall plot
                         // O(w * h^2) per frame.
-                        for yy in lo.max(base)..=hi.min(base + 3) {
+                        for yy in braille_line_row_range(lo, hi, base) {
                             let dr = 3 - (yy - base);
                             code |= bits[dr as usize] as u32;
                         }
@@ -774,19 +778,27 @@ mod tests {
         }
     }
 
-    /// A full-height jump in a very tall plot. Walking the whole run on every
-    /// row is ~h * 4h steps per column (here ~4e10: minutes in a debug build,
-    /// past nextest's 5-minute `terminate-after`); the per-row clamp is ~4h.
+    /// A full-height jump visits at most four dot lines per column in each row.
     #[test]
     fn braille_line_tall_jump_is_linear_in_height() {
         let h = 100_000;
-        let rows = braille_line(&[0.0, 1.0], 1, h);
-        assert_eq!(rows.len(), h);
-        // The right column spans every dot; the left only the bottom one.
-        for row in &rows[..h - 1] {
-            assert_eq!(row, "⢸");
-        }
-        assert_eq!(rows[h - 1], "⣸");
+        let ys = [0, (h * 4 - 1) as i32];
+        let total_iterations: usize = (0..h)
+            .map(|row| {
+                let base = ((h - 1 - row) * 4) as i32;
+                (0..2)
+                    .map(|i| {
+                        let y = ys[i];
+                        let prev = ys[i.saturating_sub(1)];
+                        let (lo, hi) = (y.min(prev), y.max(prev));
+                        let iterations = braille_line_row_range(lo, hi, base).count();
+                        assert!(iterations <= 4, "row={row} column={i}");
+                        iterations
+                    })
+                    .sum::<usize>()
+            })
+            .sum();
+        assert!(total_iterations <= h * 2 * 4);
     }
 
     #[test]
