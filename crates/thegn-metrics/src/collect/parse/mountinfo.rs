@@ -1,4 +1,6 @@
 //! Borrowed parser and mount grouping helpers for `/proc/*/mountinfo`.
+use std::collections::HashMap;
+
 use super::parse_u64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,19 +80,28 @@ pub struct MountRow {
     pub fstype: String,
     pub source: String,
 }
+fn decode_string(bytes: &[u8]) -> String {
+    if !bytes.contains(&b'\\')
+        && let Ok(text) = std::str::from_utf8(bytes)
+    {
+        return text.to_owned();
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    unescape_into(bytes, &mut out);
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 pub fn parse_mountinfo(text: &str) -> Vec<MountRow> {
     text.lines()
         .filter_map(|line| {
             let row = parse_line(line.as_bytes())?;
-            let mut mount = Vec::with_capacity(row.mount_point.len());
-            unescape_into(row.mount_point, &mut mount);
-            let mut source = Vec::with_capacity(row.source.len());
-            unescape_into(row.source, &mut source);
+            let mount = decode_string(row.mount_point);
+            let source = decode_string(row.source);
             Some(MountRow {
                 major_minor: format!("{}:{}", row.major, row.minor),
-                mount: String::from_utf8_lossy(&mount).into_owned(),
+                mount,
                 fstype: String::from_utf8_lossy(row.fstype).into_owned(),
-                source: String::from_utf8_lossy(&source).into_owned(),
+                source,
             })
         })
         .collect()
@@ -124,23 +135,23 @@ pub fn hidden(fstype: &str, mount: &str, source: &str) -> bool {
         || source.starts_with("sunrpc")
 }
 pub fn group_mounts(rows: Vec<MountRow>) -> Vec<(Vec<MountRow>, u32)> {
-    let mut groups: Vec<(String, Vec<MountRow>)> = Vec::new();
+    let mut groups: Vec<Vec<MountRow>> = Vec::new();
+    let mut group_index: HashMap<String, usize> = HashMap::new();
     for row in rows
         .into_iter()
         .filter(|r| !hidden(&r.fstype, &r.mount, &r.source))
     {
-        if let Some((_, group)) = groups
-            .iter_mut()
-            .find(|(device, _)| *device == row.major_minor)
-        {
-            group.push(row);
+        let existing = group_index.get(row.major_minor.as_str()).copied();
+        if let Some(index) = existing {
+            groups[index].push(row);
         } else {
-            groups.push((row.major_minor.clone(), vec![row]));
+            group_index.insert(row.major_minor.clone(), groups.len());
+            groups.push(vec![row]);
         }
     }
     groups
         .into_iter()
-        .filter_map(|(_, mut group)| {
+        .filter_map(|mut group| {
             group.sort_by_key(|r| r.mount.len());
             let extra_mounts = group.len().saturating_sub(1) as u32;
             (!group.is_empty()).then_some((group, extra_mounts))

@@ -270,6 +270,7 @@ fn gather(
                 RowLiveness::ExitedUnverified { .. } | RowLiveness::Closed => false,
             },
             merged_into_target: git.merged_into_target,
+            merge_ancestry_unknown: git.ancestry_unknown,
             enqueued: queued.iter().any(|w| w == &row.worktree_path),
             artifact_tracked: verify.tracked,
             worktree_unknown: worktree_snapshot_unknown(verify.worktree_state.as_ref()),
@@ -331,7 +332,7 @@ fn gather_rows(
         AgentDispatchStatus::PrOpen,
     ];
     let (mut active_rows, active_truncated) =
-        db.list_dispatches_with_status(&ACTIVE, active_limit)?;
+        db.newest_dispatches_with_status(&ACTIVE, active_limit)?;
     let (mut history_rows, history_truncated) =
         db.newest_dispatches_with_status(&[AgentDispatchStatus::Done], history_limit)?;
     active_rows.append(&mut history_rows);
@@ -353,6 +354,9 @@ struct WorktreeGit {
     head_sha: String,
     /// The tip is already an ancestor of the repo's target branch.
     merged_into_target: bool,
+    /// Checkout discovery, target resolution or ancestry comparison failed, so
+    /// the lane's merge status is unknown rather than proven unmerged.
+    ancestry_unknown: bool,
 }
 
 /// Read a worktree's tip and whether it has already landed.
@@ -381,6 +385,7 @@ fn worktree_git_facts(cfg: &Config, worktree: &Path) -> WorktreeGit {
             return WorktreeGit {
                 head_sha,
                 merged_into_target: false,
+                ancestry_unknown: true,
             };
         }
         Err(error) => {
@@ -390,11 +395,61 @@ fn worktree_git_facts(cfg: &Config, worktree: &Path) -> WorktreeGit {
             return WorktreeGit {
                 head_sha,
                 merged_into_target: false,
+                ancestry_unknown: true,
             };
         }
     };
-    let target = crate::integrate::resolve_target(&cfg.merge_queue, Path::new(&root));
-    let merged_into_target = match GitLoc::Local(Path::new(&root).to_path_buf()).git_run(
+    // Resolve and compare from the main checkout: `resolve_target` falls back
+    // to `HEAD` when no default branch is discoverable, and `HEAD` of the
+    // lane's own worktree is the lane's branch, which would mark every lane
+    // already merged.
+    let Some(repo_root) = crate::integrate::main_checkout(Path::new(&root)) else {
+        tracing::warn!(
+            worktree = %worktree.display(),
+            root = %root,
+            "could not discover the main checkout; holding the lane"
+        );
+        return WorktreeGit {
+            head_sha,
+            merged_into_target: false,
+            ancestry_unknown: true,
+        };
+    };
+    // A refused overlay keeps the global target branch inside
+    // `repo_merge_queue`, so resolving it would compare against the wrong
+    // branch. The fold entry bails on this; the supervisor holds the lane.
+    if let Some(refusal) = cfg.workspace_overlay_refusal(&repo_root) {
+        tracing::warn!(
+            worktree = %worktree.display(),
+            repo = %repo_root.display(),
+            %refusal,
+            "workspace overlay is ambiguous; holding the lane"
+        );
+        return WorktreeGit {
+            head_sha,
+            merged_into_target: false,
+            ancestry_unknown: true,
+        };
+    }
+    let target = match crate::integrate::resolve_target_checked(
+        &cfg.repo_merge_queue(&repo_root),
+        &repo_root,
+    ) {
+        Ok(target) => target,
+        Err(error) => {
+            tracing::warn!(
+                worktree = %worktree.display(),
+                %error,
+                "could not resolve the merge target; holding the lane"
+            );
+            return WorktreeGit {
+                head_sha,
+                merged_into_target: false,
+                ancestry_unknown: true,
+            };
+        }
+    };
+    let merged_into_target = match GitLoc::Local(repo_root).git_run(
         &["merge-base", "--is-ancestor", &head_sha, &target],
         &thegn_core::git_run::GitPolicy::read(thegn_core::remote::GITLOC_READ_DEADLINE),
         &std::sync::atomic::AtomicBool::new(false),
@@ -402,13 +457,22 @@ fn worktree_git_facts(cfg: &Config, worktree: &Path) -> WorktreeGit {
         thegn_core::git_run::GitOutcome::Ok(_) | thegn_core::git_run::GitOutcome::EmptyOk => true,
         thegn_core::git_run::GitOutcome::Exit { code: Some(1), .. } => false,
         error => {
-            tracing::warn!(worktree = %worktree.display(), %error, "could not verify worktree ancestry");
-            false
+            tracing::warn!(
+                worktree = %worktree.display(),
+                %error,
+                "could not verify worktree ancestry; holding the lane"
+            );
+            return WorktreeGit {
+                head_sha,
+                merged_into_target: false,
+                ancestry_unknown: true,
+            };
         }
     };
     WorktreeGit {
         head_sha,
         merged_into_target,
+        ancestry_unknown: false,
     }
 }
 
@@ -766,6 +830,7 @@ mod tests {
             worker_live: false,
             head_sha: HEAD.into(),
             merged_into_target: false,
+            merge_ancestry_unknown: false,
             enqueued: false,
             artifact_tracked: true,
             worktree_unknown: false,
@@ -879,6 +944,126 @@ mod tests {
         let unmerged = worktree_git_facts(&Config::default(), dir.path());
         assert!(!unmerged.head_sha.is_empty());
         assert!(!unmerged.merged_into_target);
+    }
+
+    #[test]
+    fn worktree_git_facts_compares_against_the_main_checkout_target() {
+        let dir = tempfile::tempdir().unwrap();
+        fixture_git(dir.path(), &["init", "-q", "-b", "trunk"]);
+        fixture_git(dir.path(), &["config", "user.name", "fixture"]);
+        fixture_git(
+            dir.path(),
+            &["config", "user.email", "fixture@example.invalid"],
+        );
+        fixture_git(dir.path(), &["commit", "--allow-empty", "-q", "-m", "base"]);
+        let worktree = dir.path().join("lane");
+        let lane = worktree.to_str().unwrap();
+        fixture_git(
+            dir.path(),
+            &["worktree", "add", "-q", "-b", "feature", lane],
+        );
+        std::fs::write(worktree.join("change"), "change\n").unwrap();
+        fixture_git(&worktree, &["add", "change"]);
+        fixture_git(&worktree, &["commit", "-q", "-m", "feature"]);
+
+        let unmerged = worktree_git_facts(&Config::default(), &worktree);
+        assert!(!unmerged.head_sha.is_empty());
+        assert!(
+            !unmerged.merged_into_target,
+            "a feature commit in a linked worktree is not merged into trunk"
+        );
+
+        fixture_git(dir.path(), &["merge", "-q", "--no-edit", "feature"]);
+        let merged = worktree_git_facts(&Config::default(), &worktree);
+        assert!(!merged.ancestry_unknown);
+        assert!(merged.merged_into_target);
+    }
+
+    #[test]
+    fn worktree_git_facts_uses_the_repo_workspace_target_override() {
+        let dir = tempfile::tempdir().unwrap();
+        fixture_git(dir.path(), &["init", "-q", "-b", "main"]);
+        fixture_git(dir.path(), &["config", "user.name", "fixture"]);
+        fixture_git(
+            dir.path(),
+            &["config", "user.email", "fixture@example.invalid"],
+        );
+        fixture_git(dir.path(), &["commit", "--allow-empty", "-q", "-m", "base"]);
+        fixture_git(dir.path(), &["branch", "release"]);
+        let worktree = dir.path().join("lane");
+        fixture_git(
+            dir.path(),
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feature",
+                worktree.to_str().unwrap(),
+            ],
+        );
+        std::fs::write(worktree.join("change"), "change\n").unwrap();
+        fixture_git(&worktree, &["add", "change"]);
+        fixture_git(&worktree, &["commit", "-q", "-m", "feature"]);
+        // The feature landed on `release` but not on the global default branch `main`.
+        fixture_git(dir.path(), &["branch", "-f", "release", "feature"]);
+
+        let global = worktree_git_facts(&Config::default(), &worktree);
+        assert!(!global.ancestry_unknown);
+        assert!(!global.merged_into_target);
+
+        let mut cfg = Config::default();
+        cfg.workspace.insert(
+            thegn_core::config::workspace_slug(dir.path()),
+            thegn_core::config::WorkspaceConfig {
+                repo_path: Some(dir.path().to_string_lossy().into_owned()),
+                merge_queue: thegn_core::config::MergeQueueOverlay {
+                    target_branch: Some("release".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        let overlaid = worktree_git_facts(&cfg, &worktree);
+        assert!(!overlaid.ancestry_unknown);
+        assert!(
+            overlaid.merged_into_target,
+            "the trusted per-repo target override controls the merge fact"
+        );
+    }
+
+    #[test]
+    fn worktree_git_facts_holds_when_the_workspace_overlay_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("widgets");
+        std::fs::create_dir_all(&repo).unwrap();
+        fixture_git(&repo, &["init", "-q", "-b", "main"]);
+        fixture_git(&repo, &["config", "user.name", "fixture"]);
+        fixture_git(&repo, &["config", "user.email", "fixture@example.invalid"]);
+        fixture_git(&repo, &["commit", "--allow-empty", "-q", "-m", "base"]);
+        let worktree = dir.path().join("lane");
+        fixture_git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feature",
+                worktree.to_str().unwrap(),
+            ],
+        );
+
+        let mut cfg = Config::default();
+        cfg.workspace.insert(
+            "widgets".into(),
+            thegn_core::config::WorkspaceConfig::default(),
+        );
+        assert!(cfg.workspace_overlay_refusal(&repo).is_some());
+        let facts = worktree_git_facts(&cfg, &worktree);
+        assert!(!facts.head_sha.is_empty());
+        assert!(facts.ancestry_unknown);
+        assert!(!facts.merged_into_target);
     }
 
     #[test]
@@ -1054,6 +1239,91 @@ mod tests {
     }
 
     #[test]
+    fn planning_input_holds_a_lane_when_the_merge_target_cannot_be_resolved() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("state.db");
+        let db = Db::open_at(&db_path).unwrap();
+        let repo = dir.path().join("worktree");
+        std::fs::create_dir_all(&repo).unwrap();
+        fixture_git(&repo, &["init", "-q", "-b", "trunk"]);
+        fixture_git(&repo, &["config", "user.name", "fixture"]);
+        fixture_git(&repo, &["config", "user.email", "fixture@example.invalid"]);
+        fixture_git(&repo, &["commit", "--allow-empty", "-q", "-m", "base"]);
+        // An unexpected origin/HEAD symref makes the default-branch probe fail.
+        fixture_git(
+            &repo,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/heads/trunk",
+            ],
+        );
+        let worktree = dir.path().join("lane");
+        fixture_git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feature",
+                worktree.to_str().unwrap(),
+            ],
+        );
+        std::fs::write(worktree.join("change"), "change\n").unwrap();
+        fixture_git(&worktree, &["add", "change"]);
+        fixture_git(&worktree, &["commit", "-q", "-m", "feature"]);
+        let head = fixture_git(&worktree, &["rev-parse", "HEAD"]);
+
+        insert_issue_row(
+            &db,
+            "linear:THE-407",
+            worktree.to_str().unwrap(),
+            AgentDispatchStatus::Done,
+        );
+        db.grant_approval(&Approval {
+            issue_id: "linear:THE-407".into(),
+            stage: "code".into(),
+            commit_sha: head,
+            approver: "fixture".into(),
+            note: None,
+            granted_at_ms: 0,
+            expires_at_ms: None,
+            revoked_at_ms: None,
+        })
+        .unwrap();
+
+        let mut cfg = Config::default();
+        cfg.pipeline.stages = vec![
+            PipelineStage {
+                name: "code".into(),
+                next: Some("review".into()),
+                ..PipelineStage::default()
+            },
+            PipelineStage {
+                name: "review".into(),
+                requires: vec!["approval".into()],
+                ..PipelineStage::default()
+            },
+        ];
+        cfg.pipeline.supervisor.enabled = true;
+
+        let open_db: DbOpener = Arc::new(move || Db::open_at(&db_path));
+        let clock: Clock = Arc::new(|| 0);
+        let planned = planning_input(&open_db, &clock, &cfg, "linear:THE-407")
+            .unwrap()
+            .unwrap();
+        assert_eq!(planned.len(), 1);
+        assert!(planned[0].0.facts.merge_ancestry_unknown);
+        assert!(
+            matches!(&planned[0].1, SuperviseAction::Hold { .. }),
+            "an unreadable target must hold the lane, got {:?}",
+            planned[0].1
+        );
+        assert!(!planned[0].1.is_mutating());
+    }
+
+    #[test]
     fn an_unstamped_parked_row_keeps_worker_live_unknown_safe() {
         let dir = tempfile::tempdir().unwrap();
         let db = Db::open_at(&dir.path().join("sup.db")).unwrap();
@@ -1178,6 +1448,25 @@ mod tests {
         assert!(got.contains(&running_second));
         assert!(got.contains(&done_first));
         assert!(!got.contains(&failed));
+    }
+
+    #[test]
+    fn gather_rows_default_keeps_the_newest_active_rows_when_truncated() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open_at(&dir.path().join("sup.db")).unwrap();
+        let oldest = insert_row(&db, "oldest", None, AgentDispatchStatus::Running);
+        let middle = insert_row(&db, "middle", None, AgentDispatchStatus::Running);
+        let newest = insert_row(&db, "newest", None, AgentDispatchStatus::Running);
+
+        let (rows, children, truncated) =
+            gather_rows(&db, false, 2, 2, RosterPage::default()).unwrap();
+        assert!(truncated);
+        assert!(children.is_empty());
+        assert_eq!(
+            rows.iter().map(|row| row.id).collect::<Vec<_>>(),
+            vec![newest, middle]
+        );
+        assert!(!rows.iter().any(|row| row.id == oldest));
     }
 
     #[test]

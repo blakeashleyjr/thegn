@@ -596,7 +596,10 @@ thegn skills seed [--worktree <path>] [--json]
 ```
 
 `list` prints deterministic metadata for the merged skill registry; `show`
-prints one canonical, unmarked `SKILL.md` without writing anything. The three
+prints one canonical, unmarked `SKILL.md` without writing anything. When stdout
+is an interactive terminal, `show` neutralises terminal control and invisible
+formatting characters before display; redirected output stays byte-identical to
+the canonical document. The three
 shipped skills are compiled into the binary, so both commands work without a
 network, a state database, or prior setup. Directories in `[skills].user_dirs`
 extend that set from immediate `<name>/SKILL.md` packages. Discovery is
@@ -732,6 +735,16 @@ thegn pair direct new --endpoint-id <peer-id> --address 192.0.2.7:12345 \
   --scope read --out invite.json
 ```
 
+To pair a phone by scanning, add `--qr`. The command prints a one-line
+warning and then the invitation as a terminal QR code; `--out` becomes
+optional. The QR holds the one-time code, so do not screenshot or share it. If
+the code is wider than the terminal (long labels, addresses or relay URLs grow
+it), the command says so and stores nothing:
+
+```sh
+thegn pair direct new --endpoint-id <peer-id> --address 192.0.2.7:12345 --qr
+```
+
 On the receiving peer, redeem the invitation from a file (or pipe it to stdin)
 and verify the saved profile with an authenticated read request:
 
@@ -826,13 +839,15 @@ until its scope is granted.
 | `issues_comment`            | `write`       | comment on an issue (`id`, `body` up to 64 KiB)                           |
 | `sessions_input`            | `write` **+** | send raw terminal input/control characters to a live session              |
 
-The effective `mcp serve` scopes are the intersection of every supplied level:
-global `[mcp.serve].scopes`, the active profile's `mcp_serve.scopes`, and the
-`--scopes` flag. A narrower level cannot widen a configured ceiling. If both
-configuration levels are unset, `--scopes write` supplies the set directly;
-the default `read` applies only when the flag is also absent. A configured
-ceiling without `write` blocks `--scopes write`, even when both flags are
-present.
+The effective `mcp serve` scopes are the clamp-only intersection of every
+present level: global `[mcp.serve].scopes`, the active profile's
+`mcp_serve.scopes`, the startup worktree's trusted
+`[workspace.<slug>.mcp_serve].scopes`, and the `--scopes` flag. A narrower level
+cannot widen a configured ceiling. Omit any level to skip it. When every
+configuration level and the flag are absent, the built-in default is `read`;
+when every configuration level is absent, `--scopes write` supplies the set
+directly. A configured ceiling without `write` blocks `--scopes write`, even
+when both flags are present.
 
 The two `semantic_*` read tools (default `--scopes read`) answer from the
 state DB + git listing directly — **no running daemon required** — and take a

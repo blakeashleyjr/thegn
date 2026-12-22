@@ -63,7 +63,8 @@ pub enum PairAction {
 #[cfg(feature = "iroh")]
 #[derive(clap::Subcommand, Clone)]
 pub enum DirectAction {
-    /// Mint a scoped one-time code and save a protected direct invitation file.
+    /// Mint a scoped one-time code and save a protected direct invitation
+    /// file, show it as a terminal QR code, or both.
     New {
         /// The stable direct control peer ID printed by `thegn serve`.
         #[arg(long)]
@@ -83,9 +84,14 @@ pub enum DirectAction {
         /// Code lifetime in minutes.
         #[arg(long, default_value_t = 15)]
         ttl_mins: i64,
-        /// New owner-only invitation file; must not already exist.
+        /// New owner-only invitation file; must not already exist. Optional
+        /// with `--qr`.
+        #[arg(long, required_unless_present = "qr")]
+        out: Option<std::path::PathBuf>,
+        /// Print the invitation as a terminal QR code (it holds the one-time
+        /// code: do not screenshot or share it).
         #[arg(long)]
-        out: std::path::PathBuf,
+        qr: bool,
     },
     /// Redeem an invitation from a file or stdin and save a reconnectable profile.
     Redeem {
@@ -444,6 +450,22 @@ fn invitation_endpoint(
     Ok((iroh::EndpointAddr::from_parts(id, addrs), policy))
 }
 
+/// Print the one-line warning, then the QR block. On a terminal each line is
+/// drawn white on black so lit glyphs read as light modules on any theme.
+#[cfg(feature = "iroh")]
+fn print_qr(block: &str) {
+    use std::io::IsTerminal as _;
+    let tty = std::io::stdout().is_terminal();
+    outln!("warning: this QR holds a one-time pairing code — do not screenshot or share it");
+    for line in block.lines() {
+        if tty {
+            outln!("\x1b[97;40m{line}\x1b[0m");
+        } else {
+            outln!("{line}");
+        }
+    }
+}
+
 #[cfg(feature = "iroh")]
 fn run_direct(action: DirectAction) -> Result<()> {
     use thegn_svc::control::client::{ControlAddr, ControlClient};
@@ -457,6 +479,7 @@ fn run_direct(action: DirectAction) -> Result<()> {
             label,
             ttl_mins,
             out,
+            qr,
         } => {
             let id = iroh::EndpointId::from_str(&endpoint_id)
                 .context("invalid direct control endpoint ID")?;
@@ -487,13 +510,24 @@ fn run_direct(action: DirectAction) -> Result<()> {
                 Invitation::new(id.to_string(), addresses, relay_urls, minted.token, label)
                     .map_err(anyhow::Error::msg)?;
             let encoded = invitation.encode().map_err(anyhow::Error::msg)?;
+            let block = if qr {
+                Some(crate::qr::render_for_width(
+                    &invitation.qr_text().map_err(anyhow::Error::msg)?,
+                    crate::qr::terminal_columns(),
+                )?)
+            } else {
+                None
+            };
             Db::open()?.put_pairing(&minted.row)?;
-            thegn_core::fsperm::write_owner_only_new(&out, encoded.as_bytes()).with_context(
-                || format!("create owner-only direct invitation {}", out.display()),
-            )?;
+            if let Some(out) = &out {
+                thegn_core::fsperm::write_owner_only_new(out, encoded.as_bytes()).with_context(
+                    || format!("create owner-only direct invitation {}", out.display()),
+                )?;
+            }
             let line = format!(
                 "created direct invitation {} · peer {} · scopes [{}] · expires in {} min{}",
-                out.display(),
+                out.as_ref()
+                    .map_or_else(|| "(QR only)".to_owned(), |out| out.display().to_string()),
                 id,
                 minted.row.scope,
                 ttl_mins.max(1),
@@ -504,6 +538,9 @@ fn run_direct(action: DirectAction) -> Result<()> {
                 }
             );
             outln!("{}", safe_terminal_text(&line));
+            if let Some(block) = block {
+                print_qr(&block);
+            }
         }
         DirectAction::Redeem {
             name,
@@ -841,6 +878,117 @@ mod direct_tests {
             assert!(error.contains("invitation file refused"));
             assert!(!error.contains("tgc1_single-use-code"));
         }
+    }
+
+    #[derive(clap::Parser)]
+    struct DirectCli {
+        #[command(subcommand)]
+        action: DirectAction,
+    }
+
+    const NEW_ARGV: [&str; 6] = ["t", "new", "--endpoint-id", "p", "--address", "192.0.2.1:1"];
+
+    fn typical_invitation() -> Invitation {
+        Invitation::new(
+            "0123456789abcdef".repeat(4),
+            vec![
+                "192.0.2.10:12345".into(),
+                "[2001:db8::7]:4567".into(),
+            ],
+            vec!["https://relay.example.com/".into()],
+            format!("tgp1_89abcdef_{}", "0123456789abcdef".repeat(4)),
+            "my phone".into(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn qr_flag_makes_out_optional() {
+        use clap::Parser as _;
+        let with_qr = DirectCli::try_parse_from(NEW_ARGV.iter().copied().chain(["--qr"])).unwrap();
+        let DirectAction::New { out, qr, .. } = with_qr.action else {
+            panic!("expected new");
+        };
+        assert_eq!(out, None);
+        assert!(qr);
+
+        let neither = DirectCli::try_parse_from(NEW_ARGV).err().unwrap();
+        assert_eq!(
+            neither.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
+
+        let with_out =
+            DirectCli::try_parse_from(NEW_ARGV.iter().copied().chain(["--out", "x.json"])).unwrap();
+        let DirectAction::New { out, qr, .. } = with_out.action else {
+            panic!("expected new");
+        };
+        assert_eq!(out, Some(std::path::PathBuf::from("x.json")));
+        assert!(!qr);
+
+        let both = DirectCli::try_parse_from(
+            NEW_ARGV
+                .iter()
+                .copied()
+                .chain(["--out", "x.json", "--qr"]),
+        )
+        .unwrap();
+        let DirectAction::New { out, qr, .. } = both.action else {
+            panic!("expected new");
+        };
+        assert_eq!(out, Some(std::path::PathBuf::from("x.json")));
+        assert!(qr);
+
+        let relay_only = DirectCli::try_parse_from([
+            "t",
+            "new",
+            "--endpoint-id",
+            "p",
+            "--relay-url",
+            "https://relay.example.com/",
+            "--qr",
+        ])
+        .unwrap();
+        let DirectAction::New {
+            addresses,
+            relay_urls,
+            out,
+            qr,
+            ..
+        } = relay_only.action
+        else {
+            panic!("expected new");
+        };
+        assert!(addresses.is_empty());
+        assert_eq!(relay_urls, ["https://relay.example.com/"]);
+        assert_eq!(out, None);
+        assert!(qr);
+    }
+
+    #[test]
+    fn typical_invitation_qr_fits_80_columns() {
+        let invitation = typical_invitation();
+        assert_eq!(invitation.code.len(), 78);
+        let json = invitation.encode().unwrap();
+        assert_eq!(json.len(), 293);
+        let text = invitation.qr_text().unwrap();
+        assert_eq!(text.len(), 306);
+        assert!(
+            text.len() <= 331,
+            "version 13-M holds 334 data bytes, 331 in byte mode after mode overhead"
+        );
+        let block = crate::qr::render_for_width(&text, 80).unwrap();
+        assert!(block.lines().all(|line| line.chars().count() == 77));
+    }
+
+    #[test]
+    fn invitation_qr_text_round_trips_through_invitation_parse() {
+        let invite = typical_invitation();
+        let text = invite.qr_text().unwrap();
+        let parsed = Invitation::parse(text.as_bytes()).unwrap();
+        assert_eq!(parsed, invite);
+        assert_eq!(parsed.relay_urls, ["https://relay.example.com/"]);
+        assert_eq!(parsed.code, invite.code);
     }
 
     #[test]
