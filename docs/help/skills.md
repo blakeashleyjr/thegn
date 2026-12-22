@@ -10,7 +10,10 @@ thegn ships agent-readable recipes for its workflows and can add your own
 packages from `[skills].user_dirs`. The registry is local: shipped documents
 are compiled into the binary, configured packages are read from disk, and no
 network or database is needed. Inspect it with `thegn skills list`, or print
-the canonical document for one entry with `thegn skills show <name>`.
+the canonical document for one entry with `thegn skills show <name>`. When
+stdout is an interactive terminal, `show` neutralises terminal control and
+invisible formatting characters before display; redirected output (for example
+`thegn skills show <name> > SKILL.md`) is the exact canonical document.
 
 Skills are **prose**. thegn validates, lists, and copies `SKILL.md`; it never
 sources or executes a skill. A harness may offer the prose to an agent, which

@@ -1090,6 +1090,30 @@ impl GitLoc {
         self.read_git_path_checked_limited(rel, GIT_PATH_READ_LIMIT)
     }
 
+    /// Probe whether a gitdir path exists without opening it. Absence is
+    /// `false`; any probe failure is returned. Unlike `read_git_path_checked`,
+    /// a FIFO, device or directory at the path cannot block the probe.
+    pub fn git_path_present_checked(&self, rel: &str) -> std::io::Result<bool> {
+        let p = self.resolve_git_path(rel)?;
+        match self {
+            GitLoc::Local(_) => match std::fs::symlink_metadata(&p) {
+                Ok(_) => Ok(true),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(error) => Err(error),
+            },
+            GitLoc::Remote { ssh, .. } => {
+                let script = tagged_git_path_presence_ssh_command(&p.to_string_lossy());
+                read_tagged_bounded(self.ssh_command(ssh, script), rel, 0)
+                    .map(|payload| payload.is_some())
+            }
+            GitLoc::Provider { control_prefix, .. } => {
+                let script = tagged_git_path_presence_script(&p.to_string_lossy());
+                read_tagged_bounded(self.provider_command(control_prefix, script), rel, 0)
+                    .map(|payload| payload.is_some())
+            }
+        }
+    }
+
     fn read_git_path_checked_limited(
         &self,
         rel: &str,
@@ -1457,9 +1481,31 @@ impl GitLoc {
         self.git_text_cancellable(args, &cancel)
     }
 
+    /// Read UTF-8 output with the named 60-second read deadline, preserving it
+    /// verbatim (leading and trailing whitespace included); empty success is
+    /// `Ok("")`, while command and decoding failures remain typed.
+    pub fn git_text_untrimmed(
+        &self,
+        args: &[&str],
+    ) -> Result<String, crate::git_run::GitTextError> {
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        self.git_text_raw_cancellable(args, &cancel)
+    }
+
     /// [`Self::git_text`] that also observes `cancel`: a set flag stops the
     /// command and reports [`crate::git_run::GitOutcome::Cancelled`].
     pub fn git_text_cancellable(
+        &self,
+        args: &[&str],
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<String, crate::git_run::GitTextError> {
+        self.git_text_raw_cancellable(args, cancel)
+            .map(|text| text.trim().to_string())
+    }
+
+    /// The shared guarded read behind [`Self::git_text`] and
+    /// [`Self::git_text_untrimmed`], returning stdout exactly as Git wrote it.
+    fn git_text_raw_cancellable(
         &self,
         args: &[&str],
         cancel: &std::sync::atomic::AtomicBool,
@@ -1510,7 +1556,6 @@ impl GitLoc {
             cancel,
         )
         .into_text()
-        .map(|text| text.trim().to_string())
     }
 
     /// Run a git command that prints exactly one path and return it without
@@ -1745,6 +1790,16 @@ fn tagged_git_path_read_script(path: &str) -> String {
 
 fn tagged_git_path_read_ssh_command(path: &str) -> String {
     let script = tagged_git_path_read_script(path);
+    format!("sh -c {}", util::sh_quote(&script))
+}
+
+fn tagged_git_path_presence_script(path: &str) -> String {
+    let quoted = util::sh_quote(path);
+    format!("if [ -e {quoted} ] || [ -L {quoted} ]; then printf P; else printf A; fi")
+}
+
+fn tagged_git_path_presence_ssh_command(path: &str) -> String {
+    let script = tagged_git_path_presence_script(path);
     format!("sh -c {}", util::sh_quote(&script))
 }
 

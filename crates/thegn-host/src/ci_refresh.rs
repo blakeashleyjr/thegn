@@ -31,6 +31,7 @@ const MAX_FAILED_JOB_LOG_FETCHES_PER_RUN: usize = 16;
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 struct IngestMemoKey {
     worktree: String,
+    context: Option<String>,
     run: String,
     job: String,
     sha: String,
@@ -94,6 +95,10 @@ impl IngestMemo {
         self.entries
             .get(key)
             .is_some_and(|entry| !entry.complete && now < entry.backoff_until)
+    }
+
+    fn invalidate_worktree(&mut self, worktree: &str) {
+        self.entries.retain(|key, _| key.worktree != worktree);
     }
 
     fn complete(&self, key: &IngestMemoKey) -> bool {
@@ -484,10 +489,13 @@ pub(crate) fn purge_logs_on_context_change(
         Ok(Some((old_json, _, _))) => {
             let old_context =
                 thegn_core::ci::decode_run_cache(&old_json).map(|cache| cache.context);
-            if logs_need_purge(old_context.as_deref(), new_context)
-                && let Err(error) = db.retain_ci_logs(key, &[])
-            {
-                tracing::debug!(target: "thegn::ci", %error, "could not purge cached CI logs after provider context change");
+            if logs_need_purge(old_context.as_deref(), new_context) {
+                if let Ok(mut memo) = ingest_memo().lock() {
+                    memo.invalidate_worktree(key);
+                }
+                if let Err(error) = db.retain_ci_logs(key, &[]) {
+                    tracing::debug!(target: "thegn::ci", %error, "could not purge cached CI logs after provider context change");
+                }
             }
         }
         Ok(None) => {}
@@ -619,14 +627,22 @@ pub(crate) fn daemon_runs_after_provider(
                 write_cache: false,
             }),
         },
-        Err(error) => match last_good {
-            Some(last_good) => Ok(stale_reply(
-                last_good,
-                format!("{error}; showing cached runs"),
-                requested,
-            )),
-            None => Err(error),
-        },
+        Err(error) => {
+            // Provider stderr is remote-controlled text: drop OSC/CSI strings
+            // and terminal controls, then collapse line breaks, tabs and bidi
+            // formatting to single-line display text before it reaches the
+            // reply, the API error or the daemon log.
+            let error = thegn_svc::lsp::sanitize_for_terminal(&error);
+            let error = thegn_core::terminal_text::display_text(&error).into_owned();
+            match last_good {
+                Some(last_good) => Ok(stale_reply(
+                    last_good,
+                    format!("{error}; showing cached runs"),
+                    requested,
+                )),
+                None => Err(error),
+            }
+        }
     }
 }
 
@@ -1370,6 +1386,7 @@ fn ingest_failed_logs_with(args: IngestArgs<'_>) {
     ordered.sort_by_key(|run| {
         let run_key = IngestMemoKey {
             worktree: key.clone(),
+            context: context.clone(),
             run: run.id.clone(),
             job: String::new(),
             sha: run.sha.clone(),
@@ -1388,6 +1405,7 @@ fn ingest_failed_logs_with(args: IngestArgs<'_>) {
         } else if memo.as_ref().is_some_and(|m| {
             m.entries.keys().any(|k| {
                 k.worktree == key
+                    && k.context == context
                     && k.run == run.id
                     && k.sha == run.sha
                     && k.started_at == run.started_at
@@ -1407,6 +1425,7 @@ fn ingest_failed_logs_with(args: IngestArgs<'_>) {
         }
         let run_key = IngestMemoKey {
             worktree: key.clone(),
+            context: context.clone(),
             run: run.id.clone(),
             job: String::new(),
             sha: run.sha.clone(),
@@ -1478,6 +1497,7 @@ fn ingest_failed_logs_with(args: IngestArgs<'_>) {
             }
             let job_key = IngestMemoKey {
                 worktree: key.clone(),
+                context: context.clone(),
                 run: run.id.clone(),
                 job: job.id.clone(),
                 sha: run.sha.clone(),
@@ -1835,6 +1855,39 @@ mod tests {
             cfg: &cfg,
             full: &full,
             db: &db,
+            runs,
+            budget: &mut budget,
+            waker: None,
+            generation: None,
+            now,
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+    }
+
+    fn ingest_in_context(
+        temp: &tempfile::TempDir,
+        db: &thegn_core::db::Db,
+        client: &FakeCi,
+        runs: &[thegn_core::ci::CiRun],
+        context: Option<&str>,
+        now: i64,
+    ) {
+        let loc = thegn_core::remote::GitLoc::for_worktree(temp.path());
+        let cfg = thegn_core::config::CiConfig::default();
+        let full = thegn_core::config::Config::default();
+        let mut budget = CallBudget {
+            remaining: MAX_LOG_INGEST_CALLS,
+            bytes_remaining: MAX_LOG_INGEST_BYTES,
+            deadline: None,
+        };
+        ingest_failed_logs_with(IngestArgs {
+            host_path: temp.path(),
+            loc: &loc,
+            client,
+            context: context.map(str::to_string),
+            cfg: &cfg,
+            full: &full,
+            db,
             runs,
             budget: &mut budget,
             waker: None,
@@ -2935,6 +2988,114 @@ mod tests {
     }
 
     #[test]
+    fn provider_context_switch_reopens_completed_run_ingestion() {
+        use thegn_core::store::CacheStore;
+
+        let temp = private_tempdir();
+        let key = thegn_core::remote::GitLoc::worktree_cache_key(temp.path());
+        let db = thegn_core::db::Db::open_at(&temp.path().join("ci.db")).expect("temp DB");
+        let context_a = "github:github.com/o/r#account:a";
+        let context_b = "github:github.com/o/r#account:b";
+        let runs = [ci_run("run", "sha")];
+
+        let seed_run_cache = |context: &str| {
+            let json = serde_json::to_string(&thegn_core::ci::CiRunCache {
+                context: context.to_string(),
+                ..Default::default()
+            })
+            .expect("encode cache row");
+            put_ci_cache_with_context(&db, &key, "main", &json, Some(context))
+                .expect("write run cache row");
+        };
+
+        seed_run_cache(context_a);
+        let provider_a = FakeCi::new(&[])
+            .with_detail("run", "sha")
+            .with_log_text("account a log\n".into());
+        ingest_in_context(&temp, &db, &provider_a, &runs, Some(context_a), 90_000);
+        assert_eq!(provider_a.log_calls.lock().expect("calls").len(), 1);
+        let stored_a = db
+            .get_ci_log(&key, "run", "job-run")
+            .expect("read log")
+            .expect("cached A log");
+        assert_eq!(stored_a.context, context_a);
+
+        // A provider-context switch purges cached logs through the real run-cache
+        // write path; completed ingestion state must not suppress the new account.
+        seed_run_cache(context_b);
+        assert!(db.list_ci_logs(&key).expect("logs").is_empty());
+        let provider_b = FakeCi::new(&[])
+            .with_detail("run", "sha")
+            .with_log_text("account b log\n".into());
+        ingest_in_context(&temp, &db, &provider_b, &runs, Some(context_b), 90_001);
+        assert_eq!(provider_b.log_calls.lock().expect("calls").len(), 1);
+        let stored_b = db
+            .get_ci_log(&key, "run", "job-run")
+            .expect("read log")
+            .expect("cached B log");
+        assert_eq!(stored_b.context, context_b);
+        assert!(stored_b.text.contains("account b log"));
+
+        // Switching back must refetch too: the earlier purge deleted A's logs
+        // even if A's context-keyed memo entry still existed in the process.
+        seed_run_cache(context_a);
+        assert!(db.list_ci_logs(&key).expect("logs").is_empty());
+        let provider_a_again = FakeCi::new(&[])
+            .with_detail("run", "sha")
+            .with_log_text("account a again\n".into());
+        ingest_in_context(
+            &temp,
+            &db,
+            &provider_a_again,
+            &runs,
+            Some(context_a),
+            90_002,
+        );
+        assert_eq!(provider_a_again.log_calls.lock().expect("calls").len(), 1);
+        let stored_a_again = db
+            .get_ci_log(&key, "run", "job-run")
+            .expect("read log")
+            .expect("cached A log again");
+        assert_eq!(stored_a_again.context, context_a);
+        assert!(stored_a_again.text.contains("account a again"));
+    }
+
+    #[test]
+    fn completed_run_does_not_suppress_ingestion_for_unknown_context() {
+        use thegn_core::store::CacheStore;
+
+        let temp = private_tempdir();
+        let key = thegn_core::remote::GitLoc::worktree_cache_key(temp.path());
+        let db = thegn_core::db::Db::open_at(&temp.path().join("ci.db")).expect("temp DB");
+        let runs = [ci_run("run", "sha")];
+
+        let known = FakeCi::new(&[])
+            .with_detail("run", "sha")
+            .with_log_text("known context log\n".into());
+        ingest_in_context(
+            &temp,
+            &db,
+            &known,
+            &runs,
+            Some("github:github.com/o/r#account:a"),
+            91_000,
+        );
+        assert_eq!(known.log_calls.lock().expect("calls").len(), 1);
+
+        let unknown = FakeCi::new(&[])
+            .with_detail("run", "sha")
+            .with_log_text("unknown context log\n".into());
+        ingest_in_context(&temp, &db, &unknown, &runs, None, 91_001);
+        assert_eq!(unknown.log_calls.lock().expect("calls").len(), 1);
+        let stored = db
+            .get_ci_log(&key, "run", "job-run")
+            .expect("read log")
+            .expect("cached log");
+        assert_eq!(stored.context, "");
+        assert!(stored.text.contains("unknown context log"));
+    }
+
+    #[test]
     fn provider_context_switch_makes_a_fresh_row_stale() {
         assert!(!context_row_current(
             "github:github.com/o/a",
@@ -3592,6 +3753,47 @@ mod tests {
         assert_eq!(
             daemon_runs_after_provider(Err("CI provider: HTTP 502".into()), None, 120, 10),
             Err("CI provider: HTTP 502".into())
+        );
+    }
+
+    /// A hostile forge controls the provider CLI's stderr, which becomes the
+    /// `ci.runs` stale reason or error: terminal controls never pass through.
+    #[test]
+    fn daemon_runs_provider_error_text_carries_no_terminal_controls() {
+        let hostile = "CI provider: \u{1b}]52;c;ZXZpbA==\u{7}boom\nsecond\tline\u{202e}rtl\u{2028}sep\u{1b}[2J\r\u{8}";
+
+        let reply = daemon_runs_after_provider(
+            Err(hostile.into()),
+            Some(daemon_last_good(&["1"], 0)),
+            120,
+            10,
+        )
+        .expect("last good cache");
+        let reason = reply.stale_reason.expect("stale reason");
+        assert!(reason.contains("CI provider"), "{reason:?}");
+        assert!(reason.contains("boom"), "{reason:?}");
+        assert!(reason.contains("second"), "{reason:?}");
+        assert!(reason.contains("line"), "{reason:?}");
+        assert!(!reason.contains("52;c"), "{reason:?}");
+        assert!(
+            !reason
+                .chars()
+                .any(thegn_core::terminal_text::is_terminal_sensitive),
+            "{reason:?}"
+        );
+
+        let error = daemon_runs_after_provider(Err(hostile.into()), None, 120, 10)
+            .expect_err("no last good cache");
+        assert!(error.contains("CI provider"), "{error:?}");
+        assert!(error.contains("boom"), "{error:?}");
+        assert!(error.contains("second"), "{error:?}");
+        assert!(error.contains("line"), "{error:?}");
+        assert!(!error.contains("52;c"), "{error:?}");
+        assert!(
+            !error
+                .chars()
+                .any(thegn_core::terminal_text::is_terminal_sensitive),
+            "{error:?}"
         );
     }
 

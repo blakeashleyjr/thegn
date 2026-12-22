@@ -3296,9 +3296,7 @@ fn notification_row(n: &thegn_core::notification::Notification) -> DetailRow {
     // their opaque source reference.  Evidence-ready rows expose the same
     // human-authorized action as the CI drill; all other notifications remain
     // generic and cannot accidentally dispatch a handoff.
-    if n.message.contains("CI log evidence is ready")
-        && let Some(candidate) = crate::ci_refresh::ci_autofix::candidate_from_notification(n)
-    {
+    if let Some(candidate) = crate::ci_refresh::ci_autofix::fix_action_candidate(n) {
         row = row.action('f', DetailAction::CiAutofix { candidate });
     }
     // One clear/dismiss convention across every surface: `x` dismisses this row,

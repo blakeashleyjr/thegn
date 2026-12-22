@@ -153,6 +153,11 @@ fn commit_in_with_policy(
 ) -> Result<CommitOutcome> {
     let raw = std::fs::read_to_string(msg_file)
         .with_context(|| format!("reading message file {}", msg_file.display()))?;
+    // Refuse here so the error names the caller's file, not the scrubbed
+    // temporary copy that `commit_in` reads.
+    if raw.trim().is_empty() {
+        bail!("message file {} is empty", msg_file.display());
+    }
     let scrubbed = super::scrub::scrub_outgoing(cfg, worktree, "pre-commit-lane", &raw)?;
     let mut temp = tempfile::NamedTempFile::new().context("creating scrubbed temp message file")?;
     temp.write_all(scrubbed.as_bytes())?;
@@ -199,7 +204,10 @@ fn commit_in_within(
     };
     verify_worktree_root(worktree, deadline)?;
     git_checked(worktree, &["add", "-A"], deadline)?;
-    if !anything_staged(worktree, deadline)? {
+    // A pending merge whose result equals `HEAD` stages nothing, but it still
+    // has to be concluded with a merge commit.
+    let staged_before = anything_staged(worktree, deadline)?;
+    if !staged_before && !merge_is_pending(worktree, deadline)? {
         return Ok(nothing(false));
     }
 
@@ -236,7 +244,9 @@ fn commit_in_within(
             outcome => bail!("git diff --quiet: {outcome}"),
         };
         let staged_after_hook = anything_staged(worktree, deadline)?;
-        if !rewritten && staged_after_hook {
+        // With nothing staged before (a merge with no changes of its own)
+        // and nothing staged or rewritten since, the hook changed nothing.
+        if !rewritten && (staged_after_hook || !staged_before) {
             bail!("git commit failed: {first}");
         }
         retried = true;
@@ -549,6 +559,85 @@ mod tests {
         let parents = parents.split_whitespace().collect::<Vec<_>>();
         assert_eq!(parents.len(), 2);
         assert!(parents.contains(&side.as_str()));
+    }
+
+    fn pending_merge_with_head_tree(root: &Path) -> String {
+        let original = sh_git(root, &["branch", "--show-current"])
+            .trim()
+            .to_string();
+        sh_git(root, &["checkout", "-q", "-b", "side"]);
+        std::fs::write(root.join("merge.txt"), "from side\n").unwrap();
+        sh_git(root, &["add", "-A"]);
+        sh_git(root, &["commit", "-q", "-m", "side"]);
+        let side = sh_git(root, &["rev-parse", "HEAD"]).trim().to_string();
+        sh_git(root, &["checkout", "-q", &original]);
+        std::fs::write(root.join("main.txt"), "from main\n").unwrap();
+        sh_git(root, &["add", "-A"]);
+        sh_git(root, &["commit", "-q", "-m", "main"]);
+        // `-s ours` keeps this branch's tree, so the merge stages nothing.
+        sh_git(root, &["merge", "-s", "ours", "--no-commit", "side"]);
+        side
+    }
+
+    #[test]
+    fn dispatch_commit_concludes_a_pending_merge_that_stages_nothing() {
+        let _state = crate::testenv::IsolatedState::new();
+        let (dir, root) = repo();
+        let side = pending_merge_with_head_tree(&root);
+        assert!(!anything_staged(&root, COMMIT_GIT_DEADLINE).unwrap());
+        let m = msg(dir.path(), "merge: ours\n");
+
+        let out = commit_in(&root, &m, &[]).unwrap();
+
+        assert!(out.committed && !out.retried, "{out:?}");
+        let parents = sh_git(&root, &["show", "-s", "--format=%P", "HEAD"]);
+        let parents = parents.split_whitespace().collect::<Vec<_>>();
+        assert_eq!(parents.len(), 2);
+        assert!(parents.contains(&side.as_str()));
+        assert!(!merge_is_pending(&root, COMMIT_GIT_DEADLINE).unwrap());
+    }
+
+    #[test]
+    fn dispatch_commit_does_not_retry_a_plain_rejection_of_an_empty_merge() {
+        let _state = crate::testenv::IsolatedState::new();
+        let (dir, root) = repo();
+        pending_merge_with_head_tree(&root);
+        let hook = root.join(".git/hooks/pre-commit");
+        std::fs::write(
+            &hook,
+            "#!/bin/sh\necho run >> .git/hook-runs\necho lint failed >&2\nexit 1\n",
+        )
+        .unwrap();
+        crate::managed_tool::make_executable(&hook).unwrap();
+        let m = msg(dir.path(), "merge: ours\n");
+
+        let error = commit_in(&root, &m, &[]).unwrap_err().to_string();
+
+        assert!(error.starts_with("git commit failed:"), "{error}");
+        assert!(!error.contains("after re-staging"), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(root.join(".git/hook-runs"))
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn dispatch_commit_names_the_callers_file_when_the_message_is_empty() {
+        let _state = crate::testenv::IsolatedState::new();
+        let (dir, root) = repo();
+        std::fs::write(root.join("a.txt"), "changed\n").unwrap();
+        let empty = msg(dir.path(), " \n\n");
+        let cfg = thegn_core::config::Config::default();
+
+        let error = commit_in_with_policy(&cfg, &root, &empty, &[])
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains(&empty.display().to_string()), "{error}");
+        assert!(!anything_staged(&root, COMMIT_GIT_DEADLINE).unwrap());
     }
 
     #[test]
