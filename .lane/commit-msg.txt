@@ -1,5 +1,10 @@
-fix(core): resolve separate git dirs and count cgroup OOM evidence
+fix(core): defer separate-git-dir and gone-remote fixes to findings
 
-Bug hunt over thegn-core remote_health, remote_table, remote_tune, repo, repo_map and repo_trust. Five small fixes: main_worktree now returns the working tree (not the admin directory) for a repo with a separate git dir or submodule; health level, restart pressure and row flags now treat a positive cgroup oom_kill counter as OOM evidence when dmesg is unreadable; parse_probe rejects interspersed-garbage net lines and negative psi values; cpu_series treats cpus=0 as unknown like load_per_core; and rows_from_fleet keeps the cached sample of recorded-but-gone remotes. Each fix has a regression test. Remaining larger issues (same-boot counter-only OOM events, subdirectory git fallback for separate git dirs, blocking metadata reads, CLI loading gone rows, rate unit boundary, cgroup max without current) are listed in .lane/report.md.
+Revert the separate-Git-dir main-worktree change and the gone-remote health
+lookup to Findings: the former made the checkout root disagree with its
+subdirectories and linked worktrees, and the latter keyed health by worktree
+path, which can show another sandbox's sample after a binding change. Expand
+the two inline HealthSample test literals for rustfmt and update the lane
+report.
 
 Refs: HUNT2-bug-core-85

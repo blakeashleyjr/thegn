@@ -854,7 +854,10 @@ oom [  812.1] Out of memory: Killed process 4242 (rustc) total-vm:5000000kB, ano
             cgroup_oom_kills: Some(1),
             ..Default::default()
         };
-        let cur = HealthSample { boot_id: Some("b".into()), ..Default::default() };
+        let cur = HealthSample {
+            boot_id: Some("b".into()),
+            ..Default::default()
+        };
         assert_eq!(
             classify(Some(&prev), &cur),
             vec![HealthEvent::Restarted {

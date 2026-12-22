@@ -1,12 +1,16 @@
 Verdict: done
 
+## Review fix pass
+
+- Reverted the `repo.rs` separate-Git-dir change to Findings: returning the working tree only from the file fast path made `/wt`, `/wt/sub` and linked worktrees disagree (`/wt` versus `/admin`). Resolving one correct main root through all paths needs a careful `core.worktree`/Git probe design and a real `git init --separate-git-dir` regression covering nested and linked checkouts.
+- Reverted the `remote_table.rs` gone-remote reading lookup to Findings: the production cache is keyed by worktree path, not sandbox identity, so attaching a reading by worktree can show sandbox A's sample or OOM flag as sandbox B's after a binding change. Safe identity-aware handling needs a wider host change.
+- Expanded the two inline `HealthSample` struct literals in `remote_health.rs` and `remote_table.rs` for rustfmt.
+
 ## Fixed
 
-- `crates/thegn-core/src/repo.rs`: `main_worktree_from_files` returned the Git admin directory for a `.git` file with no `commondir` (a separate git dir or submodule) instead of the working tree root. It now verifies the admin dir's `objects`/`refs` and returns the canonical working tree. Test: `repo::tests::main_worktree_of_a_separate_git_dir_is_the_working_tree`.
 - `crates/thegn-core/src/remote_health.rs` and `crates/thegn-core/src/remote_table.rs`: a positive cgroup v2 `oom_kill` counter without dmesg OOM lines was ignored by `level`, reboot-pressure classification, and `RemoteRow::flagged`/`severity` (the OOM cell already used it). All now count it as OOM evidence. Tests: `remote_health::tests::cgroup_oom_counter_warns_without_kernel_log_lines`, `remote_table::tests::cgroup_oom_counter_flags_a_row_without_kernel_log_lines`.
-- `crates/thegn-core/src/remote_health.rs`: `parse_probe` accepted malformed `net` lines with non-numeric tokens around two numbers (`net 5000 x 700`) and negative `psi_mem` values, contrary to its malformed-line-skipped contract. Tests: `remote_health::tests::malformed_numeric_facts_are_ignored`.
+- `crates/thegn-core/src/remote_health.rs`: `parse_probe` accepted malformed `net` lines with non-numeric tokens around two numbers (`net 5000 x 700`) and negative `psi_mem` values, contrary to its malformed-line-skipped contract. Test: `remote_health::tests::malformed_numeric_facts_are_ignored`.
 - `crates/thegn-core/src/remote_health.rs`: `HealthReading::cpu_series` mapped `cpus = Some(0)` to 0% load, while `load_per_core` and `Thresholds::load` treat a non-positive core count as unknown (one core). It now uses the raw load. Test: `remote_health::tests::cpu_series_treats_zero_cpus_as_unknown_core_count`.
-- `crates/thegn-core/src/remote_table.rs`: `rows_from_fleet` discarded the cached reading for recorded-but-gone remotes, contradicting the module contract that a row that is not running keeps its last sample. It now derives the cache key from a synthetic `FleetRow` built from `RecordedSandbox` and attaches any reading. Test: `remote_table::tests::gone_remote_keeps_its_last_health_sample`.
 
 ## Findings
 
@@ -16,11 +20,17 @@ Verdict: done
 - How it goes wrong: with restricted `dmesg`, `oom_kills` is empty while `cgroup_oom_kills` rises from 0 to 1 between two same-boot samples. The level/row flag now warn, but `classify` only diffs `prev.oom_kills`/`cur.oom_kills` lines, so it returns no event: no OOM warning, notification or journal row, despite the design's stated fallback to the cgroup counter.
 - Suggested fix: when the boot id is unchanged and `cgroup_oom_kills` rises, emit an OOM event that carries the counter delta and a truthful "process details unavailable" warning (without inventing a process name), deduplicating it against named dmesg lines already reported.
 
-### Subdirectory fallback still maps separate git dirs/submodules to the admin directory
+### Separate git dirs and submodules resolve the main worktree to the admin directory
 - Severity: medium
-- File: `crates/thegn-core/src/repo.rs:207-242` (`main_worktree_from_git`, `root_of_common_dir`)
-- How it goes wrong: the file fast path now answers a separate-git-dir/submodule worktree root correctly, but `main_worktree` called on a subdirectory of the same checkout has no `<dir>/.git` entry and falls through to `git rev-parse --git-common-dir`, whose path is `/admin` (not `<checkout>/.git`). `root_of_common_dir` then returns the admin directory, so `main_worktree("/wt/sub")` differs from `main_worktree("/wt")`, breaking worktree-creation/registry paths that pass a cwd or nested path.
-- Suggested fix: when the common dir basename is not `.git`, distinguish a bare repo (`--is-bare-repository`) from a checkout and resolve the latter's working tree (`--show-toplevel`) instead of returning the admin directory.
+- File: `crates/thegn-core/src/repo.rs:207-242` (`main_worktree_from_git`, `root_of_common_dir`), `crates/thegn-core/src/repo.rs:251-297` (`main_worktree_from_files`)
+- How it goes wrong: for a repository initialized with a separate Git directory `/admin` and working tree `/wt`, `main_worktree` returns `/admin` from the checkout, from a nested directory `/wt/sub` (via `git rev-parse --git-common-dir`) and from a linked worktree whose `commondir` points to `/admin`. That is not the working tree root and breaks canonical workspace lookup in callers such as `info_facts.rs`; resolving only the file fast path to `/wt` makes the three locations disagree. A naive `--show-toplevel` fallback would also select the linked checkout itself.
+- Suggested fix: resolve the main worktree through one shared path for all three locations, for example by reading the common dir's `core.worktree` (or the main worktree list) for a non-`.git` common dir while preserving the bare-repo case, with a real `git init --separate-git-dir` regression covering nested and linked checkouts.
+
+### Gone remote rows lose their cached health, and worktree-keyed health cannot identify a sandbox
+- Severity: medium
+- File: `crates/thegn-core/src/remote_table.rs:223-236` (`rows_from_fleet`), with `crates/thegn-core/src/remote_health.rs:633-695` (`HealthCache`)
+- How it goes wrong: `rows_from_fleet` returns `reading: None` for every `view.missing` record, so a recorded-but-gone remote shows dashes instead of its last greyed sample as `docs/help/cli.md` describes. Attaching the reading by worktree path is unsafe: the production popup passes `r.worktree.clone()` (`crates/thegn-host/src/detail/fleet.rs:350`) and the sampler records by worktree path (`crates/thegn-host/src/remote_health_sampler.rs:299,315-321`), while `HealthCache` has no sandbox identity and the sampler only visits listed rows. If sandbox A was sampled at `/wt/b` and `/wt/b` is rebound to sandbox B, which finishes provisioning and disappears before its first sample, `fleet_read` admits B to `view.missing` via its provisioning marker and a worktree-keyed lookup would show A's sample and OOM flag as B's.
+- Suggested fix: key health readings by sandbox identity (env/id or provider/id) end to end, or store the sandbox identity in each cached reading and invalidate on binding changes, then use the identity-aware lookup for `view.missing` rows.
 
 ### Git metadata reads can block forever on FIFOs/devices
 - Severity: medium
@@ -31,8 +41,8 @@ Verdict: done
 ### `fleet remotes` CLI still does not load stored health for gone remotes
 - Severity: low
 - File: `crates/thegn-host/src/cmd/fleet_remotes.rs:38-63` (`stored_readings`)
-- How it goes wrong: the core table now asks the `HealthSource` for a key for each `view.missing` record, but `stored_readings` only loops `view.rows`, so `fleet remotes` has no stored entry for a recorded-but-gone sandbox and still shows dashes for it, unlike the UI cache and the documented keep-last-sample behavior.
-- Suggested fix: read stored health for both `view.rows` and `view.missing` (keying missing records by `sandbox_key(&rec.env, &rec.id)`).
+- How it goes wrong: `stored_readings` only loops `view.rows`, so `fleet remotes` has no stored entry for a recorded-but-gone sandbox and still shows dashes for it, unlike the documented keep-last-sample behavior. This must be fixed alongside the identity-aware gone-row lookup above.
+- Suggested fix: read stored health for both `view.rows` and `view.missing`, keying missing records by `sandbox_key(&rec.env, &rec.id)` once the core lookup uses sandbox identity.
 
 ### `rate` renders 1000.0K / 1000.0M just below the next unit
 - Severity: low
@@ -50,10 +60,9 @@ Verdict: done
 
 - Read all six area files with their tests and callers, plus `placement/fleet_cost.rs`, `config_remote.rs`, `remote.rs`, `config_resolve.rs`, `git_memo.rs`, `fsperm.rs`, `store/trust.rs`, `docs/help/cli.md`, `docs/help/configuration.md`, `openspec/changes/remote-sandbox-visibility/`, and `openspec/specs/semantic-graph/spec.md`; `remote_tune.rs`, `repo_map.rs` (ranking/budget/grouping math), `repo_trust.rs` matching logic, and `repo.rs` discovery/broad-root/path-fidelity logic look sound.
 - Known low-severity findings in this area already covered by the parallel security hunt (repo-map text terminal-control sanitization, repo-trust canonical key order, lossy repo-slug keys) were not duplicated here.
-- Ran the lane ratchet script: it reports 716 pre-existing stale-ratchet `ERROR` lines in unrelated host files (same baseline as adjacent lanes); none reference `remote_health.rs`, `remote_table.rs`, `remote_tune.rs`, `repo.rs`, `repo_map.rs`, or `repo_trust.rs`.
+- Ran the lane ratchet script: it reports pre-existing stale-ratchet `ERROR` lines in unrelated host files; none reference `remote_health.rs`, `remote_table.rs`, `remote_tune.rs`, `repo.rs`, `repo_map.rs`, or `repo_trust.rs`.
 
 ## Unsure
 
-- Could not build or run tests per lane rules. The new `repo.rs` test constructs the separate-git-dir admin layout by hand (HEAD, objects, refs) rather than invoking `git init --separate-git-dir`, so it proves the file reader branch but not a full Git binary layout.
-- The `remote_table.rs` gone-remote test relies on `placement::fleet_cost::FleetRow`'s public fields and `Default` derive; both were checked in `fleet_cost.rs`.
-- The cgroup-counter changes assume a non-zero `cgroup_oom_kills` counter means an OOM kill during the current sandbox/cgroup lifetime (same assumption the existing OOM table cell already makes).
+- Could not build or run tests per lane rules. The remaining changes are the three previously reviewed `remote_health.rs`/`remote_table.rs` fixes plus formatting-only edits to two test struct literals.
+- The reverted `repo.rs` and `remote_table.rs` changes leave no test changes in the working tree; the deferred findings above describe the missing regressions they need.
