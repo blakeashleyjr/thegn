@@ -203,21 +203,45 @@ fn selected_mise_env() -> Result<Vec<String>, String> {
     .map_err(|_| "MISE_ENV contains an unsupported profile selector".to_string())
 }
 
-fn config_set(worktree: &Path) -> (DetectedToolchainFiles, Option<ConfigSetIdentity>) {
+/// One local detection pass: the worktree's requirements, whether the
+/// ambient `MISE_ENV` selector is valid, and the config-set identity (which
+/// reads and hashes every declaration file).
+struct LocalConfigSet {
+    requirements: EnvRequirements,
+    mise_env_valid: bool,
+    identity: Option<ConfigSetIdentity>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static LOCAL_CONFIG_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn local_config_set(worktree: &Path) -> LocalConfigSet {
+    #[cfg(test)]
+    LOCAL_CONFIG_SCANS.with(|scans| scans.set(scans.get() + 1));
     let raw_mise_env = std::env::var("MISE_ENV").ok();
     let mise_env =
         thegn_core::toolchain_activation::parse_mise_env_selection(raw_mise_env.as_deref()).ok();
-    let detected = thegn_core::envplan::detect_with_mise_env(worktree, raw_mise_env.as_deref())
-        .toolchain_files;
+    let requirements = thegn_core::envplan::detect_with_mise_env(worktree, raw_mise_env.as_deref());
     let identity = mise_env.as_ref().and_then(|mise_env| {
         config_set_identity_with_mise_env(
             &worktree.to_string_lossy(),
             worktree,
-            &detected,
+            &requirements.toolchain_files,
             mise_env,
         )
     });
-    (detected, identity)
+    LocalConfigSet {
+        requirements,
+        mise_env_valid: mise_env.is_some(),
+        identity,
+    }
+}
+
+fn config_set(worktree: &Path) -> (DetectedToolchainFiles, Option<ConfigSetIdentity>) {
+    let scan = local_config_set(worktree);
+    (scan.requirements.toolchain_files, scan.identity)
 }
 
 fn policy(cfg: &Config, approved: bool) -> ActivationPolicy {
@@ -244,7 +268,23 @@ pub(crate) fn pending_request(
         return None;
     }
     let (_, identity) = config_set(worktree);
-    let request = mise_env_request(&identity?);
+    pending_for_identity(cfg, identity.as_ref(), approved)
+}
+
+/// [`pending_request`] for an identity the caller already scanned, so one
+/// launch or hydration reads and hashes the declaration files once.
+fn pending_for_identity(
+    cfg: &Config,
+    identity: Option<&ConfigSetIdentity>,
+    approved: &[String],
+) -> Option<GatedRequest> {
+    if !matches!(
+        cfg.toolchain.mise.inject,
+        MiseInject::Auto | MiseInject::Env
+    ) {
+        return None;
+    }
+    let request = mise_env_request(identity?);
     (!repo_trust::is_approved(&request, approved)).then_some(request)
 }
 
@@ -845,8 +885,8 @@ pub(crate) fn install(cfg: &Config, worktree: &Path, repo_root: &Path) -> Result
         .ok_or_else(|| "toolchain install failed".into())
 }
 
-fn read_cache(identity: &ConfigSetIdentity) -> Option<ActivationLayer> {
-    let cached = read_cache_record(identity)?;
+/// The launch layer of a successful record; a degraded record has none.
+fn ready_layer(cached: CachedActivation) -> Option<ActivationLayer> {
     cached
         .reason
         .is_none()
@@ -1117,27 +1157,8 @@ fn refresh_missing_tools_off_loop(worktree: &Path, identity: &ConfigSetIdentity)
     let thread_key = key.clone();
     if thegn_core::thread_name::try_spawn_named("thegn-mise-diag", move || {
         crate::platform::qos::set_self(crate::platform::qos::Qos::Utility);
-        let refreshed = read_cache_record(&identity).filter(|cached| {
-            cached.reason.is_none() && missing_tools_diagnostics_stale(cached)
-        });
-        if let Some(cached) = refreshed
-            && let Ok(raw) = run_info(
-                &worktree,
-                &["ls", "--missing", "--json"],
-                Duration::from_secs(5),
-            )
-        {
-            let layer = ActivationLayer::ready(ORIGIN, cached.path_entries, cached.env);
-            if let Err(reason) = write_cache(
-                &identity,
-                Some(layer),
-                parse_missing_tools(&raw),
-                cached.reason,
-            ) {
-                tracing::debug!(target: "thegn::toolchain", %reason, "toolchain diagnostics cache refresh failed");
-            } else {
-                pulse_refresh();
-            }
+        if refresh_missing_tools_now(&worktree, &identity) {
+            pulse_refresh();
         }
         if let Ok(mut keys) = in_flight().lock() {
             keys.remove(&thread_key);
@@ -1146,6 +1167,33 @@ fn refresh_missing_tools_off_loop(worktree: &Path, identity: &ConfigSetIdentity)
     .is_err()
     {
         keys.remove(&key);
+    }
+}
+
+/// Re-query the missing-tool names of a successful record whose diagnostics
+/// predate the current format. A failed query still stamps the current
+/// version (with no names, as a fresh resolve does): otherwise the record
+/// stays stale and every hydration tick and launch respawns the query.
+fn refresh_missing_tools_now(worktree: &Path, identity: &ConfigSetIdentity) -> bool {
+    let Some(cached) = read_cache_record(identity)
+        .filter(|cached| cached.reason.is_none() && missing_tools_diagnostics_stale(cached))
+    else {
+        return false;
+    };
+    let missing_tools = run_info(
+        worktree,
+        &["ls", "--missing", "--json"],
+        Duration::from_secs(5),
+    )
+    .map(|raw| parse_missing_tools(&raw))
+    .unwrap_or_default();
+    let layer = ActivationLayer::ready(ORIGIN, cached.path_entries, cached.env);
+    match write_cache(identity, Some(layer), missing_tools, cached.reason) {
+        Ok(()) => true,
+        Err(reason) => {
+            tracing::debug!(target: "thegn::toolchain", %reason, "toolchain diagnostics cache refresh failed");
+            false
+        }
     }
 }
 
@@ -1359,23 +1407,19 @@ pub(crate) fn activation_for_launch(
     // registry placeholder on this host). Never inspect that host path to
     // derive a mise trust decision; the remote target must provide its own
     // detection/identity through the provider boundary.
-    let raw_mise_env = std::env::var("MISE_ENV").ok();
-    let mise_env =
-        thegn_core::toolchain_activation::parse_mise_env_selection(raw_mise_env.as_deref());
-    let approved = mise_env.is_ok()
-        && pending_request(cfg, Path::new(worktree), repo_root, &approved).is_none();
-    let requirements =
-        thegn_core::envplan::detect_with_mise_env(Path::new(worktree), raw_mise_env.as_deref());
-    let detected = requirements.toolchain_files.clone();
-    let identity = mise_env.as_ref().ok().and_then(|mise_env| {
-        config_set_identity_with_mise_env(worktree, Path::new(worktree), &detected, mise_env)
-    });
+    // One scan serves the trust check and the cache key, so the declaration
+    // files are read and hashed once per launch.
+    let scan = local_config_set(Path::new(worktree));
+    let approved = scan.mise_env_valid
+        && pending_for_identity(cfg, scan.identity.as_ref(), &approved).is_none();
+    let detected = scan.requirements.toolchain_files;
+    let identity = scan.identity;
     let desired = policy(cfg, approved);
-    let stale_diagnostics = identity
+    let record = identity.as_ref().and_then(read_cache_record);
+    let stale_diagnostics = record
         .as_ref()
-        .and_then(read_cache_record)
-        .is_some_and(|record| record.reason.is_none() && missing_tools_diagnostics_stale(&record));
-    let cached = identity.as_ref().and_then(read_cache);
+        .is_some_and(|record| record.reason.is_none() && missing_tools_diagnostics_stale(record));
+    let cached = record.and_then(ready_layer);
     if desired == ActivationPolicy::Environment
         && approved
         && let Some(identity) = &identity
@@ -1475,24 +1519,20 @@ pub(crate) fn status(
             missing_tools: cached.missing_tools,
         };
     }
-    let raw_mise_env = std::env::var("MISE_ENV").ok();
-    let mise_env =
-        thegn_core::toolchain_activation::parse_mise_env_selection(raw_mise_env.as_deref());
-    let requirements = thegn_core::envplan::detect_with_mise_env(worktree, raw_mise_env.as_deref());
-    let identity = mise_env.ok().and_then(|mise_env| {
-        config_set_identity_with_mise_env(
-            &worktree.to_string_lossy(),
-            worktree,
-            &requirements.toolchain_files,
-            &mise_env,
-        )
-    });
+    // Hydration calls this every refresh: scan (read + hash) the declaration
+    // files once for both the trust check and the cache key.
+    let LocalConfigSet {
+        requirements,
+        mise_env_valid,
+        identity,
+    } = local_config_set(worktree);
     let approved = db
         .map(|db| approvals_for(Some(db), repo_root))
         .unwrap_or_default();
-    let pending = selected_mise_env().is_err()
-        || pending_request(cfg, worktree, repo_root, &approved).is_some();
+    let pending =
+        !mise_env_valid || pending_for_identity(cfg, identity.as_ref(), &approved).is_some();
     let mode = cfg.toolchain.mise.inject.as_str().to_string();
+    let shims = shims_dir();
     let cached = identity.as_ref().and_then(read_cache_record);
     if !pending
         && let Some(identity) = &identity
@@ -1510,7 +1550,7 @@ pub(crate) fn status(
         "missing-binary"
     } else if pending {
         "pending-trust"
-    } else if shims_dir().is_none() {
+    } else if shims.is_none() {
         "missing-shims"
     } else if cached.as_ref().is_some_and(|cache| cache.reason.is_some()) {
         "degraded"
@@ -1530,7 +1570,7 @@ pub(crate) fn status(
         inject: mode,
         state: state.into(),
         files: requirements.toolchain_files.all_files(),
-        shims: shims_dir().map(|p| p.display().to_string()),
+        shims: shims.map(|p| p.display().to_string()),
         reason: cached
             .as_ref()
             .and_then(|cache| cache.reason.clone())
@@ -1850,6 +1890,73 @@ mod tests {
             64,
         );
         assert!(missing.unwrap_err().contains("start"));
+    }
+
+    /// Regression: a stale-format record whose `mise ls --missing` query
+    /// fails must still be re-stamped, or hydration respawns the query (a
+    /// thread plus a child process) on every refresh tick.
+    #[test]
+    fn failed_missing_tools_refresh_stamps_the_record_current() {
+        let _state = crate::testenv::IsolatedState::new();
+        let identity = ConfigSetIdentity {
+            hash: "stale-diagnostics".into(),
+            files: vec!["mise.toml".into()],
+        };
+        let layer = ActivationLayer::ready(ORIGIN, vec!["/shim".into()], vec![]);
+        write_cache(&identity, Some(layer), Vec::new(), None).unwrap();
+        let path = cache_path(&identity);
+        let mut record =
+            serde_json::from_str::<CachedActivation>(&std::fs::read_to_string(&path).unwrap())
+                .unwrap();
+        record.missing_tools_version = 0;
+        std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+        assert!(missing_tools_diagnostics_stale(
+            &read_cache_record(&identity).unwrap()
+        ));
+
+        // A worktree that does not exist makes the query fail to start.
+        let gone = tempfile::tempdir().unwrap().path().join("gone");
+        assert!(refresh_missing_tools_now(&gone, &identity));
+
+        let refreshed = read_cache_record(&identity).unwrap();
+        assert!(!missing_tools_diagnostics_stale(&refreshed));
+        assert_eq!(refreshed.path_entries, vec!["/shim"]);
+        assert!(refreshed.reason.is_none());
+        assert!(
+            !refresh_missing_tools_now(&gone, &identity),
+            "a current record is not re-queried"
+        );
+    }
+
+    /// Regression: hydration's status and the launch plan each read and
+    /// hashed the declaration files twice (once for the trust check, once
+    /// for the cache key).
+    #[test]
+    fn status_and_launch_scan_the_config_set_once() {
+        let _state = crate::testenv::IsolatedState::with_env_unset(&[], &["MISE_ENV"]);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("mise.toml"), "[tools]\nnode='20'\n").unwrap();
+        let cfg = Config::default();
+        let scans = || LOCAL_CONFIG_SCANS.with(std::cell::Cell::get);
+
+        let before = scans();
+        let status = status(&cfg, dir.path(), dir.path(), None);
+        assert_eq!(scans() - before, 1);
+        assert_eq!(status.trust, "pending");
+        assert_eq!(status.files, vec!["mise.toml"]);
+
+        let worktree = dir.path().to_string_lossy().into_owned();
+        let before = scans();
+        activation_for_launch(
+            &cfg,
+            &worktree,
+            dir.path(),
+            &GitLoc::Local(dir.path().to_path_buf()),
+            &ResolvedEnv::default(),
+            None,
+            None,
+        );
+        assert_eq!(scans() - before, 1);
     }
 
     #[test]
