@@ -17,7 +17,7 @@ use thegn_core::proxy::route_select::{RequestFeatures, route_select};
 use thegn_core::proxy::{transform, translate};
 use thegn_core::store::ModelProxyStore;
 
-use crate::budget::{BudgetVerdict, check_budget, resolve_identity};
+use crate::budget::{BudgetVerdict, UsagePushRefusal, check_budget, resolve_identity};
 use crate::model::Route;
 use crate::router::{StreamOutcome, Surface, route_nonstreaming, route_streaming};
 use crate::shared::{now_ms, now_unix};
@@ -395,11 +395,22 @@ async fn resolved(State(state): State<SharedState>) -> Response {
 
 /// Receives a `[usage]` headroom snapshot from the shell (the proxy never fetches
 /// quota itself); feeds usage-aware lane ordering. The push replaces the whole
-/// snapshot, so it requires the same signed virtual key as the model endpoints:
-/// reaching the listener alone must not let a process skew lane ordering.
+/// snapshot that orders lanes for every caller, so it requires the host-only
+/// usage-push token. An inference virtual key is refused: each routed agent
+/// holds one, and none of them may steer the others' lane ordering.
 async fn push_usage(State(state): State<SharedState>, headers: HeaderMap, body: Bytes) -> Response {
-    if let Some(reason) = resolve_identity(virtual_key(&headers).as_deref()).rejected {
-        return error_json(401, &reason, "authentication_error");
+    match crate::budget::authorize_usage_push(virtual_key(&headers).as_deref()) {
+        Ok(()) => {}
+        Err(UsagePushRefusal::Unauthenticated(reason)) => {
+            return error_json(401, reason, "authentication_error");
+        }
+        Err(UsagePushRefusal::NotHost) => {
+            return error_json(
+                403,
+                "usage snapshots accept only the host usage push token",
+                "permission_error",
+            );
+        }
     }
     match serde_json::from_slice::<crate::usage_snapshot::UsagePush>(&body) {
         Ok(push) => {
@@ -991,7 +1002,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn usage_push_requires_a_valid_virtual_key() {
+    async fn usage_push_requires_the_host_usage_push_token() {
         use crate::budget::TEST_ATTRIBUTION_SECRET;
 
         let state = bare_state();
@@ -1019,10 +1030,38 @@ mod tests {
             assert_eq!(state.provider_used_percent("anthropic"), None);
         }
 
-        let valid = test_key(TEST_ATTRIBUTION_SECRET, crate::shared::now_ms() + 60_000);
-        let response = push(Some(valid), 42.0).await.unwrap();
+        let foreign_host = attribution::usage_push_token(b"another-test-secret");
+        let response = push(Some(foreign_host), 99.0).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(state.provider_used_percent("anthropic"), None);
+
+        // THE-3890: a valid inference key, which every routed agent holds,
+        // must not replace the process-wide snapshot.
+        let agent = test_key(TEST_ATTRIBUTION_SECRET, crate::shared::now_ms() + 60_000);
+        let response = push(Some(agent), 99.0).await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(state.provider_used_percent("anthropic"), None);
+
+        let host = attribution::usage_push_token(TEST_ATTRIBUTION_SECRET);
+        let response = push(Some(host.clone()), 42.0).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(state.provider_used_percent("anthropic"), Some(42.0));
+
+        let agent = test_key(TEST_ATTRIBUTION_SECRET, crate::shared::now_ms() + 60_000);
+        let response = push(Some(agent), 99.0).await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(state.provider_used_percent("anthropic"), Some(42.0));
+
+        // The push token is not an inference credential: it is refused the
+        // way every other bad inference key is.
+        let response = client
+            .post(format!("http://{address}/v1/chat/completions"))
+            .bearer_auth(host)
+            .json(&json!({"model": "m", "messages": []}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED);
         service.abort();
     }
 
@@ -1041,10 +1080,7 @@ mod tests {
         let push = |percent: f32| {
             client
                 .post(format!("http://{address}/usage"))
-                .bearer_auth(test_key(
-                    TEST_ATTRIBUTION_SECRET,
-                    crate::shared::now_ms() + 60_000,
-                ))
+                .bearer_auth(attribution::usage_push_token(TEST_ATTRIBUTION_SECRET))
                 .json(&json!({"providers": {"anthropic": percent}}))
                 .send()
         };
@@ -1059,10 +1095,7 @@ mod tests {
         }
         let overflow = client
             .post(format!("http://{address}/usage"))
-            .bearer_auth(test_key(
-                TEST_ATTRIBUTION_SECRET,
-                crate::shared::now_ms() + 60_000,
-            ))
+            .bearer_auth(attribution::usage_push_token(TEST_ATTRIBUTION_SECRET))
             .header("content-type", "application/json")
             .body(r#"{"providers":{"anthropic":1e39}}"#)
             .send()
