@@ -33,6 +33,8 @@ status is specified, listings SHALL include backlog, todo, and in-progress
 issues and exclude done and canceled issues. The `open` status alias SHALL
 mean those same three active statuses. Unknown status names SHALL return an
 invalid argument error on the HTTP and gRPC control surfaces.
+Linear issue searches SHALL apply the configured team pin to every provider
+page.
 
 An explicit team SHALL override the configured team. Callers SHALL be able to
 filter by one or more label names. `state` SHALL be accepted as an alias for
@@ -70,6 +72,12 @@ as partial.
 
 Multiple supplied labels use any-match semantics: an issue is included when it
 has at least one of the requested label names.
+
+#### Scenario: A search stays within the configured pin
+
+- **WHEN** a caller searches a Linear account that has a team pin
+- **THEN** every page of the provider request carries the pinned team filter
+- **AND** an account without a team pin searches the whole workspace
 
 #### Scenario: A caller requests an issue limit above one provider page
 

@@ -322,7 +322,7 @@ fn list_page_query_escapes_cursor_and_uses_requested_page_size() {
 
 #[test]
 fn search_page_query_selects_page_info_and_escapes_cursor() {
-    let query = build_search_page_query("hello", Some("cursor\"x"), 17);
+    let query = build_search_page_query("hello", None, Some("cursor\"x"), 17);
     assert!(
         query
             .split("nodes {")
