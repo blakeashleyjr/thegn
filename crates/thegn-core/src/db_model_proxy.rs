@@ -1242,6 +1242,10 @@ impl ModelProxyStore for Db {
              VALUES (?1, ?2, 0)",
                 params![legacy_id, request_id],
             )?;
+            let mut membership = conn.prepare(
+                "INSERT INTO model_proxy_scope_memberships \
+                 (receipt_id, tenant_scope, scope_kind, scope_key) VALUES (?1, 'unknown', ?2, ?3)",
+            )?;
             for (kind, key) in [
                 ("tenant", "unknown"),
                 ("worktree", row.worktree.as_deref().unwrap_or("")),
@@ -1249,11 +1253,7 @@ impl ModelProxyStore for Db {
                 ("agent", row.agent.as_deref().unwrap_or("")),
             ] {
                 if !key.is_empty() {
-                    conn.execute(
-                    "INSERT INTO model_proxy_scope_memberships \
-                     (receipt_id, tenant_scope, scope_kind, scope_key) VALUES (?1, 'unknown', ?2, ?3)",
-                    params![receipt_id, kind, key],
-                )?;
+                    membership.execute(params![receipt_id, kind, key])?;
                 }
             }
             Ok(())
@@ -1911,6 +1911,49 @@ mod tests {
         assert_eq!(tenant.known_local_billed_micro_usd, "0");
         assert_eq!(tenant.unknown_actual_receipts, 1);
         assert_eq!(tenant.unknown_local_billed_receipts, 0);
+    }
+
+    #[test]
+    fn audit_row_prepares_scope_membership_insert_once() {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mut db = Db::open_memory().unwrap();
+        let inserts = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&inserts);
+        db.conn_mut()
+            .authorizer(Some(move |ctx: AuthContext<'_>| {
+                if let AuthAction::Insert {
+                    table_name: "model_proxy_scope_memberships",
+                } = ctx.action
+                {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                }
+                Authorization::Allow
+            }))
+            .unwrap();
+
+        let mut row = req(1000, "provider-a", "ok");
+        row.worktree = Some("/repo/build-host-1".into());
+        row.workspace = Some("workspace-a".into());
+        row.agent = Some("agent-a".into());
+        db.put_model_proxy_request(&row).unwrap();
+
+        let scopes: i64 = db
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM model_proxy_scope_memberships",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(scopes, 4);
+        assert_eq!(
+            inserts.load(Ordering::SeqCst),
+            1,
+            "the membership insert should be prepared once per audit row"
+        );
     }
 
     #[test]
