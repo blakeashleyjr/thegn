@@ -2234,9 +2234,15 @@ pub fn reconcile_rename_intent(root: &Path) -> Result<Option<RenameRecovery>, St
 /// only. This does not run git or acquire the repository mutation lock.
 pub fn rename_intent_pending(root: &Path) -> Result<bool, String> {
     let path = rename_intent_path(root);
-    let directory = match open_rename_intent_dir(root) {
+    // A probe must not create the state directory: the startup sweep calls this
+    // for every registered repository, and creating it fails (or litters
+    // `.git`) where the repository is read-only.
+    let directory = match crate::fsperm::open_existing_dir_beneath(
+        &util::git_common_dir(root),
+        Path::new(&rename_intent_dir_name()),
+    ) {
         Ok(directory) => directory,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => {
             return Err(format!(
                 "could not inspect rename intent at {}: {error}",
@@ -2244,14 +2250,15 @@ pub fn rename_intent_pending(root: &Path) -> Result<bool, String> {
             ));
         }
     };
-    if directory
-        .entry_exists_nofollow(RENAME_INTENT_FILE)
-        .map_err(|error| {
-            format!(
-                "could not inspect rename intent at {}: {error}",
-                path.display()
-            )
-        })?
+    if let Some(directory) = directory
+        && directory
+            .entry_exists_nofollow(RENAME_INTENT_FILE)
+            .map_err(|error| {
+                format!(
+                    "could not inspect rename intent at {}: {error}",
+                    path.display()
+                )
+            })?
     {
         return Ok(true);
     }
@@ -2269,7 +2276,12 @@ pub(crate) fn reconcile_rename_intent_locked(
     root: &Path,
 ) -> Result<Option<RenameRecovery>, String> {
     let path = rename_intent_path(root);
-    let directory = match open_rename_intent_dir(root) {
+    // Every worktree creation reconciles first, so only look for the state
+    // directory; it is created below solely to migrate a legacy journal.
+    let existing = match crate::fsperm::open_existing_dir_beneath(
+        &util::git_common_dir(root),
+        Path::new(&rename_intent_dir_name()),
+    ) {
         Ok(directory) => directory,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
@@ -2279,10 +2291,23 @@ pub(crate) fn reconcile_rename_intent_locked(
             ));
         }
     };
-    let bytes = match directory.read_regular(RENAME_INTENT_FILE, RENAME_INTENT_LIMIT) {
+    let stored = match &existing {
+        Some(directory) => directory.read_regular(RENAME_INTENT_FILE, RENAME_INTENT_LIMIT),
+        None => Ok(None),
+    };
+    let bytes = match stored {
         Ok(Some(bytes)) => bytes,
         Ok(None) => match read_legacy_rename_intent(root) {
             Ok(Some(bytes)) => {
+                let directory = match existing {
+                    Some(directory) => directory,
+                    None => open_rename_intent_dir(root).map_err(|error| {
+                        format!(
+                            "could not migrate rename intent at {}: {error}",
+                            path.display()
+                        )
+                    })?,
+                };
                 directory
                     .write_owner_only_atomic(RENAME_INTENT_FILE, &bytes)
                     .map_err(|error| {
@@ -5312,6 +5337,16 @@ mod tests {
         assert!(rename_intent_pending(&repo).unwrap());
 
         assert!(!rename_intent_pending(&repo.join("missing")).unwrap());
+        std::fs::remove_dir_all(&repo).unwrap();
+    }
+
+    #[test]
+    fn rename_intent_pending_does_not_create_the_state_directory() {
+        let repo = temp_repo("rename-intent-pending-no-mkdir");
+        assert!(!rename_intent_pending(&repo).unwrap());
+        assert!(!rename_intent_dir_path(&repo).exists());
+        assert_eq!(reconcile_rename_intent(&repo).unwrap(), None);
+        assert!(!rename_intent_dir_path(&repo).exists());
         std::fs::remove_dir_all(&repo).unwrap();
     }
 
