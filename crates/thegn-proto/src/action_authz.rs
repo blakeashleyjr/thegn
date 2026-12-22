@@ -1,0 +1,211 @@
+//! The one authorisation rule for `actions.invoke`.
+//!
+//! An action is a palette entry that routes to a capability. Invoking it must
+//! never be a way around the scope the capability itself needs, so the rule is
+//! "all of": the caller needs `write` (the scope of `actions.invoke`) **and**
+//! the scope of the capability a Catalog action maps to. [`Scope`] derives
+//! `Ord` but [`ScopeSet::allows`] is not monotone in that order (`git` does not
+//! imply `write`), so the two requirements are kept as a list and checked
+//! one by one; nothing here takes a `max`.
+//!
+//! Every transport (HTTP, the in-process handle, the tests) asks
+//! [`action_requirements`] and nothing else, so a refusal is identical
+//! whichever door the call came through. The route audit is parsed once into
+//! a process-wide table ([`route`]).
+
+use std::collections::HashMap;
+use std::sync::LazyLock;
+
+use crate::capability;
+use crate::control::{Scope, ScopeSet, Verb, required_scope};
+use crate::control_dto::ActionInvokeReq;
+
+/// The audited route table: one `id<TAB>route<TAB>target` row per action.
+const ACTION_ROUTES: &str = include_str!("../../../test/action-routes.tsv");
+
+/// One audited route row, borrowed from the embedded table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RouteRow {
+    /// `Local`, `Session`, `Catalog`, `CatalogMissing` or `HostOnly`.
+    pub route: &'static str,
+    /// The `SessionOp` variant, the capability id, or `-`.
+    pub target: &'static str,
+}
+
+static ROUTES: LazyLock<HashMap<&'static str, RouteRow>> = LazyLock::new(|| {
+    ACTION_ROUTES
+        .lines()
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .filter_map(|line| {
+            let mut fields = line.split('\t');
+            Some((
+                fields.next()?,
+                RouteRow {
+                    route: fields.next()?,
+                    target: fields.next()?,
+                },
+            ))
+        })
+        .collect()
+});
+
+/// The audited route row for `id`, or `None` for an unknown action.
+pub fn route(id: &str) -> Option<RouteRow> {
+    ROUTES.get(id).copied()
+}
+
+/// Every audited `(id, row)` pair, in no particular order.
+pub fn routes() -> impl Iterator<Item = (&'static str, RouteRow)> {
+    ROUTES.iter().map(|(id, row)| (*id, *row))
+}
+
+/// Why the requirements of an action could not be determined.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActionAuthzError {
+    /// A Catalog row names a capability that is not in the catalog: a build
+    /// defect, never a caller error.
+    CapabilityMissing(&'static str),
+}
+
+/// What a caller must hold to invoke one action, and how it is audited.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActionRequirements {
+    /// The verb the resource-level audit record names: the capability's own
+    /// verb for a Catalog action, `actions.invoke` otherwise.
+    pub verb: Verb,
+    /// Every scope the caller must hold (all of). Always starts with `write`.
+    pub scopes: Vec<Scope>,
+}
+
+impl ActionRequirements {
+    /// The first required scope `held` does not satisfy, if any.
+    pub fn first_missing(&self, held: ScopeSet) -> Option<Scope> {
+        self.scopes.iter().copied().find(|need| !held.allows(*need))
+    }
+}
+
+/// The requirements of invoking `id`.
+///
+/// An unknown id needs `write` only — the dispatcher answers it with
+/// `not_found`, which must not leak to a token that could not have invoked
+/// anything anyway. A Catalog action needs `write` plus its capability's
+/// scope.
+pub fn action_requirements(id: &str) -> Result<ActionRequirements, ActionAuthzError> {
+    let base = ActionRequirements {
+        verb: Verb::ActionsInvoke,
+        scopes: vec![required_scope(Verb::ActionsInvoke)],
+    };
+    let Some(row) = route(id) else {
+        return Ok(base);
+    };
+    if row.route != "Catalog" {
+        return Ok(base);
+    }
+    let cap =
+        capability::lookup(row.target).ok_or(ActionAuthzError::CapabilityMissing(row.target))?;
+    let mapped = required_scope(cap.verb);
+    let mut scopes = base.scopes;
+    if !scopes.contains(&mapped) {
+        scopes.push(mapped);
+    }
+    Ok(ActionRequirements {
+        verb: cap.verb,
+        scopes,
+    })
+}
+
+/// The resource an invocation acts on, for the audit record: the worktree,
+/// else the path (a repo or project root), else the session. Empty when the
+/// request names none.
+pub fn invoke_resource(req: &ActionInvokeReq) -> &str {
+    [&req.worktree, &req.path, &req.session]
+        .into_iter()
+        .filter_map(|field| field.as_deref())
+        .find(|value| !value.is_empty())
+        .unwrap_or("")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn held(scopes: &[Scope]) -> ScopeSet {
+        ScopeSet::of(scopes)
+    }
+
+    #[test]
+    fn a_git_mapped_action_needs_write_and_git_and_neither_alone_is_enough() {
+        let need = action_requirements("git-fetch").unwrap();
+        assert_eq!(need.verb, Verb::GitSync);
+        assert_eq!(need.scopes, vec![Scope::Write, Scope::Git]);
+        assert_eq!(need.first_missing(held(&[Scope::Git])), Some(Scope::Write));
+        assert_eq!(need.first_missing(held(&[Scope::Write])), Some(Scope::Git));
+        assert_eq!(need.first_missing(held(&[Scope::Read])), Some(Scope::Write));
+        assert_eq!(need.first_missing(held(&[Scope::Write, Scope::Git])), None);
+        assert_eq!(need.first_missing(held(&[Scope::Admin])), None);
+    }
+
+    #[test]
+    fn a_write_mapped_action_needs_write_only() {
+        let need = action_requirements("mark-all-read").unwrap();
+        assert_eq!(need.scopes, vec![Scope::Write]);
+        assert_eq!(need.first_missing(held(&[Scope::Write])), None);
+        assert_eq!(need.first_missing(held(&[Scope::Git])), Some(Scope::Write));
+    }
+
+    #[test]
+    fn an_admin_mapped_action_needs_admin_on_top_of_write() {
+        let need = action_requirements("sandbox-profile").unwrap();
+        assert_eq!(need.scopes, vec![Scope::Write, Scope::Admin]);
+        assert_eq!(
+            need.first_missing(held(&[Scope::Write, Scope::Git])),
+            Some(Scope::Admin)
+        );
+    }
+
+    #[test]
+    fn local_unknown_and_session_actions_need_write_only() {
+        for id in ["help", "zzz-nope", "new-terminal", "media-next"] {
+            let need = action_requirements(id).unwrap();
+            assert_eq!(need.verb, Verb::ActionsInvoke, "{id}");
+            assert_eq!(need.scopes, vec![Scope::Write], "{id}");
+        }
+    }
+
+    #[test]
+    fn every_audited_catalog_row_names_a_real_capability() {
+        let mut catalog_rows = 0;
+        for (id, row) in routes() {
+            let need = action_requirements(id).unwrap_or_else(|e| panic!("{id}: {e:?}"));
+            assert_eq!(need.scopes[0], Scope::Write, "{id}");
+            if row.route == "Catalog" {
+                catalog_rows += 1;
+                assert_eq!(
+                    need.verb,
+                    capability::lookup(row.target).unwrap().verb,
+                    "{id}"
+                );
+            }
+        }
+        assert!(catalog_rows > 0);
+    }
+
+    #[test]
+    fn the_resource_is_the_worktree_then_the_path_then_the_session() {
+        let req =
+            |worktree: Option<&str>, path: Option<&str>, session: Option<&str>| ActionInvokeReq {
+                id: "x".into(),
+                worktree: worktree.map(Into::into),
+                session: session.map(Into::into),
+                path: path.map(Into::into),
+                args: serde_json::Value::Null,
+            };
+        assert_eq!(
+            invoke_resource(&req(Some("/w"), Some("/p"), Some("s"))),
+            "/w"
+        );
+        assert_eq!(invoke_resource(&req(None, Some("/p"), Some("s"))), "/p");
+        assert_eq!(invoke_resource(&req(Some(""), None, Some("s"))), "s");
+        assert_eq!(invoke_resource(&req(None, None, None)), "");
+    }
+}

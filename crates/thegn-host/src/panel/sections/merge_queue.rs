@@ -51,7 +51,10 @@ fn unknown_status_glyph() -> Seg {
 }
 
 pub(super) fn content(ctx: &SectionCtx) -> Vec<PanelRow> {
-    let rows = &ctx.model.panel.merge_queue;
+    let mut rows = ctx.model.panel.merge_queue.clone();
+    if let Some(paths) = super::pipeline::selected_worktree_paths(ctx) {
+        rows.retain(|row| paths.contains(&crate::sidebar_pipeline::path_identity(&row.worktree)));
+    }
     let scope_tail = if crate::panel::scope::merge_all() {
         "merge queue empty (all projects)"
     } else {
@@ -68,7 +71,7 @@ pub(super) fn content(ctx: &SectionCtx) -> Vec<PanelRow> {
         return out;
     }
     if ctx.full() {
-        return full_view(ctx, rows);
+        return full_view(ctx, &rows);
     }
     let mut out: Vec<PanelRow> = Vec::new();
     if crate::panel::scope::merge_all() {
@@ -519,6 +522,7 @@ mod expiry_tests {
                 ..Default::default()
             };
             let ctx = SectionCtx {
+                pipeline_lane: None,
                 model: &model,
                 ui: &ui,
                 cols: 150,
@@ -573,6 +577,7 @@ mod expiry_tests {
             ..Default::default()
         };
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 150,

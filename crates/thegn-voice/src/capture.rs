@@ -22,6 +22,14 @@ pub struct Capture {
     abort: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
+impl std::fmt::Debug for Capture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Capture")
+            .field("running", &self.worker.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
 impl Capture {
     /// Called only in the disposable worker, after model and config validation.
     pub fn start(max_seconds: u64, stop: Arc<AtomicBool>, on_thread_start: fn()) -> Result<Self> {
@@ -142,6 +150,16 @@ const OPEN_HINT: &str = "could not open the microphone; allow Microphone for you
 const OPEN_HINT: &str =
     "could not open the microphone; another app may hold it or the default source is misconfigured";
 
+fn convert_samples<'a, T: Copy>(
+    scratch: &'a mut Vec<f32>,
+    samples: &[T],
+    convert: impl Fn(T) -> f32,
+) -> &'a [f32] {
+    scratch.clear();
+    scratch.extend(samples.iter().map(|&sample| convert(sample)));
+    scratch.as_slice()
+}
+
 fn run(
     audio: Arc<Mutex<Audio>>,
     max_seconds: u64,
@@ -157,45 +175,42 @@ fn run(
     let mut normalizer = Normalizer::new(config.sample_rate, config.channels as usize);
     let on_error = audio.clone();
     let input = audio.clone();
+    let mut converted: Vec<f32> = Vec::new();
     // Use CPAL's raw callback to handle all common hardware sample formats.
     let stream = device
         .build_input_stream_raw(
             config,
             format,
             move |data, _| {
-                let samples: Vec<f32> = match format {
-                    cpal::SampleFormat::F32 => data.as_slice::<f32>().unwrap_or_default().to_vec(),
-                    cpal::SampleFormat::F64 => data
-                        .as_slice::<f64>()
-                        .unwrap_or_default()
-                        .iter()
-                        .map(|v| *v as f32)
-                        .collect(),
-                    cpal::SampleFormat::I16 => data
-                        .as_slice::<i16>()
-                        .unwrap_or_default()
-                        .iter()
-                        .map(|v| *v as f32 / 32768.0)
-                        .collect(),
-                    cpal::SampleFormat::U16 => data
-                        .as_slice::<u16>()
-                        .unwrap_or_default()
-                        .iter()
-                        .map(|v| (*v as f32 - 32768.0) / 32768.0)
-                        .collect(),
-                    cpal::SampleFormat::I32 => data
-                        .as_slice::<i32>()
-                        .unwrap_or_default()
-                        .iter()
-                        .map(|v| *v as f32 / 2147483648.0)
-                        .collect(),
+                let samples: &[f32] = match format {
+                    cpal::SampleFormat::F32 => data.as_slice::<f32>().unwrap_or_default(),
+                    cpal::SampleFormat::F64 => convert_samples(
+                        &mut converted,
+                        data.as_slice::<f64>().unwrap_or_default(),
+                        |v| v as f32,
+                    ),
+                    cpal::SampleFormat::I16 => convert_samples(
+                        &mut converted,
+                        data.as_slice::<i16>().unwrap_or_default(),
+                        |v| v as f32 / 32768.0,
+                    ),
+                    cpal::SampleFormat::U16 => convert_samples(
+                        &mut converted,
+                        data.as_slice::<u16>().unwrap_or_default(),
+                        |v| (v as f32 - 32768.0) / 32768.0,
+                    ),
+                    cpal::SampleFormat::I32 => convert_samples(
+                        &mut converted,
+                        data.as_slice::<i32>().unwrap_or_default(),
+                        |v| v as f32 / 2147483648.0,
+                    ),
                     _ => {
                         record_error(&input, "unsupported microphone sample format".into());
                         return;
                     }
                 };
                 if let Ok(mut a) = input.lock() {
-                    normalizer.push(&samples, &mut a.samples, limit);
+                    normalizer.push(samples, &mut a.samples, limit);
                 }
             },
             move |e| {
@@ -282,6 +297,19 @@ mod tests {
             Err(error) => error,
         };
         assert_eq!(error.to_string(), "device disappeared");
+    }
+
+    #[test]
+    fn sample_conversion_reuses_its_scratch_buffer() {
+        let mut scratch = Vec::new();
+        let first = convert_samples(&mut scratch, &[1_i16, -2], |v| v as f32 / 32768.0);
+        assert_eq!(first, &[1.0_f32 / 32768.0, -2.0_f32 / 32768.0][..]);
+        let capacity = scratch.capacity();
+        let pointer = scratch.as_ptr();
+        let second = convert_samples(&mut scratch, &[3_i16], |v| v as f32 / 32768.0);
+        assert_eq!(second, &[3.0_f32 / 32768.0][..]);
+        assert_eq!(scratch.capacity(), capacity);
+        assert_eq!(scratch.as_ptr(), pointer);
     }
 
     #[test]

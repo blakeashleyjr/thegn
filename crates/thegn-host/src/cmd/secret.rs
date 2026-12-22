@@ -45,6 +45,8 @@ pub enum Action {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Seal existing plaintext entries in the managed 0600 file store.
+    Seal,
     /// Summarize configured refs with their backend and last resolution outcome
     /// (presence only, never a value).
     Audit {
@@ -102,6 +104,11 @@ pub fn run(cfg: &Config, action: Action, config_path: PathBuf) -> Result<()> {
         }
         Action::List { json } => list(cfg, json),
         Action::Migrate { dry_run } => migrate(cfg, &config_path, dry_run),
+        Action::Seal => {
+            let sealed = secret::seal_file_entries()?;
+            outln!("sealed {sealed} managed file secret(s)");
+            Ok(())
+        }
         Action::Audit { json } => audit(cfg, json),
         Action::Ssh { action } => match action {
             SshAction::Rotate { account, dry_run } => ssh_rotate(cfg, account.as_deref(), dry_run),

@@ -169,6 +169,12 @@ pub struct MigrationBundle {
     pub worktree: Option<MigrationWorktree>,
     pub groups: Vec<MigrationGroup>,
     pub ui_state: Vec<MigrationUiState>,
+    /// The source profile keeps its sidebar pins and collapse marks in client
+    /// preferences, so its database `ui_state` rows are dead: `ui_state` was
+    /// cleared on purpose and cleanup must not treat the rows still stored as
+    /// a change since the snapshot (they are neither carried nor deleted).
+    #[serde(default)]
+    pub ui_state_in_prefs: bool,
     pub dispatches: Vec<MigrationDispatch>,
     pub notes: Vec<MigrationNote>,
     pub pin_state: Option<String>,
@@ -633,6 +639,7 @@ pub fn make_bundle(
         worktree,
         groups,
         ui_state,
+        ui_state_in_prefs: false,
         dispatches,
         notes,
         pin_state,

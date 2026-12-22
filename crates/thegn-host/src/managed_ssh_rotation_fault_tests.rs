@@ -63,6 +63,15 @@ const ORPHAN_PAIR_PHASES: [&str; 3] = [
     "recovery-completed-forward",
 ];
 
+const SCOPE_RACE_ROLE: &str = "THEGN_TEST_MANAGED_SSH_SCOPE_RACE_ROLE";
+const SCOPE_RACE_LOCK_DIR: &str = "THEGN_TEST_MANAGED_SSH_SCOPE_RACE_LOCK_DIR";
+const SCOPE_RACE_KEY: &str = "THEGN_TEST_MANAGED_SSH_SCOPE_RACE_KEY";
+const SCOPE_RACE_HOMES: &str = "THEGN_TEST_MANAGED_SSH_SCOPE_RACE_HOMES";
+const SCOPE_RACE_GATE: &str = "THEGN_TEST_MANAGED_SSH_SCOPE_RACE_GATE";
+const SCOPE_RACE_OUT: &str = "THEGN_TEST_MANAGED_SSH_SCOPE_RACE_OUT";
+const SCOPE_RACE_CHILD: &str =
+    "managed_ssh_rotation::fault_tests::scope_recovery_race_subprocess_child";
+
 #[derive(Clone, Copy, Debug)]
 enum Fault {
     None,
@@ -359,6 +368,121 @@ fn run_rotation(remote: &FakeRemote, key_path: &Path) -> Run {
         Err(payload) if payload.is::<SimulatedCrash>() => Run::Crashed,
         Err(payload) => std::panic::resume_unwind(payload),
     }
+}
+
+/// Child entry for two independent rotate invocations contending while a
+/// recovery plan is pending in their shared custody ledger.
+#[test]
+fn scope_recovery_race_subprocess_child() {
+    let Ok(role) = std::env::var(SCOPE_RACE_ROLE) else {
+        return;
+    };
+    assert!(matches!(role.as_str(), "recovery" | "rotation"));
+    let lock_dir = PathBuf::from(std::env::var_os(SCOPE_RACE_LOCK_DIR).unwrap());
+    let key_path = PathBuf::from(std::env::var_os(SCOPE_RACE_KEY).unwrap());
+    let homes = PathBuf::from(std::env::var_os(SCOPE_RACE_HOMES).unwrap());
+    let gate = std::fs::File::open(std::env::var_os(SCOPE_RACE_GATE).unwrap()).unwrap();
+    gate.lock_shared().unwrap();
+    gate.unlock().unwrap();
+
+    let report = match super::acquire_scope_lease_in(&lock_dir, &key_path) {
+        Ok(lease) => {
+            let records = ledger();
+            let remote = FakeRemote::new(&homes, Fault::None, 200);
+            let outcome = rotate_scope(&remote, &key_path, &records).unwrap();
+            drop(lease);
+            format!("{role}:progressed:{outcome:?}")
+        }
+        Err(error) if error.downcast_ref::<super::RotationLeaseHeld>().is_some() => {
+            format!("{role}:lease-held")
+        }
+        Err(error) => panic!("could not acquire shared rotation lease: {error:#}"),
+    };
+    std::fs::write(std::env::var_os(SCOPE_RACE_OUT).unwrap(), report).unwrap();
+}
+
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test waits for its own child test processes to report the scope race"
+)]
+fn two_processes_contending_during_pending_recovery_have_one_scope_winner() {
+    let Some(fixture) = fixture() else {
+        return;
+    };
+    let crashing = FakeRemote::new(&fixture.homes, Fault::CrashAtPhase(1), 1);
+    assert!(matches!(
+        run_rotation(&crashing, &fixture.key_path),
+        Run::Crashed
+    ));
+    assert!(
+        recovery_pending(),
+        "the race starts with durable recovery state"
+    );
+
+    let lock_dir = thegn_core::managed_ssh::dir().with_file_name("rotation-leases");
+    let gate_path = fixture._state.root().join("scope-race-gate");
+    let gate = std::fs::File::create(&gate_path).unwrap();
+    gate.lock().unwrap();
+    let roles = ["recovery", "rotation"];
+    let children = roles.map(|role| {
+        let output = fixture._state.root().join(format!("scope-race-{role}"));
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", SCOPE_RACE_CHILD, "--nocapture"])
+            .env(SCOPE_RACE_ROLE, role)
+            .env(SCOPE_RACE_LOCK_DIR, &lock_dir)
+            .env(SCOPE_RACE_KEY, &fixture.key_path)
+            .env(SCOPE_RACE_HOMES, &fixture.homes)
+            .env(SCOPE_RACE_GATE, &gate_path)
+            .env(SCOPE_RACE_OUT, &output)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        (role, output, command.spawn().unwrap())
+    });
+    gate.unlock().unwrap();
+
+    let reports = children.map(|(role, output_path, child)| {
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "scope race child {role} failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        std::fs::read_to_string(output_path).unwrap()
+    });
+    assert_eq!(
+        reports
+            .iter()
+            .filter(|report| report.contains(":progressed:"))
+            .count(),
+        1,
+        "only one process can progress while the scope lease is held: {reports:?}"
+    );
+    assert_eq!(
+        reports
+            .iter()
+            .filter(|report| report.ends_with(":lease-held"))
+            .count(),
+        1,
+        "the competing process must be refused before recovery or rotation: {reports:?}"
+    );
+    assert!(
+        reports
+            .iter()
+            .any(|report| report.ends_with(":progressed:Recovered")),
+        "the winner must settle pending recovery without beginning a new rotation: {reports:?}"
+    );
+    assert!(
+        !recovery_pending(),
+        "the winning recovery must settle the ledger"
+    );
+    let (_, leftovers) = assert_consistent(&fixture, "two-process recovery/rotation race");
+    assert!(
+        leftovers.is_empty(),
+        "settled recovery leaves no auxiliary key pair: {leftovers:?}"
+    );
 }
 
 /// Re-run until no recovery state remains, as repeated `rotate` calls would.

@@ -57,10 +57,16 @@ half-active. The gated set includes the Lead meta agent (`[lead]`). The
 retired `[llm_proxy]` and `[observe]` keys are ignored by the config loader and
 are not channel clamps. Lead remains experimental, with the
 explicit `[lead] preview = true` opt-in preserved on stable. Remote offload
-graduated to stable (THE-2633): remote worktrees (`[sandbox.remote]`, SSH and
-Kubernetes `[env.*]` placements), every execution-provider env, the managed
-host pool (`[host.*]`), and the placement engine (`[placement]`) MUST NOT be
-clamped in the stable channel. Voice mode
+graduated to the stable channel (THE-2633): remote worktrees
+(`[sandbox.remote]`, SSH and Kubernetes `[env.*]` placements), every
+execution-provider env, the managed host pool (`[host.*]`), and the placement
+engine (`[placement]`) MUST NOT be clamped in stable. SSH placements referencing
+a `[host.<alias>]` table MUST retain the SSH connection settings needed for env
+resolution. These remote surfaces remain a preview pending paid live
+verification of Sprites and Vercel on a stable binary; Kubernetes and other
+providers have no recorded live verification. Observe remains experimental until its screen is redesigned, so
+stable MUST hide its app tab, palette entry points, tab-switch shortcut, and
+help entry points. Voice mode
 (`[voice]`) is stable and opt-in: it MUST NOT be clamped, and defaults to
 disabled. Issue trackers (`[issues]`: Linear/Jira/Kaneo/GitHub) and GitHub
 PR/issue viewing MUST remain available in both channels, and the `[[agents]]`
@@ -86,6 +92,18 @@ the `dev` channel the clamp MUST be a no-op.
   entries using `ssh`, `k8s` and any `provider` placement
 - **THEN** every one of those reads back unchanged and none of the remote,
   providers or placement features is reported as disabled
+
+#### Scenario: Observe has no stable-channel entry points
+
+- **GIVEN** the app tab strip contains only the built-in Work tab
+- **WHEN** a stable binary loads `[observe] enabled = true`
+- **THEN** the obsolete table is ignored, Observe's app tab and palette
+  navigation are absent, and the second-tab shortcut is not claimed
+
+#### Scenario: Observe remains available on dev
+
+- **WHEN** a dev binary loads `[observe] enabled = true`
+- **THEN** the Observe app tab remains available
 
 #### Scenario: Dev honours experimental toggles
 
@@ -129,9 +147,11 @@ when built with the `iroh` feature, `serve --iroh-direct` and `pair direct`
 
 ### Requirement: Sprites and Vercel environments are available in the stable channel
 
-`thegn job` and `thegn fleet list|cost|inspect` SHALL NOT be refused in the
+`thegn job`, `thegn host`, `thegn placement` and `thegn fleet
+list|cost|inspect` SHALL NOT be refused in the
 stable channel; `thegn fleet` SHALL read only Sprites and Vercel environments
-there. `thegn host` and `thegn placement` SHALL NOT be refused either. The "New
+there. These remote surfaces are preview until the paid Sprites and Vercel
+live run on a stable binary is complete. The "New
 environment…" wizard SHALL offer only the kinds the current channel allows:
 `local`, `ssh`, `sprites` and `vercel` on stable (SSH added by `ship-ssh-clientserver-on-stable`).
 
