@@ -3707,6 +3707,229 @@ async fn ordinary_token_is_untouched_by_device_policy() {
     );
 }
 
+/// Walks every authenticated row of `routes::ROUTES` with a phone device
+/// token that holds every scope, presented from its bound peer. Each refusal
+/// must therefore come from device policy, and the set of capabilities that
+/// get past the device check must equal the policy exactly. Expectations are
+/// derived from the route table and the policy, never a hand-written list, so
+/// a new route that forgets device rules fails here.
+#[tokio::test]
+async fn device_token_route_sweep_allows_exactly_the_policy() {
+    use std::collections::BTreeSet;
+    use thegn_core::device_policy::{DevicePolicy, PHONE_CAPABILITIES, REFUSAL_PREFIX};
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    fn fill(template: &str) -> String {
+        let mut out = String::new();
+        let mut rest = template;
+        while let Some(open) = rest.find('{') {
+            let close = open + rest[open..].find('}').expect("balanced template");
+            out.push_str(&rest[..open]);
+            out.push_str(match &rest[open + 1..close] {
+                "s" | "encoded" => "s1",
+                _ => "1",
+            });
+            rest = &rest[close + 1..];
+        }
+        out.push_str(rest);
+        out
+    }
+
+    // Query strings and bodies that parse, so a handler's `Query`/`Json`
+    // extractor (which runs before the auth check) lets the request reach
+    // device policy instead of answering 400/422 first.
+    fn sweep_query(path: &str) -> &'static str {
+        if path.ends_with("/attach") {
+            "?client_id=c"
+        } else if path.ends_with("/sessions/search") {
+            "?query=x"
+        } else if path.ends_with("/ci/logs") {
+            "?run=1&job=1"
+        } else if path.ends_with("/calendar/events") {
+            "?from=2026-01-01&to=2026-01-02"
+        } else if path.ends_with("/env/status")
+            || path.ends_with("/git/status")
+            || path.ends_with("/merge/list")
+            || path.ends_with("/sandbox-profile")
+        {
+            "?worktree=/w"
+        } else {
+            ""
+        }
+    }
+
+    fn sweep_body(path: &str) -> &'static str {
+        if path.ends_with("/sessions/wait") {
+            r#"{"condition":{"kind":"exited"},"timeout_ms":1000}"#
+        } else if path.ends_with("/sessions/fork") {
+            r#"{"session":"s1"}"#
+        } else if path.ends_with("/layout/apply") {
+            r#"{"session_id":"s1","expected_epoch":"e","base_revision":0,"operation_id":"o","operations":[]}"#
+        } else if path.ends_with("/zones/assign") {
+            r#"{"repo":"r"}"#
+        } else if path.ends_with("/editor/open") {
+            r#"{"worktree":"/w"}"#
+        } else if path.ends_with("/comment") {
+            r#"{"body":"b"}"#
+        } else if path.ends_with("/v1/dispatches") {
+            r#"{"issue_id":"i","worktree_path":"/w","agent_name":"a"}"#
+        } else if path.ends_with("/status") && path.contains("/dispatches/") {
+            r#"{"status":"done"}"#
+        } else if path.ends_with("/report") || path.ends_with("/note") {
+            r#"{"text":"t","token":"k"}"#
+        } else if path.ends_with("/automations/test") {
+            r#"{"rule":"r","event":{}}"#
+        } else if path.ends_with("/tools/run") {
+            r#"{"name":"n"}"#
+        } else {
+            default_body(path)
+        }
+    }
+
+    let r = rig(false);
+    let policy = DevicePolicy::phone_default(["/work"]);
+    let policy_json = policy.to_json().unwrap();
+    let token = device_token_with_scopes(
+        &r,
+        "phone",
+        "read,write,git,merge_add,exec,admin",
+        Some(&policy_json),
+    );
+    let bound_peer = crate::ipc::PeerIdentity::IrohEndpointId("device-peer".into());
+
+    // One real socket for WebSocket routes: their handlers take
+    // `WebSocketUpgrade` as an extractor, so a oneshot request never reaches
+    // the auth check. Every connection carries the bound peer.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_addr = listener.local_addr().unwrap();
+    let ws_peer = bound_peer.clone();
+    let ws_app = router(r.state.clone()).layer(axum::middleware::map_request(
+        move |mut req: axum::extract::Request| {
+            let peer = ws_peer.clone();
+            async move {
+                req.extensions_mut().insert(axum::extract::ConnectInfo(
+                    crate::ipc::IpcConnectInfo {
+                        endpoint: "test".into(),
+                        peer,
+                    },
+                ));
+                req
+            }
+        },
+    ));
+    let ws_server = tokio::spawn(async move {
+        let _ = axum::serve(listener, ws_app).await;
+    });
+
+    let mut table: Vec<(&str, &str, String, u16)> = Vec::new();
+    let mut bad: Vec<String> = Vec::new();
+    let mut passed: BTreeSet<&str> = BTreeSet::new();
+    for route in super::routes::ROUTES.iter().filter(|r| !r.caps.is_empty()) {
+        for cap in route.caps {
+            let allowed = policy.capabilities.contains(*cap);
+            // The SSE alias of `events.subscribe` has no API_CALLS row of its
+            // own (the generic client names the WebSocket path); it is a GET.
+            let method = super::routes::API_CALLS
+                .iter()
+                .find(|(c, _, p)| c == cap && *p == route.path)
+                .map(|(_, m, _)| *m)
+                .or_else(|| route.path.ends_with("/sse").then_some("GET"))
+                .unwrap_or_else(|| panic!("{cap}: no API_CALLS row at {}", route.path));
+            let path = format!("{}{}", fill(route.path), sweep_query(route.path));
+            let (status, error) = if method == "WS" {
+                let mut request = format!("ws://{ws_addr}{path}")
+                    .into_client_request()
+                    .unwrap();
+                request
+                    .headers_mut()
+                    .insert("authorization", format!("Bearer {token}").parse().unwrap());
+                match tokio_tungstenite::connect_async(request).await {
+                    Ok((mut stream, response)) => {
+                        let _ = stream.close(None).await;
+                        (response.status().as_u16(), (String::new(), None))
+                    }
+                    Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+                        let error = response
+                            .body()
+                            .as_deref()
+                            .and_then(|b| serde_json::from_slice::<super::ErrorBody>(b).ok())
+                            .map_or((String::new(), None), |e| {
+                                (e.error, Some(e.code))
+                            });
+                        (response.status().as_u16(), error)
+                    }
+                    Err(e) => panic!("{cap}: websocket handshake failed: {e}"),
+                }
+            } else {
+                let mut req = Request::builder()
+                    .method(method)
+                    .uri(&path)
+                    .header("authorization", format!("Bearer {token}"));
+                let mut req = if method == "POST" {
+                    req = req.header("content-type", "application/json");
+                    req.body(Body::from(sweep_body(route.path))).unwrap()
+                } else {
+                    req.body(Body::empty()).unwrap()
+                };
+                req.extensions_mut().insert(axum::extract::ConnectInfo(
+                    crate::ipc::IpcConnectInfo {
+                        endpoint: "test".into(),
+                        peer: bound_peer.clone(),
+                    },
+                ));
+                let response = router(r.state.clone()).oneshot(req).await.unwrap();
+                let status = response.status().as_u16();
+                let error = if status >= 400 {
+                    let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+                        .await
+                        .unwrap();
+                    serde_json::from_slice::<super::ErrorBody>(&body)
+                        .map_or((String::new(), None), |e| (e.error, Some(e.code)))
+                } else {
+                    (String::new(), None)
+                };
+                (status, error)
+            };
+            table.push((cap, method, path.clone(), status));
+            if allowed {
+                let reached_handler = match *cap {
+                    "overview.get" => {
+                        status == 501
+                            && error.1 == Some(super::ControlErrorCode::Unimplemented)
+                    }
+                    "me"
+                    | "sessions.list"
+                    | "sessions.snapshot"
+                    | "sessions.wait"
+                    | "sessions.input" =>
+                    {
+                        (200..300).contains(&status)
+                    }
+                    _ => false,
+                };
+                if reached_handler {
+                    passed.insert(cap);
+                } else {
+                    bad.push(format!(
+                        "{cap} {method} {path}: allowed request did not reach its expected handler response, got {status} ({:?})",
+                        error.0
+                    ));
+                }
+            } else if status != 403 || !error.0.starts_with(REFUSAL_PREFIX) {
+                bad.push(format!(
+                    "{cap} {method} {path}: refused by policy but got {status} ({:?})",
+                    error.0
+                ));
+            }
+        }
+    }
+    ws_server.abort();
+
+    assert!(bad.is_empty(), "{bad:#?}\nfull sweep: {table:#?}");
+    let expected: BTreeSet<&str> = PHONE_CAPABILITIES.iter().copied().collect();
+    assert_eq!(passed, expected, "full sweep: {table:#?}");
+}
+
 #[cfg(feature = "control-grpc")]
 #[tokio::test]
 async fn grpc_refuses_device_credentials_for_tcp_and_matching_unix_peer() {
