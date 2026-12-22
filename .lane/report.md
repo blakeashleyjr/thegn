@@ -1,15 +1,11 @@
 Verdict: done
 
 ## Fixed
-
-- `crates/thegn-core/src/builder_image.rs`: switched both anchored image digest reads to `RootedDir::read_regular`, the current merged API; `synthesized_input_hashes_through_held_parent_after_swap` covers the anchored read behavior.
+- `crates/thegn-host/src/monitor/procs_query.rs`: `cpu=12.3` never matched an f32 CPU sample because the f64 threshold was compared with a widened f32. The threshold is now rounded to f32 (`cpu_threshold`), except when rounding would underflow a nonzero value to zero or overflow to infinity, where the f64 value is kept. Tests: `cpu_equality_matches_an_f32_sample`, `cpu_inequalities_use_f32_precision_at_a_fractional_boundary`, `cpu_tiny_or_huge_thresholds_keep_their_class` (measured-zero sample vs `1e-50`, huge `1e50`).
+- `openspec/specs/system-monitor/spec.md`: added scenario "Decimal CPU comparison precision".
 
 ## Findings
-
-None.
+None confirmed.
 
 ## Checked
-
-- Read `AGENTS.md`, the builder image source and its tests, `fsperm::RootedDir` on `tg/lanes-trial`, and `docs/help/builders.md`; the current rooted read API is `read_regular`, which preserves no-follow regular-file reads, and the lane's parent-swap regression test exercises the relevant behavior.
-- No matching builder image OpenSpec document was present.
-- Build and tests were not run, as instructed.
+`procs_query.rs` parse/match paths and callers (`procs_view.rs` QueryRow impls, `thegn-metrics` ProcSample cpu field). Not compiled or run: no build allowed here.

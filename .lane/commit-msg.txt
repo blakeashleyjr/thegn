@@ -1,1 +1,9 @@
-Use the current RootedDir::read_regular API for both anchored builder image digests, preserving the held-parent security behavior covered by the swap regression test.
+fix(monitor): keep tiny and huge CPU thresholds out of f32 narrowing
+
+Rounding every finite CPU threshold to f32 made a measured 0% row match
+`cpu>=1e-50` and `cpu=1e-50`. Only narrow when the value keeps its class
+(nonzero stays nonzero, finite stays finite). Adds regression tests for
+zero samples, fractional inequality boundaries and huge thresholds, and a
+system-monitor spec scenario for decimal CPU comparison precision.
+
+Refs: THE-3882
