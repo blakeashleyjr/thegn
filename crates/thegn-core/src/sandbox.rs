@@ -160,11 +160,42 @@ fn redact_stderr(mut stderr: String, secrets: &[String]) -> String {
 
 /// Redact values delivered through the secret stdin payload, including short
 /// values that the general diagnostic redactor treats as too common to mask.
-fn redact_payload_stderr(mut stderr: String, secrets: &[String]) -> String {
+///
+/// Every occurrence of every value is located in the ORIGINAL text before
+/// anything is replaced, and each maximal covered run becomes one marker.
+/// Replacing value by value instead lets a short value (`DEBUG=1`) cut a
+/// longer one (`ghp_a1b2…`) into pieces that no longer match, leaving the
+/// rest of the longer secret in the diagnostic.
+fn redact_payload_stderr(stderr: String, secrets: &[String]) -> String {
+    let mut covered = vec![false; stderr.len()];
+    let mut any = false;
     for secret in secrets.iter().filter(|secret| !secret.is_empty()) {
-        stderr = stderr.replace(secret.as_str(), "[REDACTED]");
+        let mut start = 0;
+        while let Some(offset) = stderr[start..].find(secret.as_str()) {
+            let at = start + offset;
+            covered[at..at + secret.len()].fill(true);
+            any = true;
+            // Step one character so overlapping occurrences are covered too.
+            start = at + stderr[at..].chars().next().map_or(1, char::len_utf8);
+        }
     }
-    stderr
+    if !any {
+        return stderr;
+    }
+    let mut redacted = String::with_capacity(stderr.len());
+    let mut in_run = false;
+    for (index, ch) in stderr.char_indices() {
+        if covered[index] {
+            if !in_run {
+                redacted.push_str("[REDACTED]");
+                in_run = true;
+            }
+        } else {
+            in_run = false;
+            redacted.push(ch);
+        }
+    }
+    redacted
 }
 
 /// Runtime backend (resolved from the config-facing [`SandboxBackend`]; this set
