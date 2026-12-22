@@ -3585,8 +3585,6 @@ async fn device_token_from_other_iroh_peer_is_401() {
         address: &iroh::EndpointAddr,
         token: &str,
     ) -> (u16, String) {
-        use tokio::io::AsyncWriteExt as _;
-
         let connection = client
             .connect(address.clone(), super::iroh::CONTROL_ALPN)
             .await
@@ -7014,6 +7012,205 @@ async fn unauthenticated_pair_redeem_mints_a_scoped_token() {
     );
 }
 
+/// A direct control endpoint on a fixed loopback port, so a restarted
+/// daemon can come back at the address a client already holds.
+#[cfg(feature = "iroh")]
+async fn bind_direct_at(secret: [u8; 32], port: u16) -> anyhow::Result<iroh::Endpoint> {
+    use iroh::endpoint::presets::Minimal;
+
+    iroh::Endpoint::builder(Minimal)
+        .alpns(vec![super::iroh::CONTROL_ALPN.to_vec()])
+        .secret_key(iroh::SecretKey::from_bytes(&secret))
+        .relay_mode(iroh::endpoint::RelayMode::Disabled)
+        .clear_address_lookup()
+        .clear_ip_transports()
+        .bind_addr(std::net::SocketAddr::from(([127, 0, 0, 1], port)))?
+        .bind()
+        .await
+        .map_err(Into::into)
+}
+
+/// THE-3720: the client keeps one QUIC connection, so a hundred requests
+/// cost one handshake, and it reports the path and round-trip time.
+#[cfg(feature = "iroh")]
+#[tokio::test]
+async fn iroh_client_makes_one_handshake_for_a_hundred_requests() {
+    use super::client::{ControlAddr, ControlClient, ControlPath};
+
+    let r = rig(false);
+    let endpoint = super::iroh::bind_direct([21; 32]).await.unwrap();
+    let address = super::iroh::direct_address(&endpoint).unwrap();
+    let server = tokio::spawn(super::iroh::serve(endpoint, r.state));
+
+    let client = ControlClient::new(ControlAddr::Iroh {
+        endpoint: address,
+        relay: super::iroh::RelayPolicy::Disabled,
+        token: String::new(),
+    });
+    let before = client.iroh_session_stats().await.unwrap();
+    assert_eq!(before.handshakes, 0, "the session must connect lazily");
+    assert_eq!((before.path, before.rtt), (None, None));
+
+    for _ in 0..50 {
+        client.health().await.unwrap();
+    }
+    // Clones share the session, and concurrent requests share its connection.
+    let concurrent = (0..50).map(|_| {
+        let client = client.clone();
+        tokio::spawn(async move { client.health().await })
+    });
+    for request in concurrent.collect::<Vec<_>>() {
+        request.await.unwrap().unwrap();
+    }
+
+    let stats = client.iroh_session_stats().await.unwrap();
+    assert_eq!(stats.handshakes, 1, "100 requests must share one handshake");
+    assert!(
+        matches!(stats.path, Some(ControlPath::Direct(_))),
+        "a direct-only session must report a direct path: {:?}",
+        stats.path
+    );
+    assert!(stats.rtt.is_some(), "an open connection reports its RTT");
+    server.abort();
+}
+
+/// THE-3720: a client that outlives the daemon dials again on its next
+/// request, and a resume from suspend re-dials without waiting for QUIC to
+/// time the old connection out.
+#[cfg(feature = "iroh")]
+#[tokio::test]
+async fn iroh_client_redials_after_a_server_restart_and_after_a_wake() {
+    use super::client::{ControlAddr, ControlClient};
+    use std::time::Duration;
+
+    let r = rig(false);
+    let endpoint = bind_direct_at([22; 32], 0).await.unwrap();
+    let address = super::iroh::direct_address(&endpoint).unwrap();
+    let port = address.ip_addrs().next().unwrap().port();
+    let server = tokio::spawn(super::iroh::serve(endpoint.clone(), r.state.clone()));
+
+    let client = ControlClient::new(ControlAddr::Iroh {
+        endpoint: address,
+        relay: super::iroh::RelayPolicy::Disabled,
+        token: String::new(),
+    });
+    client.health().await.unwrap();
+    let first = client.iroh_session_stats().await.unwrap();
+    assert_eq!(first.handshakes, 1);
+
+    // Restart the daemon: same identity, same address, new endpoint.
+    server.abort();
+    drop(server.await);
+    endpoint.close().await;
+    drop(endpoint);
+    let closed = tokio::time::timeout(Duration::from_secs(10), async {
+        while client.iroh_session_stats().await.unwrap().path.is_some() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(closed.is_ok(), "the client must see the daemon's close");
+    // The old socket is released a moment after its endpoint closes.
+    let endpoint = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match bind_direct_at([22; 32], port).await {
+                Ok(endpoint) => break endpoint,
+                Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
+        }
+    })
+    .await
+    .expect("the restarted daemon must get its port back");
+    let server = tokio::spawn(super::iroh::serve(endpoint, r.state));
+
+    client.health().await.unwrap();
+    let second = client.iroh_session_stats().await.unwrap();
+    assert_eq!(
+        second.handshakes, 2,
+        "the lost connection must be re-dialed"
+    );
+    assert_eq!(
+        second.endpoint_id, first.endpoint_id,
+        "a re-dial must keep the client's endpoint ID"
+    );
+    client.health().await.unwrap();
+    assert_eq!(client.iroh_session_stats().await.unwrap().handshakes, 2);
+
+    // The wall clock ran a minute ahead of the monotonic clock: a suspend.
+    client.simulate_iroh_suspend(Duration::from_secs(60));
+    client.health().await.unwrap();
+    assert_eq!(
+        client.iroh_session_stats().await.unwrap().handshakes,
+        3,
+        "a wake must re-dial at once"
+    );
+    server.abort();
+}
+
+/// THE-3720: a client given a stored key presents the same endpoint ID in
+/// every process, and a client without one gets its own.
+#[cfg(feature = "iroh")]
+#[tokio::test]
+async fn iroh_client_endpoint_id_is_stable_across_restarts() {
+    use super::client::{ControlAddr, ControlClient};
+    use std::time::Duration;
+
+    let endpoint = super::iroh::bind_direct([23; 32]).await.unwrap();
+    let address = super::iroh::direct_address(&endpoint).unwrap();
+    // Record the identity each connection authenticated with.
+    let (seen_tx, mut seen_rx) = tokio::sync::mpsc::unbounded_channel();
+    let accept = endpoint.clone();
+    let server = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Some(incoming) = accept.accept().await {
+            if let Ok(connection) = incoming.await {
+                seen_tx.send(connection.remote_id().to_string()).unwrap();
+                held.push(connection);
+            }
+        }
+    });
+
+    let secret = [24; 32];
+    let expected = iroh::SecretKey::from_bytes(&secret).public().to_string();
+    let limits = super::client::ControlLimits {
+        connect_timeout: Duration::from_millis(500),
+        request_timeout: Duration::from_millis(500),
+        ..Default::default()
+    };
+    let mut seen = Vec::new();
+    // Two "processes" with the stored key, then one without.
+    for stored in [true, true, false] {
+        let client = ControlClient::new(ControlAddr::Iroh {
+            endpoint: address.clone(),
+            relay: super::iroh::RelayPolicy::Disabled,
+            token: String::new(),
+        })
+        .with_limits(limits);
+        let client = if stored {
+            client.with_iroh_secret(&secret)
+        } else {
+            client
+        };
+        // The peer never answers, so only the handshake matters here.
+        assert!(client.health().await.is_err());
+        let id = tokio::time::timeout(Duration::from_secs(10), seen_rx.recv())
+            .await
+            .expect("the peer must see a handshake")
+            .unwrap();
+        assert_eq!(
+            client.iroh_session_stats().await.unwrap().endpoint_id,
+            id,
+            "the reported endpoint ID must be the authenticated one"
+        );
+        seen.push(id);
+    }
+    assert_eq!(seen[0], expected);
+    assert_eq!(seen[1], expected, "the stored key must survive a restart");
+    assert_ne!(seen[2], expected, "a client without a key gets its own");
+    server.abort();
+    endpoint.close().await;
+}
+
 #[cfg(feature = "iroh")]
 #[tokio::test]
 async fn direct_iroh_pairing_is_token_scoped_reconnectable_and_revocable() {
@@ -7348,7 +7545,7 @@ async fn iroh_client_reports_direct_path_on_loopback() {
         assert_eq!(reply.me["scopes"].as_str(), Some("read"));
         assert!(matches!(
             &reply.path,
-            Some(ControlPath::Direct(addr)) if *addr == *expected
+            Some(ControlPath::Direct(addr)) if addr == expected
         ));
         assert_eq!(serde_json::to_value(&reply.path).unwrap()["kind"], "direct");
         assert_eq!(

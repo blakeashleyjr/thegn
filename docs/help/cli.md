@@ -481,6 +481,12 @@ The `me` command reports its selected direct or relay path, and `--json` adds
 that path as a `kind` and `addr` object. If Iroh has no selected path when the
 reply completes, text reports `path: unknown` and JSON reports `"path": null`.
 
+Each saved profile has its own Iroh client key, created the first time the
+profile is used and kept in the OS keyring or protected secret-file fallback as
+`iroh-client-<name>`. The daemon therefore sees the same client peer ID every
+time the profile connects. Deleting that secret gives the profile a new peer
+ID on its next use.
+
 **Relay mode.** `thegn serve --iroh-relay --no-pair-url` starts the same
 control listener with the `[serve.iroh]` relay policy: `custom` uses
 `relay_urls`, `n0` uses n0's public relays (startup warns that they see

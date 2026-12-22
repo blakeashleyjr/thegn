@@ -499,7 +499,7 @@ mod tests {
     }
 
     /// Dial `home` and send a `Hello` for `sandbox`, returning the connection.
-    async fn dial_and_hello(
+    async fn dial_addr_and_hello(
         dialer: &iroh::Endpoint,
         home: iroh::EndpointAddr,
         sandbox: &str,
@@ -530,7 +530,7 @@ mod tests {
         let (home, mut registered) = IrohHome::serve(local_endpoint().await, verifier);
 
         let dialer_old = local_endpoint().await;
-        let old = dial_and_hello(&dialer_old, home.addr(), "wt-re").await;
+        let old = dial_addr_and_hello(&dialer_old, home.addr(), "wt-re").await;
         let first = tokio::time::timeout(Duration::from_secs(5), registered.recv())
             .await
             .expect("first registration timed out");
@@ -538,7 +538,7 @@ mod tests {
 
         // Same sandbox dials again (agent restart) while `old` is still alive.
         let dialer_new = local_endpoint().await;
-        let new = dial_and_hello(&dialer_new, home.addr(), "wt-re").await;
+        let new = dial_addr_and_hello(&dialer_new, home.addr(), "wt-re").await;
         let second = tokio::time::timeout(Duration::from_secs(5), registered.recv())
             .await
             .expect("second registration timed out");
@@ -611,7 +611,7 @@ mod tests {
 
         // Now a fresh dial is admitted and can register.
         let dialer_c = local_endpoint().await;
-        let _c = dial_and_hello(&dialer_c, home.addr(), "wt-c").await;
+        let _c = dial_addr_and_hello(&dialer_c, home.addr(), "wt-c").await;
         let reg = tokio::time::timeout(Duration::from_secs(5), registered.recv())
             .await
             .expect("registration c timed out");

@@ -366,6 +366,53 @@ fn profile_name(name: &str) -> Result<&str> {
     Ok(name)
 }
 
+/// The profile's persistent Iroh client key, created on first use. The
+/// daemon sees the same endpoint ID from every `thegn` process that uses the
+/// profile, so it can recognise the client across restarts.
+#[cfg(feature = "iroh")]
+fn client_identity(profile: &str) -> Result<[u8; 32]> {
+    client_identity_with(profile, crate::secret::resolve_stored_identity, |account, value| {
+        let secret_ref = crate::secret::store(account, value)
+            .context("persist Iroh client identity in keyring or owner-only secret file")?;
+        crate::secret::resolve(&secret_ref).context("verify persisted Iroh client identity")
+    })
+}
+
+/// [`client_identity`] over an injected secret store. `save` returns the
+/// value as the store reads it back.
+#[cfg(feature = "iroh")]
+fn client_identity_with(
+    profile: &str,
+    load: impl FnOnce(&str) -> Result<Option<String>>,
+    save: impl FnOnce(&str, &str) -> Result<String>,
+) -> Result<[u8; 32]> {
+    fn decode(value: &str) -> Option<[u8; 32]> {
+        let value = value.trim().as_bytes();
+        if value.len() != 64 || !value.iter().all(u8::is_ascii_hexdigit) {
+            return None;
+        }
+        let mut bytes = [0; 32];
+        for (index, byte) in bytes.iter_mut().enumerate() {
+            let pair = std::str::from_utf8(&value[index * 2..index * 2 + 2]).ok()?;
+            *byte = u8::from_str_radix(pair, 16).ok()?;
+        }
+        Some(bytes)
+    }
+
+    let account = format!("iroh-client-{profile}");
+    if let Some(existing) = load(&account)? {
+        // Never replace a stored key that cannot be read: the daemon may
+        // have bound this profile's pairing to it.
+        return decode(&existing)
+            .with_context(|| format!("stored Iroh client identity {account} is malformed"));
+    }
+    let mut bytes = [0; 32];
+    getrandom::fill(&mut bytes).context("generate Iroh client identity")?;
+    let encoded: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    decode(&save(&account, &encoded)?)
+        .with_context(|| format!("persisted Iroh client identity {account} did not round-trip"))
+}
+
 #[cfg(feature = "iroh")]
 fn profile_dir() -> Result<thegn_core::fsperm::PrivateDir> {
     let path = thegn_core::util::xdg_state_home().join("thegn/direct-peers");
@@ -553,11 +600,16 @@ fn run_direct(action: DirectAction) -> Result<()> {
                 endpoint: endpoint.clone(),
                 relay: relay.clone(),
                 token: String::new(),
-            });
-            let result = tokio::runtime::Builder::new_current_thread()
+            })
+            .with_iroh_secret(&client_identity(name)?);
+            let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
-                .build()?
-                .block_on(client.pair(&invite.code, &invite.label))?;
+                .build()?;
+            let result = runtime.block_on(async {
+                let result = client.pair(&invite.code, &invite.label).await;
+                client.close_iroh_session().await;
+                result
+            })?;
             let token = result
                 .get("token")
                 .and_then(serde_json::Value::as_str)
@@ -605,11 +657,16 @@ fn run_direct(action: DirectAction) -> Result<()> {
                 endpoint: profile.endpoint.clone(),
                 relay: relay_policy(&profile.relay_urls)?,
                 token,
-            });
-            let reply = tokio::runtime::Builder::new_current_thread()
+            })
+            .with_iroh_secret(&client_identity(name)?);
+            let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
-                .build()?
-                .block_on(client.me_with_path())?;
+                .build()?;
+            let reply = runtime.block_on(async {
+                let reply = client.me_with_path().await;
+                client.close_iroh_session().await;
+                reply
+            })?;
             if json {
                 let value = redact_json_credentials(me_json(reply.me, reply.path.as_ref())?);
                 super::emit_json(&value)?;
@@ -748,6 +805,84 @@ mod direct_tests {
     use thegn_svc::control::client::ControlPath;
 
     const INVITATION: &str = r#"{"endpoint_id":"peer-id","addresses":["192.0.2.7:4567"],"code":"tgc1_single-use-code","label":"laptop"}"#;
+
+    /// THE-3720: the client key is created once per profile, stored under
+    /// `iroh-client-<profile>`, and read back unchanged by a later process.
+    #[test]
+    fn client_identity_is_created_once_and_persists_per_profile() {
+        use std::cell::RefCell;
+        use std::collections::HashMap;
+
+        let store = RefCell::new(HashMap::<String, String>::new());
+        let identity = |profile: &str| {
+            client_identity_with(
+                profile,
+                |account| Ok(store.borrow().get(account).cloned()),
+                |account, value| {
+                    store.borrow_mut().insert(account.into(), value.into());
+                    Ok(value.to_owned())
+                },
+            )
+            .unwrap()
+        };
+
+        let first = identity("laptop");
+        assert_eq!(
+            store.borrow().keys().collect::<Vec<_>>(),
+            ["iroh-client-laptop"]
+        );
+        assert_eq!(identity("laptop"), first, "a restart must reuse the key");
+        assert_ne!(identity("phone"), first, "each profile has its own key");
+        assert_eq!(store.borrow().len(), 2);
+    }
+
+    /// An unreadable stored key is an error, never a silently replaced
+    /// identity.
+    #[test]
+    fn malformed_client_identity_is_refused_not_replaced() {
+        let error = client_identity_with(
+            "laptop",
+            |_| Ok(Some("not-a-key".into())),
+            |_, _| panic!("a malformed stored key must not be overwritten"),
+        )
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("iroh-client-laptop is malformed"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn inaccessible_client_identity_is_not_replaced_and_recovers() {
+        use std::cell::Cell;
+
+        let writes = Cell::new(0);
+        let original = [7u8; 32];
+        let encoded: String = original.iter().map(|byte| format!("{byte:02x}")).collect();
+        let failed = client_identity_with(
+            "laptop",
+            |_| anyhow::bail!("temporary secret backend failure"),
+            |_, _| {
+                writes.set(writes.get() + 1);
+                Ok(String::new())
+            },
+        );
+        assert!(failed.is_err());
+        let recovered = client_identity_with(
+            "laptop",
+            |_| Ok(Some(encoded)),
+            |_, _| {
+                writes.set(writes.get() + 1);
+                Ok(String::new())
+            },
+        )
+        .unwrap();
+        assert_eq!(writes.get(), 0);
+        assert_eq!(
+            iroh::SecretKey::from_bytes(&recovered).public(),
+            iroh::SecretKey::from_bytes(&original).public()
+        );
+    }
 
     #[test]
     fn direct_pair_reply_token_and_id_are_validated() {

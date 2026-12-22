@@ -51,6 +51,8 @@ pub mod idempotency;
 mod idempotency_http;
 #[cfg(feature = "iroh")]
 pub mod iroh;
+#[cfg(feature = "iroh")]
+mod iroh_session;
 #[cfg(test)]
 mod locality_ratchet_tests;
 pub mod open_fields;

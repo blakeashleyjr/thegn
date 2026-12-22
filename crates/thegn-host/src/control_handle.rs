@@ -334,6 +334,8 @@ impl ControlHandle {
             Transport::Socket(client) => match client.addr() {
                 ControlAddr::Unix(_) => TransportKind::LocalSocket,
                 ControlAddr::Tcp { .. } | ControlAddr::HttpOrigin { .. } => TransportKind::Remote,
+                #[cfg(feature = "iroh")]
+                ControlAddr::Iroh { .. } => TransportKind::Remote,
             },
         }
     }

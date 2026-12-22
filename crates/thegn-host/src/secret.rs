@@ -81,6 +81,33 @@ pub fn resolve_stored(account: &str) -> Option<String> {
     resolve_stored_from_dir(account, &dir)
 }
 
+/// Resolve a profile identity without confusing an unreadable provisioned
+/// key with confirmed absence. File fallback is still checked so headless
+/// first use works when the keyring is unavailable and the file store is
+/// readable.
+pub fn resolve_stored_identity(account: &str) -> anyhow::Result<Option<String>> {
+    let keyring = SecretRef::parse(&format!("keyring:{account}"), BareAs::Literal);
+    let keyring_failure = match resolve_ref_for_outcome(&keyring, "stored-identity") {
+        Ok(Some(value)) => return Ok(Some(value)),
+        Ok(None) | Err(SecretResolveFailure::Missing) => None,
+        Err(error) => Some(error),
+    };
+    let dir = secrets_dir_path().context("resolve protected secret directory")?;
+    let path = resolve_token_path_in(&dir, account).context("resolve protected identity file")?;
+    let file = SecretRef::parse(&format!("file:{}", path.display()), BareAs::Literal);
+    match resolve_ref_for_outcome(&file, "stored-identity") {
+        Ok(value) => Ok(value),
+        Err(SecretResolveFailure::Missing) if keyring_failure.is_none() => Ok(None),
+        Err(SecretResolveFailure::Missing) => match keyring_failure {
+            Some(error) => anyhow::bail!(
+                "could not read provisioned Iroh client identity from keyring: {error}"
+            ),
+            None => Ok(None),
+        },
+        Err(error) => Err(anyhow::anyhow!(error).context("read protected Iroh client identity")),
+    }
+}
+
 pub(crate) fn resolve_stored_from_dir(account: &str, dir: &std::path::Path) -> Option<String> {
     if secrets_dir_path().is_ok_and(|managed_dir| managed_dir.as_path() == dir) {
         let path = resolve_token_path_in(dir, account).ok()?;
