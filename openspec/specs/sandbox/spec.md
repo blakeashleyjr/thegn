@@ -2954,6 +2954,9 @@ The bridge SHALL reject invalid VM names before reading or changing bridge
 state. A failed provider resolve SHALL invalidate an older cached endpoint and
 back off subsequent control reads for the negative-cache TTL; a later successful
 provider resolve SHALL take precedence over an older in-flight failure.
+The bridge SHALL refuse a provider or cached endpoint whose address is not an
+IP address or DNS name, or whose ssh user is not a plain login name, before it
+reaches the ssh/mosh argv or the endpoint cache.
 
 #### Scenario: Opening a machine0 worktree attaches a shell on the VM
 
@@ -2975,6 +2978,10 @@ provider resolve SHALL take precedence over an older in-flight failure.
 - **WHEN** a provider lookup fails after an earlier endpoint was cached
 - **THEN** the endpoint is retired and control reads report the backoff; a newer
   successful lookup remains cached if an older lookup later fails
+- **WHEN** the provider (or the endpoint cache) returns an ssh user or address
+  that is not plain login-name or host text, such as `-oProxyCommand=…`
+- **THEN** the bridge refuses it without echoing it, never caches it, and never
+  passes it to ssh or mosh
 
 ### Requirement: machine0 interactive panes default to mosh with ssh fallback
 
