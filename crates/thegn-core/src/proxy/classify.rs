@@ -29,17 +29,65 @@ pub enum FailKind {
 /// OpenAI-compatible gateways) is taken as the message itself, so its text
 /// still reaches the availability keyword match.
 pub fn error_body_message(body: &[u8]) -> Option<String> {
-    let v: serde_json::Value = serde_json::from_slice(body).ok()?;
-    let err = v.get("error")?;
-    if err.is_null() {
-        return None;
-    }
+    error_member(body).map(|err| error_message(&err))
+}
+
+/// The non-null top-level `error` member of a JSON object body, if any.
+///
+/// Only that one member is materialized: every other member is skipped by the
+/// parser without being built into a `serde_json::Value`, so classifying a
+/// large served completion does not allocate a DOM of the whole body.
+fn error_member(body: &[u8]) -> Option<serde_json::Value> {
+    serde_json::from_slice::<ErrorProbe>(body)
+        .ok()?
+        .0
+        .filter(|err| !err.is_null())
+}
+
+/// Lowercased, trimmed keyword-matching text for an `error` member: a bare
+/// string is the message itself; an object joins `message`, `code`, `type`.
+fn error_message(err: &serde_json::Value) -> String {
     if let Some(message) = err.as_str() {
-        return Some(message.trim().to_lowercase());
+        return message.trim().to_lowercase();
     }
     let field = |k: &str| err.get(k).and_then(|x| x.as_str()).unwrap_or("");
     let joined = format!("{} {} {}", field("message"), field("code"), field("type"));
-    Some(joined.trim().to_lowercase())
+    joined.trim().to_lowercase()
+}
+
+/// Deserializes a JSON object, keeping only its last top-level `error` member.
+/// Non-object JSON fails to deserialize, like a `Value` lookup finding nothing.
+struct ErrorProbe(Option<serde_json::Value>);
+
+impl<'de> serde::Deserialize<'de> for ErrorProbe {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ProbeVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for ProbeVisitor {
+            type Value = ErrorProbe;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<ErrorProbe, A::Error> {
+                let mut error = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    if key == "error" {
+                        error = Some(map.next_value::<serde_json::Value>()?);
+                    } else {
+                        map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(ErrorProbe(error))
+            }
+        }
+
+        deserializer.deserialize_map(ProbeVisitor)
+    }
 }
 
 /// Renders a short single-line excerpt of an upstream error body (whitespace
@@ -64,8 +112,6 @@ fn truncate_log_message(s: &str, max: usize) -> String {
 /// `classifyResponse`. Empty completions are classified [`FailKind::Soft`] by the
 /// caller (detection needs the streaming flag and lives in the I/O layer).
 pub fn classify_response(status_code: u16, body: &[u8]) -> (FailKind, String) {
-    let msg = error_body_message(body);
-
     match status_code {
         429 => return (FailKind::Exhausted, "HTTP 429 (rate limit)".into()),
         402 => return (FailKind::Exhausted, "HTTP 402 (payment)".into()),
@@ -73,7 +119,9 @@ pub fn classify_response(status_code: u16, body: &[u8]) -> (FailKind, String) {
         _ => {}
     }
 
-    if let Some(m) = &msg {
+    // Parse the body once; only its `error` member is materialized.
+    if let Some(err) = error_member(body) {
+        let m = &error_message(&err);
         const AVAILABILITY_KEYWORDS: &[&str] = &[
             "insufficient_quota",
             "out of credits",
@@ -90,9 +138,7 @@ pub fn classify_response(status_code: u16, body: &[u8]) -> (FailKind, String) {
             "model is not supported",
             "not supported when using",
         ];
-        let bare_string_error = serde_json::from_slice::<serde_json::Value>(body)
-            .ok()
-            .is_some_and(|value| value.get("error").is_some_and(serde_json::Value::is_string));
+        let bare_string_error = err.is_string();
         let clear_bare_string_signals: &[&str] = &[
             "insufficient credit",
             "insufficient_quota",
@@ -337,6 +383,35 @@ mod tests {
         assert_eq!(r, "HTTP 302");
         let (k, _) = classify_response(304, b"");
         assert_eq!(k, FailKind::Soft);
+    }
+
+    #[test]
+    fn classification_skips_unrelated_members_without_materializing_them() {
+        // Only the `error` member is built into a `Value`; every other member
+        // is skipped. A full-DOM parse of the body hits serde_json's 128-level
+        // recursion limit on the unrelated `pad` member and loses the error,
+        // serving an exhausted lane's reply as a completion.
+        let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
+        let body = format!(r#"{{"pad":{deep},"error":{{"message":"insufficient_quota"}}}}"#);
+        assert_eq!(
+            error_body_message(body.as_bytes()).as_deref(),
+            Some("insufficient_quota")
+        );
+        assert_eq!(
+            classify_response(200, body.as_bytes()).0,
+            FailKind::Exhausted
+        );
+        // A large served completion with no error member is still served.
+        let choices = "{\"text\":\"token\"},".repeat(10_000);
+        let ok = format!(r#"{{"id":"x","choices":[{choices}{{}}],"usage":{{}}}}"#);
+        assert_eq!(classify_response(200, ok.as_bytes()).0, FailKind::Serve);
+        // Duplicate keys keep the last value, as a `Value` object does; a
+        // non-object body and a null error carry no message.
+        let dup = br#"{"error":"insufficient credits","error":null}"#;
+        assert!(error_body_message(dup).is_none());
+        assert!(error_body_message(br#"[{"error":"quota"}]"#).is_none());
+        assert!(error_body_message(br#""error""#).is_none());
+        assert_eq!(classify_response(200, br#"[1]"#).0, FailKind::Serve);
     }
 
     #[test]
