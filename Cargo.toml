@@ -212,10 +212,12 @@ windows-sys = { version = "0.101", features = [
   "Win32_System_JobObjects",
   "Win32_System_Pipes",
   "Win32_System_Diagnostics_ToolHelp",
+  "Win32_System_Diagnostics_Debug",
   "Win32_Storage_FileSystem",
   "Win32_Security_Authorization",
   "Win32_System_SystemServices",
   "Win32_System_IO",
+  "Wdk_System_Threading",
 ] }
 # --- HTTP server (daemon control plane / `thegn serve`). ---
 axum = "0.8"
