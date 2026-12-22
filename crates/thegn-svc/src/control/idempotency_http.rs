@@ -6,7 +6,7 @@
 
 use axum::{
     body::{Body, to_bytes},
-    extract::State,
+    extract::{MatchedPath, State},
     http::{HeaderName, HeaderValue, Request, StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Response},
@@ -112,7 +112,16 @@ pub(super) async fn middleware(
 ) -> Response {
     let path = request.uri().path().to_owned();
     let query = request.uri().query().unwrap_or_default().to_owned();
-    let Some(route) = super::routes::route_row_for_request(request.method().as_str(), &path) else {
+    // Axum inserts `MatchedPath` before the method router runs, so this names
+    // the template of the handler the request will reach. A path the router
+    // did not match has no template and reaches the fallback unclaimed.
+    let route = request
+        .extensions()
+        .get::<MatchedPath>()
+        .and_then(|matched| {
+            super::routes::route_row_for_template(request.method().as_str(), matched.as_str())
+        });
+    let Some(route) = route else {
         return next.run(request).await;
     };
     // Session input and anything else main's in-memory store owns is left to
