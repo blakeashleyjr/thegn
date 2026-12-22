@@ -22,9 +22,12 @@ pub const EXCERPT_CHARS: usize = 200;
 /// How much of the target an owner sees in [`describe`].
 const TARGET_CHARS: usize = 120;
 
-/// `s` with every control character and Unicode format control (bidi
-/// overrides, zero-width marks, line separators) replaced by a space, so the
-/// owner sees the text in its stored order.
+/// `s` with every terminal-sensitive character (C0/C1 controls, bidi overrides
+/// and isolates, zero-width marks, line/paragraph separators) replaced by a
+/// space. The shared predicate deliberately preserves joiners and ordinary RTL
+/// letters, so this neutralizes the selected terminal-sensitive characters but
+/// does not replace every Unicode format character or guarantee that all
+/// Unicode text displays in stored order.
 fn printable(s: &str) -> String {
     s.chars()
         .map(|c| {
@@ -81,7 +84,7 @@ pub fn allowed_without_approval(cap: &str, outward_allow: &[String]) -> bool {
 
 /// The trusted description shown to the owner for an outward call:
 /// `<cap> on <target>: <first 200 characters of the comment or update>`,
-/// control characters and Unicode format controls replaced. Built by the
+/// terminal-sensitive characters replaced as in `printable`. Built by the
 /// daemon from the call itself, never from a caller-supplied reason.
 pub fn describe(cap: &str, target: &str, body: &serde_json::Value) -> String {
     let text = match (body.get("body"), body.get("patch")) {
