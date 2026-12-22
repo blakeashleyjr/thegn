@@ -201,11 +201,10 @@ pub fn default_pipeline_workflow() -> Workflow {
         .map(|(index, (name, kind))| Step {
             name: (*name).to_string(),
             kind,
-            tasks: if kind == WorkflowStepKind::Gate {
-                vec!["nextest".to_string()]
-            } else {
-                Vec::new()
-            },
+            // The shipped gate is task-free by default; repositories can add
+            // configured task names without making the global default depend
+            // on a repository-specific task registry.
+            tasks: Vec::new(),
             next: names
                 .get(index + 1)
                 .map(|next| Next::Step((*next).to_string())),
@@ -287,7 +286,7 @@ pub(crate) fn install_pipeline_workflow(config: &mut crate::config::Config) {
     }
 }
 
-/// Restore the synthesized chart after config-key overrides round-trip through
+/// Rebuild the synthesized chart after config-key overrides round-trip through
 /// JSON, unless the override explicitly targets the reserved name.
 pub(crate) fn preserve_internal_pipeline(
     current: &crate::config::Config,
@@ -300,11 +299,15 @@ pub(crate) fn preserve_internal_pipeline(
         overridden_key == "workflows" && next.workflows.contains_key("pipeline");
     if !overrides_reserved_chart
         && !whole_map_contains_reserved
-        && let Some(workflow) = current.workflows.get("pipeline")
-        && workflow.reserved
+        && current
+            .workflows
+            .get("pipeline")
+            .is_some_and(|workflow| workflow.reserved)
     {
-        next.workflows
-            .insert("pipeline".to_string(), workflow.clone());
+        next.workflows.insert(
+            "pipeline".to_string(),
+            desugar_legacy_pipeline(next),
+        );
     }
 }
 
@@ -574,7 +577,15 @@ fn validate_condition(condition: &Condition, depth: usize, label: &str, errors: 
         ));
     }
     if let Some(tests) = condition.tests.as_deref()
-        && !crate::pipeline_validate::VALIDATION_CLASS_TOKENS.contains(&tests)
+        && !matches!(
+            tests,
+            "green"
+                | "compile-error"
+                | "test-failure"
+                | "lint-finding"
+                | "inconclusive"
+                | "environment-error"
+        )
     {
         errors.push(format!("{label}.tests: unknown test class {tests:?}"));
     }
@@ -814,6 +825,9 @@ mod tests {
                 };
                 let is_config = in_multiline
                     || is_header
+                    || candidate.starts_with('[')
+                    // Inline-table rows carry `=`; prose such as
+                    // `{issue_number} {branch}` placeholders does not.
                     || (candidate.starts_with('{') && candidate.contains('='))
                     || candidate.starts_with('}')
                     || candidate.starts_with(']')
@@ -1430,6 +1444,37 @@ goto = "review"
     }
 
     #[test]
+    fn validation_condition_accepts_inconclusive_but_rejects_unknown_test_class() {
+        let accepted: crate::config::Config = toml::from_str(
+            r#"
+                [workflows.example]
+                [[workflows.example.steps]]
+                name = "finish"
+                kind = "land"
+                when = { tests = "inconclusive" }
+            "#,
+        )
+        .unwrap();
+        assert!(validate_workflows(&accepted).is_empty());
+
+        let rejected: crate::config::Config = toml::from_str(
+            r#"
+                [workflows.example]
+                [[workflows.example.steps]]
+                name = "finish"
+                kind = "land"
+                when = { tests = "future-class" }
+            "#,
+        )
+        .unwrap();
+        assert!(
+            validate_workflows(&rejected)
+                .iter()
+                .any(|error| error.contains("unknown test class \"future-class\""))
+        );
+    }
+
+    #[test]
     fn legacy_pipeline_chart_desugars_every_example_stage() {
         let pipeline_chart = example_section("Agent pipeline", "Declarative workflows");
         let mut config: crate::config::Config = toml::from_str(&pipeline_chart).unwrap();
@@ -1479,6 +1524,72 @@ goto = "review"
         );
         assert_eq!(workflow.start.as_deref(), Some("architect"));
         assert!(workflow.reserved);
+    }
+
+    #[test]
+    fn shipped_help_legacy_charts_desugar() {
+        let fixtures = [
+            ("../../docs/help/workflows-engine.md", vec![vec!["implement", "review"]]),
+            ("../../docs/help/configuration.md", vec![vec!["code", "review"]]),
+            (
+                "../../extensions/skills/pipeline/SKILL.md",
+                vec![vec!["architect", "code", "review"]],
+            ),
+        ];
+        for (relative_path, expected_charts) in fixtures {
+            let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(relative_path);
+            let markdown = std::fs::read_to_string(&path)
+                .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
+            let mut in_toml = false;
+            let mut block = String::new();
+            let mut charts = Vec::new();
+            for line in markdown.lines() {
+                if !in_toml && line.trim() == "```toml" {
+                    in_toml = true;
+                    block.clear();
+                } else if in_toml && line.trim() == "```" {
+                    if block.contains("[[pipeline.stages]]") {
+                        charts.push(block.clone());
+                    }
+                    in_toml = false;
+                } else if in_toml {
+                    block.push_str(line);
+                    block.push('\n');
+                }
+            }
+            assert_eq!(charts.len(), expected_charts.len(), "{}", path.display());
+            for (chart, expected_names) in charts.iter().zip(expected_charts) {
+                let mut config: crate::config::Config =
+                    toml::from_str(chart).unwrap_or_else(|error| {
+                        panic!("invalid legacy chart in {}: {error}", path.display())
+                    });
+                let legacy_stages = config.pipeline.stages.clone();
+                install_pipeline_workflow(&mut config);
+                let workflow = &config.workflows["pipeline"];
+                assert!(workflow.reserved, "{}", path.display());
+                assert_eq!(
+                    workflow.steps.iter().map(|step| step.name.as_str()).collect::<Vec<_>>(),
+                    expected_names,
+                    "{}",
+                    path.display()
+                );
+                for (index, step) in workflow.steps.iter().enumerate() {
+                    let legacy = &legacy_stages[index];
+                    let expected_next = expected_names.get(index + 1).copied();
+                    assert_eq!(
+                        step.next,
+                        expected_next.map(|next| Next::Step(next.to_string())),
+                        "{}: {} next edge",
+                        path.display(),
+                        step.name
+                    );
+                    assert_eq!(step.agent.as_deref(), Some(legacy.agent.as_str()));
+                    assert_eq!(step.prompt.as_deref(), Some(legacy.prompt.as_str()));
+                    assert_eq!(step.requires, legacy.requires);
+                    assert_eq!(step.tasks, legacy.validate);
+                }
+            }
+        }
     }
 
     #[test]
@@ -1574,6 +1685,28 @@ goto = "review"
         assert_eq!(defaulted.timeout_secs, 3600);
         assert_eq!(defaulted.exec_env.as_deref(), Some("pipeline-env"));
         assert_eq!(defaulted.launch.as_ref().unwrap().harness, "claude");
+    }
+
+    #[test]
+    fn preserving_internal_pipeline_rebuilds_from_the_updated_config() {
+        let mut current: crate::config::Config = toml::from_str(
+            r#"
+            [[pipeline.stages]]
+            name = "code"
+            prompt = "Original prompt."
+            "#,
+        )
+        .unwrap();
+        install_pipeline_workflow(&mut current);
+
+        let mut next = current.clone();
+        next.pipeline.stages[0].prompt = "Updated prompt.".to_string();
+        preserve_internal_pipeline(&current, &mut next, "pipeline.stages.0.prompt");
+
+        assert_eq!(
+            next.workflows["pipeline"].steps[0].prompt.as_deref(),
+            Some("Updated prompt.")
+        );
     }
 
     #[test]
@@ -1700,48 +1833,6 @@ goto = "review"
     }
 
     #[test]
-    fn shipped_help_legacy_charts_desugar() {
-        for relative_path in [
-            "../../docs/help/workflows-engine.md",
-            "../../docs/help/configuration.md",
-        ] {
-            let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(relative_path);
-            let markdown = std::fs::read_to_string(&path)
-                .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
-            let mut in_toml = false;
-            let mut block = String::new();
-            let mut chart = None;
-            for line in markdown.lines() {
-                if !in_toml && line.trim() == "```toml" {
-                    in_toml = true;
-                    block.clear();
-                } else if in_toml && line.trim() == "```" {
-                    if block.contains("[[pipeline.stages]]") {
-                        chart = Some(block.clone());
-                        break;
-                    }
-                    in_toml = false;
-                } else if in_toml {
-                    block.push_str(line);
-                    block.push('\n');
-                }
-            }
-            let chart = chart.unwrap_or_else(|| panic!("no legacy chart in {}", path.display()));
-            let mut config: crate::config::Config =
-                toml::from_str(&chart).unwrap_or_else(|error| {
-                    panic!("invalid legacy chart in {}: {error}", path.display())
-                });
-            install_pipeline_workflow(&mut config);
-            assert!(config.workflows["pipeline"].reserved, "{}", path.display());
-            assert!(
-                !config.workflows["pipeline"].steps.is_empty(),
-                "{}",
-                path.display()
-            );
-        }
-    }
-
-    #[test]
     fn shipped_pipeline_workflow_golden_has_minimal_stages_and_edges() {
         let workflow = default_pipeline_workflow();
         assert_eq!(
@@ -1759,6 +1850,18 @@ goto = "review"
         assert_eq!(workflow.steps[1].next, Some(Next::Step("gate".to_string())));
         assert_eq!(workflow.steps[2].next, Some(Next::Step("land".to_string())));
         assert_eq!(workflow.steps[3].next, None);
-        assert_eq!(workflow.steps[2].tasks, vec!["nextest"]);
+        assert!(workflow.steps[2].tasks.is_empty());
+    }
+
+    #[test]
+    fn default_config_pipeline_gate_does_not_require_a_repository_task_name() {
+        let config = crate::config::Config::default();
+        let gate = config.workflows["pipeline"]
+            .steps
+            .iter()
+            .find(|step| step.kind == WorkflowStepKind::Gate)
+            .expect("default pipeline has its gate step");
+        assert!(gate.tasks.is_empty());
+        assert!(validate_workflows(&config).is_empty());
     }
 }

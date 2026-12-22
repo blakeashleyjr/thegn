@@ -166,18 +166,36 @@ pub fn expand_tilde(p: &str) -> String {
 /// Pure form of [`expand_tilde`]: expand a leading `~` / `~/` against `home`.
 /// `~user/x` and absolute paths are returned unchanged.
 pub fn expand_tilde_in(p: &str, home: &Path) -> String {
+    expand_tilde_path_in(p, home).to_string_lossy().into_owned()
+}
+
+/// Path form of [`expand_tilde`], for callers that create the directory: the
+/// home prefix is kept as raw OS bytes (a non-UTF-8 `$HOME` stays exact) and
+/// never handed a value that `Path::join` would read as an absolute path.
+pub fn expand_tilde_path(p: &str) -> PathBuf {
+    expand_tilde_path_in(p, &home())
+}
+
+/// Pure form of [`expand_tilde_path`]: `~` and `~/` resolve beneath `home`,
+/// so `~//x` is `$HOME/x` rather than the absolute `/x` that
+/// `home.join("/x")` would select. Separators after the `~/` are collapsed.
+/// `~user/x` and absolute paths are returned unchanged.
+pub fn expand_tilde_path_in(p: &str, home: &Path) -> PathBuf {
     if p == "~" {
-        home.to_string_lossy().into_owned()
+        home.to_path_buf()
     } else if let Some(rest) = p.strip_prefix("~/") {
-        home.join(rest).to_string_lossy().into_owned()
+        match rest.trim_start_matches(std::path::is_separator) {
+            "" => home.to_path_buf(),
+            rest => home.join(rest),
+        }
     } else {
-        p.to_string()
+        PathBuf::from(p)
     }
 }
 
 #[cfg(test)]
 mod expand_tilde_in_tests {
-    use super::expand_tilde_in;
+    use super::{expand_tilde_in, expand_tilde_path_in};
     use std::path::Path;
 
     #[test]
@@ -187,6 +205,29 @@ mod expand_tilde_in_tests {
         assert_eq!(expand_tilde_in("~/x/y", h), "/acct/x/y");
         assert_eq!(expand_tilde_in("~user/x", h), "~user/x");
         assert_eq!(expand_tilde_in("/abs/~/x", h), "/abs/~/x");
+    }
+
+    #[test]
+    fn repeated_separators_stay_beneath_home() {
+        // `home.join(rest)` with rest = "/casts" replaces the home prefix on
+        // Unix, escaping to the filesystem root instead of `$HOME/casts`.
+        let h = Path::new("/acct");
+        assert_eq!(expand_tilde_path_in("~//casts", h), Path::new("/acct/casts"));
+        assert_eq!(expand_tilde_path_in("~///x/y", h), Path::new("/acct/x/y"));
+        assert_eq!(expand_tilde_path_in("~/x/y", h), Path::new("/acct/x/y"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn keeps_a_non_utf8_home_exact() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        // `to_string_lossy` would fold 0xff to U+FFFD, naming a different
+        // directory than the one the caller meant to record into.
+        let home = Path::new(OsStr::from_bytes(b"/acct/\xff"));
+        assert!(home.to_str().is_none(), "precondition: home is not UTF-8");
+        assert_eq!(expand_tilde_path_in("~/casts", home), home.join("casts"));
     }
 }
 
@@ -250,10 +291,7 @@ pub fn file_identity(path: &std::path::Path) -> Option<String> {
 #[cfg(windows)]
 fn windows_file_identity(path: &std::path::Path) -> Option<String> {
     use std::os::windows::fs::OpenOptionsExt;
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx,
-    };
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
     // Metadata-only access (no read/write rights) with backup semantics so
     // directories open too; std's default share mode never blocks others.
     let file = std::fs::OpenOptions::new()
@@ -261,6 +299,16 @@ fn windows_file_identity(path: &std::path::Path) -> Option<String> {
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
         .open(path)
         .ok()?;
+    windows_handle_file_identity(&file).ok()
+}
+
+/// Volume serial number plus full file ID from a live Windows handle.
+#[cfg(windows)]
+fn windows_handle_file_identity(file: &std::fs::File) -> std::io::Result<String> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx,
+    };
     let mut info = std::mem::MaybeUninit::<FILE_ID_INFO>::uninit();
     // SAFETY: `file` owns a live kernel handle and `info` is valid output
     // storage for the fixed-size Win32 structure.
@@ -273,11 +321,11 @@ fn windows_file_identity(path: &std::path::Path) -> Option<String> {
         )
     } == 0
     {
-        return None;
+        return Err(std::io::Error::last_os_error());
     }
     // SAFETY: the call above initialized all fields on success.
     let info = unsafe { info.assume_init() };
-    Some(format!(
+    Ok(format!(
         "{:x}:{:02x?}",
         info.VolumeSerialNumber, info.FileId.Identifier
     ))
@@ -762,10 +810,10 @@ impl std::hash::Hasher for IdentityStampHasher {
     }
 }
 
-/// Convert Git's bounded path output to a native path without using lossy
-/// UTF-8 conversion. Git emits UTF-8 on Windows; the native representation is
-/// captured by [`native_path_bytes_bounded`] after that conversion.
-pub(crate) fn path_from_git_bytes(bytes: &[u8]) -> Option<PathBuf> {
+/// Convert raw native path bytes to a native path without using lossy UTF-8
+/// conversion. On Unix the bytes are the filesystem's own path bytes; on
+/// non-Unix targets they must be UTF-8 (Git and SQLite both emit UTF-8 there).
+pub(crate) fn path_from_native_bytes(bytes: &[u8]) -> Option<PathBuf> {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStringExt;
@@ -775,6 +823,13 @@ pub(crate) fn path_from_git_bytes(bytes: &[u8]) -> Option<PathBuf> {
     {
         String::from_utf8(bytes.to_vec()).ok().map(PathBuf::from)
     }
+}
+
+/// Convert Git's bounded path output to a native path without using lossy
+/// UTF-8 conversion. Git emits UTF-8 on Windows; the native representation is
+/// captured by [`native_path_bytes_bounded`] after that conversion.
+pub(crate) fn path_from_git_bytes(bytes: &[u8]) -> Option<PathBuf> {
+    path_from_native_bytes(bytes)
 }
 
 /// A short, STABLE alphanumeric digest of a string — deterministic across runs,
@@ -2012,6 +2067,10 @@ fn git_lock_key(worktree: &Path) -> std::io::Result<PathBuf> {
     std::fs::canonicalize(git_common_dir(worktree))
 }
 
+fn git_lock_key_from_common_dir(common_dir: &Path) -> std::io::Result<PathBuf> {
+    std::fs::canonicalize(common_dir)
+}
+
 static GIT_WRITE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// A process-wide counter that advances every time thegn finishes a git
@@ -2059,6 +2118,125 @@ pub struct GitLock {
     // Retains the local FIFO position until the OS lock has been released.
     #[allow(dead_code)]
     queue: Option<GitLockQueueTicket>,
+    // The acquired lock path and the identity captured from its held handle.
+    held_file: Option<GitLockFile>,
+}
+
+struct GitLockFile {
+    path: PathBuf,
+    identity: String,
+}
+
+impl GitLock {
+    fn reentrant() -> Self {
+        Self {
+            file: None,
+            queue: None,
+            held_file: None,
+        }
+    }
+
+    fn acquired(
+        file: std::fs::File,
+        queue: Option<GitLockQueueTicket>,
+        path: PathBuf,
+    ) -> std::io::Result<Self> {
+        let identity = lock_file_identity_from_handle(&file)?;
+        Ok(Self {
+            file: Some(file),
+            queue,
+            held_file: Some(GitLockFile { path, identity }),
+        })
+    }
+
+    /// Verify the lock path still names the regular file held by this guard,
+    /// without following symlinks. Fails if the path is missing, replaced,
+    /// substituted with a symlink, or its identity cannot be established.
+    pub fn verify_current(&self) -> std::io::Result<()> {
+        let held = self.held_file.as_ref().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "git-mutation lock does not retain a lock file",
+            )
+        })?;
+        let current = current_lock_file_identity(&held.path)?;
+        if current != held.identity {
+            return Err(std::io::Error::other(format!(
+                "git-mutation lock {} was replaced",
+                held.path.display()
+            )));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn lock_file_identity_from_handle(file: &std::fs::File) -> std::io::Result<String> {
+    use std::os::unix::fs::MetadataExt as _;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "git-mutation lock is not a regular file",
+        ));
+    }
+    Ok(format!("{:x}:{:x}", metadata.dev(), metadata.ino()))
+}
+
+#[cfg(unix)]
+fn current_lock_file_identity(path: &Path) -> std::io::Result<String> {
+    use std::os::unix::fs::MetadataExt as _;
+    let metadata = std::fs::symlink_metadata(path)?;
+    if !metadata.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
+    Ok(format!("{:x}:{:x}", metadata.dev(), metadata.ino()))
+}
+
+#[cfg(windows)]
+fn lock_file_identity_from_handle(file: &std::fs::File) -> std::io::Result<String> {
+    windows_handle_file_identity(file)
+}
+
+#[cfg(windows)]
+fn current_lock_file_identity(path: &Path) -> std::io::Result<String> {
+    use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    let file = std::fs::OpenOptions::new()
+        .access_mode(0)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
+    windows_handle_file_identity(&file)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn lock_file_identity_from_handle(_file: &std::fs::File) -> std::io::Result<String> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "git-mutation lock identity is unavailable on this platform",
+    ))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn current_lock_file_identity(_path: &Path) -> std::io::Result<String> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "git-mutation lock identity is unavailable on this platform",
+    ))
 }
 
 struct GitLockQueue {
@@ -2199,17 +2377,11 @@ fn mutation_txn_is_active(key: &Path) -> bool {
 pub fn try_lock_git_mutations(worktree: &Path) -> std::io::Result<GitLock> {
     let key = git_lock_key(worktree)?;
     if mutation_txn_is_active(&key) {
-        return Ok(GitLock {
-            file: None,
-            queue: None,
-        });
+        return Ok(GitLock::reentrant());
     }
-    let (_, file) = open_git_mutation_lock_file(&key)?;
+    let (path, file) = open_git_mutation_lock_file(&key)?;
     file.lock()?;
-    Ok(GitLock {
-        file: Some(file),
-        queue: None,
-    })
+    GitLock::acquired(file, None, path)
 }
 
 #[cfg(not(windows))]
@@ -2237,10 +2409,7 @@ fn open_git_mutation_lock_file(key: &Path) -> std::io::Result<(PathBuf, std::fs:
 pub fn try_lock_git_mutations(worktree: &Path) -> std::io::Result<GitLock> {
     let key = git_lock_key(worktree)?;
     if mutation_txn_is_active(&key) {
-        return Ok(GitLock {
-            file: None,
-            queue: None,
-        });
+        return Ok(GitLock::reentrant());
     }
     let path = key.join("thegn-git.lock");
     // On Windows, opening a file with `share_read=false` and `share_write=false`
@@ -2257,10 +2426,7 @@ pub fn try_lock_git_mutations(worktree: &Path) -> std::io::Result<GitLock> {
         .truncate(false)
         .share_mode(0) // 0 = exclusive lock
         .open(&path)?;
-    Ok(GitLock {
-        file: Some(file),
-        queue: None,
-    })
+    GitLock::acquired(file, None, path)
 }
 
 /// Acquire the git-mutation lock, waiting at most `wait` for another thegn
@@ -2289,12 +2455,38 @@ fn lock_git_mutations_within(
     wait: Duration,
     cancel: Option<&AtomicBool>,
 ) -> std::io::Result<GitLock> {
-    let key = git_lock_key(worktree)?;
+    lock_git_mutations_key_within(git_lock_key(worktree)?, wait, cancel)
+}
+
+/// Acquire the bounded git-mutation lock using a previously captured Git
+/// common directory. The path is canonicalized so it selects the same queue
+/// and lock file as callers that resolve the common directory from a worktree.
+#[allow(deprecated)]
+pub fn try_lock_git_mutations_in_common_dir_within(
+    common_dir: &Path,
+    wait: Duration,
+) -> std::io::Result<GitLock> {
+    lock_git_mutations_key_within(git_lock_key_from_common_dir(common_dir)?, wait, None)
+}
+
+/// Cancellable form of [`try_lock_git_mutations_in_common_dir_within`].
+pub fn try_lock_git_mutations_in_common_dir_within_cancellable(
+    common_dir: &Path,
+    wait: Duration,
+    cancel: &AtomicBool,
+) -> std::io::Result<GitLock> {
+    lock_git_mutations_key_within(git_lock_key_from_common_dir(common_dir)?, wait, Some(cancel))
+}
+
+#[allow(deprecated)]
+#[cfg(not(windows))]
+fn lock_git_mutations_key_within(
+    key: PathBuf,
+    wait: Duration,
+    cancel: Option<&AtomicBool>,
+) -> std::io::Result<GitLock> {
     if mutation_txn_is_active(&key) {
-        return Ok(GitLock {
-            file: None,
-            queue: None,
-        });
+        return Ok(GitLock::reentrant());
     }
     let (queue, budget) = GitLockQueueTicket::acquire(&key, wait, cancel)?;
     let (path, file) = open_git_mutation_lock_file(&key)?;
@@ -2311,10 +2503,7 @@ fn lock_git_mutations_within(
         }
         match file.try_lock() {
             Ok(()) => {
-                return Ok(GitLock {
-                    file: Some(file),
-                    queue: Some(queue),
-                });
+                return GitLock::acquired(file, Some(queue), path);
             }
             Err(std::fs::TryLockError::Error(error)) => return Err(error),
             Err(std::fs::TryLockError::WouldBlock) => {
@@ -2342,14 +2531,19 @@ fn lock_git_mutations_within(
     wait: Duration,
     cancel: Option<&AtomicBool>,
 ) -> std::io::Result<GitLock> {
+    lock_git_mutations_key_within(git_lock_key(worktree)?, wait, cancel)
+}
+
+#[cfg(windows)]
+fn lock_git_mutations_key_within(
+    key: PathBuf,
+    wait: Duration,
+    cancel: Option<&AtomicBool>,
+) -> std::io::Result<GitLock> {
     use std::os::windows::fs::OpenOptionsExt;
 
-    let key = git_lock_key(worktree)?;
     if mutation_txn_is_active(&key) {
-        return Ok(GitLock {
-            file: None,
-            queue: None,
-        });
+        return Ok(GitLock::reentrant());
     }
     let (queue, budget) = GitLockQueueTicket::acquire(&key, wait, cancel)?;
     let path = key.join("thegn-git.lock");
@@ -2373,10 +2567,7 @@ fn lock_git_mutations_within(
             .open(&path);
         match result {
             Ok(file) => {
-                return Ok(GitLock {
-                    file: Some(file),
-                    queue: Some(queue),
-                });
+                return GitLock::acquired(file, Some(queue), path);
             }
             Err(error) if error.raw_os_error() == Some(32) => {
                 let now = Instant::now();
