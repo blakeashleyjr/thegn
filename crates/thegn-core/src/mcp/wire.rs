@@ -273,12 +273,17 @@ pub fn apply_toml(
                  (no `{TOML_MARKER_TAG}` comment) — refusing to remove it"
             ));
         }
-        return if existing_is_ours {
-            servers.remove(key);
-            Ok(WireOutcome::Removed)
-        } else {
-            Ok(WireOutcome::NothingToRemove)
-        };
+        if !existing_is_ours {
+            return Ok(WireOutcome::NothingToRemove);
+        }
+        let removed = existing.and_then(toml_edit::Item::as_table);
+        let user = removed.map(toml_user_prefix).unwrap_or_default();
+        let position = removed.and_then(toml_edit::Table::position);
+        servers.remove(key);
+        if !user.trim().is_empty() {
+            toml_keep_comment(doc, position, &user);
+        }
+        return Ok(WireOutcome::Removed);
     }
 
     if existing_is_foreign {
@@ -287,6 +292,10 @@ pub fn apply_toml(
              (no `{TOML_MARKER_TAG}` comment) — refusing to overwrite it"
         ));
     }
+    let user = existing
+        .and_then(toml_edit::Item::as_table)
+        .map(toml_user_prefix)
+        .unwrap_or_default();
     if let Some(table) = existing.and_then(|item| item.as_table())
         && toml_entry_matches(table, command, args)
     {
@@ -297,8 +306,98 @@ pub fn apply_toml(
     } else {
         WireOutcome::Added
     };
-    servers.insert(key, toml_edit::Item::Table(toml_entry(command, args)));
+    let mut table = toml_entry(command, args);
+    if !user.trim().is_empty() {
+        table
+            .decor_mut()
+            .set_prefix(format!("{user}{TOML_MARKER}\n"));
+    }
+    servers.insert(key, toml_edit::Item::Table(table));
     Ok(outcome)
+}
+
+/// The user's text in a marked table's prefix: `toml_edit` attaches every
+/// comment between the previous table's last key and this header to this
+/// table, so a comment the user wrote about the table above lives here too.
+fn toml_user_prefix(table: &toml_edit::Table) -> String {
+    table
+        .decor()
+        .prefix()
+        .and_then(|p| p.as_str())
+        .unwrap_or("")
+        .split_inclusive('\n')
+        .filter(|line| !line.contains(TOML_MARKER_TAG))
+        .collect()
+}
+
+/// Keep `text` (user comments from a removed table's prefix) where it was:
+/// above the table that renders next after document position `after`, or at
+/// the end of the document when none does.
+fn toml_keep_comment(doc: &mut toml_edit::DocumentMut, after: Option<isize>, text: &str) {
+    let text = format!("{}\n", text.trim_end_matches('\n'));
+    if let Some(after) = after
+        && let Some(next) = toml_next_position(doc.as_table(), after)
+        && let Some(table) = toml_table_at(doc.as_table_mut(), next)
+    {
+        let prefix = table
+            .decor()
+            .prefix()
+            .and_then(|p| p.as_str())
+            .unwrap_or("")
+            .to_string();
+        table.decor_mut().set_prefix(format!("{text}{prefix}"));
+        return;
+    }
+    let trailing = doc.trailing().as_str().unwrap_or("").to_string();
+    doc.set_trailing(format!("{text}{trailing}"));
+}
+
+/// Every table below `table` that renders its own header, nested included.
+fn toml_header_tables(table: &toml_edit::Table) -> Vec<&toml_edit::Table> {
+    let mut out = Vec::new();
+    for (_, item) in table.iter() {
+        let children: Vec<&toml_edit::Table> = match item {
+            toml_edit::Item::Table(child) => vec![child],
+            toml_edit::Item::ArrayOfTables(array) => array.iter().collect(),
+            _ => continue,
+        };
+        for child in children {
+            if !child.is_implicit() && !child.is_dotted() {
+                out.push(child);
+            }
+            out.extend(toml_header_tables(child));
+        }
+    }
+    out
+}
+
+/// The smallest document position of a header table after `after`.
+fn toml_next_position(root: &toml_edit::Table, after: isize) -> Option<isize> {
+    toml_header_tables(root)
+        .into_iter()
+        .filter_map(toml_edit::Table::position)
+        .filter(|position| *position > after)
+        .min()
+}
+
+/// The header table at document position `position`.
+fn toml_table_at(table: &mut toml_edit::Table, position: isize) -> Option<&mut toml_edit::Table> {
+    for (_, item) in table.iter_mut() {
+        let children: Vec<&mut toml_edit::Table> = match item {
+            toml_edit::Item::Table(child) => vec![child],
+            toml_edit::Item::ArrayOfTables(array) => array.iter_mut().collect(),
+            _ => continue,
+        };
+        for child in children {
+            if child.position() == Some(position) && !child.is_implicit() && !child.is_dotted() {
+                return Some(child);
+            }
+            if let Some(found) = toml_table_at(child, position) {
+                return Some(found);
+            }
+        }
+    }
+    None
 }
 
 /// Navigate to (creating as needed) the object at `path`, returning a mutable
@@ -1445,6 +1544,50 @@ mod tests {
             "{wired}"
         );
         assert_eq!(parsed["model"].as_str(), Some("gpt-5"));
+    }
+
+    #[test]
+    fn toml_update_and_remove_keep_a_user_comment_above_the_marked_table() {
+        // Regression: `toml_edit` files the comment that ends the table above
+        // under thegn's table, so replacing or removing thegn's table deleted
+        // the user's comment along with it.
+        let wired = format!(
+            "[mcp_servers.git]\ncommand = \"git\"\n# keep git pinned\n\n{TOML_MARKER}\n\
+             [mcp_servers.thegn]\ncommand = \"t\"\nargs = [\"mcp\", \"proxy\"]\n\n[other]\nk = 1\n"
+        );
+
+        let mut doc = toml_doc(&wired);
+        let out = apply_toml(
+            &mut doc,
+            "mcp_servers",
+            ENTRY_KEY,
+            "t2",
+            &["mcp", "proxy"],
+            false,
+        )
+        .unwrap();
+        assert_eq!(out, WireOutcome::Updated);
+        assert_eq!(doc.to_string(), wired.replace("\"t\"", "\"t2\""));
+
+        let mut doc = toml_doc(&wired);
+        let out = apply_toml(&mut doc, "mcp_servers", ENTRY_KEY, "", &[], true).unwrap();
+        assert_eq!(out, WireOutcome::Removed);
+        assert_eq!(
+            doc.to_string(),
+            "[mcp_servers.git]\ncommand = \"git\"\n# keep git pinned\n\n[other]\nk = 1\n"
+        );
+
+        // With no table after it, the comment stays at the end of the file.
+        let last = format!(
+            "[mcp_servers.git]\ncommand = \"git\"\n# keep git pinned\n\n{TOML_MARKER}\n\
+             [mcp_servers.thegn]\ncommand = \"t\"\nargs = []\n"
+        );
+        let mut doc = toml_doc(&last);
+        apply_toml(&mut doc, "mcp_servers", ENTRY_KEY, "", &[], true).unwrap();
+        assert_eq!(
+            doc.to_string(),
+            "[mcp_servers.git]\ncommand = \"git\"\n# keep git pinned\n"
+        );
     }
 
     #[test]
