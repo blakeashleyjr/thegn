@@ -971,18 +971,22 @@ fn wait_leader(child: &mut Child) -> Leader {
 /// Whether the run's own process group still has a live member.
 ///
 /// - Leader alive: the group is live; no `/proc` read.
-/// - Linux leader exited: reap it now (its status is kept in `guard.reaped` and
-///   returned by `reap_after` unchanged), then probe at once with
-///   `killpg(pgid, 0)`: `ESRCH` proves the group empty, success means members
-///   remain. An unreaped zombie leader would keep that probe succeeding,
-///   which is what forced the old global `/proc` walk.
+/// - Linux leader exited: reap it now (its status, or a reap error, is kept in
+///   `guard.reaped` and returned by `reap_after` unchanged), then probe at once
+///   with `killpg(pgid, 0)`: `ESRCH` proves the group empty and skips the
+///   `/proc` walk. Success proves nothing, because zombie-only members (and a
+///   leader whose reap failed, which stays pinned as a zombie) keep the probe
+///   succeeding, so it falls through to the cached global `/proc` scan, which
+///   ignores zombies. Even after a failed reap this path deliberately skips a
+///   separate leader-stat check, since the leader has already exited.
 /// - Accepted risk: once the group drains, its pgid could in principle be
 ///   recycled before the next probe. A post-reap probe therefore only answers
 ///   "keep waiting?"; destructive signals go through `signal_group`, which
 ///   re-confirms the group first.
-/// - Reaping impossible (`waitid`/`waitpid` fails, i.e. the leader is not our
-///   waitable child): the cached global `/proc` scan answers instead, as it
-///   does for `group_has_live_members`.
+/// - Exit probe impossible (`waitid` fails, i.e. the leader is not our waitable
+///   child): the same `ESRCH`-then-cached-scan answer applies, with a leader
+///   `/proc/<pid>/stat` check first since the leader may still be alive, as for
+///   `group_has_live_members`.
 ///
 /// macOS keeps the leader pinned and uses libproc to ignore zombie-only
 /// membership; other non-Linux Unix targets keep the leader pinned and use
