@@ -56,7 +56,7 @@ pub enum Action {
     /// gesture. A merged worktree you have gone back to and edited is never
     /// swept, with or without `--force`.
     Sweep {
-        /// Collect every merged worktree now, ignoring the remaining grace period.
+        /// Collect merged worktrees with a positive grace period, ignoring the remaining time.
         #[arg(long)]
         force: bool,
         /// Emit a JSON report instead of the human log.

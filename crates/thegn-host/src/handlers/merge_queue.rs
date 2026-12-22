@@ -1207,27 +1207,7 @@ pub(crate) fn section_key(key: char, cursor: usize, ctx: MqKeyCtx) -> bool {
                     note.send("Merge queue: nothing landed to clear in this project".into());
                     return;
                 }
-                // `merged_ttl_secs = 0` keeps worktrees like `move`: there is
-                // no clock to strand, so clear the rows alone.
-                let repo_mq = sweep_cfg.repo_merge_queue(&root);
-                let expire = repo_mq.on_landed == thegn_core::config::OnLanded::Expire
-                    && repo_mq.merged_ttl_secs != 0;
-                let swept = if expire {
-                    crate::merge_sweep::sweep(&sweep_cfg, &root, true)
-                } else {
-                    crate::merge_sweep::SweepReport::default()
-                };
-                let ok = if expire {
-                    // Only successful collector writes are ours to report;
-                    // a concurrently revoked/missing row is not a deletion.
-                    Ok(swept
-                        .cleared_rows
-                        .iter()
-                        .filter(|path| repo_landed.iter().any(|row| &row.worktree == *path))
-                        .count())
-                } else {
-                    clear_landed_in_repo(&db, &root, &repo_landed)
-                };
+                let (ok, swept) = clear_landed_by_repo_policy(&sweep_cfg, &db, &root, &repo_landed);
                 let removed = swept.collected.len() + swept.collected_partial.len();
                 let tail = if removed == 0 {
                     String::new()
@@ -1904,10 +1884,75 @@ fn clear_landed_in_repo(
     crate::merge_sweep::clear_selected_landed(db, &scoped)
 }
 
+fn clear_landed_by_repo_policy(
+    cfg: &Config,
+    db: &Db,
+    repo_root: &Path,
+    selected: &[MergeQueueRow],
+) -> (anyhow::Result<usize>, crate::merge_sweep::SweepReport) {
+    let repo_mq = cfg.repo_merge_queue(repo_root);
+    let expire = repo_mq.on_landed == thegn_core::config::OnLanded::Expire
+        && repo_mq.merged_ttl_secs != 0;
+    if expire {
+        let swept = crate::merge_sweep::sweep(cfg, repo_root, true);
+        // Only successful collector writes are ours to report; a concurrently
+        // revoked or missing row is not a deletion.
+        let cleared = swept
+            .cleared_rows
+            .iter()
+            .filter(|path| selected.iter().any(|row| &row.worktree == *path))
+            .count();
+        (Ok(cleared), swept)
+    } else {
+        (
+            clear_landed_in_repo(db, repo_root, selected),
+            crate::merge_sweep::SweepReport::default(),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use thegn_core::store::WorkspaceStore;
+    use thegn_core::store::{CacheStore, WorkspaceStore};
+
+    #[test]
+    fn clear_landed_with_zero_ttl_removes_row_and_preserves_worktree_and_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().canonicalize().unwrap();
+        let db = Db::open_memory().unwrap();
+        let root = parent.join("zero-ttl-panel-clear");
+        let worktree = root.join("feature");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&worktree).unwrap();
+        let root_path = root.to_str().unwrap();
+        let worktree_path = worktree.to_str().unwrap();
+        db.put_worktree("feature", root_path, worktree_path, "feature", None, None)
+            .unwrap();
+        db.enqueue_merge(worktree_path, "feature", "main").unwrap();
+        db.update_merge_status(worktree_path, "landed", Some("oid"), None, None)
+            .unwrap();
+        let mut cfg = Config::default();
+        cfg.merge_queue.on_landed = thegn_core::config::OnLanded::Expire;
+        cfg.merge_queue.merged_ttl_secs = 0;
+        db.put_pr_cache(worktree_path, "feature", "{\"cached\":true}")
+            .unwrap();
+        let selected = db.list_merge_queue().unwrap();
+
+        let (cleared, swept) = clear_landed_by_repo_policy(&cfg, &db, &root, &selected);
+
+        assert_eq!(cleared.unwrap(), 1);
+        assert!(swept.is_empty());
+        assert!(worktree.exists());
+        assert!(db.list_merge_queue().unwrap().is_empty());
+        assert!(db.worktree_record(worktree_path).unwrap().is_some());
+        assert_eq!(
+            db.get_pr_cache(worktree_path)
+                .unwrap()
+                .map(|(json, _)| json),
+            Some("{\"cached\":true}".into())
+        );
+    }
 
     #[test]
     fn clear_landed_in_repo_preserves_other_repositories() {

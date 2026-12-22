@@ -1082,11 +1082,9 @@ sweep_has() {
     return 1
   fi
 }
-# ttl=1, NOT 0: `merge_sweep::due` treats `merged_ttl_secs = 0` as "never sweep"
-# and returns no entries at all, so with 0 a sweep only ever selects anything
-# under --force. Any clock-only assertion would then pass or fail vacuously —
-# nothing is selected, so no message is printed. With ttl=1 a row is genuinely
-# due one second after landing, which is what `sweep_due_expired` waits for.
+# ttl=1, NOT 0: `merge_sweep::due` treats `merged_ttl_secs = 0` as indefinite
+# retention and returns no entries, even with --force. With ttl=1 a row is
+# genuinely due one second after landing, which is what `sweep_due_expired` waits for.
 sweep_fixture_due() {
   PATH="$TMP/sweep-bin" "$SZ" --set sandbox.enabled=false \
     --set sandbox.vpn.provider=none --set merge_queue.merged_ttl_secs=1 \
