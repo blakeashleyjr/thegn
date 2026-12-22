@@ -3,27 +3,33 @@
 //! mutations: they resolve the focused pane's target from the session owner
 //! (today the in-loop [`Session`]; via a `SessionHandle` once
 //! `add-runtime-session-split` lands, they become `apply_layout` mutations with
-//! no change here), apply the mutation, and persist the layout from the cached
-//! pane hints (`persist_session_layout_cached`). A resize or swap changes only
-//! the tree's weights or slots, never a pane's cwd, command or scrollback, so a
-//! held resize key must not re-probe every pane in every worktree (`/proc`
-//! reads plus a scrollback-tail copy each) on the event loop per repeat. The
-//! caller sets `need_relayout` and surfaces the returned hint.
+//! no change here), apply the mutation, and persist the layout via
+//! `crate::run::persist_session_layout`. A resize or swap changes only the
+//! tree's weights or slots, but live panes change independently between saves
+//! (cwd, foreground command, scrollback), so the persist captures fresh pane
+//! state for resurrection before queueing the DB write. The caller sets
+//! `need_relayout` and surfaces the returned hint.
 
 use crate::center::{Move, PaneId, RESIZE_STEP, ResizeOutcome};
 use crate::compositor::Rect;
+use crate::panes::Panes;
 use crate::session::Session;
 
 /// Grow the focused pane one step toward `mv`. On [`ResizeOutcome::Resized`] the
 /// new layout is persisted; the caller sets `need_relayout` and (on
 /// [`ResizeOutcome::NoTarget`]) shows a statusbar hint.
-pub(crate) fn resize(session: &mut Session, focused: PaneId, mv: Move) -> ResizeOutcome {
+pub(crate) fn resize(
+    session: &mut Session,
+    panes: &Panes,
+    focused: PaneId,
+    mv: Move,
+) -> ResizeOutcome {
     let outcome = session
         .active_tab_mut()
         .map(|t| t.center.resize(focused, mv, RESIZE_STEP))
         .unwrap_or(ResizeOutcome::NoTarget);
     if outcome == ResizeOutcome::Resized {
-        crate::run::persist_session_layout_cached(session);
+        crate::run::persist_session_layout(session, panes);
     }
     outcome
 }
@@ -44,6 +50,7 @@ pub(crate) enum SwapOutcome {
 /// slot). Persists on success.
 pub(crate) fn swap(
     session: &mut Session,
+    panes: &Panes,
     focused: PaneId,
     center_rect: Rect,
     mv: Move,
@@ -60,7 +67,7 @@ pub(crate) fn swap(
         .map(|t| t.center.swap(focused, neighbour))
         .unwrap_or(false);
     if swapped {
-        crate::run::persist_session_layout_cached(session);
+        crate::run::persist_session_layout(session, panes);
         SwapOutcome::Swapped
     } else {
         SwapOutcome::NoNeighbour
@@ -98,12 +105,13 @@ mod tests {
     use crate::center::{CenterTree, Dir};
     use crate::pane::PaneEvent;
     use crate::panes::Panes;
-    use crate::session::{GroupKind, PaneCmd, WorktreeGroup};
+    use crate::session::{GroupKind, PaneCmd, Tab, WorktreeGroup};
+    use thegn_core::store::WorkspaceStore as _;
     use tokio::sync::mpsc as tokio_mpsc;
 
     /// A two-pane tab (1 | 2) whose panes are live in `panes`, with a cached
-    /// foreground-command hint on pane 1. A live probe of these test streams
-    /// finds no foreground process and would drop that hint.
+    /// foreground-command hint on pane 1 that the live probe will clear (test
+    /// streams have no OS process to inspect).
     fn two_live_panes() -> (Session, Panes) {
         let mut session = Session {
             id: "workspace".into(),
@@ -137,43 +145,95 @@ mod tests {
         session.worktrees[0].tabs[0].pane_cmds.get(&1)
     }
 
-    /// Control: the live capture the old path ran (`persist_session_layout` →
-    /// `snapshot::capture_pane_state`) drops the fixture's cached hint, so the
-    /// assertions below detect a return to it.
-    fn assert_live_probe_would_drop_the_hint(session: &Session, panes: &Panes) {
-        let mut probed = session.clone();
-        crate::snapshot::capture_pane_state(&mut probed, panes);
-        assert!(cached_cmd(&probed).is_none(), "the live probe re-captures");
-        assert!(cached_cmd(session).is_some());
-    }
-
-    /// HUNT2-perf-host-70: a keyboard resize (auto-repeated while the key is
-    /// held) persisted through `persist_session_layout`, which re-probes every
-    /// live pane in every worktree (`/proc` cwd + foreground command + a
-    /// scrollback-tail copy) on the event loop per step. A resize changes only
-    /// weights, so it persists the cached hints untouched.
-    #[test]
-    fn resize_persists_cached_pane_hints_without_probing_live_panes() {
-        let _state = crate::testenv::IsolatedState::new();
-        let (mut session, panes) = two_live_panes();
-        assert_live_probe_would_drop_the_hint(&session, &panes);
-
-        assert_eq!(resize(&mut session, 1, Move::Right), ResizeOutcome::Resized);
-
-        assert_eq!(
-            cached_cmd(&session).map(|cmd| cmd.argv.clone()),
-            Some(vec!["vim".to_string()]),
-            "a resize must not re-capture live pane state"
+    /// Produce new scrollback in pane 1 after the fixture's cached hint was
+    /// recorded, so the persisted snapshot must come from a fresh live capture.
+    fn feed_fresh_scrollback(panes: &mut Panes) {
+        let pane = panes.table.get_mut(&1).expect("pane 1 is live");
+        pane.feed(b"fresh scrollback line\r\n");
+        assert!(
+            pane.history_tail(10).contains("fresh scrollback line"),
+            "fixture must expose the new output to the live capture"
         );
     }
 
-    /// Same contract for a keyboard swap: the panes trade slots, their state
-    /// is unchanged, so no live capture runs.
+    fn assert_stale_fixture_state(session: &Session) {
+        assert_eq!(
+            cached_cmd(session).map(|cmd| cmd.argv.clone()),
+            Some(vec!["vim".to_string()]),
+            "fixture starts with an obsolete foreground-command hint"
+        );
+        assert!(
+            session.worktrees[0].tabs[0].pane_scrollback.is_empty(),
+            "fixture starts without a saved scrollback tail"
+        );
+    }
+
+    /// Drain the writer and read the persisted tab while the isolated state
+    /// root and environment lock are still held.
+    fn persisted_tab(state: &crate::testenv::IsolatedState) -> Tab {
+        assert!(
+            crate::db_task::reset_for_test(std::time::Duration::from_secs(10)),
+            "geometry persist must drain before the isolated state root is released"
+        );
+        let db = thegn_core::db::Db::open_at(&state.state_home().join("thegn/thegn.db"))
+            .expect("open isolated state db");
+        let rows = db
+            .group_tabs_for_session("workspace")
+            .expect("read persisted tabs");
+        assert_eq!(rows.len(), 1, "geometry op persisted the active tab");
+        Tab::from_row(&rows[0])
+    }
+
+    fn assert_fresh_resurrection_state(tab: &Tab) {
+        assert!(
+            tab.pane_cmds.get(&1).is_none(),
+            "an ended foreground command must be cleared in the persisted snapshot: {:?}",
+            tab.pane_cmds
+        );
+        let tail = tab
+            .pane_scrollback
+            .get(&1)
+            .map(String::as_str)
+            .unwrap_or("");
+        assert!(
+            tail.contains("fresh scrollback line"),
+            "persisted scrollback must capture the latest live tail: {tail:?}"
+        );
+    }
+
+    /// HUNT2-perf-host-70: resize persists the new split geometry together with
+    /// fresh resurrection data captured from the live panes.
     #[test]
-    fn swap_persists_cached_pane_hints_without_probing_live_panes() {
-        let _state = crate::testenv::IsolatedState::new();
-        let (mut session, panes) = two_live_panes();
-        assert_live_probe_would_drop_the_hint(&session, &panes);
+    fn resize_persists_fresh_geometry_and_pane_state() {
+        let state = crate::testenv::IsolatedState::new();
+        let (mut session, mut panes) = two_live_panes();
+        assert_stale_fixture_state(&session);
+        feed_fresh_scrollback(&mut panes);
+        let before = session.worktrees[0].tabs[0].center.clone();
+
+        assert_eq!(
+            resize(&mut session, &panes, 1, Move::Right),
+            ResizeOutcome::Resized
+        );
+
+        let expected = session.worktrees[0].tabs[0].center.clone();
+        assert_ne!(before, expected, "resize changed the split geometry");
+        let persisted = persisted_tab(&state);
+        assert_eq!(
+            persisted.center, expected,
+            "persisted geometry must match the live resize"
+        );
+        assert_fresh_resurrection_state(&persisted);
+    }
+
+    /// Swap persists the exchanged slots together with fresh resurrection data
+    /// captured from the live panes.
+    #[test]
+    fn swap_persists_fresh_geometry_and_pane_state() {
+        let state = crate::testenv::IsolatedState::new();
+        let (mut session, mut panes) = two_live_panes();
+        assert_stale_fixture_state(&session);
+        feed_fresh_scrollback(&mut panes);
         let center = Rect {
             x: 0,
             y: 0,
@@ -182,19 +242,18 @@ mod tests {
         };
 
         assert_eq!(
-            swap(&mut session, 1, center, Move::Right),
+            swap(&mut session, &panes, 1, center, Move::Right),
             SwapOutcome::Swapped
         );
 
+        let expected = session.worktrees[0].tabs[0].center.clone();
+        assert_eq!(expected.pane_ids(), vec![2, 1], "the panes traded places");
+        let persisted = persisted_tab(&state);
         assert_eq!(
-            session.worktrees[0].tabs[0].center.pane_ids(),
-            vec![2, 1],
-            "the panes traded places"
+            persisted.center, expected,
+            "persisted geometry must match the live swap"
         );
-        assert_eq!(
-            cached_cmd(&session).map(|cmd| cmd.argv.clone()),
-            Some(vec!["vim".to_string()]),
-            "a swap must not re-capture live pane state"
-        );
+        assert_eq!(persisted.center.pane_ids(), vec![2, 1]);
+        assert_fresh_resurrection_state(&persisted);
     }
 }

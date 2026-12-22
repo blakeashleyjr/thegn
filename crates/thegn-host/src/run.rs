@@ -32751,6 +32751,7 @@ async fn event_loop<T: Terminal>(
                                     .expect("resize action");
                                 match crate::handlers::pane_geometry::resize(
                                     &mut session,
+                                    &panes,
                                     focused,
                                     mv,
                                 ) {
@@ -32771,6 +32772,7 @@ async fn event_loop<T: Terminal>(
                                     .expect("swap action");
                                 if crate::handlers::pane_geometry::swap(
                                     &mut session,
+                                    &panes,
                                     focused,
                                     chrome.center,
                                     mv,
