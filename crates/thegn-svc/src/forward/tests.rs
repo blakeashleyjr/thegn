@@ -108,6 +108,136 @@ fn classify_probe_keeps_a_timeout_unknown() {
 }
 
 #[test]
+fn probe_runtimes_asks_every_runtime_at_once_and_keeps_their_order() {
+    // Each probe holds until all three are in flight (or a bounded wait runs
+    // out), so probing in turn would leave every probe alone and fail here.
+    let in_flight = std::sync::Arc::new(std::sync::Mutex::new(0usize));
+    let all_started = std::sync::Arc::new(std::sync::Condvar::new());
+    let runtimes = vec![
+        runtime(&["podman"]),
+        runtime(&["docker"]),
+        runtime(&["sudo", "-n", "podman"]),
+    ];
+    let expected = runtimes.len();
+
+    let outcomes = probe_runtimes(runtimes, move |probed| {
+        let mut started = in_flight.lock().unwrap();
+        *started += 1;
+        all_started.notify_all();
+        let (started, _) = all_started
+            .wait_timeout_while(started, std::time::Duration::from_secs(2), |started| {
+                *started < expected
+            })
+            .unwrap();
+        if *started < expected {
+            Reach::Unknown(format!("only {} probes in flight", *started))
+        } else if probed.prefix == names(&["docker"]) {
+            Reach::Reached(ports(&[8080]))
+        } else {
+            Reach::Absent
+        }
+    });
+
+    assert_eq!(
+        outcomes,
+        vec![
+            (runtime(&["podman"]), Reach::Absent),
+            (runtime(&["docker"]), Reach::Reached(ports(&[8080]))),
+            (runtime(&["sudo", "-n", "podman"]), Reach::Absent),
+        ]
+    );
+}
+
+#[test]
+fn probe_runtimes_marks_a_refused_worker_unknown_and_keeps_other_workers_joined() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let first_started = std::sync::Arc::new(AtomicBool::new(false));
+    let first_started_lock = std::sync::Arc::new((
+        std::sync::Mutex::new(false),
+        std::sync::Condvar::new(),
+    ));
+    let first_started_worker = std::sync::Arc::clone(&first_started_lock);
+    let first_started_spawner = std::sync::Arc::clone(&first_started_lock);
+    let first_started_probe = std::sync::Arc::clone(&first_started);
+    let spawns = std::cell::Cell::new(0usize);
+    let runtimes = vec![
+        runtime(&["podman"]),
+        runtime(&["docker"]),
+        runtime(&["sudo", "-n", "podman"]),
+    ];
+
+    let outcomes = probe_runtimes_with(
+        runtimes,
+        move |probed| {
+            if probed.prefix == names(&["podman"]) {
+                first_started_probe.store(true, Ordering::SeqCst);
+                let (lock, condvar) = &*first_started_worker;
+                *lock.lock().unwrap() = true;
+                condvar.notify_all();
+                Reach::Reached(ports(&[3000]))
+            } else {
+                Reach::Absent
+            }
+        },
+        move |name, work| {
+            let spawn = spawns.get();
+            spawns.set(spawn + 1);
+            if spawn == 0 {
+                return thegn_core::thread_name::try_spawn_named(name, work);
+            }
+            // Refuse only after the earlier worker has actually started, so the
+            // call also proves that started workers are joined and reported.
+            let (lock, condvar) = &*first_started_spawner;
+            let started = lock.lock().unwrap();
+            let (_started, _) = condvar
+                .wait_timeout_while(started, std::time::Duration::from_secs(2), |started| {
+                    !*started
+                })
+                .unwrap();
+            Err(std::io::Error::other("fixture thread limit"))
+        },
+    );
+
+    assert!(first_started.load(Ordering::SeqCst));
+    assert_eq!(outcomes.len(), 3);
+    assert_eq!(
+        outcomes[0],
+        (runtime(&["podman"]), Reach::Reached(ports(&[3000])))
+    );
+    assert!(matches!(
+        &outcomes[1].1,
+        Reach::Unknown(reason) if reason.contains("failed to start")
+    ));
+    assert!(matches!(&outcomes[2].1, Reach::Unknown(reason) if reason.contains("failed to start")));
+    // Unknown answers still refuse selection, but the call returned normally.
+    assert!(pick_runtime("thegn-app", outcomes).is_err());
+
+    // A later resolution in the same process is unaffected by the refusal.
+    let retried = probe_runtimes(vec![runtime(&["docker"])], |_| {
+        Reach::Reached(ports(&[8080]))
+    });
+    assert_eq!(
+        retried,
+        vec![(runtime(&["docker"]), Reach::Reached(ports(&[8080])))]
+    );
+    assert!(pick_runtime("thegn-app", retried).is_ok());
+}
+
+#[test]
+fn probe_runtimes_reports_a_panicking_probe_as_unknown() {
+    let outcomes = probe_runtimes(vec![runtime(&["podman"]), runtime(&["docker"])], |probed| {
+        assert!(probed.prefix != names(&["docker"]), "fixture probe panic");
+        Reach::Reached(ports(&[3000]))
+    });
+
+    assert_eq!(outcomes[0].1, Reach::Reached(ports(&[3000])));
+    assert!(matches!(&outcomes[1].1, Reach::Unknown(reason) if reason.contains("panicked")));
+    // An unknown probe still blocks selection, as for a timed-out runtime.
+    assert!(pick_runtime("thegn-app", outcomes).is_err());
+}
+
+#[test]
 fn ss_probe_cmd_prefers_ss_then_netstat() {
     let c = ss_probe_cmd();
     assert_eq!(c[0], "sh");
