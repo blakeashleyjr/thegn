@@ -330,7 +330,7 @@ pub fn pumps_per_ttl(ttl_secs: u64, pump_secs: u64) -> usize {
 /// Derive a lane's shape for a registry of `rows`.
 ///
 /// `examine_cap = max(walk_budget * EXAMINE_PER_WALK, rows.div_ceil(sweep_pumps))`
-/// capped at [`EXAMINE_CEILING`], where `sweep_pumps = max(1, pumps_per_ttl / 2)`
+/// capped at [`EXAMINE_CEILING`] (but never below `walk_budget`), where `sweep_pumps = max(1, pumps_per_ttl / 2)`
 /// so a sweep takes at most half a window. The TTL is stretched only when even
 /// the ceiling cannot cover the registry in `sweep_pumps` rounds:
 /// `ttl = ttl_secs * rows.div_ceil(examine_cap * sweep_pumps).max(1)`.
@@ -346,11 +346,15 @@ pub fn lane_shape(rows: usize, p: &LaneParams) -> LaneShape {
         };
     }
     let sweep_pumps = (pumps_per_ttl(p.ttl_secs, p.pump_secs) / 2).max(1);
+    // The ceiling bounds the registry-driven widening of cheap probes; it must
+    // never cut below the configured walk budget, or `max_scan_per_round`
+    // would silently stop meaning "walks per round" past the ceiling.
     let examine_cap = p
         .walk_budget
         .saturating_mul(EXAMINE_PER_WALK)
         .max(rows.div_ceil(sweep_pumps))
-        .min(EXAMINE_CEILING);
+        .min(EXAMINE_CEILING)
+        .max(p.walk_budget);
     let stretch = rows
         .div_ceil(examine_cap.saturating_mul(sweep_pumps).max(1))
         .max(1);
@@ -1088,6 +1092,24 @@ mod tests {
         assert_eq!(lane_shape(222, &disk).ttl_secs, 45);
         let d1k = lane_shape(1000, &disk);
         assert_eq!((d1k.examine_cap, d1k.ttl_secs), (512, 90));
+    }
+
+    /// `max_scan_per_round` means walks per round (docs/help/configuration.md).
+    /// A walk budget above `EXAMINE_CEILING` used to be cut to the ceiling, so
+    /// a round walked at most 512 rows and the TTL stretched even though the
+    /// configured budget covered the whole registry in one round.
+    #[test]
+    fn the_examine_ceiling_never_cuts_below_the_walk_budget() {
+        let disk = params(45, 15, 1000);
+        let shape = lane_shape(1000, &disk);
+        assert!(shape.examine_cap >= 1000, "{shape:?}");
+        assert_eq!(shape.ttl_secs, 45, "{shape:?}");
+        // A changed registry is walked in one round, as configured.
+        let sim = simulate(1000, disk, 1000, 1);
+        assert_eq!(sim.walks, 1000, "{sim:?}");
+        // Small budgets still get the ceiling (and the documented stretch).
+        let d1k = lane_shape(1000, &params(45, 15, 4));
+        assert_eq!((d1k.examine_cap, d1k.ttl_secs), (EXAMINE_CEILING, 90));
     }
 
     #[test]
