@@ -40,6 +40,31 @@ when apply/run exits with an ordinary already-exists error.
 - **THEN** the helper remains running, while a command that exceeds its
   deadline still has its process group terminated
 
+### Requirement: Kubernetes pod targets are safe resource operands
+
+A `k8s` placement SHALL accept the configured pod target as a bare pod name or
+in kubectl's `pod/<name>` or `pods/<name>` resource form and SHALL target the
+same pod across apply/run bring-up, readiness wait, deletion, exec, and
+port-forward. Deleting or forwarding SHALL pass a single `pod/<name>`
+resource operand, never a bare flag-like token, and bring-up SHALL reject an
+invalid pod name before passing a bare name to `kubectl run`.
+
+#### Scenario: Equivalent pod name and resource forms target the same pod across lifecycle and forwarding
+
+- **WHEN** a `k8s` environment configures its pod as `name`, `pod/name`, or
+  `pods/name`
+- **THEN** bring-up, the readiness wait, deletion, exec, and port-forward all
+  target that same pod, with deletion and forwarding using a single resource
+  operand
+
+#### Scenario: A flag-like pod name cannot inject a lifecycle option
+
+- **WHEN** a `k8s` pod target resolves to a flag-like name beginning with `-`,
+  such as `pod/--all` or `pods/--all`
+- **THEN** deletion and forwarding keep a single `pod/--all` resource operand
+  instead of a separate `--all` option, and image-driven bring-up rejects the
+  invalid name rather than passing it bare to `kubectl run`
+
 ### Requirement: Selected worktree placement inspection is read-only and selection-bound
 
 thegn SHALL expose a fresh broker dry-run and the latest recorded placement

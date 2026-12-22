@@ -530,7 +530,7 @@ pub struct K8sPlacement {
     pub kubectl: String,
     pub context: Option<String>,
     pub namespace: Option<String>,
-    /// Resolved pod name (or `name=…`/`pod/…` selector accepted by kubectl).
+    /// Resolved pod name, optionally written as `pod/<name>` or `pods/<name>`.
     pub pod: String,
     /// Optional container within the pod (`-c`).
     pub container: Option<String>,
@@ -550,6 +550,32 @@ impl K8sPlacement {
             .strip_prefix("pods/")
             .or_else(|| self.pod.strip_prefix("pod/"))
             .unwrap_or(&self.pod)
+    }
+
+    /// Whether `name` is a valid Kubernetes pod name (a DNS-1123 subdomain).
+    /// Used before passing a name bare to `kubectl run` and before splitting a
+    /// pod target into separate argv operands; a flag-like or otherwise
+    /// invalid name must never turn into an option.
+    pub(crate) fn valid_pod_name(name: &str) -> bool {
+        !name.is_empty()
+            && name.len() <= 253
+            && name.split('.').all(|label| {
+                let bytes = label.as_bytes();
+                !bytes.is_empty()
+                    && bytes.len() <= 63
+                    && bytes[0].is_ascii_alphanumeric()
+                    && bytes[bytes.len() - 1].is_ascii_alphanumeric()
+                    && bytes.iter().all(|byte| {
+                        byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-'
+                    })
+            })
+    }
+
+    /// A single `pod/<name>` resource operand safe from option interpretation.
+    /// Keeping the resource in one argv token means even a value like `--all`
+    /// cannot be parsed as a flag.
+    fn pod_resource(&self) -> String {
+        format!("pod/{}", self.pod_name())
     }
 
     fn base(&self) -> Vec<String> {
@@ -575,9 +601,14 @@ impl K8sPlacement {
             v.extend(["apply".into(), "-f".into(), tpl.clone()]);
             Some(v)
         } else if let Some(img) = &self.image {
+            let name = self.pod_name();
+            if !Self::valid_pod_name(name) {
+                // Never pass a flag-like or invalid name bare to `kubectl run`.
+                return None;
+            }
             v.extend([
                 "run".into(),
-                self.pod_name().to_string(),
+                name.to_string(),
                 format!("--image={img}"),
                 "--restart=Never".into(),
                 "--command".into(),
@@ -613,12 +644,27 @@ impl K8sPlacement {
                 tpl.clone(),
                 "--ignore-not-found".into(),
             ]),
-            None => v.extend([
-                "delete".into(),
-                "pod".into(),
-                self.pod_name().to_string(),
-                "--ignore-not-found".into(),
-            ]),
+            None => {
+                if !self.pod.starts_with("pod/")
+                    && !self.pod.starts_with("pods/")
+                    && Self::valid_pod_name(&self.pod)
+                {
+                    v.extend([
+                        "delete".into(),
+                        "pod".into(),
+                        self.pod.clone(),
+                        "--ignore-not-found".into(),
+                    ]);
+                } else {
+                    // Keep one resource operand (`pod/--all`, `pods/tg`, …) so
+                    // kubectl cannot parse the pod target as an option.
+                    v.extend([
+                        "delete".into(),
+                        self.pod_resource(),
+                        "--ignore-not-found".into(),
+                    ]);
+                }
+            }
         }
         v
     }
@@ -643,7 +689,12 @@ impl K8sPlacement {
         } else {
             "-i".into()
         });
-        v.push(self.pod.clone());
+        let pod = if self.pod.starts_with('-') {
+            self.pod_resource()
+        } else {
+            self.pod.clone()
+        };
+        v.push(pod);
         if let Some(c) = &self.container {
             v.push("-c".into());
             v.push(c.clone());
@@ -914,6 +965,12 @@ impl Placement {
                 |refusal| refusal.to_string(),
             )),
             Placement::K8s(k) => {
+                if k.pod_template.is_none()
+                    && k.image.is_some()
+                    && !K8sPlacement::valid_pod_name(k.pod_name())
+                {
+                    return Err(format!("invalid Kubernetes pod name `{}`", k.pod));
+                }
                 if let Some(argv) = k.ensure_argv() {
                     // `run` errors if the pod already exists — tolerate that, the
                     // subsequent wait confirms readiness either way.
@@ -2203,9 +2260,8 @@ mod tests {
 
     #[test]
     fn k8s_lifecycle_argv_accepts_a_pod_resource_form() {
-        // `[env.k8s] pod` is documented as a name or selector, and `kubectl
-        // exec pod/tg` works, but the lifecycle argv prefixed it again:
-        // `kubectl wait pod/pod/tg`, `kubectl delete pod pod/tg`.
+        // `[env.k8s] pod` may be written as `pod/tg` or `pods/tg`; exec,
+        // lifecycle and forwarding must all target the same pod name.
         for spelling in ["pod/tg", "pods/tg"] {
             let k = K8sPlacement {
                 kubectl: "kubectl".into(),
@@ -2227,12 +2283,73 @@ mod tests {
                 k.wait_argv()
             );
             assert!(
-                k.teardown_argv().windows(2).any(|w| w == ["pod", "tg"]),
+                k.teardown_argv().contains(&"pod/tg".to_string()),
+                "{spelling}: {:?}",
+                k.teardown_argv()
+            );
+            assert!(
+                !k.teardown_argv().windows(2).any(|w| w == ["pod", "tg"]),
                 "{spelling}: {:?}",
                 k.teardown_argv()
             );
             assert!(
                 k.port_forward_argv("8080").contains(&"pod/tg".to_string()),
+                "{spelling}: {:?}",
+                k.port_forward_argv("8080")
+            );
+        }
+        // A bare valid name keeps the historical split `delete pod tg` argv.
+        let bare = K8sPlacement {
+            kubectl: "kubectl".into(),
+            context: None,
+            namespace: None,
+            pod: "tg".into(),
+            container: None,
+            pod_template: None,
+            image: None,
+        };
+        assert!(bare.teardown_argv().windows(2).any(|w| w == ["pod", "tg"]));
+    }
+
+    #[test]
+    fn k8s_flag_like_pod_names_cannot_inject_lifecycle_options() {
+        for spelling in ["pod/--all", "pods/--all"] {
+            let k = K8sPlacement {
+                kubectl: "kubectl".into(),
+                context: None,
+                namespace: None,
+                pod: spelling.into(),
+                container: None,
+                pod_template: None,
+                image: Some("debian:stable".into()),
+            };
+            // `kubectl run` takes a bare NAME, so an invalid name is refused
+            // before any argv is built.
+            assert!(k.ensure_argv().is_none(), "{spelling}");
+            assert!(Placement::K8s(k.clone()).ensure().is_err(), "{spelling}");
+
+            let delete = k.teardown_argv();
+            assert!(
+                delete.contains(&"pod/--all".to_string()),
+                "{spelling}: {delete:?}"
+            );
+            assert!(
+                !delete.iter().any(|arg| arg == "--all"),
+                "{spelling} injected a flag: {delete:?}"
+            );
+            assert!(
+                !delete.windows(2).any(|w| w == ["pod", "--all"]),
+                "{spelling}: {delete:?}"
+            );
+
+            assert!(
+                k.wait_argv().contains(&"pod/--all".to_string()),
+                "{spelling}: {:?}",
+                k.wait_argv()
+            );
+            assert!(
+                k.port_forward_argv("8080")
+                    .contains(&"pod/--all".to_string()),
                 "{spelling}: {:?}",
                 k.port_forward_argv("8080")
             );

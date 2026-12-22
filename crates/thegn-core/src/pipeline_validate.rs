@@ -176,17 +176,36 @@ const COMPILE_MARKERS: &[&str] = &[
     // Deliberately NOT `fatal error:` on its own: clang and gcc emit that for a
     // missing header, but so does the Go runtime for a deadlock in a test.
     "compilation terminated",
-    // elixir / mix — the per-file banner and the raised compiler exceptions.
-    // Spelled with the `** (` prefix so they cannot collide with prose; the
-    // `elixir` test markers include a bare `** (`, so without these a compile
-    // break was filed as a test failure.
+    // elixir / mix — the per-file compilation banner. Individual raised
+    // compiler exceptions are checked separately at line start: an ExUnit
+    // failure can raise the same exception (e.g. a test calling
+    // `Code.eval_string`) indented inside a failure block, and that is a test
+    // failure, not a build break.
     "== Compilation error in file",
-    "** (CompileError)",
-    "** (SyntaxError)",
-    "** (TokenMissingError)",
     // generic build drivers
     "ninja: build stopped",
 ];
+
+/// Mix compiler exceptions that establish a build break only at column zero.
+/// ExUnit indents a test-raised exception inside its numbered failure block
+/// (`     ** (SyntaxError) …`); matching those as global substrings made a
+/// test failure read as a compile error.
+const ELIXIR_COMPILE_EXCEPTION_MARKERS: &[&str] = &[
+    "** (CompileError)",
+    "** (SyntaxError)",
+    "** (TokenMissingError)",
+];
+
+/// Whether the output carries a build-break marker: any generic compile
+/// marker anywhere, or a Mix compiler exception starting a top-level line.
+fn has_compile_marker(output: &str) -> bool {
+    contains_any(output, COMPILE_MARKERS)
+        || output.lines().any(|line| {
+            ELIXIR_COMPILE_EXCEPTION_MARKERS
+                .iter()
+                .any(|marker| line.starts_with(marker))
+        })
+}
 
 /// Lines that mean "it built and a test failed", per matcher family.
 ///
@@ -354,7 +373,7 @@ pub fn classify_run(
     }
 
     // 2. Did it build? A compile break makes every later signal meaningless.
-    if contains_any(output, COMPILE_MARKERS) {
+    if has_compile_marker(output) {
         return ValidationClass::CompileError;
     }
 
@@ -457,7 +476,12 @@ pub fn digest(output: &str, class: ValidationClass, matcher: Option<&str>) -> St
             if line.trim().is_empty() {
                 continue;
             }
-            if markers.iter().any(|m| line.contains(m)) {
+            if markers.iter().any(|m| line.contains(m))
+                || (class == ValidationClass::CompileError
+                    && ELIXIR_COMPILE_EXCEPTION_MARKERS
+                        .iter()
+                        .any(|m| line.starts_with(m)))
+            {
                 picked.push(line);
             }
         }
@@ -1071,12 +1095,55 @@ error[E0308]: mismatched types";
                 ValidationClass::CompileError,
                 "{out:?}"
             );
+            let d = digest(out, ValidationClass::CompileError, Some("elixir"));
+            assert!(d.contains("** ("), "digest lost the compiler exception: {d}");
         }
         // A genuine ExUnit failure keeps its class.
         let failure = "  1) test renders (WidgetTest)\n     ** (RuntimeError) boom";
         assert_eq!(
             classify(Some(2), false, Some("elixir"), failure),
             ValidationClass::TestFailure
+        );
+    }
+
+    #[test]
+    fn indented_exunit_exceptions_stay_test_failures() {
+        // A test that calls `Code.eval_string`/`Code.compile_string` raises a
+        // compiler exception inside an indented ExUnit failure block. That is
+        // a test failure, not a Mix build break.
+        for exception in ["CompileError", "SyntaxError", "TokenMissingError"] {
+            let out = format!(
+                "  1) test evaluates source (WidgetTest)\n\
+                 \x20    ** ({exception}) nofile:1: invalid syntax\n\
+                 \x20    code: Code.eval_string(source)\n\
+                 1 test, 1 failure"
+            );
+            assert_eq!(
+                classify(Some(2), false, Some("elixir"), &out),
+                ValidationClass::TestFailure,
+                "{exception}: {out}"
+            );
+            let d = digest(&out, ValidationClass::TestFailure, Some("elixir"));
+            assert!(
+                d.contains(&format!("** ({exception})")),
+                "{exception}: digest lost the indented exception: {d}"
+            );
+        }
+        // The real compilation banner still outranks ExUnit failure blocks.
+        let mixed = "== Compilation error in file lib/widget.ex ==\n\
+                     ** (CompileError) lib/widget.ex:4: undefined function frob/0\n\
+                     \x20 1) test thing (WidgetTest)\n\
+                     \x20    ** (SyntaxError) nofile:1: invalid syntax";
+        assert_eq!(
+            classify(Some(1), false, Some("elixir"), mixed),
+            ValidationClass::CompileError
+        );
+        let d = digest(mixed, ValidationClass::CompileError, Some("elixir"));
+        assert!(d.contains("== Compilation error in file"), "{d}");
+        assert!(d.contains("** (CompileError)"), "{d}");
+        assert!(
+            !d.contains("** (SyntaxError)"),
+            "indented failure exception entered the build digest: {d}"
         );
     }
 

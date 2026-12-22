@@ -1,1 +1,24 @@
-Bug hunt in thegn-core: three fixes, each with a regression test. (1) The k8s placement double-prefixed a `pod/<name>` pod in wait, port-forward, run and delete, so lifecycle calls failed for a spelling that exec accepts. (2) Elixir/Mix compile breaks were classified as test failures, because the elixir `** (` test marker matched them and no compile marker named them. (3) The validation digest's rspec special case did not trim the matcher the way classify does, so a padded matcher lost its failure lines. Two low-severity findings are reported but not fixed: k8s label selectors are documented but not supported, and scoped IPv6 hosts are not bracketed in file-transfer operands.
+fix(core): prevent k8s pod flag injection and ExUnit misclassification
+
+Address the review of the k8s pod resource-form and Elixir validation fixes.
+
+- placement.rs keeps deletion and forwarding pod targets as a single
+  `pod/<name>` resource operand so a configured `pod/--all` or `pods/--all`
+  cannot become a kubectl option, refuses invalid pod names before building
+  `kubectl run`/bring-up, and validates `[env.k8s] pod` at config admission.
+- pipeline_validate.rs limits Mix compiler-exception markers to top-level
+  lines so indented ExUnit test exceptions stay TestFailure, while the real
+  compilation banner keeps precedence; digest selection follows the same
+  split.
+- placement and agent-orchestration specs record the equivalent pod forms,
+  argument-safety, Elixir classification and padded RSpec digest behavior.
+
+Tests:
+- placement::tests::k8s_lifecycle_argv_accepts_a_pod_resource_form
+- placement::tests::k8s_flag_like_pod_names_cannot_inject_lifecycle_options
+- pipeline_validate::tests::indented_exunit_exceptions_stay_test_failures
+- pipeline_validate::tests::an_elixir_compile_break_is_a_compile_error_not_a_test_failure
+- pipeline_validate::tests::an_rspec_digest_trims_the_matcher_like_classify_does
+- config_validate::tests::k8s_pod_names_are_strict_checked
+
+Refs: HUNT2-bug-core-75
