@@ -24,8 +24,21 @@ pub fn classify(token: &str) -> TokenKind {
     }
     let exp_s = b64url_decode(parts[1])
         .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-        .and_then(|v| v.get("exp").and_then(|e| e.as_i64()));
+        .and_then(|v| v.get("exp").and_then(numeric_date));
     TokenKind::Oidc { exp_s }
+}
+
+/// A JWT `NumericDate` as whole seconds. RFC 7519 §2 allows a non-integer
+/// value, so a fractional `exp` is floored rather than read as unknown (which
+/// would refuse a still-valid token as "expired or expiring"). Values outside
+/// the `i64` range are unknown.
+fn numeric_date(v: &serde_json::Value) -> Option<i64> {
+    if let Some(n) = v.as_i64() {
+        return Some(n);
+    }
+    let f = v.as_f64()?.floor();
+    // `i64::MAX as f64` rounds up to 2^63, which is itself out of range.
+    (f.is_finite() && f >= i64::MIN as f64 && f < i64::MAX as f64).then_some(f as i64)
 }
 
 /// base64url (no padding required; trailing `=` tolerated). `None` on any
@@ -143,6 +156,24 @@ mod tests {
             TokenKind::Oidc { exp_s: None }
         );
         assert_eq!(classify(&jwt("not json")), TokenKind::Oidc { exp_s: None });
+    }
+
+    /// Regression: RFC 7519 lets `exp` be a non-integer NumericDate; reading
+    /// it with `as_i64` alone made a valid token "expiry unknown", which
+    /// `oidc_refusal` refuses as expired.
+    #[test]
+    fn fractional_exp_is_floored_not_unknown() {
+        let k = classify(&jwt(r#"{"exp":1234.9}"#));
+        assert_eq!(k, TokenKind::Oidc { exp_s: Some(1234) });
+        assert!(oidc_refusal(k, 1234 - OIDC_MIN_REMAINING_S).is_none());
+        assert_eq!(
+            classify(&jwt(r#"{"exp":-0.5}"#)),
+            TokenKind::Oidc { exp_s: Some(-1) }
+        );
+        assert_eq!(
+            classify(&jwt(r#"{"exp":1e300}"#)),
+            TokenKind::Oidc { exp_s: None }
+        );
     }
 
     #[test]

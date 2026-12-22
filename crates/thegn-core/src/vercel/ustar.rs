@@ -65,8 +65,20 @@ fn check_path(path: &str) -> Result<(), UstarError> {
 
 /// Build a ustar archive. Rejects absolute paths, `..`, NUL, and names longer
 /// than 100 bytes that cannot be split into a ustar prefix.
+///
+/// The output buffer is allocated once at its exact final size, so building
+/// it never reallocates: callers that wrap the result in a zeroizing buffer
+/// (the login upload) would otherwise leave freed, un-zeroized copies of the
+/// file data behind in the heap after each growth step.
 pub fn ustar(entries: &[TarEntry<'_>]) -> Result<Vec<u8>, UstarError> {
-    let mut out = Vec::new();
+    let total = entries
+        .iter()
+        .try_fold(2 * BLOCK, |acc, e| {
+            acc.checked_add(BLOCK)?
+                .checked_add(e.data.len().checked_next_multiple_of(BLOCK)?)
+        })
+        .ok_or(UstarError("vercel: tar archive too large"))?;
+    let mut out = Vec::with_capacity(total);
     for e in entries {
         check_path(e.path)?;
         let (prefix, name) = split_path(e.path)?;
@@ -221,6 +233,39 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(!msg.contains("secret-path"));
+    }
+
+    /// Regression: the archive used to grow by doubling, so every reallocation
+    /// left a freed copy of earlier entries' data (login credentials) in the
+    /// heap that the caller's `Zeroizing` wrapper never wipes. The buffer is
+    /// now allocated once at its exact size.
+    #[test]
+    fn archive_is_allocated_once_at_its_exact_size() {
+        let a = vec![1u8; 700];
+        let b = vec![2u8; 5];
+        let c = vec![3u8; 1500];
+        let tar = ustar(&[
+            TarEntry {
+                path: "a",
+                data: &a,
+                mode: 0o600,
+            },
+            TarEntry {
+                path: "d/b",
+                data: &b,
+                mode: 0o600,
+            },
+            TarEntry {
+                path: "d/c",
+                data: &c,
+                mode: 0o600,
+            },
+        ])
+        .unwrap();
+        // 3 headers + 2 + 1 + 3 data blocks + 2 trailer blocks.
+        assert_eq!(tar.len(), 11 * 512);
+        assert_eq!(tar.capacity(), tar.len());
+        assert_eq!(ustar(&[]).unwrap().capacity(), 1024);
     }
 
     #[test]
