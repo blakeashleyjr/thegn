@@ -8,10 +8,11 @@ with no relay URLs. Unknown fields and unsupported versions SHALL be refused,
 and unsupported-version errors SHALL name the version. An invitation SHALL
 contain at least one concrete IP address or relay URL, and its encoded JSON
 SHALL be no larger than 4 KiB. QR text SHALL use the `thegn-invite:` prefix
-followed by base64url-encoded JSON, SHALL fit within the same 4 KiB input limit,
-and SHALL parse to the same invitation. Redeeming relay URLs SHALL use a custom
-relay policy containing exactly those URLs, and the saved profile SHALL retain
-them.
+followed by compact JSON, SHALL fit within the same 4 KiB input limit, and
+SHALL parse to the same invitation; the parser SHALL also accept legacy
+base64url-encoded QR texts after the prefix. Redeeming relay URLs SHALL use a
+custom relay policy containing exactly those URLs, and the saved profile SHALL
+retain them.
 
 #### Scenario: An old invitation file redeems as version 1
 

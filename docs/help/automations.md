@@ -107,7 +107,9 @@ read-only.
 CLI-added rules are Lead-class: they use the restricted action list and may
 request `pipeline.start` at `review` or `merge`, but a new or edited request is
 stored disarmed until an owner approves the exact stored body. Editing the
-body revokes the approval. Trusted unattended rules (`merge.add`,
+body revokes the approval. The approval description quotes and escapes
+selector values, marks truncated values, and replaces free-text predicates
+with `<free text>`. Trusted unattended rules (`merge.add`,
 `merge.drain`, `tools.run`) belong in `[[automations.rules]]` in config.toml.
 Letting an operator store those trusted actions through an Admin put is planned.
 
@@ -156,6 +158,10 @@ poll (`pr_checks`, `pr_review_requested`, `merge_landed` and PR notifications;
 at most 8 worktrees per tick, for the forge rate limit), mention polling
 (`[notifications] github_mentions`) and the PR queue drive (`[pr_queue]
 enabled`).
+
+A `thegn serve` daemon runs one of these without the switch: with
+`[pr_queue] enabled` it drives the PR queue, because a server has no UI that
+could. The other kinds stay behind `headless_producers` there too.
 
 A kind is armed only when something needs it, for example an enabled
 `issue_matched` rule, an `[autopilot]` repo, or an enabled PR rule. With

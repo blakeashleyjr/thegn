@@ -59,7 +59,7 @@ pub struct Registration {
 struct Owner {
     registration: Registration,
     identity: GitWorktreeIdentity,
-    _lock: GitLock,
+    lock: GitLock,
 }
 
 #[derive(Default)]
@@ -80,6 +80,16 @@ impl Owners {
     }
 
     fn acquire_with_wait(&mut self, params: AcquireParams, wait: Duration) -> Result<Registration> {
+        self.acquire_with_wait_hooks(params, wait, || {}, || {})
+    }
+
+    fn acquire_with_wait_hooks(
+        &mut self,
+        params: AcquireParams,
+        wait: Duration,
+        after_identity: impl FnOnce(),
+        after_lock: impl FnOnce(),
+    ) -> Result<Registration> {
         if self.closed {
             bail!("bridge connection is closed");
         }
@@ -91,11 +101,13 @@ impl Owners {
         // the current Git admin instance before the bounded lock is reserved.
         let before = worktree::inspect_registered(requested, requested)
             .context("remote Git worktree is not registered")?;
-        let lock = thegn_core::util::try_lock_git_mutations_within(
-            before.registered_path().as_path(),
+        after_identity();
+        let lock = thegn_core::util::try_lock_git_mutations_in_common_dir_within(
+            before.common_dir().as_path(),
             wait,
         )
         .context("remote Git mutation owner is busy or unsupported")?;
+        after_lock();
         let after = worktree::inspect_registered(requested, requested)
             .context("remote Git worktree registration changed while acquiring owner")?;
         if before != after {
@@ -121,7 +133,7 @@ impl Owners {
             Owner {
                 registration: registration.clone(),
                 identity: after,
-                _lock: lock,
+                lock,
             },
         );
         Ok(registration)
@@ -140,6 +152,10 @@ impl Owners {
         if current != owner.identity {
             bail!("remote Git worktree generation is stale");
         }
+        owner
+            .lock
+            .verify_current()
+            .context("remote Git mutation lock is no longer current")?;
         Ok(owner.registration.clone())
     }
 
@@ -321,6 +337,80 @@ mod tests {
             after_crash
                 .acquire(AcquireParams { worktree: path })
                 .is_ok()
+        );
+    }
+    #[test]
+    fn acquisition_locks_the_captured_common_dir_during_gitfile_redirection() {
+        let (_temp_a, root_a, worktree_a) = fixture();
+        let (_temp_b, _root_b, worktree_b) = fixture();
+        let gitfile_a = std::fs::read(worktree_a.join(".git")).unwrap();
+        let gitfile_b = std::fs::read(worktree_b.join(".git")).unwrap();
+        let _held_a =
+            thegn_core::util::try_lock_git_mutations_within(&root_a, Duration::from_millis(10))
+                .unwrap();
+        let mut owners = Owners::default();
+
+        let result = owners.acquire_with_wait_hooks(
+            AcquireParams {
+                worktree: worktree_a.to_str().unwrap().into(),
+            },
+            Duration::from_millis(10),
+            || std::fs::write(worktree_a.join(".git"), &gitfile_b).unwrap(),
+            || std::fs::write(worktree_a.join(".git"), &gitfile_a).unwrap(),
+        );
+        // The fixed path is blocked on A and never reaches the post-lock hook.
+        // Restore the route before checking the error path's resulting state.
+        std::fs::write(worktree_a.join(".git"), &gitfile_a).unwrap();
+
+        assert!(result.is_err(), "the lock for captured repository A is held");
+    }
+
+    #[test]
+    fn held_lock_identity_refuses_missing_replaced_and_symlinked_lock_file() {
+        let (_temp, root, worktree) = fixture();
+        let lock_path = root.join(".git").join("thegn-git.lock");
+        let held_alias = root.join("held-thegn-git.lock");
+        let replacement_target = root.join("replacement-thegn-git.lock");
+        let mut owners = Owners::default();
+        let registration = owners
+            .acquire(AcquireParams {
+                worktree: worktree.to_str().unwrap().into(),
+            })
+            .unwrap();
+        let verify = || {
+            owners.verify(VerifyParams {
+                capability: registration.capability.clone(),
+            })
+        };
+
+        assert_eq!(verify().unwrap(), registration);
+        let alias_created = std::fs::hard_link(&lock_path, &held_alias).is_ok();
+        if std::fs::remove_file(&lock_path).is_err() {
+            // Platforms that pin an open lock file cannot model unlink-then-replace.
+            return;
+        }
+        assert!(alias_created, "fixture must retain the held lock inode");
+        assert!(verify().is_err(), "missing lock file must refuse admission");
+
+        std::fs::write(&lock_path, b"replacement\n").unwrap();
+        assert!(
+            verify().is_err(),
+            "recreated lock file must refuse admission"
+        );
+        std::fs::remove_file(&lock_path).unwrap();
+
+        std::fs::write(&replacement_target, b"other\n").unwrap();
+        thegn_core::fsperm::create_symlink(&replacement_target, &lock_path, false).unwrap();
+        assert!(
+            verify().is_err(),
+            "symlinked replacement lock file must refuse admission"
+        );
+        std::fs::remove_file(&lock_path).unwrap();
+
+        thegn_core::fsperm::create_symlink(&held_alias, &lock_path, false).unwrap();
+        assert!(
+            verify().is_err(),
+            "symlink resolving to the held inode must refuse admission"
         );
     }
 }

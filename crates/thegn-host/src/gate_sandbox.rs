@@ -25,7 +25,7 @@
 //!
 //! The guarded entry masks the daemon socket, state run dir, runtime dir and
 //! Lead control dir; the sealed floor hides `$HOME`. The sealed command
-//! inherits only an allowlisted env ([`scrub_sealed_env`]).
+//! inherits only an allowlisted env (`scrub_sealed_env`).
 
 use std::path::{Path, PathBuf};
 
@@ -231,7 +231,7 @@ pub(crate) fn resolve_for_gate(
     resolve_mode(repo_root, mq.gate_sandbox)
 }
 
-/// [`resolve_for_gate`] from the mode alone (the fold's `regenerate_command`
+/// `resolve_for_gate` from the mode alone (the fold's `regenerate_command`
 /// carries only the mode, not the whole `[merge_queue]`).
 pub(crate) fn resolve_mode(repo_root: &Path, mode: GateSandbox) -> Result<GateExec, String> {
     resolve_for_gate_with(
@@ -373,7 +373,7 @@ pub(crate) fn scrub_sealed_env(command: &mut std::process::Command, keep: &[(Str
     }
 }
 
-/// [`resolve_for_gate`] with the config loader and sealed resolver injected
+/// `resolve_for_gate` with the config loader and sealed resolver injected
 /// (tests prove `off` never loads config). `mode` is authoritative: a
 /// `sealed` gate stays sealed even if the reloaded config reads `off`.
 /// `require_sealed` (an unattended land approved as isolated) refuses `off`.
@@ -491,7 +491,7 @@ pub(crate) fn gate_spec(
     spec
 }
 
-/// The full argv for one sealed gate command: [`gate_spec`] through the
+/// The full argv for one sealed gate command: `gate_spec` through the
 /// guarded sandbox entry (control-dir masks, secret env-file) and the
 /// `thegn.slice` cap tagged as a gate scope. The returned env-file guard must
 /// stay alive until the child is reaped.
