@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 use termwiz::terminal::TerminalWaker;
@@ -40,6 +40,9 @@ const INSTALL_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_OUTPUT: usize = 1024 * 1024;
 const TARGET_DETECT_TIMEOUT: Duration = Duration::from_secs(60);
 const MISSING_TOOLS_DIAGNOSTICS_VERSION: u8 = 1;
+/// How long a failed missing-tool diagnostics query suppresses retries for the
+/// same config identity.
+const MISSING_TOOLS_RETRY_DELAY: Duration = Duration::from_secs(300);
 const REMOTE_SHIMS_SCRIPT: &str = r#"
 case "${MISE_DATA_DIR:-}" in
   /*) data="$MISE_DATA_DIR" ;;
@@ -160,6 +163,20 @@ fn remote_cache_path(worktree: &str, loc: &GitLoc) -> PathBuf {
     cache_dir().join(format!("remote-{}.json", remote_cache_key(worktree, loc)))
 }
 
+/// Earliest instant a failed missing-tool query may be retried, per identity.
+fn diag_retry_after() -> &'static Mutex<BTreeMap<String, Instant>> {
+    static RETRY: OnceLock<Mutex<BTreeMap<String, Instant>>> = OnceLock::new();
+    RETRY.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn diag_backoff_active(hash: &str, now: Instant) -> bool {
+    diag_retry_after()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(hash).copied())
+        .is_some_and(|until| now < until)
+}
+
 fn in_flight() -> &'static Mutex<BTreeSet<String>> {
     static KEYS: OnceLock<Mutex<BTreeSet<String>>> = OnceLock::new();
     KEYS.get_or_init(|| Mutex::new(BTreeSet::new()))
@@ -215,6 +232,8 @@ struct LocalConfigSet {
 #[cfg(test)]
 thread_local! {
     static LOCAL_CONFIG_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CACHE_RECORD_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SHIMS_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn local_config_set(worktree: &Path) -> LocalConfigSet {
@@ -387,6 +406,8 @@ fn resolve_remote_cache_sync(
 }
 
 fn shims_dir() -> Option<PathBuf> {
+    #[cfg(test)]
+    SHIMS_LOOKUPS.with(|n| n.set(n.get() + 1));
     let shims = shims_candidate(&|key| std::env::var_os(key))?;
     shims.is_dir().then_some(shims)
 }
@@ -589,6 +610,8 @@ fn cached_layer(layer: Option<CachedLayer>) -> Option<ActivationLayer> {
 }
 
 fn read_cache_record(identity: &ConfigSetIdentity) -> Option<CachedActivation> {
+    #[cfg(test)]
+    CACHE_RECORD_READS.with(|n| n.set(n.get() + 1));
     let path = cache_path(identity);
     if !crate::platform::is_owner_only(&path) {
         return None;
@@ -1145,6 +1168,9 @@ fn prewarm(worktree: &Path, identity: &ConfigSetIdentity) {
 }
 
 fn refresh_missing_tools_off_loop(worktree: &Path, identity: &ConfigSetIdentity) {
+    if diag_backoff_active(&identity.hash, Instant::now()) {
+        return;
+    }
     let Ok(mut keys) = in_flight().lock() else {
         return;
     };
@@ -1171,24 +1197,53 @@ fn refresh_missing_tools_off_loop(worktree: &Path, identity: &ConfigSetIdentity)
 }
 
 /// Re-query the missing-tool names of a successful record whose diagnostics
-/// predate the current format. A failed query still stamps the current
-/// version (with no names, as a fresh resolve does): otherwise the record
-/// stays stale and every hydration tick and launch respawns the query.
+/// predate the current format. A failed query leaves the record (and the
+/// names it already knows) untouched and suppresses retries for this identity
+/// for `MISSING_TOOLS_RETRY_DELAY`, so hydration ticks and launches do not
+/// respawn it; a successful query stamps the current version.
 fn refresh_missing_tools_now(worktree: &Path, identity: &ConfigSetIdentity) -> bool {
+    refresh_missing_tools_with(identity, Instant::now(), || {
+        run_info(
+            worktree,
+            &["ls", "--missing", "--json"],
+            Duration::from_secs(5),
+        )
+    })
+}
+
+fn refresh_missing_tools_with(
+    identity: &ConfigSetIdentity,
+    now: Instant,
+    query: impl FnOnce() -> Result<String, String>,
+) -> bool {
+    if diag_backoff_active(&identity.hash, now) {
+        return false;
+    }
     let Some(cached) = read_cache_record(identity)
         .filter(|cached| cached.reason.is_none() && missing_tools_diagnostics_stale(cached))
     else {
         return false;
     };
-    let missing_tools = run_info(
-        worktree,
-        &["ls", "--missing", "--json"],
-        Duration::from_secs(5),
-    )
-    .map(|raw| parse_missing_tools(&raw))
-    .unwrap_or_default();
+    let raw = match query() {
+        Ok(raw) => raw,
+        Err(reason) => {
+            if let Ok(mut map) = diag_retry_after().lock() {
+                map.insert(identity.hash.clone(), now + MISSING_TOOLS_RETRY_DELAY);
+            }
+            tracing::debug!(target: "thegn::toolchain", %reason, "toolchain diagnostics query failed; will retry later");
+            return false;
+        }
+    };
+    if let Ok(mut map) = diag_retry_after().lock() {
+        map.remove(&identity.hash);
+    }
     let layer = ActivationLayer::ready(ORIGIN, cached.path_entries, cached.env);
-    match write_cache(identity, Some(layer), missing_tools, cached.reason) {
+    match write_cache(
+        identity,
+        Some(layer),
+        parse_missing_tools(&raw),
+        cached.reason,
+    ) {
         Ok(()) => true,
         Err(reason) => {
             tracing::debug!(target: "thegn::toolchain", %reason, "toolchain diagnostics cache refresh failed");
@@ -1892,18 +1947,17 @@ mod tests {
         assert!(missing.unwrap_err().contains("start"));
     }
 
-    /// Regression: a stale-format record whose `mise ls --missing` query
-    /// fails must still be re-stamped, or hydration respawns the query (a
-    /// thread plus a child process) on every refresh tick.
+    /// Regression: a failed `mise ls --missing` query must keep the cached
+    /// names and stay retryable, but not respawn on every hydration tick.
     #[test]
-    fn failed_missing_tools_refresh_stamps_the_record_current() {
+    fn failed_missing_tools_refresh_keeps_cache_and_retries_after_the_delay() {
         let _state = crate::testenv::IsolatedState::new();
         let identity = ConfigSetIdentity {
             hash: "stale-diagnostics".into(),
             files: vec!["mise.toml".into()],
         };
         let layer = ActivationLayer::ready(ORIGIN, vec!["/shim".into()], vec![]);
-        write_cache(&identity, Some(layer), Vec::new(), None).unwrap();
+        write_cache(&identity, Some(layer), vec!["node".into()], None).unwrap();
         let path = cache_path(&identity);
         let mut record =
             serde_json::from_str::<CachedActivation>(&std::fs::read_to_string(&path).unwrap())
@@ -1914,18 +1968,31 @@ mod tests {
             &read_cache_record(&identity).unwrap()
         ));
 
-        // A worktree that does not exist makes the query fail to start.
-        let gone = tempfile::tempdir().unwrap().path().join("gone");
-        assert!(refresh_missing_tools_now(&gone, &identity));
+        let now = Instant::now();
+        let queries = std::cell::Cell::new(0);
+        let fail = || {
+            queries.set(queries.get() + 1);
+            Err::<String, String>("timed out".into())
+        };
+        assert!(!refresh_missing_tools_with(&identity, now, fail));
+        let kept = read_cache_record(&identity).unwrap();
+        assert!(missing_tools_diagnostics_stale(&kept));
+        assert_eq!(kept.missing_tools, vec!["node"]);
+        assert!(kept.reason.is_none());
 
+        assert!(!refresh_missing_tools_with(&identity, now, fail));
+        assert_eq!(queries.get(), 1, "an immediate retry is suppressed");
+
+        let later = now + MISSING_TOOLS_RETRY_DELAY + Duration::from_secs(1);
+        assert!(refresh_missing_tools_with(&identity, later, || {
+            queries.set(queries.get() + 1);
+            Ok(r#"[{"name":"python","installed":false}]"#.to_string())
+        }));
+        assert_eq!(queries.get(), 2);
         let refreshed = read_cache_record(&identity).unwrap();
         assert!(!missing_tools_diagnostics_stale(&refreshed));
+        assert_eq!(refreshed.missing_tools, vec!["python"]);
         assert_eq!(refreshed.path_entries, vec!["/shim"]);
-        assert!(refreshed.reason.is_none());
-        assert!(
-            !refresh_missing_tools_now(&gone, &identity),
-            "a current record is not re-queried"
-        );
     }
 
     /// Regression: hydration's status and the launch plan each read and
@@ -1957,6 +2024,41 @@ mod tests {
             None,
         );
         assert_eq!(scans() - before, 1);
+    }
+
+    /// Regression: with a cache record present, status and launch each read
+    /// the record and look up the shims directory exactly once.
+    #[test]
+    fn status_and_launch_read_the_record_and_shims_once() {
+        let _state = crate::testenv::IsolatedState::with_env_unset(&[], &["MISE_ENV"]);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("mise.toml"), "[tools]\nnode='20'\n").unwrap();
+        let (_, identity) = config_set(dir.path());
+        let identity = identity.unwrap();
+        let layer = ActivationLayer::ready(ORIGIN, vec!["/shim".into()], vec![]);
+        write_cache(&identity, Some(layer), Vec::new(), None).unwrap();
+        let cfg = Config::default();
+        let reads = || CACHE_RECORD_READS.with(std::cell::Cell::get);
+        let shims = || SHIMS_LOOKUPS.with(std::cell::Cell::get);
+
+        let (r0, s0) = (reads(), shims());
+        status(&cfg, dir.path(), dir.path(), None);
+        assert_eq!(reads() - r0, 1);
+        assert_eq!(shims() - s0, 1);
+
+        let worktree = dir.path().to_string_lossy().into_owned();
+        let (r0, s0) = (reads(), shims());
+        activation_for_launch(
+            &cfg,
+            &worktree,
+            dir.path(),
+            &GitLoc::Local(dir.path().to_path_buf()),
+            &ResolvedEnv::default(),
+            None,
+            None,
+        );
+        assert_eq!(reads() - r0, 1);
+        assert_eq!(shims() - s0, 1);
     }
 
     #[test]

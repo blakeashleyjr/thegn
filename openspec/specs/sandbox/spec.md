@@ -2776,6 +2776,14 @@ produce diagnostics.
 - **THEN** launch and status keep using the cached activation while refreshing
   missing-tool diagnostics outside the event loop
 
+#### Scenario: A failed diagnostics refresh keeps the cache and retries later
+
+- **WHEN** the missing-tool query for such a record fails or times out
+- **THEN** the record keeps its cached activation and previously known
+  missing-tool names, the query is not retried for that config identity for a
+  bounded delay, and the next query after the delay that succeeds stamps the
+  current diagnostics format
+
 ### Requirement: machine0 is an MCP-native managed-sandbox provider
 
 thegn SHALL support machine0 (machine0.io) as a first-class
