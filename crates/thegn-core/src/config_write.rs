@@ -444,6 +444,32 @@ pub fn remove_env(config_path: &Path, name: &str) -> Result<()> {
     write_doc(config_path, &doc, expected.as_deref())
 }
 
+/// Remove `[env.<name>]` from the global config and return the
+/// `provider.api_key_env` reference recorded in the removed table, if any.
+/// Errors when no global `[env.<name>]` table exists, so an env that lives only
+/// in a profile overlay (or was concurrently removed) is not mistaken for a
+/// removed global table whose credential can be forgotten.
+pub fn remove_env_with_token_ref(config_path: &Path, name: &str) -> Result<Option<String>> {
+    let (mut doc, expected) = read_doc(config_path)?;
+    let token_ref = doc
+        .get("env")
+        .and_then(Item::as_table_like)
+        .and_then(|env| env.get(name))
+        .and_then(Item::as_table_like)
+        .and_then(|table| table.get("provider"))
+        .and_then(Item::as_table_like)
+        .and_then(|provider| provider.get("api_key_env"))
+        .and_then(Item::as_str)
+        .map(str::trim)
+        .filter(|reference| !reference.is_empty())
+        .map(str::to_owned);
+    if !remove_key_at(doc.as_table_mut(), &["env", name]) {
+        anyhow::bail!("no [env.{name}] table in the global config");
+    }
+    write_doc(config_path, &doc, expected.as_deref())?;
+    Ok(token_ref)
+}
+
 /// Infer the TOML scalar type of a raw CLI string so `config set foo.enabled
 /// true` writes a real bool (not the string `"true"`). Booleans and plain
 /// integers/floats are typed; everything else stays a quoted string. This
@@ -1856,6 +1882,41 @@ mod tests {
         let text = std::fs::read_to_string(&p).unwrap();
         let doc = text.parse::<DocumentMut>().unwrap();
         assert!(doc.get("sandbox").is_none(), "{text}");
+    }
+
+    #[test]
+    fn remove_env_with_token_ref_returns_the_removed_generations_reference() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("remove_rotated_env.toml");
+        let config = |reference: &str| {
+            format!(
+                "[env.fly]\nplacement = \"provider\"\n[env.fly.provider]\nprovider = \"fly\"\napi_key_env = \"{reference}\"\n"
+            )
+        };
+        std::fs::write(&p, config("keyring:thegn-env-create-1-1-1")).unwrap();
+        // Simulate a concurrent token rotation before the removal reads the
+        // config. Cleanup must bind to the reference in the generation that
+        // is actually removed, not one a caller cached earlier.
+        std::fs::write(&p, config("keyring:thegn-env-create-2-2-2")).unwrap();
+
+        let token_ref = remove_env_with_token_ref(&p, "fly").unwrap();
+
+        assert_eq!(token_ref.as_deref(), Some("keyring:thegn-env-create-2-2-2"));
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(!text.contains("env.fly"), "{text}");
+    }
+
+    #[test]
+    fn remove_env_with_token_ref_rejects_a_missing_global_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("profile_only_env.toml");
+        let original = "[env.other]\nplacement = \"local\"\n";
+        std::fs::write(&p, original).unwrap();
+
+        let error = remove_env_with_token_ref(&p, "fly").unwrap_err();
+
+        assert!(error.to_string().contains("no [env.fly] table"), "{error}");
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), original);
     }
 
     #[test]

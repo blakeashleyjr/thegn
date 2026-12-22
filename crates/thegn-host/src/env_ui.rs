@@ -529,22 +529,23 @@ pub(crate) fn effective_token_env(pc: &EnvProviderConfig) -> String {
     }
 }
 
-/// The CONFIRMED env removal (the `env-remove` menu tag): delete the
+/// The CONFIRMED env removal (the `env-remove` menu tag): delete the global
 /// `[env.<name>]` table from config.toml and forget the token thegn stored for
-/// it (keyring + secrets file). `token_ref` is the env's `api_key_env`: the
-/// stored token lives under the account it names (`thegn env create` uses a
-/// per-attempt account), not under the env name. Returns the user-facing toast.
+/// it (keyring + secrets file) only when that removed table's `api_key_env`
+/// names a credential this env owns and no surviving config field still
+/// references it. Returns the user-facing toast.
 pub(crate) fn remove_env_confirmed(
     name: &str,
-    token_ref: &str,
     refresh_tx: &tokio::sync::mpsc::UnboundedSender<crate::hydrate::RefreshKind>,
 ) -> String {
     let path = Config::path();
-    let account = crate::secret::env_token_account(name, token_ref);
     let status = remove_env_confirmed_with(
         name,
-        account.as_deref(),
-        |name| thegn_core::config_write::remove_env(&path, name).map_err(|error| error.to_string()),
+        |name| {
+            thegn_core::config_write::remove_env_with_token_ref(&path, name)
+                .map_err(|error| error.to_string())
+        },
+        || Config::try_load_layered(&thegn_core::config::ProcessEnv, &[], None),
         crate::secret::forget_with_report,
     );
     let _ = refresh_tx.send(crate::hydrate::RefreshKind::Model); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
@@ -553,17 +554,35 @@ pub(crate) fn remove_env_confirmed(
 
 fn remove_env_confirmed_with(
     name: &str,
-    account: Option<&str>,
-    remove_config: impl FnOnce(&str) -> Result<(), String>,
+    remove_config: impl FnOnce(&str) -> Result<Option<String>, String>,
+    surviving_config: impl FnOnce() -> Result<Config, String>,
     forget_secret: impl FnOnce(&str) -> crate::secret::ForgetReport,
 ) -> String {
-    if let Err(error) = remove_config(name) {
-        return format!("remove failed: {error}");
-    }
+    let token_ref = match remove_config(name) {
+        Ok(token_ref) => token_ref,
+        Err(error) => return format!("remove failed: {error}"),
+    };
+    // No token reference in the removed global table (or a non-provider env):
+    // there is nothing thegn stored for this env to forget.
+    let Some(token_ref) = token_ref else {
+        return format!("removed env '{name}'");
+    };
+    let account = match surviving_config() {
+        Ok(cfg) => crate::secret::env_token_account_for_removal(name, &token_ref, &cfg),
+        Err(error) => {
+            tracing::warn!(
+                target: "thegn::env",
+                %error,
+                "could not read surviving config; preserving env token"
+            );
+            None
+        }
+    };
     match account {
-        Some(account) => removed_env_status(name, account, &forget_secret(account)),
-        // The token comes from a variable, a user file, or a credential thegn
-        // did not store for this env: leave it alone.
+        Some(account) => removed_env_status(name, &account, &forget_secret(&account)),
+        // The token comes from a variable, a user file, a literal, a shared
+        // account, or a credential thegn did not create for this env: leave it
+        // alone.
         None => format!("removed env '{name}'"),
     }
 }
@@ -604,9 +623,11 @@ fn shell_quote(name: &str) -> String {
 
 /// Handle an action key on the `Environments` panel row at `cursor`:
 /// - **Enter** — bind this env to the active worktree off-loop.
-/// - **x** — CONFIRM, then remove the `[env.<name>]` from config + forget its
-///   stored token. The confirm is non-negotiable: this deletes the provider
-///   credential from the OS keyring, which one stray keystroke must not do.
+/// - **x** — CONFIRM, then remove the global `[env.<name>]` from config and
+///   forget its stored token only when thegn created it for this env and no
+///   surviving config field references it. The confirm is non-negotiable:
+///   removal may delete a provider credential, which one stray keystroke must
+///   not do.
 /// - **t** — test provider envs off-loop (a `list()` call); the outcome
 ///   pops as a toast where the user is looking (and is logged to System ▸
 ///   Logs; blocking the render loop is not acceptable).
@@ -664,9 +685,12 @@ pub fn panel_key(
         KeyCode::Char('x') => {
             *active_menu = Some(crate::menu::confirm_menu(
                 format!("remove env '{}'?", env.name),
-                "Deletes the [env.*] table from config.toml AND its stored \
-                 provider token (keyring + secrets file). Worktrees bound to \
-                 this env fall back per their failover setting."
+                "Deletes the global [env.*] table from config.toml. Forgets its \
+                 stored provider token only when thegn created it for this env \
+                 and no other config field still references that account; \
+                 variable, user-file, literal and shared credentials are kept. \
+                 Worktrees bound to this env fall back per their failover \
+                 setting."
                     .to_string(),
                 "env-remove",
                 env.name.clone(),
@@ -1111,7 +1135,12 @@ mod tests {
                 file: ForgetFileOutcome::Failed("denied".into()),
             },
         ] {
-            let status = remove_env_confirmed_with("fly", Some("fly"), |_| Ok(()), |_| report);
+            let status = remove_env_confirmed_with(
+                "fly",
+                |_| Ok(Some("keyring:fly".into())),
+                || Ok(Config::default()),
+                |_| report,
+            );
             assert!(status.starts_with("secret may remain; retry:"), "{status}");
             assert!(!status.contains("token forgotten"), "{status}");
             assert!(status.contains("thegn secret rm -- 'fly'"), "{status}");
@@ -1120,8 +1149,12 @@ mod tests {
             keyring: ForgetKeyringOutcome::OutcomeUnknown,
             file: ForgetFileOutcome::Absent,
         };
-        let visible =
-            remove_env_confirmed_with("team dev", Some("team dev"), |_| Ok(()), |_| report);
+        let visible = remove_env_confirmed_with(
+            "team dev",
+            |_| Ok(Some("keyring:team dev".into())),
+            || Ok(Config::default()),
+            |_| report,
+        );
         assert_eq!(
             visible,
             "secret may remain; retry: thegn secret rm -- 'team dev'"
@@ -1145,8 +1178,8 @@ mod tests {
         let forgotten = RefCell::new(Vec::new());
         let status = remove_env_confirmed_with(
             "fly",
-            resolved.as_deref(),
-            |_| Ok(()),
+            |_| Ok(Some(format!("keyring:{account}"))),
+            || Ok(Config::default()),
             |name| {
                 forgotten.borrow_mut().push(name.to_string());
                 ForgetReport {
@@ -1160,15 +1193,71 @@ mod tests {
 
         // A token read from a variable is not thegn's to forget, and nothing
         // stored under the env's name is touched either.
-        let resolved = crate::secret::env_token_account("fly", "FLY_API_TOKEN");
-        assert_eq!(resolved, None);
         let status = remove_env_confirmed_with(
             "fly",
-            resolved.as_deref(),
-            |_| Ok(()),
+            |_| Ok(Some("FLY_API_TOKEN".into())),
+            || Ok(Config::default()),
             |name| panic!("must not forget {name}"),
         );
         assert_eq!(status, "removed env 'fly'");
+    }
+
+    #[test]
+    fn remove_forgets_the_reference_from_the_removed_generation() {
+        // Regression: cleanup must use the token ref read from the config
+        // generation actually removed, not a value cached before the worker ran.
+        use crate::secret::{ForgetFileOutcome, ForgetKeyringOutcome, ForgetReport};
+        let rotated = format!("{}9-9-9", crate::secret::ENV_CREATE_ACCOUNT_PREFIX);
+        let forgotten = std::cell::RefCell::new(Vec::new());
+        let status = remove_env_confirmed_with(
+            "fly",
+            |_| Ok(Some(format!("keyring:{rotated}"))),
+            || Ok(Config::default()),
+            |name| {
+                forgotten.borrow_mut().push(name.to_string());
+                ForgetReport {
+                    keyring: ForgetKeyringOutcome::Removed,
+                    file: ForgetFileOutcome::Absent,
+                }
+            },
+        );
+        assert_eq!(status, "removed env 'fly' (token forgotten)");
+        assert_eq!(forgotten.borrow().as_slice(), [rotated]);
+    }
+
+    #[test]
+    fn remove_skips_cleanup_when_the_global_table_is_missing() {
+        // A profile-only env has no global table to remove; removing it must
+        // fail and leave its credential alone.
+        let status = remove_env_confirmed_with(
+            "fly",
+            |_| Err("no [env.fly] table in the global config".into()),
+            || Ok(Config::default()),
+            |name| panic!("must not forget {name}"),
+        );
+        assert_eq!(
+            status,
+            "remove failed: no [env.fly] table in the global config"
+        );
+    }
+
+    #[test]
+    fn remove_keeps_an_account_a_surviving_env_still_references() {
+        // Removing one of two envs that share an account must not delete the
+        // credential the surviving env still needs.
+        let account = format!("{}1-2-3", crate::secret::ENV_CREATE_ACCOUNT_PREFIX);
+        let mut surviving = Config::default();
+        surviving.env.insert(
+            "fly".into(),
+            provider_env("fly", &format!("keyring:{account}"), ""),
+        );
+        let status = remove_env_confirmed_with(
+            "fly-staging",
+            |_| Ok(Some("keyring:thegn-env-create-1-2-3".into())),
+            || Ok(surviving),
+            |name| panic!("must not forget shared {name}"),
+        );
+        assert_eq!(status, "removed env 'fly-staging'");
     }
 
     #[test]

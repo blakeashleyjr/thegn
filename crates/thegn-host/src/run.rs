@@ -24908,14 +24908,6 @@ async fn event_loop<T: Terminal>(
                             {
                                 let name = arg.clone();
                                 let remove_refresh_tx = refresh_tx.clone();
-                                // The env's token ref names the account its
-                                // stored token lives under; read it before the
-                                // table is removed.
-                                let token_ref = current_config
-                                    .env
-                                    .get(&name)
-                                    .map(|env| env.provider.api_key_env.clone())
-                                    .unwrap_or_default();
                                 model.status = format!("Removing env '{name}'…");
                                 spawn_env_remove_with(
                                     name,
@@ -24931,7 +24923,6 @@ async fn event_loop<T: Terminal>(
                                     move |name| {
                                         crate::env_ui::remove_env_confirmed(
                                             name,
-                                            &token_ref,
                                             &remove_refresh_tx,
                                         )
                                     },
