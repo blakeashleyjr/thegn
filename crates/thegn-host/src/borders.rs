@@ -25,21 +25,23 @@ fn draw_box_chars(surface: &mut Surface, rect: Rect, fg: ColorAttribute, bg: Col
     let bottom = rect.y + rect.rows - 1;
     let horiz = g.box_h.repeat(rect.cols.saturating_sub(2));
 
-    let mut put = |x: usize, y: usize, text: &str| {
+    // The pen is set once: it persists across cursor moves, so re-sending both
+    // colours for every border cell only grew the change log each frame.
+    surface.add_change(Change::Attribute(AttributeChange::Foreground(fg)));
+    surface.add_change(Change::Attribute(AttributeChange::Background(bg)));
+    let mut put = |x: usize, y: usize, text: String| {
         surface.add_change(Change::CursorPosition {
             x: Position::Absolute(x),
             y: Position::Absolute(y),
         });
-        surface.add_change(Change::Attribute(AttributeChange::Foreground(fg)));
-        surface.add_change(Change::Attribute(AttributeChange::Background(bg)));
-        surface.add_change(Change::Text(text.to_string()));
+        surface.add_change(Change::Text(text));
     };
 
-    put(rect.x, rect.y, &format!("{}{horiz}{}", g.box_tl, g.box_tr));
-    put(rect.x, bottom, &format!("{}{horiz}{}", g.box_bl, g.box_br));
+    put(rect.x, rect.y, format!("{}{horiz}{}", g.box_tl, g.box_tr));
+    put(rect.x, bottom, format!("{}{horiz}{}", g.box_bl, g.box_br));
     for y in (rect.y + 1)..bottom {
-        put(rect.x, y, g.box_v);
-        put(right, y, g.box_v);
+        put(rect.x, y, g.box_v.to_string());
+        put(right, y, g.box_v.to_string());
     }
 }
 
@@ -88,6 +90,14 @@ fn draw_border_title(surface: &mut Surface, rect: Rect, title: &str, style: &Car
     // line separator becomes a visible replacement, so nothing in a title can
     // move the cursor off the border row or reach the terminal as a control.
     let safe_title = thegn_core::neutralize_bidi_controls(title);
+    // A control character (newline, tab, CR) moves the surface cursor instead
+    // of filling a cell, which would paint the rest of the title elsewhere.
+    let safe_title: String = safe_title
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    // Turn remaining invisible format characters into visible replacements,
+    // then measure and clip by the cells the surface actually paints.
     let safe_title = crate::chrome_text::chrome_safe_text(&safe_title);
     let Some(shown) = fitted_title(&safe_title, rect.cols) else {
         return;
@@ -230,28 +240,30 @@ fn draw_edge(
     let g = crate::caps::active_glyphs();
     let right = rect.x + rect.cols - 1;
     let bottom = rect.y + rect.rows - 1;
-    let mut put = |x: usize, y: usize, text: &str| {
+    // The pen is set once: it persists across cursor moves, so re-sending both
+    // colours for every border cell only grew the change log each frame.
+    surface.add_change(Change::Attribute(AttributeChange::Foreground(fg)));
+    surface.add_change(Change::Attribute(AttributeChange::Background(bg)));
+    let mut put = |x: usize, y: usize, text: String| {
         surface.add_change(Change::CursorPosition {
             x: Position::Absolute(x),
             y: Position::Absolute(y),
         });
-        surface.add_change(Change::Attribute(AttributeChange::Foreground(fg)));
-        surface.add_change(Change::Attribute(AttributeChange::Background(bg)));
-        surface.add_change(Change::Text(text.to_string()));
+        surface.add_change(Change::Text(text));
     };
     match side {
         Side::Left => {
             for y in rect.y..=bottom {
-                put(rect.x, y, g.box_v);
+                put(rect.x, y, g.box_v.to_string());
             }
         }
         Side::Right => {
             for y in rect.y..=bottom {
-                put(right, y, g.box_v);
+                put(right, y, g.box_v.to_string());
             }
         }
-        Side::Top => put(rect.x, rect.y, &g.box_h.repeat(rect.cols)),
-        Side::Bottom => put(rect.x, bottom, &g.box_h.repeat(rect.cols)),
+        Side::Top => put(rect.x, rect.y, g.box_h.repeat(rect.cols)),
+        Side::Bottom => put(rect.x, bottom, g.box_h.repeat(rect.cols)),
     }
 }
 
@@ -276,6 +288,40 @@ mod tests {
             title: ColorAttribute::Default,
             title_focused: ColorAttribute::Default,
         }
+    }
+
+    /// Perf regression: the ring used to re-send both colours for every border
+    /// cell (4 changes per cell); the pen is now set once per ring.
+    #[test]
+    fn a_ring_sets_its_colours_once_not_per_border_cell() {
+        let r = Rect {
+            x: 0,
+            y: 0,
+            cols: 20,
+            rows: 10,
+        };
+        let fg = ColorAttribute::PaletteIndex(4);
+        let bg = ColorAttribute::PaletteIndex(0);
+        // Each `add_change` advances the surface's sequence number by one, so
+        // the delta is the size of the change log this ring appended.
+        let mut s = Surface::new(20, 10);
+        let before = s.current_seqno();
+        draw_box_chars(&mut s, r, fg, bg);
+        // 2 colours + (move, text) for the 2 horizontal rows and 2 x 8 side cells.
+        assert_eq!(s.current_seqno() - before, 2 + 2 * (2 + 2 * 8));
+        // The colours still reach every border cell.
+        for (x, y) in [(0, 0), (19, 0), (0, 5), (19, 5), (0, 9), (19, 9), (7, 9)] {
+            let cells = s.screen_cells();
+            assert_eq!(cells[y][x].attrs().foreground(), fg, "fg at {x},{y}");
+            assert_eq!(cells[y][x].attrs().background(), bg, "bg at {x},{y}");
+        }
+
+        let mut s = Surface::new(20, 10);
+        let before = s.current_seqno();
+        draw_edge(&mut s, r, crate::center::Side::Left, fg, bg);
+        assert_eq!(s.current_seqno() - before, 2 + 2 * 10);
+        assert_eq!(s.screen_cells()[9][0].attrs().foreground(), fg);
+        assert_eq!(s.screen_cells()[9][0].attrs().background(), bg);
     }
 
     #[test]
@@ -439,6 +485,60 @@ mod tests {
             );
         }
         assert_eq!(row_text(&mut s, 3), format!("╰{}╯", "─".repeat(38)));
+    }
+
+    /// Regression: a control character in a title (a worktree directory named
+    /// with a newline or tab) moved the cursor, so the rest of the title was
+    /// painted over the pane's first content row.
+    #[test]
+    fn card_title_control_characters_stay_on_the_border_row() {
+        let mut s = Surface::new(20, 4);
+        let r = Rect {
+            x: 0,
+            y: 0,
+            cols: 20,
+            rows: 4,
+        };
+        draw_card(
+            &mut s,
+            r,
+            "zsh\nfe\tat\r!",
+            &CardStyle {
+                border: ColorAttribute::Default,
+                title: ColorAttribute::Default,
+                bg: ColorAttribute::Default,
+            },
+        );
+        assert_eq!(row_text(&mut s, 0), "╭─ zsh fe at ! ────╮");
+        assert_eq!(row_text(&mut s, 1), "│                  │");
+    }
+
+    /// Regression: standalone zero-width graphemes still advance the surface
+    /// by one cell each, so a title of them must be measured and clipped by
+    /// painted cells rather than Unicode width.
+    #[test]
+    fn card_title_zero_width_graphemes_stay_inside_a_narrow_card() {
+        let mut s = Surface::new(14, 3);
+        let r = Rect {
+            x: 0,
+            y: 0,
+            cols: 14,
+            rows: 3,
+        };
+        let title = format!("{}visible", "\u{200b}".repeat(20));
+        draw_card(
+            &mut s,
+            r,
+            &title,
+            &CardStyle {
+                border: ColorAttribute::Default,
+                title: ColorAttribute::Default,
+                bg: ColorAttribute::Default,
+            },
+        );
+        let expected = format!("╭─ {}\u{2026} ─╮", "\u{fffd}".repeat(7));
+        assert_eq!(row_text(&mut s, 0), expected);
+        assert_eq!(row_text(&mut s, 1), "│            │");
     }
 
     #[test]

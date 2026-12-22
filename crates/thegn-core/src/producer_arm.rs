@@ -5,6 +5,9 @@
 //! mention consumer). Arming is by need: with nothing that needs a producer
 //! the daemon starts no task, no timer and writes no lease.
 //!
+//! One exception, [`serve_armed`]: a serving daemon drives an enabled PR queue
+//! without the opt-in, because no UI process exists to drive it instead.
+//!
 //! Pure: the daemon gathers [`ArmInputs`] off-loop and calls [`armed_kinds`].
 
 use crate::automation::{AutomationEventKind, AutomationRule};
@@ -92,6 +95,15 @@ fn needs_mentions(rule: &AutomationRule) -> bool {
             rule.predicate.notification_kind,
             None | Some(NotificationKind::Mentioned)
         )
+}
+
+/// True when a serving daemon (`thegn serve`) runs `kind`'s producer whatever
+/// `[daemon] headless_producers` says (THE-3713). A server has no terminal UI
+/// whose ticker could drive the PR queue, so with `[pr_queue] enabled` nothing
+/// else would: the PR queue producer arms on that switch alone. Every other
+/// kind stays behind the opt-in.
+pub fn serve_armed(kind: ProducerKind, pr_queue_enabled: bool) -> bool {
+    kind == ProducerKind::PrQueue && pr_queue_enabled
 }
 
 /// Every armed kind, in [`ProducerKind::ALL`] order.
@@ -323,6 +335,18 @@ mod tests {
             ..on(&[])
         };
         assert_eq!(kinds(&queue), [ProducerKind::PrQueue]);
+    }
+
+    #[test]
+    fn a_serving_daemon_arms_only_the_pr_queue_and_only_when_it_is_enabled() {
+        for kind in ProducerKind::ALL {
+            assert!(!serve_armed(kind, false), "{kind:?}: [pr_queue] off");
+            assert_eq!(
+                serve_armed(kind, true),
+                kind == ProducerKind::PrQueue,
+                "{kind:?}"
+            );
+        }
     }
 
     #[test]

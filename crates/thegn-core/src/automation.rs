@@ -6,6 +6,7 @@
 //! or a rendered catalog action plus the exact ledger transition to persist.
 
 use std::collections::BTreeMap;
+use std::sync::{Arc, LazyLock, Mutex};
 
 use serde::{Deserialize, Serialize};
 
@@ -439,6 +440,35 @@ pub struct AutomationPredicate {
     pub inbox_label: Option<String>,
 }
 
+/// Distinct `message_regex` patterns kept compiled; well above any bounded
+/// rule set (`LEAD_RULES_MAX` and the config caps).
+const REGEX_CACHE_MAX: usize = 64;
+
+/// Compiled `message_regex` cache: recompiling a regex for every event that
+/// reaches a rule costs far more than matching one.
+static REGEX_CACHE: LazyLock<Mutex<BTreeMap<String, Option<Arc<regex::Regex>>>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+/// Compile `pattern` once per cache entry; an invalid pattern caches as
+/// `None` and matches nothing, as an uncached compile did.
+fn compiled_regex(pattern: &str) -> Option<Arc<regex::Regex>> {
+    let cached = REGEX_CACHE
+        .lock()
+        .ok()
+        .and_then(|cache| cache.get(pattern).cloned());
+    if let Some(cached) = cached {
+        return cached;
+    }
+    let compiled = regex::Regex::new(pattern).ok().map(Arc::new);
+    if let Ok(mut cache) = REGEX_CACHE.lock() {
+        if cache.len() >= REGEX_CACHE_MAX {
+            cache.clear();
+        }
+        cache.insert(pattern.to_string(), compiled.clone());
+    }
+    compiled
+}
+
 impl AutomationPredicate {
     pub fn matches(&self, event: &AutomationEvent) -> bool {
         glob_field(self.workspace.as_ref(), event.workspace.as_ref())
@@ -460,7 +490,7 @@ impl AutomationPredicate {
             })
             && self.message_regex.as_ref().is_none_or(|pattern| {
                 event.message.as_ref().is_some_and(|message| {
-                    regex::Regex::new(pattern).is_ok_and(|re| re.is_match(message))
+                    compiled_regex(pattern).is_some_and(|re| re.is_match(message))
                 })
             })
             && exact_field(self.session_id.as_ref(), event.session_id.as_ref())
@@ -642,12 +672,20 @@ pub fn evaluate(
     state: &EvaluationState,
     now_secs: i64,
 ) -> Vec<EvaluationDecision> {
+    let matching: Vec<&AutomationRule> = rules
+        .iter()
+        .filter(|rule| rule_matches_event(rule, event))
+        .collect();
+    if matching.is_empty() {
+        return Vec::new();
+    }
     // Apply accepted transitions to a scratch ledger in config order. This is
     // what makes max_action_per_hour action-wide when two rules target the same
     // capability in one event, and mirrors the transactional runtime admission.
+    // Cloning the ledger is deferred until an event actually matches a rule.
     let mut scratch = state.clone();
-    let mut decisions = Vec::new();
-    for rule in rules.iter().filter(|rule| rule_matches_event(rule, event)) {
+    let mut decisions = Vec::with_capacity(matching.len());
+    for rule in matching {
         let decision = evaluate_one(rule, event, &scratch, now_secs);
         if let EvaluationDecision::Planned(action) = &decision {
             scratch.insert(
@@ -666,14 +704,17 @@ fn evaluate_one(
     state: &EvaluationState,
     now_secs: i64,
 ) -> EvaluationDecision {
-    let current = state.get(&rule.id).cloned().unwrap_or_default();
+    let current = state.get(&rule.id);
     let skip = |reason| EvaluationDecision::Skipped {
         rule_id: rule.id.clone(),
         event_key: event.key.clone(),
         reason,
     };
 
-    if !current.enabled_override.unwrap_or(rule.enabled) {
+    if !current
+        .and_then(|current| current.enabled_override)
+        .unwrap_or(rule.enabled)
+    {
         return skip(SkipReason::Disabled);
     }
     if event.origin.is_some() {
@@ -682,36 +723,43 @@ fn evaluate_one(
     if !SUPPORTED_ACTION_CAPS.contains(&rule.action.cap.as_str()) {
         return skip(SkipReason::UnsupportedAction);
     }
-    if rule.once_per_key && current.once_keys.contains(&event.key) {
+    if rule.once_per_key
+        && current.is_some_and(|current| current.once_keys.contains(&event.key))
+    {
         return skip(SkipReason::OncePerKey);
     }
     // A last fire in the future means the wall clock stepped back; treat it
     // as not debounced rather than holding the rule until the clock catches up.
-    if rule.debounce_secs > 0 && current.last_fired_at.is_some_and(|last| {
-        last <= now_secs
-            && now_secs.saturating_sub(last) < i64::try_from(rule.debounce_secs).unwrap_or(i64::MAX)
-    }) {
+    if rule.debounce_secs > 0
+        && current
+            .and_then(|current| current.last_fired_at)
+            .is_some_and(|last| {
+                last <= now_secs
+                    && now_secs.saturating_sub(last)
+                        < i64::try_from(rule.debounce_secs).unwrap_or(i64::MAX)
+            })
+    {
         return skip(SkipReason::Debounced);
     }
 
     let window_start = now_secs.saturating_sub(3_600);
     let recent_fires: Vec<i64> = current
-        .recent_fires
-        .iter()
+        .into_iter()
+        .flat_map(|current| current.recent_fires.iter())
         .copied()
         .filter(|ts| *ts > window_start && *ts <= now_secs)
         .collect();
     if recent_fires.len() >= usize::from(rule.max_per_hour) {
         return skip(SkipReason::RuleRateLimited);
     }
-    let action_recent: Vec<i64> = state
+    let action_recent = state
         .values()
         .filter_map(|ledger| ledger.action_fires.get(&rule.action.cap))
         .flatten()
         .copied()
         .filter(|ts| *ts > window_start && *ts <= now_secs)
-        .collect();
-    if action_recent.len() >= usize::from(rule.max_action_per_hour) {
+        .count();
+    if action_recent >= usize::from(rule.max_action_per_hour) {
         return skip(SkipReason::ActionRateLimited);
     }
 
@@ -724,7 +772,7 @@ fn evaluate_one(
         params.insert(name.clone(), value);
     }
 
-    let mut next = current;
+    let mut next = current.cloned().unwrap_or_default();
     next.last_fired_at = Some(now_secs);
     next.recent_fires = recent_fires;
     next.recent_fires.push(now_secs);
@@ -891,6 +939,19 @@ mod tests {
         let mut wrong = event();
         wrong.pr_checks_passed = Some(false);
         assert!(!predicate.matches(&wrong));
+    }
+
+    #[test]
+    fn message_regex_is_cached_and_invalid_patterns_never_match() {
+        let mut r = rule("a");
+        r.predicate.message_regex = Some("review$".into());
+        let state = EvaluationState::new();
+        for _ in 0..2 {
+            let decisions = evaluate(std::slice::from_ref(&r), &event(), &state, 2_000);
+            assert_eq!(planned(&decisions).params["title"], "Agent coder");
+        }
+        r.predicate.message_regex = Some("(".into());
+        assert!(evaluate(std::slice::from_ref(&r), &event(), &state, 2_000).is_empty());
     }
 
     #[test]
