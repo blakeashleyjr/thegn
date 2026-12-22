@@ -31,6 +31,15 @@ pub fn is_sensitive_key(key: &str) -> bool {
     crate::redact::is_sensitive(&k) || LOG_EXTRA_SENSITIVE.iter().any(|s| k.contains(s))
 }
 
+/// Does this key name an auth field whose value may be an auth scheme word
+/// (`Authorization: Bearer ...`, `auth=Basic ...`) followed by a credential?
+/// Other sensitive fields such as `PASSWORD` must be masked whole even when
+/// their literal value happens to be `Basic` or `Bearer`.
+fn is_auth_scheme_key(key: &str) -> bool {
+    let k = key.to_ascii_lowercase().replace('-', "_");
+    k.contains("auth") || k.contains("bearer")
+}
+
 /// Redact the values of an environment map (`(name, value)` pairs), returning a
 /// new vector safe to log. A value under a sensitive key becomes [`REDACTED`].
 pub fn redact_env_pairs(env: &[(String, String)]) -> Vec<(String, String)> {
@@ -66,10 +75,18 @@ pub fn redact_argv(argv: &[String]) -> Vec<String> {
         if redact_credential_next {
             // The previous token was `KEY=Bearer` / `KEY=Basic`: the scheme
             // word is not the secret, the credential after it is — whatever
-            // characters it starts with.
+            // characters it starts with. If the next token is itself a
+            // sensitive flag, leave it to normal handling so its own value is
+            // redacted too rather than swallowing the flag and exposing the
+            // token after it.
             redact_credential_next = false;
-            out.push(REDACTED.to_string());
-            continue;
+            let key = tok.trim_start_matches('-');
+            let is_sensitive_flag =
+                tok.starts_with('-') && !tok.contains('=') && is_sensitive_key(key);
+            if !is_sensitive_flag {
+                out.push(REDACTED.to_string());
+                continue;
+            }
         }
         if redact_next {
             // The previous token was a bare sensitive flag; this is its value —
@@ -94,7 +111,9 @@ pub fn redact_argv(argv: &[String]) -> Vec<String> {
             // one opaque assignment. The text-line pass handles the query
             // field itself so unrelated parameters remain available in logs.
             if is_sensitive_key(key) && !key.chars().any(|c| ":/?&#;".contains(c)) {
-                if matches!(rhs.to_ascii_lowercase().as_str(), "bearer" | "basic") {
+                if is_auth_scheme_key(key)
+                    && matches!(rhs.to_ascii_lowercase().as_str(), "bearer" | "basic")
+                {
                     // `Authorization=Bearer <token>`: keep the scheme and
                     // redact the credential that follows it.
                     redact_credential_next = true;
@@ -215,16 +234,39 @@ pub fn redact_text(text: &str) -> String {
 fn pem_private_key_marker(line: &str, kind: &str) -> Option<(usize, usize)> {
     const TAIL: &str = "PRIVATE KEY-----";
     let open = format!("-----{kind} ");
-    line.match_indices(&open).find_map(|(start, _)| {
+    let mut search_from = 0;
+    while let Some(relative) = line[search_from..].find(open.as_str()) {
+        let start = search_from + relative;
         let label_start = start + open.len();
-        let label_len = line[label_start..].find(TAIL)?;
-        let label = &line[label_start..label_start + label_len];
-        (label
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || ch == ' ')
-            && (label.is_empty() || label.ends_with(' ')))
-        .then_some((start, label_start + label_len + TAIL.len()))
-    })
+        let mut scan = label_start;
+        loop {
+            if line[scan..].starts_with(TAIL) {
+                let label = &line[label_start..scan];
+                if label.is_empty() || label.ends_with(' ') {
+                    return Some((start, scan + TAIL.len()));
+                }
+                // `FOOPRIVATE KEY-----` is not a label+tail; move past this
+                // opening so a later marker can still be found.
+                search_from = start + open.len();
+                break;
+            }
+            if line[scan..].starts_with("-----") {
+                // Another marker delimiter ends any candidate label here; the
+                // next loop starts at this delimiter so scanning never revisits
+                // the same suffix for each malformed opening prefix.
+                search_from = scan;
+                break;
+            }
+            let Some(ch) = line[scan..].chars().next() else {
+                return None;
+            };
+            if matches!(ch, '\r' | '\n') {
+                return None;
+            }
+            scan += ch.len_utf8();
+        }
+    }
+    None
 }
 
 /// Remove URL userinfo while retaining the scheme and host. This intentionally
@@ -340,7 +382,9 @@ fn redact_delimited_fields(line: &str) -> String {
                     continue;
                 }
                 let first_text = &line[first.0..first.1];
-                if matches!(first_text.to_ascii_lowercase().as_str(), "bearer" | "basic") {
+                if is_auth_scheme_key(key)
+                    && matches!(first_text.to_ascii_lowercase().as_str(), "bearer" | "basic")
+                {
                     let second_start = skip_whitespace(line, first.1);
                     let second = value_token(line, second_start);
                     if second.0 != second.1 { second } else { first }
@@ -722,6 +766,45 @@ mod tests {
     }
 
     #[test]
+    fn non_auth_scheme_assignment_and_adjacent_flag_do_not_leak() {
+        // `PASSWORD=Basic` is not an auth field, so the whole assignment must
+        // be masked; a following bare sensitive flag must still mask its value.
+        let argv = vec![
+            "tool".to_string(),
+            "PASSWORD=Basic".to_string(),
+            "--token".to_string(),
+            "live-token-sentinel".to_string(),
+        ];
+        let out = redact_argv(&argv);
+        assert_eq!(
+            out,
+            vec!["tool", "PASSWORD=***redacted***", "--token", REDACTED]
+        );
+
+        let line = redact_text_line("PASSWORD=Basic --token live-token-sentinel");
+        assert_eq!(line, "PASSWORD=***redacted*** --token ***redacted***");
+    }
+
+    #[test]
+    fn auth_scheme_followed_by_sensitive_flag_redacts_the_flag_value() {
+        let argv = vec![
+            "curl".to_string(),
+            "authorization=bearer".to_string(),
+            "--token".to_string(),
+            "live-token-sentinel".to_string(),
+        ];
+        let out = redact_argv(&argv);
+        assert_eq!(
+            out,
+            vec!["curl", "authorization=bearer", "--token", REDACTED]
+        );
+
+        let line = redact_text_line("auth=Basic --token live-token-sentinel");
+        assert!(!line.contains("live-token-sentinel"), "{line}");
+        assert!(line.contains(REDACTED), "{line}");
+    }
+
+    #[test]
     fn private_key_block_opened_mid_line_is_redacted() {
         // An error that quotes a key after a prefix (`invalid key: -----BEGIN`)
         // used to skip block mode, leaking every body line.
@@ -746,6 +829,30 @@ mod tests {
         let output = redact_text(input);
         assert!(!output.contains("escaped-key-sentinel-1d3"), "{output}");
         assert!(output.contains(r#""name":"safe""#), "{output}");
+    }
+
+    #[test]
+    fn hyphenated_private_key_label_is_redacted() {
+        let input = concat!(
+            "-----BEGIN VENDOR-X PRIVATE KEY-----\n",
+            "vendor-key-sentinel-9e4\n",
+            "-----END VENDOR-X PRIVATE KEY-----\n",
+            "after=visible\n",
+        );
+        let output = redact_text(input);
+        assert!(!output.contains("vendor-key-sentinel-9e4"), "{output}");
+        assert!(output.contains("after=visible"), "{output}");
+    }
+
+    #[test]
+    fn long_malformed_marker_run_still_redacts_real_block() {
+        let mut input = "-----BEGIN ".repeat(100_000);
+        input.push_str("-----BEGIN RSA PRIVATE KEY-----\n");
+        input.push_str("malformed-key-sentinel-8c1\n");
+        input.push_str("-----END RSA PRIVATE KEY-----\n");
+        let output = redact_text(&input);
+        assert!(!output.contains("malformed-key-sentinel-8c1"), "{output}");
+        assert!(output.contains(REDACTED), "{output}");
     }
 
     #[test]
