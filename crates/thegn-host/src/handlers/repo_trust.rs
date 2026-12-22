@@ -195,7 +195,7 @@ pub(crate) fn resolve_env_trusted(
     // mounted at its real path, so the devcontainer's workspace folder is that
     // same path. No-op without a devcontainer.json.
     let devcontainer = if env.allows_devcontainer() {
-        overlay_devcontainer(cfg, repo_root, worktree, &mut env.sandbox)
+        overlay_devcontainer(cfg, db, &approvals, repo_root, worktree, &mut env.sandbox)
     } else {
         None
     };
@@ -234,8 +234,14 @@ fn subst_ctx<'a>(
 /// Mutates `sb` (image/build/compose/mounts/ports/env/init_script/prepare),
 /// logs any warnings, and surfaces pending `devcontainer.*` approvals the same
 /// way a `.thegn.toml` overlay does. No-op when there's no devcontainer.json.
+///
+/// Uses the caller's DB handle and the approvals it already read, so a launch
+/// neither reopens the state DB nor re-queries `repo_trust`, and the pending
+/// notification lands in the same (profile's) DB as the overlay's.
 fn overlay_devcontainer(
     cfg: &Config,
+    db: &Db,
+    approvals: &Approvals,
     repo_root: &Path,
     worktree: &str,
     sb: &mut SandboxConfig,
@@ -260,9 +266,7 @@ fn overlay_devcontainer(
         }
     };
     let config_identity = selected.identity.clone()?;
-    let Ok(db) = Db::open() else { return None };
     let root_s = repo_root.to_string_lossy().to_string();
-    let approvals = approvals_for(&db, &root_s);
     // A user-pinned source is authoritative. The provider consumes the raw
     // devcontainer file and cannot reproduce that image/build/compose choice,
     // so retain the native OCI path rather than silently replacing it.
@@ -283,13 +287,13 @@ fn overlay_devcontainer(
         sb,
         &ctx,
         worktree,
-        &approvals,
+        approvals,
         &allow_local_env,
     );
     for w in &outcome.warnings {
         tracing::warn!(target: "thegn::config_trust", "{w}");
     }
-    surface(&db, &root_s, worktree, &[], &outcome.pending);
+    surface(db, &root_s, worktree, &[], &outcome.pending);
     for key in &outcome.substitution.blocked_local_env {
         tracing::warn!(
             target: "thegn::config_trust",
@@ -972,6 +976,50 @@ mod tests {
             .filter(|note| note.source_ref.starts_with("zone-egress:"))
             .count();
         assert_eq!(zone_notes, 1);
+    }
+
+    #[test]
+    fn devcontainer_overlay_reuses_the_callers_db_handle() {
+        use thegn_core::store::NotificationStore;
+
+        // The default state DB is isolated (and empty): before the fix the
+        // devcontainer overlay reopened it, so its pending notification landed
+        // there instead of in the handle the launch passed in.
+        let state = crate::testenv::IsolatedState::new();
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join(".devcontainer")).unwrap();
+        std::fs::write(
+            root.path().join(".devcontainer/devcontainer.json"),
+            r#"{"image":"node:20","forwardPorts":[3000]}"#,
+        )
+        .unwrap();
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.sandbox.enabled = true;
+        let root_path = root.path().to_path_buf();
+        let loc = thegn_core::remote::GitLoc::from_db(&root_path.to_string_lossy(), None);
+        let db = thegn_core::db::Db::open_memory().unwrap();
+
+        resolve_env_trusted(
+            &cfg,
+            &root_path,
+            &loc,
+            &root_path.to_string_lossy(),
+            &EnvSelection::none(),
+            Some(&db),
+        )
+        .unwrap();
+
+        let notes = db.get_all_notifications(usize::MAX).unwrap();
+        assert!(
+            notes
+                .iter()
+                .any(|note| note.source_ref.starts_with("repo-trust:")),
+            "devcontainer pending request is surfaced through the caller's DB: {notes:?}"
+        );
+        assert!(
+            !state.state_home().join("thegn/thegn.db").exists(),
+            "the default state DB is never opened when a handle is supplied"
+        );
     }
 
     #[test]
