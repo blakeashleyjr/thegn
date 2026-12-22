@@ -330,15 +330,26 @@ pub fn remote_home(ssh: &SshTarget) -> Option<String> {
 
 /// Resolve the remote `$HOME` over ssh, preserving command diagnostics on failure.
 pub fn remote_home_diagnostic(ssh: &SshTarget) -> Result<String, String> {
+    remote_home_probe(ssh, std::ffi::OsStr::new("ssh"), GITLOC_READ_DEADLINE)
+}
+
+/// Run the `$HOME` probe over the given ssh executable. Tests drive this seam
+/// with a fake ssh program and a short deadline so the production argv, cap
+/// and timeout are what regress.
+fn remote_home_probe(
+    ssh: &SshTarget,
+    program: &std::ffi::OsStr,
+    deadline: Duration,
+) -> Result<String, String> {
     let mut argv = ssh.ssh_base(true);
     // `--` ends option parsing: a recorded host spelled `-oProxyCommand=…`
     // must stay a destination, never become a local ssh option.
     argv.push("--".into());
     argv.push(ssh.host.clone());
     argv.push(ssh_remote_command("printf %s \"$HOME\""));
-    let mut command = Command::new(&argv[0]);
+    let mut command = Command::new(program);
     command.args(&argv[1..]);
-    remote_home_from_command(command, GITLOC_READ_DEADLINE)
+    remote_home_from_command(command, deadline)
 }
 
 /// Most bytes accepted for a remote `$HOME` answer: far above any real path,
@@ -377,9 +388,12 @@ fn remote_home_from_command(mut command: Command, deadline: Duration) -> Result<
 
 /// Accept the remote's `$HOME` answer only when it is an absolute path with no
 /// control bytes: the remote host is untrusted, and its answer becomes stored
-/// remote paths and user-visible text.
+/// remote paths and user-visible text. The only tolerated deviation is at most
+/// one final newline; bytes are never lossily decoded or trimmed.
 fn remote_home_from_stdout(stdout: &[u8]) -> Result<String, String> {
-    let s = String::from_utf8_lossy(stdout).trim().to_string();
+    let s = std::str::from_utf8(stdout)
+        .map_err(|_| "ssh returned a $HOME that is not valid UTF-8".to_string())?;
+    let s = s.strip_suffix('\n').unwrap_or(s);
     if s.is_empty() {
         Err("ssh returned an empty $HOME".to_string())
     } else if !s.starts_with('/') || s.chars().any(char::is_control) {
@@ -388,7 +402,7 @@ fn remote_home_from_stdout(stdout: &[u8]) -> Result<String, String> {
                 .to_string(),
         )
     } else {
-        Ok(s)
+        Ok(s.to_string())
     }
 }
 
@@ -1990,10 +2004,19 @@ mod tests {
             remote_home_from_stdout(b"/home/dev\n"),
             Ok("/home/dev".into())
         );
+        assert_eq!(
+            remote_home_from_stdout(b"/home/dev"),
+            Ok("/home/dev".into())
+        );
         assert!(remote_home_from_stdout(b"  \n").is_err());
         for hostile in [
             &b"relative/home"[..],
             &b"."[..],
+            &b" /home/dev"[..],
+            &b"/home/dev\t"[..],
+            &b"/home/\xff"[..],
+            &b"/home/dev\r\n"[..],
+            &b"/home/dev\n\n"[..],
             &b"/home/\x1b[2Jdev"[..],
             &b"/home/dev\nWarning: injected"[..],
         ] {
@@ -2006,18 +2029,37 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn fake_ssh(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write fake ssh");
+        let mut permissions = std::fs::metadata(&path)
+            .expect("read fake ssh metadata")
+            .permissions();
+        permissions.set_mode(0o700);
+        std::fs::set_permissions(&path, permissions).expect("make fake ssh executable");
+        path
+    }
+
+    #[cfg(unix)]
     #[test]
     fn remote_home_probe_is_bounded_in_output_and_time() {
-        let mut endless = Command::new("sh");
-        endless.args(["-c", "while :; do printf /home/dev; done"]);
-        let error = remote_home_from_command(endless, Duration::from_secs(20))
+        let temp = tempfile::tempdir().expect("create fake ssh fixture");
+        let target = SshTarget::plain("user@example-host".into(), 22, false);
+
+        let endless = fake_ssh(
+            temp.path(),
+            "ssh-endless",
+            "while :; do printf /home/dev; done",
+        );
+        let error = remote_home_probe(&target, endless.as_os_str(), Duration::from_secs(20))
             .expect_err("an endless $HOME answer must be cut off");
         assert!(error.contains("more than"), "{error}");
 
-        let mut hung = Command::new("sh");
-        hung.args(["-c", "sleep 30"]);
+        let hung = fake_ssh(temp.path(), "ssh-hung", "sleep 30");
         let started = std::time::Instant::now();
-        let error = remote_home_from_command(hung, Duration::from_millis(200))
+        let error = remote_home_probe(&target, hung.as_os_str(), Duration::from_millis(200))
             .expect_err("a remote that never answers must time out");
         assert!(error.contains("did not report"), "{error}");
         assert!(
@@ -2026,20 +2068,39 @@ mod tests {
             started.elapsed()
         );
 
-        let mut ok = Command::new("sh");
-        ok.args(["-c", "printf /home/dev"]);
+        let ok = fake_ssh(temp.path(), "ssh-ok", "printf /home/dev");
         assert_eq!(
-            remote_home_from_command(ok, Duration::from_secs(20)),
+            remote_home_probe(&target, ok.as_os_str(), Duration::from_secs(20)),
             Ok("/home/dev".to_string())
         );
 
-        let mut failed = Command::new("sh");
-        failed.args(["-c", "echo denied >&2; exit 255"]);
-        let error = remote_home_from_command(failed, Duration::from_secs(20)).unwrap_err();
+        let failed = fake_ssh(temp.path(), "ssh-failed", "echo denied >&2; exit 255");
+        let error = remote_home_probe(&target, failed.as_os_str(), Duration::from_secs(20))
+            .unwrap_err();
         assert!(
             error.contains("status 255") && error.contains("denied"),
             "{error}"
         );
+
+        let log = temp.path().join("argv");
+        let argv_body = format!(
+            "for arg in \"$@\"; do printf '%s\\n' \"$arg\"; done > {}\nprintf /home/dev",
+            util::sh_quote(&log.to_string_lossy())
+        );
+        let recording = fake_ssh(temp.path(), "ssh-recording", &argv_body);
+        let hostile = SshTarget::plain("-oProxyCommand=touch /tmp/thegn-pwned".into(), 22, false);
+        assert_eq!(
+            remote_home_probe(&hostile, recording.as_os_str(), Duration::from_secs(20)),
+            Ok("/home/dev".to_string())
+        );
+        let recorded = std::fs::read_to_string(&log).expect("read recorded ssh argv");
+        let args: Vec<&str> = recorded.lines().collect();
+        let hostile = "-oProxyCommand=touch /tmp/thegn-pwned";
+        let host_at = args
+            .iter()
+            .position(|arg| *arg == hostile)
+            .expect("host in recorded argv");
+        assert!(host_at > 0 && args[host_at - 1] == "--", "{args:?}");
     }
 
     #[test]
