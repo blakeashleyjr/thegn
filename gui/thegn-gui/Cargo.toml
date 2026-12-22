@@ -1,0 +1,110 @@
+[package]
+name = "thegn-gui"
+description = "thegn graphical client: app shell over thegn-gfx (desktop via winit, browser via wasm)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+# The library is an rlib; web/build.sh asks for a cdylib explicitly
+# (`cargo rustc --crate-type cdylib`) so native builds never link one.
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "thegn-gui"
+path = "src/main.rs"
+
+[dependencies]
+thegn-gfx.workspace = true
+winit.workspace = true
+wgpu.workspace = true
+log.workspace = true
+web-time.workspace = true
+futures.workspace = true
+serde_json.workspace = true
+serde.workspace = true
+unicode-width.workspace = true
+# Root-workspace crates, path-depended (they are not gui workspace members).
+thegn-term = { path = "../../crates/thegn-term" }
+thegn-client = { path = "../../crates/thegn-client" }
+thegn-ui-core = { path = "../../crates/thegn-ui-core" }
+thegn-proto = { path = "../../crates/thegn-proto" }
+
+[features]
+default = []
+a11y = ["dep:accesskit", "dep:accesskit_winit"]
+
+[target.'cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))'.dependencies.accesskit]
+version = "0.25"
+optional = true
+
+[target.'cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))'.dependencies.accesskit_winit]
+version = "0.34"
+optional = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+pollster.workspace = true
+toml.workspace = true
+sha2.workspace = true
+libc.workspace = true
+thegn-media = { path = "../../crates/thegn-media" }
+env_logger = { version = "0.11", default-features = false, features = [
+  "auto-color",
+] }
+tokio = { version = "1", features = ["rt", "net", "time", "sync", "macros"] }
+
+[target.'cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))'.dependencies]
+# Paste (Ctrl+Shift+V / Shift+Insert). X11 + the Wayland data-control protocol.
+arboard = { version = "3", default-features = false, features = [
+  "wayland-data-control",
+] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+# Android launches this library through NativeActivity. Winit disables this
+# backend by default, so make the activity entry point an explicit target
+# dependency feature.
+winit = { version = "0.30.13", features = ["android-native-activity"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen.workspace = true
+wasm-bindgen-futures.workspace = true
+js-sys.workspace = true
+web-sys = { workspace = true, features = [
+  "Window",
+  "Document",
+  "Element",
+  "Node",
+  "NodeList",
+  "HtmlElement",
+  "HtmlCanvasElement",
+  "HtmlTextAreaElement",
+  "CompositionEvent",
+  "InputEvent",
+  "CssStyleDeclaration",
+  "EventTarget",
+  "Event",
+  "PointerEvent",
+  "KeyboardEvent",
+  "KeyboardEventInit",
+  "Location",
+  "History",
+  "Storage",
+  "MediaQueryList",
+  "VisibilityState",
+  "console",
+] }
+console_error_panic_hook = "0.1"
+
+# Tests only: property tests, and the software renderer (`cpu`) so the app can
+# be rendered to PNG goldens with no GPU. Dev-dependency features never reach a
+# normal or wasm build.
+[dev-dependencies]
+proptest.workspace = true
+pollster.workspace = true
+thegn-gfx = { workspace = true, features = ["cpu"] }
+
+[lints]
+workspace = true

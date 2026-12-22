@@ -132,6 +132,13 @@ MAY override the effective priority, restrict the delivery channels, mute the
 ephemeral channels, drop the notification entirely, or set a sound. Rules with
 no matching selector are wildcards; evaluation MUST stop after a rule marked
 `stop`.
+A rule's `min_priority` and `set_priority` SHALL each be `info`, `notice`, or
+`alert`, matched case-insensitively with surrounding whitespace trimmed (the
+`Priority::parse` contract); any other value MUST fail config validation for
+global, profile, and repo-overlay rules, because an unparsed `min_priority`
+selector would otherwise match every priority. A tolerant loader SHALL treat a
+present but unparseable `min_priority` as a non-match rather than a wildcard,
+so an invalid rule never silently widens to every priority.
 
 #### Scenario: Mute by worktree
 
@@ -143,6 +150,12 @@ no matching selector are wildcards; evaluation MUST stop after a rule marked
 
 - **WHEN** a rule matches a `message` regex with `drop = true`
 - **THEN** the matching notification is neither recorded nor delivered
+
+#### Scenario: Misspelled rule priority
+
+- **WHEN** a rule sets `min_priority = "allert"` with `drop = true`
+- **THEN** config validation reports the rule index and the value; the rule
+  does not silently apply to every priority
 
 #### Scenario: Rule promotes priority
 
@@ -399,6 +412,28 @@ provider applies its payload bound. `telegram`,
 - **THEN** CommonMark HTML/entity syntax and Discord masked-link syntax remain
   escaped in the rendered `message`, including at the Discord payload limit
 
+### Requirement: Ntfy token refs fail closed
+
+An ntfy sink with a non-empty `token` SecretRef that cannot be resolved in the
+current environment SHALL fail closed: no provider is built, no unauthenticated
+POST is sent, and the sink's messages count as dead letters (logged by name,
+never by endpoint or secret value). An intentionally empty token SHALL remain a
+valid public topic for ordinary notifications, but MUST NOT carry approval
+nonces.
+
+#### Scenario: Unresolved ntfy token ref refuses delivery
+
+- **WHEN** an ntfy sink configures `token = "env:UNSET_TOKEN"` and the
+  environment variable is unset
+- **THEN** provider construction fails, no authorization-less notification is
+  sent, and phone approvals publish no nonce
+
+#### Scenario: Public topic remains usable for ordinary notifications
+
+- **WHEN** an ntfy sink has an empty token
+- **THEN** ordinary delivery still uses the public topic without an
+  Authorization header, while approval pushes skip it
+
 ### Requirement: Webhook endpoints remain secret
 
 Discord, Slack, and generic webhook endpoints SHALL be configured only through
@@ -561,6 +596,35 @@ next hydration.
 - **THEN** the live per-session attention state for that worktree is deleted and
   the worktree does not return to the needs-you state on the next hydration
 
+### Requirement: Native inbox rows stay scoped to their account
+
+The Notifications section SHALL display native inbox rows with the account
+parsed from each row's source reference. Provider item ids SHALL be scoped by
+account, so equal ids from different accounts remain distinct. A failed account
+refresh SHALL preserve its last good rows and read state, expose that account's
+error beside other accounts' rows, and leave their rows and state unchanged.
+These rows and read states SHALL remain account-scoped after the database is
+reopened.
+
+#### Scenario: Repeated item ids survive a cross-account failed refresh and restart
+
+- **WHEN** `work` and `personal` contain an item with the same provider id,
+  `work`'s row is marked read, `personal` fails its next refresh, and `empty`
+  successfully returns no items
+- **THEN** reopening the database preserves both account-specific rows and
+  their separate read states; `work` and `empty` record the second tick as
+  their latest successful refresh while `personal` retains the first tick;
+  the Notifications section resolves each visible selection to its own account
+  and item, displays `personal`'s error beside `work`'s row, and adds no row
+  for `empty`
+
+#### Scenario: An empty account and a failed account do not hide good rows
+
+- **WHEN** one account returns no items, another account refreshes successfully,
+  and a third account fails
+- **THEN** the empty account adds no item row, the successful account's rows
+  remain visible, and the failed account's error is visible in the section
+
 ### Requirement: Per-event sound mapping
 
 `[notifications.sound.per_kind]` SHALL map the snake_case names from
@@ -574,6 +638,9 @@ file. Bare pack names, relative paths, and commands SHALL be rejected for
 per-kind values. `always_kinds` and `per_kind` selectors SHALL exactly match
 catalog names; padded, unknown, or otherwise invalid names SHALL fail
 validation, with a did-you-mean suggestion for unknown names when applicable.
+`per_priority` keys SHALL exactly match `info`, `notice`, or `alert`; any
+other key SHALL fail validation because command-mode routing would never
+select it.
 
 #### Scenario: Two kinds, two sounds
 
@@ -654,7 +721,8 @@ completion slot, capability-catalog row, or SQLite state.
 An approval request SHALL be stored as an `agent_attention` notification row
 without a schema change. The Lead MUST NOT be able to resolve it.
 Phone approval pushes SHALL use only topics with `env:` or `file:` token
-references across both legacy push fields and named sinks. A public topic MAY
+references that resolve in the current environment, across both legacy push
+fields and named sinks. A public topic or an unresolved/refused token ref MAY
 remain configured for ordinary notifications, while `thegn doctor` warns that
 it cannot carry phone approvals.
 

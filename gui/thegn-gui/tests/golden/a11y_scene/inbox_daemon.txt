@@ -1,0 +1,9 @@
+window "thegn"
+  dialog "Notifications inbox" [modal]
+    button "Close" (actionable)
+    button "Mark all read" (actionable)
+    button "Clear" [disabled] -- "There are no client notifications to clear"
+    listbox "Notifications"
+      listboxoption "A read notification" [focused, selected] (actionable)
+      listboxoption "Unread: Build failed: Tests need attention." (actionable)
+      listboxoption "Unread: Review requested: The review has a long detail line that wraps into the second row line." (actionable)

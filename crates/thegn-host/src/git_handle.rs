@@ -19,6 +19,14 @@ pub fn install(cfg: &Config) {
     let _ = GIT.set(thegn_svc::git::backend_for(cfg.git.backend));
 }
 
+/// Test seam: install `backend` as the process-wide read engine. Only the
+/// first install of a process wins (the slot is a `OnceLock`), so a test that
+/// needs its own engine must run in its own process, as under nextest.
+#[cfg(test)]
+pub(crate) fn install_for_test(backend: Arc<dyn GitBackend>) -> bool {
+    GIT.set(backend).is_ok()
+}
+
 /// The read engine.
 pub fn get() -> Arc<dyn GitBackend> {
     GIT.get_or_init(|| thegn_svc::git::backend_for(Default::default()))

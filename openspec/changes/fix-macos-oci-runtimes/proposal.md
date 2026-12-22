@@ -17,6 +17,9 @@ unverified.
 - Add a private, collision-safe macOS evidence runner and hermetic self-test.
 - Record the Apple and OCI runtime results needed by WS05-P0-02, P0-04, P0-05,
   and WS02-P3-08.
+- Keep the named downstream roadmap visible in this change: WS05-P0-02 through
+  WS05-P0-05 and WS05-P6-02 through WS05-P6-06 consume this harness or its
+  evidence as their dependencies are implemented.
 - Treat startup errors, missing positive controls, and timeouts as
   inconclusive. Only explicit network-denial results after successful controls
   may support the internal-network isolation decision.

@@ -70,22 +70,57 @@ pub(crate) mod worktree_delete;
 pub(crate) mod worktree_launch;
 pub(crate) mod worktree_rename;
 
-/// Persist a first-launch keymap-preset choice (item 621) to `ui_state` and
-/// record it on `cfg`, returning the status line to show. The caller rebuilds
-/// the live keymap from `cfg` (that reassignment stays on the loop). Extracted
-/// from the pinned `run.rs`.
+/// Remember the first-launch keymap-preset choice (item 621) in the client
+/// preferences, so the picker is not shown again. Choosing "default" is a
+/// choice too: it records that the user was asked.
+pub(crate) fn remember_keymap_preset(preset: &str) {
+    crate::client_prefs::update(|prefs| prefs.keymap.preset = Some(preset.to_string()));
+}
+
+/// Persist a first-launch keymap-preset choice (item 621) and record it on
+/// `cfg`, returning the status line to show. The caller rebuilds the live
+/// keymap from `cfg` (that reassignment stays on the loop). Extracted from the
+/// pinned `run.rs`.
 pub(crate) fn apply_keymap_preset(preset: &str, cfg: &mut thegn_core::config::Config) -> String {
-    let preset_to_store = preset.to_string();
-    crate::db_task::persist(move |db| {
-        use thegn_core::store::WorkspaceStore;
-        if let Err(error) = db.set_ui_state("", "keymap_preset", &preset_to_store) {
-            tracing::debug!(target: "thegn::keymap", %error, "could not persist keymap preset");
-        }
-    });
+    remember_keymap_preset(preset);
     cfg.keymap_preset = preset.to_string();
     if preset == "default" {
         "Keymap: thegn defaults".into()
     } else {
         format!("Keymap preset: {preset}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn choosing_a_preset_is_remembered_and_applied() {
+        crate::client_prefs::reset_for_test();
+        let mut cfg = thegn_core::config::Config::default();
+        let status = apply_keymap_preset("vim", &mut cfg);
+        assert_eq!(status, "Keymap preset: vim");
+        assert_eq!(cfg.keymap_preset, "vim");
+        assert_eq!(crate::client_prefs::keymap_preset().as_deref(), Some("vim"));
+    }
+
+    #[test]
+    fn choosing_the_default_is_a_remembered_choice_too() {
+        crate::client_prefs::reset_for_test();
+        let mut cfg = thegn_core::config::Config::default();
+        assert_eq!(
+            apply_keymap_preset("default", &mut cfg),
+            "Keymap: thegn defaults"
+        );
+        assert_eq!(
+            crate::client_prefs::keymap_preset().as_deref(),
+            Some("default")
+        );
+        remember_keymap_preset("vscode");
+        assert_eq!(
+            crate::client_prefs::keymap_preset().as_deref(),
+            Some("vscode")
+        );
     }
 }

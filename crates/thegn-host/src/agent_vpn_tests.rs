@@ -237,6 +237,24 @@ fn tunnel_only_refusal_precedes_launch_effects() {
 }
 
 #[test]
+fn vpn_teardown_uses_the_config_profile_container_name() {
+    let path = "/wt/vpn-profile";
+    let work = thegn_core::sandbox::container_name_for_path_with_profile(
+        std::path::Path::new(path),
+        Some("work"),
+    );
+    assert_eq!(vpn_teardown_container_name(path, "work"), work);
+    assert_eq!(vpn_teardown_container_name(path, " work "), work);
+    assert_ne!(
+        vpn_teardown_container_name(path, "work"),
+        thegn_core::sandbox::container_name_for_path_with_profile(
+            std::path::Path::new(path),
+            None,
+        )
+    );
+}
+
+#[test]
 fn drifted_sidecar_is_refused_and_not_rolled_back() {
     let mut spec = vpn_spec(VpnOnError::Fail);
     let mut provider = fake(false);

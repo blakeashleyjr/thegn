@@ -4,9 +4,13 @@ members = [
   "crates/thegn-cas",
   "crates/thegn-guest-proto",
   "crates/thegn-sandbox-proto",
+  "crates/thegn-proto",
   "crates/thegn-job-spec",
   "crates/thegn-jobs",
   "crates/thegn-lease",
+  "crates/thegn-ui-core",
+  "crates/thegn-term",
+  "crates/thegn-client",
   "crates/thegn-core",
   "crates/thegn-svc",
   "crates/thegn-metrics",
@@ -23,12 +27,17 @@ members = [
 # drops a scratch checkout at apps/ or vendor/, cargo must not absorb it into
 # this workspace when a command runs from an arbitrary cwd. mobile/ holds
 # standalone Android packages with their own lockfiles.
-exclude = ["apps", "vendor", "mobile"]
+exclude = ["apps", "vendor", "mobile", "gui"]
 
 [patch.crates-io]
 # THE-618: preserve cleanup after PTY hangup without a panic in Drop.
 # Exact 0.23.3 release + destructor-only fix; provenance in vendor/termwiz/PATCH.md.
 termwiz = { path = "vendor/termwiz" }
+# add-native-client 3.1: exact 0.26.0 release with the PTY/event-loop/thread
+# modules behind a default-on `pty` feature, so `thegn-term` (which opts out)
+# builds for wasm32-unknown-unknown. Provenance in vendor/alacritty_terminal/PATCH.md.
+# The gui/ workspace carries the same entry.
+alacritty_terminal = { path = "vendor/alacritty_terminal" }
 
 [workspace.package]
 version = "0.1.0-alpha.183"
@@ -43,6 +52,9 @@ repository = "https://github.com/blakeashleyjr/thegn"
 rust-version = "1.96"
 
 [workspace.dependencies]
+# Terminal QR rendering for `thegn pair direct new --qr` (THE-3137); defaults off
+# drop the image/svg renderers — only the module matrix is used.
+qrcode = { version = "0.14", default-features = false }
 unicode-segmentation = "1"
 unicode-width = "0.2"
 # --- shared domain/runtime deps ---
@@ -201,10 +213,12 @@ windows-sys = { version = "0.101", features = [
   "Win32_System_JobObjects",
   "Win32_System_Pipes",
   "Win32_System_Diagnostics_ToolHelp",
+  "Win32_System_Diagnostics_Debug",
   "Win32_Storage_FileSystem",
   "Win32_Security_Authorization",
   "Win32_System_SystemServices",
   "Win32_System_IO",
+  "Wdk_System_Threading",
 ] }
 # --- HTTP server (daemon control plane / `thegn serve`). ---
 axum = "0.8"
@@ -228,6 +242,9 @@ regex = "1"
 # Keep the native, local-only Git reader on the feature set its callers use.
 # In particular, `extras` also enables credentials, archive/worktree mutation,
 # blame and mailmap support, none of which the service uses.
+# Already beyond THE-680's 0.87.1 baseline. Keep the current feature set while
+# THE-673's native-vs-CLI benchmark gate remains undetermined; re-check by
+# 2027-03-01 or when that benchmark records a recommendation.
 gix = { version = "0.91", default-features = false, features = [
   "max-performance",
   "comfort",
@@ -270,6 +287,10 @@ thegn-svc = { path = "crates/thegn-svc" }
 thegn-metrics = { path = "crates/thegn-metrics" }
 thegn-media = { path = "crates/thegn-media" }
 thegn-sandbox-proto = { path = "crates/thegn-sandbox-proto" }
+thegn-proto = { path = "crates/thegn-proto" }
+thegn-ui-core = { path = "crates/thegn-ui-core" }
+thegn-term = { path = "crates/thegn-term" }
+thegn-client = { path = "crates/thegn-client" }
 thegn-proc = { path = "crates/thegn-proc" }
 # --- dev/bench tooling ---
 criterion = { version = "0.8", features = ["html_reports"] }

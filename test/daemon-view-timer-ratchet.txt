@@ -1,0 +1,7 @@
+# Daemon view timer ratchet: view code never polls with timer loops or detached
+# tasks; timed refresh belongs to the registry's subscriber-scoped pacer.
+# Shrink-only. Move new timers into that pacer and delete the entry; update with
+# `just ratchet-update` (the ratchet runs in `just lint`).
+
+crates/thegn-host/src/daemon/view_calendar.rs
+crates/thegn-host/src/daemon/view_weather.rs

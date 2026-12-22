@@ -26,7 +26,8 @@ use std::sync::{Arc, Mutex};
 use serde_json::Value;
 use tokio::sync::{Notify, mpsc};
 
-use thegn_core::config::Config;
+use thegn_core::config::{Config, PushKind};
+use thegn_core::config_push::PushSinkConfig;
 use thegn_core::push_inbox::{self, Counters, Outcome, RateLimiter, ReplayGuard};
 use thegn_core::store::ControlStore;
 use thegn_svc::control::PushedNote;
@@ -41,6 +42,20 @@ use super::service::{DaemonService, SharedDb};
 const MAX_EXEC_PER_MINUTE: u32 = 30;
 /// Backlog of raw messages buffered between the subscriber and the executor.
 const RAW_BUFFER: usize = 256;
+
+/// Build the explicit reply sink from the inbox's ntfy server/token and reply
+/// topic. Named outbound sinks are ignored so a reply never goes to a
+/// different chat audience.
+fn reply_sink(push: &thegn_core::config::PushConfig, reply_topic: &str) -> PushSinkConfig {
+    PushSinkConfig {
+        name: "inbox-reply".into(),
+        kind: PushKind::Ntfy,
+        server: push.server.clone(),
+        topic: reply_topic.trim().to_string(),
+        token: push.token.clone(),
+        ..PushSinkConfig::default()
+    }
+}
 
 /// Start the command inbox if (and only if) it is enabled and validly
 /// configured. A no-op — with a logged reason — otherwise. Spawns two daemon
@@ -79,13 +94,13 @@ pub fn spawn(
     // separate.
     let subscriber = NtfySubscriber::new(&push.server, &inbox.topic, push.resolved_token());
 
-    // Optional reply publisher, pointed at the reply topic.
+    // Optional reply publisher, always targeting the explicit inbox reply
+    // topic on the outbound ntfy server/token, never a named outbound sink.
     let reply_provider: Option<Box<dyn PushProvider>> = if inbox.reply_topic.trim().is_empty() {
         None
     } else {
-        let mut rc = push.clone();
-        rc.topic = inbox.reply_topic.clone();
-        thegn_svc::push::provider_for(&rc)
+        let sink = reply_sink(push, &inbox.reply_topic);
+        thegn_svc::push::provider_for_sink(&sink)
     };
 
     let state = ControlState {
@@ -109,6 +124,8 @@ pub fn spawn(
         lead_listener: false,
         // Implicit admin, never a Lead token: nothing to slide.
         lead_token_ttl_secs: 0,
+        device_token_idle_secs: 0,
+        device_token_max_secs: 0,
     };
 
     let (raw_tx, raw_rx) = mpsc::channel::<String>(RAW_BUFFER);
@@ -195,17 +212,15 @@ async fn execute_loop(
             continue;
         }
 
-        // Dispatch through the SAME control router the API serves. The catalog
-        // id → (method, path, body) mapping is the shared `build_call` spine.
-        let params = acc.params.as_object().cloned().unwrap_or_default();
-        let (method, path, body) = match build_call(&acc.cap, params) {
-            Ok(t) => t,
+        // Dispatch through the SAME control router the API serves, as an
+        // ADMITTED caller (never the local owner): see `execute_admitted`.
+        let (status, result) = match execute_admitted(&state, &acc).await {
+            Ok(done) => done,
             Err(e) => {
                 tracing::warn!(target: "thegn::push", cap = %acc.cap, error = %e, "inbox dispatch build failed");
                 continue;
             }
         };
-        let (status, result) = dispatch_local(state.clone(), &acc.cap, method, &path, body).await;
         tracing::info!(
             target: "thegn::push",
             cap = %acc.cap,
@@ -242,6 +257,23 @@ async fn execute_loop(
     );
 }
 
+/// Run one admitted envelope through the control router. This is the ONLY
+/// place the inbox dispatches, and it dispatches with `dispatch_local`: the
+/// envelope came from a REMOTE sender, so the handlers must see
+/// `AuthCtx::admitted` (the one capability, at its scope, no user-level
+/// topics, never the whole report). `dispatch_owner` is the local owner's own
+/// handle and must never be used here; `inbox_dispatch_is_admitted_only` pins
+/// that, and so does the `control-locality` ratchet. The catalog id →
+/// (method, path, body) mapping is the shared `build_call` spine.
+pub(super) async fn execute_admitted(
+    state: &ControlState,
+    acc: &push_inbox::Accepted,
+) -> Result<(axum::http::StatusCode, Value), String> {
+    let params = acc.params.as_object().cloned().unwrap_or_default();
+    let (method, path, body) = build_call(&acc.cap, params)?;
+    Ok(dispatch_local(state.clone(), &acc.cap, method, &path, body).await)
+}
+
 /// Record a phone-initiated command in the notification inbox for auditability.
 /// Best-effort: a failure here must never disrupt the inbox.
 async fn record_audit(state: &ControlState, cap: &str, ok: bool) {
@@ -271,4 +303,86 @@ async fn publish_reply(provider: &dyn PushProvider, body: String) {
     };
     // best-effort: a failed reply publish never affects command execution.
     let _ = provider.publish(&msg).await;
+}
+
+#[cfg(test)]
+mod tests {
+    /// The production text of this file, without this test module.
+    fn production() -> &'static str {
+        include_str!("inbox.rs")
+            .split_once("\n#[cfg(test)]")
+            .expect("a test module follows the production code")
+            .0
+    }
+
+    /// The inbox runs a remote sender's envelope: it dispatches as an admitted
+    /// caller through `execute_admitted` and never as the local owner. A
+    /// refactor that reads `dispatch_owner` as "the daemon's own call" would
+    /// turn every HMAC-valid envelope back into the owner.
+    #[test]
+    fn inbox_dispatch_is_admitted_only() {
+        let code: String = production()
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !code.contains("dispatch_owner"),
+            "the push inbox must never dispatch as the local owner"
+        );
+        assert_eq!(
+            code.matches("dispatch_local(").count(),
+            1,
+            "exactly one dispatch site, inside execute_admitted"
+        );
+        let helper = code
+            .split_once("async fn execute_admitted")
+            .expect("execute_admitted exists")
+            .1;
+        assert!(helper.contains("dispatch_local("));
+        assert!(
+            code.contains("execute_admitted(&state, &acc)"),
+            "the executor loop must dispatch through execute_admitted"
+        );
+    }
+
+    #[test]
+    fn reply_sink_uses_explicit_inbox_target_not_named_sinks() {
+        use super::reply_sink;
+        use thegn_core::config::PushConfig;
+        use thegn_core::config_push::PushSinkConfig;
+        use thegn_svc::push::{PushProvider, provider_for_sink};
+
+        let named = PushConfig {
+            kind: thegn_core::config::PushKind::Ntfy,
+            server: "https://ntfy.example".into(),
+            topic: "outbound".into(),
+            sinks: vec![PushSinkConfig {
+                name: "slack".into(),
+                kind: thegn_core::config::PushKind::Slack,
+                url: "env:UNSET_SLACK_REPLY_TEST".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let sink = reply_sink(&named, "inbox-replies");
+        assert_eq!(sink.kind, thegn_core::config::PushKind::Ntfy);
+        assert_eq!(sink.server, "https://ntfy.example");
+        assert_eq!(sink.topic, "inbox-replies");
+        assert_eq!(sink.token, named.token);
+        let provider = provider_for_sink(&sink).expect("public reply topic builds ntfy provider");
+        assert_eq!(provider.kind(), thegn_core::config::PushKind::Ntfy);
+
+        let legacy = PushConfig {
+            kind: thegn_core::config::PushKind::Ntfy,
+            server: "https://ntfy.example".into(),
+            topic: "outbound".into(),
+            ..Default::default()
+        };
+        let legacy_sink = reply_sink(&legacy, "inbox-replies");
+        assert_eq!(legacy_sink.kind, thegn_core::config::PushKind::Ntfy);
+        assert_eq!(legacy_sink.server, "https://ntfy.example");
+        assert_eq!(legacy_sink.topic, "inbox-replies");
+        assert_eq!(legacy_sink.token, legacy.token);
+    }
 }

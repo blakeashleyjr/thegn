@@ -9,7 +9,7 @@
 //!
 //! [`AppTile`]: tg_kit::AppTile
 
-use termwiz::cell::{AttributeChange, Blink, Intensity, Underline};
+use termwiz::cell::{Blink, CellAttributes, Intensity, Underline};
 use termwiz::color::{ColorAttribute, SrgbaTuple};
 use termwiz::surface::{Change, Position, Surface};
 use tg_kit::ratatui::buffer::Buffer;
@@ -104,16 +104,20 @@ impl CellStyle {
 }
 
 fn emit_style(surface: &mut Surface, s: CellStyle) {
-    surface.add_change(Change::Attribute(AttributeChange::Foreground(s.fg)));
-    surface.add_change(Change::Attribute(AttributeChange::Background(s.bg)));
-    surface.add_change(Change::Attribute(AttributeChange::Intensity(s.intensity)));
-    surface.add_change(Change::Attribute(AttributeChange::Underline(s.underline)));
-    surface.add_change(Change::Attribute(AttributeChange::Italic(s.italic)));
-    surface.add_change(Change::Attribute(AttributeChange::StrikeThrough(
-        s.strikethrough,
-    )));
-    surface.add_change(Change::Attribute(AttributeChange::Blink(s.blink)));
-    surface.add_change(Change::Attribute(AttributeChange::Invisible(s.invisible)));
+    // One `AllAttributes` instead of eight `Attribute` changes per style run,
+    // matching `compositor::emit_style`: fewer change objects in the surface's
+    // per-frame change log, and each run starts from a clean baseline.
+    let mut attrs = CellAttributes::default();
+    attrs
+        .set_foreground(s.fg)
+        .set_background(s.bg)
+        .set_intensity(s.intensity)
+        .set_underline(s.underline)
+        .set_italic(s.italic)
+        .set_strikethrough(s.strikethrough)
+        .set_blink(s.blink)
+        .set_invisible(s.invisible);
+    surface.add_change(Change::AllAttributes(attrs));
 }
 
 fn flush_run(surface: &mut Surface, run: &mut String) {
@@ -179,8 +183,10 @@ pub fn blit(surface: &mut Surface, buf: &Buffer, rect: Rect) {
                 row_started = true;
             }
             run.push_str(sym);
-            if sym != " " && source_width > paint_width {
-                run.push_str(&" ".repeat(source_width - paint_width));
+            if sym != " " {
+                for _ in 0..source_width.saturating_sub(paint_width) {
+                    run.push(' ');
+                }
             }
         }
     }
@@ -317,6 +323,36 @@ mod tests {
         assert_eq!(row[1], " ", "source column was not preserved: {row:?}");
         assert_eq!(row[2], "x", "following glyph shifted: {row:?}");
         assert_eq!(row[3], "y", "following glyph shifted: {row:?}");
+    }
+
+    #[test]
+    fn blit_emits_one_all_attributes_change_per_style_run() {
+        let mut buf = Buffer::empty(RRect::new(0, 0, 2, 1));
+        buf.set_string(0, 0, "ab", Style::default().fg(RColor::Red));
+        let mut surface = Surface::new(2, 1);
+        surface.add_change(Change::Title("t".into()));
+        let start = surface.current_seqno();
+        blit(
+            &mut surface,
+            &buf,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 2,
+                rows: 1,
+            },
+        );
+        let (_, changes) = surface.get_changes(start);
+        let attribute_changes = changes
+            .iter()
+            .filter(|change| matches!(change, Change::Attribute(_)))
+            .count();
+        let all_attributes = changes
+            .iter()
+            .filter(|change| matches!(change, Change::AllAttributes(_)))
+            .count();
+        assert_eq!(attribute_changes, 0, "changes: {changes:?}");
+        assert_eq!(all_attributes, 1, "changes: {changes:?}");
     }
 
     #[test]
