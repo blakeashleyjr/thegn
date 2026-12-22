@@ -399,8 +399,13 @@ fn isolation_for(
     // already rejects every OCI backend there except the aspirational
     // `Backend::Wsl` stub, and reclassifying a backend that cannot run would be
     // claiming thought we have not done.
+    //
+    // Verified engines only, for the same reason: the reserved `smol`/`wsl`
+    // kinds are OCI-family rows with no engine behind them, so there is no VM
+    // to credit and they keep the shared-kernel under-promise below.
     if matches!(placement, Placement::Local)
         && backend.is_oci()
+        && backend.verified()
         && os == crate::sandbox_backend::HostOs::MacOs
     {
         return IsolationClass::GuestKernel;
@@ -1202,6 +1207,32 @@ mod tests {
             .isolation,
             IsolationClass::UserspaceKernel
         );
+    }
+
+    #[test]
+    fn macos_does_not_raise_unverified_reserved_oci_backends() {
+        // `smol` and `wsl` are OCI-family rows that are reserved and unverified:
+        // nothing ever ran them, so the macOS "the engine runs in a VM" raise
+        // must not hand them a guest kernel they never proved. They report the
+        // same under-promised class on every host OS.
+        for backend in [Backend::Smol, Backend::Wsl] {
+            assert!(backend.is_oci() && !backend.verified(), "{backend:?}");
+            for os in ALL_OS {
+                assert_eq!(
+                    Capabilities::from_parts_on(
+                        backend,
+                        &Placement::Local,
+                        Network::Nat,
+                        false,
+                        None,
+                        os,
+                    )
+                    .isolation,
+                    IsolationClass::SharedKernel,
+                    "{backend:?} on {os:?}"
+                );
+            }
+        }
     }
 
     #[test]

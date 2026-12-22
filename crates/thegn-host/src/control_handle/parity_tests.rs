@@ -433,6 +433,24 @@ async fn script(h: &ControlHandle) -> Vec<String> {
         )
     ));
     t.push(format!(
+        "connection action on an unregistered worktree: {}",
+        refusal(
+            &h.connections_act(thegn_svc::control::ConnectionActionReq {
+                worktree: "/not/registered".into(),
+                provider: "claude".into(),
+                account: "work".into(),
+                client: "claude".into(),
+                owner_kind: thegn_svc::control::ConnectionOwnerKind::Provider,
+                owner: "agent-accounts".into(),
+                scope: "credential home".into(),
+                capabilities: vec!["agent:login".into()],
+                action: thegn_svc::control::ConnectionAction::Disconnect,
+            })
+            .await
+            .unwrap_err()
+        )
+    ));
+    t.push(format!(
         "worktree remove of an unregistered one: {}",
         refusal(
             &h.worktree_remove(WorktreeRemoveReq {

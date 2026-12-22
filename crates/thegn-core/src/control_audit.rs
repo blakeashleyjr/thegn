@@ -75,7 +75,6 @@ pub fn bounded_target(target: &str) -> &str {
         OVERSIZED_TARGET_MARKER
     }
 }
-
 /// One audit record. Borrows its strings — built at the handler and emitted
 /// immediately, never stored.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -230,5 +229,24 @@ mod tests {
     #[test]
     fn device_policy_outcome_has_a_stable_string() {
         assert_eq!(AuditOutcome::DevicePolicy.as_str(), "device_policy");
+    }
+
+    #[test]
+    fn audit_record_target_is_bounded_and_utf8_safe() {
+        let short =
+            AuditRecord::for_verb("p", "l", Verb::GitCommit, "/w/feature", AuditOutcome::Ok);
+        assert_eq!(short.target, "/w/feature");
+
+        let long = "a".repeat(MAX_AUDIT_TARGET_BYTES + 44);
+        let bounded = AuditRecord::for_verb("p", "l", Verb::GitCommit, &long, AuditOutcome::Ok);
+        assert_eq!(bounded.target, OVERSIZED_TARGET_MARKER);
+        assert!(bounded.target.len() <= MAX_AUDIT_TARGET_BYTES);
+
+        // A three-byte character straddling the byte cap is dropped whole.
+        let multibyte = "€".repeat(100);
+        let bounded =
+            AuditRecord::for_verb("p", "l", Verb::GitCommit, &multibyte, AuditOutcome::Ok);
+        assert_eq!(bounded.target, OVERSIZED_TARGET_MARKER);
+        assert!(bounded.target.is_char_boundary(bounded.target.len()));
     }
 }
