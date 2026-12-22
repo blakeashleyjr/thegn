@@ -248,10 +248,13 @@ fn sanitize_text(field: &'static str, value: &str) -> Result<String, VerdictErro
     Ok(sanitized)
 }
 
-/// Whether a worker-supplied finding path stays inside the repository: not
-/// absolute (POSIX, UNC or drive-qualified) and with no `..` component. The
-/// contract documents the field as repository-relative, and a consumer that
-/// joins it onto the worktree must not be steered outside it.
+/// Whether a worker-supplied finding path is lexically repository-relative:
+/// not absolute (POSIX, UNC or drive-qualified) and with no `..` component.
+/// The contract documents the field as repository-relative, and a consumer
+/// that joins it onto the worktree must not be steered outside it by a lexical
+/// traversal. This is not filesystem containment: a symlink inside the worktree
+/// can still resolve outside the checkout, so consumers that read files must
+/// enforce their own canonical path check.
 fn is_repository_relative(path: &str) -> bool {
     let bytes = path.as_bytes();
     let drive_qualified = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';

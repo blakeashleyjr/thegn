@@ -1029,9 +1029,10 @@ fn lifecycle_command_display(argv: &[String]) -> String {
 }
 
 /// A lifecycle command's captured stderr as shown in an error: known
-/// credential shapes redacted, terminal controls made inert.
+/// credential shapes and separate flag/value pairs redacted, terminal controls
+/// made inert.
 fn lifecycle_stderr_display(stderr: &str) -> String {
-    let redacted = crate::ci_log::redact(stderr.trim());
+    let redacted = crate::ci_log::redact(&crate::log_redact::redact_text(stderr.trim()));
     crate::ci_log::inert_controls(&redacted).into_owned()
 }
 
@@ -1147,8 +1148,10 @@ mod tests {
         // command's stderr is remote-controlled text. Neither may reach the
         // `env up` / sandbox-halt error verbatim.
         let token = format!("ghp_{}", "a".repeat(36));
-        let script =
-            format!("printf '%s\\033]52;c;cHduZWQ=\\007\\n' 'bad credential {token}' >&2; exit 1");
+        let script = format!(
+            "printf '%s\\033]52;c;cHduZWQ=\\007\\n' 'bad credential {token}' >&2; \
+             printf '%s %s\\n' \"$1\" \"$2\" >&2; exit 1"
+        );
         let err = run_argv_bounded(
             &argv(&["sh", "-c", &script, "--api-token", "flag-secret-value"]),
             LIFECYCLE_TIMEOUT,
@@ -1159,7 +1162,7 @@ mod tests {
         assert!(!err.contains(&token), "stderr token leaked: {err}");
         assert!(
             !err.contains("flag-secret-value"),
-            "argv token leaked: {err}"
+            "separate flag value leaked in argv or stderr: {err}"
         );
         assert!(!err.contains('\u{1b}'), "raw ESC reached the error: {err}");
         assert!(!err.contains('\u{7}'), "raw BEL reached the error: {err}");
