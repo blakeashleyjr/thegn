@@ -20,6 +20,7 @@ pub(crate) enum PrivateWriteFault {
     Fchmod,
     Write,
     DirSync,
+    DirSyncUnsupported,
 }
 
 #[cfg(test)]
@@ -96,6 +97,8 @@ fn inject_write() -> std::io::Result<()> {
 fn inject_dir_sync() -> std::io::Result<()> {
     if take_private_write_fault(PrivateWriteFault::DirSync) {
         Err(std::io::Error::other("injected directory sync fault"))
+    } else if take_private_write_fault(PrivateWriteFault::DirSyncUnsupported) {
+        Err(std::io::Error::from_raw_os_error(nix::libc::EINVAL))
     } else {
         Ok(())
     }
@@ -867,6 +870,14 @@ fn cleanup_path(path: &Path) {
     {
         tracing::debug!(%error, path = %path.display(), "unable to remove private temporary");
     }
+}
+
+#[cfg(unix)]
+fn finish_strict_directory_sync(result: std::io::Result<()>) -> std::io::Result<()> {
+    result?;
+    #[cfg(test)]
+    DIR_SYNCS.set(DIR_SYNCS.get().saturating_add(1));
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -1921,10 +1932,7 @@ impl PrivateDir {
     pub fn sync(&self) -> std::io::Result<()> {
         #[cfg(unix)]
         {
-            nix::unistd::fsync(&self.fd).map_err(nix_io_error)?;
-            #[cfg(test)]
-            DIR_SYNCS.set(DIR_SYNCS.get().saturating_add(1));
-            Ok(())
+            finish_strict_directory_sync(nix::unistd::fsync(&self.fd).map_err(nix_io_error))
         }
         #[cfg(not(unix))]
         {
@@ -2043,8 +2051,37 @@ impl PrivateDir {
     /// published through the held directory descriptor, then directory-synced.
     /// Failure cleanup removes only the object this call created. A directory
     /// sync error is returned after publication, so the new bytes may already
-    /// be visible even when this method returns an error.
+    /// be visible even when this method returns an error. Filesystems that
+    /// report directory sync as unsupported are treated as synced.
     pub fn write_owner_only_atomic(&self, name: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
+        self.write_owner_only_atomic_with(name, bytes, false)
+    }
+
+    /// Like [`Self::write_owner_only_atomic`], but returns unsupported
+    /// directory sync errors (`EINVAL`, `ENOTSUP`, `EOPNOTSUPP`) instead of
+    /// treating them as success. Custody publishes require the barrier to be
+    /// real before remote key mutations.
+    pub(crate) fn write_owner_only_atomic_strict(
+        &self,
+        name: &str,
+        bytes: &[u8],
+    ) -> std::io::Result<PathBuf> {
+        self.write_owner_only_atomic_with(name, bytes, true)
+    }
+
+    #[cfg_attr(
+        not(unix),
+        expect(
+            unused_variables,
+            reason = "strict directory sync is implemented on Unix only"
+        )
+    )]
+    fn write_owner_only_atomic_with(
+        &self,
+        name: &str,
+        bytes: &[u8],
+        strict_directory_sync: bool,
+    ) -> std::io::Result<PathBuf> {
         let name_path = single_component(name)?;
         #[cfg(unix)]
         {
@@ -2110,8 +2147,13 @@ impl PrivateDir {
                 unlink_if_same(&self.fd, temporary.as_str(), expected);
                 return Err(nix_io_error(error));
             }
-            inject_dir_sync()?;
-            finish_directory_sync(nix::unistd::fsync(&self.fd).map_err(nix_io_error))?;
+            let sync = inject_dir_sync()
+                .and_then(|()| nix::unistd::fsync(&self.fd).map_err(nix_io_error));
+            if strict_directory_sync {
+                finish_strict_directory_sync(sync)?;
+            } else {
+                finish_directory_sync(sync)?;
+            }
             Ok(self.path.join(name))
         }
         #[cfg(not(unix))]
@@ -3503,9 +3545,13 @@ pub fn write_owner_only_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()>
     }
     #[cfg(unix)]
     {
-        inject_dir_sync()?;
+        let sync = inject_dir_sync().and_then(|()| sync_parent_dir(parent));
+        finish_directory_sync(sync)?;
     }
-    finish_directory_sync(sync_parent_dir(parent))?;
+    #[cfg(not(unix))]
+    {
+        finish_directory_sync(sync_parent_dir(parent))?;
+    }
     Ok(())
 }
 

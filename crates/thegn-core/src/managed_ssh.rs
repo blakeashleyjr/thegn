@@ -166,7 +166,7 @@ fn next_generation(private: &crate::fsperm::PrivateDir, floor: u64) -> Result<u6
         .checked_add(1)
         .context("managed SSH custody generation counter is exhausted")?;
     private
-        .write_owner_only_atomic(GENERATION_FILE, format!("{next}\n").as_bytes())
+        .write_owner_only_atomic_strict(GENERATION_FILE, format!("{next}\n").as_bytes())
         .with_context(|| {
             format!(
                 "publish managed SSH custody generation counter {}",
@@ -612,10 +612,10 @@ fn publish_locked(
     let mut stamped = record.clone();
     stamped.generation = next_generation(private, floor)?;
     private
-        .write_owner_only_atomic(&name, &serde_json::to_vec_pretty(&stamped)?)
+        .write_owner_only_atomic_strict(&name, &serde_json::to_vec_pretty(&stamped)?)
         .with_context(|| format!("publish managed SSH custody record {}", path.display()))?;
-    // The row write above already synced the directory; only an actual
-    // legacy-row unlink needs another directory fsync.
+    // The strict row write above already supplied the directory barrier; only
+    // an actual legacy-row unlink needs another directory fsync.
     if legacy_name != name
         && private
             .remove_file(&legacy_name)
@@ -732,18 +732,17 @@ fn remove_record_path(
             check_tuple(&record, provider, account, instance, path)?;
         }
     }
-    let mut removed = false;
     for (name, path) in [(&canonical_name, &canonical), (&legacy_name, &legacy)] {
-        removed |= private
+        private
             .remove_file(name)
             .with_context(|| format!("remove {}", path.display()))?;
     }
-    // Nothing unlinked means no directory metadata changed to make durable.
-    if removed {
-        private
-            .sync()
-            .context("sync managed SSH custody directory")?;
-    }
+    // Always sync an existing ledger, even when both row names are already
+    // absent: an earlier revoke may have unlinked a row without completing
+    // this barrier, and the retry must make that deletion durable.
+    private
+        .sync()
+        .context("sync managed SSH custody directory")?;
     Ok(())
 }
 
