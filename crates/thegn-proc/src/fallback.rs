@@ -1009,16 +1009,6 @@ fn run_inner(
         } else if cancel.load(Ordering::Acquire) {
             run.end = End::Cancelled;
             break;
-        } else if start.elapsed() >= limits.timeout {
-            run.end = End::TimedOut;
-            break;
-        } else if limits
-            .idle_output
-            .is_some_and(|idle| last_output.elapsed() >= idle)
-        {
-            run.end = End::TimedOut;
-            run.idle_expired = true;
-            break;
         } else {
             match child
                 .as_mut()
@@ -1041,6 +1031,18 @@ fn run_inner(
                     run.group = GroupState::Unknown;
                     break;
                 }
+            }
+            if start.elapsed() >= limits.timeout {
+                run.end = End::TimedOut;
+                break;
+            }
+            if limits
+                .idle_output
+                .is_some_and(|idle| last_output.elapsed() >= idle)
+            {
+                run.end = End::TimedOut;
+                run.idle_expired = true;
+                break;
             }
         }
         wait_after_drain(outcome, thread::sleep);
@@ -2043,6 +2045,57 @@ mod tests {
         assert!(result.stdout.eof);
         assert!(result.stderr.eof);
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    fn natural_exit_after_elapsed_deadline(idle_output: Option<Duration>) -> Run {
+        let mut cmd = Command::new("cmd.exe");
+        cmd.args(["/C", "exit /b 0"]);
+        let limits = Limits {
+            idle_output,
+            ..Limits::silent(if idle_output.is_some() {
+                Duration::from_secs(10)
+            } else {
+                Duration::from_millis(100)
+            })
+        };
+        let mut on_stdin = |stdin: std::process::ChildStdin| {
+            // Hold the supervision loop after spawn until the trivial child has
+            // exited and the configured deadline has elapsed.
+            thread::sleep(Duration::from_millis(1200));
+            drop(stdin);
+        };
+        let mut consume = |_which: Which, _bytes: &[u8]| {};
+        crate::run_consuming_streams_with_stdin(
+            &mut cmd,
+            &limits,
+            &AtomicBool::new(false),
+            &mut on_stdin,
+            &mut consume,
+        )
+    }
+
+    #[test]
+    fn natural_exit_after_elapsed_timeout_reports_leader_exited() {
+        let result = natural_exit_after_elapsed_deadline(None);
+        assert!(matches!(result.end, End::LeaderExited), "{:?}", result.end);
+        assert!(matches!(
+            &result.leader,
+            Leader::Reaped(status) if status.success()
+        ));
+        assert!(result.leader_exited_first);
+        assert!(!result.idle_expired);
+    }
+
+    #[test]
+    fn natural_exit_after_elapsed_idle_reports_leader_exited() {
+        let result = natural_exit_after_elapsed_deadline(Some(Duration::from_millis(100)));
+        assert!(matches!(result.end, End::LeaderExited), "{:?}", result.end);
+        assert!(matches!(
+            &result.leader,
+            Leader::Reaped(status) if status.success()
+        ));
+        assert!(result.leader_exited_first);
+        assert!(!result.idle_expired);
     }
 
     #[test]
