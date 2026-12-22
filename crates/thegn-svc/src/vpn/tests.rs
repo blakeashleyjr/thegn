@@ -1277,8 +1277,7 @@ fn readiness_deadline_bounds_a_successful_exec_attempt() {
     assert!(start.elapsed() < Duration::from_secs(1));
 }
 
-/// A readiness timeout names the last exec failure, so a missing runtime or an
-/// exited sidecar is not reported as a bare "did not become ready".
+/// A readiness timeout names the last runner error, such as a missing runtime.
 #[test]
 fn readiness_timeout_reports_the_last_exec_failure() {
     if !bounded_runner_available() {

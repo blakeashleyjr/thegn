@@ -1981,9 +1981,8 @@ fn poll_ready(
     timeout: Duration,
 ) -> Result<()> {
     let deadline = Instant::now() + timeout;
-    // An exec failure is expected while the sidecar starts, so it is retried;
-    // the last one is kept so a timeout reports why the probe never ran
-    // (missing runtime, exited container) instead of only "not ready".
+    // Runner errors are expected while the sidecar starts, so they are retried;
+    // the last one is kept so a timeout reports why the probe did not run.
     let mut last_error = None;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());

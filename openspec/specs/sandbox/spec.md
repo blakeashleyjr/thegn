@@ -1096,6 +1096,12 @@ When a tunnel fails to come up, the `on_error` policy SHALL govern the outcome a
 - **WHEN** the tunnel fails to become ready and `on_error=fail`
 - **THEN** the worktree does not launch with direct host egress
 
+#### Scenario: Readiness deadline reports the last probe execution error
+
+- **WHEN** readiness probes fail to execute and the readiness deadline expires
+- **THEN** the launch error includes the last probe execution cause after retries
+- **AND** the configured tunnel failure policy governs whether launch aborts, warns, or forces offline networking
+
 ### Requirement: Never implicitly evaluate repository environments on the host
 
 Thegn SHALL NOT evaluate a repository `.envrc` or devShell on the host during
