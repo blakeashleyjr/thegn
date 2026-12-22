@@ -86,6 +86,15 @@ pub(crate) fn pipeline_merge_admission(
             "has an unrecognized status".to_string(),
             false,
         ),
+        GatingRow::NoFinishedRow(row) => (
+            row,
+            "no_finished_row".to_string(),
+            format!(
+                "is {} and no pipeline row for this worktree finished",
+                row.status.as_str()
+            ),
+            false,
+        ),
         GatingRow::Finished(row) => {
             let latest = db.latest_gate_attestation(row.id)?;
             let trusted = trusted_gate_for(row, latest.as_ref());
@@ -176,6 +185,13 @@ pub(crate) fn trusted_land_gate_id(
             return Err(format!(
                 "pipeline gate row {} binding has unrecognized status",
                 row.id
+            ));
+        }
+        GatingRow::NoFinishedRow(row) => {
+            return Err(format!(
+                "pipeline gate row {} binding is {} and no pipeline row for worktree {worktree} finished",
+                row.id,
+                row.status.as_str()
             ));
         }
         GatingRow::Finished(row) => row,
@@ -1545,6 +1561,32 @@ mod tests {
                 && note.text.contains("prior gate verdict missing")
                 && note.text.contains(&candidate)
         }));
+    }
+
+    #[test]
+    fn merge_admission_refuses_a_worktree_whose_pipeline_rows_all_failed() {
+        // Regression: failed history was skipped and an all-failed roster fell
+        // through to the no-pipeline answer, admitting the worktree ungated.
+        let (_repo_dir, repo_path) = repo();
+        let (db, id, _cfg, _log_dir, _logs) = pipeline_setup(&repo_path);
+        db.update_dispatch_status(id, AgentDispatchStatus::Failed)
+            .unwrap();
+        let candidate = git(&repo_path, &["rev-parse", "HEAD"]);
+        let worktree = repo_path.display().to_string();
+        let result = pipeline_merge_admission(&db, &worktree, &candidate, None);
+        assert!(matches!(
+            &result,
+            Err(error) if error.downcast_ref::<thegn_core::pipeline_merge_admission::PipelineMergeRefused>()
+                .is_some_and(|refusal| refusal.row == id
+                    && refusal.reason.contains("no pipeline row for this worktree finished")
+                    && !refusal.gate_hint)
+        ));
+        let land = trusted_land_gate(&db, &worktree, &candidate, &candidate, &repo_path);
+        assert!(
+            land.as_ref()
+                .is_err_and(|error| error.contains("no pipeline row for worktree")),
+            "{land:?}"
+        );
     }
 
     #[test]

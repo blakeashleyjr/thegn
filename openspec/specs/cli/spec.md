@@ -739,6 +739,13 @@ row with `dispatch verify` and an allowed `dispatch set-status` transition.
 - **THEN** the refusal directs the operator to finish or reconcile the row and
   does not suggest `dispatch gate`
 
+#### Scenario: A worktree whose pipeline rows all ended unsuccessfully is refused
+
+- **WHEN** every pipeline row for a worktree is failed, abandoned or superseded
+- **THEN** merge admission and the land gate refuse it rather than treating it
+  as a worktree without pipeline rows, and the refusal directs the operator to
+  finish or reconcile the row or to use `--admin --why`
+
 ### Requirement: Dispatch wait blocks on live workers
 
 `thegn dispatch wait` SHALL block until the exit of the session behind one

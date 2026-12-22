@@ -14,9 +14,18 @@ pub enum GatingRow<'a> {
     Unfinished(&'a AgentDispatch),
     /// The newest applicable row has a status this build cannot interpret.
     Unrecognized(&'a AgentDispatch),
+    /// Pipeline rows exist, but every one ended failed, abandoned or
+    /// superseded. Carries the newest such row. This is not a legacy worktree:
+    /// no stage ever finished, so there is nothing a trusted gate could cover.
+    NoFinishedRow(&'a AgentDispatch),
 }
 
 /// Select the newest pipeline row, ignoring failed and abandoned history.
+///
+/// Skipped history only yields to a newer row: when every pipeline row was
+/// skipped, the result is [`GatingRow::NoFinishedRow`], never
+/// [`GatingRow::None`], so failing a stage cannot turn a gated worktree back
+/// into an ungated legacy one.
 pub fn gating_row(rows_newest_first: &[AgentDispatch]) -> GatingRow<'_> {
     for row in rows_newest_first {
         match row.status {
@@ -37,7 +46,9 @@ pub fn gating_row(rows_newest_first: &[AgentDispatch]) -> GatingRow<'_> {
             AgentDispatchStatus::Unknown => return GatingRow::Unrecognized(row),
         }
     }
-    GatingRow::None
+    rows_newest_first
+        .first()
+        .map_or(GatingRow::None, GatingRow::NoFinishedRow)
 }
 
 /// Typed refusal to enqueue a worktree whose newest pipeline row is not trusted.
@@ -138,9 +149,32 @@ mod tests {
                 (0, GatingRow::Unfinished(found)) => assert_eq!(found.status, status),
                 (1, GatingRow::Finished(found)) => assert_eq!(found.status, status),
                 (3, GatingRow::Unrecognized(found)) => assert_eq!(found.status, status),
-                (2, GatingRow::None) => {}
+                (2, GatingRow::NoFinishedRow(found)) => {
+                    // The newest row (index 0) is reported, not the probe.
+                    assert_eq!(found.status, AgentDispatchStatus::Failed);
+                }
                 (expected, actual) => panic!("unexpected classification {expected}: {actual:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn only_failed_or_abandoned_rows_never_read_as_an_ungated_worktree() {
+        // Regression: a worktree whose every pipeline row failed (the reaper
+        // marks uncommitted work failed on its own) used to select
+        // `GatingRow::None`, the legacy no-pipeline answer, so merge admission
+        // and the land gate skipped the trusted gate entirely.
+        assert_eq!(gating_row(&[]), GatingRow::None);
+        let rows = [
+            dispatch(AgentDispatchStatus::Failed, "/wt", Some("code"), Some("a")),
+            dispatch(AgentDispatchStatus::Abandoned, "/wt", Some("code"), None),
+            dispatch(AgentDispatchStatus::Superseded, "/wt", Some("plan"), None),
+        ];
+        match gating_row(&rows) {
+            GatingRow::NoFinishedRow(found) => {
+                assert_eq!(found.status, AgentDispatchStatus::Failed);
+            }
+            other => panic!("all-unsuccessful history must stay gated: {other:?}"),
         }
     }
 
