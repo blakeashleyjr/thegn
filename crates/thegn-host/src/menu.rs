@@ -1743,16 +1743,20 @@ pub fn branch_actions_menu_held(name: &str, is_head: bool, held_by_sibling: bool
 /// line, every pick dismisses. Long outputs truncate with a count row.
 pub fn output_menu(title: impl Into<String>, text: &str) -> MenuOverlay {
     const CAP: usize = 30;
-    let lines: Vec<&str> = text.lines().collect();
+    // Captured output can reach 1 MiB: count the hidden tail instead of
+    // collecting every line, and keep only a screen-wide prefix of each row
+    // so the per-frame sizing and painting stay bounded.
+    let mut lines = text.lines();
     let mut items: Vec<MenuItem> = lines
-        .iter()
+        .by_ref()
         .take(CAP)
-        .map(|l| item(None, l.to_string(), MenuChoice::Dismiss))
+        .map(|l| item(None, clip_output_line(l), MenuChoice::Dismiss))
         .collect();
-    if lines.len() > CAP {
+    let more = lines.count();
+    if more > 0 {
         items.push(item(
             None,
-            format!("… +{} more lines", lines.len() - CAP),
+            format!("… +{more} more lines"),
             MenuChoice::Dismiss,
         ));
     }
@@ -1760,6 +1764,17 @@ pub fn output_menu(title: impl Into<String>, text: &str) -> MenuOverlay {
         items.push(item(None, "(no output)", MenuChoice::Dismiss));
     }
     MenuOverlay::new(MenuKindTag::CustomCommands, title, items)
+}
+
+/// Chars of one output line kept as a row label. Wider than any terminal (a
+/// char is at least one cell), so the clip is never visible on screen.
+const OUTPUT_LINE_CHARS: usize = 512;
+
+fn clip_output_line(line: &str) -> String {
+    match line.char_indices().nth(OUTPUT_LINE_CHARS) {
+        Some((at, _)) => format!("{}…", &line[..at]),
+        None => line.to_string(),
+    }
 }
 
 /// Commit-input toggles (item 328) carried by the commit message overlay:
@@ -2957,6 +2972,27 @@ mod tests {
         let empty = output_menu("output", "");
         assert_eq!(empty.items().len(), 1);
         assert!(empty.items()[0].label.contains("no output"));
+    }
+
+    #[test]
+    fn output_menu_clips_huge_lines_so_render_work_stays_bounded() {
+        // A captured popup can hold up to 1 MiB on one line (minified JSON):
+        // the row label is re-measured and repainted every frame, so it must
+        // keep only a screen-wide prefix rather than the whole line.
+        let huge = "é".repeat(1 << 19);
+        let m = output_menu("output", &format!("{huge}\nshort"));
+        assert_eq!(m.items().len(), 2);
+        let label = &m.items()[0].label;
+        assert_eq!(label.chars().count(), OUTPUT_LINE_CHARS + 1);
+        assert!(label.ends_with('…'));
+        assert!(label.starts_with("éé"));
+        assert_eq!(m.items()[1].label, "short");
+        assert!(m.content_cols() <= OUTPUT_LINE_CHARS + 8);
+
+        // A line exactly at the cap is kept whole, without an ellipsis.
+        let exact = "x".repeat(OUTPUT_LINE_CHARS);
+        let m = output_menu("output", &exact);
+        assert_eq!(m.items()[0].label, exact);
     }
 
     #[test]
