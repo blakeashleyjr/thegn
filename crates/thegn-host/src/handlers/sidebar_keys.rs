@@ -1305,6 +1305,31 @@ impl SidebarState {
         session: &crate::session::Session,
     ) -> SidebarOutcome {
         if let Some(row) = self.selected_row(model) {
+            if row.kind == crate::sidebar::RowKind::Workspace
+                && self.view.display.inactive_workspaces
+                    == thegn_core::config::InactiveWorkspaces::Main
+            {
+                let slug = row.workspace_slug.clone();
+                let active = session
+                    .active_group()
+                    .filter(|group| group.kind != crate::session::GroupKind::Terminal)
+                    .and_then(|group| crate::sidebar::split_tab(&group.name).map(|(slug, _)| slug))
+                    .unwrap_or_default();
+                let key = (active, slug.clone());
+                if self.view.inactive_workspace_open.remove(&key) {
+                    self.rebuild(model, session);
+                    return SidebarOutcome::Redraw;
+                }
+                if row.child_count > 0 && row.collapsed {
+                    self.view.inactive_workspace_open.insert(key);
+                    self.rebuild(model, session);
+                    return SidebarOutcome::Redraw;
+                }
+                // In this mode the active workspace is always expanded. Do
+                // not persist a collapse preference that the builder must
+                // immediately override.
+                return SidebarOutcome::Redraw;
+            }
             // The derived "Other" group's open state is a per-project
             // override of a config default, not a collapse key.
             if row.kind == crate::sidebar::RowKind::OtherGroup {
@@ -3214,5 +3239,133 @@ mod selected_project_removal_tests {
             .position(|r| r.kind == RowKind::SectionHeading)
             .unwrap();
         assert_eq!(target(&sb), None);
+    }
+}
+
+#[cfg(test)]
+mod inactive_workspace_expansion_tests {
+    use super::*;
+    use crate::session::{GroupKind, Session, WorktreeGroup};
+
+    fn fixture() -> (Session, FrameModel, SidebarState) {
+        let session = Session {
+            id: "/repos/alpha".into(),
+            worktrees: vec![
+                WorktreeGroup::new("alpha/home", GroupKind::Home, "/repos/alpha"),
+                WorktreeGroup::new("alpha/topic", GroupKind::Branch, "/wt/alpha-topic"),
+                WorktreeGroup::new("beta/home", GroupKind::Home, "/repos/beta"),
+                WorktreeGroup::new("beta/topic", GroupKind::Branch, "/wt/beta-topic"),
+                WorktreeGroup::new("gamma/home", GroupKind::Home, "/repos/gamma"),
+                WorktreeGroup::new("gamma/topic", GroupKind::Branch, "/wt/gamma-topic"),
+            ],
+            active: 0,
+        };
+        let mut model = crate::hydrate::build_initial_model(&session, None);
+        model.sidebar_workspaces = ["alpha", "beta", "gamma"]
+            .into_iter()
+            .map(|slug| {
+                (
+                    slug.into(),
+                    slug.into(),
+                    "repo".into(),
+                    format!("/repos/{slug}"),
+                )
+            })
+            .collect();
+        let mut sb = SidebarState {
+            focused: true,
+            ..SidebarState::default()
+        };
+        sb.view.display.inactive_workspaces = thegn_core::config::InactiveWorkspaces::Main;
+        sb.view.collapsed.insert("beta".into());
+        sb.rebuild(&mut model, &session);
+        (session, model, sb)
+    }
+
+    fn header_index(model: &FrameModel, slug: &str) -> usize {
+        model
+            .sidebar_rows
+            .iter()
+            .filter(|row| row.visible)
+            .position(|row| {
+                row.kind == crate::sidebar::RowKind::Workspace && row.workspace_slug == slug
+            })
+            .expect("workspace header is visible")
+    }
+
+    fn worktree_visible(model: &FrameModel, slug: &str, branch: &str) -> bool {
+        model.sidebar_rows.iter().any(|row| {
+            row.visible
+                && row.workspace_slug == slug
+                && row.kind.is_worktree()
+                && row.label == branch
+        })
+    }
+
+    #[test]
+    fn enter_opens_multiple_workspaces_and_close_restores_saved_all_mode_state() {
+        let _state = crate::testenv::IsolatedState::new();
+        let (session, mut model, mut sb) = fixture();
+        sb.cursor = header_index(&model, "beta");
+        sb.handle_key(&KeyCode::Enter, Modifiers::NONE, &mut model, &session);
+        assert!(
+            sb.view
+                .inactive_workspace_open
+                .contains(&("alpha".into(), "beta".into()))
+        );
+        assert!(
+            sb.view.collapsed.contains("beta"),
+            "manual collapse preference remains stored"
+        );
+        assert!(worktree_visible(&model, "beta", "topic"));
+
+        sb.cursor = header_index(&model, "gamma");
+        sb.handle_key(&KeyCode::Enter, Modifiers::NONE, &mut model, &session);
+        assert!(
+            sb.view
+                .inactive_workspace_open
+                .contains(&("alpha".into(), "beta".into()))
+        );
+        assert!(
+            sb.view
+                .inactive_workspace_open
+                .contains(&("alpha".into(), "gamma".into()))
+        );
+        assert!(worktree_visible(&model, "gamma", "topic"));
+
+        sb.cursor = header_index(&model, "beta");
+        sb.handle_key(&KeyCode::Enter, Modifiers::NONE, &mut model, &session);
+        assert!(
+            !sb.view
+                .inactive_workspace_open
+                .contains(&("alpha".into(), "beta".into()))
+        );
+        assert!(!worktree_visible(&model, "beta", "topic"));
+        assert!(sb.view.collapsed.contains("beta"));
+
+        sb.view.display.inactive_workspaces = thegn_core::config::InactiveWorkspaces::All;
+        sb.rebuild(&mut model, &session);
+        assert!(
+            !worktree_visible(&model, "beta", "topic"),
+            "saved manual collapse is restored in all mode"
+        );
+    }
+
+    #[test]
+    fn transient_workspace_openings_reset_when_the_active_workspace_changes() {
+        let _state = crate::testenv::IsolatedState::new();
+        let (mut session, mut model, mut sb) = fixture();
+        for slug in ["beta", "gamma"] {
+            sb.cursor = header_index(&model, slug);
+            sb.handle_key(&KeyCode::Enter, Modifiers::NONE, &mut model, &session);
+        }
+        assert_eq!(sb.view.inactive_workspace_open.len(), 2);
+
+        session.switch_to(2);
+        sb.rebuild(&mut model, &session);
+        assert!(sb.view.inactive_workspace_open.is_empty());
+        assert!(worktree_visible(&model, "beta", "topic"));
+        assert!(!worktree_visible(&model, "alpha", "topic"));
+        assert!(!worktree_visible(&model, "gamma", "topic"));
     }
 }

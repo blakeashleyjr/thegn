@@ -324,6 +324,7 @@ mod tests {
         rows: usize,
     ) -> SectionCtx<'a> {
         SectionCtx {
+            pipeline_lane: None,
             model,
             ui,
             cols,

@@ -1,0 +1,196 @@
+//! The system clipboard, kept off the event loop.
+//!
+//! Reading the clipboard can block: on X11 it is a selection round-trip to
+//! another client with no upper bound. So a read is a request to a worker
+//! thread (`thegn-gui-clip`) that answers with a user event, and the loop
+//! only ever waits on its own deadline for it ([`ClipboardGate`]). A request
+//! the worker is too slow to answer is abandoned with a notice; its late
+//! answer, if it ever comes, is recognised by its id and dropped.
+//!
+//! Writes (a user copy, or an allowed OSC 52 store) go through the same
+//! worker, which keeps one clipboard handle alive: on X11 the owner of the
+//! selection must outlive the write or the content disappears.
+
+use std::time::Duration;
+
+use thegn_gfx::pacing::Instant;
+
+/// How long the user waits for a clipboard read before it is abandoned.
+pub const READ_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Bookkeeping for the one clipboard read that may be in flight.
+#[derive(Debug, Default)]
+pub struct ClipboardGate {
+    next_id: u64,
+    outstanding: Option<(u64, Instant)>,
+}
+
+/// What [`ClipboardGate::begin`] decided.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Begin {
+    /// Send a read request tagged with this id.
+    Send(u64),
+    /// A read is still pending and not yet overdue: ignore this one.
+    Busy,
+}
+
+impl ClipboardGate {
+    /// Start a read at `now`.
+    pub fn begin(&mut self, now: Instant) -> Begin {
+        if self
+            .outstanding
+            .is_some_and(|(_, at)| now < at + READ_TIMEOUT)
+        {
+            return Begin::Busy;
+        }
+        self.next_id += 1;
+        self.outstanding = Some((self.next_id, now));
+        Begin::Send(self.next_id)
+    }
+
+    /// An answer for request `id` arrived. `true` when it is the one being
+    /// waited for (and so should be delivered); a late answer for an
+    /// abandoned request is not.
+    pub fn finish(&mut self, id: u64) -> bool {
+        if self.outstanding.is_some_and(|(cur, _)| cur == id) {
+            self.outstanding = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// When the pending read becomes overdue, while one is pending.
+    pub fn deadline(&self) -> Option<Instant> {
+        self.outstanding.map(|(_, at)| at + READ_TIMEOUT)
+    }
+
+    /// Abandon an overdue read; `true` once, when it was.
+    pub fn expire(&mut self, now: Instant) -> bool {
+        if self.deadline().is_some_and(|d| now >= d) {
+            self.outstanding = None;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+pub use native::ClipThread;
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+mod native {
+    use std::sync::mpsc;
+
+    use winit::event_loop::EventLoopProxy;
+
+    use super::super::UserEvent;
+
+    enum Cmd {
+        Read(u64),
+        Write(String),
+    }
+
+    /// The `thegn-gui-clip` worker.
+    pub struct ClipThread {
+        tx: mpsc::Sender<Cmd>,
+    }
+
+    impl ClipThread {
+        /// Start the worker; answers are posted to `proxy` as user events.
+        pub fn spawn(proxy: EventLoopProxy<UserEvent>) -> std::io::Result<Self> {
+            let (tx, rx) = mpsc::channel::<Cmd>();
+            std::thread::Builder::new()
+                .name("thegn-gui-clip".into())
+                .spawn(move || {
+                    let mut board: Option<arboard::Clipboard> = None;
+                    while let Ok(cmd) = rx.recv() {
+                        if board.is_none() {
+                            board = arboard::Clipboard::new().ok();
+                        }
+                        let Some(cb) = board.as_mut() else {
+                            let why = "clipboard unavailable".to_string();
+                            let ev = match cmd {
+                                Cmd::Read(id) => UserEvent::Paste {
+                                    id,
+                                    result: Err(why),
+                                },
+                                Cmd::Write(_) => UserEvent::Notice(format!("copy: {why}")),
+                            };
+                            // best-effort: the loop is gone only while exiting.
+                            let _ = proxy.send_event(ev);
+                            continue;
+                        };
+                        let ev = match cmd {
+                            Cmd::Read(id) => UserEvent::Paste {
+                                id,
+                                result: cb.get_text().map_err(|e| e.to_string()),
+                            },
+                            Cmd::Write(text) => match cb.set_text(text) {
+                                Ok(()) => continue,
+                                Err(e) => UserEvent::Notice(format!("copy: {e}")),
+                            },
+                        };
+                        // best-effort: the loop is gone only while exiting.
+                        let _ = proxy.send_event(ev);
+                    }
+                })?;
+            Ok(Self { tx })
+        }
+
+        /// Ask for the clipboard's text; the answer is [`UserEvent::Paste`].
+        pub fn read(&self, id: u64) {
+            if self.tx.send(Cmd::Read(id)).is_err() {
+                log::warn!("the clipboard worker is gone; read dropped");
+            }
+        }
+
+        /// Set the clipboard's text.
+        pub fn write(&self, text: String) {
+            if self.tx.send(Cmd::Write(text)).is_err() {
+                log::warn!("the clipboard worker is gone; write dropped");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_read_at_a_time_and_a_stuck_one_is_abandoned_by_its_deadline() {
+        let mut g = ClipboardGate::default();
+        let t0 = Instant::now();
+        assert_eq!(g.deadline(), None, "no timer without a request");
+        let Begin::Send(a) = g.begin(t0) else {
+            panic!("first read must be sent")
+        };
+        assert_eq!(g.begin(t0 + Duration::from_millis(500)), Begin::Busy);
+        assert_eq!(g.deadline(), Some(t0 + READ_TIMEOUT));
+        assert!(!g.expire(t0 + Duration::from_secs(1)));
+        assert!(g.expire(t0 + READ_TIMEOUT));
+        assert!(!g.expire(t0 + READ_TIMEOUT), "expires once");
+        assert_eq!(g.deadline(), None);
+        // The stuck worker answers late: dropped. The new request's answer is not.
+        let Begin::Send(b) = g.begin(t0 + Duration::from_secs(3)) else {
+            panic!("retry after expiry")
+        };
+        assert_ne!(a, b);
+        assert!(!g.finish(a), "a late answer for an abandoned read");
+        assert!(g.finish(b));
+        assert!(!g.finish(b), "delivered once");
+    }
+
+    #[test]
+    fn an_answered_read_frees_the_gate() {
+        let mut g = ClipboardGate::default();
+        let t0 = Instant::now();
+        let Begin::Send(a) = g.begin(t0) else {
+            panic!()
+        };
+        assert!(g.finish(a));
+        assert!(matches!(g.begin(t0), Begin::Send(_)));
+    }
+}

@@ -19,10 +19,20 @@ config_enum! {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct SidebarConfig {
+    /// Whether inactive workspaces show every worktree (`all`) or only their
+    /// main `home` row (`main`).
+    pub inactive_workspaces: InactiveWorkspaces,
     /// Group detected harness worktrees, hide them, or show them inline.
     pub harness_worktrees: HarnessWorktrees,
     /// What unread worktree-name bolding represents.
     pub emphasize: SidebarEmphasis,
+}
+
+config_enum! {
+    /// How much of each inactive workspace to show in the sidebar.
+    pub enum InactiveWorkspaces: "inactive workspaces" {
+        All = "all", Main = "main",
+    } default = All;
 }
 
 config_enum! {
@@ -940,6 +950,24 @@ sidebar_group_row_limits={Other=5,"agents wip"=0}"#;
             let source = format!("[sidebar]\nharness_worktrees = {raw:?}\n");
             let cfg: Config = toml::from_str(&source).unwrap();
             assert_eq!(cfg.sidebar.harness_worktrees, expected);
+        }
+    }
+
+    #[test]
+    fn inactive_workspaces_defaults_to_all_and_loads_each_mode() {
+        use crate::config::{Config, InactiveWorkspaces};
+
+        assert_eq!(
+            Config::default().sidebar.inactive_workspaces,
+            InactiveWorkspaces::All
+        );
+        for (raw, expected) in [
+            ("all", InactiveWorkspaces::All),
+            ("main", InactiveWorkspaces::Main),
+        ] {
+            let source = format!("[sidebar]\ninactive_workspaces = {raw:?}\n");
+            let cfg: Config = toml::from_str(&source).unwrap();
+            assert_eq!(cfg.sidebar.inactive_workspaces, expected);
         }
     }
 

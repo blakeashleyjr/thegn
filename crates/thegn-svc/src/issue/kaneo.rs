@@ -138,14 +138,18 @@ impl KaneoBackend {
         op.empty(reqwest::Method::DELETE, &api_path(path)?).await
     }
 
-    /// Best-effort resolve of the authenticated user's id, so `assignee_me` can
-    /// narrow via the `assigneeId` query param. Works for session / device-flow
-    /// tokens (`/auth/get-session` returns a user); under API-key auth the
-    /// session is null and we return `None`, which the listing reports as an
-    /// empty partial list rather than an un-narrowed one.
-    async fn current_user_id(&self, op: &mut TrackerHttpOperation<'_>) -> Option<String> {
-        let session: SessionResp = Self::get(op, "auth/get-session").await.ok()?;
-        session.user.map(|u| u.id)
+    /// Resolve the authenticated user's id, so `assignee_me` can narrow via
+    /// the `assigneeId` query param. Works for session / device-flow tokens
+    /// (`/auth/get-session` returns a user); under API-key auth the session is
+    /// null and we return `Ok(None)`, which the listing reports as an empty
+    /// partial list rather than an un-narrowed one. A failed request stays an
+    /// error so callers do not lose its typed failure classification.
+    async fn current_user_id(
+        &self,
+        op: &mut TrackerHttpOperation<'_>,
+    ) -> Result<Option<String>, IssueError> {
+        let session: SessionResp = Self::get(op, "auth/get-session").await?;
+        Ok(session.user.map(|u| u.id))
     }
 
     /// The project ids to scan: the single configured project, else every
@@ -723,24 +727,52 @@ impl KaneoBackend {
         op: &mut TrackerHttpOperation<'_>,
         filter: &IssueFilter,
     ) -> Result<Vec<Issue>, IssueError> {
-        let projects = self.scope_project_ids(op).await?;
-        if projects.is_empty() {
-            return Ok(Vec::new());
+        // Resolve the user before enumerating workspace projects: under
+        // API-key auth every `assignee_me` listing ends unresolved, so the
+        // project listing would be a wasted request on each refresh.
+        match (&self.project_id, &self.workspace_id) {
+            (Some(pid), _) => {
+                checked_id(pid, "Kaneo project id")?;
+            }
+            (None, Some(ws)) => {
+                checked_id(ws, "Kaneo workspace id")?;
+            }
+            (None, None) => return Ok(Vec::new()),
         }
+        let mut unresolved_user = false;
         let assignee = if filter.assignee_me {
             // Under API-key auth the session has no user. Listing without the
             // narrowing would pass off everyone's tasks as "mine", so report an
             // empty partial list instead.
-            let Some(uid) = self.current_user_id(op).await else {
-                return Err(IssueError::PartialList {
-                    issues: Vec::new(),
-                    reason: "Kaneo could not resolve the current user",
-                });
-            };
-            Some(uid)
+            match self.current_user_id(op).await {
+                Ok(Some(uid)) => Some(uid),
+                Ok(None) => {
+                    return Err(IssueError::PartialList {
+                        issues: Vec::new(),
+                        reason: "Kaneo could not resolve the current user",
+                    });
+                }
+                Err(_) => {
+                    // An unsuccessful session request must not hide a project
+                    // discovery failure (for example a rejected token). Defer
+                    // the unresolved-user result until discovery has run.
+                    unresolved_user = true;
+                    None
+                }
+            }
         } else {
             None
         };
+        let projects = self.scope_project_ids(op).await?;
+        if projects.is_empty() {
+            return Ok(Vec::new());
+        }
+        if unresolved_user {
+            return Err(IssueError::PartialList {
+                issues: Vec::new(),
+                reason: "Kaneo could not resolve the current user",
+            });
+        }
         let per_project = if filter.limit == 0 {
             100
         } else {
@@ -2070,6 +2102,82 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn assignee_me_without_a_session_user_skips_the_workspace_project_listing() {
+        // Regression: the workspace's projects were listed before the session
+        // lookup, a request thrown away on every refresh under API-key auth.
+        let (backend, server, calls) = kaneo_fixture(
+            vec![
+                (
+                    "/api/auth/get-session".into(),
+                    StatusCode::OK,
+                    json!({"session": null, "user": null}).to_string(),
+                ),
+                (
+                    "/api/project".into(),
+                    StatusCode::OK,
+                    json!([{"id": "p1"}, {"id": "p2"}]).to_string(),
+                ),
+            ],
+            None,
+        )
+        .await;
+        let result = backend
+            .list_issues(&IssueFilter {
+                assignee_me: true,
+                ..Default::default()
+            })
+            .await;
+        assert!(
+            matches!(&result, Err(IssueError::PartialList { issues, .. }) if issues.is_empty()),
+            "{result:?}"
+        );
+        assert_eq!(
+            calls.lock().unwrap().as_slice(),
+            ["GET /api/auth/get-session"]
+        );
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn assignee_me_failed_session_and_workspace_listing_preserves_auth_failure() {
+        // Regression: a failed session lookup used to become an empty partial
+        // list before project discovery ran, hiding the server's 401.
+        let (backend, server, calls) = kaneo_fixture(
+            vec![
+                (
+                    "/api/auth/get-session".into(),
+                    StatusCode::UNAUTHORIZED,
+                    json!({"error": "unauthorized"}).to_string(),
+                ),
+                (
+                    "/api/project".into(),
+                    StatusCode::UNAUTHORIZED,
+                    json!({"error": "unauthorized"}).to_string(),
+                ),
+            ],
+            None,
+        )
+        .await;
+        let result = backend
+            .list_issues(&IssueFilter {
+                assignee_me: true,
+                ..Default::default()
+            })
+            .await;
+        assert!(matches!(result, Err(IssueError::Auth(_))), "{result:?}");
+        assert_eq!(
+            calls.lock().unwrap().as_slice(),
+            [
+                "GET /api/auth/get-session",
+                "GET /api/project?workspaceId=ws-1",
+            ]
+        );
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+    }
+
+    #[tokio::test]
     async fn assignee_me_with_a_session_user_narrows_by_assignee() {
         let (backend, server, calls) = kaneo_fixture(
             vec![
@@ -2230,6 +2338,55 @@ mod tests {
             server.abort();
             assert!(server.await.unwrap_err().is_cancelled());
         }
+    }
+
+    /// A move checks both projects against one project listing, then reads the
+    /// source board: it must not list the account's projects a second time.
+    #[tokio::test]
+    async fn account_move_lists_projects_once() {
+        let board = json!({"data":{"workspaceId":"ws-1","columns":[{"slug":"todo","name":"To Do","tasks":[{"id":"t1","title":"Task","status":"todo","projectId":"p1"}]}]}});
+        let (backend, server, calls) = kaneo_fixture(
+            vec![
+                (
+                    "GET /api/project?workspaceId=ws-1".into(),
+                    StatusCode::OK,
+                    json!([{"id":"p1","name":"One"},{"id":"p2","name":"Two"}]).to_string(),
+                ),
+                (
+                    "GET /api/task/tasks/p1?limit=100".into(),
+                    StatusCode::OK,
+                    board.to_string(),
+                ),
+                ("/api/task/move/t1".into(), StatusCode::OK, "{}".into()),
+            ],
+            Some("p1".into()),
+        )
+        .await;
+        let mut router =
+            crate::issue::IssueRouter::from_config(&thegn_core::config::IssuesConfig::default());
+        router
+            .push_backend("work".into(), Box::new(backend))
+            .unwrap();
+        router
+            .kaneo_move_for_account("work", "p1", "t1", "p2", None)
+            .await
+            .unwrap();
+        assert_eq!(
+            calls.lock().unwrap().as_slice(),
+            [
+                "GET /api/project?workspaceId=ws-1",
+                "GET /api/task/tasks/p1?limit=100",
+                "PUT /api/task/move/t1",
+            ]
+        );
+        // A task that is not on the source board is still refused before the move.
+        let missing = router
+            .kaneo_move_for_account("work", "p1", "t9", "p2", None)
+            .await;
+        assert!(matches!(missing, Err(IssueError::Policy(_))), "{missing:?}");
+        assert_eq!(calls.lock().unwrap().len(), 5);
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
     }
 
     #[tokio::test]

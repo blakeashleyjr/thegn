@@ -28,9 +28,9 @@ pub struct SecretFieldRef {
 
 /// Every configured secret field across the config, in a stable order.
 ///
-/// Covers provider, issue, CI, calendar, VPN, snapshot, MCP upstream, and MPD
-/// fields. The field-specific bare-string meaning is explicit at every
-/// insertion.
+/// Covers provider, issue, CI, calendar, VPN, snapshot, MCP upstream, inbox,
+/// model proxy, and MPD fields. The field-specific bare-string meaning
+/// is explicit at every insertion.
 pub fn secret_refs(cfg: &Config) -> Vec<SecretFieldRef> {
     let mut out = Vec::new();
 
@@ -124,6 +124,47 @@ pub fn secret_refs(cfg: &Config) -> Vec<SecretFieldRef> {
                 path: format!("mcp_servers.{server}.env.{name}"),
                 reference: SecretRef::parse(value, BareAs::Literal),
                 consumer: format!("mcp:{server}:{name}"),
+            });
+        }
+    }
+
+    for account in &cfg.inbox.accounts {
+        for (field, value) in [("token", &account.token), ("password", &account.password)] {
+            if value.trim().is_empty() {
+                continue;
+            }
+            out.push(SecretFieldRef {
+                path: format!("inbox.accounts[{}].{field}", account.name),
+                reference: SecretRef::parse(value, BareAs::Literal),
+                consumer: format!("inbox:{}", account.name),
+            });
+        }
+    }
+
+    if cfg.inbox.slack_socket.enabled && !cfg.inbox.slack_socket.app_token.trim().is_empty() {
+        out.push(SecretFieldRef {
+            path: "inbox.slack_socket.app_token".to_string(),
+            reference: SecretRef::parse(&cfg.inbox.slack_socket.app_token, BareAs::Literal),
+            consumer: "inbox:slack_socket".to_string(),
+        });
+    }
+
+    for provider in &cfg.model_proxy.providers {
+        if !provider.api_key.trim().is_empty() {
+            out.push(SecretFieldRef {
+                path: format!("model_proxy.providers[{}].api_key", provider.name),
+                reference: SecretRef::parse(&provider.api_key, BareAs::Literal),
+                consumer: format!("model_proxy:{}", provider.name),
+            });
+        }
+        for (index, value) in provider.api_keys.iter().enumerate() {
+            if value.trim().is_empty() {
+                continue;
+            }
+            out.push(SecretFieldRef {
+                path: format!("model_proxy.providers[{}].api_keys[{index}]", provider.name),
+                reference: SecretRef::parse(value, BareAs::Literal),
+                consumer: format!("model_proxy:{}", provider.name),
             });
         }
     }
@@ -271,6 +312,44 @@ mod tests {
         assert!(!format!("{reference:?}").contains("host-env-sentinel"));
         assert!(mpd_host_secret_ref("@music.example").is_none());
         assert!(mpd_host_secret_ref("music.example").is_none());
+    }
+
+    #[test]
+    fn scans_enabled_slack_socket_and_model_proxy_secret_refs() {
+        let mut cfg = Config::default();
+        cfg.inbox.slack_socket.enabled = true;
+        cfg.inbox.slack_socket.app_token = "keyring:slack-app".into();
+        let provider = crate::config_model_proxy::ProviderEntry {
+            name: "upstream".into(),
+            api_key: "file:/run/model-token".into(),
+            api_keys: vec!["keyring:model-backup".into(), "plain-value".into()],
+            ..Default::default()
+        };
+        cfg.model_proxy.providers.push(provider);
+
+        let refs = secret_refs(&cfg);
+        let slack = refs
+            .iter()
+            .find(|row| row.path == "inbox.slack_socket.app_token")
+            .unwrap();
+        assert_eq!(slack.reference.backend_kind(), "keyring");
+        assert_eq!(slack.consumer, "inbox:slack_socket");
+
+        let model_file = refs
+            .iter()
+            .find(|row| row.path == "model_proxy.providers[upstream].api_key")
+            .unwrap();
+        assert_eq!(model_file.reference.backend_kind(), "file");
+        let model_keyring = refs
+            .iter()
+            .find(|row| row.path == "model_proxy.providers[upstream].api_keys[0]")
+            .unwrap();
+        assert_eq!(model_keyring.reference.backend_kind(), "keyring");
+        let model_literal = refs
+            .iter()
+            .find(|row| row.path == "model_proxy.providers[upstream].api_keys[1]")
+            .unwrap();
+        assert!(model_literal.reference.is_literal());
     }
 
     #[test]

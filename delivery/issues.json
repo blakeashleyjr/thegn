@@ -43,8 +43,7 @@
       "project": "Alpha Reliability & State Compatibility",
       "changes": [
         "harden-remote-teardown-proof",
-        "self-maintaining-state",
-        "verify-stage-worker-containment"
+        "self-maintaining-state"
       ]
     },
     {
@@ -185,39 +184,11 @@
       ]
     },
     {
-      "issue": "THE-133",
-      "project": "Agent & Workflow Platform",
-      "changes": [
-        "add-scm-workflow-customization"
-      ]
-    },
-    {
-      "issue": "THE-134",
-      "project": "Agent & Workflow Platform",
-      "changes": [
-        "add-scm-workflow-customization"
-      ]
-    },
-    {
       "issue": "THE-135",
       "project": "Workspace Product & Observability",
       "changes": [
         "add-viewers-and-quick-open",
         "add-workspace-search-replace"
-      ]
-    },
-    {
-      "issue": "THE-136",
-      "project": "Agent & Workflow Platform",
-      "changes": [
-        "add-scm-workflow-customization"
-      ]
-    },
-    {
-      "issue": "THE-137",
-      "project": "Agent & Workflow Platform",
-      "changes": [
-        "add-scm-workflow-customization"
       ]
     },
     {
@@ -798,6 +769,13 @@
       ]
     },
     {
+      "issue": "THE-2094",
+      "project": "Sandbox & Remote 04",
+      "changes": [
+        "add-egress-policy-core"
+      ]
+    },
+    {
       "issue": "THE-2099",
       "project": "Sandbox & Remote 05: macOS",
       "changes": [
@@ -830,6 +808,13 @@
       "project": "Sandbox & Remote 05: macOS",
       "changes": [
         "fix-macos-oci-runtimes"
+      ]
+    },
+    {
+      "issue": "THE-2132",
+      "project": "Sandbox & Remote 11: Agent presets and UX",
+      "changes": [
+        "add-agent-presets"
       ]
     },
     {
@@ -1031,14 +1016,26 @@
     {
       "issue": "THE-2351",
       "project": "Client API & Remote Access",
-      "changes": [],
-      "no_spec_rationale": "Test and documentation work with no OpenSpec change: it adds conformance cases, shared live-check helpers and a contributor page, recorded in the changelog."
+      "changes": [
+        "harden-remote-exec-and-sync-journal",
+        "harden-remote-teardown-proof"
+      ]
     },
     {
       "issue": "THE-2354",
       "project": "Client API & Remote Access",
-      "changes": [],
-      "no_spec_rationale": "Bug fix with no OpenSpec change: it corrects behaviour to match an existing contract, recorded in the changelog."
+      "changes": [
+        "add-issue-autopilot",
+        "fold-autopilot-into-rules"
+      ]
+    },
+    {
+      "issue": "THE-2367",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "add-lead-headless-producers",
+        "add-sandboxed-merge-gate"
+      ]
     },
     {
       "issue": "THE-2379",
@@ -1068,6 +1065,13 @@
       ]
     },
     {
+      "issue": "THE-2425",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "the-2425-worktree-preview-identity"
+      ]
+    },
+    {
       "issue": "THE-2436",
       "project": "Client API & Remote Access",
       "changes": [
@@ -1079,6 +1083,27 @@
       "project": "Agent & Workflow Platform",
       "changes": [
         "add-agent-harness-seam"
+      ]
+    },
+    {
+      "issue": "THE-2457",
+      "project": "Spec & Tracker Reconciliation",
+      "changes": [
+        "verify-stage-worker-containment"
+      ]
+    },
+    {
+      "issue": "THE-2459",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "add-scm-workflow-customization"
+      ]
+    },
+    {
+      "issue": "THE-2437",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "the-2437-private-forwards"
       ]
     },
     {
@@ -1181,6 +1206,13 @@
       "project": "Client API & Remote Access",
       "changes": [
         "add-native-client"
+      ]
+    },
+    {
+      "issue": "THE-2524",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "the-2524-connections-view"
       ]
     },
     {
@@ -1334,6 +1366,41 @@
       "project": "Workspace Product & Observability",
       "changes": [
         "remote-sandbox-visibility"
+      ]
+    },
+    {
+      "issue": "THE-2722",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "the-2722-ci-fix-until-green"
+      ]
+    },
+    {
+      "issue": "THE-2723",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "close-laptop-cloud-handoff"
+      ]
+    },
+    {
+      "issue": "THE-2724",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "the-2724-run-record-and-steering"
+      ]
+    },
+    {
+      "issue": "THE-2720",
+      "project": "Agent & Workflow Platform",
+      "changes": [
+        "issue-triggered-agent-dispatch"
+      ]
+    },
+    {
+      "issue": "THE-2721",
+      "project": "Workspace Product & Observability",
+      "changes": [
+        "cost-per-agent-run"
       ]
     },
     {
@@ -2033,6 +2100,20 @@
       ]
     },
     {
+      "issue": "THE-3135",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "version-iroh-invitation"
+      ]
+    },
+    {
+      "issue": "THE-3137",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "the-3137-pair-direct-qr"
+      ]
+    },
+    {
       "issue": "THE-3141",
       "project": "Client API & Remote Access",
       "changes": [
@@ -2051,6 +2132,41 @@
       "project": "Agent & Workflow Platform",
       "changes": [
         "add-session-list-live-state"
+      ]
+    },
+    {
+      "issue": "THE-3146",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "device-session-target-fence"
+      ]
+    },
+    {
+      "issue": "THE-3147",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "device-list-filter"
+      ]
+    },
+    {
+      "issue": "THE-3150",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "expire-device-tokens"
+      ]
+    },
+    {
+      "issue": "THE-3149",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "device-token-peer-binding"
+      ]
+    },
+    {
+      "issue": "THE-3152",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "device-me-policy-summary"
       ]
     },
     {
@@ -2587,10 +2703,37 @@
       ]
     },
     {
+      "issue": "THE-3665",
+      "project": "Workspace Product & Observability",
+      "changes": [],
+      "no_spec_rationale": "Already implemented in the lane base by 0a15825c5b, eaa2e9d075, and db54523f0b; this lane adds no implementation or spec change."
+    },
+    {
       "issue": "THE-3687",
       "project": "Client API & Remote Access",
       "changes": [
         "select-sprites-api-generation"
+      ]
+    },
+    {
+      "issue": "THE-3710",
+      "project": "Distribution & Release Readiness",
+      "changes": [
+        "the-3710-server-image"
+      ]
+    },
+    {
+      "issue": "THE-3712",
+      "project": "Client API & Remote Access",
+      "changes": [
+        "harden-remote-sprites-journey"
+      ]
+    },
+    {
+      "issue": "THE-3895",
+      "project": "Runtime Security & Host Architecture",
+      "changes": [
+        "add-bridge-remote-git-owner"
       ]
     }
   ]

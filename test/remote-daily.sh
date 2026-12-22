@@ -707,6 +707,127 @@ local_log_has_commits() {
 record_gone() { [ ! -f "$(ledger_dir)/${1:-$NAME}.json" ]; }
 rdy_gone() { record_gone "$RDY_NAME" && listing_lacks_name "$RDY_NAME"; }
 
+record_identity() { # record_identity <sandbox> <worktree>: verify ledger identity and an optional path binding
+  LEDGER_RECORD="$(ledger_dir)/$1.json" EXPECTED_PROVIDER="$provider" EXPECTED_WORKTREE="$2" python3 -I -c '
+import json, os, sys
+try:
+    with open(os.environ["LEDGER_RECORD"], encoding="utf-8") as record_file:
+        record = json.load(record_file)
+except (OSError, ValueError) as error:
+    print("cannot read sandbox ledger identity: " + str(error), file=sys.stderr)
+    sys.exit(1)
+name = os.path.basename(os.environ["LEDGER_RECORD"])[:-5]
+if record.get("name") != name or not record.get("instance_id"):
+    print("sandbox ledger identity is missing for " + name, file=sys.stderr)
+    sys.exit(1)
+if record.get("provider") != os.environ["EXPECTED_PROVIDER"] or record.get("state") != "ready":
+    print("sandbox ledger record is not the expected ready provider allocation", file=sys.stderr)
+    sys.exit(1)
+if record.get("worktree") and record["worktree"] != os.environ["EXPECTED_WORKTREE"]:
+    print("sandbox ledger record is bound to a different worktree", file=sys.stderr)
+    sys.exit(1)
+'
+}
+
+stored_location() { # print a worktree's exact stored location; fail if its registry row is absent
+  REGISTERED_WORKTREE="$1" python3 -I -c '
+import os, sqlite3, sys
+path = os.path.join(os.environ["XDG_STATE_HOME"], "thegn", "thegn.db")
+try:
+    with sqlite3.connect(path) as db:
+        row = db.execute("SELECT location FROM worktrees WHERE worktree = ?", (os.environ["REGISTERED_WORKTREE"],)).fetchone()
+except sqlite3.Error as error:
+    print("cannot read worktree location: " + str(error), file=sys.stderr)
+    sys.exit(1)
+if row is None:
+    print("worktree registry row is missing", file=sys.stderr)
+    sys.exit(1)
+print(row[0] or "")
+'
+}
+
+assert_provider_binding() { # assert_provider_binding <worktree> <sandbox>: location binds this exact allocation
+  REGISTERED_WORKTREE="$1" BOUND_SANDBOX="$2" python3 -I -c '
+import json, os, sqlite3, sys
+path = os.path.join(os.environ["XDG_STATE_HOME"], "thegn", "thegn.db")
+try:
+    with sqlite3.connect(path) as db:
+        row = db.execute("SELECT location FROM worktrees WHERE worktree = ?", (os.environ["REGISTERED_WORKTREE"],)).fetchone()
+except sqlite3.Error as error:
+    print("cannot read worktree binding: " + str(error), file=sys.stderr)
+    sys.exit(1)
+if row is None or not row[0] or row[0] == "local":
+    print("worktree has no provider location", file=sys.stderr)
+    sys.exit(1)
+try:
+    location = json.loads(row[0])
+except ValueError:
+    print("worktree provider location is not JSON", file=sys.stderr)
+    sys.exit(1)
+if os.environ["BOUND_SANDBOX"] not in location.get("control_prefix", []):
+    print("worktree location is not bound to the expected sandbox", file=sys.stderr)
+    sys.exit(1)
+'
+}
+
+assert_local_location() { # the registry row remains, but its provider location is cleared
+  REGISTERED_WORKTREE="$1" python3 -I -c '
+import os, sqlite3, sys
+path = os.path.join(os.environ["XDG_STATE_HOME"], "thegn", "thegn.db")
+try:
+    with sqlite3.connect(path) as db:
+        row = db.execute("SELECT location FROM worktrees WHERE worktree = ?", (os.environ["REGISTERED_WORKTREE"],)).fetchone()
+except sqlite3.Error as error:
+    print("cannot read released worktree location: " + str(error), file=sys.stderr)
+    sys.exit(1)
+if row is None or row[0] not in (None, "", "local"):
+    print("released worktree did not return to a local location", file=sys.stderr)
+    sys.exit(1)
+'
+}
+
+snapshot_other_locations() { # save all other worktree location rows before release
+  REGISTERED_WORKTREE="$1" python3 -I -c '
+import json, os, sqlite3
+path = os.path.join(os.environ["XDG_STATE_HOME"], "thegn", "thegn.db")
+with sqlite3.connect(path) as db:
+    rows = db.execute("SELECT worktree, location FROM worktrees WHERE worktree <> ? ORDER BY worktree", (os.environ["REGISTERED_WORKTREE"],)).fetchall()
+print(json.dumps(rows, separators=(",", ":")))
+'
+}
+
+other_locations_unchanged() { # no other allocation location changed during land
+  local before after
+  before="$(cat "$TMP/other-locations-before-release.json")" || return 1
+  after="$(snapshot_other_locations "$WT_PATH")" || return 1
+  [ "$before" = "$after" ]
+}
+
+snapshot_provider_records() {
+  run_records | sort >"$TMP/provider-records-before-release.txt"
+}
+
+only_released_record_removed() {
+  local before expected after
+  before="$(cat "$TMP/provider-records-before-release.txt")" || return 1
+  expected="$(printf '%s\n' "$before" | sed "/^$NAME$/d")"
+  after="$(run_records | sort)" || return 1
+  [ "$after" = "$expected" ]
+}
+
+landed_artifact_on_main() {
+  local size
+  if ! git -C "$REPO" cat-file -e main:rd-hold.txt 2>/dev/null; then
+    echo "land did not put rd-hold.txt on the scratch repository's main branch" >&2
+    return 1
+  fi
+  size="$(git -C "$REPO" cat-file -s main:rd-hold.txt 2>/dev/null || echo 0)"
+  [ "${size:-0}" -gt 0 ] || {
+    echo "rd-hold.txt is empty on the scratch repository's main branch" >&2
+    return 1
+  }
+}
+
 RECORDS_BEFORE=""
 snapshot_records() { RECORDS_BEFORE="$(run_records)"; }
 one_new_record() { # exactly one ready ledger record that was not there before
@@ -779,6 +900,10 @@ rdy_commit_again() {
 }
 land_release() {
   local out rc
+  record_identity "$NAME" "$WT_PATH" || return 1
+  assert_provider_binding "$WT_PATH" "$NAME" || return 1
+  snapshot_provider_records || return 1
+  snapshot_other_locations "$WT_PATH" >"$TMP/other-locations-before-release.json" || return 1
   out="$(in_repo "$THEGN_BIN" "${LAND_SET[@]}" land --worktree "$WT_PATH" --release-sandbox 2>&1)" && rc=0 || rc=$?
   printf '%s\n' "$out"
   [ "$rc" -eq 0 ] || return "$rc"
@@ -792,9 +917,22 @@ land_release() {
     return 1
     ;;
   esac
+  landed_artifact_on_main || return 1
+  only_released_record_removed || {
+    echo "land changed provider allocation records beyond $NAME" >&2
+    return 1
+  }
+  assert_local_location "$WT_PATH" || return 1
+  other_locations_unchanged || {
+    echo "land changed a worktree location other than $WT_PATH" >&2
+    return 1
+  }
 }
 rdy_land_keep() {
-  local out subjects
+  local out subjects location_before
+  record_identity "$RDY_NAME" "$RDY_PATH" || return 1
+  assert_provider_binding "$RDY_PATH" "$RDY_NAME" || return 1
+  location_before="$(stored_location "$RDY_PATH")" || return 1
   if out="$(in_repo "$THEGN_BIN" "${LAND_SET[@]}" land --worktree "$RDY_PATH" 2>&1)"; then
     printf '%s\n' "$out"
   else
@@ -821,6 +959,10 @@ rdy_land_keep() {
   *"sandbox $RDY_NAME kept"*) ;;
   *) return 1 ;;
   esac
+  [ "$(stored_location "$RDY_PATH")" = "$location_before" ] || {
+    echo "land changed the kept sandbox location for $RDY_PATH" >&2
+    return 1
+  }
 }
 rdy_land_dirty_release() {
   local out rc
@@ -898,7 +1040,9 @@ rdy_second_commit_landed() {
   esac
 }
 rdy_ready_and_listed() {
-  grep -Eq '"state": *"ready"' "$(ledger_dir)/$RDY_NAME.json" && listing_has_name "$RDY_NAME"
+  record_identity "$RDY_NAME" "$RDY_PATH" &&
+    assert_provider_binding "$RDY_PATH" "$RDY_NAME" &&
+    listing_has_name "$RDY_NAME"
 }
 
 # fly envs have no remote_live row (doctor covers sprites and vercel).

@@ -12,6 +12,8 @@ nested-directory enumeration.
 Open each directory stream relative to the held descriptor and enumerate that
 fresh stream. This keeps directory operations pinned, gives repeated listings
 independent read positions, and restores nonrecursive managed-home rollback.
+Managed-home claims and rollback also stay relative to the held provider
+directory, and rollback requires the claimed child's identity before removal.
 
 ## Capabilities
 

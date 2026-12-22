@@ -1,0 +1,33 @@
+window "thegn"
+  dialog "Git diff" [modal]
+    button "Close" (actionable)
+    button "Unstage file" (actionable)
+    button "Unstage hunk" (actionable)
+    button "Unstage lines" [disabled] -- "unavailable: select lines first (click a line, Shift+click or Shift+Up/Down)"
+    button "Unstage all" (actionable)
+    button "Discard…" [disabled] -- "unavailable: discard works on the Unstaged view: it drops worktree changes"
+    button "Fetch" (actionable)
+    button "Pull" (actionable)
+    button "Push" (actionable)
+    button "Commit" (actionable)
+    button "Branch" (actionable)
+    button "Unstaged" (actionable)
+    button "Staged" [selected] (actionable)
+    button "Side by side" (actionable)
+    listbox "Changed files"
+      listboxoption "Modified src/main.rs, 6 added, 3 removed" [focused, selected] (actionable)
+      listboxoption "Added src/view/diff.rs, 120 added, 0 removed" (actionable)
+      listboxoption "Modified README.md, 2 added, 2 removed" (actionable)
+      listboxoption "Deleted Cargo.toml, 0 added, 4 removed" (actionable)
+    listbox "Diff lines"
+      listboxoption "Line 1, context: fn main() {" (actionable)
+      listboxoption "Line 2, context:     let cfg = Config::load();" (actionable)
+      listboxoption "Line 3, removed:     let client = Client::new(cfg.url);" (actionable)
+      listboxoption "Line 4, removed:     client.connect().unwrap();" (actionable)
+      listboxoption "Line 5, added:     let client = Client::with_retry(cfg.url, 3);" (actionable)
+      listboxoption "Line 6, added:     client.connect().await?;" (actionable)
+      listboxoption "Line 7, added:     client.hello().await?;" (actionable)
+      listboxoption "Line 8, context:     run(client, cfg);" (actionable)
+      listboxoption "Line 9, context: }" (actionable)
+      listboxoption "Line 10, context: " (actionable)
+    textfield "Commit message, subject up to 72 characters" -- "Keyboard focus: diff navigation. Ctrl+G switches focus to the commit editor." = "feat(gui): improve diff review\n\nKeep the operation visible while the diff is open."
