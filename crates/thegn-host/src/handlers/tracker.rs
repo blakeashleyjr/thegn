@@ -964,11 +964,17 @@ pub(crate) fn branch_from_issue(ctx: &mut TrackerCtx) {
 }
 
 /// A path candidate for Start. Git validation runs on the worktree worker.
+/// The workspace root comes first, as for `b`: the active group may be a
+/// linked branch checkout, and creating from it would register the new
+/// worktree against that checkout instead of the workspace.
 fn active_repo_candidate(session: &crate::session::Session) -> Option<PathBuf> {
-    session
-        .active_group()
-        .filter(|g| !g.path.is_empty())
-        .map(|g| PathBuf::from(&g.path))
+    active_repo_root(session)
+        .or_else(|| {
+            session
+                .active_group()
+                .filter(|g| !g.path.is_empty())
+                .map(|g| PathBuf::from(&g.path))
+        })
         .or_else(|| std::env::current_dir().ok())
 }
 
@@ -1695,6 +1701,7 @@ fn dispatch_agent(ctx: &mut TrackerCtx) {
                         &branch,
                     );
                     let _ = db.del_worktree(&wt_str);
+                    retire_rolled_back_dispatch(&db, dispatch_id, &wt_str, &issue_id);
                     fail(&message);
                     return;
                 }
@@ -1731,6 +1738,26 @@ fn dispatch_agent(ctx: &mut TrackerCtx) {
             let _ = wk2.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
         });
         ctx.model.status = format!("Dispatching agent to {}…", issue.number);
+    }
+}
+
+/// Undo the roster and link rows a dispatch wrote before its checkout was
+/// rolled back. A still-`queued` row would hold an active roster slot for a
+/// worktree that no longer exists, and the link would badge a deleted path.
+fn retire_rolled_back_dispatch(
+    db: &thegn_core::db::Db,
+    dispatch_id: Option<i64>,
+    worktree: &str,
+    issue_id: &str,
+) {
+    if let Some(id) = dispatch_id
+        && let Err(error) =
+            db.update_dispatch_status(id, thegn_core::issue::AgentDispatchStatus::Failed)
+    {
+        tracing::warn!(target: "thegn::db", %error, "could not retire a rolled-back agent dispatch");
+    }
+    if let Err(error) = db.unlink_issue(worktree, issue_id) {
+        tracing::warn!(target: "thegn::db", %error, "could not unlink a rolled-back agent dispatch");
     }
 }
 

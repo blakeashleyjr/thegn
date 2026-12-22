@@ -851,6 +851,49 @@ fn branch_from_issue_accepts_the_hydrated_home_path_for_named_sessions() {
     );
 }
 
+/// HUNT2-bug-host-80: `s` took the focused group's path as the repository
+/// root, so starting an issue from a linked branch checkout created (and
+/// registered) the new worktree against that checkout, not the workspace.
+#[test]
+fn start_from_issue_roots_at_the_workspace_not_the_focused_branch_checkout() {
+    let session = crate::session::Session {
+        id: "/repo/main".into(),
+        worktrees: vec![
+            crate::session::WorktreeGroup::new(
+                "repo/home",
+                crate::session::GroupKind::Home,
+                "/repo/main",
+            ),
+            crate::session::WorktreeGroup::new(
+                "repo/feat",
+                crate::session::GroupKind::Branch,
+                "/repo/main/.worktrees/feat",
+            ),
+        ],
+        active: 1,
+    };
+    assert_eq!(
+        active_repo_candidate(&session),
+        Some(PathBuf::from("/repo/main"))
+    );
+
+    // A legacy non-path session id without a home group still falls back to
+    // the focused checkout.
+    let legacy = crate::session::Session {
+        id: "default".into(),
+        worktrees: vec![crate::session::WorktreeGroup::new(
+            "repo/feat",
+            crate::session::GroupKind::Branch,
+            "/repo/main/.worktrees/feat",
+        )],
+        active: 0,
+    };
+    assert_eq!(
+        active_repo_candidate(&legacy),
+        Some(PathBuf::from("/repo/main/.worktrees/feat"))
+    );
+}
+
 #[test]
 fn branch_from_issue_resolves_a_linked_checkout_to_its_main_worktree() {
     let dir = tempfile::tempdir().unwrap();
@@ -879,6 +922,31 @@ fn branch_from_issue_resolves_a_linked_checkout_to_its_main_worktree() {
     run_git(&["worktree", "add", "-q", "-b", "issue-1", &linked_arg]);
 
     assert_eq!(resolve_issue_branch_root(&linked).unwrap(), root);
+}
+
+/// HUNT2-bug-host-80: a dispatch whose post_create failed rolled back the
+/// checkout and registry row but left its roster row `queued` (holding an
+/// active slot forever) and its issue link pointing at the deleted path.
+#[test]
+fn rolled_back_dispatch_releases_its_roster_slot_and_issue_link() {
+    let db = thegn_core::db::Db::open_memory().unwrap();
+    let wt = "/wt/dispatch-rollback";
+    let id = db
+        .put_agent_dispatch(thegn_core::issue::NewDispatch::new(
+            "linear:ENG-9",
+            wt,
+            "claude",
+        ))
+        .unwrap();
+    db.link_issue(wt, "linear:ENG-9").unwrap();
+
+    retire_rolled_back_dispatch(&db, Some(id), wt, "linear:ENG-9");
+
+    assert_eq!(
+        db.get_dispatch(id).unwrap().unwrap().status,
+        thegn_core::issue::AgentDispatchStatus::Failed
+    );
+    assert!(db.linked_issues(wt).unwrap().is_empty());
 }
 
 #[test]
