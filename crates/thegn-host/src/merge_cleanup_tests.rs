@@ -711,6 +711,53 @@ fn cleanliness_observation_reads_the_index_once() {
     );
 }
 
+/// The `-v` tag adds two bytes per record. A clean index whose plain `--stage`
+/// output fits the 2 MiB capture bound but whose tagged output does not must
+/// still be admissible, via the two original probes.
+#[test]
+fn clean_index_between_the_stage_and_tagged_output_limits_stays_admissible() {
+    let _isolation = TestIsolation::new();
+    let fixture = Fixture::new();
+    let empty = fixture._dir.path().join("empty-blob-source");
+    std::fs::write(&empty, b"").unwrap();
+    let blob = text(
+        &fixture.wt,
+        &["hash-object", "-w", empty.to_str().unwrap()],
+    )
+    .unwrap();
+    let mut index_info = String::new();
+    for n in 0..33_000 {
+        let name = format!("f{n:08}.rs");
+        std::fs::write(fixture.wt.join(&name), b"").unwrap();
+        index_info.push_str(&format!("100644 {blob} 0\t{name}\n"));
+    }
+    git_input(
+        &fixture.wt,
+        &["update-index", "--add", "--index-info"],
+        Some(index_info),
+    )
+    .unwrap();
+    TEST_GIT_CALLS.with(|calls| calls.borrow_mut().clear());
+    clean(&fixture.wt).unwrap();
+    let index_reads = TEST_GIT_CALLS.with(|calls| {
+        calls
+            .borrow()
+            .iter()
+            .filter(|args| args.first().map(String::as_str) == Some("ls-files"))
+            .cloned()
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(
+        index_reads,
+        vec![
+            vec!["ls-files", "-v", "--stage", "-z"],
+            vec!["ls-files", "-v", "-z"],
+            vec!["ls-files", "--stage", "-z"],
+        ],
+        "an over-limit combined read falls back to the two original probes"
+    );
+}
+
 /// The merged index read must still see gitlinks: a submodule entry in the
 /// index keeps the worktree out of automatic cleanup.
 #[test]
