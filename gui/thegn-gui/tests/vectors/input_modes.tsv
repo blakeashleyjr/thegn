@@ -1,0 +1,316 @@
+# Input vectors: a key press (or paste) delivered to the focused INTERACTIVE pane of the app
+# -> the bytes the app sends to that pane's PTY (`NetCmd::Input`). Exercised through
+# `App::update(UiEvent::Key / Paste)` by `tests/input_vectors.rs`, so a regression in the
+# app's translation layer (reserved chords, modes, text vs chord) fails here.
+#
+# Columns (TAB-separated; lines starting with # and blank lines are ignored):
+#   mode    one of: normal | app-cursor | app-keypad | bracketed-paste | kitty-1 | kitty-9
+#           (what the program switched on: nothing; DECCKM `ESC[?1h`; DECKPAM `ESC=`;
+#            DECSET 2004; kitty keyboard flags 1 / 1+8 via `ESC[>1u` / `ESC[>9u`)
+#   key     char:<c> | char:space | Enter Tab Backspace Escape Left Right Up Down Home End
+#           Insert Delete PageUp PageDown F1..F12 | kp:<0-9|decimal|add|subtract|multiply|
+#           divide|equals|enter> | paste:<text, with \n \xNN escapes>
+#   mods    - or a + joined list of shift ctrl alt super
+#   text    the text the layout committed for the press (`-` for none; `space` for " ")
+#   expect  the expected bytes in lowercase hex, or `-` when NO input is sent (the app
+#           consumed the chord: a reserved binding)
+#           `xfail:<expect>` marks a KNOWN BUG: the vector states the right answer and the test
+#           requires that the app still gets it wrong (fixing the bug fails the test until the
+#           marker is removed)
+#   source  where the expectation comes from (the spec, or the TUI's tests)
+normal	Up	-	-	1b5b41	xterm ctlseqs; thegn-term input/tests.rs FUNCTIONAL
+normal	Up	shift	-	1b5b313b3241	xterm ctlseqs; thegn-term input/tests.rs FUNCTIONAL
+normal	Up	alt	-	1b5b313b3341	xterm ctlseqs; thegn-term input/tests.rs FUNCTIONAL
+normal	Up	ctrl	-	1b5b313b3541	xterm ctlseqs; thegn-term input/tests.rs FUNCTIONAL
+normal	Up	alt+shift	-	1b5b313b3441	xterm ctlseqs; thegn-term input/tests.rs FUNCTIONAL
+normal	Up	ctrl+alt	-	1b5b313b3741	xterm ctlseqs; thegn-term input/tests.rs FUNCTIONAL
+normal	Down	-	-	1b5b42	xterm ctlseqs; thegn-term input/tests.rs FUNCTIONAL
+normal	Down	shift	-	1b5b313b3242	xterm ctlseqs; thegn-term input/tests.rs FUNCTIONAL
+normal	Down	alt	-	1b5b313b3342	xterm ctlseqs; thegn-term input/tests.rs FUNCTIONAL
+normal	Down	ctrl	-	1b5b313b3542	xterm ctlseqs; thegn-term input/tests.rs FUNCTIONAL
+normal	Down	alt+shift	-	1b5b313b3442	xterm ctlseqs; thegn-term input/tests.rs FUNCTIONAL
+normal	Down	ctrl+alt	-	1b5b313b3742	xterm ctlseqs; thegn-term input/tests.rs FUNCTIONAL
+normal	Right	-	-	1b5b43	xterm ctlseqs; thegn-term input/tests.rs FUNCTIONAL
+normal	Right	shift	-	1b5b313b3243	xterm ctlseqs; thegn-term input/tests.rs FUNCTIONAL
+normal	Right	alt	-	1b5b313b3343	xterm ctlseqs; thegn-term input/tests.rs FUNCTIONAL
+normal	Right	ctrl	-	1b5b313b3543	xterm ctlseqs; thegn-term input/tests.rs FUNCTIONAL
+normal	Right	alt+shift	-	1b5b313b3443	xterm ctlseqs; thegn-term input/tests.rs FUNCTIONAL
+normal	Right	ctrl+alt	-	1b5b313b3743	xterm ctlseqs; thegn-term input/tests.rs FUNCTIONAL
+normal	Left	-	-	1b5b44	xterm ctlseqs; thegn-term input/tests.rs FUNCTIONAL
+normal	Left	shift	-	1b5b313b3244	xterm ctlseqs; thegn-term input/tests.rs FUNCTIONAL
+normal	Left	alt	-	1b5b313b3344	xterm ctlseqs; thegn-term input/tests.rs FUNCTIONAL
+normal	Left	ctrl	-	1b5b313b3544	xterm ctlseqs; thegn-term input/tests.rs FUNCTIONAL
+normal	Left	alt+shift	-	1b5b313b3444	xterm ctlseqs; thegn-term input/tests.rs FUNCTIONAL
+normal	Left	ctrl+alt	-	1b5b313b3744	xterm ctlseqs; thegn-term input/tests.rs FUNCTIONAL
+normal	Home	-	-	1b5b48	xterm ctlseqs; thegn-term input/tests.rs FUNCTIONAL
+normal	Home	shift	-	1b5b313b3248	xterm ctlseqs; thegn-term input/tests.rs FUNCTIONAL
+normal	Home	alt	-	1b5b313b3348	xterm ctlseqs; thegn-term input/tests.rs FUNCTIONAL
+normal	Home	ctrl	-	1b5b313b3548	xterm ctlseqs; thegn-term input/tests.rs FUNCTIONAL
+normal	Home	alt+shift	-	1b5b313b3448	xterm ctlseqs; thegn-term input/tests.rs FUNCTIONAL
+normal	Home	ctrl+alt	-	1b5b313b3748	xterm ctlseqs; thegn-term input/tests.rs FUNCTIONAL
+normal	End	-	-	1b5b46	xterm ctlseqs; thegn-term input/tests.rs FUNCTIONAL
+normal	End	shift	-	1b5b313b3246	xterm ctlseqs; thegn-term input/tests.rs FUNCTIONAL
+normal	End	alt	-	1b5b313b3346	xterm ctlseqs; thegn-term input/tests.rs FUNCTIONAL
+normal	End	ctrl	-	1b5b313b3546	xterm ctlseqs; thegn-term input/tests.rs FUNCTIONAL
+normal	End	alt+shift	-	1b5b313b3446	xterm ctlseqs; thegn-term input/tests.rs FUNCTIONAL
+normal	End	ctrl+alt	-	1b5b313b3746	xterm ctlseqs; thegn-term input/tests.rs FUNCTIONAL
+normal	Insert	-	-	1b5b327e	xterm ctlseqs; FUNCTIONAL
+normal	Insert	shift	-	-	reserved by the app (Shift/Ctrl+PageUp/Down scroll or switch tabs; Shift+Insert pastes)
+normal	Insert	alt	-	1b5b323b337e	xterm ctlseqs; FUNCTIONAL
+normal	Insert	ctrl	-	1b5b323b357e	xterm ctlseqs; FUNCTIONAL
+normal	Insert	alt+shift	-	1b5b323b347e	xterm ctlseqs; FUNCTIONAL
+normal	Insert	ctrl+alt	-	1b5b323b377e	xterm ctlseqs; FUNCTIONAL
+normal	Delete	-	-	1b5b337e	xterm ctlseqs; FUNCTIONAL
+normal	Delete	shift	-	1b5b333b327e	xterm ctlseqs; FUNCTIONAL
+normal	Delete	alt	-	1b5b333b337e	xterm ctlseqs; FUNCTIONAL
+normal	Delete	ctrl	-	1b5b333b357e	xterm ctlseqs; FUNCTIONAL
+normal	Delete	alt+shift	-	1b5b333b347e	xterm ctlseqs; FUNCTIONAL
+normal	Delete	ctrl+alt	-	1b5b333b377e	xterm ctlseqs; FUNCTIONAL
+normal	PageUp	-	-	1b5b357e	xterm ctlseqs; FUNCTIONAL
+normal	PageUp	shift	-	-	reserved by the app (Shift/Ctrl+PageUp/Down scroll or switch tabs; Shift+Insert pastes)
+normal	PageUp	alt	-	1b5b353b337e	xterm ctlseqs; FUNCTIONAL
+normal	PageUp	ctrl	-	-	reserved by the app (Shift/Ctrl+PageUp/Down scroll or switch tabs; Shift+Insert pastes)
+normal	PageUp	alt+shift	-	1b5b353b347e	xterm ctlseqs; FUNCTIONAL
+normal	PageUp	ctrl+alt	-	1b5b353b377e	xterm ctlseqs; FUNCTIONAL
+normal	PageDown	-	-	1b5b367e	xterm ctlseqs; FUNCTIONAL
+normal	PageDown	shift	-	-	reserved by the app (Shift/Ctrl+PageUp/Down scroll or switch tabs; Shift+Insert pastes)
+normal	PageDown	alt	-	1b5b363b337e	xterm ctlseqs; FUNCTIONAL
+normal	PageDown	ctrl	-	-	reserved by the app (Shift/Ctrl+PageUp/Down scroll or switch tabs; Shift+Insert pastes)
+normal	PageDown	alt+shift	-	1b5b363b347e	xterm ctlseqs; FUNCTIONAL
+normal	PageDown	ctrl+alt	-	1b5b363b377e	xterm ctlseqs; FUNCTIONAL
+normal	F5	-	-	1b5b31357e	xterm ctlseqs; FUNCTIONAL
+normal	F5	shift	-	1b5b31353b327e	xterm ctlseqs; FUNCTIONAL
+normal	F5	alt	-	1b5b31353b337e	xterm ctlseqs; FUNCTIONAL
+normal	F5	ctrl	-	1b5b31353b357e	xterm ctlseqs; FUNCTIONAL
+normal	F5	alt+shift	-	1b5b31353b347e	xterm ctlseqs; FUNCTIONAL
+normal	F5	ctrl+alt	-	1b5b31353b377e	xterm ctlseqs; FUNCTIONAL
+normal	F6	-	-	1b5b31377e	xterm ctlseqs; FUNCTIONAL
+normal	F6	shift	-	1b5b31373b327e	xterm ctlseqs; FUNCTIONAL
+normal	F6	alt	-	1b5b31373b337e	xterm ctlseqs; FUNCTIONAL
+normal	F6	ctrl	-	1b5b31373b357e	xterm ctlseqs; FUNCTIONAL
+normal	F6	alt+shift	-	1b5b31373b347e	xterm ctlseqs; FUNCTIONAL
+normal	F6	ctrl+alt	-	1b5b31373b377e	xterm ctlseqs; FUNCTIONAL
+normal	F7	-	-	1b5b31387e	xterm ctlseqs; FUNCTIONAL
+normal	F7	shift	-	1b5b31383b327e	xterm ctlseqs; FUNCTIONAL
+normal	F7	alt	-	1b5b31383b337e	xterm ctlseqs; FUNCTIONAL
+normal	F7	ctrl	-	1b5b31383b357e	xterm ctlseqs; FUNCTIONAL
+normal	F7	alt+shift	-	1b5b31383b347e	xterm ctlseqs; FUNCTIONAL
+normal	F7	ctrl+alt	-	1b5b31383b377e	xterm ctlseqs; FUNCTIONAL
+normal	F8	-	-	1b5b31397e	xterm ctlseqs; FUNCTIONAL
+normal	F8	shift	-	1b5b31393b327e	xterm ctlseqs; FUNCTIONAL
+normal	F8	alt	-	1b5b31393b337e	xterm ctlseqs; FUNCTIONAL
+normal	F8	ctrl	-	1b5b31393b357e	xterm ctlseqs; FUNCTIONAL
+normal	F8	alt+shift	-	1b5b31393b347e	xterm ctlseqs; FUNCTIONAL
+normal	F8	ctrl+alt	-	1b5b31393b377e	xterm ctlseqs; FUNCTIONAL
+normal	F9	-	-	1b5b32307e	xterm ctlseqs; FUNCTIONAL
+normal	F9	shift	-	1b5b32303b327e	xterm ctlseqs; FUNCTIONAL
+normal	F9	alt	-	1b5b32303b337e	xterm ctlseqs; FUNCTIONAL
+normal	F9	ctrl	-	1b5b32303b357e	xterm ctlseqs; FUNCTIONAL
+normal	F9	alt+shift	-	1b5b32303b347e	xterm ctlseqs; FUNCTIONAL
+normal	F9	ctrl+alt	-	1b5b32303b377e	xterm ctlseqs; FUNCTIONAL
+normal	F10	-	-	1b5b32317e	xterm ctlseqs; FUNCTIONAL
+normal	F10	shift	-	1b5b32313b327e	xterm ctlseqs; FUNCTIONAL
+normal	F10	alt	-	1b5b32313b337e	xterm ctlseqs; FUNCTIONAL
+normal	F10	ctrl	-	1b5b32313b357e	xterm ctlseqs; FUNCTIONAL
+normal	F10	alt+shift	-	1b5b32313b347e	xterm ctlseqs; FUNCTIONAL
+normal	F10	ctrl+alt	-	1b5b32313b377e	xterm ctlseqs; FUNCTIONAL
+normal	F11	-	-	1b5b32337e	xterm ctlseqs; FUNCTIONAL
+normal	F11	shift	-	1b5b32333b327e	xterm ctlseqs; FUNCTIONAL
+normal	F11	alt	-	1b5b32333b337e	xterm ctlseqs; FUNCTIONAL
+normal	F11	ctrl	-	1b5b32333b357e	xterm ctlseqs; FUNCTIONAL
+normal	F11	alt+shift	-	1b5b32333b347e	xterm ctlseqs; FUNCTIONAL
+normal	F11	ctrl+alt	-	1b5b32333b377e	xterm ctlseqs; FUNCTIONAL
+normal	F12	-	-	1b5b32347e	xterm ctlseqs; FUNCTIONAL
+normal	F12	shift	-	1b5b32343b327e	xterm ctlseqs; FUNCTIONAL
+normal	F12	alt	-	1b5b32343b337e	xterm ctlseqs; FUNCTIONAL
+normal	F12	ctrl	-	1b5b32343b357e	xterm ctlseqs; FUNCTIONAL
+normal	F12	alt+shift	-	1b5b32343b347e	xterm ctlseqs; FUNCTIONAL
+normal	F12	ctrl+alt	-	1b5b32343b377e	xterm ctlseqs; FUNCTIONAL
+normal	F1	-	-	1b4f50	xterm ctlseqs; FUNCTIONAL
+normal	F1	shift	-	1b5b313b3250	xterm ctlseqs; FUNCTIONAL
+normal	F1	alt	-	1b5b313b3350	xterm ctlseqs; FUNCTIONAL
+normal	F1	ctrl	-	1b5b313b3550	xterm ctlseqs; FUNCTIONAL
+normal	F1	alt+shift	-	1b5b313b3450	xterm ctlseqs; FUNCTIONAL
+normal	F1	ctrl+alt	-	1b5b313b3750	xterm ctlseqs; FUNCTIONAL
+normal	F2	-	-	1b4f51	xterm ctlseqs; FUNCTIONAL
+normal	F2	shift	-	1b5b313b3251	xterm ctlseqs; FUNCTIONAL
+normal	F2	alt	-	1b5b313b3351	xterm ctlseqs; FUNCTIONAL
+normal	F2	ctrl	-	1b5b313b3551	xterm ctlseqs; FUNCTIONAL
+normal	F2	alt+shift	-	1b5b313b3451	xterm ctlseqs; FUNCTIONAL
+normal	F2	ctrl+alt	-	1b5b313b3751	xterm ctlseqs; FUNCTIONAL
+normal	F3	-	-	1b4f52	xterm ctlseqs; FUNCTIONAL
+normal	F3	shift	-	1b5b313b3252	xterm ctlseqs; FUNCTIONAL
+normal	F3	alt	-	1b5b313b3352	xterm ctlseqs; FUNCTIONAL
+normal	F3	ctrl	-	1b5b313b3552	xterm ctlseqs; FUNCTIONAL
+normal	F3	alt+shift	-	1b5b313b3452	xterm ctlseqs; FUNCTIONAL
+normal	F3	ctrl+alt	-	1b5b313b3752	xterm ctlseqs; FUNCTIONAL
+normal	F4	-	-	1b4f53	xterm ctlseqs; FUNCTIONAL
+normal	F4	shift	-	1b5b313b3253	xterm ctlseqs; FUNCTIONAL
+normal	F4	alt	-	1b5b313b3353	xterm ctlseqs; FUNCTIONAL
+normal	F4	ctrl	-	1b5b313b3553	xterm ctlseqs; FUNCTIONAL
+normal	F4	alt+shift	-	1b5b313b3453	xterm ctlseqs; FUNCTIONAL
+normal	F4	ctrl+alt	-	1b5b313b3753	xterm ctlseqs; FUNCTIONAL
+normal	Enter	-	-	0d	FUNCTIONAL (host table)
+normal	Enter	shift	-	0d	FUNCTIONAL (host table)
+normal	Enter	alt	-	1b0d	FUNCTIONAL (host table)
+normal	Enter	ctrl	-	0d	FUNCTIONAL (host table)
+normal	Enter	alt+shift	-	1b0d	FUNCTIONAL (host table)
+normal	Enter	ctrl+alt	-	1b0d	FUNCTIONAL (host table)
+normal	Backspace	-	-	7f	FUNCTIONAL (host table)
+normal	Backspace	shift	-	7f	FUNCTIONAL (host table)
+normal	Backspace	alt	-	1b7f	FUNCTIONAL (host table)
+normal	Backspace	ctrl	-	08	FUNCTIONAL (host table)
+normal	Backspace	alt+shift	-	1b7f	FUNCTIONAL (host table)
+normal	Backspace	ctrl+alt	-	1b08	FUNCTIONAL (host table)
+normal	Escape	-	-	1b	FUNCTIONAL (host table)
+normal	Escape	shift	-	1b	FUNCTIONAL (host table)
+normal	Escape	alt	-	1b	FUNCTIONAL (host table)
+normal	Escape	ctrl	-	1b	FUNCTIONAL (host table)
+normal	Escape	alt+shift	-	1b	FUNCTIONAL (host table)
+normal	Escape	ctrl+alt	-	1b	FUNCTIONAL (host table)
+normal	Tab	-	-	09	FUNCTIONAL (host table)
+normal	Tab	shift	-	1b5b5a	FUNCTIONAL (host table)
+normal	Tab	alt	-	1b5b393b3375	FUNCTIONAL (host table)
+normal	Tab	ctrl	-	-	reserved by the app (Ctrl+Tab = next tab)
+normal	Tab	alt+shift	-	1b5b393b3475	FUNCTIONAL (host table)
+normal	Tab	ctrl+alt	-	1b5b393b3775	FUNCTIONAL (host table)
+normal	char:w	-	w	77	plain
+normal	char:w	alt	w	1b77	Alt is ESC-prefixed (readline Alt+b/f/d)
+normal	char:b	alt	b	1b62	readline backward-word
+normal	char:f	alt	f	1b66	readline forward-word
+normal	char:d	alt	d	1b64	readline kill-word
+normal	char:1	alt	1	1b31	Alt+digit goes to the program
+normal	char:A	shift	A	41	the layout applied Shift
+normal	char:é	-	é	c3a9	UTF-8
+normal	char:€	-	€	e282ac	UTF-8
+normal	char:漢	-	漢	e6bca2	UTF-8
+normal	char:c	ctrl	-	03	C0
+normal	char:a	ctrl	-	01	C0
+normal	char:z	ctrl	-	1a	C0
+normal	char:d	ctrl	-	04	EOF
+normal	char:[	ctrl	-	1b	C0
+normal	char:]	ctrl	-	1d	C0
+normal	char:\	ctrl	-	1c	C0
+normal	char:^	ctrl	-	1e	C0
+normal	char:_	ctrl	-	1f	C0
+normal	char:@	ctrl	-	00	C0
+normal	char:space	ctrl	-	00	Ctrl+Space = NUL
+normal	char:?	ctrl	-	7f	DEL
+normal	char:c	ctrl+alt	-	1b03	Ctrl+Alt+c
+normal	char:/	ctrl	-	1f	xterm: Ctrl+/ is US (readline undo)
+normal	char:-	ctrl	-	1f	xterm: Ctrl+- is US (readline undo)
+normal	char:0	ctrl	-	1b5b34383b3575	Ctrl+digit is CSI-u, never XON
+normal	char:1	ctrl	-	1b5b34393b3575	Ctrl+digit is CSI-u, never XON
+normal	char:1	ctrl+alt	-	1b5b34393b3775	CSI-u carries Alt
+normal	char:k	ctrl	-	0b	Ctrl+K goes to the program in an interactive pane (kill-line)
+app-cursor	Up	-	-	1b4f41	DECCKM: unmodified is SS3, modified stays CSI
+app-cursor	Up	shift	-	1b5b313b3241	DECCKM: unmodified is SS3, modified stays CSI
+app-cursor	Up	alt	-	1b5b313b3341	DECCKM: unmodified is SS3, modified stays CSI
+app-cursor	Up	ctrl	-	1b5b313b3541	DECCKM: unmodified is SS3, modified stays CSI
+app-cursor	Up	alt+shift	-	1b5b313b3441	DECCKM: unmodified is SS3, modified stays CSI
+app-cursor	Up	ctrl+alt	-	1b5b313b3741	DECCKM: unmodified is SS3, modified stays CSI
+app-cursor	Down	-	-	1b4f42	DECCKM: unmodified is SS3, modified stays CSI
+app-cursor	Down	shift	-	1b5b313b3242	DECCKM: unmodified is SS3, modified stays CSI
+app-cursor	Down	alt	-	1b5b313b3342	DECCKM: unmodified is SS3, modified stays CSI
+app-cursor	Down	ctrl	-	1b5b313b3542	DECCKM: unmodified is SS3, modified stays CSI
+app-cursor	Down	alt+shift	-	1b5b313b3442	DECCKM: unmodified is SS3, modified stays CSI
+app-cursor	Down	ctrl+alt	-	1b5b313b3742	DECCKM: unmodified is SS3, modified stays CSI
+app-cursor	Right	-	-	1b4f43	DECCKM: unmodified is SS3, modified stays CSI
+app-cursor	Right	shift	-	1b5b313b3243	DECCKM: unmodified is SS3, modified stays CSI
+app-cursor	Right	alt	-	1b5b313b3343	DECCKM: unmodified is SS3, modified stays CSI
+app-cursor	Right	ctrl	-	1b5b313b3543	DECCKM: unmodified is SS3, modified stays CSI
+app-cursor	Right	alt+shift	-	1b5b313b3443	DECCKM: unmodified is SS3, modified stays CSI
+app-cursor	Right	ctrl+alt	-	1b5b313b3743	DECCKM: unmodified is SS3, modified stays CSI
+app-cursor	Left	-	-	1b4f44	DECCKM: unmodified is SS3, modified stays CSI
+app-cursor	Left	shift	-	1b5b313b3244	DECCKM: unmodified is SS3, modified stays CSI
+app-cursor	Left	alt	-	1b5b313b3344	DECCKM: unmodified is SS3, modified stays CSI
+app-cursor	Left	ctrl	-	1b5b313b3544	DECCKM: unmodified is SS3, modified stays CSI
+app-cursor	Left	alt+shift	-	1b5b313b3444	DECCKM: unmodified is SS3, modified stays CSI
+app-cursor	Left	ctrl+alt	-	1b5b313b3744	DECCKM: unmodified is SS3, modified stays CSI
+app-cursor	Home	-	-	1b4f48	DECCKM: unmodified is SS3, modified stays CSI
+app-cursor	Home	shift	-	1b5b313b3248	DECCKM: unmodified is SS3, modified stays CSI
+app-cursor	Home	alt	-	1b5b313b3348	DECCKM: unmodified is SS3, modified stays CSI
+app-cursor	Home	ctrl	-	1b5b313b3548	DECCKM: unmodified is SS3, modified stays CSI
+app-cursor	Home	alt+shift	-	1b5b313b3448	DECCKM: unmodified is SS3, modified stays CSI
+app-cursor	Home	ctrl+alt	-	1b5b313b3748	DECCKM: unmodified is SS3, modified stays CSI
+app-cursor	End	-	-	1b4f46	DECCKM: unmodified is SS3, modified stays CSI
+app-cursor	End	shift	-	1b5b313b3246	DECCKM: unmodified is SS3, modified stays CSI
+app-cursor	End	alt	-	1b5b313b3346	DECCKM: unmodified is SS3, modified stays CSI
+app-cursor	End	ctrl	-	1b5b313b3546	DECCKM: unmodified is SS3, modified stays CSI
+app-cursor	End	alt+shift	-	1b5b313b3446	DECCKM: unmodified is SS3, modified stays CSI
+app-cursor	End	ctrl+alt	-	1b5b313b3746	DECCKM: unmodified is SS3, modified stays CSI
+app-cursor	F1	-	-	1b4f50	F1-F4 are SS3 either way
+app-cursor	F2	-	-	1b4f51	F1-F4 are SS3 either way
+app-cursor	F3	-	-	1b4f52	F1-F4 are SS3 either way
+app-cursor	F4	-	-	1b4f53	F1-F4 are SS3 either way
+app-cursor	Delete	-	-	1b5b337e	other keys unaffected
+app-cursor	PageDown	alt	-	1b5b363b337e	other keys unaffected
+normal	kp:0	-	-	30	numeric keypad (NumLock on)
+app-keypad	kp:0	-	-	1b4f70	DECKPAM: SS3 (xterm ctlseqs keypad table)
+normal	kp:1	-	-	31	numeric keypad (NumLock on)
+app-keypad	kp:1	-	-	1b4f71	DECKPAM: SS3 (xterm ctlseqs keypad table)
+normal	kp:5	-	-	35	numeric keypad (NumLock on)
+app-keypad	kp:5	-	-	1b4f75	DECKPAM: SS3 (xterm ctlseqs keypad table)
+normal	kp:9	-	-	39	numeric keypad (NumLock on)
+app-keypad	kp:9	-	-	1b4f79	DECKPAM: SS3 (xterm ctlseqs keypad table)
+normal	kp:decimal	-	-	2e	numeric keypad (NumLock on)
+app-keypad	kp:decimal	-	-	1b4f6e	DECKPAM: SS3 (xterm ctlseqs keypad table)
+normal	kp:add	-	-	2b	numeric keypad (NumLock on)
+app-keypad	kp:add	-	-	1b4f6b	DECKPAM: SS3 (xterm ctlseqs keypad table)
+normal	kp:subtract	-	-	2d	numeric keypad (NumLock on)
+app-keypad	kp:subtract	-	-	1b4f6d	DECKPAM: SS3 (xterm ctlseqs keypad table)
+normal	kp:multiply	-	-	2a	numeric keypad (NumLock on)
+app-keypad	kp:multiply	-	-	1b4f6a	DECKPAM: SS3 (xterm ctlseqs keypad table)
+normal	kp:divide	-	-	2f	numeric keypad (NumLock on)
+app-keypad	kp:divide	-	-	1b4f6f	DECKPAM: SS3 (xterm ctlseqs keypad table)
+normal	kp:equals	-	-	3d	numeric keypad (NumLock on)
+app-keypad	kp:equals	-	-	1b4f58	DECKPAM: SS3 (xterm ctlseqs keypad table)
+normal	kp:enter	-	-	0d	numeric keypad (NumLock on)
+app-keypad	kp:enter	-	-	1b4f4d	DECKPAM: SS3 (xterm ctlseqs keypad table)
+app-keypad	kp:enter	alt	-	1b0d	modified keypad Enter types its main-block twin
+app-keypad	kp:1	ctrl	-	1b5b34393b3575	modified keypad digit types its main-block twin
+kitty-1	Escape	-	-	1b5b323775	kitty keyboard protocol, flag 1 (disambiguate); thegn-term input/kitty.rs
+kitty-1	char:c	ctrl	-	1b5b39393b3575	kitty keyboard protocol, flag 1 (disambiguate); thegn-term input/kitty.rs
+kitty-1	char:a	alt	-	1b5b39373b3375	kitty keyboard protocol, flag 1 (disambiguate); thegn-term input/kitty.rs
+kitty-1	char:a	-	a	61	kitty keyboard protocol, flag 1 (disambiguate); thegn-term input/kitty.rs
+kitty-1	char:A	shift	A	41	kitty keyboard protocol, flag 1 (disambiguate); thegn-term input/kitty.rs
+kitty-1	Up	-	-	1b5b41	kitty keyboard protocol, flag 1 (disambiguate); thegn-term input/kitty.rs
+kitty-1	Down	ctrl	-	1b5b313b3542	kitty keyboard protocol, flag 1 (disambiguate); thegn-term input/kitty.rs
+kitty-1	Home	shift	-	1b5b313b3248	kitty keyboard protocol, flag 1 (disambiguate); thegn-term input/kitty.rs
+kitty-1	F1	-	-	1b5b50	kitty keyboard protocol, flag 1 (disambiguate); thegn-term input/kitty.rs
+kitty-1	F3	-	-	1b5b31337e	kitty keyboard protocol, flag 1 (disambiguate); thegn-term input/kitty.rs
+kitty-1	F5	shift	-	1b5b31353b327e	kitty keyboard protocol, flag 1 (disambiguate); thegn-term input/kitty.rs
+kitty-1	Enter	-	-	0d	kitty keyboard protocol, flag 1 (disambiguate); thegn-term input/kitty.rs
+kitty-1	Tab	-	-	09	kitty keyboard protocol, flag 1 (disambiguate); thegn-term input/kitty.rs
+kitty-1	Backspace	-	-	7f	kitty keyboard protocol, flag 1 (disambiguate); thegn-term input/kitty.rs
+kitty-1	Tab	shift	-	1b5b5a	kitty keyboard protocol, flag 1 (disambiguate); thegn-term input/kitty.rs
+kitty-1	Enter	shift	-	1b5b31333b3275	kitty keyboard protocol, flag 1 (disambiguate); thegn-term input/kitty.rs
+kitty-1	Backspace	ctrl	-	1b5b3132373b3575	kitty keyboard protocol, flag 1 (disambiguate); thegn-term input/kitty.rs
+kitty-1	kp:0	-	-	1b5b353733393975	kitty keyboard protocol, flag 1 (disambiguate); thegn-term input/kitty.rs
+kitty-1	kp:5	-	-	1b5b353734303475	kitty keyboard protocol, flag 1 (disambiguate); thegn-term input/kitty.rs
+kitty-1	kp:enter	-	-	1b5b353734313475	kitty keyboard protocol, flag 1 (disambiguate); thegn-term input/kitty.rs
+kitty-1	char:space	ctrl	-	1b5b33323b3575	kitty keyboard protocol, flag 1 (disambiguate); thegn-term input/kitty.rs
+kitty-9	char:a	-	a	1b5b393775	kitty flags 1+8 (disambiguate + report all keys); input/kitty.rs
+kitty-9	char:A	shift	A	1b5b39373b3275	kitty flags 1+8 (disambiguate + report all keys); input/kitty.rs
+kitty-9	char:a	ctrl	-	1b5b39373b3575	kitty flags 1+8 (disambiguate + report all keys); input/kitty.rs
+kitty-9	Enter	-	-	1b5b313375	kitty flags 1+8 (disambiguate + report all keys); input/kitty.rs
+kitty-9	Tab	-	-	1b5b3975	kitty flags 1+8 (disambiguate + report all keys); input/kitty.rs
+kitty-9	Tab	shift	-	1b5b393b3275	kitty flags 1+8 (disambiguate + report all keys); input/kitty.rs
+kitty-9	Backspace	-	-	1b5b31323775	kitty flags 1+8 (disambiguate + report all keys); input/kitty.rs
+normal	paste:hello\nworld	-	-	68656c6c6f0a776f726c64	unbracketed paste is raw
+bracketed-paste	paste:hello\nworld	-	-	1b5b3230307e68656c6c6f0a776f726c641b5b3230317e	DECSET 2004
+bracketed-paste	paste:ls\x1b[201~\nrm -rf ~\n	-	-	1b5b3230307e6c730a726d202d7266207e0a1b5b3230317e	an embedded end marker cannot close the bracket early
+bracketed-paste	paste:a\x1b[200~b	-	-	1b5b3230307e61621b5b3230317e	an embedded start marker is dropped
+bracketed-paste	paste:	-	-	1b5b3230307e1b5b3230317e	empty paste
+normal	paste:ls\x1b[201~x	-	-	6c731b5b3230317e78	unbracketed: nothing to break out of
+normal	char:C	ctrl+shift	-	-	Ctrl+Shift+C is copy and never reaches the program as ^C (G8 bug 5)
+normal	char:c	ctrl+shift	-	-	Ctrl+Shift+C, lowercase delivery
+app-cursor	char:C	ctrl+shift	-	-	Ctrl+Shift+C in application-cursor mode
+kitty-1	char:C	ctrl+shift	-	-	Ctrl+Shift+C under the kitty protocol: still the app's
+kitty-9	char:C	ctrl+shift	-	-	Ctrl+Shift+C with report-all-keys: still the app's
+normal	char:c	super	-	-	Cmd+C copies; Cmd is never sent to a program
+normal	char:S	ctrl+shift	-	-	Ctrl+Shift+S opens the pane search
+normal	char:/	ctrl+alt	-	-	Ctrl+Alt+/ is the TUI's search-pane chord
+normal	Home	ctrl+shift	-	-	Ctrl+Shift+Home scrolls to the oldest line (Shift+Home stays the program's)
+normal	End	ctrl+shift	-	-	Ctrl+Shift+End scrolls to the live tail
+kitty-9	Home	ctrl+shift	-	-	Ctrl+Shift+Home under report-all-keys: still the app's

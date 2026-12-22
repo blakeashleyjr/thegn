@@ -228,8 +228,12 @@ fn parse_detail(value: serde_json::Value, requested_id: &str) -> Result<CiRunDet
         ));
     }
     let mut run: CiRun = serde_json::from_value(serde_json::Value::Object(object))
-        .map_err(|error| CiError::Other(format!("malformed plugin run_detail reply: {error}")))?;
-    validate_ci_id(&run.id)?;
+        .map_err(|_| CiError::Other("malformed plugin run_detail reply".into()))?;
+    if validate_ci_id(&run.id).is_err() {
+        return Err(CiError::Other(
+            "plugin run_detail reply has an invalid run identifier".into(),
+        ));
+    }
     if run.id != requested_id {
         return Err(CiError::Other(
             "plugin run_detail reply names a different run".into(),
@@ -257,7 +261,7 @@ fn parse_detail(value: serde_json::Value, requested_id: &str) -> Result<CiRunDet
 
 fn bounded_log(value: serde_json::Value) -> Result<CiLog, CiError> {
     let mut log: CiLog = serde_json::from_value(value)
-        .map_err(|error| CiError::Other(format!("malformed plugin logs reply: {error}")))?;
+        .map_err(|_| CiError::Other("malformed plugin logs reply".into()))?;
     let mut in_pem = false;
     let mut quoted_secret = None;
     let mut seen_begin = false;
@@ -455,7 +459,7 @@ mod tests {
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .as_ref()
                 {
-                    bridge.resolve(response);
+                    let _routed = bridge.resolve(response);
                 }
             })
             .unwrap();
@@ -592,6 +596,48 @@ done
         .unwrap();
         assert_eq!(detail.run.jobs.len(), 1);
         assert_eq!(detail.discarded_jobs, 2);
+    }
+
+    #[test]
+    fn malformed_plugin_detail_and_log_replies_are_value_free() {
+        let marker = "ghp_fakefixturetoken1234567890";
+
+        let error = parse_detail(
+            serde_json::json!({
+                "id": marker,
+                "name": "build",
+                "state": "pass",
+                "jobs": []
+            }),
+            "1",
+        )
+        .unwrap_err();
+        let rendered = error.to_string();
+        assert!(rendered.contains("invalid run identifier"), "{rendered}");
+        assert!(!rendered.contains(marker), "{rendered}");
+
+        let error = parse_detail(
+            serde_json::json!({
+                "id": "1",
+                "name": "build",
+                "state": marker,
+                "jobs": []
+            }),
+            "1",
+        )
+        .unwrap_err();
+        let rendered = error.to_string();
+        assert!(rendered.contains("malformed plugin run_detail reply"), "{rendered}");
+        assert!(!rendered.contains(marker), "{rendered}");
+
+        let error = bounded_log(serde_json::json!({
+            "text": "ok",
+            "truncated": marker
+        }))
+        .unwrap_err();
+        let rendered = error.to_string();
+        assert!(rendered.contains("malformed plugin logs reply"), "{rendered}");
+        assert!(!rendered.contains(marker), "{rendered}");
     }
 
     #[test]

@@ -1,0 +1,30 @@
+# Mutating request DTOs that still ACCEPT unknown fields (R8 F-M8, RG5 review).
+# A newer client that adds a precondition (`expected_head`, an idempotency key)
+# to one of these gets it silently dropped by an older daemon, which then runs
+# the request without the guard. Closing a type is the fix: add
+# `#[serde(deny_unknown_fields)]` and drop its line. Shrink-only; generated with
+# THEGN_UPDATE_RATCHETS=1 cargo test -p thegn-proto open_request_dtos_only_shrink.
+ActionInvokeReq
+AutomationTestRequest
+CiCancelReq
+CiRerunReq
+CommentBody
+CommitBody
+DetachBody
+DispatchPutReq
+DispatchStatusBody
+ForkSpec
+InputBody
+IssueBody
+MergeBody
+OpenSpec
+OpenWorktreeBody
+PreviewFetchRequest
+PushedNote
+RecordSpec
+ResizeBody
+SplitBody
+StageBody
+ToolRunRequest
+WaitBody
+WorktreeCreateReq

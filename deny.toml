@@ -40,9 +40,13 @@ ignore = [
   "RUSTSEC-2026-0370", # zvariant unmaintained
   "RUSTSEC-2026-0371", # zbus_names unmaintained
   "RUSTSEC-2026-0372", # zvariant_derive unmaintained
-  # chrono, chrono-tz and chrono-tz-build are unmaintained notices, not vulnerabilities. Exit:
-  # the THE-680 version sweep.
+  # chrono is an unmaintained notice, not a vulnerability. This dependency is
+  # outside THE-680: remove the ignore when chrono leaves the dependency graph
+  # or a maintained release resolves the notice; re-check by 2027-03-01.
   "RUSTSEC-2026-0543", # chrono unmaintained
+  # chrono-tz and chrono-tz-build are unmaintained notices, not vulnerabilities.
+  # Keep while tera 1.20 (via tokei 15) requires chrono-tz 0.9; exit if that
+  # constraint disappears, or re-check by 2027-03-01 as recorded at the pin.
   "RUSTSEC-2026-0555", # chrono-tz unmaintained
   "RUSTSEC-2026-0559", # chrono-tz-build unmaintained (via chrono-tz)
 ]

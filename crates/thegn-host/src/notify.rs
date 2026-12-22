@@ -467,6 +467,26 @@ pub fn record(
     )
 }
 
+/// Record a notification and emit its configured transient routes without
+/// depending on a compositor waker. Headless producers use this path; inbox
+/// clients observe the durable row through the normal notification store.
+pub(crate) fn record_headless(
+    db: &thegn_core::db::Db,
+    state: &NotifyState,
+    kind: &str,
+    source_ref: &str,
+    message: &str,
+    worktree: &str,
+) -> (RouteDecision, Option<i64>) {
+    let (decision, row) = record(db, state, kind, source_ref, message, worktree);
+    state.emit_sound(&decision);
+    if decision.toast {
+        state.emit_toast(message, decision.effective_priority);
+    }
+    state.emit_push(&decision, kind, source_ref, message, "", worktree);
+    (decision, row)
+}
+
 /// Record a notification whose retry state depends on a durable inbox row.
 /// Rules that deliberately select transient channels only still emit normally.
 pub(crate) fn record_inbox_required(
@@ -539,10 +559,14 @@ fn record_with_facts_and_persistence(
     (decision, id)
 }
 
-/// `record_with_facts` with the cache write's failure returned instead of
-/// logged, so `automation_events::emit` can report a failed write as a
+/// `record_with_facts` with an explicit event subscriber and the cache write's
+/// failure returned instead of logged, so `automation_events::emit` can report a failed write as a
 /// failure rather than as a routing drop. Transient channels still fire.
-pub(crate) fn try_record_with_facts(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the notification recorder forwards the event subscriber to the canonical store seam"
+)]
+pub(crate) fn try_record_with_facts_using(
     db: &thegn_core::db::Db,
     state: &NotifyState,
     kind: &str,
@@ -550,6 +574,7 @@ pub(crate) fn try_record_with_facts(
     message: &str,
     worktree: &str,
     facts: crate::automation_events::EventFacts,
+    submit: impl FnMut(thegn_core::automation::AutomationEvent),
 ) -> (RouteDecision, anyhow::Result<Option<i64>>) {
     // Burst suppression for repeat failure alerts: a crash-respawning pane on
     // a flaky remote fires an identical process_failed every few seconds; one
@@ -566,8 +591,8 @@ pub(crate) fn try_record_with_facts(
         }
     }
     let decision = state.decide(kind, source_ref, message, worktree);
-    let id = crate::automation_events::insert_routed(
-        db, kind, source_ref, message, worktree, facts, &decision, false,
+    let id = crate::automation_events::insert_routed_using(
+        db, kind, source_ref, message, worktree, facts, &decision, false, submit,
     );
     emit_channels(state, &decision, kind, source_ref, message, worktree);
     (decision, id)

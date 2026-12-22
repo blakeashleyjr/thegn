@@ -338,7 +338,17 @@ pub fn submit_selected(
     if result.recipe != recipe {
         return Err(SelectedFailure::Unproven(RunnerRefusal::WrongRecipe));
     }
-    if result.completion == SelectedCompletion::Indeterminate && result.attempt_id.is_none() {
+    let invalid_attempt_id = result
+        .attempt_id
+        .as_deref()
+        .is_some_and(|id| id.trim().is_empty() || id.chars().any(char::is_control));
+    let has_attempt_id = result
+        .attempt_id
+        .as_deref()
+        .is_some_and(|attempt_id| !attempt_id.trim().is_empty());
+    if invalid_attempt_id
+        || (result.completion == SelectedCompletion::Indeterminate && !has_attempt_id)
+    {
         return Err(SelectedFailure::Unproven(RunnerRefusal::Indeterminate));
     }
     Ok(bound_log_tail(result))
@@ -473,7 +483,7 @@ fn bound_log_tail(mut result: SelectedJobResult) -> SelectedJobResult {
         while !result.log_tail.is_char_boundary(start) {
             start += 1;
         }
-        result.log_tail.drain(..start);
+        result.log_tail = result.log_tail.split_off(start);
         result.truncated = true;
     }
     result

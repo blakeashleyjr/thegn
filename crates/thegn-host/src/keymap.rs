@@ -229,6 +229,8 @@ pub enum Action {
     PlacementExplain,
     /// Return a seen (hollow) activity dot to its filled unread state.
     MarkUnread,
+    /// Explain a setting key for the selected repository.
+    ExplainConfig,
     /// Open the tabbed system monitor.
     OpenMonitor,
     /// Open the system monitor straight onto the agent-pipeline board.
@@ -757,6 +759,7 @@ impl Action {
             Action::PlacementPlan => "placement-plan",
             Action::PlacementExplain => "placement-explain",
             Action::MarkUnread => "mark-unread",
+            Action::ExplainConfig => "explain-config",
             Action::OpenMonitor => "open-monitor",
             Action::OpenPipelineBoard => "open-pipeline-board",
             Action::OpenCalendar => "open-calendar",
@@ -935,6 +938,7 @@ impl Action {
             "placement-plan" => Action::PlacementPlan,
             "placement-explain" => Action::PlacementExplain,
             "mark-unread" => Action::MarkUnread,
+            "explain-config" | "config-explain" => Action::ExplainConfig,
             "open-monitor" => Action::OpenMonitor,
             "open-pipeline-board" | "pipeline-board" => Action::OpenPipelineBoard,
             "open-calendar" => Action::OpenCalendar,
@@ -2776,6 +2780,18 @@ mod tests {
         assert_eq!(Action::OpenInfo.key(), "open-info");
     }
 
+    #[test]
+    fn explain_config_key_round_trips_as_a_searchable_palette_action() {
+        assert_eq!(
+            Action::from_key("explain-config"),
+            Some(Action::ExplainConfig)
+        );
+        assert_eq!(Action::ExplainConfig.key(), "explain-config");
+        let spec = action_spec("explain-config").expect("palette action spec");
+        assert!(spec.palette);
+        assert!(spec.keywords.contains(&"configuration"));
+    }
+
     /// The registry is complete: every `Action::key()` id that `from_key`
     /// can parse back is an `ACTION_SPECS` entry, so every action has a label,
     /// keywords, a palette row and a help-page obligation. Parametric
@@ -3605,6 +3621,23 @@ mod tests {
         assert_eq!(
             map.dispatch(Mode::Emacs, Key::char('q')),
             MatchResult::Matched(Action::Quit)
+        );
+    }
+
+    #[test]
+    fn shared_decoder_replaces_a_default_host_chord_with_config() {
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.keybinds.insert("focus-down".into(), "Ctrl j".into());
+        let mut map = default_keymap_with_config(&cfg);
+
+        assert_eq!(
+            map.dispatch(Mode::Normal, Key::char('j')),
+            MatchResult::None,
+            "the default j binding is displaced"
+        );
+        assert_eq!(
+            map.dispatch(Mode::Normal, Key::ctrl('j')),
+            MatchResult::Matched(Action::FocusDown)
         );
     }
 

@@ -22,11 +22,11 @@ very dense, unclear", "hard to grep". Two concrete failures:
 
 ## What Changes
 
-1. **Compact-by-default overlay**: one row per account — label, plan, the
-   _peak_ window's gauge + percent, and its reset countdown — sorted
-   worst-first (`peak_percent` descending, unavailable/loading last), with the
-   account heading toned by its peak window's tone. All gauges align in one
-   column grid so percentages line up down the screen.
+1. **Tabbed dashboard**: Overview shows one compact row per account, globally
+   sorted by peak usage with loading/unavailable rows last. Providers preserves
+   configured provider grouping. History shows available-history and limit
+   graphs, visible source/freshness/range, and comparisons only for compatible
+   units. Tabs are keyboard- and mouse-accessible.
 2. **Expandable detail**: selecting an account (the overlay already carries
    `sel`) expands it in place to today's full content — every window row,
    trend/forecast sparklines, and the identity facts grid (home shown
@@ -34,10 +34,10 @@ very dense, unclear", "hard to grep". Two concrete failures:
    preceding the numbers.
 3. **The host-wide token rollup** keeps its clearly-labeled separate block,
    collapsed to its totals line by default.
-4. **`thegn usage --json`** (with a plain-text table default): a new
-   `usage.snapshot` capability row (Read scope) projected across the catalog
-   surfaces, emitting the same per-account windows/facts payload the overlay
-   renders — the literal grep answer, and what a statusline/script consumes.
+4. **Cached snapshot**: `usage.snapshot` (Read scope) and
+   `thegn usage --json` project the latest gathered account/window/token state
+   without gathering or fetching. The JSON states freshness and collection
+   state and excludes credentials and session content.
 5. The System ▸ Usage **panel section** adopts the same compact row shape.
 6. `docs/help/ai-usage.md` documents the expansion key and the CLI verb (help
    ratchet).
@@ -57,4 +57,10 @@ very dense, unclear", "hard to grep". Two concrete failures:
 - **Render/event-loop**: presentation-only — the overlay re-renders on the
   existing refresh channel; expansion toggles are ordinary overlay damage
   (Full), no new wake sources, no new idle work.
-- **No DB schema change.**
+- The cache-only snapshot must reuse or add the smallest state-backed cache
+  needed for account/window/token freshness; no credentials or transcript
+  contents enter that cache.
+
+Codex's admitted local rollout event is an offline quota source; the optional
+app-server query remains consent-gated. Local parsing exposes quota windows
+and cumulative token counters only, never rollout prompts or responses.

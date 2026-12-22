@@ -380,8 +380,21 @@ pub fn line_is_failure(line: &str) -> bool {
         || nonzero_exit_after(&lower, "process completed with exit code")
         || lower.contains("test failed")
         || lower.contains("build failed")
-        || lower.contains("failures:")
+        || reports_failures(&lower)
         || lower.contains("panicked at")
+}
+
+/// True when `failures:` or `errors:` appears as a heading or with anything
+/// but an explicit zero count after it, so a passing summary (`Tests run: 3,
+/// Failures: 0, Errors: 0`, Maven Surefire / JUnit) is not a failure marker.
+fn reports_failures(lower: &str) -> bool {
+    ["failures:", "errors:"].into_iter().any(|marker| {
+        lower.match_indices(marker).any(|(i, _)| {
+            let rest = lower[i + marker.len()..].trim_start();
+            let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+            digits == 0 || rest.as_bytes()[..digits].iter().any(|b| *b != b'0')
+        })
+    })
 }
 
 /// True when `phrase` appears in `haystack` immediately followed by a **nonzero**
@@ -543,6 +556,8 @@ impl std::fmt::Display for CiError {
         f.write_str(&self.message())
     }
 }
+
+impl std::error::Error for CiError {}
 
 /// Classify a tool's lowercased stderr into a [`CiError`] (parallels the
 /// private `classify` helper in `crate::github`). Pure + tested.
@@ -719,6 +734,45 @@ pub fn detect_ci_configs(repo_root: &Path) -> Vec<CiConfig> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A summary that reports zero failures (Maven Surefire, JUnit) is a
+    /// success line; a bare `failures:` heading or a nonzero count is not.
+    #[test]
+    fn zero_failure_summaries_are_not_failure_lines() {
+        for ok in [
+            "Tests run: 12, Failures: 0, Errors: 0, Skipped: 1",
+            "[INFO] Tests run: 3, Failures: 0",
+            "failures:0",
+            "Failures:   000",
+        ] {
+            assert!(!line_is_failure(ok), "{ok:?}");
+        }
+        for bad in [
+            "failures:",
+            "Tests run: 12, Failures: 2, Errors: 0, Skipped: 1",
+            "Failures: 10",
+            "failures: 0, failures: 3",
+            "failures: test_a, test_b",
+            "[ERROR] Tests run: 1, Failures: 0, Errors: 1, Skipped: 0",
+            "Tests run: 1, Failures: 0, Errors: 2",
+        ] {
+            assert!(line_is_failure(bad), "{bad:?}");
+        }
+        let log = CiLog {
+            text: "Tests run: 1, Failures: 0\nerror: boom\n".into(),
+            truncated: false,
+        };
+        assert_eq!(log.first_failure_line(), Some(1));
+        let error_log = CiLog {
+            text: concat!(
+                "Tests run: 1, Failures: 0, Errors: 0, Skipped: 0\n",
+                "[ERROR] Tests run: 1, Failures: 0, Errors: 1, Skipped: 0\n",
+            )
+            .into(),
+            truncated: false,
+        };
+        assert_eq!(error_log.first_failure_line(), Some(1));
+    }
 
     #[test]
     fn run_cache_keeps_discard_counts_and_reads_legacy_arrays() {

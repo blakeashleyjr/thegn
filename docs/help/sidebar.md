@@ -10,11 +10,13 @@ actions:
     move-item-up,
     move-item-down,
     move-worktree-to-folder,
+    close-worktree,
     toggle-region,
     sidebar-narrower,
     sidebar-wider,
     open-info,
     mark-unread,
+    explain-config,
   ]
 ---
 
@@ -25,7 +27,9 @@ terminals. `Alt-s` (or `Ctrl-←` from the leftmost pane) focuses it;
 `Ctrl-Alt-s` cycles it through three states: **full → rail → hidden**. The
 rail is a slim strip that keeps each row's activity dot and initial visible
 while reclaiming the columns; press `Alt-s` to grow it back into the full
-tree. `q` or `Esc` returns to the terminal.
+tree. `q` or `Esc` returns to the terminal. In the Info screen, press `c` to
+explain a configuration key for that project or worktree. The command palette
+also finds **Explain configuration key…**.
 
 Workspace headers show the workspace's zone after its name (`zone work`).
 `zone ?` means the zone catalog could not be read; a trailing `!` (amber)
@@ -79,6 +83,14 @@ for the previous blocked/failed emphasis, `activity` for any unread work, or
 `off` to disable name emphasis. The selected row shows a short reason beside
 the name when it is bold.
 
+`[sidebar] inactive_workspaces = "main"` keeps inactive workspace blocks
+compact: each shows its header and `home` worktree, plus a `+N` count for the
+hidden worktrees. The header keeps the most urgent hidden activity marker.
+Enter or click the header to expand it for the current active workspace; it
+folds again when you switch away. The default, `"all"`, shows every row.
+This option applies to the grouped workspace tree; flat layout has no workspace
+headers to fold.
+
 When a project has active merge-queue entries, its full-mode header shows a
 compact token immediately before the warm-pool token: the count followed by a
 red blocked, amber working, or dim populated marker. Landed-only and empty
@@ -99,6 +111,10 @@ menu, **Forget all gone worktrees** clears every such local row in that repo;
 both actions leave files and branches alone.
 
 ## Navigate
+
+The command palette finds **Move worktree to folder** with `wt folder` and
+**Remove worktree** with `wt rm`. Both actions use the selected worktree; the
+remove action keeps the existing close/delete confirmation choices.
 
 - `↑↓` / `j` `k` — move; `↵` opens the row (or folds a header; on the
   empty TERMINALS hint it creates a terminal)
@@ -391,10 +407,12 @@ unresolved leaf is hidden. Empty lane and `Pipelines` headers are hidden too.
 Every active roster row is retained, along with the newest 2048 finished rows.
 Older finished lanes drop out of the sidebar. A worktree no roster row references
 stays exactly where it was. Finished roster rows (not review tasks) are deleted
-90 days after they finish unless their worktree is still registered, an active
-autopilot run uses them, or a retained child points to them, so a finished lane
-of a removed worktree eventually leaves the sidebar. A pipeline
-folder only ever hangs under a project: a lane whose worktree is not registered
+90 days after they finish unless their status is `keep`, their worktree is still
+registered, an active autopilot run uses them, or a retained child points to
+them, so a finished lane of a removed worktree eventually leaves the sidebar.
+That durable retention is separate from the newest-2048 finished-row display
+limit: a `keep` row past that limit is hidden from the sidebar, not deleted. A
+pipeline folder only ever hangs under a project: a lane whose worktree is not registered
 anywhere is filed by the directory its siblings live in, and one thegn cannot
 tie to any project at all is left out of the tree rather than opening a second,
 top-level pipeline section — the pipeline board (`Alt-b`) is the complete view
@@ -562,7 +580,9 @@ three sorts never move on their own, so it does nothing there.
 
 ## Width
 
-Four ways to set it, all persisted, all writing the same width:
+Four ways to set it, all persisted (with the rest of the sidebar's view
+state, in `client-prefs.json` under your state directory), all writing the same
+width:
 
 - `<` / `>` (or `,` / `.`) — 2 columns a press, while the sidebar has focus
 - `Ctrl-Alt-,` / `Ctrl-Alt-.` — the same nudge from any zone, so you can

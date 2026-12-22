@@ -488,15 +488,24 @@ fn pipe_identity_bytes(path: &Path) -> Vec<u8> {
     }
 
     let path = path.replace('/', "\\");
-    let path = match path.strip_prefix(r"\\.\") {
-        Some(rest) if is_unc_device_path(rest) => format!(r"\\{}", &rest[4..]),
-        Some(rest) if is_drive_rooted(rest) => rest.to_owned(),
-        Some(_) => path.clone(),
-        None => path,
+    let (path, device_root) = if let Some(rest) = path.strip_prefix(r"\\.\") {
+        if is_unc_device_path(rest) {
+            (format!(r"\\{}", &rest[4..]), false)
+        } else if is_drive_rooted(rest) {
+            (rest.to_owned(), false)
+        } else {
+            // An unmatched device prefix is a different namespace from a UNC
+            // server name and must not collapse into `\\<name>`.
+            (path.clone(), true)
+        }
+    } else {
+        (path.clone(), false)
     };
 
     // Keep the path kind and root while folding ordinary Win32 aliases.
-    let (root, rest) = if let Some(rest) = path.strip_prefix(r"\\") {
+    let (root, rest) = if device_root {
+        (r"\\.\", &path[4..])
+    } else if let Some(rest) = path.strip_prefix(r"\\") {
         (r"\\", rest)
     } else if is_drive_rooted(&path) {
         (&path[..3], &path[3..])
@@ -508,7 +517,13 @@ fn pipe_identity_bytes(path: &Path) -> Vec<u8> {
         ("", path.as_str())
     };
     let trailing_separator = path.ends_with('\\');
-    let protected_root_components = if root == r"\\" { 2 } else { 0 };
+    let protected_root_components = if root == r"\\" {
+        2
+    } else if device_root {
+        1
+    } else {
+        0
+    };
     let mut components: Vec<&str> = Vec::new();
     for component in rest.split('\\') {
         match component {
@@ -941,7 +956,19 @@ fn remove_bound_unix_socket_if_unchanged_with(
 ) -> io::Result<bool> {
     use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
 
-    let _lock = bind_parent_and_lock(sock)?;
+    let parent = sock.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "control socket has no parent directory",
+        )
+    })?;
+    // Cleanup must not recreate a parent the idle pruner removed: if it is
+    // gone, the socket is gone too and there is nothing to unlink.
+    let _lock = match bind_parent_attempt(sock, parent, &mut || {}) {
+        Ok(lock) => lock,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
     let Ok(metadata) = std::fs::symlink_metadata(sock) else {
         return Ok(false);
     };
@@ -2024,7 +2051,7 @@ pub fn prepare_control_directory(path: &Path, _require_hardening: bool) -> io::R
     if cfg!(windows) {
         return Ok(());
     }
-    std::fs::create_dir_all(path).map_err(|error| {
+    create_private_directories(path).map_err(|error| {
         io_error_with_path_context(
             error,
             "prepare control socket directory; move [daemon] socket into a private directory",
@@ -2051,6 +2078,77 @@ pub fn prepare_control_directory(path: &Path, _require_hardening: bool) -> io::R
             path,
         )
     })
+}
+
+/// Create `path` and every missing ancestor with an explicit `0700` mode.
+///
+/// `create_dir_all` takes its mode from the umask, and under `umask 002` (the
+/// default of many distributions' user-private groups) it makes the
+/// `$XDG_RUNTIME_DIR/thegn` ancestor `0775`. The compositor's socket check
+/// rejects a group-writable ancestor, so such a daemon was silently ignored and
+/// every pane fell back to in-process. A umask can only remove bits, so asking
+/// for `0700` yields `0700` under any umask.
+///
+/// Only `$XDG_RUNTIME_DIR/thegn` may be repaired, and it is opened without
+/// following symlinks so owner/mode checks and chmod target the same inode.
+fn create_private_directories(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(path)?;
+        let configured_runtime = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .map(|root| root.join("thegn"));
+        if let Some(runtime) = path
+            .parent()
+            .filter(|parent| parent.file_name().is_some_and(|name| name == "thegn"))
+            && let (Some(configured), Some(uid)) = (configured_runtime, effective_uid())
+        {
+            repair_runtime_root(runtime, &configured, uid)?;
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(path)
+    }
+}
+
+#[cfg(unix)]
+fn repair_runtime_root(runtime: &Path, configured: &Path, uid: u32) -> io::Result<()> {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+
+    if runtime != configured {
+        return Ok(());
+    }
+    let dir = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(runtime)?;
+    let metadata = dir.metadata()?;
+    if metadata.uid() != uid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{} is owned by uid {}, expected {uid}",
+                runtime.display(),
+                metadata.uid()
+            ),
+        ));
+    }
+    if !metadata.is_dir() || metadata.mode() & 0o022 == 0 {
+        return Ok(());
+    }
+    // SAFETY: `dir` is an open directory descriptor; fchmod does not follow a
+    // path and the ownership check above came from fstat on this same fd.
+    if unsafe { libc::fchmod(dir.as_raw_fd(), 0o700) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Read-only hardening status used by `thegn doctor`.
@@ -2161,6 +2259,25 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn cleanup_does_not_recreate_a_removed_control_directory() {
+        let root = private_tempdir();
+        let dir = root.path().join("k");
+        prepare_control_directory(&dir, false).unwrap();
+        let sock = dir.join("daemon.sock");
+        std::fs::remove_dir(&dir).unwrap();
+
+        assert!(
+            !remove_bound_unix_socket_if_unchanged(&sock, (0, 0, 0, 0))
+                .expect("cleanup of a vanished control directory")
+        );
+        assert!(
+            !dir.exists(),
+            "cleanup must not recreate a control directory the pruner removed"
+        );
+    }
+
+    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn teardown_socket_cleanup_serializes_identity_check_with_production_binder() {
         use std::os::unix::fs::MetadataExt as _;
@@ -2233,6 +2350,66 @@ mod tests {
         assert!(!pipe_bind_access_denied(&setup_error));
         let bind_error = PipeCreateError::bind(io::Error::from_raw_os_error(5)).into_io();
         assert!(pipe_bind_access_denied(&bind_error));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn runtime_repair_refuses_symlinks_and_ignores_other_thegn_directories() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let root = private_tempdir();
+        let victim = root.path().join("victim");
+        std::fs::create_dir(&victim).unwrap();
+        std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let link = root.path().join("thegn");
+        symlink(&victim, &link).unwrap();
+        assert!(repair_runtime_root(&link, &link, effective_uid().unwrap()).is_err());
+        assert_eq!(
+            std::fs::metadata(&victim).unwrap().permissions().mode() & 0o777,
+            0o777
+        );
+
+        let unrelated = root.path().join("custom/thegn");
+        std::fs::create_dir_all(&unrelated).unwrap();
+        std::fs::set_permissions(&unrelated, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let configured = root.path().join("runtime/thegn");
+        assert!(repair_runtime_root(&unrelated, &configured, effective_uid().unwrap()).is_ok());
+        assert_eq!(
+            std::fs::metadata(&unrelated).unwrap().permissions().mode() & 0o777,
+            0o777
+        );
+
+        let repairable = root.path().join("runtime/thegn");
+        std::fs::create_dir_all(&repairable).unwrap();
+        std::fs::set_permissions(&repairable, std::fs::Permissions::from_mode(0o770)).unwrap();
+        assert!(repair_runtime_root(&repairable, &repairable, effective_uid().unwrap()).is_ok());
+        assert_eq!(
+            std::fs::metadata(&repairable).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn runtime_repair_refuses_a_foreign_owned_runtime_root() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = private_tempdir();
+        let runtime = root.path().join("thegn");
+        std::fs::create_dir(&runtime).unwrap();
+        std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let error = repair_runtime_root(
+            &runtime,
+            &runtime,
+            effective_uid().unwrap().wrapping_add(1),
+        )
+        .expect_err("a runtime root owned by another uid must be refused");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            std::fs::metadata(&runtime).unwrap().permissions().mode() & 0o777,
+            0o777,
+            "a foreign-owned runtime root must not be chmodded"
+        );
     }
 
     #[test]
@@ -2783,6 +2960,43 @@ mod tests {
         let other = pipe_name_for_path(Path::new(r"\\server\share\other\daemon.sock"));
         assert_eq!(verbatim, plain);
         assert_ne!(plain, other);
+    }
+
+    #[test]
+    fn pipe_name_unmatched_device_prefix_stays_distinct_from_unc() {
+        let device = pipe_name_for_path(Path::new(
+            r"\\.\Volume{b75e2c83-0000-0000-0000-602f00000000}\thegn\daemon.sock",
+        ));
+        let unc = pipe_name_for_path(Path::new(
+            r"\\Volume{b75e2c83-0000-0000-0000-602f00000000}\thegn\daemon.sock",
+        ));
+        let relative = pipe_name_for_path(Path::new(
+            r"Volume{b75e2c83-0000-0000-0000-602f00000000}\thegn\daemon.sock",
+        ));
+        assert_ne!(device, unc, "device namespace must not fold into UNC");
+        assert_ne!(device, relative);
+        assert_ne!(unc, relative);
+        assert_eq!(
+            device,
+            pipe_name_for_path(Path::new(
+                r"\\.\volume{B75E2C83-0000-0000-0000-602F00000000}/thegn/daemon.sock"
+            ))
+        );
+        // Ordinary alias folding still applies within the device namespace,
+        // and `..` cannot escape the protected device root.
+        for spelling in [
+            r"\\.\Volume{b75e2c83-0000-0000-0000-602f00000000}\\thegn\daemon.sock",
+            r"\\.\Volume{b75e2c83-0000-0000-0000-602f00000000}\thegn\.\daemon.sock",
+            r"\\.\Volume{b75e2c83-0000-0000-0000-602f00000000}\thegn\run\..\daemon.sock",
+            r"\\.\Volume{b75e2c83-0000-0000-0000-602f00000000}\..\thegn\daemon.sock",
+        ] {
+            assert_eq!(
+                pipe_name_for_path(Path::new(spelling)),
+                device,
+                "{spelling} aliases the device-namespace socket"
+            );
+        }
+        assert_ne!(device, unc, "device namespace must not fold into UNC");
     }
 
     #[test]

@@ -82,3 +82,30 @@ before they are passed to Iroh.
   or a query
 - **THEN** dialing fails before the URL is passed to Iroh and the error omits
   the credential material
+
+### Requirement: Iroh control client reports its selected path
+
+The Iroh control client SHALL expose the selected direct IP or relay URL at
+`/v1/me` response completion when a path is selected. It SHALL NOT substitute
+an open but unselected path. `thegn pair direct me` SHALL print
+that path as `path: direct <ip:port>` or `path: relay <url>`, and `--json`
+SHALL include `"path": {"kind": "direct"|"relay", "addr": "..."}` (or
+`null` when no path is available). This is client-side reporting and SHALL NOT
+require a daemon change.
+
+#### Scenario: Direct loopback connection reports a direct path
+
+- **WHEN** an Iroh client requests `/v1/me` over a direct loopback connection
+- **THEN** the reply includes the selected direct IP socket address
+
+#### Scenario: Relay-only address reports a relay path
+
+- **WHEN** an Iroh client requests `/v1/me` through a relay-only address
+- **THEN** the reply includes the selected relay URL
+
+#### Scenario: No selected path is reported as unavailable
+
+- **WHEN** an Iroh client completes `/v1/me` while its connection has open
+  paths but no selected path
+- **THEN** the reply reports no path, text prints `path: unknown`, and JSON
+  includes `"path": null`

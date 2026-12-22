@@ -80,6 +80,8 @@ impl std::fmt::Display for CalendarError {
     }
 }
 
+impl std::error::Error for CalendarError {}
+
 /// The upstream mutation guarded by an account's `read_only` policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CalendarMutation {

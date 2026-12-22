@@ -1146,8 +1146,8 @@ impl SshSelectedRunner {
             .map_err(|error| not_started(format!("cannot run ssh: {error}")))?;
         if !prepared.ok() || !prepared.stdout_text().contains("thegn-ssh-ready") {
             let hint = if prepared.code == Some(255) {
-                " (ssh could not connect; a sandboxed shell has no ssh keys, so run \
-                 `thegn job run` from a host terminal or check `thegn doctor`)"
+                " (ssh could not connect; check the host, SSH configuration and network with \
+                 `thegn doctor`)"
             } else {
                 ""
             };

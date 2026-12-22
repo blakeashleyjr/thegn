@@ -204,11 +204,13 @@
       ]
     },
     "Recipe": {
-      "description": "Build/test commands admitted for explicit project-runner dispatch. These\nvalues never contain command text or shell fragments.",
+      "description": "Build, test and lint commands admitted for explicit project-runner dispatch.\nThese values never contain command text or shell fragments.",
       "type": "string",
       "enum": [
         "cargo-build",
-        "cargo-test"
+        "cargo-test",
+        "cargo-clippy",
+        "cargo-nextest"
       ]
     },
     "Source": {

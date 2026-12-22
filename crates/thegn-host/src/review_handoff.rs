@@ -200,8 +200,14 @@ pub(crate) fn dispatch(
                 feedback: text,
             };
             tokio::task::spawn_blocking(move || {
-                if let Err(reason) = headless::run(&cfg, &queue, &request) {
-                    thegn_core::msg::warn(&reason);
+                let result = headless::run(&cfg, &queue, &request);
+                if let Err(reason) = &result {
+                    thegn_core::msg::warn(reason);
+                }
+                if let Some(status) = headless_result_projection(&result)
+                    && let Err(error) = refresh_tx.send(status)
+                {
+                    tracing::debug!(%error, "review handoff refusal notification receiver closed");
                 }
                 if refresh_tx.send(RefreshKind::Pr).is_ok()
                     && let Err(error) = waker.wake()
@@ -222,6 +228,17 @@ pub(crate) fn dispatch(
             };
         }
     }
+}
+
+fn headless_result_projection(result: &Result<(), String>) -> Option<RefreshKind> {
+    let Err(reason) = result else {
+        return None;
+    };
+    thegn_core::agent_task::HeadlessCapabilityCode::from_hold_detail(reason)?;
+    Some(RefreshKind::Toast {
+        message: reason.clone(),
+        priority: thegn_core::notification::Priority::Alert,
+    })
 }
 
 #[cfg(test)]
@@ -263,6 +280,18 @@ mod tests {
             },
             ..PrReviewSnapshot::default()
         }
+    }
+
+    #[test]
+    fn unsupported_headless_result_projects_visible_typed_refusal() {
+        let code = thegn_core::agent_task::HeadlessCapabilityCode::UnsupportedHeadlessPlatform;
+        let detail = code.hold_detail("review handoff held: platform unsupported");
+        let projection = headless_result_projection(&Err(detail.clone())).expect("visible toast");
+        let RefreshKind::Toast { message, .. } = projection else {
+            panic!("expected a visible refusal toast");
+        };
+        assert_eq!(message, detail);
+        assert_eq!(code.as_str(), "unsupported_headless_platform");
     }
 
     #[test]
