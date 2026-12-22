@@ -1,1 +1,8 @@
-Adapt the session lane to the merged APIs: use RootedDir's pinned child cleanup for staged issue snapshots and convert stage prompt errors into anyhow errors on retry rendering. Added a regression test for cleanup of an abandoned staged snapshot. Build and tests were not run per lane instructions.
+perf(notifications): batch attention and read writes in one transaction
+
+ack_attention_many and mutate_notifications_many issued up to three
+autocommit statements per target. Add Db::ack_attention_many and
+Db::mark_notifications_read_many, which run the whole batch inside one
+transaction, and call each once per action.
+
+Refs: THE-3816

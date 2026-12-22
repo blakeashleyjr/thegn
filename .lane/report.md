@@ -1,11 +1,18 @@
-Verdict: done
+Verdict: implementation-ready
 
-## Fixed
-- `crates/thegn-host/src/cmd/session.rs`: updated both staged snapshot cleanup calls from the removed `RootedDir::remove_file` API to `remove_child_tree`; `dropping_prepared_issue_snapshot_removes_staged_file` proves staged cleanup still happens when publication is abandoned.
-- `crates/thegn-host/src/daemon/pipeline_retry.rs`: converted `StagePromptError` from `render_stage` into `anyhow::Error` so `cold_stage_prompt` matches its declared result type; this is an error-type adaptation with no behavior change.
+## Changes
+- `crates/thegn-core/src/db_notification.rs`: new inherent `impl Db` block with `mark_notifications_read_many(&[i64])` and `ack_attention_many(&[(String, String, Option<i64>, Episode)])`. Both use `Db::transaction`, which joins an existing transaction.
+- `crates/thegn-host/src/actions.rs`: `mutate_notifications_many` and `ack_attention_many` call the batch methods once, results still ignored (best-effort cache writes).
+- `crates/thegn-core/src/db_tests.rs`: two tests.
 
-## Findings
-None. The supplied gate output contains no test failures. The reported unused `thegn-sandbox-proto` dependency warning is in `thegn-core` and is unrelated to this lane's session changes.
+## Tests
+- `ack_attention_many_acks_and_retires_every_target_in_one_call`: two acks stored, the targeted worktrees' rows read, the third left unread.
+- `mark_notifications_read_many_marks_only_the_given_ids`: only the given id is marked read.
 
-## Checked
-Read `AGENTS.md`, the Thegn skill, lane changes in `session.rs` and `stage_prompt.rs`, the current `tg/lanes-trial` `RootedDir` API, `pipeline_retry.rs` callers, and the matching daemon/session help and CLI spec; confirmed the new cleanup API is directory-relative and the typed prompt error implements `std::error::Error`. No build or tests were run as instructed.
+## Uncertain
+- Behaviour change: a failing statement now rolls back the whole batch, where before each statement failed alone. Acceptable for a cache.
+- db_tests.rs: assumes `db()` and `put_notification(kind, issue, msg, path)` as used by the neighbouring test; `Episode` is `u64`, so `1u64` is right.
+- Not compiled. The lint ratchet command was blocked by the sandbox's permission check, so it was NOT run; the primary should run it.
+
+## Not done
+- No new trait methods on `NotificationStore`; inherent methods avoid touching other implementors.

@@ -4084,6 +4084,34 @@ fn mark_notifications_read_for_worktree_is_scoped_to_that_path() {
 }
 
 #[test]
+fn ack_attention_many_acks_and_retires_every_target_in_one_call() {
+    let db = db();
+    db.put_notification("test_failed", "", "a", "/wt/a").unwrap();
+    db.put_notification("test_failed", "", "b", "/wt/b").unwrap();
+    db.put_notification("test_failed", "", "c", "/wt/c").unwrap();
+    let targets = vec![
+        ("/wt/a".to_string(), "\"x\"".to_string(), Some(1), 1u64),
+        ("/wt/b".to_string(), "\"x\"".to_string(), Some(2), 1u64),
+    ];
+    db.ack_attention_many(&targets).unwrap();
+    assert_eq!(db.list_attention_acks().unwrap().len(), 2);
+    let unread = db.get_unread_notifications().unwrap();
+    assert_eq!(unread.len(), 1);
+    assert_eq!(unread[0].worktree_path, "/wt/c");
+}
+
+#[test]
+fn mark_notifications_read_many_marks_only_the_given_ids() {
+    let db = db();
+    db.put_notification("test_failed", "", "a", "/wt/a").unwrap();
+    db.put_notification("test_failed", "", "b", "/wt/b").unwrap();
+    let all = db.get_unread_notifications().unwrap();
+    assert_eq!(all.len(), 2);
+    db.mark_notifications_read_many(&[all[0].id]).unwrap();
+    assert_eq!(db.get_unread_notifications().unwrap().len(), 1);
+}
+
+#[test]
 fn prune_notifications_drops_old_read_keeps_unread_and_recent() {
     let db = db();
     let now = crate::util::now();
