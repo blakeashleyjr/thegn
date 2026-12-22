@@ -105,6 +105,21 @@ struct ComponentRevision {
     bodyless_master: bool,
 }
 
+/// Conservative bound on the normalized recurrence key stored by scratch
+/// indexes for one event.
+const RECURRENCE_KEY_BYTES: usize = 32;
+
+/// Conservative retained bytes of one temporary index entry: the key's owned
+/// strings plus hash-map/set slot overhead.
+const INDEX_ENTRY_BYTES: usize = 2 * (std::mem::size_of::<String>() + ENTRY_OVERHEAD)
+    + RECURRENCE_KEY_BYTES;
+
+fn index_entry_bytes(uid: &str) -> Result<usize, AdmissionError> {
+    uid.len()
+        .checked_add(INDEX_ENTRY_BYTES)
+        .ok_or(AdmissionError::new(AdmissionLimit::Arithmetic))
+}
+
 fn event_time_owned_bytes(time: &EventTime) -> usize {
     match time {
         EventTime::Zoned { zone, .. } => zone.0.len(),
@@ -680,6 +695,7 @@ pub fn parse_ics_window_reported(
     report.cancellations.clear();
     let first = out.len();
     let mut revisions: Vec<ComponentRevision> = Vec::new();
+    let mut scratch = meter.scratch_lease();
     let (timezone_bindings, master_spans) =
         prescan_timezones(input, &mut check, report, window.is_some())?;
     let mut timezone_matches = BTreeMap::new();
@@ -802,6 +818,17 @@ pub fn parse_ics_window_reported(
                         && !builder.uid.trim().is_empty()
                         && (builder.start.is_some() || builder.is_series_tombstone())
                     {
+                        let revision_bytes = std::mem::size_of::<ComponentRevision>()
+                            + builder.uid.len()
+                            + builder
+                                .recurrence_id
+                                .as_ref()
+                                .map(event_time_owned_bytes)
+                                .unwrap_or(0);
+                        let revision_bytes = revision_bytes
+                            .checked_mul(2)
+                            .ok_or(AdmissionError::new(AdmissionLimit::Arithmetic))?;
+                        scratch.reserve(0, revision_bytes)?;
                         revisions.push(ComponentRevision {
                             cancellation: IcsCancellation {
                                 uid: builder.uid.clone(),
@@ -935,6 +962,7 @@ pub fn parse_ics_window_reported(
     }
     let mut newest = BTreeMap::new();
     for event in &out[first..] {
+        scratch.reserve(0, index_entry_bytes(&event.uid)?)?;
         let sequence = event.sequence.unwrap_or(0);
         let key = (event.uid.clone(), event.recurrence_key());
         newest
@@ -943,6 +971,9 @@ pub fn parse_ics_window_reported(
             .or_insert(sequence);
     }
     let mut retained = out.split_off(first);
+    for event in &retained {
+        scratch.reserve(0, index_entry_bytes(&event.uid)?)?;
+    }
     retained.retain(|event| {
         let sequence = event.sequence.unwrap_or(0);
         newest
@@ -953,6 +984,12 @@ pub fn parse_ics_window_reported(
     let mut newest_event_by_uid = BTreeMap::new();
     let mut newest_bodyless_master_by_uid = BTreeMap::new();
     for revision in &revisions {
+        // The revision key/uid maps below, the bodyless-cancellation set, and
+        // the cancellation-report lookup each clone this revision's identity.
+        let index_bytes = index_entry_bytes(&revision.cancellation.uid)?
+            .checked_mul(4)
+            .ok_or(AdmissionError::new(AdmissionLimit::Arithmetic))?;
+        scratch.reserve(0, index_bytes)?;
         let sequence = revision.cancellation.sequence.unwrap_or(0);
         let key = (
             revision.cancellation.uid.clone(),

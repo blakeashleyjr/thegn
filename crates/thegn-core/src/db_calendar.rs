@@ -14,7 +14,9 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use anyhow::Result;
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{
+    Connection, OptionalExtension, Transaction, TransactionBehavior, params, types::ValueRef,
+};
 
 use crate::db::Db;
 use crate::store::{
@@ -59,6 +61,17 @@ pub(crate) fn migrate_v52(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Read a TEXT column without letting one wrong-typed or non-UTF-8 stored
+/// value abort the whole query. A non-text/unreadable value becomes empty
+/// text, which callers already treat as an undecodable JSON row and count as
+/// incomplete rather than losing every healthy event beside it.
+fn text_column(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<String> {
+    Ok(match row.get_ref(index)? {
+        ValueRef::Text(bytes) => std::str::from_utf8(bytes).map(str::to_owned).unwrap_or_default(),
+        _ => String::new(),
+    })
+}
+
 impl CalendarStore for Db {
     fn get_calendar_events(
         &self,
@@ -96,9 +109,9 @@ impl CalendarStore for Db {
         }
         let refs: Vec<&dyn rusqlite::ToSql> = binds.iter().map(|b| b.as_ref()).collect();
         let rows = stmt.query_map(refs.as_slice(), |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            Ok((text_column(r, 0)?, text_column(r, 1)?))
         })?;
-        Ok(rows.flatten().collect())
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     fn put_calendar_events(&self, account: &str, rows: &[CalendarRow]) -> Result<()> {
@@ -1194,6 +1207,32 @@ mod tests {
             left.len(),
             2,
             "the detached override stays for its original slot"
+        );
+    }
+
+    #[test]
+    fn get_calendar_events_keeps_readable_rows_beside_an_undecodable_one() {
+        let db = Db::open_memory().unwrap();
+        db.replace_calendar_account("acct", &[row("good"), row("bad")])
+            .unwrap();
+        db.conn()
+            .execute(
+                "UPDATE calendar_events SET json = X'00' \
+                 WHERE account = 'acct' AND uid = 'bad'",
+                [],
+            )
+            .unwrap();
+        let rows = db
+            .get_calendar_events(0, i64::MAX, &["acct".to_owned()])
+            .unwrap();
+        assert_eq!(rows.len(), 2, "a corrupt row must not hide readable ones");
+        assert!(
+            rows.iter().any(|(_, json)| json.contains("good")),
+            "the readable event survives: {rows:?}"
+        );
+        assert!(
+            rows.iter().any(|(_, json)| json.is_empty()),
+            "the unreadable row is still returned as undecodable JSON: {rows:?}"
         );
     }
 

@@ -1054,7 +1054,7 @@ mod tests {
                     specs.as_ref().unwrap(),
                     center,
                     &[],
-                    None,
+                    crate::provider_route::ProviderPaneRoutes::default(),
                 )
                 .unwrap();
 

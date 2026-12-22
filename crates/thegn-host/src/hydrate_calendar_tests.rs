@@ -784,6 +784,57 @@ fn an_undeserializable_row_is_skipped_not_fatal() {
 }
 
 #[test]
+fn a_blob_calendar_row_keeps_readable_events_and_reminders() {
+    let t = TmpDb::new("corrupt-blob");
+    let (from, to) = window();
+    let mut good = event("good");
+    good.reminders = vec![thegn_core::calendar::Reminder { minutes_before: 10 }];
+    let mut bad = event("bad");
+    bad.reminders = vec![thegn_core::calendar::Reminder { minutes_before: 10 }];
+    assert!(apply_page(
+        &t.db,
+        "work",
+        "ics",
+        &page(vec![good, bad], vec![], ""),
+        from,
+        to,
+    ));
+    t.db.conn_for_test()
+        .execute(
+            "UPDATE calendar_events SET json = X'00' \
+             WHERE account = 'work' AND uid = 'bad'",
+            [],
+        )
+        .unwrap();
+
+    let cached = load_cached(&t.db, from, to).unwrap();
+    assert_eq!(cached.events.len(), 1);
+    assert_eq!(cached.events[0].uid, "good");
+    assert_eq!(cached.skipped, 1);
+
+    let view = expand_month(&t.db, from, to, chrono_tz::Tz::UTC);
+    assert_eq!(
+        view.error,
+        Some(CalendarViewError::MalformedCache(CacheSkips {
+            undecodable: 1,
+            ..Default::default()
+        }))
+    );
+    let events = view.events.expect("the readable rows still show");
+    assert!(
+        events
+            .iter()
+            .any(|(_, evs)| evs.iter().any(|e| e.uid == "good"))
+    );
+
+    let w = reminder_window(0, utc_ms(2026, 8, 21, 8, 49), utc_ms(2026, 8, 21, 8, 51));
+    let due = due_reminders(&t.db, &reminder_cfg(), w).unwrap();
+    assert_eq!(due.reminders.len(), 1, "the good event still fires");
+    assert_eq!(due.reminders[0].event_id, "/good");
+    assert_eq!(due.skipped, 1, "and the loss is reported");
+}
+
+#[test]
 fn cache_horizon_metadata_uses_the_same_home_zone_window_as_queries() {
     let t = TmpDb::new("home-zone-range");
     let from = d(2026, 3, 8);
