@@ -766,7 +766,17 @@ mod tests {
             "[weather]\nenabled = true\nlocation = \"Oslo\"\nstale_after_secs = 600\nhard_expiry_secs = 1200\nshow_forecast = false\n",
         );
         let mut fx = Fixture::new(&old);
-        fx.model.weather = Some(snapshot());
+        // One hour old: fresh and within the old hard expiry (86400s), so the
+        // popup draws the weather block, but past the new hard expiry (1200s).
+        let mut reading = snapshot();
+        reading.fetched_at = chrono::Utc::now().timestamp() - 3600;
+        reading.forecast = vec![thegn_core::weather::ForecastDay {
+            date: chrono::Utc::now().date_naive() + chrono::Duration::days(1),
+            hi: 9.0,
+            lo: 2.0,
+            sky: Sky::Clear,
+        }];
+        fx.model.weather = Some(reading);
         let hist = crate::telemetry::TelemetryHistory::default();
         let screen = crate::compositor::Rect::full(120, 40);
         let status = crate::detail::StatusCtx::new_for_test_on(&hist, screen);
@@ -785,10 +795,25 @@ mod tests {
             Some(crate::detail::DetailContent::Calendar(c)) => c.st.wx,
             _ => panic!("calendar popup is open"),
         };
+        let has_weather = |fx: &Fixture| match fx.bar_detail.as_ref().map(|ov| &ov.content) {
+            Some(crate::detail::DetailContent::Calendar(c)) => {
+                crate::detail::calendar::render::sections_of(&c.st)
+                    .into_iter()
+                    .any(|s| {
+                        matches!(
+                            s,
+                            crate::sections::Section::Heading { label, .. }
+                                if label.starts_with("WEATHER")
+                        )
+                    })
+            }
+            _ => panic!("calendar popup is open"),
+        };
         assert_eq!(
             wx_of(&fx),
             crate::calendar_docs::WxUiCfg::from_config(&old.weather)
         );
+        assert!(has_weather(&fx), "the reading renders a weather block");
 
         let out = fx.reload(&old, &new);
 
@@ -797,6 +822,10 @@ mod tests {
             wx_of(&fx),
             crate::calendar_docs::WxUiCfg::from_config(&new.weather),
             "the open popup judges the reading by the reloaded thresholds"
+        );
+        assert!(
+            !has_weather(&fx),
+            "the reading past the reloaded hard expiry disappears"
         );
     }
 

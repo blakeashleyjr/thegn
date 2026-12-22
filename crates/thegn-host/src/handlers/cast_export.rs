@@ -19,13 +19,19 @@ use crate::panes::Panes;
 /// (path + covered span on success; a clear reason naming `[replay]` when there
 /// is nothing to export).
 pub(crate) fn export_pane_cast(panes: &Panes, pane_id: u32, cfg: &Config) -> String {
+    const DISABLED: &str = "Replay is disabled ([replay] enabled = false) — nothing to export";
     let Some(pane) = panes.table.get(&pane_id) else {
+        if !cfg.replay.enabled {
+            // With replay off the setting is still the first thing to fix,
+            // even when the pane is missing (e.g. awaiting rematerialization).
+            return DISABLED.to_string();
+        }
         // A dead leaf awaiting respawn (or a stale focus id) has no live pane:
         // blaming `[replay]` here sent users to a setting that was already on.
         return "Replay: no live pane to export (it may be restarting)".to_string();
     };
     let Some(rec) = pane.recording() else {
-        return "Replay is disabled ([replay] enabled = false) — nothing to export".to_string();
+        return DISABLED.to_string();
     };
     export_recording(rec.clone(), pane_id, cfg)
 }
@@ -235,6 +241,19 @@ mod tests {
         let msg = export_pane_cast(&panes, 42, &cfg);
         assert!(!msg.contains("enabled = false"), "{msg}");
         assert!(msg.contains("no live pane"), "{msg}");
+    }
+
+    /// Regression: with replay off and an empty pane table (e.g. a sole pane
+    /// awaiting rematerialization) the message must still name the setting.
+    #[test]
+    fn missing_pane_with_replay_disabled_names_the_setting() {
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let panes = crate::panes::Panes::new(tx);
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.replay.enabled = false;
+        let msg = export_pane_cast(&panes, 42, &cfg);
+        assert!(msg.contains("[replay]"), "{msg}");
+        assert!(msg.contains("enabled = false"), "{msg}");
     }
 
     #[test]
