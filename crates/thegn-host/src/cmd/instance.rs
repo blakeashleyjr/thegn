@@ -298,9 +298,12 @@ fn find_stable_binary(home: &Path, path: Option<&OsStr>) -> Result<PathBuf> {
     if managed.is_file() {
         return Ok(managed);
     }
+    // A relative entry (`.`, an empty one) names whatever directory the
+    // caller happens to be in; a `thegn` found there is not an installation.
     let candidates = path
         .into_iter()
         .flat_map(env::split_paths)
+        .filter(|dir| dir.has_root())
         .map(|dir| dir.join(exe));
     let dev_root = home.join(
         thegn_core::instance::layout_path("dev_root")
@@ -534,7 +537,7 @@ mod tests {
                 "wrapper variable is not scrubbed: {key}"
             );
         }
-        let target = Target::new(Instance::Stable, Path::new("account-home"), None).unwrap();
+        let target = Target::new(Instance::Stable, Path::new("/account-home"), None).unwrap();
         let inherited: Vec<_> = names
             .iter()
             .map(|name| (OsString::from(*name), OsString::from("fixture-value")))
@@ -550,7 +553,7 @@ mod tests {
                 ),
                 "XDG_STATE_HOME" => assert_eq!(
                     vars.get(OsStr::new(key)),
-                    Some(&Some(Path::new("account-home/.local/state").as_os_str())),
+                    Some(&Some(Path::new("/account-home/.local/state").as_os_str())),
                     "{key}"
                 ),
                 _ => assert_eq!(vars.get(OsStr::new(key)), Some(&None), "{key}"),
@@ -560,7 +563,7 @@ mod tests {
 
     #[test]
     fn selected_command_uses_installation_paths_and_clears_routing_overrides() {
-        let home = Path::new("account-home");
+        let home = Path::new("/account-home");
         let args = ["api", "call", "issues.list", "arg; $(touch nope)"].map(OsString::from);
         let executable = if host_os() == HostOs::Windows {
             "thegn.exe"
@@ -626,7 +629,7 @@ mod tests {
 
     #[test]
     fn instance_exec_uses_first_operand_as_program_and_keeps_argument_boundaries() {
-        let target = Target::new(Instance::Stable, Path::new("account-home"), None).unwrap();
+        let target = Target::new(Instance::Stable, Path::new("/account-home"), None).unwrap();
         let args = ["git", "push", "argument; $(must-not-run)"].map(OsString::from);
         let command = target.command(OsStr::new("true"), &[]);
         let exec = target.command(&args[0], &args[1..]);
@@ -655,6 +658,28 @@ mod tests {
             find_stable_binary(home.path(), Some(&path)).unwrap(),
             binary
         );
+    }
+
+    #[test]
+    fn stable_binary_discovery_skips_relative_path_entries() {
+        let home = tempfile::tempdir().unwrap();
+        // A directory under the current one, named by a relative PATH entry.
+        let here = tempfile::Builder::new()
+            .prefix("relative-path-fixture")
+            .tempdir_in(".")
+            .unwrap();
+        let name = if host_os() == HostOs::Windows {
+            "thegn.exe"
+        } else {
+            "thegn"
+        };
+        std::fs::write(here.path().join(name), b"fixture").unwrap();
+        let relative = PathBuf::from(here.path().file_name().unwrap());
+        assert!(relative.join(name).is_file());
+        let path = env::join_paths([relative]).unwrap();
+        let found = find_stable_binary(home.path(), Some(&path)).unwrap();
+        assert!(found.has_root(), "{}", found.display());
+        assert!(found.starts_with(home.path()), "{}", found.display());
     }
 
     #[test]

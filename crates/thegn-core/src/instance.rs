@@ -77,6 +77,15 @@ pub fn resolve_instance(name: &str, installed: &InstalledInstances) -> Result<In
             ));
         }
     };
+    // A relative binary (found through a relative `PATH` entry such as `.` or
+    // an empty one) would run whatever `thegn` the current directory holds,
+    // and its parent (`""` or `.`) would be put first on the child's `PATH`.
+    if !binary.has_root() {
+        return Err(format!(
+            "instance binary {} is not an absolute path",
+            binary.display()
+        ));
+    }
     let bin_dir = binary.parent().unwrap_or(&binary).to_path_buf();
     let path = std::env::join_paths(
         std::iter::once(bin_dir.clone()).chain(
@@ -212,5 +221,15 @@ mod tests {
                 .any(|(key, value)| { *key == "THEGN_CHANNEL" && value == &dev })
         );
         assert!(resolve_instance("other", &installed()).is_err());
+    }
+
+    #[test]
+    fn relative_binary_is_refused_so_the_current_directory_never_leads_path() {
+        let mut installed = installed();
+        installed.stable_binary = PathBuf::from("thegn");
+        let error = resolve_instance("stable", &installed).unwrap_err();
+        assert!(error.contains("not an absolute path"), "{error}");
+        installed.dev_binary = PathBuf::from("bin").join("thegn");
+        assert!(resolve_instance("dev", &installed).is_err());
     }
 }

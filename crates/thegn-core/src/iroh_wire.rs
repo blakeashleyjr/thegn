@@ -46,8 +46,9 @@ const T_CLOSE: u8 = 4;
 const T_STDOUT: u8 = 5;
 const T_EXIT: u8 = 6;
 
-/// The agent's opening handshake: proves which sandbox is calling home.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// The agent's opening handshake: proves which sandbox is calling home. Its
+/// `Debug` masks the token, so a logged frame never carries the credential.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hello {
     /// The per-sandbox auth token minted by the compositor at provision time.
     pub token: String,
@@ -56,9 +57,19 @@ pub struct Hello {
     pub sandbox: String,
 }
 
+impl std::fmt::Debug for Hello {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Hello")
+            .field("token", &crate::redact::PLACEHOLDER)
+            .field("sandbox", &self.sandbox)
+            .finish()
+    }
+}
+
 /// What the compositor asks the agent to run on an exec stream (mirrors the
-/// transport-blind `ExecSpec` the pane machinery already consumes).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// transport-blind `ExecSpec` the pane machinery already consumes). Its `Debug`
+/// redacts secret-bearing argv and env values (credential grants travel here).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecReq {
     /// Command + args (e.g. the login shell).
     pub argv: Vec<String>,
@@ -70,6 +81,19 @@ pub struct ExecReq {
     pub env: Vec<(String, String)>,
     /// Working directory inside the sandbox; `None` ⇒ the sandbox default.
     pub cwd: Option<String>,
+}
+
+impl std::fmt::Debug for ExecReq {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExecReq")
+            .field("argv", &crate::log_redact::redact_argv(&self.argv))
+            .field("tty", &self.tty)
+            .field("cols", &self.cols)
+            .field("rows", &self.rows)
+            .field("env", &crate::log_redact::redact_env_pairs(&self.env))
+            .field("cwd", &self.cwd)
+            .finish()
+    }
 }
 
 /// One decoded frame. Direction is by convention (see the module doc): `Hello`,
@@ -282,6 +306,32 @@ mod tests {
         roundtrip(Wire::Stdout(vec![0u8, 255, 1, 254, b'\n']));
         roundtrip(Wire::Exit(137));
         roundtrip(Wire::Exit(-1));
+    }
+
+    #[test]
+    fn debug_output_never_carries_the_token_or_secret_env() {
+        let hello = Wire::Hello(Hello {
+            token: "tgi_s3cr3t".into(),
+            sandbox: "wt-abc".into(),
+        });
+        let shown = format!("{hello:?}");
+        assert!(!shown.contains("tgi_s3cr3t"), "{shown}");
+        assert!(shown.contains("wt-abc"), "{shown}");
+
+        let exec = Wire::Exec(ExecReq {
+            argv: vec!["/bin/sh".into()],
+            tty: true,
+            cols: 80,
+            rows: 24,
+            env: vec![
+                ("GITHUB_TOKEN".into(), "ghp_s3cr3t".into()),
+                ("TERM".into(), "xterm".into()),
+            ],
+            cwd: None,
+        });
+        let shown = format!("{exec:?}");
+        assert!(!shown.contains("ghp_s3cr3t"), "{shown}");
+        assert!(shown.contains("xterm"), "{shown}");
     }
 
     #[test]
