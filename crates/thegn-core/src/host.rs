@@ -291,9 +291,27 @@ impl HostCaps {
                 continue;
             }
             if let Some((k, v)) = line.split_once('=') {
+                // The probe runs on the remote host (through its login shell),
+                // so every value is untrusted. Values reach `host status`
+                // stdout and the TUI verbatim: drop control characters so a
+                // hostile box cannot inject terminal escape sequences.
+                let v: String = v.chars().filter(|c| !c.is_control()).collect();
                 kv.insert(k.trim().to_string(), v.trim().to_string());
             }
         }
+        // A runtime socket becomes the path of the `podman --url ssh://…`
+        // daemon URL. Accept only a plain absolute path: an `@`, `?` or `#`
+        // would re-point that URL's authority at another machine.
+        let socket = |key: &str| {
+            kv.get(key)
+                .filter(|s| {
+                    s.starts_with('/')
+                        && s.bytes().all(|b| {
+                            b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-')
+                        })
+                })
+                .cloned()
+        };
         let arch = kv
             .get("ARCH")
             .and_then(|a| Arch::parse_uname(a))
@@ -313,7 +331,7 @@ impl HostCaps {
                 kind: RuntimeKind::Podman,
                 version: v.clone(),
                 rootless: truthy("PODMAN_ROOTLESS"),
-                socket: kv.get("PODMAN_SOCKET").filter(|s| !s.is_empty()).cloned(),
+                socket: socket("PODMAN_SOCKET"),
             })
         } else {
             kv.get("DOCKER")
@@ -322,7 +340,7 @@ impl HostCaps {
                     kind: RuntimeKind::Docker,
                     version: v.clone(),
                     rootless: false,
-                    socket: kv.get("DOCKER_SOCKET").filter(|s| !s.is_empty()).cloned(),
+                    socket: socket("DOCKER_SOCKET"),
                 })
         };
         let egress = match kv.get("EGRESS").map(String::as_str) {
@@ -702,6 +720,54 @@ mod tests {
         )
         .unwrap();
         assert_eq!(caps.runtime.as_ref().unwrap().version, "5.0");
+    }
+
+    /// Regression: probe values come from the remote host's shell and were
+    /// stored verbatim, so `host status` printed a hostile box's escape
+    /// sequences straight to the local terminal.
+    #[test]
+    fn probe_parse_strips_control_characters_from_values() {
+        let caps = HostCaps::parse_probe(
+            "ARCH=x86_64\nOS=lin\x1b]52;c;cHduZWQ=\x07ux\nPODMAN=5.0\x1b[2J\x1b[H\n",
+        )
+        .unwrap();
+        assert!(!caps.os.chars().any(char::is_control), "{:?}", caps.os);
+        let version = &caps.runtime.as_ref().unwrap().version;
+        assert!(!version.chars().any(char::is_control), "{version:?}");
+        assert!(version.starts_with("5.0"));
+    }
+
+    /// Regression: the probed socket path is appended to the
+    /// `ssh://host:port` daemon URL; an `@` in it re-pointed the URL's
+    /// authority at another machine.
+    #[test]
+    fn probe_parse_rejects_non_path_runtime_sockets() {
+        for bad in [
+            "@attacker.example/run/podman.sock",
+            "run/podman.sock",
+            "/run/x?y",
+            "/run/x#y",
+            "/run/a b",
+        ] {
+            let caps = HostCaps::parse_probe(&format!(
+                "ARCH=x86_64\nOS=linux\nPODMAN=5.0\nPODMAN_SOCKET={bad}\n"
+            ))
+            .unwrap();
+            assert_eq!(caps.runtime.unwrap().socket, None, "{bad:?}");
+            let caps = HostCaps::parse_probe(&format!(
+                "ARCH=x86_64\nOS=linux\nDOCKER=24.0\nDOCKER_SOCKET={bad}\n"
+            ))
+            .unwrap();
+            assert_eq!(caps.runtime.unwrap().socket, None, "{bad:?}");
+        }
+        let ok = HostCaps::parse_probe(
+            "ARCH=x86_64\nOS=linux\nPODMAN=5.0\nPODMAN_SOCKET=/run/user/1000/podman/podman.sock\n",
+        )
+        .unwrap();
+        assert_eq!(
+            ok.runtime.unwrap().socket.as_deref(),
+            Some("/run/user/1000/podman/podman.sock")
+        );
     }
 
     #[test]

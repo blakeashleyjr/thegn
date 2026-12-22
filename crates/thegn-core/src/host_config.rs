@@ -429,6 +429,19 @@ pub fn merge_db_hosts(cfg: &mut Config) {
     }
 }
 
+/// Reject an SSH user/host component that ssh would read as an option (a
+/// leading `-`, e.g. `-oProxyCommand=…`) or that carries whitespace or control
+/// characters. The control plane places the destination before `--`, so an
+/// option-shaped value would run a local command.
+fn check_ssh_component(what: &str, value: &str, target: &str) -> Result<(), String> {
+    if value.starts_with('-') || value.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(format!(
+            "bad ssh target {target:?} ({what} must not start with '-' or contain whitespace or control characters)"
+        ));
+    }
+    Ok(())
+}
+
 /// Parse an "add host" target string into a [`HostConfig`]:
 /// `user@host[:port]` ⇒ ssh reach; `dumbpipe:<ticket>` (+ `user`) ⇒ iroh.
 /// The name defaults to a slug of the hostname when the caller passes none.
@@ -444,10 +457,16 @@ pub fn parse_host_target(
         if ticket.trim().is_empty() {
             return Err("iroh host needs a ticket after \"dumbpipe:\"".into());
         }
+        // The ticket is a positional argument to `dumbpipe connect-tcp`.
+        check_ssh_component("ticket", ticket.trim(), t)?;
         let user = iroh_user
             .map(str::trim)
             .filter(|u| !u.is_empty())
             .ok_or("iroh host needs a user (user@ prefix is not part of a ticket)")?;
+        check_ssh_component("user", user, t)?;
+        if user.contains('@') {
+            return Err(format!("bad iroh user {user:?} (must not contain '@')"));
+        }
         let hc = HostConfig {
             reach: HostReach::Iroh,
             iroh: HostIrohConfig {
@@ -502,6 +521,10 @@ pub fn parse_host_target(
     if host.is_empty() {
         return Err(format!("bad ssh target {t:?} (want user@host[:port])"));
     }
+    if let Some(user) = user_prefix {
+        check_ssh_component("user", user, t)?;
+    }
+    check_ssh_component("host", host, t)?;
     // Keep brackets in the persisted spelling. SSH accepts the bracketed
     // destination, and file-transfer tools need them to separate IPv6 from
     // their own `:path` syntax. Older persisted definitions used this form.
@@ -1241,6 +1264,31 @@ mod tests {
     fn parse_host_target_rejects_empty_iroh_ticket() {
         assert!(parse_host_target("dumbpipe:", Some("me")).is_err());
         assert!(parse_host_target("dumbpipe:   ", Some("me")).is_err());
+    }
+
+    /// Regression: an option-shaped destination was accepted and persisted;
+    /// the control plane places the destination before `--`, so
+    /// `ssh … -oProxyCommand=… --` ran a local command. The iroh user lands
+    /// in `<user>@127.0.0.1` and the ticket is a positional dumbpipe argument.
+    #[test]
+    fn parse_host_target_rejects_option_shaped_destinations() {
+        for bad in [
+            "-oProxyCommand=touch$IFS/tmp/x",
+            "-oProxyCommand=x@box",
+            "me@-oProxyCommand=x",
+            "me@box\tx",
+            "me@bo\u{1b}x",
+            "me x@box",
+        ] {
+            assert!(parse_host_target(bad, None).is_err(), "accepted {bad:?}");
+        }
+        assert!(parse_host_target("dumbpipe:ticket", Some("-oProxyCommand=x")).is_err());
+        assert!(parse_host_target("dumbpipe:ticket", Some("me@evil")).is_err());
+        assert!(parse_host_target("dumbpipe:--help", Some("me")).is_err());
+        // Ordinary targets keep working.
+        assert!(parse_host_target("me@build-host-1:2222", None).is_ok());
+        assert!(parse_host_target("me-2@build-host-1", None).is_ok());
+        assert!(parse_host_target("dumbpipe:nodeabc", Some("me")).is_ok());
     }
 
     #[test]
