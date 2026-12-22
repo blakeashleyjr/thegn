@@ -68,7 +68,8 @@ impl std::fmt::Debug for Hello {
 
 /// What the compositor asks the agent to run on an exec stream (mirrors the
 /// transport-blind `ExecSpec` the pane machinery already consumes). Its `Debug`
-/// redacts secret-bearing argv and env values (credential grants travel here).
+/// prints only the argument count and environment variable names, since
+/// credential grants travel in argv and env values.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecReq {
     /// Command + args (e.g. the login shell).
@@ -85,12 +86,13 @@ pub struct ExecReq {
 
 impl std::fmt::Debug for ExecReq {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let env_keys: Vec<&str> = self.env.iter().map(|(key, _)| key.as_str()).collect();
         f.debug_struct("ExecReq")
-            .field("argv", &crate::log_redact::redact_argv(&self.argv))
+            .field("argv_len", &self.argv.len())
             .field("tty", &self.tty)
             .field("cols", &self.cols)
             .field("rows", &self.rows)
-            .field("env", &crate::log_redact::redact_env_pairs(&self.env))
+            .field("env_keys", &env_keys)
             .field("cwd", &self.cwd)
             .finish()
     }
@@ -319,19 +321,31 @@ mod tests {
         assert!(shown.contains("wt-abc"), "{shown}");
 
         let exec = Wire::Exec(ExecReq {
-            argv: vec!["/bin/sh".into()],
+            argv: vec![
+                "/bin/sh".into(),
+                "-lc".into(),
+                "curl -H 'Authorization: Bearer fixture-secret' https://example.invalid".into(),
+            ],
             tty: true,
             cols: 80,
             rows: 24,
             env: vec![
                 ("GITHUB_TOKEN".into(), "ghp_s3cr3t".into()),
+                (
+                    "NIX_CONFIG".into(),
+                    "access-tokens = github.com=ghp_nix_s3cr3t".into(),
+                ),
                 ("TERM".into(), "xterm".into()),
             ],
-            cwd: None,
+            cwd: Some("/work".into()),
         });
         let shown = format!("{exec:?}");
         assert!(!shown.contains("ghp_s3cr3t"), "{shown}");
-        assert!(shown.contains("xterm"), "{shown}");
+        assert!(!shown.contains("ghp_nix_s3cr3t"), "{shown}");
+        assert!(!shown.contains("fixture-secret"), "{shown}");
+        assert!(!shown.contains("xterm"), "{shown}");
+        assert!(shown.contains("TERM"), "{shown}");
+        assert!(shown.contains("NIX_CONFIG"), "{shown}");
     }
 
     #[test]

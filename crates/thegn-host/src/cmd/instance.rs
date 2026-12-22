@@ -299,11 +299,13 @@ fn find_stable_binary(home: &Path, path: Option<&OsStr>) -> Result<PathBuf> {
         return Ok(managed);
     }
     // A relative entry (`.`, an empty one) names whatever directory the
-    // caller happens to be in; a `thegn` found there is not an installation.
+    // caller happens to be in, and a drive-relative Windows entry names
+    // whatever directory is on the caller's current drive; a `thegn` found
+    // there is not an installation.
     let candidates = path
         .into_iter()
         .flat_map(env::split_paths)
-        .filter(|dir| dir.has_root())
+        .filter(|dir| dir.is_absolute())
         .map(|dir| dir.join(exe));
     let dev_root = home.join(
         thegn_core::instance::layout_path("dev_root")
@@ -462,6 +464,14 @@ fn valid_shell_var_name(name: &str) -> bool {
 mod tests {
     use super::*;
 
+    fn fixture_home() -> PathBuf {
+        if host_os() == HostOs::Windows {
+            PathBuf::from("C:/account-home")
+        } else {
+            PathBuf::from("/account-home")
+        }
+    }
+
     #[test]
     fn selector_consumes_only_the_leading_option() {
         let args = ["thegn", "debug", "--", "--instance", "stable"];
@@ -537,7 +547,9 @@ mod tests {
                 "wrapper variable is not scrubbed: {key}"
             );
         }
-        let target = Target::new(Instance::Stable, Path::new("/account-home"), None).unwrap();
+        let home = fixture_home();
+        let state_home = home.join(".local/state");
+        let target = Target::new(Instance::Stable, &home, None).unwrap();
         let inherited: Vec<_> = names
             .iter()
             .map(|name| (OsString::from(*name), OsString::from("fixture-value")))
@@ -553,7 +565,7 @@ mod tests {
                 ),
                 "XDG_STATE_HOME" => assert_eq!(
                     vars.get(OsStr::new(key)),
-                    Some(&Some(Path::new("/account-home/.local/state").as_os_str())),
+                    Some(&Some(state_home.as_os_str())),
                     "{key}"
                 ),
                 _ => assert_eq!(vars.get(OsStr::new(key)), Some(&None), "{key}"),
@@ -563,7 +575,7 @@ mod tests {
 
     #[test]
     fn selected_command_uses_installation_paths_and_clears_routing_overrides() {
-        let home = Path::new("/account-home");
+        let home = fixture_home();
         let args = ["api", "call", "issues.list", "arg; $(touch nope)"].map(OsString::from);
         let executable = if host_os() == HostOs::Windows {
             "thegn.exe"
@@ -574,7 +586,7 @@ mod tests {
             (Instance::Stable, format!(".local/lib/thegn/{executable}")),
             (Instance::Dev, format!(".thegn-devel/bin/{executable}")),
         ] {
-            let target = Target::new(instance, home, None).unwrap();
+            let target = Target::new(instance, &home, None).unwrap();
             let command = target.command(target.binary.as_os_str(), &args);
             assert_eq!(Path::new(command.get_program()), home.join(bin));
             assert!(command.get_args().eq(args.iter().map(OsString::as_os_str)));
@@ -629,7 +641,8 @@ mod tests {
 
     #[test]
     fn instance_exec_uses_first_operand_as_program_and_keeps_argument_boundaries() {
-        let target = Target::new(Instance::Stable, Path::new("/account-home"), None).unwrap();
+        let home = fixture_home();
+        let target = Target::new(Instance::Stable, &home, None).unwrap();
         let args = ["git", "push", "argument; $(must-not-run)"].map(OsString::from);
         let command = target.command(OsStr::new("true"), &[]);
         let exec = target.command(&args[0], &args[1..]);
@@ -678,8 +691,32 @@ mod tests {
         assert!(relative.join(name).is_file());
         let path = env::join_paths([relative]).unwrap();
         let found = find_stable_binary(home.path(), Some(&path)).unwrap();
-        assert!(found.has_root(), "{}", found.display());
+        assert!(found.is_absolute(), "{}", found.display());
         assert!(found.starts_with(home.path()), "{}", found.display());
+    }
+
+    #[test]
+    fn stable_binary_discovery_skips_windows_rooted_path_without_drive() {
+        if !cfg!(windows) {
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let bin = home.path().join(".nix-profile/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("thegn.exe"), b"fixture").unwrap();
+        // A drive-relative path (`\...`) has a root but no drive prefix, so
+        // it resolves on whichever drive the caller is on.
+        let mut rooted = PathBuf::from("\\");
+        for component in bin.components() {
+            if let std::path::Component::Normal(part) = component {
+                rooted.push(part);
+            }
+        }
+        assert!(rooted.has_root());
+        assert!(!rooted.is_absolute());
+        let path = env::join_paths([rooted]).unwrap();
+        let found = find_stable_binary(home.path(), Some(&path)).unwrap();
+        assert_eq!(found, home.path().join(".local/lib/thegn/thegn.exe"));
     }
 
     #[test]

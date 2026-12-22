@@ -78,9 +78,10 @@ pub fn resolve_instance(name: &str, installed: &InstalledInstances) -> Result<In
         }
     };
     // A relative binary (found through a relative `PATH` entry such as `.` or
-    // an empty one) would run whatever `thegn` the current directory holds,
-    // and its parent (`""` or `.`) would be put first on the child's `PATH`.
-    if !binary.has_root() {
+    // an empty one, or a drive-relative Windows path) would run whatever
+    // `thegn` the current directory or drive holds, and its parent (`""` or
+    // `.`) would be put first on the child's `PATH`.
+    if !binary.is_absolute() {
         return Err(format!(
             "instance binary {} is not an absolute path",
             binary.display()
@@ -175,13 +176,21 @@ pub fn resolve_instance(name: &str, installed: &InstalledInstances) -> Result<In
 mod tests {
     use super::*;
 
+    fn fixture_path(path: &str) -> PathBuf {
+        if cfg!(windows) {
+            PathBuf::from(format!("C:{path}"))
+        } else {
+            PathBuf::from(path)
+        }
+    }
+
     fn installed() -> InstalledInstances {
         InstalledInstances {
-            home: PathBuf::from("/home/example"),
-            stable_binary: PathBuf::from("/nix/profile/bin/thegn"),
-            dev_binary: PathBuf::from("/home/example/.thegn-devel/bin/thegn"),
+            home: fixture_path("/home/example"),
+            stable_binary: fixture_path("/nix/profile/bin/thegn"),
+            dev_binary: fixture_path("/home/example").join(".thegn-devel/bin/thegn"),
             path: Some(
-                std::env::join_paths([PathBuf::from("/usr/bin"), PathBuf::from("/bin")]).unwrap(),
+                std::env::join_paths([fixture_path("/usr/bin"), fixture_path("/bin")]).unwrap(),
             ),
         }
     }
@@ -194,14 +203,14 @@ mod tests {
             .iter()
             .map(|(key, value)| (*key, value.as_os_str()))
             .collect();
-        assert_eq!(resolved.binary, PathBuf::from("/nix/profile/bin/thegn"));
+        assert_eq!(resolved.binary, fixture_path("/nix/profile/bin/thegn"));
         assert_eq!(
             PathBuf::from(values["THEGN_CONFIG_DIR"]),
-            PathBuf::from("/home/example/.config/thegn")
+            fixture_path("/home/example").join(".config/thegn")
         );
         assert_eq!(
             PathBuf::from(values["XDG_STATE_HOME"]),
-            PathBuf::from("/home/example/.local/state")
+            fixture_path("/home/example").join(".local/state")
         );
         assert!(!resolved.unset.contains(&"XDG_RUNTIME_DIR"));
     }
@@ -211,7 +220,7 @@ mod tests {
         let resolved = resolve_instance("dev", &installed()).unwrap();
         assert_eq!(
             resolved.binary,
-            PathBuf::from("/home/example/.thegn-devel/bin/thegn")
+            fixture_path("/home/example").join(".thegn-devel/bin/thegn")
         );
         let dev = OsString::from("dev");
         assert!(
@@ -230,6 +239,19 @@ mod tests {
         let error = resolve_instance("stable", &installed).unwrap_err();
         assert!(error.contains("not an absolute path"), "{error}");
         installed.dev_binary = PathBuf::from("bin").join("thegn");
+        assert!(resolve_instance("dev", &installed).is_err());
+    }
+
+    #[test]
+    fn windows_rooted_binary_without_a_drive_is_refused() {
+        if !cfg!(windows) {
+            return;
+        }
+        let mut installed = installed();
+        installed.stable_binary = PathBuf::from("\\tools\\thegn.exe");
+        let error = resolve_instance("stable", &installed).unwrap_err();
+        assert!(error.contains("not an absolute path"), "{error}");
+        installed.dev_binary = PathBuf::from("\\tools\\dev\\thegn.exe");
         assert!(resolve_instance("dev", &installed).is_err());
     }
 }
