@@ -1,0 +1,18 @@
+# Topic idle-test inventory: registry kinds covered by zero-subscriber view
+# tests. Keep this one-to-one with the view registry; add coverage as topics grow.
+sessions
+worktrees
+panel:git
+panel:pr
+panel:review
+panel:ci
+sidebar
+status
+config
+metrics
+weather
+usage
+notifications
+calendar
+pipeline
+shares

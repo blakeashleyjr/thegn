@@ -130,6 +130,12 @@ thegn cannot tell whether a running instance re-reads a key, it says restart.
 
 ## Highlights
 
+- `[sidebar] inactive_workspaces = "main"` shows only each inactive
+  workspace's `home` row. The default, `"all"`, keeps the full tree visible.
+  `THEGN_SIDEBAR_INACTIVE_WORKSPACES` overrides the setting.
+  This applies to the grouped workspace tree; flat layout has no workspace
+  headers to fold.
+
 Keyring operations have a bounded wait. If an operation times out after
 starting, the broker reports an unknown outcome; presence checks do not cache
 that result as absent. Mutations sharing one configured secrets directory are
@@ -142,7 +148,8 @@ values do not yet share this lock.
   anything; the [[keybindings]] page always shows the _effective_ result.
 - **Keymap modes**: Normal (default), VimNormal (with a `Space` leader
   layer, plus a vim-insert passthrough mode), and Emacs. Switch live with
-  `Ctrl-Alt-n` / `Ctrl-Alt-v` / `Ctrl-Alt-e`; `keymap_preset =
+  `Ctrl-Alt-n` / `Ctrl-Alt-v` / `Ctrl-Alt-e`. The native GUI announces the
+  active mode, and Escape cancels a pending mode sequence; `keymap_preset =
 "vscode"|"jetbrains"` overlays familiar IDE chords.
 - `[[actions]]` — custom shell or composite actions, surfaced in the
   [[command-palette]] and bindable.
@@ -234,6 +241,19 @@ values do not yet share this lock.
   when it cannot read it completely. `thegn config validate` refuses a
   negative or non-finite limit and warns on an unknown provider key or a
   `warn_hourly` above `max_hourly`.
+- `[placement] max_monthly_spend` and `[placement.price]` — the monthly
+  compute cap and the hourly rates it is metered with. `thegn config validate`
+  refuses a negative or non-finite value in either: such a cap would read as
+  uncapped, and such a rate would meter a paid host at $0.
+- `[[placement.autoscale.managed]]` — the ordered lanes autoscale creates
+  hosts from. `thegn config validate` warns about a lane that can never
+  create a host (a provider that is not a sizable VPS kind, a `size` that is
+  not a valid plan slug, or a `cpu`/`memory` that does not parse), warns when
+  `size` is omitted or `"auto"` (the provider's default plan is created, the
+  declared `cpu`/`memory` is still used for capacity accounting, and no
+  concrete `provider:size` price entry can match), and warns about two entries
+  with the same provider and size, which count as one lane and share its host
+  count and create-failure cooldown even when their `region` differs.
 
 ### Issue autopilot
 
@@ -255,18 +275,20 @@ that queue observes a real merge.
 ### Selected job runner
 
 `[jobs] runner = "<env name>"` selects where `thegn job run` executes a typed
-build or test recipe. It must name an `[env.<name>]` whose provider is
-`sprites` or `vercel`; `thegn config validate` refuses any other name. It is
-empty by default, and `thegn job run --runner <env>` overrides it for one run.
-The choice is explicit: there is no placement fallback to another runner.
+build, test or lint recipe. It must name an `[env.<name>]` whose provider is
+`sprites` or `vercel`, or whose placement is `ssh`; `thegn config validate`
+refuses any other name. An SSH placement must resolve to a usable SSH target
+through its `host` binding or inline SSH settings. It is empty by default, and
+`thegn job run --runner <env>` overrides it for one run. The choice is
+explicit: there is no placement fallback to another runner.
 
 An SSH environment can declare build-host capacity floors in its trusted
 `[env.<name>.builder]` table. `min_free_ram_mib` and `min_free_disk_mib` are
 minimum free RAM and disk in MiB; `max_load` is the maximum one-minute load
 average. Each value defaults to zero, which disables that floor. When enabled,
 an unavailable measurement or a sample below a minimum (or at or above the load
-maximum) refuses admission. The SSH runner does not consume this policy until
-its integration lands.
+maximum) refuses admission after the job reaches the SSH builder's queue.
+The SSH runner uses the builder's shared queue with `max_heavy = 1`.
 
 `[jobs] admission_timeout_secs` (default 30, `0` = no wait) bounds how long a
 routed job waits for an unavailable runner to admit it; after that it fails
@@ -287,11 +309,13 @@ intercepts nothing). It is per project only, has no global spelling, and does
 nothing without a runner; `thegn job route` shows it as `automatic`. See
 `thegn help cli` (automatic route) for what is covered.
 
-The runner uses that env's own provider settings and token reference. A
-Sprites env needs `id` set to the one Sprite bound to the project (not a
-`{worktree}` template). A Vercel env needs `team_id` and `project_id`, and
-honors `template`, `region` and `size`. The token is resolved on this machine
-and never enters the recipe's environment. See [[cli]] for `thegn job run`.
+Sprites and Vercel runners use that env's provider settings and token
+reference. A Sprites env needs `id` set to the one Sprite bound to the project
+(not a `{worktree}` template). A Vercel env needs `team_id` and `project_id`,
+and honors `template`, `region` and `size`. Their token is resolved on this
+machine and never enters the recipe's environment. An SSH runner uses the
+env's resolved SSH host binding and keeps its SSH configuration on the host.
+See [[cli]] for `thegn job run`.
 
 ## Database migration ownership
 
@@ -718,10 +742,13 @@ for an SSH or provider worktree:
   `CI_SERVER_FQDN`, `CI_JOB_TOKEN`) cleared. An SSH or provider worktree uses
   remote glab auth whose account is not verified by the local probe.
 - `env:GITLAB_TOKEN` (the shipped default, set): the token is passed to the
-  local glab; an SSH or provider worktree
+  local glab only when the local origin host matches `[ci.gitlab] host`, or
+  `gitlab.com` when `host` is empty; any other host is refused before glab
+  starts. An SSH or provider worktree
   uses remote glab auth whose account is not verified by the local probe.
-- A configured token that resolved: passed to the local glab; for an SSH or
-  provider worktree it is refused, never forwarded.
+- A configured token that resolved: passed to the local glab only for the
+  configured host (`gitlab.com` when `host` is empty); for any other host or
+  for an SSH or provider worktree it is refused, never forwarded.
 - A configured token that cannot be resolved: every GitLab call is refused.
 
 The shipped `env:GITLAB_TOKEN` default is the compatibility path for an
@@ -823,8 +850,11 @@ Managed bundle HOME paths use a versioned identity derived from the exact bundle
 name, owning zone, effective inherited bundle generation, and referenced
 identity policy, beneath a reserved
 namespace that cannot overlap legacy slug homes. If an existing legacy slug
-tree occupies the candidate identity, the launch is refused and the tree is
-preserved until its owner is resolved. Bundle names and inheritance references
+tree occupies the candidate identity of a bundle that applies to the worktree,
+the launch is refused and the tree is preserved until its owner is resolved. A
+zone-owned bundle the worktree may not compose is skipped and recorded as
+denied before its managed HOME is checked, so a foreign bundle's legacy tree
+never blocks the launch. Bundle names and inheritance references
 are validated before secret resolvers or HOME preparation; aliases, cycles,
 unknown parents, and cross-zone inheritance are rejected.
 
@@ -879,8 +909,12 @@ values are illustrative and are not promised to equal code defaults.
 
 The home-manager module (`programs.thegn.*`) renders only options you set; unset
 options fall through to the binary's defaults. Its option names and value types
-are checked against the schema in CI, so it cannot offer a value the binary
-rejects. It also exposes `confirmDelete` and the scalar theme options
+are covered by the schema drift gate, which checks exposed keys, explicit
+omissions, enum destinations and numeric ranges. The Nix evaluation fixture
+validates its generated minimal and maximal configs with the supported
+`thegn config validate` command. The CLI applies its normal layer validation
+policy and does not provide an all-unknown-keys `--strict` flag. The module also
+exposes `confirmDelete` and the scalar theme options
 `themePreset`, `themeFocusBorder`, `themePanePadding`, `themeUndercurl`,
 `themeColor`, `themeGlyphs`, `themeAgentGlyphs`, `themeMascot` and
 `themeMascotMotion`. It also exposes 24 scalar UI options, including
@@ -921,16 +955,24 @@ measures; empty means the filesystem holding the worktrees directory). The
 thresholds accept values from 0 through 255. `statsRefreshSecs` sets the
 polling interval in seconds (fractions allowed, 0 through 2678400), and
 `statsRefreshRates` the rates the refresh keybind cycles through (see below).
-The `stats.alerts` and `stats.net_icons` settings remain omitted.
+`stats.alerts` is exposed through `statsAlerts`; `stats.net_icons` remains
+omitted.
 
 The `[notifications]` booleans are `notificationsDesktop`,
 `notificationsSurfaceSelfLogErrors`, `notificationsGithubMentions`,
 `notificationsAgentAttentionInbox` and `notificationsMergeQueueHoldDesktop`.
 `notificationsSoundMode` (`command` also needs `notifications.sound.command`
-in TOML) and `notificationsSoundAlwaysKinds` are exposed too, along with
+in a private TOML file) and `notificationsSoundAlwaysKinds` are exposed too, along with
 `notificationsSoundMinPriority` and `notificationsDndAllowPriority` (`info`,
 `notice` or `alert`) and the `notificationsSoundPerKind` map (notification
 kind name to a sound reference; invalid entries are refused at load).
+`notificationsRules` exposes ordered rules, except their `sound` field because
+legacy values may contain shell commands. Rule routes accept `inbox`,
+`desktop`, `toast` and `sound`; an empty list disables delivery.
+`notificationsModes` maps user-defined names to optional labels, and
+`notificationsActiveMode` selects the active mode. The sound command,
+per-priority shell commands, push sinks and rule sound overrides remain
+available in a private `config.toml` with `programs.thegn.manageConfig = false`.
 `[activity]` takes `activityEnabled`, `activityRedRequiresAgent` and
 `activityAgentPrograms` (a list of extra agent CLI program names).
 

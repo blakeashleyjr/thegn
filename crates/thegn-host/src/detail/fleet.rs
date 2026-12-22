@@ -5,7 +5,7 @@
 //!
 //! The rows table carries a cursor (`↑↓`). A row bound to a worktree takes
 //! `s` (stop: park the VM) and `d` (destroy: pull commits back, then delete),
-//! both as [`DetailAction::FleetDown`]; the loop confirms and then runs
+//! both as `DetailAction::FleetDown`; the loop confirms and then runs
 //! `thegn env down [--stop] --worktree=<wt>` (`fleet_down_argv`) in a
 //! visible tab, so the CLI's pull-back and refusals are reused and never
 //! forced. Orphan rows (no worktree) take no keys.
@@ -13,7 +13,7 @@
 //! Built from the loop-owned `FrameModel::fleet` snapshot only, so opening it
 //! costs no I/O; `refresh_open` rebuilds it in place when a new read lands
 //! (riding the `RefreshKind::Fleet` drain, no wake source of its own). A child
-//! module of `detail` so it reaches the private [`DetailOverlay`] fields.
+//! module of `detail` so it reaches the private `DetailOverlay` fields.
 
 use super::{
     Cell, DetailAction, DetailOverlay, Placement, RowActs, Section, SectionsCursor, SectionsDetail,
@@ -28,7 +28,7 @@ use thegn_core::remote_table;
 use thegn_core::theme::Hue;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-/// The overlay title — also the marker [`refresh_open`] (and the loop's
+/// The overlay title — also the marker `refresh_open` (and the loop's
 /// "popup open" check for the poll cadence) recognise the popup by.
 pub(crate) const TITLE: &str = "Fleet";
 
@@ -86,7 +86,7 @@ pub(crate) fn fleet_down_tag(stop: bool) -> &'static str {
     if stop { "fleet-stop" } else { "fleet-destroy" }
 }
 
-/// The inverse of [`fleet_down_tag`]: `Some(stop)` for a fleet tag, `None`
+/// The inverse of `fleet_down_tag`: `Some(stop)` for a fleet tag, `None`
 /// for any other confirm.
 pub(crate) fn stop_for_tag(tag: &str) -> Option<bool> {
     match tag {
@@ -383,7 +383,7 @@ fn remotes_sections(snap: &FleetSnapshot, now_ms: i64, health: &dyn HealthSource
     ]
 }
 
-/// [`build_sections`] with the health source injected (tests use a local
+/// `build_sections` with the health source injected (tests use a local
 /// cache; the popup reads the process-wide one). The `mem` / `up` / `life`
 /// columns and the warnings block appear only when some listed row has a
 /// reading, so a fleet with no sampled sandbox renders exactly as before.

@@ -36,10 +36,9 @@ pub fn digest(v: &serde_json::Value) -> String {
     let canonical = canonical(v).to_string();
     let hash = Sha256::digest(canonical.as_bytes());
     let mut out = String::with_capacity(DIGEST_HEX);
-    for byte in hash.iter() {
+    for byte in hash.iter().take(DIGEST_HEX / 2) {
         write!(out, "{byte:02x}").expect("writing to String cannot fail");
     }
-    out.truncate(DIGEST_HEX);
     out
 }
 

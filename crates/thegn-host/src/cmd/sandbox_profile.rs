@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use thegn_core::config::{Config, SandboxProfile};
 use thegn_core::db::Db;
 use thegn_core::outln;
-use thegn_core::sandbox_pin::{explain, parse_pin};
+use thegn_core::sandbox_pin::{EnvSelection, explain, parse_pin};
 use thegn_core::store::WorkspaceStore;
 
 #[derive(clap::Subcommand, Clone)]
@@ -72,35 +72,7 @@ fn show(cfg: &Config, target: Option<String>, json: bool) -> Result<()> {
 
 fn report(cfg: &Config, worktree: &Path, json: bool, changed: bool) -> Result<()> {
     let db = Db::open()?;
-    let repo = db
-        .repo_root_for(&worktree.to_string_lossy())?
-        .filter(|root| !root.is_empty())
-        .map(PathBuf::from)
-        .ok_or_else(|| anyhow::anyhow!("{} is not a registered worktree", worktree.display()))?;
-    let selection =
-        db.effective_env_selection(&worktree.to_string_lossy(), &repo.to_string_lossy())?;
-    let location = db.location_for(&worktree.to_string_lossy())?;
-    let loc = thegn_core::remote::GitLoc::from_db(&worktree.to_string_lossy(), location.as_deref());
-    let trusted = crate::handlers::repo_trust::resolve_env_trusted(
-        cfg,
-        &repo,
-        &loc,
-        &worktree.to_string_lossy(),
-        &selection,
-        Some(&db),
-    )?;
-    let profile = trusted.environment.sandbox.profile;
-    let base_profile = cfg
-        .resolve_env(&repo, &loc, worktree, &selection)
-        .sandbox
-        .profile;
-    let source = profile_source(cfg, &repo, &selection, profile, profile != base_profile);
-    let row = ProfileRow {
-        worktree: worktree.to_string_lossy().into_owned(),
-        profile: profile.as_str().into(),
-        source,
-        explanation: explain(profile).one_liner,
-    };
+    let row = profile_row(cfg, &db, worktree)?;
     if json {
         super::emit_json(&row)?;
     } else {
@@ -118,10 +90,55 @@ fn report(cfg: &Config, worktree: &Path, json: bool, changed: bool) -> Result<()
     Ok(())
 }
 
+fn profile_row(cfg: &Config, db: &Db, worktree: &Path) -> Result<ProfileRow> {
+    let repo = db
+        .repo_root_for(&worktree.to_string_lossy())?
+        .filter(|root| !root.is_empty())
+        .map(PathBuf::from)
+        .ok_or_else(|| anyhow::anyhow!("{} is not a registered worktree", worktree.display()))?;
+    let selection =
+        db.effective_env_selection(&worktree.to_string_lossy(), &repo.to_string_lossy())?;
+    let location = db.location_for(&worktree.to_string_lossy())?;
+    let loc = thegn_core::remote::GitLoc::from_db(&worktree.to_string_lossy(), location.as_deref());
+    let trusted = crate::handlers::repo_trust::resolve_env_trusted(
+        cfg,
+        &repo,
+        &loc,
+        &worktree.to_string_lossy(),
+        &selection,
+        Some(db),
+    )?;
+    let profile = trusted.environment.sandbox.profile;
+    let base_profile = cfg
+        .resolve_env(&repo, &loc, worktree, &selection)
+        .sandbox
+        .profile;
+    // The deciding env can come from default_env/main_env or the repo hint
+    // without a per-worktree env pin; name the actually resolved environment so
+    // its `[env.<name>]` profile is not misreported as the built-in default.
+    let source_selection = EnvSelection {
+        name: Some(trusted.environment.name.clone()),
+        profile: selection.profile,
+    };
+    let source = profile_source(
+        cfg,
+        &repo,
+        &source_selection,
+        profile,
+        profile != base_profile,
+    );
+    Ok(ProfileRow {
+        worktree: worktree.to_string_lossy().into_owned(),
+        profile: profile.as_str().into(),
+        source,
+        explanation: explain(profile).one_liner,
+    })
+}
+
 fn profile_source(
     cfg: &Config,
     repo: &Path,
-    selection: &thegn_core::sandbox_pin::EnvSelection,
+    selection: &EnvSelection,
     profile: SandboxProfile,
     zone_raised: bool,
 ) -> String {
@@ -301,6 +318,24 @@ mod tests {
             ),
             "pinned for this worktree"
         );
+    }
+
+    #[test]
+    fn sandbox_profile_cli_reports_an_env_default_profile_source() {
+        let _state = crate::testenv::IsolatedState::new();
+        let worktree = tempfile::tempdir().unwrap();
+        let path = std::fs::canonicalize(worktree.path()).unwrap();
+        let path_text = path.to_string_lossy().into_owned();
+        let db = Db::open().unwrap();
+        db.put_worktree("repo/main", &path_text, &path_text, "main", None, None)
+            .unwrap();
+        let cfg: Config = toml::from_str(
+            "[sandbox]\ndefault_env = 'dev'\n[env.dev.sandbox]\nprofile = 'sealed'\n",
+        )
+        .unwrap();
+        let row = super::profile_row(&cfg, &db, &path).unwrap();
+        assert_eq!(row.profile, "sealed");
+        assert_eq!(row.source, "[env.dev]");
     }
 
     #[test]

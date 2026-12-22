@@ -137,9 +137,9 @@ pub fn classify_response(status_code: u16, body: &[u8]) -> (FailKind, String) {
         );
     }
 
-    // 400-499 (other than auth/rate-limit handled above): a request-specific
-    // client error on an otherwise-healthy backend. Fall through without cooldown.
-    if status_code >= 400 {
+    // Any other non-2xx status (4xx client errors and 1xx/3xx redirects): never
+    // serve it as a completion, and fall through without cooling down the lane.
+    if !(200..300).contains(&status_code) {
         let snippet = error_body_snippet(body);
         return if snippet.is_empty() {
             (FailKind::Soft, format!("HTTP {status_code}"))
@@ -328,6 +328,15 @@ mod tests {
         let (k, r) = classify_response(404, b"");
         assert_eq!(k, FailKind::Soft);
         assert_eq!(r, "HTTP 404");
+    }
+
+    #[test]
+    fn redirect_is_soft_not_served() {
+        let (k, r) = classify_response(302, b"");
+        assert_eq!(k, FailKind::Soft);
+        assert_eq!(r, "HTTP 302");
+        let (k, _) = classify_response(304, b"");
+        assert_eq!(k, FailKind::Soft);
     }
 
     #[test]

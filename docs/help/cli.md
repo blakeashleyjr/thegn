@@ -59,7 +59,7 @@ programs grouping repos):
 | Project       | `wt list\|new\|rm\|folder\|reopen\|prune\|diff\|disk\|clean` · `repo list\|recent\|trust\|provenance\|forget` · `program list\|create\|rename\|rm\|assign` · `open` · `info` · `map` · `land` · `integrate` · `merge` · `release` · `search`                                                                                                                                     |
 | Privacy       | `scrub [--check\|--apply] [--paths PATH ...] [--include-dirty] [--json]` — check or rewrite private strings in a worktree                                                                                                                                                                                                                                                        |
 | Forge         | `pr` · `issue` · `dispatch` · `supervise` · `kaneo` · `ci` · `autopilot status`                                                                                                                                                                                                                                                                                                  |
-| Environments  | `env list\|show\|status\|set\|clear\|up\|down\|forward\|provision\|deprovision\|snapshot\|snapshots\|restore\|image-bake\|create\|rm\|test\|pull\|reap\|adopt\|sync-retry\|pool-fill` · `zone` · `host` · `builder status\|list\|admit` · `placement` · `fleet` · `job` · `sandbox` · `debug` · `browser setup` — Install the pinned native agent-browser CLI · `mcp` · `plugin` |
+| Environments  | `env list\|show\|status\|set\|clear\|up\|down\|forward\|provision\|deprovision\|snapshot\|snapshots\|restore\|image-bake\|create\|rm\|test\|pull\|reap\|adopt\|disown\|sync-retry\|pool-fill` · `zone` · `host` · `builder status\|list\|admit` · `placement` · `fleet` · `job` · `sandbox` · `debug` · `browser setup` — Install the pinned native agent-browser CLI · `mcp` · `plugin` |
 | Session       | `session move\|list\|search\|open\|fork\|close\|send\|snapshot\|attach\|wait\|split\|record\|leases` · `notify` · `automations` · `lead` · `inbox` · `logs` · `share` · `forward` · `sandbox-argv` · `events`                                                                                                                                                                    |
 | Control plane | `serve` · `session` · `attach` · `pair` · `api list\|coverage\|schema\|call` · `proxy` · `agent list\|backends\|sessions\|run\|result`                                                                                                                                                                                                                                           |
 | Meta          | `instance env\|exec` · `voice setup\|status\|model list\|model pull\|model rm` · `config` · `secret` · `keys` · `theme` · `skills` · `doctor` · `usage` · `db` · `setup` · `completions`                                                                                                                                                                                         |
@@ -82,7 +82,7 @@ below do not cover in detail:
 | `env forward <local:remote>` · `env image-bake`                                                                                                                                                                                                                                            | Forward a port from a k8s env; bake a reusable VPS base image                                            |
 | `env list` · `show` · `set` · `clear` · `up` · `down`                                                                                                                                                                                                                                      | List and resolve environments; inspect health; select or clear an env; bring it up or down               |
 | `env provision` · `deprovision <id> [--env NAME]` · `deprovision --all [--env NAME] [--yes]` · `snapshot` · `restore`                                                                                                                                                                      | Create or destroy managed sandboxes; create and restore checkpoints                                      |
-| `env create <name> --provider <kind>` · `rm <name>` · `pull` · `reap` · `adopt` · `sync-retry` · `pool-fill`                                                                                                                                                                               | Configure envs, fetch sandbox commits, reconcile inventory, and retry/fill provider work                 |
+| `env create <name> --provider <kind>` · `rm <name>` · `pull` · `reap` · `adopt` · `disown <sprite>` · `sync-retry` · `pool-fill`                                                                                                                                                             | Configure envs, fetch sandbox commits, reconcile inventory, transfer a sprite to another controller, and retry/fill provider work |
 | `env clear [--workspace [--yes]]` · `env forward <port\|local:remote>` · `env up [--shell-ready\|--wait]` · `env down [--stop] [--force]`                                                                                                                                                  | Clear a selection, forward a port, start an env, or stop/destroy it                                      |
 | `host status` · `probe` · `provision` · `drain` · `rm-cache`                                                                                                                                                                                                                               | Inspect, re-probe, provision, drain or forget a `[host.<name>]` machine                                  |
 | `builder status [ENV] [--json]` · `list [--json]` · `admit <ENV> [--json]`                                                                                                                                                                                                                 | Probe SSH builder status or return an `admit`, `queue` or `refuse` decision                              |
@@ -93,6 +93,7 @@ below do not cover in detail:
 | `notify push` · `read` · `read-all` · `dismiss` · `dismiss-all`                                                                                                                                                                                                                            | Manage tray notifications                                                                                |
 | `logs count`                                                                                                                                                                                                                                                                               | Count log lines, optionally filtered                                                                     |
 | `secret audit` · `secret rm`                                                                                                                                                                                                                                                               | List configured secret refs with their last outcome (never values); remove a stored secret               |
+| `creds list` · `creds show <name>` · `creds audit [--since 1d]`                                                                                                                                                                                                                             | Inventory configured credential refs and inspect value-free audit history                                  |
 | `session leases` · `session split` · `session search <query>`                                                                                                                                                                                                                              | Show relay leases, open a sibling pane, or search daemon terminal history                                |
 | `session move` · `list [--live]` · `open` · `fork` · `close` · `send --session SESSION [--enter]` · `snapshot (SESSION\|--session SESSION)` · `attach (SESSION\|--session SESSION)` · `wait (SESSION\|--session SESSION) [--json]` · `split <session> ...` · `record <session> [--status]` | Move session state; inspect, launch, control, record, or wait on daemon sessions                         |
 | `agent sessions`                                                                                                                                                                                                                                                                           | List discovered coding-agent sessions                                                                    |
@@ -192,6 +193,9 @@ enqueues a worktree's branch on the merge queue (`worktree` optional,
 defaulting to the server's resolved worktree; needs `--scopes git`), and `notify_push` pushes a tray notification
 (`title`, plus optional `body`, `urgency` and `source`; needs `--scopes
 write`). Clearing the merge queue stays off MCP.
+If a sandbox cannot reach the daemon notification endpoint, MCP returns a
+JSON-RPC unavailable error that names the sandbox restriction and directs the
+caller to retry through the allowed host path or start `thegn daemon`.
 Three reversible write tools need `--scopes write`, the same scope HTTP and
 plugin `host.call` require, with no extra flag: `sessions_resize` resizes a
 live session's PTY (`session`, `rows`, `cols`; sizes over 1000x1000 are refused, as on every other surface), and `worktrees_open` focuses a
@@ -250,8 +254,9 @@ alongside `limit`, `project` and `query`. The list follows provider pages up
 to the requested limit; a provider safety cap is reported in `incomplete`.
 When several labels are supplied, an issue matching any one of them is
 included. A configured team pin is a ceiling: a request cannot select a
-different team. Cursor continuation is currently rejected by the daemon;
-the response reports provider and aggregate truncation through `incomplete`.
+different team. A team key is matched without regard to letter case, so
+`the` selects team `THE`. Cursor continuation is currently rejected by the
+daemon; the response reports provider and aggregate truncation through `incomplete`.
 For example, `thegn api call issues.list --params
 '{"team":"THE","state":"backlog,todo","label":"Dogfood","limit":2000}'`
 lists matching issues from the THE team.
@@ -273,6 +278,11 @@ tracking keeps its legacy id-only identity.
 `thegn issue handoff THE-123` creates and prints the current worktree's
 writable per-issue handoff directory. It matches the path from
 `just agent-context THE-123` and does not open the state database.
+If a sandbox does not provide the writable handoff mount, rerun the command
+through the allowed host path or restore that mount. If a read-only command
+finds a non-empty WAL without its index, the sandbox cannot recover it; retry
+through the allowed host or daemon path. MCP reports an unreachable daemon as
+a JSON-RPC unavailable error and recommends the same host or daemon recovery.
 
 The CLI reaches the same exact-account routing with `thegn issue tracker
 get|update|comment <id> --account <name>` for tracker issues (the id is the
@@ -284,13 +294,18 @@ are served only by the running UI. The forge verbs `issue view` and
 
 Jira updates verify title and status against a refreshed issue. If no
 transition matches, a status already in the requested category succeeds; a
-different category is reported as unapplied. Refresh failures retain their
+different category is reported as unapplied. A transition POST rejected
+definitively (HTTP 400, 404, 409, 422, or an authentication or permission
+denial such as HTTP 403) is reported immediately without a refresh; when a
+preceding title update succeeded, title is reported as applied and status as
+unapplied with the rejection as the source. Refresh failures retain their
 error classification, and partial updates identify applied and unverified
 fields. Creating a Jira issue without a priority leaves the project default in
 place. Jira ADF inline text runs are returned without inserted spaces, and
 hard breaks become newlines. Mentions, statuses, emoji and dates use their ADF
-attributes when rendered as plain text. Jira Cloud uses REST API v3 and
-token-based JQL pagination; Jira Server/Data Center can be selected with
+attributes when rendered as plain text. Jira issue and comment timestamps accept
+both RFC 3339 and Jira's compact `+HHMM` offset form. Jira Cloud uses REST API
+v3 and token-based JQL pagination; Jira Server/Data Center can be selected with
 `[issues.jira] api_version = "2"`, which uses REST API v2 and plain-text
 descriptions. `[issues.jira] issue_type` (default `"Task"`) selects the issue
 type sent by create operations; both options can be set per named Jira account.
@@ -304,7 +319,8 @@ Create a Linear tracker issue with `thegn issue tracker create --title TITLE
 --body-file PATH [--account NAME] [--parent linear:KEY] [--label NAME ...]
 [--priority PRIORITY] [--project ID]`. `--children-file PATH` accepts a JSON
 array of issue drafts and can be paired with `--parent linear:KEY`, or with
-`--title` to create a parent first. Batches are limited to 50 children. A dry
+`--title` to create a parent first. `--body-file` is the body of the `--title`
+issue and is refused without it. Batches are limited to 50 children. A dry
 run prints the selected account and prepared payloads without writing; `--json`
 emits machine-readable output. `thegn issue tracker close linear:KEY
 --account NAME [--comment TEXT-or-@FILE]` marks the issue Done, then posts the
@@ -320,7 +336,7 @@ the warning is kept off JSON stdout.
 
 ### Secrets
 
-`thegn secret set|rm|list|migrate|audit|ssh rotate` manage the credential
+`thegn secret set|rm|list|migrate|seal|audit|ssh rotate` manage the credential
 broker without printing secret values. `rm` reports the keyring and file
 outcomes and exits nonzero if keyring removal fails, its outcome is unknown, or
 file removal fails; retry once the keyring responds when its outcome is unknown.
@@ -363,12 +379,33 @@ accessible to other users or with extra hard links. Its message names the file
 and tells you to run `chmod 600` on it, or remove the extra link and store the
 secret again.
 
+Set `[secrets].key_source` to `env:THEGN_SEAL_KEY` or `file:PATH` to encrypt
+managed file entries with authenticated encryption. The environment variable
+is removed from the host process during startup; the key file must be
+owner-only. `thegn secret seal` encrypts existing managed file entries. Keep
+the key source available to resolve sealed entries after restart.
+
 Remote calendar account tokens appear in `thegn secret list` and `audit` as
 `calendar.accounts[<name>].token`. `thegn secret migrate` moves a literal token
 to a 0600 file reference and rewrites only that account's token; an account
 defined in another config layer is skipped with a message to move it by hand.
 Issue-account tokens (`issues.issue_accounts[<name>].token`) follow the same
 rule.
+
+### Tailing view topics
+
+`thegn views tail` is the reference client for the daemon's view stream: named,
+revisioned topics (`sessions`, `worktrees`, `status`, `panel:<worktree path>`)
+pushed on change. Like `events tail` it waits on the stream and never polls:
+
+```sh
+thegn views tail
+thegn views tail --topic sessions --topic panel:/home/me/code/repo --json
+```
+
+With no `--topic` it follows `sessions`, `worktrees` and `status`. Each snapshot
+and delta prints with its revision; `--json` emits one frame per line with the
+body included.
 
 ### Tailing the event feed
 
@@ -414,13 +451,27 @@ no-daemon error. There is no new config key.
 listener and prints only its stable peer ID and concrete direct IP addresses.
 Direct mode requires a reachable IP path and does not use relays, address
 lookup, Tailscale, or the sandbox `ExecReq` protocol. Run
-`thegn pair direct new --endpoint-id <id> --address <ip:port> --out invite.json`
+`thegn pair direct new --endpoint-id <id> [--address <ip:port>]... [--relay-url <https-url>]... --out invite.json`
 to mint a scoped one-time code and write an owner-only invitation file using
-the printed direct address. Transfer the file securely. On the receiving peer,
+the printed direct address or relay URL. Transfer the file securely. Add `--qr`
+to print the invitation as a terminal QR code for a phone to scan
+(`thegn pair direct new --endpoint-id <id> --address <ip:port> --qr`); `--out`
+is then optional. The QR holds the one-time code: do not screenshot or share
+it. A QR wider than the terminal is refused and nothing is stored. On the
+receiving peer,
 `thegn pair direct redeem <name> --invitation-file <path>` saves the token via
 the OS keyring or protected secret-file fallback without printing it. The
 saved profile can reconnect with `thegn pair direct me <name>`; server-side
 `thegn pair revoke <pairing-id>` continues to revoke the token.
+On the same LAN, use an address reachable by the receiving machine. Across
+different networks, the advertised UDP address must be directly reachable,
+for example through compatible NAT or firewall rules and any required port
+forwarding. If both peers are behind incompatible NAT or firewalls, direct
+pairing fails with a connection diagnostic; this mode does not use a relay or
+hosted service to bridge the networks.
+The `me` command reports its selected direct or relay path, and `--json` adds
+that path as a `kind` and `addr` object. If Iroh has no selected path when the
+reply completes, text reports `path: unknown` and JSON reports `"path": null`.
 
 **Relay mode.** `thegn serve --iroh-relay --no-pair-url` starts the same
 control listener with the `[serve.iroh]` relay policy: `custom` uses
@@ -428,8 +479,11 @@ control listener with the `[serve.iroh]` relay policy: `custom` uses
 connection metadata, not content), and `off` refuses to start and names
 `serve.iroh.relay`. Startup prints the peer ID, any direct addresses and the
 relay URL. This mode cannot be combined with `--iroh-direct` and is available
-on the dev channel only. Invitations still need a direct address until
-`pair direct new` gains `--relay-url`.
+on the dev channel only. Supply at least one `--address` or `--relay-url`.
+The repeatable `--relay-url` option puts relay URLs in the invitation; redeem
+may use only those relays, plus any direct IP addresses supplied in the
+invitation, and saves the relay URLs in the profile. Invitations are versioned
+JSON (v2), and older files without `v` still redeem.
 
 ## Which worktree am I acting on?
 
@@ -675,11 +729,13 @@ document on stdout with no ANSI: `wt list`, `repo list`, `repo recent`,
 `env list`, `host list`, `host discover`, `ci runs`, `share list`,
 `forward list`, `merge list`, `session list`, `pair list`, `map`, and
 `wt new --json`, and `autopilot status`. Treat those shapes as a stable API.
-`autopilot status --json` returns `{enabled, repo, runs}`; `runs` contains only
-bounded issue identity, lifecycle, worktree/branch, PR, timestamps, and reason
-fields. It never starts, stops, retries, or exposes issue bodies, commands,
-secrets, or CI logs. With autopilot disabled it reports the disabled state and
-an empty/bounded journal view. (`notify list --json`
+`autopilot status --json` returns `{enabled, repo, capability_hold, runs}`;
+`capability_hold` is null or contains a typed code and reason, including when
+the run list is empty. `runs` contains only bounded issue identity, lifecycle,
+worktree/branch, PR, timestamps, and reason fields. It never starts, stops,
+retries, or exposes issue bodies, commands, secrets, or CI logs. With autopilot
+disabled it reports the disabled state and an empty/bounded journal view.
+(`notify list --json`
 is NDJSON and `doctor --json` is a single object — both historical.)
 
 `thegn ci logs <run-id> <job-id> --worktree <path>` prints a redacted,
@@ -885,17 +941,18 @@ verify fleet budget" when the read fails or is incomplete. `fleet list --env`
 reads one env only, so its JSON `cost.budget` is always empty.
 
 On both channels, `thegn job run [--runner <env>] [--deadline <secs>]
-<cargo-build|cargo-test>` runs a typed recipe on one explicitly selected
-runner and exits with the job's exit code. The runner is `--runner`, else
+<cargo-build|cargo-test|cargo-clippy|cargo-nextest>` runs a typed recipe on one
+explicitly selected runner and exits with the job's exit code. The runner is
+`--runner`, else
 `[jobs] runner`: an `[env.<name>]` whose provider is `sprites` (its `id` names
 the one bound Sprite), `vercel` (its `team_id` and `project_id`), or whose
-placement is `ssh`. SSH jobs use a pinned commit checked out on the builder and
+placement is `ssh`. SSH jobs use the worktree's immutable `HEAD` commit and
 refuse to start when an enabled `[env.<name>.builder]` resource floor is not
-met or cannot be measured. It snapshots
-the current worktree (tracked and non-ignored files, honouring your global
-gitignore, minus key, certificate and credential files; a symlink or non-UTF-8
-path name refuses), pins the snapshot's digest, and the runner verifies the
-files it received against that digest before running anything. There is no
+met or cannot be measured. Sprites and Vercel jobs snapshot the current
+worktree (tracked and non-ignored files, honouring your global gitignore, minus
+key, certificate and credential files; a symlink or non-UTF-8 path name
+refuses), pin the snapshot's digest, and the runner verifies the files it
+received against that digest before running anything. There is no
 free-form command and no fallback to another runner. Sprites runs the recipe
 with a scrubbed environment and private home. SSH runs under the builder's SSH
 login environment and home, with `THEGN_SELECTED_JOB=1`; the SSH host's login
@@ -907,7 +964,9 @@ resubmit while the builder's status files remain available for recovery.
 (the project's `[project.<slug>.jobs] runner`, the global `[jobs] runner`, or
 local when neither is set) without dispatching anything. `--json` prints one
 document with `project`, `destination`, `env`, `source`, `reason`, `status` and
-`automatic` (`auto` or `off`).
+`automatic` (`auto` or `off`). When the project's block is refused as ambiguous,
+`thegn job run` stops with that reason and does not use the global `[jobs]
+runner`; `--runner <env>` names one explicitly.
 Provider tokens stay on this machine and never reach the recipe. `--deadline`
 (default 1800, at most 86400) is clamped to the runner's own limit.
 
@@ -1106,9 +1165,14 @@ thegn agent result --row <dispatch-row>
 thegn agent result --session <session-id> --json
 ```
 
-The result reports `running`, `exited` or `unknown` and an output tail; it
-does not wait. A still-running session exits with status 3. `--json` emits
-`row`, `session`, `status`, `exit_code`, `output_tail` and `tail_note`.
+The result retries a missing roster entry briefly, then reports `running`,
+`exited` or `unknown` and an output tail; it does not wait. A still-running
+session exits with status 3. When a matching dispatch row is available, JSON
+also includes `dispatch_evidence` with its issue, session, run generation and
+recorded exit evidence. A terminal dispatch stamp can resolve a missing daemon
+tombstone only while the row still names that exact session and generation.
+`--json` emits `row`, `session`, `status`, `exit_code`, `output_tail` and
+`tail_note`.
 
 ## Cloud workers
 
@@ -1276,9 +1340,9 @@ request matches; reusing that id with a changed request is refused. This replay
 registry is in memory and does not reconcile launches across daemon restarts.
 
 Finished rows (not review tasks) older than 90 days are pruned during
-background maintenance unless their worktree is still registered, an active
-autopilot run uses them, or a retained child points to them. `thegn db vacuum`
-does not run this prune.
+background maintenance unless their status is `keep`, their worktree is still
+registered, an active autopilot run uses them, or a retained child points to
+them. `thegn db vacuum` does not run this prune.
 
 - `thegn doctor [--strict] [--fix]` — resolved terminal capabilities, release channel,
   environment, sandbox/replay/usage readiness, and configured SSH persistence.

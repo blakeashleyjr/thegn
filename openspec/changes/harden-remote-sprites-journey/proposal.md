@@ -17,6 +17,9 @@ makes ownership provable and bounds spend.
 - `min_ram_gb` sets the sprite memory limit; `size` and friends warn.
 - A Sprites block in `fleet cost`; `agent run --wait --pull`.
 - A first conformance suite in `thegn-svc` (`provider_conformance.rs`).
+- Ledger-only `env disown` with a non-owning tombstone that hides handed-over
+  sprites from the old controller's reaper, plus the ws-3 to server handover
+  runbook required for M1 acceptance.
 
 ## Impact
 
