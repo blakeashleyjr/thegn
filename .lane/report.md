@@ -1,15 +1,10 @@
 Verdict: done
 
 ## Fixed
-- `crates/thegn-host/src/managed_ssh_rotation.rs` (`run_checked`, `run_sprite_checked`): failure text took `lines().rev().take(3)` and joined it, so the last three output lines appeared newest-first. New `last_lines` keeps order. Test: `tests::last_lines_keeps_original_order` (would fail before: old logic gives "e | d | c"). Unverified compile (cannot build here): `lines[lines.len().saturating_sub(count)..]` is safe for empty input.
+- `crates/thegn-host/src/managed_ssh_rotation.rs` (`run_checked`, `run_sprite_checked`): failure text took `lines().rev().take(3)` and joined it, so the last three output lines appeared newest-first. New `last_lines` keeps order. Test: `tests::last_lines_keeps_original_order` (would fail before: old logic gives "e | d | c").
+- Fix pass: `last_lines` now collects `lines().rev().take(count)` into a vector and reverses it. Extraction stays bounded by `count` even for huge unbounded SSH output. The test also asserts that `count == 0` gives an empty string. Not compiled (cannot build here).
 
 ## Findings
-### `rotate --account` on a key file shared by several accounts strands the other accounts
-- Severity: medium
-- `managed_ssh_rotation.rs:127-129, 150-156, 193-200`
-- `selected` is filtered by account, then grouped by `key_path`. If one key file backs rows of several accounts (the historic "shared" custody noted in `provider_config`), rotating one account promotes the new local pair and deletes the old private key, but the other accounts' instances still authorize only the old key and their custody rows keep the old fingerprint. They lose access.
-- Fix: when an account filter is given, either widen each scope to every row sharing the key_path, or refuse with an error naming the other accounts.
-
 ### Recovery drops the original error when the primary-key provider cannot be built
 - Severity: low
 - `managed_ssh_rotation.rs:1117-1122`
@@ -19,8 +14,8 @@ Verdict: done
 ### Old public key is not checked against the custody fingerprint before deauthorizing
 - Severity: medium
 - `managed_ssh_rotation.rs:364-367`
-- `old_key_id` comes from `<key>.pub` without comparing it with the custody row's `key_fingerprint` (`read_public_matching` exists but is only used in recovery). A stale or edited `.pub` makes the final deauthorize step remove a different key, leaving the real old key authorized on every machine after the local old private key is deleted.
-- Fix: use `read_public_matching(key_path, &tracked[0].key_fingerprint, ...)` and fail before generating the replacement.
+- `old_key_id` comes from `<key>.pub` without comparing it with the custody rows' `key_fingerprint` (`read_public_matching` exists but is only used in recovery). A stale or edited `.pub` makes the final deauthorize step remove a different key, leaving the real old key authorized on every machine after the local old private key is deleted.
+- Fix: compare against every tracked row for the key path, accept the documented legacy/unverified custody fingerprints, and fail before generating the replacement only when a verified row disagrees.
 
 ### Sprite SSH proof has no overall timeout
 - Severity: low
@@ -35,4 +30,4 @@ Verdict: done
 - Fix: `remove_pair(&staging)` on those error paths.
 
 ## Checked
-Lease acquisition, scope grouping, orphan sweep and namespace sharing, promote/restore rename rollbacks, recovery forward/backward decisions, `key_id` validation, and the authorize/deauthorize/probe awk scripts all read as sound. The lint ratchet script was NOT run (the shell command was denied approval), so the primary should run it.
+Lease acquisition, scope grouping, orphan sweep and namespace sharing, promote/restore rename rollbacks, recovery forward/backward decisions, `key_id` validation, and the authorize/deauthorize/probe awk scripts all read as sound. The lint ratchet script was NOT run (shell approval was denied), so the primary should run it. A shared-account finding was dropped: the account label derives from the key basename (`shared` for `sprite_ed25519`), so no path producing mixed labels for one key file was proven. Provider selection in `provider_config` (1217-1232) may be ambiguous when a shared label matches several configured accounts; that deserves a separate look.

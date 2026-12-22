@@ -1300,8 +1300,9 @@ fn run_sprite_checked(
 
 /// The last `count` lines of `output` in their original order, joined by ` | `.
 fn last_lines(output: &str, count: usize) -> String {
-    let lines = output.lines().collect::<Vec<_>>();
-    lines[lines.len().saturating_sub(count)..].join(" | ")
+    let mut tail = output.lines().rev().take(count).collect::<Vec<_>>();
+    tail.reverse();
+    tail.join(" | ")
 }
 
 fn run_checked(
@@ -1645,6 +1646,7 @@ mod tests {
         assert_eq!(last_lines("a\nb\nc\nd\ne", 3), "c | d | e");
         assert_eq!(last_lines("a\nb", 3), "a | b");
         assert_eq!(last_lines("", 3), "");
+        assert_eq!(last_lines("a\nb", 0), "");
     }
 
     #[test]
