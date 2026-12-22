@@ -9,7 +9,7 @@ supported platform.**
   is green. It is a candidate, has 30-day retention, and is not an install
   channel.
 - Repo claims: [KNOWN_ISSUES.md](../../../KNOWN_ISSUES.md),
-  [README platform table](../../../README.md#platform-bundle-status),
+  [README install and platform guidance](../../../README.md#install),
   [CONTRIBUTING Windows notes](../../../CONTRIBUTING.md#windows-native-notes).
 
 Do not file a bug as "Windows is broken" without saying which of the two paths

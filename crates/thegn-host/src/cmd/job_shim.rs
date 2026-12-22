@@ -501,7 +501,13 @@ pub(crate) fn write_wrappers(dir: &Path) -> Result<PathBuf> {
     );
     for tool in SHIM_TOOLS {
         let path = dir.join(tool);
-        std::fs::write(&path, wrapper_script(&exe, &dir, tool))
+        let script = wrapper_script(&exe, &dir, tool);
+        let up_to_date = std::fs::read(&path).is_ok_and(|bytes| bytes == script.as_bytes())
+            && crate::platform::is_runnable_tool(&path);
+        if up_to_date {
+            continue;
+        }
+        std::fs::write(&path, script)
             .with_context(|| format!("cannot write {}", path.display()))?;
         crate::platform::make_shim_executable(&path)
             .with_context(|| format!("cannot make {} executable", path.display()))?;

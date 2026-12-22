@@ -356,6 +356,173 @@ fn panel_error_keeps_its_last_visible_line_above_the_retry_hint() {
     assert!(painted[4].contains("retry"));
 }
 
+/// While the panel shows an error (or the cold-switch skeleton) the accordion
+/// frame is not on screen, so none of the panel hit tests may resolve a click
+/// against its invisible tab bar, section rows or columns.
+#[test]
+fn panel_hit_tests_miss_while_the_frame_is_replaced_by_an_error_or_skeleton() {
+    use crate::layout::PanelWidth;
+    use crate::panel::gitui::GitView;
+    use crate::panel::{CommitRow, PanelHit, PanelTab, PanelUi, Section};
+
+    let rect = Rect {
+        x: 0,
+        y: 0,
+        cols: 40,
+        rows: 20,
+    };
+    let ui = PanelUi::default();
+    let painted = FrameModel::default();
+    // Control: the ordinary frame is clickable somewhere, including its tab bar.
+    let any_hit = |model: &FrameModel| {
+        (0..rect.rows).any(|y| {
+            (0..rect.cols).any(|x| {
+                panel_hit_at(model, &ui, rect, x, y).is_some()
+                    || panel_tab_hit(model, &ui, rect, x, y).is_some()
+                    || panel_rail_hit(model, &ui, rect, x, y).is_some()
+                    || panel_column_at(model, &ui, rect, x, y).is_some()
+                    || panel_drill_drag_hit(model, &ui, rect, x, y).is_some()
+            })
+        })
+    };
+    assert!(any_hit(&painted), "the default frame has click targets");
+    assert!(
+        (0..rect.cols).any(|x| panel_tab_hit(&painted, &ui, rect, x, rect.y).is_some()),
+        "the default frame paints a clickable tab bar"
+    );
+
+    let errored = FrameModel {
+        panel_error: Some("Terminal tabs have no worktree panel.".into()),
+        ..FrameModel::default()
+    };
+    assert!(!any_hit(&errored), "an error screen has no frame targets");
+
+    let pending = FrameModel {
+        panel_pending: true,
+        ..FrameModel::default()
+    };
+    assert!(!any_hit(&pending), "the skeleton has no frame targets");
+
+    // Full non-Git layout: the rail is invisible to the default Normal
+    // accordion fixture, so exercise its hit guard on its own.
+    let rail_rect = Rect {
+        x: 0,
+        y: 0,
+        cols: 80,
+        rows: 24,
+    };
+    let rail_ui = PanelUi {
+        width: PanelWidth::Full,
+        tab: PanelTab::Work,
+        open: Section::Pr,
+        ..Default::default()
+    };
+    let rail_model = panel_model();
+    let rail_frame = crate::panel::frame::build_panel(
+        &rail_model,
+        &rail_ui,
+        rail_rect.cols,
+        rail_rect.rows,
+        rail_model.panel_focused,
+    );
+    let rail = rail_frame
+        .rail
+        .first()
+        .expect("Full non-Git frame paints a clickable rail");
+    let rail_x = rail_rect.x + rail.cols.start;
+    let rail_y = rail_rect.y + rail.row;
+    assert_eq!(
+        panel_rail_hit(&rail_model, &rail_ui, rail_rect, rail_x, rail_y),
+        Some(rail.section)
+    );
+    let rail_errored = FrameModel {
+        panel_error: Some("Terminal tabs have no worktree panel.".into()),
+        ..rail_model.clone()
+    };
+    let rail_pending = FrameModel {
+        panel_pending: true,
+        ..rail_model.clone()
+    };
+    for hidden in [&rail_errored, &rail_pending] {
+        assert_eq!(
+            panel_rail_hit(hidden, &rail_ui, rail_rect, rail_x, rail_y),
+            None
+        );
+    }
+
+    // Full Git layout: a drilled commit paints main-column drill rows, which
+    // the default Normal accordion fixture never has.
+    let git_rect = Rect {
+        x: 7,
+        y: 4,
+        cols: 120,
+        rows: 40,
+    };
+    let mut git_model = panel_model();
+    git_model.panel.commits = vec![CommitRow {
+        sha: "abcdef0123456789".into(),
+        short: "abcdef0".into(),
+        subject: "feat: hidden drill".into(),
+        author: "Author".into(),
+        date: 1_700_000_000,
+        refs: String::new(),
+        parents: vec![],
+    }];
+    let mut git_ui = PanelUi {
+        width: PanelWidth::Full,
+        open: Section::Commits,
+        tab: PanelTab::Git,
+        ..Default::default()
+    };
+    git_ui.git.focus = GitView::CommitFiles;
+    git_ui.git.drilled_commit = Some(git_model.panel.commits[0].sha.clone());
+    git_ui.git.commit_files_load = crate::panel::gitui::DocLoad::Ready;
+    git_ui.git.commit_files = vec![("src/a.rs".into(), 2, 1)];
+    let git_frame = crate::panel::frame::build_panel(
+        &git_model,
+        &git_ui,
+        git_rect.cols,
+        git_rect.rows,
+        git_model.panel_focused,
+    );
+    let zone = git_frame
+        .col_zone
+        .expect("Full git drill frame has a two-column zone");
+    let drill = git_frame
+        .col_hits
+        .iter()
+        .find(|span| span.hit == PanelHit::GitDrill(0))
+        .expect("drilled file row is in the main column");
+    let drill_x = git_rect.x + zone.main.start;
+    let drill_y = git_rect.y + drill.row;
+    assert_eq!(
+        panel_column_at(&git_model, &git_ui, git_rect, drill_x, drill_y),
+        Some(crate::panel::frame::PanelColumn::Main)
+    );
+    assert!(
+        panel_drill_drag_hit(&git_model, &git_ui, git_rect, drill_x, drill_y).is_some(),
+        "the ordinary drilled frame resolves a drag row"
+    );
+    let git_errored = FrameModel {
+        panel_error: Some("Terminal tabs have no worktree panel.".into()),
+        ..git_model.clone()
+    };
+    let git_pending = FrameModel {
+        panel_pending: true,
+        ..git_model.clone()
+    };
+    for hidden in [&git_errored, &git_pending] {
+        assert_eq!(
+            panel_column_at(hidden, &git_ui, git_rect, drill_x, drill_y),
+            None
+        );
+        assert_eq!(
+            panel_drill_drag_hit(hidden, &git_ui, git_rect, drill_x, drill_y),
+            None
+        );
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PanelGoldenState {
     Empty,
@@ -624,6 +791,28 @@ fn draw_text_bold_neutralizes_bidi_controls_before_clipping() {
     assert!(!has_bidi_control(&rendered));
 }
 
+/// Regression: clipping by raw display width counted a leading combining mark
+/// as zero, so the trailing `a` landed in the neighboring cell.
+#[test]
+fn draw_text_clips_a_leading_combining_mark_by_painted_cells() {
+    let mut s = Surface::new(4, 1);
+    draw_text(&mut s, 1, 0, "Z", col(S::Text), col(S::Bg1), 1);
+    draw_text(&mut s, 0, 0, "\u{0301}a", col(S::Text), col(S::Bg1), 1);
+    let cells = s.screen_cells();
+    assert_eq!(cells[0][1].str(), "Z", "clipped text overwrote sentinel");
+}
+
+/// Regression: the bold primitive shared the same raw-width clip as
+/// `draw_text`, letting a leading combining mark push text past its budget.
+#[test]
+fn draw_text_bold_clips_a_leading_combining_mark_by_painted_cells() {
+    let mut s = Surface::new(4, 1);
+    draw_text_bold(&mut s, 1, 0, "Z", col(S::Text), col(S::Bg1), 1);
+    draw_text_bold(&mut s, 0, 0, "\u{0301}a", col(S::Text), col(S::Bg1), 1);
+    let cells = s.screen_cells();
+    assert_eq!(cells[0][1].str(), "Z", "clipped bold text overwrote sentinel");
+}
+
 #[test]
 fn seg_labels_replace_bidi_controls_before_measuring_the_next_label() {
     let mut s = Surface::new(20, 1);
@@ -698,6 +887,44 @@ fn schema_refusal_banner_owns_statusbar_until_compatible_hydration() {
         !recovered.screen_chars_to_string().contains("DB REFUSED"),
         "successful compatible hydration clears the banner"
     );
+}
+
+/// A persistent banner replaces both statusbar clusters, so neither cluster's
+/// hit spans may survive it: a click on the banner text used to open the detail
+/// of an unpainted item (or the help overlay behind the unpainted `?` chip).
+#[test]
+fn statusbar_banner_leaves_no_clickable_item_spans() {
+    let rect = Rect {
+        x: 0,
+        y: 0,
+        cols: 120,
+        rows: 1,
+    };
+    let mut model = FrameModel {
+        key_locked: true,
+        ..Default::default()
+    };
+    model.bars.bottom_left = vec![crate::statusbar_left::HELP_ID.to_string()];
+    assert!(!statusbar_banner_shown(&model));
+    assert!(!statusbar_item_spans(&model, rect).is_empty());
+    assert!(!crate::statusbar_left::left_item_spans(&model, rect).is_empty());
+
+    model.config_banner = Some("CONFIG RELOAD FAILED (showing gen 1, launches refused): x".into());
+    assert!(statusbar_banner_shown(&model));
+    assert!(statusbar_item_spans(&model, rect).is_empty());
+    assert!(crate::statusbar_left::left_item_spans(&model, rect).is_empty());
+
+    model.config_banner = None;
+    model.state_db = StateDbAvailability::SchemaRefused {
+        observed: 72,
+        build: 67,
+    };
+    assert!(statusbar_banner_shown(&model));
+    assert!(statusbar_item_spans(&model, rect).is_empty());
+    assert!(crate::statusbar_left::left_item_spans(&model, rect).is_empty());
+
+    model.state_db = StateDbAvailability::OldDaemonRunning;
+    assert!(statusbar_item_spans(&model, rect).is_empty());
 }
 
 /// Build a minimal sidebar row for renderer tests.
@@ -3012,6 +3239,89 @@ fn worktree_label_reserves_its_sanitized_width() {
     assert!(
         text.contains("fe\u{FFFD}at \u{25c8}412"),
         "label and badge must both be whole: {text:?}"
+    );
+}
+
+/// Regression: a worktree leaf beginning with a standalone combining mark
+/// reserves one painted cell for it, so the issue badge must not overwrite the
+/// label and the first tab chip must start after the reserved gap.
+#[test]
+fn worktree_label_with_leading_combining_mark_keeps_badge_and_tab_gap() {
+    let model = FrameModel {
+        worktree: "app/\u{0301}feat".into(),
+        tabs: vec!["1".into(), "2".into()],
+        panel: crate::panel::PanelData {
+            tracker_links: vec!["linear:ABC-412".into()],
+            tracker_issues: vec![thegn_core::issue::Issue {
+                id: "linear:ABC-412".into(),
+                number: "412".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let strip = Rect {
+        x: 0,
+        y: 0,
+        cols: 80,
+        rows: 1,
+    };
+    let mut s = Surface::new(80, 1);
+    draw_center_tabs(&mut s, strip, &model);
+    let text = s.screen_chars_to_string();
+    assert!(
+        text.contains("\u{0301}feat \u{25c8}412"),
+        "label and badge must both be whole: {text:?}"
+    );
+    let row: Vec<char> = text.chars().collect();
+    let badge: Vec<char> = " \u{25c8}412".chars().collect();
+    let badge_start = row
+        .windows(badge.len())
+        .position(|cells| cells == badge.as_slice())
+        .expect("full sanitized issue badge should be painted");
+    let first_tab = strip_chip_spans(&model, strip)
+        .first()
+        .expect("first tab should have a hit span")
+        .0;
+    assert!(
+        first_tab >= badge_start + badge.len() + 2,
+        "first tab hit at {first_tab} overlaps badge ending at {}: {text:?}",
+        badge_start + badge.len()
+    );
+}
+
+/// Regression: the relaunch overlay drew raw foreground argv, exposing a
+/// credential argument that the program itself never printed. The displayed
+/// command must be redacted while the relaunch prompt stays visible.
+#[test]
+fn relaunch_overlay_redacts_credentials_and_keeps_prompt() {
+    let mut s = Surface::new(260, 1);
+    let content = Rect {
+        x: 0,
+        y: 0,
+        cols: 260,
+        rows: 1,
+    };
+    draw_relaunch_overlay(
+        &mut s,
+        content,
+        "mytool --token=HUNT_SECRET --api-key 'HUNT PASS' --header 'Authorization: Bearer HUNT_BEARER' https://user:HUNT_URL@build-host-1.example/path",
+    );
+    let text = s.screen_chars_to_string();
+    assert!(!text.contains("HUNT"), "credential leaked: {text:?}");
+    assert!(
+        text.contains("***redacted***"),
+        "redaction marker missing: {text:?}"
+    );
+    assert!(text.contains("mytool"), "program hidden: {text:?}");
+    assert!(
+        text.contains("Enter to relaunch"),
+        "relaunch prompt missing: {text:?}"
+    );
+    assert!(
+        text.contains("Esc to dismiss"),
+        "dismiss hint missing: {text:?}"
     );
 }
 
@@ -6924,6 +7234,90 @@ fn panel_column_at_splits_the_zone() {
     assert_eq!(panel_column_at(&model, &ui, rect, rect.x, rect.y), None);
 }
 
+/// The event loop's panel wheel routing must swallow the gesture while the
+/// panel frame is replaced by the skeleton or an error. A hidden Full Changes
+/// main column used to resolve to no column and fall through to legacy
+/// section scrolling, walking the section behind the message.
+#[test]
+fn panel_wheel_route_consumes_hidden_frames_and_routes_visible_ones() {
+    use crate::panel::frame::PanelColumn;
+    use crate::panel::gitui::GitWheel;
+    use crate::panel::{PanelTab, PanelUi, Section};
+    use crate::layout::PanelWidth;
+
+    let rect = Rect {
+        x: 0,
+        y: 0,
+        cols: 120,
+        rows: 40,
+    };
+    let model = panel_model();
+    let ui = PanelUi {
+        width: PanelWidth::Full,
+        open: Section::Changes,
+        tab: PanelTab::Git,
+        ..Default::default()
+    };
+    let frame = crate::panel::frame::build_panel(&model, &ui, rect.cols, rect.rows, true);
+    let zone = frame
+        .col_zone
+        .expect("Full Changes frame has a two-column zone");
+    let main_x = rect.x + zone.main.start;
+    let side_x = rect.x + zone.side.start;
+    let row_y = rect.y + zone.rows.start;
+
+    assert_eq!(
+        panel_column_at(&model, &ui, rect, main_x, row_y),
+        Some(PanelColumn::Main)
+    );
+    assert_eq!(
+        panel_wheel_route(&model, &ui, rect, main_x, row_y),
+        PanelWheelRoute::Git(GitWheel::Ignore),
+        "the Changes home main column ignores the wheel on a painted frame"
+    );
+    assert_eq!(
+        panel_wheel_route(&model, &ui, rect, side_x, row_y),
+        PanelWheelRoute::Git(GitWheel::Legacy),
+        "the side column keeps its legacy wheel fallthrough on a painted frame"
+    );
+
+    let errored = FrameModel {
+        panel_error: Some("cold switch failed".into()),
+        ..model.clone()
+    };
+    let pending = FrameModel {
+        panel_pending: true,
+        ..model.clone()
+    };
+    for hidden in [&errored, &pending] {
+        assert_eq!(panel_column_at(hidden, &ui, rect, main_x, row_y), None);
+        assert_eq!(
+            panel_wheel_route(hidden, &ui, rect, main_x, row_y),
+            PanelWheelRoute::Consume,
+            "a hidden frame consumes the wheel instead of falling back to Legacy"
+        );
+    }
+
+    // The hidden-frame guard also precedes the file-preview dispatch.
+    let mut preview_ui = PanelUi {
+        open: Section::Files,
+        ..Default::default()
+    };
+    preview_ui.file_preview = Some(crate::panel::FilePreview::default());
+    assert_eq!(
+        panel_wheel_route(&model, &preview_ui, rect, main_x, row_y),
+        PanelWheelRoute::Preview
+    );
+    assert_eq!(
+        panel_wheel_route(&errored, &preview_ui, rect, main_x, row_y),
+        PanelWheelRoute::Consume
+    );
+    assert_eq!(
+        panel_wheel_route(&pending, &preview_ui, rect, main_x, row_y),
+        PanelWheelRoute::Consume
+    );
+}
+
 #[test]
 fn panel_drill_drag_hit_clamps_into_main_column() {
     use crate::layout::PanelWidth;
@@ -7753,5 +8147,91 @@ mod statusbar_fit_parity_tests {
             let fitted = crate::statusbar_fit::fit(items, 25);
             assert_eq!(row(&fitted), "A界BCDEFGHIJK...  ◆");
         });
+    }
+}
+
+#[test]
+fn draw_center_tabs_lays_the_tab_strip_out_once_per_frame() {
+    // The reduction pass in `layout_tab_chips` is the expensive part of the
+    // strip; painting used to run it twice per frame (origin, then row).
+    let model = FrameModel {
+        tabs: (0..12)
+            .map(|i| format!("tab-{i}-with-a-long-descriptive-title"))
+            .collect(),
+        active_tab: 3,
+        ..Default::default()
+    };
+    let strip = Rect {
+        x: 0,
+        y: 0,
+        cols: 80,
+        rows: 1,
+    };
+    let mut painted = Surface::new(80, 1);
+    TAB_CHIP_LAYOUTS.with(|n| n.set(0));
+    draw_center_tabs(&mut painted, strip, &model);
+    assert_eq!(TAB_CHIP_LAYOUTS.with(std::cell::Cell::get), 1);
+
+    // The single-pass painter still paints exactly the row the shared builder
+    // (and so the hit-test) describes.
+    let chips = strip_chip_layout(&model, strip);
+    let first = chips.first().expect("chips fit an 80-column strip");
+    let mut expected = Surface::new(80, 1);
+    fill(&mut expected, strip, col(S::Bg0));
+    crate::seg::draw_line(
+        &mut expected,
+        first.x,
+        strip.y,
+        strip_chip_end(&model, strip).saturating_sub(first.x),
+        &build_tab_chip_row(&model, strip).line(),
+        crate::seg::Tok::Slot(S::Bg1),
+    );
+    assert_eq!(
+        painted.screen_chars_to_string(),
+        expected.screen_chars_to_string()
+    );
+}
+
+#[test]
+fn draw_statusbar_builds_the_right_cluster_once_per_frame() {
+    let model = FrameModel {
+        bars: thegn_core::config::BarsConfig {
+            bottom_right: vec!["loc".into(), "status".into()],
+            ..Default::default()
+        },
+        loc: Some(thegn_core::loc::LocReport::total_only(1234)),
+        status: "saved".into(),
+        zoomed: true,
+        statusbar_focused: true,
+        statusbar_sel: 1,
+        ..Default::default()
+    };
+    for cols in [24usize, 60, 120] {
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            cols,
+            rows: 1,
+        };
+        let mut surface = Surface::new(cols, 1);
+        STATUSBAR_ITEM_BUILDS.with(|n| n.set(0));
+        draw_statusbar(&mut surface, rect, &model);
+        assert_eq!(
+            STATUSBAR_ITEM_BUILDS.with(std::cell::Cell::get),
+            1,
+            "{cols} cols"
+        );
+
+        // The budget the painter derives from its own (highlighted) cluster is
+        // the one the left cluster's hit-test computes from scratch.
+        let (right, _) = statusbar_right_layout(
+            &statusbar_items_fitted(&model, cols),
+            Some((1, col(S::Raise), col(S::Focus))),
+        );
+        assert_eq!(
+            left_budget_for_right_width(cols, crate::seg::seg_width(&right)),
+            statusbar_left_budget(&model, rect),
+            "{cols} cols"
+        );
     }
 }

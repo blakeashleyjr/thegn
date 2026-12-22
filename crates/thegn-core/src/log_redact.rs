@@ -188,10 +188,19 @@ fn redact_url_userinfo(line: &str) -> String {
     let mut remaining = line;
     while let Some(scheme_end) = remaining.find("://") {
         let authority_start = scheme_end + 3;
-        let authority_end = remaining[authority_start..]
-            .find(|ch: char| ch.is_whitespace() || "/?#\"'<>".contains(ch))
-            .map(|end| authority_start + end)
-            .unwrap_or(remaining.len());
+        // An apostrophe is a legal userinfo sub-delimiter, not an authority
+        // terminator; surrounding single quotes are still preserved because
+        // they sit after the host. Stop before a following URL's scheme too so
+        // adjacent quoted URLs are each scanned without swallowing the next.
+        let rest = &remaining[authority_start..];
+        let delimiter = rest.find(|ch: char| ch.is_whitespace() || "/?#\"<>".contains(ch));
+        let next_scheme = rest.find("://");
+        let authority_end = match (delimiter, next_scheme) {
+            (Some(delimiter), Some(scheme)) => authority_start + delimiter.min(scheme),
+            (Some(delimiter), None) => authority_start + delimiter,
+            (None, Some(scheme)) => authority_start + scheme,
+            (None, None) => remaining.len(),
+        };
         let authority = &remaining[authority_start..authority_end];
         if let Some(at) = authority.rfind('@') {
             out.push_str(&remaining[..authority_start]);
@@ -235,6 +244,7 @@ fn redact_delimited_fields(line: &str) -> String {
             search_from = delimiter_start + delimiter_len;
             continue;
         }
+        let url_query = is_url_query_position(line, delimiter_start);
 
         let mut value_start = delimiter_start + delimiter_len;
         while line[value_start..]
@@ -282,7 +292,11 @@ fn redact_delimited_fields(line: &str) -> String {
                 let value_end = line.trim_end().len();
                 (value_start, value_end)
             } else {
-                let first = value_token(line, value_start);
+                let first = if url_query {
+                    url_query_value_token(line, value_start)
+                } else {
+                    value_token(line, value_start)
+                };
                 if first.0 == first.1 {
                     search_from = value_start;
                     continue;
@@ -290,7 +304,11 @@ fn redact_delimited_fields(line: &str) -> String {
                 let first_text = &line[first.0..first.1];
                 if matches!(first_text.to_ascii_lowercase().as_str(), "bearer" | "basic") {
                     let second_start = skip_whitespace(line, first.1);
-                    let second = value_token(line, second_start);
+                    let second = if url_query {
+                        url_query_value_token(line, second_start)
+                    } else {
+                        value_token(line, second_start)
+                    };
                     if second.0 != second.1 { second } else { first }
                 } else {
                     first
@@ -329,6 +347,32 @@ fn value_token(line: &str, start: usize) -> (usize, usize) {
     let end = line[start..]
         .char_indices()
         .find(|(_, ch)| ch.is_whitespace() || ",}]&#;".contains(*ch))
+        .map_or(line.len(), |(idx, _)| start + idx);
+    (start, end)
+}
+
+/// Whether the delimiter at `at` belongs to a URL's query string in the
+/// current whitespace-delimited token.
+fn is_url_query_position(line: &str, at: usize) -> bool {
+    let prefix = &line[..at];
+    let token_start = prefix
+        .char_indices()
+        .rev()
+        .find(|(_, ch)| ch.is_whitespace() || "\"'<>".contains(*ch))
+        .map_or(0, |(idx, ch)| idx + ch.len_utf8());
+    let token = &prefix[token_start..];
+    let Some(scheme_end) = token.find("://") else {
+        return false;
+    };
+    token[scheme_end + 3..].contains('?')
+}
+
+/// In a URL query value, commas and semicolons are value characters; only the
+/// next parameter/fragment or the enclosing delimiter ends the value.
+fn url_query_value_token(line: &str, start: usize) -> (usize, usize) {
+    let end = line[start..]
+        .char_indices()
+        .find(|(_, ch)| ch.is_whitespace() || "&#'\"<>)]}".contains(*ch))
         .map_or(line.len(), |(idx, _)| start + idx);
     (start, end)
 }
@@ -497,6 +541,22 @@ mod tests {
         assert_eq!(
             redact_text_line("GET https://user:pass@build-host-1.example/path?q=safe"),
             "GET https://***redacted***@build-host-1.example/path?q=safe"
+        );
+        assert_eq!(
+            redact_text_line("GET https://ci:sentinel'password@cache.example.invalid/store"),
+            "GET https://***redacted***@cache.example.invalid/store"
+        );
+        assert_eq!(
+            redact_text_line("GET https://cache.example.invalid/store?token=first,sentinel&ok=yes"),
+            "GET https://cache.example.invalid/store?token=***redacted***&ok=yes"
+        );
+        assert_eq!(
+            redact_text_line("https://cache.example.invalid/store's"),
+            "https://cache.example.invalid/store's"
+        );
+        assert_eq!(
+            redact_text_line("'https://a','https://user:pass@b'"),
+            "'https://a','https://***redacted***@b'"
         );
     }
 

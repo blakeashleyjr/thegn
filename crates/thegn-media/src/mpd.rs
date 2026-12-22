@@ -196,8 +196,13 @@ impl MpdEndpoint {
     }
 }
 
+/// Parse a port: non-empty ASCII digits only. `u16::from_str` alone would
+/// also accept a leading `+`, and a caller-side trim would accept padding.
 fn parse_port(p: &str) -> Result<u16, MpdEndpointError> {
-    match p.trim().parse::<u16>() {
+    if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(MpdEndpointError::InvalidPort(p.to_string()));
+    }
+    match p.parse::<u16>() {
         Ok(n) if n != 0 => Ok(n),
         _ => Err(MpdEndpointError::InvalidPort(p.to_string())),
     }
@@ -1479,6 +1484,22 @@ mod tests {
             tcp("host:"),
             Err(MpdEndpointError::InvalidPort(_))
         ));
+        // THE-3780: `u16` parsing accepts a leading `+`, and the old trim
+        // accepted padding; both are non-numeric port text.
+        for bad in [
+            "host:+80",
+            "host: 80",
+            "host:80 x",
+            "host:-80",
+            "[::1]:+80",
+            "[::1]: 80",
+        ] {
+            assert!(
+                matches!(tcp(bad), Err(MpdEndpointError::InvalidPort(_))),
+                "{bad:?} must be an invalid port"
+            );
+        }
+        assert_eq!(tcp("host:080"), Ok(("host".into(), 80)));
         assert_eq!(tcp(":6600"), Err(MpdEndpointError::EmptyHost));
         assert!(matches!(
             tcp("::1"),
