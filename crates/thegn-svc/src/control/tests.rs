@@ -434,6 +434,29 @@ impl ControlApi for FakeApi {
         let sessions = self.sessions.lock().unwrap().clone();
         Box::pin(async move { Ok(sessions) })
     }
+    /// One history hit whose line shows a pairing-code-shaped string, as a
+    /// pane that printed one would.
+    fn search_sessions<'a>(
+        &'a self,
+        _query: &'a str,
+        _worktree: Option<&'a str>,
+        _regex: bool,
+    ) -> BoxFuture<'a, ControlResult<super::SessionSearchReply>> {
+        self.record("search_sessions");
+        Box::pin(async {
+            Ok(super::SessionSearchReply {
+                hits: vec![super::SessionSearchHit {
+                    session_id: "s1".into(),
+                    worktree: None,
+                    pane: "s1".into(),
+                    line: format!("code {SNAPSHOT_SECRET}."),
+                    captured_at_ms: None,
+                    closed_at_ms: None,
+                }],
+                truncated: false,
+            })
+        })
+    }
     fn overview_get(
         &self,
         request: serde_json::Value,
@@ -675,6 +698,16 @@ impl ControlApi for FakeApi {
         self.record(&format!(
             "bindings_set:{}:{:?}:{:?}",
             req.worktree, req.kind, req.name
+        ));
+        Box::pin(async move { Ok(empty_bindings(req.worktree)) })
+    }
+    fn connections_act(
+        &self,
+        req: super::ConnectionActionReq,
+    ) -> BoxFuture<'_, ControlResult<super::BindingsReply>> {
+        self.record(&format!(
+            "connections_act:{}:{}:{}:{:?}",
+            req.worktree, req.provider, req.account, req.action
         ));
         Box::pin(async move { Ok(empty_bindings(req.worktree)) })
     }
@@ -2219,6 +2252,107 @@ async fn authenticated_http_route_waits_for_store_without_blocking_executor() {
     );
 }
 
+/// Run `request` while another thread holds the control-store mutex and a
+/// timer on this executor releases it. If the request blocks the executor on
+/// the mutex, the release timer can never run and the holder times out.
+async fn with_store_held_by_other_thread(
+    db: Arc<Mutex<Db>>,
+    request: impl std::future::Future<Output = ()>,
+) {
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let holder = std::thread::spawn(move || {
+        let _guard = db.lock().unwrap();
+        held_tx.send(()).unwrap();
+        release_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .is_ok()
+    });
+    held_rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .unwrap();
+    let release = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        let _ = release_tx.send(());
+    });
+    request.await;
+    release.await.unwrap();
+    assert!(
+        holder.join().unwrap(),
+        "current-thread executor could not release the deliberately held store"
+    );
+}
+
+/// Pairing-management routes must leave a current-thread executor schedulable
+/// while the control-store mutex is held by another thread.
+#[tokio::test(flavor = "current_thread")]
+async fn pairing_store_routes_wait_for_store_without_blocking_executor() {
+    let r = rig(true);
+    let mut pending = auth::mint(
+        TokenKind::Control,
+        ScopeSet::parse("read"),
+        "pending",
+        None,
+        None,
+        1_000,
+    );
+    pending.row.approved_at = None;
+    let token_bearer = token(&r, "read");
+    let code = auth::mint(
+        TokenKind::PairingCode,
+        ScopeSet::parse("read"),
+        "code",
+        None,
+        None,
+        1_000,
+    );
+    {
+        use thegn_core::store::ControlStore;
+        let db = r.db.lock().unwrap();
+        db.put_pairing(&pending.row).unwrap();
+        db.put_pairing(&code.row).unwrap();
+    }
+
+    with_store_held_by_other_thread(Arc::clone(&r.db), async {
+        assert_eq!(
+            call(&r, "GET", "/v1/pairings", None).await,
+            StatusCode::OK
+        );
+    })
+    .await;
+    with_store_held_by_other_thread(Arc::clone(&r.db), async {
+        assert_eq!(
+            call(&r, "POST", "/v1/pairings", None).await,
+            StatusCode::OK
+        );
+    })
+    .await;
+    let approve_path = format!("/v1/pairings/{}/approve", pending.row.pairing_id);
+    with_store_held_by_other_thread(Arc::clone(&r.db), async {
+        assert_eq!(
+            call(&r, "POST", &approve_path, None).await,
+            StatusCode::OK
+        );
+    })
+    .await;
+    let revoke_path = format!("/v1/pairings/{}", pairing_id_of(&token_bearer));
+    with_store_held_by_other_thread(Arc::clone(&r.db), async {
+        assert_eq!(
+            call(&r, "DELETE", &revoke_path, None).await,
+            StatusCode::OK
+        );
+    })
+    .await;
+    let local_path = format!("/_local/pairings/{}", code.row.pairing_id);
+    with_store_held_by_other_thread(Arc::clone(&r.db), async {
+        assert_eq!(
+            call(&r, "DELETE", &local_path, None).await,
+            StatusCode::OK
+        );
+    })
+    .await;
+}
+
 fn token_with_label(rig: &Rig, scopes: &str, label: String) -> String {
     let m = auth::mint(
         TokenKind::Control,
@@ -2540,6 +2674,33 @@ async fn device_token_allowed_verbs_pass() {
     assert_eq!(call(&r, "GET", "/v1/me", None).await, StatusCode::OK);
 }
 
+/// GET as the device's own bound Iroh peer: a device token presented from any
+/// other peer (or none) is a 401 before the device filters under test run.
+async fn device_get_json(rig: &Rig, path: &str, bearer: &str) -> (StatusCode, serde_json::Value) {
+    get_json_as(
+        rig,
+        path,
+        bearer,
+        Some(crate::ipc::PeerIdentity::IrohEndpointId(DEVICE_PEER.into())),
+    )
+    .await
+}
+
+/// POST a JSON body as the device's own bound Iroh peer.
+async fn device_post_json(
+    rig: &Rig,
+    path: &str,
+    bearer: &str,
+    body: serde_json::Value,
+) -> (StatusCode, serde_json::Value) {
+    let body = body.to_string();
+    let response = device_call_response(rig, "POST", path, Some(bearer), Some(&body)).await;
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let value = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+    (status, value)
+}
+
 fn device_session(id: &str, worktree: Option<&str>) -> SessionInfo {
     SessionInfo {
         id: id.into(),
@@ -2583,7 +2744,7 @@ async fn device_list_sessions_only_shows_allowed_worktrees() {
     ];
     let token = device_token(&r, "phone", Some(&device_policy_json()));
 
-    let (status, reply) = get_json(&r, "/v1/sessions", &token).await;
+    let (status, reply) = device_get_json(&r, "/v1/sessions", &token).await;
     assert_eq!(status, StatusCode::OK);
     let ids: Vec<&str> = reply["sessions"]
         .as_array()
@@ -2604,7 +2765,7 @@ async fn device_list_sessions_drops_sessions_without_worktree() {
     ];
     let token = device_token(&r, "phone", Some(&device_policy_json()));
 
-    let (status, reply) = get_json(&r, "/v1/sessions", &token).await;
+    let (status, reply) = device_get_json(&r, "/v1/sessions", &token).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(reply["sessions"].as_array().map(Vec::len), Some(1));
     assert_eq!(reply["sessions"][0]["id"], "allowed");
@@ -2623,7 +2784,7 @@ async fn device_list_sessions_clears_pid_cwd_recording() {
         ..Default::default()
     }];
     let device = device_token(&r, "phone", Some(&device_policy_json()));
-    let (status, reply) = get_json(&r, "/v1/sessions", &device).await;
+    let (status, reply) = device_get_json(&r, "/v1/sessions", &device).await;
     assert_eq!(status, StatusCode::OK);
     let session = &reply["sessions"][0];
     assert!(session["pid"].is_null());
@@ -2650,7 +2811,7 @@ async fn device_overview_only_shows_allowed_worktrees() {
         .expect("serialize device policy");
     let token = device_token(&r, "phone", Some(&policy));
 
-    let (status, reply) = post_json(
+    let (status, reply) = device_post_json(
         &r,
         "/v1/overview",
         &token,
@@ -2673,7 +2834,7 @@ async fn device_overview_drops_cross_worktree_sections() {
     *r.api.overview.lock().unwrap() = Some(device_overview_fixture());
     let token = device_token(&r, "phone", Some(&device_policy_json()));
 
-    let (status, reply) = post_json(&r, "/v1/overview", &token, serde_json::json!({})).await;
+    let (status, reply) = device_post_json(&r, "/v1/overview", &token, serde_json::json!({})).await;
     assert_eq!(status, StatusCode::OK);
     for key in [
         "roster",
@@ -2694,7 +2855,8 @@ async fn ordinary_overview_reply_is_unchanged() {
     let r = rig(false);
     let fixture = device_overview_fixture();
     *r.api.overview.lock().unwrap() = Some(fixture.clone());
-    let token = token(&r, "read");
+    // `overview.get` folds in the inbox, so a pairing needs the topic grant.
+    let token = read_token_with_topic(&r, true);
     let body = serde_json::json!({ "workspace": "/w", "limit": 3 });
     let request = Request::builder()
         .method("POST")
@@ -3397,6 +3559,68 @@ async fn device_token_from_other_iroh_peer_is_401() {
 }
 
 #[tokio::test]
+async fn peer_mismatch_does_not_slide_device_expiry() {
+    use thegn_core::store::ControlStore;
+
+    let mut r = rig(false);
+    r.state.device_token_idle_secs = 30 * 86_400;
+    r.state.device_token_max_secs = 90 * 86_400;
+    let created_at = super::http::now_ms() - 20 * 86_400_000;
+    let expires_at = created_at + 30 * 86_400_000;
+    let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work"]);
+    let mut minted = auth::mint(
+        TokenKind::Control,
+        ScopeSet::parse("read"),
+        "phone",
+        None,
+        Some(expires_at),
+        created_at,
+    );
+    minted.row.device_kind = Some("phone".into());
+    minted.row.device_policy = Some(policy.to_json().unwrap());
+    minted.row.bound_peer = Some(DEVICE_PEER.into());
+    r.db.lock().unwrap().put_pairing(&minted.row).unwrap();
+
+    assert_eq!(
+        call_as(
+            &r,
+            "GET",
+            "/v1/me",
+            Some(&minted.token),
+            Some(crate::ipc::PeerIdentity::IrohEndpointId("other-peer".into())),
+        )
+        .await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        r.db
+            .lock()
+            .unwrap()
+            .pairing_by_id(&minted.row.pairing_id)
+            .unwrap()
+            .unwrap()
+            .expires_at,
+        Some(expires_at),
+        "a foreign transport peer must not slide a bound device token"
+    );
+
+    assert_eq!(
+        device_call(&r, "GET", "/v1/me", Some(&minted.token)).await,
+        StatusCode::OK
+    );
+    let slid = r
+        .db
+        .lock()
+        .unwrap()
+        .pairing_by_id(&minted.row.pairing_id)
+        .unwrap()
+        .unwrap()
+        .expires_at
+        .unwrap();
+    assert!(slid > expires_at, "matching peer slides the idle expiry");
+}
+
+#[tokio::test]
 async fn device_token_from_bound_peer_is_ok() {
     use thegn_core::store::ControlStore;
 
@@ -3481,6 +3705,229 @@ async fn ordinary_token_is_untouched_by_device_policy() {
         call(&r, "POST", "/v1/pairings", Some(&ordinary)).await,
         StatusCode::OK
     );
+}
+
+/// Walks every authenticated row of `routes::ROUTES` with a phone device
+/// token that holds every scope, presented from its bound peer. Each refusal
+/// must therefore come from device policy, and the set of capabilities that
+/// get past the device check must equal the policy exactly. Expectations are
+/// derived from the route table and the policy, never a hand-written list, so
+/// a new route that forgets device rules fails here.
+#[tokio::test]
+async fn device_token_route_sweep_allows_exactly_the_policy() {
+    use std::collections::BTreeSet;
+    use thegn_core::device_policy::{DevicePolicy, PHONE_CAPABILITIES, REFUSAL_PREFIX};
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    fn fill(template: &str) -> String {
+        let mut out = String::new();
+        let mut rest = template;
+        while let Some(open) = rest.find('{') {
+            let close = open + rest[open..].find('}').expect("balanced template");
+            out.push_str(&rest[..open]);
+            out.push_str(match &rest[open + 1..close] {
+                "s" | "encoded" => "s1",
+                _ => "1",
+            });
+            rest = &rest[close + 1..];
+        }
+        out.push_str(rest);
+        out
+    }
+
+    // Query strings and bodies that parse, so a handler's `Query`/`Json`
+    // extractor (which runs before the auth check) lets the request reach
+    // device policy instead of answering 400/422 first.
+    fn sweep_query(path: &str) -> &'static str {
+        if path.ends_with("/attach") {
+            "?client_id=c"
+        } else if path.ends_with("/sessions/search") {
+            "?query=x"
+        } else if path.ends_with("/ci/logs") {
+            "?run=1&job=1"
+        } else if path.ends_with("/calendar/events") {
+            "?from=2026-01-01&to=2026-01-02"
+        } else if path.ends_with("/env/status")
+            || path.ends_with("/git/status")
+            || path.ends_with("/merge/list")
+            || path.ends_with("/sandbox-profile")
+        {
+            "?worktree=/w"
+        } else {
+            ""
+        }
+    }
+
+    fn sweep_body(path: &str) -> &'static str {
+        if path.ends_with("/sessions/wait") {
+            r#"{"condition":{"kind":"exited"},"timeout_ms":1000}"#
+        } else if path.ends_with("/sessions/fork") {
+            r#"{"session":"s1"}"#
+        } else if path.ends_with("/layout/apply") {
+            r#"{"session_id":"s1","expected_epoch":"e","base_revision":0,"operation_id":"o","operations":[]}"#
+        } else if path.ends_with("/zones/assign") {
+            r#"{"repo":"r"}"#
+        } else if path.ends_with("/editor/open") {
+            r#"{"worktree":"/w"}"#
+        } else if path.ends_with("/comment") {
+            r#"{"body":"b"}"#
+        } else if path.ends_with("/v1/dispatches") {
+            r#"{"issue_id":"i","worktree_path":"/w","agent_name":"a"}"#
+        } else if path.ends_with("/status") && path.contains("/dispatches/") {
+            r#"{"status":"done"}"#
+        } else if path.ends_with("/report") || path.ends_with("/note") {
+            r#"{"text":"t","token":"k"}"#
+        } else if path.ends_with("/automations/test") {
+            r#"{"rule":"r","event":{}}"#
+        } else if path.ends_with("/tools/run") {
+            r#"{"name":"n"}"#
+        } else {
+            default_body(path)
+        }
+    }
+
+    let r = rig(false);
+    let policy = DevicePolicy::phone_default(["/work"]);
+    let policy_json = policy.to_json().unwrap();
+    let token = device_token_with_scopes(
+        &r,
+        "phone",
+        "read,write,git,merge_add,exec,admin",
+        Some(&policy_json),
+    );
+    let bound_peer = crate::ipc::PeerIdentity::IrohEndpointId("device-peer".into());
+
+    // One real socket for WebSocket routes: their handlers take
+    // `WebSocketUpgrade` as an extractor, so a oneshot request never reaches
+    // the auth check. Every connection carries the bound peer.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_addr = listener.local_addr().unwrap();
+    let ws_peer = bound_peer.clone();
+    let ws_app = router(r.state.clone()).layer(axum::middleware::map_request(
+        move |mut req: axum::extract::Request| {
+            let peer = ws_peer.clone();
+            async move {
+                req.extensions_mut().insert(axum::extract::ConnectInfo(
+                    crate::ipc::IpcConnectInfo {
+                        endpoint: "test".into(),
+                        peer,
+                    },
+                ));
+                req
+            }
+        },
+    ));
+    let ws_server = tokio::spawn(async move {
+        let _ = axum::serve(listener, ws_app).await;
+    });
+
+    let mut table: Vec<(&str, &str, String, u16)> = Vec::new();
+    let mut bad: Vec<String> = Vec::new();
+    let mut passed: BTreeSet<&str> = BTreeSet::new();
+    for route in super::routes::ROUTES.iter().filter(|r| !r.caps.is_empty()) {
+        for cap in route.caps {
+            let allowed = policy.capabilities.contains(*cap);
+            // The SSE alias of `events.subscribe` has no API_CALLS row of its
+            // own (the generic client names the WebSocket path); it is a GET.
+            let method = super::routes::API_CALLS
+                .iter()
+                .find(|(c, _, p)| c == cap && *p == route.path)
+                .map(|(_, m, _)| *m)
+                .or_else(|| route.path.ends_with("/sse").then_some("GET"))
+                .unwrap_or_else(|| panic!("{cap}: no API_CALLS row at {}", route.path));
+            let path = format!("{}{}", fill(route.path), sweep_query(route.path));
+            let (status, error) = if method == "WS" {
+                let mut request = format!("ws://{ws_addr}{path}")
+                    .into_client_request()
+                    .unwrap();
+                request
+                    .headers_mut()
+                    .insert("authorization", format!("Bearer {token}").parse().unwrap());
+                match tokio_tungstenite::connect_async(request).await {
+                    Ok((mut stream, response)) => {
+                        let _ = stream.close(None).await;
+                        (response.status().as_u16(), (String::new(), None))
+                    }
+                    Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+                        let error = response
+                            .body()
+                            .as_deref()
+                            .and_then(|b| serde_json::from_slice::<super::ErrorBody>(b).ok())
+                            .map_or((String::new(), None), |e| {
+                                (e.error, Some(e.code))
+                            });
+                        (response.status().as_u16(), error)
+                    }
+                    Err(e) => panic!("{cap}: websocket handshake failed: {e}"),
+                }
+            } else {
+                let mut req = Request::builder()
+                    .method(method)
+                    .uri(&path)
+                    .header("authorization", format!("Bearer {token}"));
+                let mut req = if method == "POST" {
+                    req = req.header("content-type", "application/json");
+                    req.body(Body::from(sweep_body(route.path))).unwrap()
+                } else {
+                    req.body(Body::empty()).unwrap()
+                };
+                req.extensions_mut().insert(axum::extract::ConnectInfo(
+                    crate::ipc::IpcConnectInfo {
+                        endpoint: "test".into(),
+                        peer: bound_peer.clone(),
+                    },
+                ));
+                let response = router(r.state.clone()).oneshot(req).await.unwrap();
+                let status = response.status().as_u16();
+                let error = if status >= 400 {
+                    let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+                        .await
+                        .unwrap();
+                    serde_json::from_slice::<super::ErrorBody>(&body)
+                        .map_or((String::new(), None), |e| (e.error, Some(e.code)))
+                } else {
+                    (String::new(), None)
+                };
+                (status, error)
+            };
+            table.push((cap, method, path.clone(), status));
+            if allowed {
+                let reached_handler = match *cap {
+                    "overview.get" => {
+                        status == 501
+                            && error.1 == Some(super::ControlErrorCode::Unimplemented)
+                    }
+                    "me"
+                    | "sessions.list"
+                    | "sessions.snapshot"
+                    | "sessions.wait"
+                    | "sessions.input" =>
+                    {
+                        (200..300).contains(&status)
+                    }
+                    _ => false,
+                };
+                if reached_handler {
+                    passed.insert(cap);
+                } else {
+                    bad.push(format!(
+                        "{cap} {method} {path}: allowed request did not reach its expected handler response, got {status} ({:?})",
+                        error.0
+                    ));
+                }
+            } else if status != 403 || !error.0.starts_with(REFUSAL_PREFIX) {
+                bad.push(format!(
+                    "{cap} {method} {path}: refused by policy but got {status} ({:?})",
+                    error.0
+                ));
+            }
+        }
+    }
+    ws_server.abort();
+
+    assert!(bad.is_empty(), "{bad:#?}\nfull sweep: {table:#?}");
+    let expected: BTreeSet<&str> = PHONE_CAPABILITIES.iter().copied().collect();
+    assert_eq!(passed, expected, "full sweep: {table:#?}");
 }
 
 #[cfg(feature = "control-grpc")]
@@ -3631,6 +4078,7 @@ fn empty_bindings(worktree: String) -> super::BindingsReply {
         bundles: super::NamedBindings::default(),
         identities: super::NamedBindings::default(),
         verification: None,
+        connections: Vec::new(),
     }
 }
 
@@ -3649,6 +4097,8 @@ fn workspace_fixture(path: &str) -> super::WorkspaceInfo {
 fn default_body(path: &str) -> &'static str {
     if path.contains("/git/sync") {
         r#"{"worktree":"/w","op":"fetch"}"#
+    } else if path.contains("/connections/act") {
+        r#"{"worktree":"/w","provider":"linear","account":"work","client":"linear","owner_kind":"provider","owner":"issue-tracker","scope":"issue tracker","action":"reconnect"}"#
     } else if path.contains("/bindings") {
         r#"{"worktree":"/w","kind":"bundle","name":"b"}"#
     } else if path.ends_with("/v1/workspaces") {
@@ -4433,6 +4883,14 @@ const NATIVE_ROWS: &[NativeRow] = &[
         refused_with: "read",
         body: r#"{"worktree":"/w","kind":"identity","name":"work"}"#,
         recorded: "bindings_set:/w:Identity:Some(\"work\")",
+    },
+    NativeRow {
+        method: "POST",
+        path: "/v1/connections/act",
+        needs: "admin",
+        refused_with: "write",
+        body: r#"{"worktree":"/w","provider":"linear","account":"work","client":"linear","owner_kind":"provider","owner":"issue-tracker","scope":"issue tracker","action":"reconnect"}"#,
+        recorded: "connections_act:/w:linear:work:Reconnect",
     },
     NativeRow {
         method: "GET",
@@ -6040,25 +6498,96 @@ async fn device_me_reports_expiry_fields() {
     minted.row.bound_peer = Some(DEVICE_PEER.into());
     r.db.lock().unwrap().put_pairing(&minted.row).unwrap();
 
+    let response = device_call_response(&r, "GET", "/v1/me", Some(&minted.token), None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let stored_expiry = r
+        .db
+        .lock()
+        .unwrap()
+        .pairing_by_id(&minted.row.pairing_id)
+        .unwrap()
+        .unwrap()
+        .expires_at
+        .unwrap();
+    assert!(stored_expiry > expires_at);
+    assert_eq!(body["expires_at"], stored_expiry);
+    assert_eq!(body["hard_expires_at"], created_at + 90 * 86_400_000);
+}
+
+#[tokio::test]
+async fn device_me_includes_policy_summary() {
+    let r = rig(false);
+    let policy = thegn_core::device_policy::DevicePolicy {
+        capabilities: ["me".to_owned(), "overview.get".to_owned()]
+            .into_iter()
+            .collect(),
+        worktrees: vec!["/w/a/".into(), "/w/b".into()],
+        max_input_bytes: 1_500,
+        input_agent_panes_only: false,
+    };
+    let token = device_token(&r, "tablet", Some(&policy.to_json().unwrap()));
+
     let (status, body) = get_json_as(
         &r,
         "/v1/me",
-        &minted.token,
+        &token,
         Some(crate::ipc::PeerIdentity::IrohEndpointId(DEVICE_PEER.into())),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let stored_expiry =
-        r.db.lock()
-            .unwrap()
-            .pairing_by_id(&minted.row.pairing_id)
-            .unwrap()
-            .unwrap()
-            .expires_at
-            .unwrap();
-    assert!(stored_expiry > expires_at);
-    assert_eq!(body["expires_at"], stored_expiry);
-    assert_eq!(body["hard_expires_at"], created_at + 90 * 86_400_000);
+    assert_eq!(body["device"]["kind"], "phone");
+    assert_eq!(
+        body["device"]["capabilities"],
+        serde_json::json!(&policy.capabilities)
+    );
+    assert_eq!(
+        body["device"]["worktrees"],
+        serde_json::json!(["/w/a/", "/w/b"])
+    );
+    assert_eq!(body["device"]["max_input_bytes"], policy.max_input_bytes);
+    assert_eq!(
+        body["device"]["input_agent_panes_only"],
+        policy.input_agent_panes_only
+    );
+    let mut keys = body["device"]
+        .as_object()
+        .expect("device summary is an object")
+        .keys()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        vec![
+            "capabilities",
+            "input_agent_panes_only",
+            "kind",
+            "max_input_bytes",
+            "worktrees",
+        ]
+    );
+    assert!(body.get("expires_at").is_some());
+    assert!(body.get("hard_expires_at").is_some());
+}
+
+#[tokio::test]
+async fn ordinary_me_has_no_device_key() {
+    let r = rig(false);
+    let bearer = token(&r, "read");
+    let (status, body) = get_json(&r, "/v1/me", &bearer).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.get("device").is_none());
+
+    let admin = rig(true);
+    let (status, body) = dispatch_owner(admin.state.clone(), "me", "GET", "/v1/me", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.get("device").is_none());
 }
 
 /// fint-14 review: the THE-3149 peer binding refuses a copied device bearer,
@@ -6561,7 +7090,7 @@ async fn iroh_client_does_not_probe_allowed_relay_omitted_from_address() {
 
     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     assert_eq!(
-        relay.metrics().accepts.get(),
+        relay.metrics().server.accepts.get(),
         0,
         "a configured relay omitted from the peer address must receive no client traffic"
     );
@@ -6649,7 +7178,7 @@ async fn iroh_client_reports_direct_path_on_loopback() {
         assert_eq!(reply.me["scopes"].as_str(), Some("read"));
         assert!(matches!(
             &reply.path,
-            Some(ControlPath::Direct(addr)) if *addr == expected
+            Some(ControlPath::Direct(addr)) if *addr == *expected
         ));
         assert_eq!(serde_json::to_value(&reply.path).unwrap()["kind"], "direct");
         assert_eq!(
@@ -7767,6 +8296,85 @@ fn keyed_create(
     builder.body(Body::from(body.to_string())).unwrap()
 }
 
+/// A keyed request to a path the router does not serve (here a trailing
+/// slash) is a plain 404: it must not claim the key, or the caller's corrected
+/// retry is refused as a reuse of that key for a different request.
+#[tokio::test]
+async fn idempotency_key_is_not_claimed_by_an_unrouted_path() {
+    let r = rig(false);
+    let bearer = token(&r, "admin");
+    let key = "AbCdEfGhIjKlMnOpQrStUv";
+    let app = router(r.state.clone());
+
+    let send = |uri: &str| {
+        Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("authorization", format!("Bearer {bearer}"))
+            .header("idempotency-key", key)
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::json!({"branch": "feature-a", "repo": "/r"}).to_string(),
+            ))
+            .unwrap()
+    };
+
+    let unrouted = app.clone().oneshot(send("/v1/worktrees/")).await.unwrap();
+    assert_eq!(unrouted.status(), StatusCode::NOT_FOUND);
+    assert_eq!(create_calls(&r), 0);
+
+    let corrected = app.clone().oneshot(send("/v1/worktrees")).await.unwrap();
+    assert_eq!(corrected.status(), StatusCode::OK);
+    assert!(corrected.headers().get("idempotent-replay").is_none());
+    assert_eq!(create_calls(&r), 1);
+}
+
+/// Matchit accepts an empty interior parameter, so `POST /v1/sessions//split`
+/// reaches the split handler with `s = ""`. The idempotency adapter resolves it
+/// by the router's matched template: a malformed key is still refused, and a
+/// valid key still claims and replays without dispatching twice.
+#[tokio::test]
+async fn idempotency_key_still_guards_an_empty_interior_parameter() {
+    let r = rig(false);
+    let bearer = token(&r, "admin");
+    let app = router(r.state.clone());
+    let body = serde_json::json!({"dir": "right"}).to_string();
+    let send = |key: &str, body: &str| {
+        Request::builder()
+            .method("POST")
+            .uri("/v1/sessions//split")
+            .header("authorization", format!("Bearer {bearer}"))
+            .header("idempotency-key", key)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_owned()))
+            .unwrap()
+    };
+    let split_calls = || {
+        r.api
+            .calls()
+            .iter()
+            .filter(|call| call.starts_with("split:"))
+            .count()
+    };
+
+    let malformed = app.clone().oneshot(send("short", &body)).await.unwrap();
+    assert_eq!(malformed.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(split_calls(), 0, "a malformed key never runs the handler");
+
+    let key = "AbCdEfGhIjKlMnOpQrStUv";
+    let first = app.clone().oneshot(send(key, &body)).await.unwrap();
+    assert_eq!(first.status(), StatusCode::OK);
+    let replay = app.clone().oneshot(send(key, &body)).await.unwrap();
+    assert_eq!(replay.status(), StatusCode::OK);
+    assert_eq!(replay.headers()["idempotent-replay"], "true");
+    assert_eq!(split_calls(), 1, "one split however many retries");
+
+    let other = serde_json::json!({"dir": "down"}).to_string();
+    let mismatch = app.oneshot(send(key, &other)).await.unwrap();
+    assert_eq!(mismatch.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(split_calls(), 1);
+}
+
 fn create_calls(r: &Rig) -> usize {
     r.api
         .calls()
@@ -8073,7 +8681,7 @@ async fn a_prior_daemon_epochs_claim_answers_outcome_unknown_and_is_not_rerun() 
     let body = serde_json::json!({"branch": "feature-a", "repo": "/r"});
     // Plant the row a crashed daemon left behind: claimed, never completed.
     // Same fingerprint as the real request, a DIFFERENT epoch.
-    let route = super::routes::route_row_for_request("POST", "/v1/worktrees").unwrap();
+    let route = super::routes::route_row_for_template("POST", "/v1/worktrees").unwrap();
     let fp = super::idempotency_http::request_fingerprint(
         "worktrees.create",
         body.to_string().as_bytes(),
@@ -8167,6 +8775,10 @@ async fn a_secret_bearing_reply_is_never_stored_and_its_replay_is_already_applie
         panic!("completed")
     };
     assert!(stored.body.is_none() && stored.truncated);
+    assert!(
+        stored.code.as_deref() != Some(secret.as_str()),
+        "the issued pairing code is never persisted as replay metadata"
+    );
 }
 
 #[tokio::test]
@@ -8612,6 +9224,87 @@ async fn worker_verbs_have_routes_exact_scopes_and_lead_gates() {
             .0,
         StatusCode::BAD_REQUEST
     );
+}
+
+/// A write token refused `workers.approve` (it lacks admin) must leave a
+/// `no_scope` audit record and no `ok` one: the trail may never say a caller
+/// was allowed to grant an approval the handler then refused.
+#[tokio::test]
+async fn refused_worker_approval_is_audited_as_no_scope_never_ok() {
+    let captured = audit_capture::Captured::default();
+    let _guard = audit_capture::install(&captured);
+    let r = rig(false);
+    let write = token(&r, "write");
+    let id = serde_json::json!({ "id": format!("wk-{}", "a".repeat(32)) });
+    assert_eq!(
+        post_json(&r, "/v1/workers/approve", &write, id.clone())
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    let outcomes = |records: &[std::collections::BTreeMap<String, String>]| -> Vec<String> {
+        records
+            .iter()
+            .filter(|record| {
+                record.get("capability").map(String::as_str) == Some("workers.approve")
+            })
+            .filter_map(|record| record.get("outcome").cloned())
+            .collect()
+    };
+    assert_eq!(outcomes(&captured.records()), ["no_scope"]);
+
+    // A normal Lead (read,write, no Admin) is refused by confinement, not by
+    // the operator scope check: the `lead-confined:` refusal and its
+    // `lead_confined` audit outcome are preserved.
+    let lead = token_with_label(&r, "read,write", LEAD_LABEL.to_string());
+    let (status, body) = post_json(&r, "/v1/workers/approve", &lead, id.clone()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(
+        refusal_text(&body).starts_with(thegn_core::lead_confine::REFUSAL_PREFIX),
+        "{body}"
+    );
+    assert_eq!(outcomes(&captured.records()), ["no_scope", "lead_confined"]);
+
+    // A peer-bound Write device whose policy forbids `workers.approve` keeps
+    // its `device_policy` refusal and audit outcome.
+    let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work"])
+        .to_json()
+        .unwrap();
+    let device = device_token_with_scopes(&r, "phone-write", "write", Some(&policy));
+    let device_body = id.to_string();
+    let response = device_call_response(
+        &r,
+        "POST",
+        "/v1/workers/approve",
+        Some(&device),
+        Some(&device_body),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    let error: super::ErrorBody = serde_json::from_slice(&bytes).unwrap();
+    assert!(
+        error
+            .error
+            .starts_with(thegn_core::device_policy::REFUSAL_PREFIX),
+        "{}",
+        error.error
+    );
+    assert_eq!(
+        outcomes(&captured.records()),
+        ["no_scope", "lead_confined", "device_policy"]
+    );
+
+    // An admin caller is still recorded as allowed.
+    let admin = token(&r, "admin");
+    assert_eq!(
+        post_json(&r, "/v1/workers/approve", &admin, id).await.0,
+        StatusCode::NOT_IMPLEMENTED
+    );
+    let seen = outcomes(&captured.records());
+    assert_eq!(seen, ["no_scope", "lead_confined", "device_policy", "ok"]);
 }
 
 /// THE-2197: pause is Write, resume is Admin, and a Lead token is refused
@@ -9981,6 +10674,69 @@ async fn lead_confined_snapshot_is_redacted() {
     assert!(snapshot_text(&body).contains(SNAPSHOT_SECRET));
 }
 
+/// A Lead-confined `sessions.search` hit line has complete credential shapes
+/// redacted as the snapshot line does, so a complete pairing code or control
+/// token within a hit line cannot be read back. An ordinary caller sees the
+/// line unchanged.
+#[tokio::test]
+async fn lead_confined_session_search_hits_are_redacted() {
+    let r = rig(false);
+    let lead = token_with_label(&r, "read,write", LEAD_LABEL.to_string());
+    let read = token(&r, "read");
+    let path = "/v1/sessions/search?query=tgp1_";
+    let (status, body) = get_json(&r, path, &lead).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let line = body["hits"][0]["line"].as_str().expect("hit line");
+    assert!(!line.contains(SNAPSHOT_SECRET), "{line}");
+    assert!(
+        line.contains(thegn_core::lead_confine::REDACTED_CREDENTIAL),
+        "{line}"
+    );
+    let (status, body) = get_json(&r, path, &read).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        body["hits"][0]["line"]
+            .as_str()
+            .expect("hit line")
+            .contains(SNAPSHOT_SECRET),
+        "{body}"
+    );
+}
+
+/// The gRPC `SearchSessions` carries the same Lead redaction as HTTP.
+#[cfg(feature = "control-grpc")]
+#[tokio::test]
+async fn grpc_lead_confined_session_search_hits_are_redacted() {
+    use super::grpc::proto;
+    use proto::control_server::Control;
+
+    let r = rig(false);
+    let grpc = grpc_rig(&r);
+    let search = || proto::SearchSessionsRequest {
+        query: "tgp1_".into(),
+        ..Default::default()
+    };
+    let lead = token_with_label(&r, "read,write", LEAD_LABEL.to_string());
+    let mut request = tonic::Request::new(search());
+    request
+        .metadata_mut()
+        .insert("authorization", format!("Bearer {lead}").parse().unwrap());
+    let reply = grpc.search_sessions(request).await.unwrap().into_inner();
+    assert!(!reply.hits[0].line.contains(SNAPSHOT_SECRET), "{reply:?}");
+    assert!(
+        reply.hits[0]
+            .line
+            .contains(thegn_core::lead_confine::REDACTED_CREDENTIAL),
+        "{reply:?}"
+    );
+    let reply = grpc
+        .search_sessions(grpc_request(&r, "read", search()))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(reply.hits[0].line.contains(SNAPSHOT_SECRET), "{reply:?}");
+}
+
 /// b155: redeem is Write and refused for the Lead; halt is Admin (a Write
 /// token is refused); profile_env is Read and reaches the daemon for the
 /// Lead; none of the three is an MCP surface.
@@ -10354,6 +11110,26 @@ async fn a_lead_agent_open_cannot_resume_or_continue_a_harness_session() {
             "{field}: {reply}"
         );
     }
+    assert!(r.api.calls().is_empty(), "{:?}", r.api.calls());
+}
+
+/// A Lead may not add per-launch `agent.permissions`: an agent entry with no
+/// configured grants would accept the list as its complete allow-list, which
+/// is a permission widening the Lead must not perform.
+#[tokio::test]
+async fn a_lead_agent_open_cannot_add_launch_permissions() {
+    let r = rig(false);
+    let lead = token_with_label(&r, "read,write", LEAD_LABEL.to_string());
+    let mut body = agent_open_body();
+    body["agent"]["permissions"] = serde_json::json!(["Bash"]);
+    let (status, reply) = post_json(&r, "/v1/sessions", &lead, body).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{reply}");
+    let text = refusal_text(&reply);
+    assert!(
+        text.starts_with(thegn_core::lead_confine::REFUSAL_PREFIX)
+            && text.contains("`permissions`"),
+        "{reply}"
+    );
     assert!(r.api.calls().is_empty(), "{:?}", r.api.calls());
 }
 
@@ -11007,6 +11783,47 @@ fn agent_hook_source_extracts_worktree_for_audit_attribution() {
     );
     assert_eq!(super::agent_hook_worktree("agent-hook:claude"), None);
     assert_eq!(super::agent_hook_worktree("api"), None);
+}
+
+/// Regression (HUNT2-bug-svc-11): an agent name may hold an `@`, so the
+/// delimiter is an `@` in the agent-name portion followed by an absolute
+/// worktree path; a relative path keeps the legacy first-`@` split.
+#[test]
+fn agent_hook_source_with_an_at_in_the_agent_name_keeps_the_whole_worktree() {
+    assert_eq!(
+        super::agent_hook_worktree("agent-hook:claude@work@/work/tree"),
+        Some("/work/tree")
+    );
+    // An `@` inside the worktree path stays part of the path.
+    assert_eq!(
+        super::agent_hook_worktree("agent-hook:claude@/work/a@/b"),
+        Some("/work/a@/b")
+    );
+    // A `/` or `@/` inside a legacy relative path is not a delimiter.
+    assert_eq!(
+        super::agent_hook_worktree("agent-hook:claude@relative/dir@/child"),
+        Some("relative/dir@/child")
+    );
+    // A Windows absolute path is split at its opening `@`, not a later `@/`.
+    assert_eq!(
+        super::agent_hook_worktree("agent-hook:claude@C:/work/a@/b"),
+        Some("C:/work/a@/b")
+    );
+    // An agent name may hold `@` before either Windows path spelling.
+    assert_eq!(
+        super::agent_hook_worktree("agent-hook:claude@work@C:/work/tree"),
+        Some("C:/work/tree")
+    );
+    assert_eq!(
+        super::agent_hook_worktree("agent-hook:claude@work@C:\\work\\tree"),
+        Some("C:\\work\\tree")
+    );
+    // No absolute path after an `@`: the legacy first-`@` split still applies.
+    assert_eq!(
+        super::agent_hook_worktree("agent-hook:claude@relative"),
+        Some("relative")
+    );
+    assert_eq!(super::agent_hook_worktree("agent-hook:claude@"), Some(""));
 }
 
 /// Regression (THE-3416): RFC 9110 auth schemes are case-insensitive, so the
@@ -12847,6 +13664,45 @@ async fn ws_ticket_dies_with_its_minting_token() {
             .await
             .err(),
         Some(StatusCode::UNAUTHORIZED)
+    );
+    server.abort();
+}
+
+/// Redeeming a token-backed ticket must leave a current-thread executor
+/// schedulable while its control-store mutex is held by another thread.
+#[tokio::test(flavor = "current_thread")]
+async fn token_backed_ws_ticket_waits_for_store_without_blocking_executor() {
+    let r = rig(false);
+    let (base, server) = serve(&r).await;
+    let ticket = ticket_for(&r, "read").await;
+    let db = Arc::clone(&r.db);
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let holder = std::thread::spawn(move || {
+        let _guard = db.lock().unwrap();
+        held_tx.send(()).unwrap();
+        release_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .is_ok()
+    });
+    held_rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .unwrap();
+    let release = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        release_tx.send(()).unwrap();
+    });
+    let (mut stream, _) = ws_with_protocols(
+        &format!("{base}/v1/events"),
+        &ticket_protocols(&ticket),
+    )
+    .await
+    .expect("ticket opens the feed once the store frees");
+    drop(stream);
+    release.await.unwrap();
+    assert!(
+        holder.join().unwrap(),
+        "current-thread executor could not release the deliberately held store"
     );
     server.abort();
 }
