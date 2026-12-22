@@ -144,6 +144,15 @@ baseline; the moved provider head exactly equals the task worktree's local
 HEAD; and a fresh provider conversation still reports the same thread
 unresolved. A failed condition SHALL leave the provider thread unresolved and
 park the task for a human.
+An unsupported headless platform SHALL expose the typed
+`unsupported_headless_platform` hold and reason while leaving the task queued,
+with no claim or attempt consumed.
+
+#### Scenario: Unsupported platform preserves a queued review task
+
+- **WHEN** a user handles a queued task on a platform without the headless runner
+- **THEN** the action result and status view expose `unsupported_headless_platform` and its reason
+- **AND** the task remains queued without a claim or consumed attempt
 
 #### Scenario: A verified push can advance to provider resolution
 
@@ -580,3 +589,9 @@ When own-only PR policy is enabled, automatic agent handoffs SHALL require curre
 
 - **WHEN** the handoff selects an existing live agent pane
 - **THEN** feedback remains pasted without submission under the existing interactive behavior
+
+#### Scenario: Unsupported headless review handoff
+
+- **WHEN** the selected headless runner reports an unsupported platform
+- **THEN** the TUI exposes the `unsupported_headless_platform` code and human-readable reason
+- **AND** proof preparation and agent launch do not run

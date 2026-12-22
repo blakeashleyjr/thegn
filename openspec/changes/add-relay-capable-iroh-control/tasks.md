@@ -25,4 +25,5 @@ roadmap J 125.
       APIs, but integrating them here also requires unrelated shared changes;
       keep this task open until those prerequisites land on the integration
       branch and all four Linux process cases have remote gate evidence.
+- [ ] Report the selected direct/relay path from `pair direct me` (THE-3136)
 - [ ] Run `just ci` (central CI verification; this lane cannot build or test).

@@ -156,6 +156,7 @@ impl MediaConfig {
             mpv_socket: self.mpv.socket.clone(),
             mpd_socket: self.mpd.socket.clone(),
             mpd_password: None,
+            pin_controls: false,
         }
     }
 }

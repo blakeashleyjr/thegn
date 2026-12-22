@@ -1,10 +1,10 @@
 //! Durable local authority for shard attempts. All methods perform blocking I/O;
 //! callers must run them on a bounded worker, not an event loop.
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use std::{
     collections::HashSet,
     num::NonZeroU64,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::SystemTime,
 };
@@ -17,6 +17,7 @@ static SCHEMA_INIT_LOCK: Mutex<()> = Mutex::new(());
 #[derive(Debug)]
 pub enum QueueError {
     Sql(rusqlite::Error),
+    Io(std::io::Error),
     Conflict,
     Fenced,
     Invalid,
@@ -71,6 +72,74 @@ fn sql_int(value: u64) -> Result<i64, QueueError> {
     i64::try_from(value).map_err(|_| QueueError::Invalid)
 }
 
+#[cfg(unix)]
+fn sqlite_open_path(path: &Path) -> Result<PathBuf, QueueError> {
+    if path == Path::new(":memory:")
+        || path
+            .to_str()
+            .is_some_and(|value| value.starts_with("file:"))
+    {
+        return Ok(path.to_path_buf());
+    }
+    // SQLite's NOFOLLOW also rejects symlinked ancestors such as /var on
+    // macOS. Canonicalize only the parent so a symlink at the database path
+    // itself is still refused while system path aliases remain usable.
+    let Some(name) = path.file_name() else {
+        return Ok(path.to_path_buf());
+    };
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let parent = std::fs::canonicalize(parent).map_err(QueueError::Io)?;
+    Ok(parent.join(name))
+}
+
+#[cfg(not(unix))]
+fn sqlite_open_path(path: &Path) -> Result<PathBuf, QueueError> {
+    Ok(path.to_path_buf())
+}
+
+#[cfg(unix)]
+fn restrict_database_to_owner(path: &Path) -> Result<(), QueueError> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut permissions = std::fs::metadata(path)
+        .map_err(QueueError::Io)?
+        .permissions();
+    permissions.set_mode(0o600);
+    std::fs::set_permissions(path, permissions).map_err(QueueError::Io)
+}
+
+#[cfg(not(unix))]
+fn restrict_database_to_owner(_path: &Path) -> Result<(), QueueError> {
+    Ok(())
+}
+
+// Mirrors the confined guest path rule used by job submissions and results
+// (`thegn_job_spec::validation::check_path`, private to a crate this one does
+// not depend on): the same characters, control-character, whole-path and
+// per-component byte limits. Keep the two in step.
+const MAX_ARTIFACT_PATH_BYTES: usize = 1024;
+const MAX_ARTIFACT_COMPONENT_BYTES: usize = 255;
+
+fn valid_artifact_name(name: &str) -> bool {
+    if name.len() > MAX_ARTIFACT_PATH_BYTES {
+        return false;
+    }
+    let name = name.strip_suffix('/').unwrap_or(name);
+    !name.is_empty()
+        && !name.starts_with(['/', '~'])
+        && !name.contains(['\0', '\\', ':'])
+        && !name.chars().any(char::is_control)
+        && name.trim() == name
+        && name.split('/').all(|part| {
+            !part.trim().is_empty()
+                && part.len() <= MAX_ARTIFACT_COMPONENT_BYTES
+                && part != "."
+                && part != ".."
+        })
+}
+
 impl Queue {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, QueueError> {
         Self::open_with_clock(path, now_ms)
@@ -82,7 +151,13 @@ impl Queue {
         let _schema_init_guard = SCHEMA_INIT_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut conn = Connection::open(path)?;
+        let open_path = sqlite_open_path(path.as_ref())?;
+        #[cfg(unix)]
+        let flags = OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+        #[cfg(not(unix))]
+        let flags = OpenFlags::default();
+        let mut conn = Connection::open_with_flags(&open_path, flags)?;
+        restrict_database_to_owner(&open_path)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
         {
@@ -332,7 +407,7 @@ impl Queue {
         }
         let mut artifact_names = HashSet::with_capacity(artifacts.len());
         if artifacts.iter().any(|(name, digest)| {
-            name.is_empty() || digest.is_empty() || !artifact_names.insert(name.as_str())
+            digest.is_empty() || !valid_artifact_name(name) || !artifact_names.insert(name.as_str())
         }) {
             return Err(QueueError::Invalid);
         }
@@ -345,13 +420,25 @@ impl Queue {
         let now = sql_int((self.clock)())?;
         let accepted: Option<(String,String)> = tx.query_row("SELECT fingerprint,receipt FROM job_attempt WHERE run_id=?1 AND epoch=?2 AND worker_id=?3 AND pool_id=?4 AND state='committed'", params![attempt.run_id,epoch,attempt.worker_id,attempt.pool_id], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
         if let Some((old_fp, old_receipt)) = accepted {
-            if old_fp != fingerprint || old_receipt != receipt {
+            let stored_artifacts: HashSet<(String, String)> = {
+                let mut stmt =
+                    tx.prepare("SELECT name,digest FROM job_artifact WHERE run_id=?1")?;
+                stmt.query_map([attempt.run_id.as_str()], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?
+                .collect::<Result<HashSet<_>, _>>()?
+            };
+            let same_artifacts = stored_artifacts.len() == artifacts.len()
+                && artifacts.iter().all(|(name, digest)| {
+                    stored_artifacts.contains(&(name.clone(), digest.clone()))
+                });
+            if old_fp != fingerprint || old_receipt != receipt || !same_artifacts {
                 return Err(QueueError::Conflict);
             }
             tx.commit()?;
             return Ok(CommitOutcome::Replay(old_receipt));
         }
-        let live: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM job_run r JOIN job_attempt a USING(run_id) WHERE r.run_id=?1 AND r.epoch=?2 AND r.state='leased' AND r.deadline_ms>?3 AND a.worker_id=?4 AND a.pool_id=?5 AND a.state='leased' AND a.expires_ms>?3)", params![attempt.run_id,epoch,now,attempt.worker_id,attempt.pool_id], |r| r.get(0))?;
+        let live: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM job_run r JOIN job_attempt a USING(run_id) WHERE r.run_id=?1 AND r.epoch=?2 AND r.state='leased' AND r.deadline_ms>?3 AND a.epoch=?2 AND a.worker_id=?4 AND a.pool_id=?5 AND a.state='leased' AND a.expires_ms>?3)", params![attempt.run_id,epoch,now,attempt.worker_id,attempt.pool_id], |r| r.get(0))?;
         if !live {
             return Err(QueueError::Fenced);
         }
@@ -442,11 +529,57 @@ mod publish_tests {
         ));
         assert_eq!(queue.history("run").unwrap()[0].state, "leased");
     }
+
+    #[test]
+    fn publish_requires_matching_attempt_epoch() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut queue = Queue::open_with_clock(dir.path().join("queue.db"), || 10).unwrap();
+        queue.admit("run", "submit", "digest", 1_000).unwrap();
+        let attempt = queue.claim("run", "pool", "worker", 100).unwrap();
+        queue
+            .conn
+            .execute("UPDATE job_run SET epoch=epoch+1 WHERE run_id='run'", [])
+            .unwrap();
+        let mismatched = Attempt {
+            run_id: attempt.run_id.clone(),
+            worker_id: attempt.worker_id.clone(),
+            pool_id: attempt.pool_id.clone(),
+            epoch: attempt.epoch + 1,
+        };
+
+        assert!(matches!(
+            queue.publish(&mismatched, "fingerprint", "receipt", &[]),
+            Err(QueueError::Fenced)
+        ));
+        assert_eq!(queue.history("run").unwrap()[0].state, "leased");
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{Queue, QueueError};
+
+    /// The artifact-name rule mirrors `thegn_job_spec`'s `check_path`,
+    /// including its control-character and byte limits.
+    #[test]
+    fn artifact_names_follow_the_guest_path_limits() {
+        use super::valid_artifact_name;
+        assert!(valid_artifact_name("out/report.txt"));
+        assert!(valid_artifact_name("out/"));
+        assert!(!valid_artifact_name("out/\u{7}bell"));
+        assert!(!valid_artifact_name("out\nreport"));
+        assert!(!valid_artifact_name("out/\u{9b}csi"));
+        let component = "a".repeat(255);
+        assert!(valid_artifact_name(&component));
+        assert!(!valid_artifact_name(&"a".repeat(256)));
+        assert!(!valid_artifact_name(&format!("dir/{}", "b".repeat(256))));
+        let long = vec!["c".repeat(200); 6].join("/");
+        assert!(long.len() > 1024);
+        assert!(!valid_artifact_name(&long));
+        let fits = vec!["c".repeat(200); 5].join("/");
+        assert!(fits.len() <= 1024);
+        assert!(valid_artifact_name(&fits));
+    }
     use std::{
         sync::{
             Arc,

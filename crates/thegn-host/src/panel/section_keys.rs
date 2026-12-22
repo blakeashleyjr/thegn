@@ -584,11 +584,14 @@ mod tests {
     #[test]
     fn issues_advertises_start_and_label_in_the_shared_and_body_hints() {
         for (key, label) in [('s', "start"), ('L', "label")] {
-            assert!(section_keys(Section::Issues)
-                .iter()
-                .any(|entry| entry.key == Some(key) && entry.label == label));
-            assert!(include_str!("sections/issues.rs")
-                .contains(&format!("(\"{key}\", \"{label}\")")));
+            assert!(
+                section_keys(Section::Issues)
+                    .iter()
+                    .any(|entry| entry.key == Some(key) && entry.label == label)
+            );
+            assert!(
+                include_str!("sections/issues.rs").contains(&format!("(\"{key}\", \"{label}\")"))
+            );
         }
         assert!(include_str!("sections/issues.rs").contains("(\"s\", \"start\")"));
     }
@@ -780,6 +783,7 @@ mod tests {
             include_str!("sections/symbols.rs"),
             include_str!("sections/stash.rs"),
             include_str!("sections/problems.rs"),
+            include_str!("sections/pipeline.rs"),
             include_str!("sections/pr_queue.rs"),
             include_str!("sections/notifications.rs"),
             include_str!("sections/my_work.rs"),

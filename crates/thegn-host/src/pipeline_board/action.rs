@@ -40,6 +40,7 @@ pub fn spawn_dispatch_sample(
             at_ms,
             result: rows.map(
                 |(rows, truncated)| crate::monitor_pipeline::DispatchRoster {
+                    lanes: crate::sidebar_pipeline::lanes_with_persisted_paths(&rows, &[]),
                     rows,
                     truncated,
                     stage_order,

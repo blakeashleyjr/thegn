@@ -599,7 +599,7 @@ pub(crate) fn on_pane_exit(
         .remove(&id)
         .filter(|agent| agent.seen_at.elapsed() < AGENT_FRESH);
     let oom_ms = mark
-        .filter(|mark| !last_input.is_some_and(|input| input > mark.at))
+        .filter(|mark| last_input.is_none_or(|input| input <= mark.at))
         .map(|mark| mark.ms);
     let verdict = pmw::restart_verdict(
         AUTO_RESTART,

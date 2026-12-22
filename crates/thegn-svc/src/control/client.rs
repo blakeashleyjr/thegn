@@ -95,6 +95,37 @@ pub enum ControlAddr {
     },
 }
 
+/// The network path an Iroh control connection had selected when its reply arrived.
+#[cfg(feature = "iroh")]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "kind", content = "addr", rename_all = "lowercase")]
+pub enum ControlPath {
+    /// A direct IP connection.
+    Direct(std::net::SocketAddr),
+    /// A connection through the named relay URL.
+    Relay(String),
+}
+
+#[cfg(feature = "iroh")]
+impl std::fmt::Display for ControlPath {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Direct(addr) => write!(f, "direct {addr}"),
+            Self::Relay(url) => write!(f, "relay {url}"),
+        }
+    }
+}
+
+/// A `/v1/me` reply together with the selected Iroh path, when available.
+#[cfg(feature = "iroh")]
+#[derive(Debug, Clone)]
+pub struct MeWithPath {
+    /// The identity and scopes returned by `/v1/me`.
+    pub me: Value,
+    /// The selected connection path; absent when no path was open at reply time.
+    pub path: Option<ControlPath>,
+}
+
 impl std::fmt::Debug for ControlAddr {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -258,8 +289,9 @@ impl ControlRequestError {
     }
 
     /// The server's stable error code, when supplied by a current server.
-    /// `None` means the response came from an older server (or used an
-    /// unrecognized future code) and remains readable via status/message.
+    /// `None` means the response came from an older server that sent none.
+    /// `Some(ControlErrorCode::Unknown)` is a code a newer server added; both
+    /// remain readable via status/message.
     pub fn code(&self) -> Option<ControlErrorCode> {
         self.code
     }
@@ -328,6 +360,23 @@ fn request_error(status: u16, value: &Value) -> ControlRequestError {
     ControlRequestError::with_code_and_request_id(status, message, code, request_id)
 }
 
+fn check_status(status: u16, value: Value) -> Result<Value> {
+    if (200..300).contains(&status) {
+        Ok(value)
+    } else if (300..400).contains(&status) {
+        // Redirects are never part of the control endpoint contract. Keep the
+        // response body and Location header out of the error: both can be
+        // attacker-controlled and state-changing requests must not be replayed
+        // at a new destination.
+        Err(anyhow::Error::new(ControlRequestError::new(
+            status,
+            "control endpoint redirect refused",
+        )))
+    } else {
+        Err(anyhow::Error::new(request_error(status, &value)))
+    }
+}
+
 fn required_field<'a>(value: &'a Value, field: &str) -> Result<&'a Value> {
     value
         .get(field)
@@ -341,6 +390,17 @@ fn required_array<'a>(value: &'a Value, field: &str) -> Result<&'a Value> {
         "control response field `{field}` was not an array"
     );
     Ok(value)
+}
+
+fn take_required_array(value: &mut Value, field: &str) -> Result<Value> {
+    let field_value = value
+        .get_mut(field)
+        .ok_or_else(|| anyhow!("control response is missing required `{field}` field"))?;
+    anyhow::ensure!(
+        field_value.is_array(),
+        "control response field `{field}` was not an array"
+    );
+    Ok(std::mem::take(field_value))
 }
 
 fn is_json_content_type(value: &str) -> bool {
@@ -496,7 +556,12 @@ where
 /// Control messages for an attached session stream.
 pub enum AttachControl {
     Input(Vec<u8>),
-    Resize { rows: u16, cols: u16 },
+    Resize {
+        rows: u16,
+        cols: u16,
+    },
+    /// A JSON text command: how a view stream chooses its topics.
+    Command(String),
     Close,
 }
 
@@ -536,6 +601,7 @@ enum StreamMode {
     Events { filter: FeedFilter },
     Attach { session: String },
     Layout { session: String },
+    Views,
 }
 
 struct StreamGuard {
@@ -559,10 +625,26 @@ impl StreamGuard {
             return Err(StreamEnd::Protocol("duplicate Hello".into()));
         }
         match (mode, frame) {
+            (_, EventFrame::Unknown { .. }) => Ok(()),
             (
                 StreamMode::Events { .. },
                 EventFrame::PaneSnapshot { .. } | EventFrame::PaneDelta { .. },
             ) => Err(StreamEnd::Protocol("pane frame on events stream".into())),
+            (
+                StreamMode::Views,
+                EventFrame::ViewSnapshot { .. }
+                | EventFrame::ViewDelta { .. }
+                | EventFrame::ViewGone { .. },
+            ) => Ok(()),
+            (StreamMode::Views, _) => {
+                Err(StreamEnd::Protocol("non-view frame on view stream".into()))
+            }
+            (
+                StreamMode::Events { .. },
+                EventFrame::ViewSnapshot { .. }
+                | EventFrame::ViewDelta { .. }
+                | EventFrame::ViewGone { .. },
+            ) => Err(StreamEnd::Protocol("view frame on events stream".into())),
             (StreamMode::Events { .. }, EventFrame::Lagged { .. }) => Ok(()),
             (StreamMode::Events { filter }, frame) if filter.matches(frame) => Ok(()),
             (StreamMode::Events { filter }, frame) => {
@@ -619,6 +701,9 @@ impl StreamGuard {
             (StreamMode::Layout { .. }, _) => Err(StreamEnd::Protocol(
                 "frame outside semantic layout stream vocabulary".into(),
             )),
+            (StreamMode::Attach { .. }, EventFrame::InputAck { .. }) if self.last_seq.is_some() => {
+                Ok(())
+            }
             (StreamMode::Attach { .. }, EventFrame::PaneDelta { session, seq, .. }) => {
                 self.check_identity(session)?;
                 let Some(last_seq) = self.last_seq else {
@@ -651,7 +736,7 @@ impl StreamGuard {
     fn check_identity(&self, got: &str) -> Result<(), StreamEnd> {
         let expected = match &self.mode {
             StreamMode::Attach { session } | StreamMode::Layout { session } => session,
-            StreamMode::Events { .. } => return Ok(()),
+            StreamMode::Events { .. } | StreamMode::Views => return Ok(()),
         };
         self.check_identity_for(expected, got)
     }
@@ -686,7 +771,8 @@ const REMOTE_LIVENESS: Liveness = Liveness {
 pub fn frame_json(frame: &EventFrame) -> Value {
     let mut value = match frame {
         EventFrame::Hello(h) => json!({
-            "proto": h.proto, "server": h.server, "scopes": h.scopes,
+            "proto": h.proto, "proto_min": h.proto_min, "proto_max": h.proto_max,
+            "server": h.server, "scopes": h.scopes, "features": h.features,
         }),
         EventFrame::SessionModel(model) => json!({
             "session_id": model.session_id, "revision": model.revision, "model": model.model,
@@ -745,6 +831,43 @@ pub fn frame_json(frame: &EventFrame) -> Value {
             "event": serde_json::from_str::<Value>(j)
                 .unwrap_or_else(|_| Value::String(j.clone())),
         }),
+        EventFrame::InputAck { seq } => json!({ "seq": seq }),
+        EventFrame::ViewSnapshot {
+            topic,
+            epoch,
+            incarnation,
+            rev,
+            schema,
+            stale,
+            stale_since_ms,
+            body,
+        } => {
+            let mut frame = json!({
+                "topic": topic, "epoch": epoch, "incarnation": incarnation, "rev": rev,
+                "schema": schema, "stale": stale, "body": view_body_json(body),
+            });
+            if let Some(since) = stale_since_ms {
+                frame["stale_since_ms"] = json!(since);
+            }
+            frame
+        }
+        EventFrame::ViewDelta {
+            topic,
+            epoch,
+            incarnation,
+            base_rev,
+            rev,
+            body,
+        } => json!({
+            "topic": topic, "epoch": epoch, "incarnation": incarnation,
+            "base_rev": base_rev, "rev": rev, "body": view_body_json(body),
+        }),
+        EventFrame::ViewGone {
+            topic,
+            epoch,
+            incarnation,
+        } => json!({ "topic": topic, "epoch": epoch, "incarnation": incarnation }),
+        EventFrame::Unknown { tag, len } => json!({ "tag": tag, "len": len }),
     };
     if let Value::Object(fields) = &mut value {
         fields.insert("kind".into(), Value::String(frame.kind().into()));
@@ -752,13 +875,32 @@ pub fn frame_json(frame: &EventFrame) -> Value {
     value
 }
 
-fn parse_session_roster(v: Value) -> Result<Vec<SessionInfo>> {
-    let sessions: Vec<SessionInfo> = serde_json::from_value(
-        v.get("sessions")
-            .context("session roster is missing sessions")?
-            .clone(),
-    )
-    .context("invalid session roster")?;
+/// A view body as embedded JSON (falling back to the raw text if it is not).
+/// A topic's wire form as one URL path segment. The wire form already
+/// percent-encodes an embedded worktree path, so its `%` is encoded again here:
+/// the router decodes the segment once and must recover the wire form.
+fn topic_path_segment(topic: &thegn_core::view::TopicId) -> String {
+    let mut out = String::new();
+    for byte in topic.wire().bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn view_body_json(body: &str) -> Value {
+    serde_json::from_str(body).unwrap_or_else(|_| Value::String(body.to_owned()))
+}
+
+fn parse_session_roster(mut v: Value) -> Result<Vec<SessionInfo>> {
+    let sessions_value = v
+        .get_mut("sessions")
+        .ok_or_else(|| anyhow!("session roster is missing sessions"))?;
+    let sessions: Vec<SessionInfo> =
+        serde_json::from_value(std::mem::take(sessions_value)).context("invalid session roster")?;
     anyhow::ensure!(
         sessions.iter().all(|session| !session.id.is_empty()),
         "session roster contains an empty identifier"
@@ -851,20 +993,7 @@ impl ControlClient {
             Some(total) => bounded(total, ControlBoundError::RequestTimeout, exchange).await?,
             None => exchange.await?,
         };
-        if (200..300).contains(&status) {
-            Ok(value)
-        } else if (300..400).contains(&status) {
-            // Redirects are never part of the control endpoint contract. Keep
-            // the response body and Location header out of the error: both
-            // can be attacker-controlled and state-changing requests must not
-            // be replayed at a new destination.
-            Err(anyhow::Error::new(ControlRequestError::new(
-                status,
-                "control endpoint redirect refused",
-            )))
-        } else {
-            Err(anyhow::Error::new(request_error(status, &value)))
-        }
+        check_status(status, value)
     }
 
     fn body_cap(&self, large: bool) -> usize {
@@ -893,7 +1022,12 @@ impl ControlClient {
                         .with_context(|| format!("connect control endpoint {}", ep.display()))
                 })
                 .await?;
-                send_request(stream, method, path, self.token(), body, connect, max).await
+                // The unix listener has no Host policy; any fixed name will do.
+                let peer = RequestPeer {
+                    host: "thegn-daemon",
+                    token: self.token(),
+                };
+                send_request(stream, method, path, peer, body, connect, max).await
             }
             ControlAddr::Tcp { addr, .. } => {
                 let stream = bounded(connect, ControlBoundError::ConnectTimeout, async {
@@ -902,7 +1036,15 @@ impl ControlClient {
                         .with_context(|| format!("connect control addr {addr}"))
                 })
                 .await?;
-                send_request(stream, method, path, self.token(), body, connect, max).await
+                // Name what was dialled, like any HTTP client: the TCP
+                // listener's Host policy (DNS-rebinding defence) admits an IP
+                // literal, `localhost`, or the host the daemon advertises, and
+                // refuses a Host it does not serve.
+                let peer = RequestPeer {
+                    host: addr,
+                    token: self.token(),
+                };
+                send_request(stream, method, path, peer, body, connect, max).await
             }
             ControlAddr::HttpOrigin { origin, token } => {
                 let client = self
@@ -920,11 +1062,17 @@ impl ControlClient {
             } => {
                 // Bind, QUIC connect and the first bidirectional stream all
                 // sit under the connect bound, even for an unbounded wait.
-                let stream = bounded(connect, ControlBoundError::ConnectTimeout, async {
-                    iroh_control_stream(endpoint, relay).await
-                })
-                .await?;
-                send_request(stream, method, path, self.token(), body, connect, max).await
+                let (stream, snapshot_tx, _path) =
+                    bounded(connect, ControlBoundError::ConnectTimeout, async {
+                        iroh_control_stream(endpoint, relay).await
+                    })
+                    .await?;
+                drop(snapshot_tx);
+                let peer = RequestPeer {
+                    host: "thegn-iroh",
+                    token: self.token(),
+                };
+                send_request(stream, method, path, peer, body, connect, max).await
             }
         }
     }
@@ -949,7 +1097,21 @@ impl ControlClient {
         } else {
             Deadline::Long
         };
-        self.request_with(method, path, body, deadline).await
+        let sent = if is_sessions_open_route(method, path, http_origin) {
+            body.as_ref()
+                .and_then(|body| serde_json::from_value::<OpenSpec>(body.clone()).ok())
+                .map(|spec| super::open_fields::OpenSpecSecurity::security_fields(&spec))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let response = self.request_with(method, path, body, deadline).await?;
+        if sent.is_empty() {
+            return Ok(response);
+        }
+        let info: SessionInfo = serde_json::from_value(response)?;
+        let info = self.refuse_on_skew(&sent, info).await?;
+        Ok(serde_json::to_value(info)?)
     }
 
     /// `GET /health` liveness probe.
@@ -974,6 +1136,73 @@ impl ControlClient {
         self.request("GET", "/v1/me", None).await
     }
 
+    /// `GET /v1/me` over Iroh, including the selected network path.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the client is not using Iroh or when the request fails due to
+    /// transport failure, a connect or request deadline, an over-cap response, or a non-2xx
+    /// status; redirects are refused.
+    #[cfg(feature = "iroh")]
+    pub async fn me_with_path(&self) -> Result<MeWithPath> {
+        let ControlAddr::Iroh {
+            endpoint, relay, ..
+        } = &self.addr
+        else {
+            anyhow::bail!("connection path is only reported for Iroh control addresses");
+        };
+        let connect = self.limits.connect_timeout;
+        let (status, value, path) = bounded(
+            self.limits.request_timeout,
+            ControlBoundError::RequestTimeout,
+            async {
+                let (stream, snapshot_tx, path_rx) = bounded(
+                    connect,
+                    ControlBoundError::ConnectTimeout,
+                    iroh_control_stream(endpoint, relay),
+                )
+                .await?;
+                let peer = RequestPeer {
+                    host: "thegn-iroh",
+                    token: self.token(),
+                };
+                let (status, value) = send_request(
+                    stream,
+                    "GET",
+                    "/v1/me",
+                    peer,
+                    None,
+                    connect,
+                    self.body_cap(false),
+                )
+                .await?;
+                drop(snapshot_tx.send(()));
+                let path = path_rx.await.ok().flatten();
+                Ok((status, value, path))
+            },
+        )
+        .await?;
+        Ok(MeWithPath {
+            me: check_status(status, value)?,
+            path,
+        })
+    }
+
+    /// `GET /v1/hello` — the greeting a stream opens with (protocol version,
+    /// server label, features, the caller's scopes) as one call. A daemon that
+    /// predates the route answers `404`, which callers treat as "ask a stream".
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the request fails: transport failure, a connect or request deadline
+    /// ([`ControlBoundError`]), an over-cap response, or a non-2xx status
+    /// ([`ControlRequestError`]; redirects are refused); or the reply does not decode as a
+    /// greeting.
+    pub async fn hello(&self) -> Result<Hello> {
+        let v = self.request("GET", "/v1/hello", None).await?;
+        serde_json::from_value(v).context("decode the daemon's hello")
+    }
+
     /// `GET /v1/sessions` — the session roster.
     ///
     /// # Errors
@@ -991,7 +1220,12 @@ impl ControlClient {
         let v = self
             .request("GET", &session_path(session, "/model")?, None)
             .await?;
-        Ok(serde_json::from_value(v)?)
+        let model: SessionModel = serde_json::from_value(v)?;
+        anyhow::ensure!(
+            model.session_id == session,
+            "session model identity did not match the request"
+        );
+        Ok(model)
     }
 
     /// Apply an ordered semantic layout operation batch.
@@ -1000,7 +1234,14 @@ impl ControlClient {
         let v = self
             .request("POST", &path, Some(serde_json::to_value(request)?))
             .await?;
-        Ok(serde_json::from_value(v)?)
+        let reply: LayoutApplyReply = serde_json::from_value(v)?;
+        if let LayoutApplyReply::Delta { delta } = &reply {
+            anyhow::ensure!(
+                delta.session_id == request.session_id,
+                "layout delta identity did not match the request"
+            );
+        }
+        Ok(reply)
     }
 
     /// Search daemon-retained terminal history; the daemon returns bounded hits only.
@@ -1038,10 +1279,10 @@ impl ControlClient {
     /// ([`ControlRequestError`]; redirects are refused); or the reply has no `worktrees` array or
     /// it does not decode.
     pub async fn worktrees(&self) -> Result<Vec<super::WorktreeInfo>> {
-        let v = self.request_long("GET", "/v1/worktrees", None).await?;
-        Ok(serde_json::from_value(
-            required_array(&v, "worktrees")?.clone(),
-        )?)
+        let mut v = self.request_long("GET", "/v1/worktrees", None).await?;
+        Ok(serde_json::from_value(take_required_array(
+            &mut v, "worktrees",
+        )?)?)
     }
 
     /// Open a session. Every client path that opens one goes through here, so
@@ -1061,7 +1302,8 @@ impl ControlClient {
             .request_long("POST", "/v1/sessions", Some(serde_json::to_value(spec)?))
             .await?;
         let info: SessionInfo = serde_json::from_value(v)?;
-        self.refuse_on_skew(&spec.security_fields(), info).await
+        let sent = super::open_fields::OpenSpecSecurity::security_fields(spec);
+        self.refuse_on_skew(&sent, info).await
     }
 
     /// Return `info` when the daemon echoed every field in `sent`; otherwise
@@ -1325,8 +1567,8 @@ impl ControlClient {
     /// ([`ControlRequestError`]; redirects are refused); or the reply has no `prs` array or it
     /// does not decode.
     pub async fn pr_status(&self) -> Result<Vec<super::PrStatusRow>> {
-        let v = self.request_long("GET", "/v1/pr/status", None).await?;
-        Ok(serde_json::from_value(required_array(&v, "prs")?.clone())?)
+        let mut v = self.request_long("GET", "/v1/pr/status", None).await?;
+        Ok(serde_json::from_value(take_required_array(&mut v, "prs")?)?)
     }
 
     /// `GET /v1/ci/runs` — cache-first CI run history for a worktree.
@@ -1398,10 +1640,10 @@ impl ControlClient {
     /// ([`ControlRequestError`]; redirects are refused); or the reply has no `rules` array or it
     /// does not decode.
     pub async fn automations_list(&self) -> Result<Vec<super::AutomationRuleInfo>> {
-        let value = self.request("GET", "/v1/automations", None).await?;
-        Ok(serde_json::from_value(
-            required_array(&value, "rules")?.clone(),
-        )?)
+        let mut value = self.request("GET", "/v1/automations", None).await?;
+        Ok(serde_json::from_value(take_required_array(
+            &mut value, "rules",
+        )?)?)
     }
 
     /// `POST /v1/automations/test` — dry-run a rule against a sample event.
@@ -1857,6 +2099,47 @@ impl ControlClient {
         .await
     }
 
+    /// Follow view topics (`GET /v1/views`): the daemon greets with `Hello`,
+    /// then every topic arrives as a `ViewSnapshot` followed by `ViewDelta`s.
+    /// Further topics are chosen with [`Self::view_command`] on the returned
+    /// stream's `control`. Read scope.
+    pub async fn subscribe_views(
+        &self,
+        topics: &[thegn_core::view::TopicId],
+    ) -> Result<AttachStream> {
+        let stream = self
+            .subscribe_path("/v1/views".to_owned(), StreamMode::Views)
+            .await?;
+        if !topics.is_empty() {
+            stream
+                .control
+                .send(AttachControl::Command(Self::view_command(
+                    &thegn_core::view::ViewCommand::Subscribe {
+                        topics: topics.to_vec(),
+                    },
+                )))
+                .await
+                .context("send view subscribe")?;
+        }
+        Ok(stream)
+    }
+
+    /// The control message that carries `command` on a view stream.
+    pub fn view_command(command: &thegn_core::view::ViewCommand) -> String {
+        serde_json::to_string(command).expect("view command serializes")
+    }
+
+    /// `GET /v1/views/{topic}` — one topic's current body.
+    pub async fn view_get(
+        &self,
+        topic: &thegn_core::view::TopicId,
+    ) -> Result<thegn_core::view::ViewReply> {
+        let path = format!("/v1/views/{}", topic_path_segment(topic));
+        Ok(serde_json::from_value(
+            self.request("GET", &path, None).await?,
+        )?)
+    }
+
     async fn subscribe_path(&self, path: String, mode: StreamMode) -> Result<AttachStream> {
         let (host, token, uri) = match &self.addr {
             ControlAddr::Unix(_) => (
@@ -1959,7 +2242,8 @@ impl ControlClient {
                 endpoint, relay, ..
             } => {
                 let ws = bounded(connect, ControlBoundError::ConnectTimeout, async {
-                    let stream = iroh_control_stream(endpoint, relay).await?;
+                    let (stream, snapshot_tx, _path) = iroh_control_stream(endpoint, relay).await?;
+                    drop(snapshot_tx);
                     let (ws, _) = tokio_tungstenite::client_async_with_config(
                         req,
                         stream,
@@ -2030,8 +2314,10 @@ impl ControlClient {
         observer: bool,
         include_history: bool,
     ) -> Result<AttachStream> {
+        // A reconnect (no history) must not resize the shared PTY.
+        let keep = if include_history { "" } else { "&resize=keep" };
         let path = format!(
-            "{}?client_id={}&rows={rows}&cols={cols}&observer={observer}&history={include_history}",
+            "{}?client_id={}&rows={rows}&cols={cols}&observer={observer}&history={include_history}{keep}",
             session_path(session, "/attach")?,
             percent_encode(client_id),
         );
@@ -2140,7 +2426,8 @@ impl ControlClient {
                 endpoint, relay, ..
             } => {
                 let ws = bounded(connect, ControlBoundError::ConnectTimeout, async {
-                    let stream = iroh_control_stream(endpoint, relay).await?;
+                    let (stream, snapshot_tx, _path) = iroh_control_stream(endpoint, relay).await?;
+                    drop(snapshot_tx);
                     let (ws, _) = tokio_tungstenite::client_async_with_config(
                         req,
                         stream,
@@ -2248,6 +2535,23 @@ fn is_session_wait_route(method: &str, path: &str, http_origin: Option<&str>) ->
                 && session != ".."
                 && !session.contains(['/', '?', '#'])
         })
+}
+
+fn is_sessions_open_route(method: &str, path: &str, http_origin: Option<&str>) -> bool {
+    if method != "POST" {
+        return false;
+    }
+    let normalized_path = match http_origin {
+        Some(origin) => match origin_request_url(origin, path) {
+            Ok(url) => url.path().to_owned(),
+            Err(_) => return false,
+        },
+        None => path
+            .split_once('?')
+            .map_or(path, |(path, _)| path)
+            .to_owned(),
+    };
+    normalized_path == "/v1/sessions"
 }
 
 fn issue_list_path(filter: &thegn_core::issue::IssueFilter, repo: Option<&str>) -> String {
@@ -2376,6 +2680,83 @@ impl ByteBudget {
     }
 }
 
+/// The HTTP status a [`ControlErrorCode`] is served with, so an attach refusal
+/// received as a socket text frame (which carries no status) classifies the
+/// same as the same refusal from an HTTP route.
+fn status_for_code(code: ControlErrorCode) -> u16 {
+    match code {
+        ControlErrorCode::NotFound => 404,
+        ControlErrorCode::NoScope => 403,
+        ControlErrorCode::ForbiddenTopic => 403,
+        ControlErrorCode::Conflict => 409,
+        ControlErrorCode::InProgress | ControlErrorCode::AlreadyApplied => 409,
+        ControlErrorCode::Gone => 410,
+        ControlErrorCode::RateLimited => 429,
+        ControlErrorCode::Unimplemented
+        | ControlErrorCode::ActionLocal
+        | ControlErrorCode::ActionHostOnly
+        | ControlErrorCode::ActionCatalogMissing => 501,
+        ControlErrorCode::Internal => 500,
+        ControlErrorCode::Unknown => 500,
+        ControlErrorCode::Unauthorized | ControlErrorCode::PendingApproval => 401,
+        ControlErrorCode::BadRequest => 400,
+        ControlErrorCode::FailedPrecondition => 412,
+        ControlErrorCode::ResourceExhausted => 413,
+        ControlErrorCode::Unavailable => 503,
+        ControlErrorCode::OutcomeUnknown => 503,
+    }
+}
+
+/// Bound and sanitize peer-controlled refusal text before it reaches an error
+/// line or UI: control characters could inject terminal escapes and an
+/// unbounded reason could flood the caller.
+fn sanitize_peer_error(text: &str) -> String {
+    const MAX_CHARS: usize = 512;
+    let mut out = String::new();
+    let mut kept = 0usize;
+    let mut truncated = false;
+    for ch in text.chars().filter(|ch| !ch.is_control()) {
+        if kept == MAX_CHARS {
+            truncated = true;
+            break;
+        }
+        out.push(ch);
+        kept += 1;
+    }
+    if truncated {
+        out.push_str("...");
+    }
+    out
+}
+
+/// The error for the server's attach-failure envelope (a JSON text frame sent
+/// instead of the greeting). A current server sends `{"error","code"}` and the
+/// result is a typed [`ControlRequestError`] — the same type an HTTP refusal
+/// produces, so the in-process and socket transports agree. An older server
+/// sends `{"error"}` alone; that stays an untyped error.
+fn attach_refusal(text: &str) -> anyhow::Error {
+    // best-effort: malformed refusal envelopes stay readable as raw text.
+    let body = serde_json::from_str::<Value>(text).ok();
+    let message = sanitize_peer_error(
+        &body
+            .as_ref()
+            .and_then(|v| v.get("error").and_then(Value::as_str))
+            .map_or_else(|| text.to_string(), str::to_string),
+    );
+    let code = body
+        .as_ref()
+        .and_then(|v| v.get("code"))
+        .and_then(|c| serde_json::from_value::<ControlErrorCode>(c.clone()).ok());
+    match code {
+        Some(code) => anyhow::Error::new(ControlRequestError::with_code(
+            status_for_code(code),
+            message,
+            Some(code),
+        )),
+        None => anyhow!("attach refused: {message}"),
+    }
+}
+
 /// Read the daemon's greeting, enforce protocol compatibility, forward the
 /// initial frame(s), then hand the socket to the long-lived pump.
 ///
@@ -2411,27 +2792,25 @@ where
                          quit stale daemons"
                     )))
                 })?;
-                let EventFrame::Hello(hello) = frame else {
-                    return Err(anyhow::Error::new(BootstrapError::Protocol(
-                        "expected Hello as the first control frame from the pane daemon".into(),
-                    )));
-                };
-                break hello;
+                match frame {
+                    EventFrame::Unknown { .. } => continue,
+                    EventFrame::Hello(hello) => break hello,
+                    _ => {
+                        return Err(anyhow::Error::new(BootstrapError::Protocol(
+                            "expected Hello as the first control frame from the pane daemon".into(),
+                        )));
+                    }
+                }
             }
             // The server's attach-failure envelope (a JSON text frame).
-            Some(Ok(Message::Text(text))) => {
-                let msg = serde_json::from_str::<Value>(&text)
-                    .ok()
-                    .and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_string))
-                    .unwrap_or_else(|| text.to_string());
-                return Err(anyhow!("attach refused: {msg}"));
-            }
+            Some(Ok(Message::Text(text))) => return Err(attach_refusal(&text)),
             Some(Ok(_)) => continue, // ping/pong
             Some(Err(e)) => return Err(anyhow!("attach websocket error: {e}")),
             None => return Err(anyhow!("attach stream closed before the daemon's greeting")),
         }
     };
-    if hello.proto != PROTO_VERSION {
+    let (proto_min, proto_max) = hello.version_range();
+    if !(proto_min..=proto_max).contains(&PROTO_VERSION) {
         return Err(anyhow::Error::new(BootstrapError::VersionSkew {
             server: hello.server,
             daemon_proto: hello.proto,
@@ -2491,6 +2870,7 @@ where
                     let charge = bytes.len();
                     match EventDecoder::decode_message(&bytes) {
                         Ok(frame) => {
+                            if matches!(&frame, EventFrame::Unknown { .. }) { continue; }
                             if let Err(end) = guard.admit(&frame) { return end; }
                             match send_frame_while_servicing_control(
                                 frames,
@@ -2614,6 +2994,7 @@ where
                 .await
                 .is_ok()
         }
+        Some(AttachControl::Command(text)) => ws.send(Message::Text(text.into())).await.is_ok(),
         Some(AttachControl::Close) | None => {
             let _ = ws.send(Message::Close(None)).await; // best-effort: peer may be gone
             false
@@ -2771,13 +3152,23 @@ async fn send_origin_request(
     Ok((status, value))
 }
 
+/// Who one raw request is addressed to: the `Host` it names and the bearer
+/// token it carries.
+struct RequestPeer<'a> {
+    host: &'a str,
+    token: Option<&'a str>,
+}
+
 /// Send one HTTP/1.1 request over `stream` and collect the JSON body.
 #[cfg(feature = "iroh")]
 async fn iroh_control_stream(
     addr: &iroh::EndpointAddr,
     policy: &RelayPolicy,
-) -> Result<tokio::io::DuplexStream> {
-    use iroh::TransportAddr;
+) -> Result<(
+    tokio::io::DuplexStream,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<Option<ControlPath>>,
+)> {
     use iroh::endpoint::presets::Minimal;
 
     let mut dialable = 0usize;
@@ -2859,16 +3250,39 @@ async fn iroh_control_stream(
         .await
         .context("open Iroh control stream")?;
     let (client_io, bridge_io) = tokio::io::duplex(64 * 1024);
+    let (snapshot_tx, snapshot_rx) = tokio::sync::oneshot::channel();
+    let (path_tx, path_rx) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
         let (mut client_read, mut client_write) = tokio::io::split(bridge_io);
         tokio::select! {
             _ = tokio::io::copy(&mut client_read, &mut send) => {}
             _ = tokio::io::copy(&mut recv, &mut client_write) => {}
         }
+        if snapshot_rx.await.is_ok() {
+            let paths = connection.paths();
+            let path = selected_control_path(
+                paths
+                    .iter()
+                    .map(|path| (path.is_selected(), path.remote_addr())),
+            );
+            let _ = path_tx.send(path);
+        }
         connection.close(0u32.into(), b"request complete");
         endpoint.close().await;
     });
-    Ok(client_io)
+    Ok((client_io, snapshot_tx, path_rx))
+}
+
+#[cfg(feature = "iroh")]
+fn selected_control_path<'a>(
+    paths: impl Iterator<Item = (bool, &'a iroh::TransportAddr)>,
+) -> Option<ControlPath> {
+    let (_, address) = paths.find(|(selected, _)| *selected)?;
+    match address {
+        iroh::TransportAddr::Ip(addr) => Some(ControlPath::Direct(*addr)),
+        iroh::TransportAddr::Relay(url) => Some(ControlPath::Relay(url.to_string())),
+        _ => None,
+    }
 }
 
 #[cfg(feature = "iroh")]
@@ -2899,7 +3313,7 @@ pub(super) async fn send_request<S>(
     stream: S,
     method: &str,
     path: &str,
-    token: Option<&str>,
+    peer: RequestPeer<'_>,
     body: Option<Value>,
     handshake_timeout: Duration,
     max_body: usize,
@@ -2927,8 +3341,8 @@ where
     let mut req = hyper::Request::builder()
         .method(method)
         .uri(path)
-        .header(hyper::header::HOST, "thegn-daemon");
-    if let Some(t) = token {
+        .header(hyper::header::HOST, peer.host);
+    if let Some(t) = peer.token {
         req = req.header(hyper::header::AUTHORIZATION, format!("Bearer {t}"));
     }
     let req = match body {
@@ -2964,6 +3378,29 @@ mod tests {
     use thegn_core::db::Db;
     use thegn_core::store::DaemonRow;
 
+    #[cfg(feature = "iroh")]
+    #[test]
+    fn selected_control_path_ignores_open_unselected_paths() {
+        let paths = [
+            (
+                false,
+                iroh::TransportAddr::Ip("192.0.2.10:4000".parse().unwrap()),
+            ),
+            (
+                true,
+                iroh::TransportAddr::Ip("192.0.2.20:5000".parse().unwrap()),
+            ),
+        ];
+        assert_eq!(
+            selected_control_path(paths.iter().map(|(selected, addr)| (*selected, addr))),
+            Some(ControlPath::Direct("192.0.2.20:5000".parse().unwrap()))
+        );
+        assert_eq!(
+            selected_control_path(paths.iter().map(|(_, addr)| (false, addr))),
+            None
+        );
+    }
+
     #[test]
     fn issue_list_path_preserves_linear_team_and_label_filters() {
         let path = issue_list_path(
@@ -2979,6 +3416,52 @@ mod tests {
         assert!(path.contains("label=Dogfood%2Cneeds%20review"), "{path}");
     }
 
+    /// The attach-failure envelope keeps its stable code across the socket, and
+    /// an older server's code-less envelope stays untyped.
+    #[test]
+    fn attach_refusal_envelope_is_typed_when_it_carries_a_code() {
+        let typed = attach_refusal(r#"{"error":"not found: session nope","code":"not_found"}"#);
+        let refusal = typed
+            .downcast_ref::<ControlRequestError>()
+            .expect("a coded envelope is a typed refusal");
+        assert_eq!(refusal.code(), Some(ControlErrorCode::NotFound));
+        assert_eq!(refusal.status(), 404);
+        assert_eq!(
+            refusal.to_string(),
+            "not found: session nope (http 404)",
+            "the message is the server's, unprefixed"
+        );
+        for code in ControlErrorCode::ALL {
+            let body = serde_json::json!({ "error": "x", "code": code }).to_string();
+            let err = attach_refusal(&body);
+            assert_eq!(
+                err.downcast_ref::<ControlRequestError>().unwrap().code(),
+                Some(*code)
+            );
+        }
+        let future = attach_refusal(r#"{"error":"future refusal","code":"future_code"}"#);
+        let future = future.downcast_ref::<ControlRequestError>().unwrap();
+        assert_eq!(future.code(), Some(ControlErrorCode::Unknown));
+        assert_eq!(future.status(), 500);
+        let old = attach_refusal(r#"{"error":"no such session"}"#);
+        assert!(old.downcast_ref::<ControlRequestError>().is_none());
+        assert_eq!(old.to_string(), "attach refused: no such session");
+        assert_eq!(attach_refusal("plain").to_string(), "attach refused: plain");
+    }
+
+    #[test]
+    fn attach_refusal_strips_control_characters_and_bounds_peer_text() {
+        let typed = attach_refusal("{\"error\":\"bad\\u001b[31mred\",\"code\":\"bad_request\"}");
+        let message = typed.to_string();
+        assert!(!message.chars().any(char::is_control), "{message:?}");
+        assert!(message.contains("bad[31mred"), "{message:?}");
+
+        let plain = attach_refusal(&format!("\u{1b}[2J{}", "x".repeat(2048)));
+        let message = plain.to_string();
+        assert!(!message.chars().any(char::is_control), "{message:?}");
+        assert!(message.chars().count() < 600, "{message}");
+    }
+
     #[tokio::test]
     async fn start_attach_publishes_hello_before_buffered_snapshot() {
         use tokio_tungstenite::tungstenite::Message;
@@ -2990,7 +3473,10 @@ mod tests {
             let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
             let hello = EventFrame::Hello(Hello {
                 proto: PROTO_VERSION,
+                proto_min: PROTO_VERSION,
+                proto_max: PROTO_VERSION,
                 server: "test daemon".into(),
+                features: Vec::new(),
                 scopes: vec![],
             });
             let snapshot = EventFrame::PaneSnapshot {
@@ -3044,7 +3530,10 @@ mod tests {
         let (frames, mut receiver) = tokio_mpsc::channel(1);
         let hello = Hello {
             proto: PROTO_VERSION,
+            proto_min: PROTO_VERSION,
+            proto_max: PROTO_VERSION,
             server: "test daemon".into(),
+            features: Vec::new(),
             scopes: vec![],
         };
         let publisher_tx = frames.clone();
@@ -3280,7 +3769,10 @@ mod tests {
         assert!(matches!(
             attach.admit(&EventFrame::Hello(Hello {
                 proto: PROTO_VERSION,
+                proto_min: PROTO_VERSION,
+                proto_max: PROTO_VERSION,
                 server: "d".into(),
+                features: Vec::new(),
                 scopes: vec![]
             })),
             Err(StreamEnd::Protocol(_))
@@ -3421,7 +3913,10 @@ mod tests {
         let end = events
             .admit(&EventFrame::Hello(Hello {
                 proto: PROTO_VERSION,
+                proto_min: PROTO_VERSION,
+                proto_max: PROTO_VERSION,
                 server: "test daemon".into(),
+                features: Vec::new(),
                 scopes: vec![],
             }))
             .unwrap_err();
@@ -3486,7 +3981,10 @@ mod tests {
             for frame in [
                 EventFrame::Hello(Hello {
                     proto: PROTO_VERSION,
+                    proto_min: PROTO_VERSION,
+                    proto_max: PROTO_VERSION,
                     server: "daemon".into(),
+                    features: Vec::new(),
                     scopes: vec![],
                 }),
                 EventFrame::Lease {
@@ -3575,7 +4073,10 @@ mod tests {
             for frame in [
                 EventFrame::Hello(Hello {
                     proto: PROTO_VERSION,
+                    proto_min: PROTO_VERSION,
+                    proto_max: PROTO_VERSION,
                     server: "daemon".into(),
+                    features: Vec::new(),
                     scopes: vec![],
                 }),
                 largest,
@@ -3631,7 +4132,10 @@ mod tests {
             ws.send(Message::Binary(
                 EventFrame::Hello(Hello {
                     proto: PROTO_VERSION,
+                    proto_min: PROTO_VERSION,
+                    proto_max: PROTO_VERSION,
                     server: "daemon".into(),
+                    features: Vec::new(),
                     scopes: vec![],
                 })
                 .encode()
@@ -3709,7 +4213,10 @@ mod tests {
             let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
             let hello = EventFrame::Hello(Hello {
                 proto: PROTO_VERSION,
+                proto_min: PROTO_VERSION,
+                proto_max: PROTO_VERSION,
                 server: "daemon".into(),
+                features: Vec::new(),
                 scopes: vec![],
             });
             ws.send(Message::Binary(hello.encode().into()))
@@ -3761,7 +4268,10 @@ mod tests {
             let frames = [
                 EventFrame::Hello(Hello {
                     proto: PROTO_VERSION,
+                    proto_min: PROTO_VERSION,
+                    proto_max: PROTO_VERSION,
                     server: "daemon".into(),
+                    features: Vec::new(),
                     scopes: vec![],
                 }),
                 EventFrame::PaneSnapshot {
@@ -3945,6 +4455,20 @@ mod tests {
             path if path.ends_with("/snapshot") => {
                 client.snapshot("s1").await.map(|_| Value::Bool(true))
             }
+            "/v1/sessions/s1/model" => client
+                .session_model("s1")
+                .await
+                .map(|_| Value::Bool(true)),
+            "/v1/sessions/s1/layout/apply" => client
+                .apply_layout(&ApplyLayoutRequest {
+                    session_id: "s1".into(),
+                    expected_epoch: "epoch".into(),
+                    base_revision: 1,
+                    operation_id: "op".into(),
+                    operations: Vec::new(),
+                })
+                .await
+                .map(|_| Value::Bool(true)),
             _ => client.call_raw("GET", path, None).await,
         };
         server.await.unwrap();
@@ -4172,6 +4696,104 @@ mod tests {
         assert!(
             request_line.starts_with("DELETE /v1/sessions/s-skew "),
             "the refused session must be killed: {request_line}"
+        );
+    }
+
+    /// A security-relevant `OpenSpec` field sent the generic way
+    /// (`thegn api call sessions.open`, MCP, plugin `host.call`) must still
+    /// require the daemon's `honoured` echo: an older daemon ignores the field,
+    /// so `call_raw` kills the fresh session and refuses with `daemon-skew`.
+    #[tokio::test]
+    async fn call_raw_sessions_open_refuses_unhonoured_security_field() {
+        use super::super::open_fields::{DaemonSkew, OpenField};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let reply = serde_json::to_string(&SessionInfo {
+            id: "s-skew".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let server = tokio::spawn(async move {
+            let mut lines = Vec::new();
+            for index in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let header_end = loop {
+                    let mut chunk = [0; 1024];
+                    let n = stream.read(&mut chunk).await.unwrap();
+                    assert!(n > 0, "client closed before sending request");
+                    request.extend_from_slice(&chunk[..n]);
+                    assert!(request.len() <= 64 * 1024, "request headers exceeded bound");
+                    if let Some(end) = request.windows(4).position(|window| window == b"\r\n\r\n") {
+                        break end + 4;
+                    }
+                };
+                let content_length = String::from_utf8_lossy(&request[..header_end])
+                    .lines()
+                    .find_map(|line| {
+                        line.strip_prefix("Content-Length:")
+                            .or_else(|| line.strip_prefix("content-length:"))
+                    })
+                    .and_then(|value| value.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                let needed = header_end.saturating_add(content_length);
+                assert!(needed <= 64 * 1024, "request body exceeded bound");
+                while request.len() < needed {
+                    let mut chunk = [0; 1024];
+                    let n = stream.read(&mut chunk).await.unwrap();
+                    assert!(n > 0, "client closed before sending request body");
+                    request.extend_from_slice(&chunk[..n]);
+                    assert!(request.len() <= 64 * 1024, "request body exceeded bound");
+                }
+                let body = if index == 0 { reply.as_str() } else { "{}" };
+                let header = format!(
+                    concat!(
+                        "HTTP/1.1 200 OK\r\n",
+                        "Content-Type: application/json\r\n",
+                        "Content-Length: {}\r\n",
+                        "Connection: close\r\n\r\n"
+                    ),
+                    body.len()
+                );
+                stream.write_all(header.as_bytes()).await.unwrap();
+                stream.write_all(body.as_bytes()).await.unwrap();
+                lines.push(
+                    String::from_utf8_lossy(&request)
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .to_string(),
+                );
+            }
+            lines
+        });
+        let client = ControlClient::new(ControlAddr::HttpOrigin {
+            origin: format!("http://{addr}"),
+            token: "skew-token".into(),
+        });
+        let body = serde_json::to_value(&OpenSpec {
+            rows: 24,
+            cols: 80,
+            secret_env_file_path: Some("/state/thegn/sandbox-env/pane.env".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let error = client
+            .call_raw("POST", "/v1/sessions", Some(body))
+            .await
+            .expect_err("an unhonoured security field must refuse through call_raw");
+        let skew = error
+            .downcast_ref::<DaemonSkew>()
+            .expect("the refusal stays typed");
+        assert_eq!(skew.missing, vec![OpenField::SecretEnvFile]);
+        let lines = server.await.unwrap();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].starts_with("POST /v1/sessions "), "{lines:?}");
+        assert!(
+            lines[1].starts_with("DELETE /v1/sessions/s-skew "),
+            "the refused session must be killed: {lines:?}"
         );
     }
 
@@ -4469,6 +5091,46 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn session_model_and_layout_delta_require_matching_session_identity() {
+        let model_match = br#"{"session_id":"s1","revision":1,"model":{}}"#;
+        let model_other = br#"{"session_id":"s2","revision":1,"model":{}}"#;
+        let delta_match = br#"{
+            "outcome":"delta",
+            "delta":{
+                "session_id":"s1",
+                "base_revision":1,
+                "revision":2,
+                "operations":[]
+            }
+        }"#;
+        let delta_other = br#"{
+            "outcome":"delta",
+            "delta":{
+                "session_id":"s2",
+                "base_revision":1,
+                "revision":2,
+                "operations":[]
+            }
+        }"#;
+        for origin in [false, true] {
+            for (path, body, expected) in [
+                ("/v1/sessions/s1/model", model_match.as_slice(), true),
+                ("/v1/sessions/s1/model", model_other.as_slice(), false),
+                ("/v1/sessions/s1/layout/apply", delta_match.as_slice(), true),
+                ("/v1/sessions/s1/layout/apply", delta_other.as_slice(), false),
+            ] {
+                let result = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    one_response_client(origin, Some("application/json"), body, path),
+                )
+                .await
+                .expect("identity probe exceeded timeout");
+                assert_eq!(result.is_ok(), expected, "origin={origin}, path={path}");
+            }
+        }
+    }
+
     #[test]
     fn authoritative_roster_rejects_missing_malformed_or_empty_identities() {
         assert!(
@@ -4494,6 +5156,44 @@ mod tests {
         ] {
             assert!(parse_session_roster(invalid).is_err());
         }
+    }
+
+    #[test]
+    fn session_roster_moves_owned_sessions_without_copying_ids() {
+        let session = SessionInfo {
+            id: "roster-session-id-retained".into(),
+            ..Default::default()
+        };
+        let response = serde_json::json!({"sessions": [session]});
+        let source_ptr = response["sessions"][0]["id"]
+            .as_str()
+            .expect("fixture id is a string")
+            .as_ptr();
+        let parsed = parse_session_roster(response).unwrap();
+        assert_eq!(parsed[0].id.as_ptr(), source_ptr);
+    }
+
+    #[test]
+    fn take_required_array_moves_the_field_and_preserves_shape_errors() {
+        let mut response = serde_json::json!({"items": [{"name": "retained-name"}]});
+        let source_ptr = response["items"][0]["name"]
+            .as_str()
+            .expect("fixture name is a string")
+            .as_ptr();
+        let moved = take_required_array(&mut response, "items").unwrap();
+        assert_eq!(moved[0]["name"].as_str().unwrap().as_ptr(), source_ptr);
+        assert!(response["items"].is_null());
+
+        let mut missing = serde_json::json!({});
+        assert!(take_required_array(&mut missing, "items")
+            .unwrap_err()
+            .to_string()
+            .contains("missing required `items` field"));
+        let mut wrong_shape = serde_json::json!({"items": {}});
+        assert!(take_required_array(&mut wrong_shape, "items")
+            .unwrap_err()
+            .to_string()
+            .contains("was not an array"));
     }
 
     #[test]
@@ -4830,7 +5530,9 @@ mod tests {
             500,
             &serde_json::json!({ "error": "failure", "code": "future_code" }),
         );
-        assert_eq!(future.code(), None);
+        // A code a newer server added is "supplied but not understood", which
+        // is different from no code at all.
+        assert_eq!(future.code(), Some(ControlErrorCode::Unknown));
     }
 
     #[test]
@@ -5256,7 +5958,10 @@ mod tests {
             let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
             let hello = EventFrame::Hello(thegn_core::control_wire::Hello {
                 proto: PROTO_VERSION + 1,
+                proto_min: PROTO_VERSION + 1,
+                proto_max: PROTO_VERSION + 1,
                 server: "oldhost thegn 0.0".into(),
+                features: Vec::new(),
                 scopes: vec![],
             });
             let _ = ws.send(Message::Binary(hello.encode().into())).await; // best-effort: test fixture; client may be gone
@@ -5426,7 +6131,7 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(
             task.await.unwrap(),
-            "GET /v1/sessions/session%2Fname%3Fx/attach?client_id=client%2B%26observer%3Dtrue&rows=31&cols=97&observer=true&history=false HTTP/1.1"
+            "GET /v1/sessions/session%2Fname%3Fx/attach?client_id=client%2B%26observer%3Dtrue&rows=31&cols=97&observer=true&history=false&resize=keep HTTP/1.1"
         );
     }
 

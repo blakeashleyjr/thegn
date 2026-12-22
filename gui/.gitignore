@@ -1,0 +1,5 @@
+/target
+/web/dist/
+# Failed golden comparisons leave these beside the golden; never commit them.
+*.actual.png
+*.diff.png

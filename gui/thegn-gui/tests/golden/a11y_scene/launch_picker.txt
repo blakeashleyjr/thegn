@@ -1,0 +1,15 @@
+window "thegn"
+  dialog "Launch menu" [modal]
+    button "Close" (actionable)
+    textfield "Filter launch catalog" (actionable) = ""
+    button "All" [selected] (actionable)
+    button "Presets" (actionable)
+    button "Agents" (actionable)
+    button "Tools" (actionable)
+    button "Shell" (actionable)
+    listbox "Launch catalog"
+      listboxoption "Claude · agent · Interactive coding agent" [focused, selected] (actionable)
+      listboxoption "Code review · preset · Two panes for review and tests" (actionable)
+      listboxoption "Lazygit · tool · Git terminal interface" (actionable)
+      listboxoption "Shell · shell · Interactive shell" (actionable)
+      listboxoption "Unavailable tool · tool · Not configured on this daemon · disabled: Not configured on this daemon" [disabled] -- "disabled: Not configured on this daemon"
