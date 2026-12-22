@@ -52,6 +52,12 @@ other actions.
 - **THEN** the hint strip, cheatsheet, `thegn keys list` and `thegn keys validate` show that chord and report the conflicts it creates, applying the layers in the same order as the host keymap
 - **AND** `leader` and `space` are one key in both, so `Ctrl leader` collides with `Ctrl Space`
 
+#### Scenario: Legacy and canonical project action spellings fold into one global row
+
+- **WHEN** `new-workspace` or `switch-workspace` is rebound or inspected through either its legacy id or its canonical host id (`new-project`, `switch-project`)
+- **THEN** `thegn keys list` and the generated keybindings help page show one global builtin row under the canonical id with the effective chord
+- **AND** a configured `[[actions]]` entry sharing that canonical name stays a separate row with a distinct displayed id while its configured name still drives dispatch
+
 #### Scenario: Host-only actions show every default chord
 
 - **WHEN** a host-only action declares multiple default chords and has no configured override
