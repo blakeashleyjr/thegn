@@ -321,14 +321,7 @@ impl SidebarState {
             return NewWorktreeTarget::ActiveFallback;
         }
         match self.cursor_repo_root(model) {
-            Some(root)
-                if model
-                    .sidebar_workspaces
-                    .iter()
-                    .any(|(_, _, kind, workspace_path)| {
-                        workspace_path == &root && kind == "dir"
-                    }) =>
-            {
+            Some(root) if is_plain_dir_root(model, &root) => {
                 NewWorktreeTarget::Refuse(NEW_WORKTREE_REFUSAL)
             }
             Some(root) => NewWorktreeTarget::Root(std::path::PathBuf::from(root)),
@@ -342,7 +335,14 @@ impl SidebarState {
         if self.cursor_in_terminals(model) {
             return SidebarOutcome::Synthetic(crate::keymap::Action::NewTerminal);
         }
-        match self.cursor_repo_root(model) {
+        // A plain-directory project has no repo of its own: rooting the
+        // wizard there would let its speculative `git worktree add` discover
+        // an ENCLOSING repository and build a branch + worktree in it.
+        // Refuse exactly like `new_worktree_target` (the `Alt-w` path).
+        match self
+            .cursor_repo_root(model)
+            .filter(|root| !is_plain_dir_root(model, root))
+        {
             Some(repo_root) => SidebarOutcome::NewWorktreeIn {
                 repo_root,
                 folder: self.cursor_folder_intent(model),
@@ -602,10 +602,17 @@ impl SidebarState {
                     entries.push(e("open-merge-queue", "Open merge queue", None));
                 }
                 // Workspace-wide merge-queue controls (panel `A` / clear / `D`).
-                entries.push(sep());
-                entries.push(e("mq-add-all", "Queue all worktrees", None));
-                entries.push(e("mq-clear", "Clear merge queue", None));
-                entries.push(e("mq-drain", "Drain merge queue", None));
+                // A plain-directory project has no queue of its own.
+                if !row
+                    .worktree_path
+                    .as_deref()
+                    .is_some_and(|path| is_plain_dir_root(model, path))
+                {
+                    entries.push(sep());
+                    entries.push(e("mq-add-all", "Queue all worktrees", None));
+                    entries.push(e("mq-clear", "Clear merge queue", None));
+                    entries.push(e("mq-drain", "Drain merge queue", None));
+                }
                 if row.worktree_path.is_some() {
                     entries.push(sep());
                     entries.push(
@@ -1801,7 +1808,15 @@ impl SidebarState {
             }
             "mq-add-all" | "mq-clear" | "mq-drain" => {
                 use crate::handlers::merge_queue::SidebarMq;
+                // The off-loop resolution shells out to git from `path`; for a
+                // plain-directory project that discovers an ENCLOSING repo
+                // and would queue, clear or land its branches instead.
                 if let Some(path) = self.cursor_repo_root(model) {
+                    if is_plain_dir_root(model, &path) {
+                        model.status = "Merge queue needs a git project".into();
+                        self.sync(model);
+                        return SidebarOutcome::Redraw;
+                    }
                     let action = match id {
                         "mq-add-all" => SidebarMq::AddAll,
                         "mq-clear" => SidebarMq::Clear,
@@ -1814,6 +1829,17 @@ impl SidebarState {
         }
         SidebarOutcome::Redraw
     }
+}
+
+/// Whether `root` is a plain-directory (non-git) workspace in the hydrated
+/// workspace list. Git run from such a directory discovers whatever repo
+/// encloses it, so repo-scoped actions must refuse it rather than act there.
+fn is_plain_dir_root(model: &FrameModel, root: &str) -> bool {
+    !root.is_empty()
+        && model
+            .sidebar_workspaces
+            .iter()
+            .any(|(_, _, kind, workspace_path)| workspace_path == root && kind == "dir")
 }
 
 /// The hydrated model's knowledge of the git repo owning a path.
@@ -2737,6 +2763,104 @@ mod tests {
             out,
             SidebarOutcome::OpenMergeQueue { ref repo_path }
                 if repo_path == "/repos/app"
+        ));
+    }
+
+    /// A plain-directory (`⌂`) project with a folder, cursor on `row`.
+    fn plain_dir_project_model() -> FrameModel {
+        use crate::sidebar::{RowKind, SidebarRow};
+        FrameModel {
+            sidebar_workspaces: vec![(
+                "notes".into(),
+                "notes".into(),
+                "dir".into(),
+                "/src/monorepo/notes".into(),
+            )],
+            sidebar_rows: vec![
+                SidebarRow {
+                    worktree_path: Some("/src/monorepo/notes".into()),
+                    pin_key: "notes".into(),
+                    ..SidebarRow::base(RowKind::Workspace, 0, "notes", "notes")
+                },
+                SidebarRow {
+                    folder_id: Some(1),
+                    pin_key: "notes/folder:1".into(),
+                    ..SidebarRow::base(RowKind::Folder, 1, "drafts", "notes")
+                },
+            ],
+            ..Default::default()
+        }
+    }
+
+    /// Regression: sidebar `n` / the menu's "New worktree" on a plain-directory
+    /// project opened the wizard rooted there, whose speculative create runs
+    /// git from that directory and so builds a branch + worktree in whatever
+    /// repo ENCLOSES it. It must refuse like `Alt-w` (`new_worktree_target`).
+    #[test]
+    fn new_worktree_outcome_refuses_plain_directory_project() {
+        for cursor in [0, 1] {
+            let mut model = plain_dir_project_model();
+            let mut sb = SidebarState {
+                cursor,
+                ..Default::default()
+            };
+            assert_eq!(
+                sb.new_worktree_target(&model, true),
+                NewWorktreeTarget::Refuse(NEW_WORKTREE_REFUSAL),
+                "row {cursor}"
+            );
+            assert!(
+                matches!(sb.new_worktree_outcome(&mut model), SidebarOutcome::Redraw),
+                "row {cursor}: plain directory must not open the wizard"
+            );
+            assert_eq!(model.status, NEW_WORKTREE_REFUSAL, "row {cursor}");
+            assert!(
+                matches!(
+                    sb.run_menu_action(
+                        "new-worktree",
+                        &mut model,
+                        &crate::session::Session::default()
+                    ),
+                    SidebarOutcome::Redraw
+                ),
+                "row {cursor}: menu entry must refuse too"
+            );
+        }
+    }
+
+    /// Regression: the workspace-wide merge-queue entries on a plain-directory
+    /// project resolved their repo by running git from that directory, so
+    /// "Queue all" / "Drain" acted on the ENCLOSING repo's branches. The
+    /// entries are not offered there, and the action refuses if reached.
+    #[test]
+    fn workspace_merge_queue_actions_refuse_plain_directory_project() {
+        let mut model = plain_dir_project_model();
+        let mut sb = SidebarState::default();
+        let menu = sb
+            .menu_for_cursor(&model, &crate::session::Session::default())
+            .expect("workspace menu");
+        for id in ["mq-add-all", "mq-clear", "mq-drain"] {
+            assert!(
+                !menu.entries.iter().any(|entry| entry.id == id),
+                "{id} offered on a plain directory"
+            );
+            assert!(
+                matches!(
+                    sb.run_menu_action(id, &mut model, &crate::session::Session::default()),
+                    SidebarOutcome::Redraw
+                ),
+                "{id} must not reach the merge queue"
+            );
+        }
+        // A git project still gets them.
+        model.sidebar_workspaces[0].2 = "git".into();
+        let menu = sb
+            .menu_for_cursor(&model, &crate::session::Session::default())
+            .expect("workspace menu");
+        assert!(menu.entries.iter().any(|entry| entry.id == "mq-drain"));
+        assert!(matches!(
+            sb.run_menu_action("mq-drain", &mut model, &crate::session::Session::default()),
+            SidebarOutcome::Mq { ref path, .. } if path == "/src/monorepo/notes"
         ));
     }
 
