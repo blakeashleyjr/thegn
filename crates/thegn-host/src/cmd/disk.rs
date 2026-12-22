@@ -1192,8 +1192,9 @@ pub fn clean(cfg: &Config, worktree_arg: Option<String>, all: bool, force: bool)
         if !target.is_dir() {
             continue;
         }
-        let size = disk::measure_worktree(&path).target_bytes;
-        if !force
+        // The size only feeds the prompt; `--force` shows none, and
+        // `clean_target` measures what it reclaims itself.
+        if let Some(size) = prompt_size(force, || disk::measure_worktree(&path).target_bytes)
             && !confirm(&format!(
                 "Remove {} of build artifacts in {}?",
                 disk::human(size),
@@ -1232,6 +1233,13 @@ pub fn clean(cfg: &Config, worktree_arg: Option<String>, all: bool, force: bool)
         anyhow::bail!("{failed} worktree(s) failed to clean");
     }
     Ok(())
+}
+
+/// The size shown in `clean`'s confirmation prompt, or `None` under `--force`,
+/// where no prompt is shown. `measure` walks the whole worktree, so it must not
+/// run for a number nobody reads.
+fn prompt_size(force: bool, measure: impl FnOnce() -> u64) -> Option<u64> {
+    (!force).then(measure)
 }
 
 /// Whether `[disk].warn_threshold_gb` (`0` = off) is exceeded by `total` bytes.
@@ -1288,6 +1296,27 @@ mod path_tests {
             !exceeds_warn_threshold(u64::MAX, 0),
             "0 disables the warning"
         );
+    }
+
+    #[test]
+    fn forced_clean_does_not_measure_for_a_prompt_it_never_shows() {
+        let mut walks = 0;
+        assert_eq!(
+            prompt_size(true, || {
+                walks += 1;
+                7
+            }),
+            None
+        );
+        assert_eq!(walks, 0, "--force must not walk the worktree for a size");
+        assert_eq!(
+            prompt_size(false, || {
+                walks += 1;
+                7
+            }),
+            Some(7)
+        );
+        assert_eq!(walks, 1, "the prompt still shows a measured size");
     }
 
     #[test]
