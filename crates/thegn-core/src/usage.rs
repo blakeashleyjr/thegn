@@ -162,20 +162,42 @@ pub struct AccountUsage {
 /// and lexical normalization as a fallback. Existing symlinked parents resolve
 /// to their target; unresolved paths still get stable lexical matching.
 pub fn account_hidden(hidden: &[String], account: &AccountUsage) -> bool {
+    // The statusbar calls this per account on every frame; with nothing hidden
+    // (the default) skip the `$HOME` lookup and every filesystem call.
+    if hidden.is_empty() {
+        return false;
+    }
     account_hidden_in(hidden, account, &crate::util::home())
 }
 
 /// Pure form of [`account_hidden`] with `~` expanded against `home`.
 pub fn account_hidden_in(hidden: &[String], account: &AccountUsage, home: &Path) -> bool {
-    let account_home = account.home.as_deref().map(resolve_hidden_path);
-    hidden.iter().any(|entry| {
-        entry == &account.account_label
-            || sanitize_usage_label(entry) == account.account_label
-            || account_home.as_ref().is_some_and(|account_home| {
-                *account_home
-                    == resolve_hidden_path(Path::new(&crate::util::expand_tilde_in(entry, home)))
-            })
-    })
+    account_hidden_with(hidden, account, home, resolve_hidden_path)
+}
+
+/// [`account_hidden_in`] with the path resolver injected. Label matches are
+/// checked for every entry before any path is resolved, and the account home
+/// is resolved at most once and only when a path comparison is needed:
+/// resolving canonicalizes, which is a blocking filesystem call on the render
+/// path.
+fn account_hidden_with(
+    hidden: &[String],
+    account: &AccountUsage,
+    home: &Path,
+    mut resolve: impl FnMut(&Path) -> PathBuf,
+) -> bool {
+    if hidden.iter().any(|entry| {
+        entry == &account.account_label || sanitize_usage_label(entry) == account.account_label
+    }) {
+        return true;
+    }
+    let Some(account_home) = account.home.as_deref().filter(|_| !hidden.is_empty()) else {
+        return false;
+    };
+    let account_home = resolve(account_home);
+    hidden
+        .iter()
+        .any(|entry| account_home == resolve(Path::new(&crate::util::expand_tilde_in(entry, home))))
 }
 
 fn resolve_hidden_path(path: &Path) -> PathBuf {
@@ -1076,7 +1098,7 @@ pub fn parse_codex_rollup(bytes: &[u8], now: i64) -> Option<AccountUsage> {
     let mut tokens: Option<TokenTotals> = None;
     for line in text.lines() {
         let line = line.trim();
-        if line.is_empty() {
+        if !may_be_token_count(line) {
             continue;
         }
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
@@ -1140,6 +1162,15 @@ pub fn parse_codex_rollup(bytes: &[u8], now: i64) -> Option<AccountUsage> {
         AccountUsage::ok("codex", "Codex", safe_field(rl.plan_type), windows).with_tokens(tokens);
     account.observed_at = observed_at;
     Some(account)
+}
+
+/// Cheap pre-filter for [`parse_codex_rollup`]: only a line that names a
+/// `token_count` event can carry rate limits or token totals. A rollout is
+/// mostly large message and tool-output records, and the whole file is re-read
+/// every poll, so skipping the full JSON parse of every other line is most of
+/// the cost.
+fn may_be_token_count(line: &str) -> bool {
+    !line.is_empty() && line.contains("token_count")
 }
 
 fn json_epoch_secs(value: &serde_json::Value) -> Option<i64> {
@@ -1592,6 +1623,42 @@ mod tests {
         let trailing =
             AccountUsage::unavailable("claude", "w", "offline").with_home("/home/u/.claude/");
         assert!(account_hidden_in(&["~/.claude".into()], &trailing, home));
+    }
+
+    #[test]
+    fn hidden_check_resolves_no_paths_unless_a_path_comparison_is_needed() {
+        // Regression: the statusbar runs this per account per frame, and the
+        // account home was canonicalized up front even with nothing hidden or
+        // when a label entry already matched.
+        let home = Path::new("/home/u");
+        let account =
+            AccountUsage::unavailable("claude", "work", "offline").with_home("/home/u/.claude");
+        let calls = std::cell::Cell::new(0);
+        let counting = |p: &Path| {
+            calls.set(calls.get() + 1);
+            normalize_hidden_path(p)
+        };
+        assert!(!account_hidden_with(&[], &account, home, counting));
+        assert!(account_hidden_with(
+            &["~/elsewhere".into(), "work".into()],
+            &account,
+            home,
+            counting
+        ));
+        assert_eq!(
+            calls.get(),
+            0,
+            "no path resolution for empty or label matches"
+        );
+        // A real path comparison resolves the account home once, plus each entry.
+        assert!(account_hidden_with(
+            &["~/a".into(), "~/b".into(), "~/.claude".into()],
+            &account,
+            home,
+            counting
+        ));
+        assert_eq!(calls.get(), 4);
+        assert!(!account_hidden(&[], &account));
     }
 
     #[cfg(unix)]
@@ -2357,6 +2424,29 @@ mod tests {
         );
         assert!(parse_codex_rollup(blob.as_bytes(), now).is_none());
         assert!(parse_codex_rollup(b"", now).is_none());
+    }
+
+    #[test]
+    fn codex_rollup_only_parses_lines_that_name_a_token_count_event() {
+        // Regression: every rollout line (mostly large message and tool-output
+        // records) was fully JSON-parsed on each poll.
+        assert!(may_be_token_count(
+            r#"{"type":"event_msg","payload":{"type":"token_count","rate_limits":null}}"#
+        ));
+        assert!(!may_be_token_count(
+            r#"{"type":"response_item","payload":{"type":"message","content":"long"}}"#
+        ));
+        assert!(!may_be_token_count(""));
+        // Skipping unrelated lines does not change what is found.
+        let blob = concat!(
+            r#"{"type":"event_msg","payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":40.0,"window_minutes":300}}}}"#,
+            "\n",
+            r#"{"type":"response_item","payload":{"type":"message","content":"x"}}"#,
+            "\n",
+        );
+        let account = parse_codex_rollup(blob.as_bytes(), 1).expect("token_count line parsed");
+        assert_eq!(account.windows.len(), 1);
+        assert_eq!(account.windows[0].used_percent, 40.0);
     }
 
     #[test]
