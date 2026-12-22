@@ -29,7 +29,12 @@ pub const REQ_MAX_BYTES: usize = 1 << 20;
 ///
 /// `deny_unknown_fields` makes version skew fail closed: a field the helper
 /// does not know is an error rather than something silently dropped.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+///
+/// `Debug` is written by hand: it prints environment variable names with their
+/// values redacted and redacts `WinNetPolicy::ProxyOnly.proxy_url`, so neither
+/// protected field leaks through a logged request (B30). Other fields such as
+/// `argv` still print.
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct WinSandboxRequest {
     /// Must equal [`WIN_PROTO_VERSION`]; the helper refuses anything else.
@@ -50,6 +55,59 @@ pub struct WinSandboxRequest {
     /// PSEC container/profile name; `Some` only for the egress service launch.
     pub profile_name: Option<String>,
     pub status_path: Option<String>,
+}
+
+/// Placeholder printed by `Debug` in place of request content (B30).
+struct Redacted;
+
+impl fmt::Debug for Redacted {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("<redacted>")
+    }
+}
+
+/// `Debug` view of the workload environment: names only, values redacted.
+struct RedactedEnv<'a>(&'a [(String, String)]);
+
+impl fmt::Debug for RedactedEnv<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_map()
+            .entries(self.0.iter().map(|(name, _)| (name, Redacted)))
+            .finish()
+    }
+}
+
+impl fmt::Debug for WinSandboxRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Destructure so a new field is a compile error here rather than
+        // something that silently never reaches the redaction decision.
+        let Self {
+            version,
+            mode,
+            argv,
+            cwd,
+            env,
+            job,
+            mxc,
+            stdio,
+            profile_name,
+            status_path,
+        } = self;
+        formatter
+            .debug_struct("WinSandboxRequest")
+            .field("version", version)
+            .field("mode", mode)
+            .field("argv", argv)
+            .field("cwd", cwd)
+            .field("env", &RedactedEnv(env))
+            .field("job", job)
+            .field("mxc", mxc)
+            .field("stdio", stdio)
+            .field("profile_name", profile_name)
+            .field("status_path", status_path)
+            .finish()
+    }
 }
 
 impl WinSandboxRequest {
@@ -74,10 +132,7 @@ impl WinSandboxRequest {
             return Err(ProtoError::InvalidRequest);
         }
         if !self.env.iter().all(|(name, value)| {
-            !name.is_empty()
-                && !name.contains('=')
-                && !has_control(name)
-                && !value.contains('\0')
+            !name.is_empty() && !name.contains('=') && !has_control(name) && !value.contains('\0')
         }) {
             return Err(ProtoError::InvalidRequest);
         }
@@ -106,10 +161,7 @@ impl WinSandboxRequest {
             match &mxc.net {
                 WinNetPolicy::None | WinNetPolicy::Open => {}
                 WinNetPolicy::Outbound { deny, .. } => {
-                    if deny
-                        .iter()
-                        .any(|cidr| cidr.is_empty() || has_control(cidr))
-                    {
+                    if deny.iter().any(|cidr| cidr.is_empty() || has_control(cidr)) {
                         return Err(ProtoError::InvalidRequest);
                     }
                 }
@@ -146,7 +198,10 @@ fn is_absolute_windows_path(path: &str) -> bool {
     {
         return true;
     }
-    match path.strip_prefix("\\\\").or_else(|| path.strip_prefix("//")) {
+    match path
+        .strip_prefix("\\\\")
+        .or_else(|| path.strip_prefix("//"))
+    {
         Some(rest) => !rest.is_empty() && !rest.starts_with(['\\', '/']),
         None => false,
     }
@@ -263,7 +318,10 @@ pub struct WinFsPolicy {
 
 /// PSEC network policy, tagged by `kind` so an unknown policy fails closed.
 /// Deserialization checks fields per variant, including unit variants.
-#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+///
+/// `Debug` is written by hand: `proxy_url` may carry a lease token, so it is
+/// never printed (B30).
+#[derive(Clone, Serialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum WinNetPolicy {
     /// Egress deny, ingress deny, host loopback deny.
@@ -282,6 +340,28 @@ pub enum WinNetPolicy {
         proxy_url: String,
         peer: Option<String>,
     },
+}
+
+impl fmt::Debug for WinNetPolicy {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::None => formatter.write_str("None"),
+            Self::Open => formatter.write_str("Open"),
+            Self::Outbound {
+                deny,
+                host_loopback,
+            } => formatter
+                .debug_struct("Outbound")
+                .field("deny", deny)
+                .field("host_loopback", host_loopback)
+                .finish(),
+            Self::ProxyOnly { proxy_url: _, peer } => formatter
+                .debug_struct("ProxyOnly")
+                .field("proxy_url", &Redacted)
+                .field("peer", peer)
+                .finish(),
+        }
+    }
 }
 
 struct NetworkPolicyFields;
@@ -639,6 +719,64 @@ mod tests {
         }
     }
 
+    /// B30: `{:?}` and `{:#?}` of a request must not print environment values
+    /// or the proxy URL (which may carry a lease token), at any nesting level.
+    #[test]
+    fn debug_redacts_env_values_and_proxy_url() {
+        let mut request = fixture();
+        request.env = vec![
+            ("API_TOKEN".to_owned(), "env-secret-value".to_owned()),
+            ("EMPTY".to_owned(), String::new()),
+        ];
+        let net = WinNetPolicy::ProxyOnly {
+            proxy_url: "http://lease-token-secret@127.0.0.1:1234".to_owned(),
+            peer: Some("profile-a".to_owned()),
+        };
+        request.mxc.as_mut().unwrap().net = net.clone();
+
+        let mxc = request.mxc.clone().unwrap();
+        let outputs = [
+            format!("{request:?}"),
+            format!("{request:#?}"),
+            format!("{mxc:?}"),
+            format!("{net:?}"),
+            format!("{net:#?}"),
+        ];
+        for output in &outputs {
+            assert!(!output.contains("env-secret-value"), "{output}");
+            assert!(!output.contains("lease-token-secret"), "{output}");
+            assert!(!output.contains("127.0.0.1"), "{output}");
+            assert!(output.contains("proxy_url: <redacted>"), "{output}");
+            // Non-secret structure stays visible for diagnostics.
+            assert!(output.contains("profile-a"), "{output}");
+        }
+        let compact = &outputs[0];
+        assert!(
+            compact.contains(r#"env: {"API_TOKEN": <redacted>, "EMPTY": <redacted>}"#),
+            "{compact}"
+        );
+        assert!(compact.contains(r#"C:\\work\\app.exe"#), "{compact}");
+        assert!(compact.contains("status_path"), "{compact}");
+    }
+
+    /// The hand-written `Debug` keeps the derive's shape for policies that
+    /// carry no secret.
+    #[test]
+    fn debug_of_secretless_net_policies_matches_derive_shape() {
+        assert_eq!(format!("{:?}", WinNetPolicy::None), "None");
+        assert_eq!(format!("{:?}", WinNetPolicy::Open), "Open");
+        assert_eq!(
+            format!(
+                "{:?}",
+                WinNetPolicy::Outbound {
+                    deny: vec!["10.0.0.0/8".to_owned()],
+                    host_loopback: false,
+                }
+            ),
+            r#"Outbound { deny: ["10.0.0.0/8"], host_loopback: false }"#
+        );
+    }
+
     /// Chunk a raw JSON document the way [`encode_request_env`] chunks a request,
     /// so a test can build a transport no encoder would produce.
     fn chunk_json(json: &str) -> Vec<(String, String)> {
@@ -941,7 +1079,13 @@ mod tests {
         request.argv = vec!["app.exe".to_owned()];
         bad.push(request);
         let mut request = fixture();
-        request.mxc.as_mut().unwrap().fs.read_only.push("..\\outside".to_owned());
+        request
+            .mxc
+            .as_mut()
+            .unwrap()
+            .fs
+            .read_only
+            .push("..\\outside".to_owned());
         bad.push(request);
         let mut request = fixture();
         request
