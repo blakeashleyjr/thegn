@@ -16,6 +16,7 @@ use std::sync::OnceLock;
 
 use thegn_core::{
     control::required_scope,
+    control_audit::AuditOutcome,
     idempotency::{
         BeginOutcome, IdempotencyKey, IdempotencyRecord, IdempotencyState, ReplyDisposition,
         StoredResponse, begin_in, classify_reply, complete_in, fingerprint, release_in,
@@ -186,16 +187,27 @@ pub(super) async fn middleware(
         }
         let Ok(action) = serde_json::from_slice::<super::ActionInvokeReq>(&body) else {
             if let Err(error) = ctx.require(required_scope(request_cap.verb)) {
+                http::audit(&ctx, request_cap.verb, &path, AuditOutcome::NoScope);
                 return error.into_response();
             }
             let request = Request::from_parts(parts, Body::from(body));
             return next.run(request).await;
         };
-        if let Err(error) = super::action_authz::authorize_invoke(&ctx, &action, &mut |_, _, _| {})
-        {
+        if let Err(error) = super::action_authz::authorize_invoke(
+            &ctx,
+            &action,
+            &mut |verb, target, outcome| {
+                // The handler audits success itself; this middleware only
+                // records a refusal it short-circuits before the handler runs.
+                if outcome != AuditOutcome::Ok {
+                    http::audit(&ctx, verb, target, outcome);
+                }
+            },
+        ) {
             return error.into_response();
         }
     } else if let Err(error) = ctx.require(required_scope(request_cap.verb)) {
+        http::audit(&ctx, request_cap.verb, &path, AuditOutcome::NoScope);
         return error.into_response();
     }
     let identity = IdempotencyKey {

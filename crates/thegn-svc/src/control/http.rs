@@ -29,7 +29,7 @@ use std::sync::{Arc, Mutex};
 use thegn_core::control::{
     Scope, ScopeSet, TokenKind, Verb, required_attach_scope, required_scope,
 };
-use thegn_core::control_audit::{AuditOutcome, AuditRecord, is_audited};
+use thegn_core::control_audit::{AuditOutcome, AuditRecord, bounded_target, is_audited};
 use thegn_core::control_wire::{EventFrame, FeedFilter, Hello, PROTO_VERSION, PairingState};
 use thegn_core::lead_confine::RequestShape;
 use thegn_core::store::ControlStore;
@@ -44,14 +44,8 @@ use super::{
 };
 use crate::ipc::{IpcConnectInfo, PeerIdentity};
 
-pub(super) const MAX_AUDIT_RESOURCE_BYTES: usize = 256;
-
 fn audit_resource(target: &str) -> &str {
-    let mut end = target.len().min(MAX_AUDIT_RESOURCE_BYTES);
-    while !target.is_char_boundary(end) {
-        end -= 1;
-    }
-    &target[..end]
+    bounded_target(target)
 }
 
 #[cfg(test)]
@@ -1409,7 +1403,7 @@ pub(super) fn bad_request(message: &str) -> Response {
 }
 
 /// Emit one audit record for an authenticated caller.
-fn audit(ctx: &AuthCtx, verb: Verb, target: &str, outcome: AuditOutcome) {
+pub(super) fn audit(ctx: &AuthCtx, verb: Verb, target: &str, outcome: AuditOutcome) {
     emit_audit(&ctx.pairing_id, &ctx.label, verb, target, outcome);
 }
 
