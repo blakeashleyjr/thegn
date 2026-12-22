@@ -536,7 +536,7 @@ fn user_controlled_identifiers_cannot_break_out_of_the_literal() {
 
     // Same for the config-supplied team id.
     let q = build_list_query(&IssueFilter::default(), Some("t\" }, foo: \"x"));
-    assert!(q.contains(r#"eq: "t\" }, foo: \"x""#), "{q}");
+    assert!(q.contains(r#"eqIgnoreCase: "t\" }, foo: \"x""#), "{q}");
 }
 
 // ---- the tokenizer itself ---------------------------------------------------

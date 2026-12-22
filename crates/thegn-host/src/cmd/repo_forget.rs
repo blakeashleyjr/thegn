@@ -27,7 +27,7 @@ use crate::client_prefs::FileStore;
 /// lived in before they moved into the client preferences. Nothing writes it
 /// any more, but a database that predates the move (or a copy of one) still
 /// carries those rows, so forgetting a workspace clears them too. The live
-/// sidebar state is in the client preferences ([`forget_sidebar_prefs`]).
+/// sidebar state is in the client preferences (forget_sidebar_prefs).
 const LEGACY_SIDEBAR_SCOPE: &str = "sidebar";
 
 /// Parsed `repo forget` arguments.

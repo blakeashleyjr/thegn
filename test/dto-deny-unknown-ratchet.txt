@@ -4,6 +4,7 @@
 crates/thegn-proto/src/control_dto.rs::BindingSetReq
 crates/thegn-proto/src/control_dto.rs::BindingsQuery
 crates/thegn-proto/src/control_dto.rs::CiTriggerReq
+crates/thegn-proto/src/control_dto.rs::ConnectionActionReq
 crates/thegn-proto/src/control_dto.rs::GitDiffQuery
 crates/thegn-proto/src/control_dto.rs::GitDiscardFile
 crates/thegn-proto/src/control_dto.rs::GitDiscardReq

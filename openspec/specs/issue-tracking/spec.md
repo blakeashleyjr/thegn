@@ -63,6 +63,13 @@ as partial.
 - **AND** a conflicting request is rejected before the tracker is queried
 - **AND** the requested states, labels, project and query still apply
 
+#### Scenario: A team key is matched without regard to letter case
+
+- **WHEN** a caller supplies a team key in a different letter case than Linear
+  stores, such as `the` for team `THE`
+- **THEN** the pin check and the listing both match that team, so an accepted
+  request never lists nothing because of case alone
+
 Multiple supplied labels use any-match semantics: an issue is included when it
 has at least one of the requested label names.
 
@@ -284,8 +291,9 @@ SHALL be resolved to the provider's issue id before the create mutation.
 ### Requirement: Router reads validate tracker identity per row and per request
 
 The issue router SHALL validate each returned row's provider/id identity
-individually. A row that fails validation SHALL be dropped with a warning and
-SHALL NOT remove the account's other rows from merged listings or search
+individually, and each row's provider SHALL match the provider of the account
+that returned it. A row that fails validation SHALL be dropped with a warning
+and SHALL NOT remove the account's other rows from merged listings or search
 results. A per-account listing used for caching that dropped a row SHALL be
 reported as a partial listing carrying the remaining rows, never as complete.
 If a complete nonempty listing has no rows left after identity validation, the
@@ -303,6 +311,13 @@ refuse a response from a provider other than the one the id routed to.
   match its provider
 - **THEN** `list` and `search` return the account's other rows
 - **AND** the per-account listing is partial with those rows
+
+#### Scenario: An account returns a row from another provider
+
+- **WHEN** an account's listing contains a well-formed row whose provider is
+  not that account's provider
+- **THEN** the router drops the row
+- **AND** the per-account listing is partial with the remaining rows
 
 #### Scenario: A complete listing contains only invalid rows
 
@@ -348,6 +363,36 @@ closed and is never sent as a literal bearer token.
   resolver is installed
 - **THEN** the backend sends no bearer derived from the reference text
 
+### Requirement: Kaneo status reports the named instance's API key
+
+`thegn kaneo status` SHALL report whether an API key is configured for the
+instance it names. It SHALL select the first active Kaneo account whose
+`base_url` matches that instance and report that account's own `token` even
+when the token is empty (meaning the backend uses the stored device-flow
+login). It SHALL fall back to the legacy `[issues.kaneo].api_key` only when
+`[issues.kaneo].base_url` names the same instance, and SHALL NOT report a
+legacy key configured for another instance.
+
+#### Scenario: An empty named token means device-flow auth
+
+- **WHEN** the named Kaneo account for the resolved instance has an empty
+  token and the legacy `[issues.kaneo]` table carries a literal API key for a
+  different instance
+- **THEN** `kaneo status` reports `API key: not set` for the named instance
+  rather than reporting the legacy key as configured
+
+#### Scenario: An unrelated explicit base URL does not borrow a key
+
+- **WHEN** `thegn kaneo status --base-url https://other.example` names an
+  instance with no matching active account and no matching legacy base URL
+- **THEN** `kaneo status` reports `API key: not set`
+
+#### Scenario: The legacy table answers for its own instance
+
+- **WHEN** no named account matches the resolved instance and
+  `[issues.kaneo].base_url` names that instance with a usable `api_key`
+- **THEN** `kaneo status` reports the legacy key's configured state
+
 #### Scenario: An update result keeps the issue's blockers
 
 - **WHEN** a Linear issue update is verified and the issue has a `blocks`
@@ -361,6 +406,9 @@ closed and is never sent as a literal bearer token.
 Linear issue reads SHALL follow attachment cursors so `integration_urls`
 includes links past the first attachment page, and SHALL fail a read when
 attachment pagination metadata is missing or a follow-up page cannot be read.
+This applies to listings, including the cursor-paged listing, as well as to
+single-issue reads; a paged listing that has already completed earlier rows
+returns those rows as a partial list instead.
 A status update SHALL request the issue's team workflow states at Linear's page
 maximum and SHALL fail with a clear error, without writing, when Linear reports
 more states than one page holds or omits the pagination metadata.

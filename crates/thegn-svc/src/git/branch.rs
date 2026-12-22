@@ -20,10 +20,12 @@ pub enum ForceMode {
 
 pub trait BranchOps: GitBackend {
     fn checkout(&self, loc: &GitLoc, refname: &str) -> Result<()> {
-        // Fully qualify so a leading-dash short name can never be an option;
-        // `op` refuses those before spawn.
+        // `op` refuses a leading-dash name before spawn. The trailing `--`
+        // pins the operand as a revision: without it git falls back to
+        // treating a name that is no longer a ref as a pathspec, and
+        // silently discards the local changes under a same-named path.
         let refname = op::branch_name(refname)?;
-        run_w(loc, &[], &["checkout", refname]).map(|_| ())
+        run_w(loc, &[], &["checkout", refname, "--"]).map(|_| ())
     }
 
     /// Check out a remote branch as a local tracking branch.
@@ -145,7 +147,13 @@ pub trait BranchOps: GitBackend {
         force: ForceMode,
     ) -> Result<()> {
         let (remote, branch) = (op::remote_name(remote)?, op::branch_name(branch)?);
-        let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
+        let refname = format!("refs/heads/{branch}");
+        ensure_exact_local_ref(loc, &refname)?;
+        // As in `delete_remote_branch`: the qualified destination can still
+        // match a prefixed remote alias such as refs/tags/refs/heads/<name>,
+        // which a forced push would overwrite instead of the branch.
+        ensure_no_remote_ref_alias(loc, remote, &refname)?;
+        let refspec = format!("{refname}:{refname}");
         let mut args = vec!["push"];
         match force {
             ForceMode::None => {}
@@ -207,19 +215,39 @@ pub(super) fn ensure_exact_local_ref(loc: &GitLoc, refname: &str) -> Result<()> 
 }
 
 pub(super) fn ensure_no_remote_ref_alias(loc: &GitLoc, remote: &str, refname: &str) -> Result<()> {
-    let refs = loc.git_text(&["ls-remote", "--refs", remote])?;
-    let names = refs
+    let urls = git_text_verbatim(loc, &["remote", "get-url", "--push", "--all", remote])?;
+    let urls = urls
         .lines()
-        .filter_map(|line| line.split_once('\t').map(|(_, name)| name))
+        .filter(|url| !url.is_empty())
         .collect::<Vec<_>>();
-    for candidate in names {
-        if candidate != refname && candidate.ends_with(refname) {
-            return Err(anyhow!(
-                "remote ref {candidate} could match intended ref {refname}; refusing mutation"
-            ));
+    if urls.is_empty() {
+        return Err(anyhow!("remote {remote} has no configured push URL"));
+    }
+    for url in urls {
+        let refs = git_text_verbatim(loc, &["ls-remote", "--refs", "--", url])?;
+        for candidate in refs
+            .lines()
+            .filter_map(|line| line.split_once('\t').map(|(_, name)| name))
+        {
+            if candidate != refname && candidate.ends_with(refname) {
+                return Err(anyhow!(
+                    "remote ref {candidate} could match intended ref {refname}; refusing mutation"
+                ));
+            }
         }
     }
     Ok(())
+}
+
+/// Run a bounded git read without the status/diff submodule flag rewrite:
+/// remote names and URLs are operands, not subcommands.
+fn git_text_verbatim(loc: &GitLoc, args: &[&str]) -> Result<String> {
+    let cancel = AtomicBool::new(false);
+    Ok(loc
+        .git_run(args, &GitPolicy::read(GITLOC_READ_DEADLINE), &cancel)
+        .into_text()?
+        .trim()
+        .to_string())
 }
 
 fn ensure_ref_is_unambiguous(refs: &str, refname: &str, scope: &str) -> Result<()> {
@@ -908,6 +936,233 @@ mod tests {
                 .stdout
                 .is_empty(),
             "explicit branch push must not set an upstream"
+        );
+    }
+
+    /// HUNT2-sec-svc-16: a remote tag named `refs/heads/<branch>` matches the
+    /// qualified push destination, so a forced branch push overwrote the tag.
+    #[test]
+    fn push_branch_refuses_a_prefixed_remote_tag_alias() {
+        let repo = TestRepo::new("br-push-branch-alias");
+        repo.commit_file("f.txt", "one\n", "c0");
+        let clone = with_remote(&repo);
+        let remote = repo.dir.join("remote.git");
+        let loc = GitLoc::for_worktree(&clone);
+
+        git_in(&remote, &["tag", "refs/heads/feature", "main"]);
+        let tag_tip = out_in(&remote, &["rev-parse", "refs/tags/refs/heads/feature"]);
+        git_in(&clone, &["branch", "feature", "main"]);
+        commit_empty(&clone, "ahead");
+        git_in(&clone, &["branch", "-f", "feature", "HEAD"]);
+
+        assert!(
+            CliGit
+                .push_branch(&loc, "origin", "feature", ForceMode::Force)
+                .is_err()
+        );
+        assert_eq!(
+            out_in(&remote, &["rev-parse", "refs/tags/refs/heads/feature"]),
+            tag_tip,
+            "the forced branch push must not move the prefixed tag"
+        );
+    }
+
+    /// HUNT2-sec-svc-16: `ls-remote origin` reads the fetch URL, while push
+    /// can target configured push URLs; the destination guard must check every
+    /// actual push destination, not only the fetch URL.
+    #[test]
+    fn push_branch_refuses_a_prefixed_tag_alias_on_a_configured_push_url() {
+        let repo = TestRepo::new("br-push-branch-pushurl-alias");
+        repo.commit_file("f.txt", "one\n", "c0");
+        let clone = with_remote(&repo);
+        let remote = repo.dir.join("remote.git");
+        let push_remote = repo.dir.join("push-remote.git");
+        let loc = GitLoc::for_worktree(&clone);
+
+        git_in(
+            &repo.dir,
+            &[
+                "init",
+                "-q",
+                "--bare",
+                "-b",
+                "main",
+                push_remote.to_str().unwrap(),
+            ],
+        );
+        git_in(
+            &clone,
+            &[
+                "push",
+                "-q",
+                push_remote.to_str().unwrap(),
+                "main:refs/tags/refs/heads/feature",
+            ],
+        );
+        let tag_tip = out_in(
+            &push_remote,
+            &["rev-parse", "refs/tags/refs/heads/feature"],
+        );
+        // Configure both push destinations: a clean one and the aliased one.
+        git_in(
+            &clone,
+            &[
+                "config",
+                "--add",
+                "remote.origin.pushurl",
+                remote.to_str().unwrap(),
+            ],
+        );
+        git_in(
+            &clone,
+            &[
+                "config",
+                "--add",
+                "remote.origin.pushurl",
+                push_remote.to_str().unwrap(),
+            ],
+        );
+        git_in(&clone, &["branch", "feature", "main"]);
+        commit_empty(&clone, "ahead");
+        git_in(&clone, &["branch", "-f", "feature", "HEAD"]);
+
+        assert!(
+            CliGit
+                .push_branch(&loc, "origin", "feature", ForceMode::Force)
+                .is_err()
+        );
+        assert_eq!(
+            out_in(
+                &push_remote,
+                &["rev-parse", "refs/tags/refs/heads/feature"]
+            ),
+            tag_tip,
+            "the forced branch push must not move the tag in any push destination"
+        );
+        assert!(
+            out_in(
+                &remote,
+                &["for-each-ref", "--format=%(refname)", "refs/heads/feature"]
+            )
+            .is_empty(),
+            "the refusal must happen before any push destination is updated"
+        );
+    }
+
+    /// HUNT2-sec-svc-16: after the local branch disappears, git can resolve
+    /// the source to a surviving prefixed tag and publish that commit instead.
+    #[test]
+    fn push_branch_refuses_a_missing_local_branch_with_a_surviving_prefixed_tag() {
+        let repo = TestRepo::new("br-push-branch-local-alias");
+        repo.commit_file("f.txt", "one\n", "c0");
+        let clone = with_remote(&repo);
+        let remote = repo.dir.join("remote.git");
+        let loc = GitLoc::for_worktree(&clone);
+
+        git_in(&clone, &["branch", "feature", "main"]);
+        let tag_tip = out_in(&clone, &["rev-parse", "main"]);
+        git_in(&clone, &["tag", "refs/heads/feature", "main"]);
+        commit_empty(&clone, "other");
+        git_in(&clone, &["update-ref", "-d", "refs/heads/feature"]);
+
+        assert!(
+            CliGit
+                .push_branch(&loc, "origin", "feature", ForceMode::None)
+                .is_err()
+        );
+        assert!(
+            out_in(
+                &remote,
+                &["for-each-ref", "--format=%(refname)", "refs/heads/feature"]
+            )
+            .is_empty(),
+            "the missing local branch must not be resolved through the tag"
+        );
+        assert_eq!(
+            out_in(&clone, &["rev-parse", "refs/tags/refs/heads/feature"]),
+            tag_tip
+        );
+    }
+
+    /// HUNT2-sec-svc-16: a remote named like a git subcommand is an operand,
+    /// not the command; the preflight must not inject submodule flags into it.
+    #[test]
+    fn push_branch_to_a_remote_named_diff_or_status_succeeds() {
+        let repo = TestRepo::new("br-push-remote-subcommand-name");
+        repo.commit_file("f.txt", "one\n", "c0");
+        let clone = with_remote(&repo);
+        let remote = repo.dir.join("remote.git");
+        let loc = GitLoc::for_worktree(&clone);
+
+        git_in(&clone, &["branch", "feature", "main"]);
+        git_in(
+            &clone,
+            &["remote", "add", "diff", remote.to_str().unwrap()],
+        );
+        git_in(
+            &clone,
+            &["remote", "add", "status", remote.to_str().unwrap()],
+        );
+
+        CliGit
+            .push_branch(&loc, "diff", "feature", ForceMode::None)
+            .unwrap();
+        CliGit
+            .push_branch(&loc, "status", "feature", ForceMode::None)
+            .unwrap();
+        assert_eq!(
+            out_in(&remote, &["rev-parse", "refs/heads/feature"]),
+            out_in(&clone, &["rev-parse", "refs/heads/feature"])
+        );
+    }
+
+    /// HUNT2-sec-svc-16: the preflight still checks the alias when the remote
+    /// itself is named `status`; filtering its ref listing would hide it.
+    #[test]
+    fn push_branch_refuses_an_alias_on_a_remote_named_status() {
+        let repo = TestRepo::new("br-push-status-remote-alias");
+        repo.commit_file("f.txt", "one\n", "c0");
+        let clone = with_remote(&repo);
+        let remote = repo.dir.join("remote.git");
+        let loc = GitLoc::for_worktree(&clone);
+
+        git_in(
+            &clone,
+            &["remote", "add", "status", remote.to_str().unwrap()],
+        );
+        git_in(&remote, &["tag", "refs/heads/feature", "main"]);
+        let tag_tip = out_in(&remote, &["rev-parse", "refs/tags/refs/heads/feature"]);
+        git_in(&clone, &["branch", "feature", "main"]);
+        commit_empty(&clone, "ahead");
+        git_in(&clone, &["branch", "-f", "feature", "HEAD"]);
+
+        assert!(
+            CliGit
+                .push_branch(&loc, "status", "feature", ForceMode::Force)
+                .is_err()
+        );
+        assert_eq!(
+            out_in(&remote, &["rev-parse", "refs/tags/refs/heads/feature"]),
+            tag_tip
+        );
+    }
+
+    /// HUNT2-sec-svc-16: a stale branch name that is also a path made
+    /// `git checkout <name>` restore that path, discarding local changes.
+    #[test]
+    fn checkout_of_a_missing_branch_never_restores_a_same_named_path() {
+        let repo = TestRepo::new("br-checkout-path");
+        ident(&repo.dir);
+        std::fs::create_dir(repo.dir.join("docs")).unwrap();
+        repo.commit_file("docs/f.txt", "committed\n", "c0");
+        std::fs::write(repo.dir.join("docs/f.txt"), "local edit\n").unwrap();
+        let loc = repo.loc();
+
+        assert!(CliGit.checkout(&loc, "docs").is_err());
+        assert_eq!(
+            std::fs::read_to_string(repo.dir.join("docs/f.txt")).unwrap(),
+            "local edit\n",
+            "a checkout of a branch that does not exist must not touch the worktree"
         );
     }
 
