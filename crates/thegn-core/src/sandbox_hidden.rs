@@ -13,6 +13,7 @@
 //!
 //! `sealed` never mounts `$HOME` and does not use this list.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use crate::sandbox_backend::HostOs;
@@ -168,9 +169,13 @@ pub fn standard_hidden_paths_with_env(
     let Ok(home_canon) = home.canonicalize() else {
         return Vec::new();
     };
+    // `seen` keeps de-duplication O(1) per path: the sibling-repository scan
+    // alone can push up to `2 * MAX_SCAN` entries, and a `Vec::contains`
+    // check made the whole walk quadratic. `hidden` keeps first-seen order.
     let mut hidden: Vec<PathBuf> = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
     let mut push = |path: PathBuf| {
-        if !hidden.contains(&path) {
+        if seen.insert(path.clone()) {
             hidden.push(path);
         }
     };
@@ -453,7 +458,10 @@ pub(crate) fn host_hidden_masks(
         .zip(mounts)
         .map(|(host, (_, dest))| (host.as_path(), *dest))
         .collect();
+    // `seen` mirrors `masks` so de-duplication stays linear: one mask per
+    // hidden path, and `hidden` can hold thousands of sibling repositories.
     let mut masks = Vec::new();
+    let mut seen: HashSet<EscapeMask> = HashSet::new();
     for (path, kind) in &paths {
         for (index, (host, dest)) in canonical_refs.iter().enumerate() {
             let Ok(relative) = path.strip_prefix(host) else {
@@ -484,7 +492,7 @@ pub(crate) fn host_hidden_masks(
                 &route,
                 explicit_dests,
             ) {
-                if !masks.contains(&mask) {
+                if seen.insert(mask.clone()) {
                     masks.push(mask);
                 }
             }
@@ -1051,5 +1059,66 @@ mod tests {
             )],
             "an explicit mount under a hidden sibling repo was made inaccessible"
         );
+    }
+
+    #[test]
+    fn many_sibling_repositories_stay_linear_and_unique() {
+        // Both scanned parents full (`2 * MAX_SCAN` sibling repositories): a
+        // quadratic `Vec::contains` de-duplication in either function took
+        // over five seconds each in a debug build; the linear walk takes well
+        // under one. The bound is generous so a loaded runner does not flake.
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap().join("home");
+        for parent in ["code", "wt"] {
+            for index in 0..MAX_SCAN {
+                std::fs::create_dir_all(home.join(parent).join(format!("repo-{index}/.git")))
+                    .unwrap();
+            }
+        }
+        let worktree = home.join("wt/repo-0");
+        let common = home.join("code/repo-0/.git");
+        let started = std::time::Instant::now();
+        let h = standard_hidden_paths(
+            &home,
+            HostOs::Linux,
+            &worktree,
+            Some(common.as_path()),
+            None,
+            None,
+        );
+        let masks = host_hidden_masks(&h, &[(home.as_path(), home.as_path())], &[]);
+        let elapsed = started.elapsed();
+        assert_eq!(h.len(), 2 * (MAX_SCAN - 1), "{} hidden", h.len());
+        let unique: std::collections::HashSet<&PathBuf> = h.iter().collect();
+        assert_eq!(unique.len(), h.len(), "duplicate hidden paths");
+        assert_eq!(masks.len(), h.len());
+        assert!(
+            elapsed < std::time::Duration::from_secs(3),
+            "hidden-path planning took {elapsed:?} for {} paths",
+            h.len()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hidden_paths_keep_first_seen_order_and_drop_duplicates() {
+        // Two credential links resolving to one target hide it once, at the
+        // position of the first link.
+        let f = fixture();
+        let vault = f.home.join("vault");
+        std::fs::create_dir_all(&vault).unwrap();
+        std::fs::remove_dir_all(f.home.join(".aws")).unwrap();
+        std::os::unix::fs::symlink(&vault, f.home.join(".aws")).unwrap();
+        std::os::unix::fs::symlink(&vault, f.home.join(".kube")).unwrap();
+        let h = hidden(&f);
+        assert_eq!(h.iter().filter(|path| **path == vault).count(), 1, "{h:?}");
+        assert_eq!(h.first(), Some(&vault), "{h:?}");
+        let gcloud = h.iter().position(|p| *p == f.home.join(".config/gcloud"));
+        assert!(gcloud.is_some_and(|index| index > 0), "{h:?}");
+        let home = f.home.as_path();
+        let masks = host_hidden_masks(&h, &[(home, home)], &[]);
+        assert_eq!(masks.first(), Some(&EscapeMask::Tmpfs(vault)), "{masks:?}");
+        let unique: std::collections::HashSet<&EscapeMask> = masks.iter().collect();
+        assert_eq!(unique.len(), masks.len(), "duplicate masks: {masks:?}");
     }
 }

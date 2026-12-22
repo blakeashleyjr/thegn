@@ -118,7 +118,7 @@ pub(crate) enum EscapeKind {
 }
 
 /// One bwrap mask, already translated into the sandbox's path space.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum EscapeMask {
     Tmpfs(PathBuf),
     NullBind(PathBuf),
