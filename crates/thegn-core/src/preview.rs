@@ -214,10 +214,10 @@ impl CsvTable {
                 b'\n' | b'\r' => {
                     end_row!();
                     if rows.len() >= MAX_ROWS {
-                        // Only a row still to come makes this a truncation; a
-                        // file of exactly `MAX_ROWS` rows is complete. A tail
-                        // of only stray CRs carries no data and is ignored.
-                        truncated = bytes[i + 1..].iter().any(|&b| b != b'\r');
+                        // The whole terminator is consumed here (CRLF ends on
+                        // its LF), so any remaining byte starts another row,
+                        // even when it is a lone CR delimiting an empty row.
+                        truncated = !bytes[i + 1..].is_empty();
                         break;
                     }
                 }
@@ -1101,7 +1101,7 @@ mod tests {
 
     #[test]
     fn csv_with_exactly_the_row_cap_is_not_truncated() {
-        for newline in ["\n", "\r\n"] {
+        for newline in ["\n", "\r\n", "\r"] {
             let mut s = String::new();
             for i in 0..MAX_ROWS {
                 write!(s, "{i}{newline}").expect("writing to String cannot fail");
@@ -1122,6 +1122,16 @@ mod tests {
         assert!(CsvTable::parse(&p("a.csv"), &s).truncated);
         s.pop();
         assert!(CsvTable::parse(&p("a.csv"), &s).truncated);
+        // A trailing lone CR after MAX_ROWS LF rows is another (empty) row,
+        // so the truncation indicator must be preserved.
+        let mut s = String::new();
+        for i in 0..MAX_ROWS {
+            writeln!(s, "{i}").expect("writing to String cannot fail");
+        }
+        s.push('\r');
+        let t = CsvTable::parse(&p("a.csv"), &s);
+        assert_eq!(t.rows.len(), MAX_ROWS);
+        assert!(t.truncated);
     }
 
     #[test]
@@ -1141,7 +1151,22 @@ mod tests {
         let t = CsvTable::parse(&p("a.csv"), "a,b\r\nc,\"x\ry\"\r\n");
         assert_eq!(t.rows.len(), 2);
         assert_eq!(t.cell(1, 1), "x\ry");
-        // The row cap counts lone-CR rows too.
+        // The row cap counts lone-CR rows too. Exactly MAX_ROWS CR-terminated
+        // rows are complete.
+        let mut s = String::new();
+        for i in 0..MAX_ROWS {
+            write!(s, "{i}\r").expect("writing to String cannot fail");
+        }
+        let t = CsvTable::parse(&p("a.csv"), &s);
+        assert_eq!(t.rows.len(), MAX_ROWS);
+        assert!(!t.truncated, "every row was parsed");
+        // One more CR, even with no data before it, is an empty row past the
+        // cap and must keep the truncation indicator.
+        s.push('\r');
+        let t = CsvTable::parse(&p("a.csv"), &s);
+        assert_eq!(t.rows.len(), MAX_ROWS);
+        assert!(t.truncated, "the empty CR-delimited row past the cap truncates");
+        // A row of data past the cap also truncates.
         let mut s = String::new();
         for i in 0..=MAX_ROWS {
             write!(s, "{i}\r").expect("writing to String cannot fail");
