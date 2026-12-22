@@ -288,9 +288,24 @@ pub(crate) fn request_issue_refresh(
     }
 }
 
+/// The coalescing key for `cwd`. Computed on the event loop (every
+/// `request_issue_refresh` caller is a loop handler or tick), so it must not
+/// spawn git per call. A path whose `.git` can be fingerprinted resolves through
+/// the memo / `.git` file reader (memoised per fingerprint). A path that cannot
+/// be fingerprinted (no `.git`: the process-cwd fallback of a terminal tab, a
+/// non-repo directory, a repo subdirectory) is never memoised, so
+/// `repo::main_worktree` would run `git rev-parse` on every refresh trigger;
+/// such a path keys on itself. `refresh_repo_inner` still resolves the real
+/// repo root off-loop, so only the coalescing granularity differs.
 fn issue_refresh_key(cwd: &std::path::Path) -> String {
-    thegn_core::repo::main_worktree(cwd)
-        .unwrap_or_else(|| cwd.to_path_buf())
+    let root = match thegn_core::repo::main_worktree_memoised(cwd) {
+        Some(answer) => answer,
+        None if thegn_core::git_memo::fingerprint(cwd).is_some() => {
+            thegn_core::repo::main_worktree(cwd)
+        }
+        None => None,
+    };
+    root.unwrap_or_else(|| cwd.to_path_buf())
         .to_string_lossy()
         .into_owned()
 }
@@ -1343,6 +1358,27 @@ mod tests {
         assert_eq!(issue_refresh_key(&worktrees[0]), root_key);
         assert_eq!(issue_refresh_key(&worktrees[1]), root_key);
         assert_eq!(issue_refresh_key(&worktrees[2]), root_key);
+    }
+
+    /// `issue_refresh_key` runs on the event loop for every issue refresh
+    /// trigger. A directory with no `.git` (a terminal tab's process-cwd
+    /// fallback) cannot be fingerprinted, so `repo::main_worktree` never
+    /// memoises it and spawned `git rev-parse` on every call.
+    #[test]
+    fn issue_refresh_key_never_spawns_git_for_an_unfingerprintable_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("not-a-repo");
+        std::fs::create_dir_all(&plain).unwrap();
+        assert!(thegn_core::git_memo::fingerprint(&plain).is_none());
+        let before = thegn_core::util::core_git_spawn_count();
+        for _ in 0..3 {
+            assert_eq!(issue_refresh_key(&plain), plain.to_string_lossy());
+        }
+        assert_eq!(
+            thegn_core::util::core_git_spawn_count() - before,
+            0,
+            "the loop-side refresh key must not spawn git"
+        );
     }
 
     #[test]
