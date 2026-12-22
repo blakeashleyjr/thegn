@@ -1841,6 +1841,25 @@ fn remove_detailed_inner(
     delete_branch: bool,
     force_retry: bool,
 ) -> Result<(), String> {
+    // Git resolves relative worktree operands from `root`; make the same
+    // location authoritative for the ownership and absence checks below.
+    let root_path = if root.is_absolute() {
+        root.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|error| {
+                format!(
+                    "could not resolve repository path {}: {error}",
+                    root.display()
+                )
+            })?
+            .join(root)
+    };
+    let path = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        root_path.join(path)
+    };
     let _lock = acquire_mutation_lock(root).map_err(|error| {
         format!(
             "refusing to remove worktree at {}: could not take the repository mutation lock at {}: {error}; retry",
@@ -1899,8 +1918,8 @@ fn remove_detailed_inner(
         let why = failure
             .take()
             .unwrap_or_else(|| "Git refused removal".to_string());
-        match git_worktree_registration(root, path) {
-            Some(false) if !path.exists() && !worktree_paths_equal(root, path) => {
+        match git_worktree_registration(root, &path) {
+            Some(false) if !path.exists() && !worktree_paths_equal(&root_path, &path) => {
                 removed = true;
                 msg::info(&format!(
                     "Git-unregistered worktree directory at {} was already absent",
@@ -2038,11 +2057,19 @@ pub fn removal_refusal(root: &Path, worktree: &Path) -> Option<String> {
 /// `--target-dir`. A symlinked `target` is not this checkout's build tree and
 /// is left alone.
 pub fn clean_target(path: &Path) -> std::io::Result<u64> {
+    // Cargo is launched from `/` to avoid loading checkout-local Cargo and
+    // rustup configuration. Resolve caller-relative inputs before changing
+    // its cwd, retaining the original platform path representation.
+    let path = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
     let target = path.join("target");
     if !std::fs::symlink_metadata(&target).is_ok_and(|metadata| metadata.is_dir()) {
         return Ok(0);
     }
-    let before = crate::disk::measure_worktree(path).target_bytes;
+    let before = crate::disk::measure_worktree(&path).target_bytes;
 
     let has_cargo = path.join("Cargo.toml").is_file();
     let cleaned = if has_cargo && util::have("cargo") {
@@ -2439,6 +2466,11 @@ pub fn rename(
     }
     if new_branch == old_branch {
         return Ok(old_path.to_path_buf());
+    }
+    if !crate::project::is_valid_branch_name(old_branch) {
+        return Err(format!(
+            "{old_branch:?} is not a supported Git branch name; rename refused before any change"
+        ));
     }
     // Validate before any mutation: an invalid ref would fail at `git branch
     // -m` anyway, and a name Git accepts but we cannot round-trip has no
@@ -4102,6 +4134,68 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn clean_target_resolves_relative_cargo_paths_before_changing_cwd() {
+        const CHILD_ENV: &str = "THEGN_CLEAN_TARGET_RELATIVE_CHILD";
+        const RECORD_ENV: &str = "THEGN_CLEAN_TARGET_RELATIVE_RECORD";
+
+        if std::env::var_os(CHILD_ENV).is_some() {
+            clean_target(Path::new("project")).unwrap();
+            return;
+        }
+
+        let scratch = tempfile::tempdir().unwrap();
+        let bin = scratch.path().join("bin");
+        let project = scratch.path().join("project");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(project.join("target/debug")).unwrap();
+        std::fs::write(project.join("Cargo.toml"), b"[package]\n").unwrap();
+        std::fs::write(
+            project.join("rust-toolchain.toml"),
+            "[toolchain]\npath = \"/tmp/untrusted-rustup-toolchain\"\n",
+        )
+        .unwrap();
+        std::fs::write(project.join("target/debug/artifact"), b"artifact").unwrap();
+        let record = scratch.path().join("cargo-args");
+        let cargo = bin.join("cargo");
+        std::fs::write(
+            &cargo,
+            "#!/bin/sh\nprintf '%s\\n' \"$PWD\" \"$@\" > \"$THEGN_CLEAN_TARGET_RELATIVE_RECORD\"\n",
+        )
+        .unwrap();
+        crate::fsperm::make_executable_for_test(&cargo).unwrap();
+
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "worktree::tests::clean_target_resolves_relative_cargo_paths_before_changing_cwd",
+                "--nocapture",
+            ])
+            .env(CHILD_ENV, "1")
+            .env(RECORD_ENV, &record)
+            .env("PATH", &bin)
+            .current_dir(scratch.path())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "child test failed:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let arguments = std::fs::read_to_string(record).unwrap();
+        let expected = format!(
+            "/\nclean\n--manifest-path\n{}\n--target-dir\n{}\n",
+            project.join("Cargo.toml").display(),
+            project.join("target").display()
+        );
+        assert_eq!(arguments, expected);
+        assert!(project.join("target/debug/artifact").exists());
+    }
+
     #[test]
     fn clean_target_removes_artifacts_keeps_source() {
         // A non-cargo dir so clean_target takes the rm fallback (no toolchain
@@ -4152,12 +4246,13 @@ mod tests {
             &["worktree", "add", "-q", "-b", "dash-path", "--", "-wt"]
         ));
         assert!(repo.join("-wt").is_dir());
-        assert!(remove(&repo, Path::new("-wt"), "dash-path", true));
+        std::fs::write(repo.join("-wt/dirty.txt"), "keep this edit").unwrap();
+        assert!(!remove(&repo, Path::new("-wt"), "dash-path", true));
         assert!(
-            !repo.join("-wt").exists(),
-            "the checkout is really gone, not reported absent from the wrong directory"
+            repo.join("-wt/dirty.txt").exists(),
+            "a refused removal preserves the checkout and its edits"
         );
-        assert!(!branch_exists(&repo, "dash-path"));
+        assert!(branch_exists(&repo, "dash-path"), "refusal keeps the branch");
         // best-effort: test cleanup: scratch removal must never fail the test
         let _ = std::fs::remove_dir_all(&repo);
     }
@@ -4180,10 +4275,11 @@ mod tests {
             &["symbolic-ref", "HEAD", "refs/heads/-old"]
         ));
 
-        let new_path = rename(&repo, &path, "-old", "renamed", &cfg).unwrap();
-        assert!(new_path.is_dir());
-        assert!(!branch_exists(&repo, "-old"));
-        assert!(branch_exists(&repo, "renamed"));
+        let error = rename(&repo, &path, "-old", "renamed", &cfg).unwrap_err();
+        assert!(error.contains("not a supported Git branch name"), "{error}");
+        assert!(path.is_dir(), "unsupported old branch keeps its checkout");
+        assert!(branch_exists(&repo, "-old"));
+        assert!(!branch_exists(&repo, "renamed"));
         // best-effort: test cleanup: scratch removal must never fail the test
         let _ = std::fs::remove_dir_all(&repo);
     }
