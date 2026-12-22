@@ -2170,12 +2170,16 @@ pub fn sealed_home_allowlist(home: &Path) -> Vec<Mount> {
     let Ok(canon_home) = home.canonicalize() else {
         return Vec::new();
     };
-    let entries = deny_entries(&deny_homes(&canon_home));
+    let mut entries: Option<Vec<PathBuf>> = None;
     SEALED_HOME_ALLOW
         .iter()
         .filter_map(|rel| {
             let target = home.join(rel).canonicalize().ok()?;
-            (target.is_file() && sealed_target_ok(&target, &canon_home, &entries)).then(|| Mount {
+            if !target.is_file() {
+                return None;
+            }
+            let entries = entries.get_or_insert_with(|| deny_entries(&deny_homes(&canon_home)));
+            sealed_target_ok(&target, &canon_home, entries.as_slice()).then(|| Mount {
                 host: target.to_string_lossy().into_owned(),
                 dest: home.join(rel).to_string_lossy().into_owned(),
                 ro: true,
@@ -3781,10 +3785,24 @@ mod tests {
         assert_eq!(deny_entries_builds() - before, 1);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn sealed_home_allowlist_skips_the_deny_list_without_regular_files() {
+        // No allowlist file exists (or the path is not a regular file), so
+        // there is no target to judge and no deny-list build at all.
+        let home = private_tempdir();
+        let before = deny_entries_builds();
+        assert!(sealed_home_allowlist(home.path()).is_empty());
+        std::fs::create_dir(home.path().join(".zshrc")).unwrap();
+        assert!(sealed_home_allowlist(home.path()).is_empty());
+        assert_eq!(deny_entries_builds() - before, 0);
+    }
+
     #[test]
     fn scoped_issue_handoff_mount_resolves_the_deny_list_once() {
         use sha2::Digest;
 
+        let _state = crate::testenv::IsolatedState::new();
         let worktree = tempfile::tempdir().expect("worktree");
         let root = worktree.path().canonicalize().expect("canonical worktree");
         #[cfg(unix)]
