@@ -1596,8 +1596,9 @@ const SEALED_HOME_ALLOW: &[&str] = &[
 /// approved non-secret root (the home itself minus the deny list, or the Nix
 /// store / `/usr` / `/etc`), not under a denied path, and not an *ancestor* of
 /// one (a link to `~/.config` would drag `~/.config/gh` in with it).
-fn sealed_target_ok(target: &Path, home: &Path) -> bool {
-    !sealed_deny_hit(target, &deny_homes(home))
+/// `entries` is `deny_entries(&deny_homes(home))`, resolved once by the caller.
+fn sealed_target_ok(target: &Path, home: &Path, entries: &[PathBuf]) -> bool {
+    !sealed_deny_hit(target, entries)
         && (target.starts_with(home) || SEALED_ABS_APPROVED.iter().any(|r| target.starts_with(r)))
 }
 
@@ -1636,7 +1637,11 @@ fn deny_homes(home: &Path) -> Vec<PathBuf> {
 
 /// Every deny entry (absolute) for the given home spellings, including thegn's
 /// own state dir wherever `XDG_STATE_HOME` puts it.
+/// Building this reads and parses the Atuin config, so callers resolve it once
+/// per check rather than once per path spelling or allowlist entry.
 fn deny_entries(homes: &[PathBuf]) -> Vec<PathBuf> {
+    #[cfg(test)]
+    count_deny_entries_build();
     let mut entries = homes
         .iter()
         .flat_map(|h| SEALED_HOME_DENY.iter().map(move |d| h.join(d)))
@@ -1709,9 +1714,23 @@ fn deny_covers(target: &Path, entries: &[PathBuf]) -> bool {
     !managed_account_exempt(target) && entries.iter().any(|d| d.starts_with(target))
 }
 
-fn sealed_deny_hit(target: &Path, homes: &[PathBuf]) -> bool {
-    let e = deny_entries(homes);
-    deny_inside(target, &e) || deny_covers(target, &e)
+fn sealed_deny_hit(target: &Path, entries: &[PathBuf]) -> bool {
+    deny_inside(target, entries) || deny_covers(target, entries)
+}
+
+#[cfg(test)]
+thread_local! {
+    static DENY_ENTRIES_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn count_deny_entries_build() {
+    DENY_ENTRIES_BUILDS.with(|count| count.set(count.get() + 1));
+}
+
+#[cfg(test)]
+fn deny_entries_builds() -> usize {
+    DENY_ENTRIES_BUILDS.with(std::cell::Cell::get)
 }
 
 /// Whether a path would be unsafe in a systemd `BindPaths=`/OCI `-v` spec, which
@@ -1888,10 +1907,10 @@ pub(crate) fn path_reaches_protected(path: &Path, protected: &[PathBuf]) -> bool
 /// an ancestor of it. Sealed panes drop such entries: `mounts` is the extension
 /// point for the allowlist, never a way to bring `~/.gnupg` or `~/.ssh` back.
 pub fn sealed_denies_mount(m: &Mount, home: &Path) -> bool {
-    let homes = deny_homes(home);
+    let entries = deny_entries(&deny_homes(home));
     [&m.host, &m.dest]
         .iter()
-        .any(|p| spellings(p).iter().any(|s| sealed_deny_hit(s, &homes)))
+        .any(|p| spellings(p).iter().any(|s| sealed_deny_hit(s, &entries)))
 }
 
 /// A mount whose host path or destination lies inside the deny list (the final
@@ -1989,7 +2008,8 @@ pub(crate) fn sealed_mount_still_ok_for_worktree(
             .any(|rel| Path::new(&m.dest) == home.join(rel));
     if from_allowlist {
         let canon_home = home.canonicalize().unwrap_or_else(|_| home.to_path_buf());
-        return sealed_target_ok(&resolve_lenient(Path::new(&m.host)), &canon_home);
+        let entries = deny_entries(&deny_homes(&canon_home));
+        return sealed_target_ok(&resolve_lenient(Path::new(&m.host)), &canon_home, &entries);
     }
     true
 }
@@ -2011,7 +2031,8 @@ fn scoped_issue_handoff_mount(mount: &Mount, home: &Path, worktree: &Path) -> bo
     let hash = crate::util::hex_lower(sha2::Sha256::digest(root_bytes));
     let state_root = absolute_state_home().join("thegn");
     let destination = Path::new(&mount.dest);
-    if deny_entries(&deny_homes(home)).iter().any(|denied| {
+    let denied_entries = deny_entries(&deny_homes(home));
+    if denied_entries.iter().any(|denied| {
         denied != &state_root
             && (destination.starts_with(denied) || denied.starts_with(destination))
     }) {
@@ -2048,7 +2069,7 @@ fn scoped_issue_handoff_mount(mount: &Mount, home: &Path, worktree: &Path) -> bo
     {
         return false;
     }
-    !deny_entries(&deny_homes(home)).iter().any(|denied| {
+    !denied_entries.iter().any(|denied| {
         denied != &state_root && (expected.starts_with(denied) || denied.starts_with(&expected))
     })
 }
@@ -2149,11 +2170,12 @@ pub fn sealed_home_allowlist(home: &Path) -> Vec<Mount> {
     let Ok(canon_home) = home.canonicalize() else {
         return Vec::new();
     };
+    let entries = deny_entries(&deny_homes(&canon_home));
     SEALED_HOME_ALLOW
         .iter()
         .filter_map(|rel| {
             let target = home.join(rel).canonicalize().ok()?;
-            (target.is_file() && sealed_target_ok(&target, &canon_home)).then(|| Mount {
+            (target.is_file() && sealed_target_ok(&target, &canon_home, &entries)).then(|| Mount {
                 host: target.to_string_lossy().into_owned(),
                 dest: home.join(rel).to_string_lossy().into_owned(),
                 ro: true,
@@ -3725,5 +3747,72 @@ mod tests {
             first.path(),
             true,
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sealed_denies_mount_resolves_the_deny_list_once() {
+        // Each deny-list build reads and parses the Atuin config; one mount
+        // check (two paths x two spellings) must build it once, not per spelling.
+        let home = private_tempdir();
+        let mount = Mount {
+            host: "/srv/data".into(),
+            dest: "/srv/view".into(),
+            ro: true,
+            cache: false,
+        };
+        let before = deny_entries_builds();
+        assert!(!sealed_denies_mount(&mount, home.path()));
+        assert_eq!(deny_entries_builds() - before, 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sealed_home_allowlist_resolves_the_deny_list_once() {
+        // The allowlist used to rebuild the deny list (and reread /etc/passwd)
+        // for every present dotfile.
+        let home = private_tempdir();
+        for rel in [".zshrc", ".bashrc", ".profile"] {
+            std::fs::write(home.path().join(rel), "").unwrap();
+        }
+        let before = deny_entries_builds();
+        let allowlist = sealed_home_allowlist(home.path());
+        assert_eq!(allowlist.len(), 3, "{allowlist:?}");
+        assert_eq!(deny_entries_builds() - before, 1);
+    }
+
+    #[test]
+    fn scoped_issue_handoff_mount_resolves_the_deny_list_once() {
+        use sha2::Digest;
+
+        let worktree = tempfile::tempdir().expect("worktree");
+        let root = worktree.path().canonicalize().expect("canonical worktree");
+        #[cfg(unix)]
+        let root_bytes = {
+            use std::os::unix::ffi::OsStrExt;
+            root.as_os_str().as_bytes().to_vec()
+        };
+        #[cfg(not(unix))]
+        let root_bytes = root.to_string_lossy().into_owned().into_bytes();
+        let path = absolute_state_home()
+            .join("thegn/worktrees")
+            .join(crate::util::hex_lower(sha2::Sha256::digest(root_bytes)))
+            .join("pipeline/THE-9301")
+            .to_string_lossy()
+            .into_owned();
+        std::fs::create_dir_all(&path).expect("host-provisioned handoff");
+        let handoff = Mount {
+            host: path.clone(),
+            dest: path,
+            ro: false,
+            cache: false,
+        };
+        let before = deny_entries_builds();
+        assert!(scoped_issue_handoff_mount(
+            &handoff,
+            Path::new("/home/test"),
+            &root
+        ));
+        assert_eq!(deny_entries_builds() - before, 1);
     }
 }
