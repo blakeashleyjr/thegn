@@ -1,6 +1,6 @@
 use super::{
-    Buffer, Editor, Rect, UiEngine, actions, effective_field_height, field_height,
-    field_label_width, rows,
+    Buffer, Editor, Rect, UiEngine, actions, display_safe, effective_field_height, field_height,
+    field_label_width, rows, widgets,
 };
 use tg_kit::Tok;
 use tg_kit::ratatui::{
@@ -9,18 +9,18 @@ use tg_kit::ratatui::{
     widgets::{Block, Borders, Paragraph, Widget as RenderWidget, Wrap},
 };
 use thegn_core::plugin_api::StyleRole;
-use thegn_core::plugin_app::{FieldKind, PresentationState, TableColumn, Widget};
+use thegn_core::plugin_app::{FieldKind, PresentationState, TableColumn, TableRow, Widget};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 pub(super) fn paint(ui: &UiEngine, buf: &mut Buffer) {
-    let widgets = ui.widgets();
-    let focused = widgets.get(ui.focus).map(|w| w.id());
+    let widgets = widgets(ui.view.as_ref());
+    let focused = widgets.get(ui.focus).copied().map(|w| w.id());
     if ui.view.is_none() {
         Paragraph::new(format!("Waiting for plugin{}", ui.glyphs.ellipsis)).render(ui.area, buf);
         return;
     }
-    for w in &widgets {
+    for &w in &widgets {
         let Some(area) = ui.layout.get(w.id()).copied() else {
             continue;
         };
@@ -37,21 +37,30 @@ pub(super) fn paint(ui: &UiEngine, buf: &mut Buffer) {
             ..
         } = w
         {
+            let max_x = usize::from(area.width.min(*width));
+            let max_y = usize::from(area.height.min(*height));
             for c in cells {
-                let glyph_width = UnicodeWidthStr::width(c.span.text.as_str()) as u16;
-                if c.x + glyph_width <= area.width.min(*width) && c.y < area.height.min(*height) {
+                let cell_width = UnicodeWidthStr::width(c.span.text.as_str());
+                let x = usize::from(c.x);
+                let y = usize::from(c.y);
+                if cell_width == 0 || x >= max_x || y >= max_y {
+                    continue;
+                }
+                let width = cell_width.min(max_x - x);
+                let text = clip_columns(c.span.text.as_str(), 0, width);
+                if !text.is_empty() {
                     buf.set_stringn(
-                        area.x + c.x,
-                        area.y + c.y,
-                        &c.span.text,
-                        glyph_width as usize,
+                        area.x.saturating_add(c.x),
+                        area.y.saturating_add(c.y),
+                        &text,
+                        width,
                         role(ui, c.span.role),
                     );
                 }
             }
             continue;
         }
-        let title = match w {
+        let title = display_safe(match w {
             Widget::Text { title, .. }
             | Widget::Form { title, .. }
             | Widget::List { title, .. }
@@ -61,7 +70,7 @@ pub(super) fn paint(ui: &UiEngine, buf: &mut Buffer) {
             Widget::Progress { label, .. } => label.as_str(),
             Widget::Confirm { .. } => "Confirm",
             _ => "Actions",
-        };
+        });
         let border = ui.theme.fg(if focus { Tok::Accent } else { Tok::Border });
         let block = Block::default()
             .borders(Borders::ALL)
@@ -73,7 +82,10 @@ pub(super) fn paint(ui: &UiEngine, buf: &mut Buffer) {
         let mut offset = 0;
         match w {
             Widget::Text { id, text, .. } => {
-                lines = text.lines().map(|l| Line::raw(l.to_string())).collect();
+                lines = text
+                    .lines()
+                    .map(|l| Line::raw(display_safe(l).into_owned()))
+                    .collect();
                 offset = *ui.scroll.get(id).unwrap_or(&0);
             }
             Widget::Form {
@@ -99,7 +111,7 @@ pub(super) fn paint(ui: &UiEngine, buf: &mut Buffer) {
                         } else {
                             Tok::Text
                         });
-                        let label = format!("{prefix}{}{marker}: ", f.label);
+                        let label = format!("{prefix}{}{marker}: ", display_safe(&f.label));
                         if f.multiline {
                             draw_line(buf, inner, y, state.scroll, &Line::styled(label, base));
                             y += 1;
@@ -159,8 +171,10 @@ pub(super) fn paint(ui: &UiEngine, buf: &mut Buffer) {
                                 f.choices
                                     .iter()
                                     .find(|c| c.value == editor.text())
-                                    .map(|c| format!("◀ {} ▶", c.label))
-                                    .unwrap_or_else(|| format!("[unavailable: {}]", editor.text()))
+                                    .map(|c| format!("◀ {} ▶", display_safe(&c.label)))
+                                    .unwrap_or_else(|| {
+                                        format!("[unavailable: {}]", display_safe(editor.text()))
+                                    })
                             } else if f.kind == FieldKind::Toggle {
                                 format!("[{}]", if editor.text() == "true" { "x" } else { " " })
                             } else {
@@ -201,7 +215,10 @@ pub(super) fn paint(ui: &UiEngine, buf: &mut Buffer) {
                                 inner,
                                 y,
                                 state.scroll,
-                                &Line::styled(format!("  {}", f.helper), ui.theme.fg(Tok::Dim)),
+                                &Line::styled(
+                                    format!("  {}", display_safe(&f.helper)),
+                                    ui.theme.fg(Tok::Dim),
+                                ),
                             );
                             y += 1;
                         }
@@ -216,7 +233,10 @@ pub(super) fn paint(ui: &UiEngine, buf: &mut Buffer) {
                                 inner,
                                 y,
                                 state.scroll,
-                                &Line::styled(format!("  {error}"), ui.theme.fg(Tok::Red)),
+                                &Line::styled(
+                                    format!("  {}", display_safe(error)),
+                                    ui.theme.fg(Tok::Red),
+                                ),
                             );
                             y += 1;
                         }
@@ -230,7 +250,10 @@ pub(super) fn paint(ui: &UiEngine, buf: &mut Buffer) {
                             if state.pending {
                                 format!("Saving{} (typing is preserved)", ui.glyphs.ellipsis)
                             } else {
-                                format!("Ctrl+Enter: {submit} | Tab: next | Esc: cancel")
+                                format!(
+                                    "Ctrl+Enter: {} | Tab: next | Esc: cancel",
+                                    display_safe(submit)
+                                )
                             },
                             ui.theme.fg(Tok::Dim),
                         ),
@@ -239,7 +262,7 @@ pub(super) fn paint(ui: &UiEngine, buf: &mut Buffer) {
                 continue;
             }
             Widget::Confirm { message, .. } => {
-                lines.push(Line::raw(message.clone()));
+                lines.push(Line::raw(display_safe(message).into_owned()));
                 lines.push(Line::styled(
                     "Enter: confirm | Esc: cancel",
                     ui.theme.fg(Tok::Dim),
@@ -252,13 +275,13 @@ pub(super) fn paint(ui: &UiEngine, buf: &mut Buffer) {
                 ..
             } => {
                 let progress = match (current, total) {
-                    (Some(c), Some(t)) => format!("{label}: {c}/{t}"),
-                    (Some(c), None) => format!("{label}: {c}"),
-                    _ => format!("{label}{}", ui.glyphs.ellipsis),
+                    (Some(c), Some(t)) => format!("{}: {c}/{t}", display_safe(label)),
+                    (Some(c), None) => format!("{}: {c}", display_safe(label)),
+                    _ => format!("{}{}", display_safe(label), ui.glyphs.ellipsis),
                 };
                 lines.push(Line::styled(progress, ui.theme.fg(Tok::Accent)));
                 for r in rows(w, selection) {
-                    lines.push(Line::raw(format!("> {}", r.label)));
+                    lines.push(Line::raw(format!("> {}", display_safe(&r.label))));
                 }
             }
             Widget::Presentation { message, state, .. } => {
@@ -269,11 +292,11 @@ pub(super) fn paint(ui: &UiEngine, buf: &mut Buffer) {
                     _ => Tok::Dim,
                 };
                 lines.push(Line::styled(
-                    format!("{state:?}: {message}"),
+                    format!("{state:?}: {}", display_safe(message)),
                     ui.theme.fg(tok),
                 ));
                 for r in rows(w, selection) {
-                    lines.push(Line::raw(format!("> {}", r.label)));
+                    lines.push(Line::raw(format!("> {}", display_safe(&r.label))));
                 }
             }
             _ => {
@@ -286,6 +309,20 @@ pub(super) fn paint(ui: &UiEngine, buf: &mut Buffer) {
                 let header = usize::from(matches!(w, Widget::Table { .. }));
                 let available = (inner.height as usize).saturating_sub(header);
                 let start = selected.saturating_sub(available.saturating_sub(1));
+                let table_rows: &[TableRow] = if let Widget::Table {
+                    rows: table_rows, ..
+                } = w
+                {
+                    table_rows.as_slice()
+                } else {
+                    &[]
+                };
+                let tree_parents: Option<std::collections::BTreeSet<&str>> =
+                    if let Widget::Tree { items, .. } = w {
+                        Some(items.iter().filter_map(|i| i.parent.as_deref()).collect())
+                    } else {
+                        None
+                    };
                 if let Widget::Table { columns, .. } = w {
                     let labels = columns
                         .iter()
@@ -298,7 +335,7 @@ pub(super) fn paint(ui: &UiEngine, buf: &mut Buffer) {
                                 } else {
                                     " "
                                 },
-                                c.label
+                                display_safe(&c.label)
                             )
                         })
                         .collect::<Vec<_>>();
@@ -321,8 +358,8 @@ pub(super) fn paint(ui: &UiEngine, buf: &mut Buffer) {
                     } else {
                         " "
                     };
-                    let tree = if let Widget::Tree { items, .. } = w {
-                        if items.iter().any(|i| i.parent.as_deref() == Some(&r.id)) {
+                    let tree = if let Some(parents) = &tree_parents {
+                        if parents.contains(r.id.as_str()) {
                             if selection.is_some_and(|s| s.expanded.contains(&r.id)) {
                                 format!("{} ", ui.glyphs.caret_open)
                             } else {
@@ -334,10 +371,9 @@ pub(super) fn paint(ui: &UiEngine, buf: &mut Buffer) {
                     } else {
                         String::new()
                     };
-                    let text = if let Widget::Table { columns, rows, .. } = w {
-                        let cells = rows
-                            .iter()
-                            .find(|row| row.id == r.id)
+                    let text = if let Widget::Table { columns, .. } = w {
+                        let cells = table_rows
+                            .get(i)
                             .map(|row| row.cells.as_slice())
                             .unwrap_or(&[]);
                         format!(
@@ -350,7 +386,11 @@ pub(super) fn paint(ui: &UiEngine, buf: &mut Buffer) {
                             )
                         )
                     } else {
-                        format!("{marker} {}{tree}{}", "  ".repeat(r.depth.min(12)), r.label)
+                        format!(
+                            "{marker} {}{tree}{}",
+                            "  ".repeat(r.depth.min(12)),
+                            display_safe(&r.label)
+                        )
                     };
                     lines.push(Line::styled(
                         clip_columns(
@@ -397,9 +437,9 @@ pub(super) fn paint(ui: &UiEngine, buf: &mut Buffer) {
                         format!(
                             "{}{}{}",
                             if i == s.action { "> " } else { "  " },
-                            a.label,
+                            display_safe(&a.label),
                             if a.disabled {
-                                format!(" ({})", a.disabled_reason)
+                                format!(" ({})", display_safe(&a.disabled_reason))
                             } else {
                                 String::new()
                             }
@@ -432,7 +472,8 @@ pub(super) fn paint(ui: &UiEngine, buf: &mut Buffer) {
                 inner.width.saturating_sub(8) as usize
             )
         ))];
-        if let Some(Widget::Form { fields, .. }) = widgets.iter().find(|w| w.id() == popup.widget)
+        if let Some(Widget::Form { fields, .. }) =
+            widgets.iter().copied().find(|w| w.id() == popup.widget)
             && let Some(f) = fields.iter().find(|f| f.id == popup.field)
         {
             let query = popup.query.text().to_lowercase();
@@ -454,7 +495,7 @@ pub(super) fn paint(ui: &UiEngine, buf: &mut Buffer) {
                     format!(
                         "{}{}{}",
                         if i == popup.index { "> " } else { "  " },
-                        c.label,
+                        display_safe(&c.label),
                         if c.disabled { " (unavailable)" } else { "" }
                     ),
                     ui.theme.fg(if c.disabled { Tok::Dim } else { Tok::Text }),
@@ -495,23 +536,29 @@ pub(super) fn paint(ui: &UiEngine, buf: &mut Buffer) {
         if let Some((scope, widget, instance)) = records.get(ui.recovery_index) {
             lines.push(Line::styled(
                 format!(
-                    "Record {}/{} {} scope: {scope} {} form: {widget} {} instance: {instance}",
+                    "Record {}/{} {} scope: {} {} form: {} {} instance: {}",
                     ui.recovery_index + 1,
                     records.len(),
                     ui.glyphs.middot,
+                    display_safe(scope),
                     ui.glyphs.middot,
+                    display_safe(widget),
                     ui.glyphs.middot,
+                    display_safe(instance),
                 ),
                 ui.theme.fg(Tok::Amber),
             ));
             if let Some(values) = ui.recovery_values(scope, widget, instance) {
                 for (id, value) in values {
-                    lines.push(Line::styled(format!("{id}:"), ui.theme.fg(Tok::Accent)));
+                    lines.push(Line::styled(
+                        format!("{}:", display_safe(&id)),
+                        ui.theme.fg(Tok::Accent),
+                    ));
                     lines.extend(
                         value
                             .lines()
                             .chain(std::iter::once(""))
-                            .map(|line| Line::raw(line.to_string())),
+                            .map(|line| Line::raw(display_safe(line).into_owned())),
                     );
                 }
             }
@@ -553,7 +600,9 @@ fn role(ui: &UiEngine, r: StyleRole) -> Style {
 fn clip_columns(s: &str, skip: usize, width: usize) -> String {
     let mut col = 0;
     let mut out = String::new();
-    for g in s.graphemes(true) {
+    for raw in s.graphemes(true) {
+        let clean = display_safe(raw);
+        let g = clean.as_ref();
         let w = if g == "\t" {
             4 - col % 4
         } else {
@@ -574,6 +623,37 @@ fn clip_columns(s: &str, skip: usize, width: usize) -> String {
     out
 }
 
+/// The byte offset and text of row `line`, only when `selection` reaches into it.
+///
+/// Rows break at a `\n` that is its own grapheme (a `\r\n` pair is one grapheme and does not
+/// break), so the returned slice segments exactly as it does inside the whole text. The scan stops
+/// at the target row, or as soon as a row starts at or past the selection end, so painting one row
+/// never segments the rest of a large field.
+fn selected_line<'a>(
+    text: &'a str,
+    selection: &std::ops::Range<usize>,
+    line: usize,
+) -> Option<(usize, &'a str)> {
+    let bytes = text.as_bytes();
+    let breaks = bytes
+        .iter()
+        .enumerate()
+        .filter(|&(i, b)| *b == b'\n' && (i == 0 || bytes[i - 1] != b'\r'))
+        .map(|(i, _)| i)
+        .chain(std::iter::once(text.len()));
+    let mut start = 0usize;
+    for (index, end) in breaks.enumerate() {
+        if start >= selection.end {
+            return None;
+        }
+        if index == line {
+            return (selection.start < end).then(|| (start, &text[start..end]));
+        }
+        start = end + 1;
+    }
+    None
+}
+
 fn draw_editor_selection(
     buf: &mut Buffer,
     x: u16,
@@ -586,24 +666,23 @@ fn draw_editor_selection(
     let Some(selection) = e.selection() else {
         return;
     };
-    let mut line_index = 0;
+    let Some((line_start, text)) = selected_line(e.text(), &selection, line) else {
+        return;
+    };
     let mut col = 0usize;
-    for (byte, g) in e.text().grapheme_indices(true) {
-        if g == "\n" {
-            line_index += 1;
-            col = 0;
-            continue;
+    for (offset, raw) in text.grapheme_indices(true) {
+        let byte = line_start + offset;
+        if byte >= selection.end {
+            break;
         }
+        let clean = display_safe(raw);
+        let g = clean.as_ref();
         let width = if g == "\t" {
             4 - col % 4
         } else {
             UnicodeWidthStr::width(g)
         };
-        if line_index == line
-            && byte >= selection.start
-            && byte < selection.end
-            && col >= e.scroll_column
-        {
+        if byte >= selection.start && col >= e.scroll_column {
             let cx = x.saturating_add((col - e.scroll_column).min(u16::MAX as usize) as u16);
             if cx.saturating_add(width as u16) <= right && buf.area.contains((cx, y).into()) {
                 Span::styled(
@@ -679,5 +758,77 @@ mod tests {
         let far = table_text(&cols, &cells, 12, 60000);
         assert_eq!(far.len(), 12);
         assert!(far.chars().all(|c| c == ' '));
+    }
+
+    /// The pre-fix row walk: segment the whole text and collect the selected bytes of `line`.
+    fn reference_selected(
+        text: &str,
+        selection: &std::ops::Range<usize>,
+        line: usize,
+    ) -> Vec<usize> {
+        let mut row = 0;
+        let mut out = Vec::new();
+        for (byte, raw) in text.grapheme_indices(true) {
+            if raw == "\n" {
+                row += 1;
+            } else if row == line && selection.contains(&byte) {
+                out.push(byte);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn selected_line_matches_the_whole_text_walk() {
+        for text in [
+            "",
+            "one",
+            "one\ntwo\nthree",
+            "\n\nx\n",
+            "a\tb\n界界\ne\u{301}f",
+            "cr\r\nlf\nlone\rcr\r\r\nend",
+        ] {
+            let bounds: Vec<usize> = (0..=text.len())
+                .filter(|i| text.is_char_boundary(*i))
+                .collect();
+            for &from in &bounds {
+                for &to in bounds.iter().filter(|to| **to > from) {
+                    let selection = from..to;
+                    for line in 0..6 {
+                        let got: Vec<usize> = selected_line(text, &selection, line)
+                            .into_iter()
+                            .flat_map(|(start, row)| {
+                                row.grapheme_indices(true).map(move |(i, _)| start + i)
+                            })
+                            .filter(|byte| selection.contains(byte))
+                            .collect();
+                        assert_eq!(
+                            got,
+                            reference_selected(text, &selection, line),
+                            "{text:?} {selection:?} line {line}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn selected_line_returns_one_row_and_skips_rows_outside_the_selection() {
+        let row = "x".repeat(100);
+        let text = vec![row.as_str(); 300].join("\n");
+        // Row 2 starts at byte 202; select ten bytes of it.
+        let selection = 210..220;
+        assert_eq!(
+            selected_line(&text, &selection, 2),
+            Some((202, row.as_str()))
+        );
+        // Rows before, after and far past the selection are never handed to the painter.
+        for line in [0, 1, 3, 299, 300, 5000] {
+            assert_eq!(selected_line(&text, &selection, line), None, "line {line}");
+        }
+        // A selection ending exactly at a row start does not reach into that row.
+        assert_eq!(selected_line(&text, &(150..202), 2), None);
+        assert_eq!(selected_line(&text, &(150..203), 2), Some((202, &*row)));
     }
 }

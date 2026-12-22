@@ -48,17 +48,26 @@ fn lead_target(verb: Verb, body: &Value) -> String {
 }
 
 /// The user-level view topic whose data a Lead-surface verb returns, if any.
-/// `notifications.list` is the inbox itself and `overview.get` folds the same
-/// rows into its attention list, so a pairing needs the `notifications` topic
-/// for either, exactly as `views.get notifications` does.
+/// For an ordinary pairing, `notifications.list` is the inbox itself and
+/// `overview.get` folds the same rows into its attention list, so the pairing
+/// needs the `notifications` topic for either, exactly as
+/// `views.get notifications` does. A paired device's filtered `overview.get`
+/// is exempt (see `inbox_refused`); its `notifications.list` is not.
 const INBOX_TOPIC: &str = "notifications";
 
 /// Whether `ctx` may not call `verb` because it would read the notification
 /// inbox without the pairing's `--allow-topic notifications` grant. The local
 /// OWNER and the Lead (confined by design, never topic-scoped) are exempt; an
 /// in-process dispatch admitted for a remote sender is neither.
+///
+/// A paired device's `overview.get` is exempt too: its reply is rebuilt from
+/// the policy's own worktrees alone and carries no inbox row, so there is
+/// nothing for the topic to guard. Without this the default phone policy
+/// names a capability that every phone is refused.
 fn inbox_refused(verb: Verb, ctx: &super::auth::AuthCtx) -> bool {
+    let device_filtered = verb == Verb::OverviewGet && ctx.device.is_some();
     matches!(verb, Verb::NotificationsList | Verb::OverviewGet)
+        && !device_filtered
         && !ctx.is_local_owner()
         && !ctx.lead_confined
         && !ctx.allows_user_topic(INBOX_TOPIC)
@@ -102,7 +111,9 @@ async fn lead_post(
     if !body.is_object() {
         return bad_request("request body must be a JSON object");
     }
-    if verb == Verb::OverviewGet && let Some(device) = &ctx.device {
+    if verb == Verb::OverviewGet
+        && let Some(device) = &ctx.device
+    {
         let mut request_body = body;
         if let Some(object) = request_body.as_object_mut() {
             drop(object.remove("workspace"));
@@ -253,6 +264,19 @@ mod tests {
             Verb::ProducersStatus,
             &pairing("phone", false, &[])
         ));
+    }
+
+    /// A device's overview is rebuilt without any inbox row, so the topic
+    /// gate does not apply to it; the inbox itself stays gated.
+    #[test]
+    fn a_device_overview_needs_no_notifications_topic_but_its_inbox_does() {
+        let mut device = pairing("phone", false, &[]);
+        device.device = Some(crate::control::auth::DeviceCtx {
+            policy: thegn_core::device_policy::DevicePolicy::phone_default(["/work"]),
+            bound_peer: Some("device-peer".into()),
+        });
+        assert!(!inbox_refused(Verb::OverviewGet, &device));
+        assert!(inbox_refused(Verb::NotificationsList, &device));
     }
 
     fn verb_capability(verb: Verb) -> &'static str {

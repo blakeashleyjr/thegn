@@ -1547,7 +1547,7 @@ fn automatic_prewarm_drains_host_result_without_spawning_or_evaluating() {
                 relaunch: crate::handlers::worktree_launch::RelaunchOutcome::NotAttempted,
                 attach: Vec::new(),
                 remote: false,
-                remembered_agent: None,
+                provider_routes: Default::default(),
             })
             .unwrap();
 
@@ -3402,6 +3402,226 @@ fn compose_spec_clean_shell_choice_uses_rc_free_shell() {
 }
 
 #[test]
+fn host_shell_pane_ignores_a_repo_sandbox_shell_override() {
+    let cfg = Config::default();
+    let loc = GitLoc::from_db("/wt/x", None);
+    let mut sb = outcome_for(None, false, None);
+    sb.shell = "/bin/zsh; touch /tmp/thegn-shell-injection".into();
+    let spec = compose_spec(
+        &cfg,
+        "/wt/x",
+        None,
+        "shell",
+        &loc,
+        &sb,
+        LaunchExtras::default(),
+    )
+    .expect("host shell composes");
+    let joined = spec.argv.join(" ");
+    assert!(
+        !joined.contains("touch"),
+        "host shell must ignore the sandbox override: {joined}"
+    );
+    assert!(
+        joined.contains(&shell_inner(false)),
+        "host shell uses the host login shell: {joined}"
+    );
+}
+
+#[test]
+fn host_process_launches_ignore_a_repo_sandbox_shell_override() {
+    let cfg = Config::default();
+    let loc = GitLoc::from_db("/wt/x", None);
+    let job_spec = thegn_core::sandbox::SandboxSpec {
+        backend: thegn_core::sandbox::Backend::WinJobObject,
+        placement: thegn_core::placement::Placement::Local,
+        ..thegn_core::sandbox::SandboxSpec::default()
+    };
+    let ssh_spec = thegn_core::sandbox::SandboxSpec {
+        backend: thegn_core::sandbox::Backend::None,
+        placement: thegn_core::placement::Placement::Ssh(
+            thegn_core::placement::SshPlacement::plain(
+                "example-host".into(),
+                22,
+                false,
+                thegn_core::placement::TransportKind::Ssh,
+            ),
+        ),
+        ..thegn_core::sandbox::SandboxSpec::default()
+    };
+    for (spec, is_remote) in [(job_spec, false), (ssh_spec, true)] {
+        let mut sb = outcome_for(Some(spec), is_remote, None);
+        sb.shell = "x&whoami&rem".into();
+        let composed = compose_spec(
+            &cfg,
+            "/wt/x",
+            None,
+            "shell",
+            &loc,
+            &sb,
+            LaunchExtras::default(),
+        )
+        .expect("host-process launch composes");
+        let joined = composed.argv.join(" ");
+        assert!(
+            !joined.contains("whoami"),
+            "host-process launch must ignore the sandbox shell override: {joined}"
+        );
+    }
+}
+
+#[test]
+fn contained_placements_honor_a_quoted_sandbox_shell_override() {
+    let cfg = Config::default();
+    let loc = GitLoc::from_db("/wt/x", None);
+    let k8s_spec = thegn_core::sandbox::SandboxSpec {
+        backend: thegn_core::sandbox::Backend::None,
+        placement: thegn_core::placement::Placement::K8s(thegn_core::placement::K8sPlacement {
+            kubectl: "kubectl".into(),
+            context: None,
+            namespace: None,
+            pod: "pod".into(),
+            container: None,
+            pod_template: None,
+            image: None,
+        }),
+        worktree: PathBuf::from("/wt/x"),
+        ..thegn_core::sandbox::SandboxSpec::default()
+    };
+    for mut sb in [
+        outcome_for(Some(provider_spec_with_transport()), true, None),
+        outcome_for(Some(k8s_spec), true, None),
+    ] {
+        sb.shell = "/bin/bash".into();
+        let composed = compose_spec(
+            &cfg,
+            "/wt/x",
+            None,
+            "shell",
+            &loc,
+            &sb,
+            LaunchExtras::default(),
+        )
+        .expect("contained placement composes");
+        let joined = composed.argv.join(" ");
+        assert!(
+            joined.contains("exec /bin/bash -l"),
+            "contained placement must honor the sandbox shell override: {joined}"
+        );
+    }
+}
+
+#[test]
+fn shell_inner_override_quotes_one_program_token() {
+    assert_eq!(shell_inner_override("/bin/zsh"), "exec /bin/zsh -l");
+    assert_eq!(
+        shell_inner_override("/bin/zsh; touch /tmp/x"),
+        "exec '/bin/zsh; touch /tmp/x' -l"
+    );
+}
+
+#[cfg(unix)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test fixture: re-run the umask-sensitive test as a bounded child under umask 0"
+)]
+fn run_with_permissive_umask(test_name: &str, child_env: &str, body: impl FnOnce()) {
+    if std::env::var_os(child_env).is_some() {
+        body();
+        return;
+    }
+    use std::os::unix::process::CommandExt;
+    let executable = std::env::current_exe().expect("test executable path");
+    let mut command = std::process::Command::new(executable);
+    command
+        .args(["--exact", test_name, "--nocapture"])
+        .env(child_env, "1");
+    // SAFETY: the pre-exec closure only invokes umask, which is async-signal-safe.
+    unsafe {
+        command.pre_exec(|| {
+            // SAFETY: this changes only the child process's file-creation mask.
+            libc::umask(0);
+            Ok(())
+        });
+    }
+    let output = command.output().expect("run permissive-umask child");
+    assert!(
+        output.status.success(),
+        "status={} stdout={} stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn provider_home_dirs_are_created_owner_only() {
+    run_with_permissive_umask(
+        "agent::tests::provider_home_dirs_are_created_owner_only",
+        "THEGN_PROVIDER_HOME_UMASK_CHILD",
+        || {
+            use std::os::unix::fs::PermissionsExt;
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path().join("fresh-codex-home");
+            ensure_credential_home_dirs(&[(
+                "CODEX_HOME".into(),
+                dir.to_string_lossy().into_owned(),
+            )]);
+            let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "credential home mode {mode:o}");
+        },
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn launch_creates_a_bundle_credential_home_owner_only() {
+    run_with_permissive_umask(
+        "agent::tests::launch_creates_a_bundle_credential_home_owner_only",
+        "THEGN_BUNDLE_HOME_UMASK_CHILD",
+        || {
+            use std::os::unix::fs::PermissionsExt;
+            use thegn_core::config::{Bundle, SandboxBackend};
+            use thegn_core::store::WorkspaceStore;
+
+            with_temp_state("bundle-cred-home-mode", || {
+                let root = tempfile::tempdir().unwrap();
+                let worktree = root.path().join("wt");
+                std::fs::create_dir_all(&worktree).unwrap();
+                let home = root.path().join("bundle-home");
+                let wt = worktree.to_string_lossy().into_owned();
+                let mut cfg = Config::default();
+                cfg.sandbox.enabled = false;
+                cfg.sandbox.backend = SandboxBackend::None;
+                cfg.sandbox.inject_devshell = false;
+                let bundle = Bundle {
+                    home: home.to_string_lossy().into_owned(),
+                    ..Bundle::default()
+                };
+                cfg.bundle.insert("home-mode".into(), bundle);
+                let db = Db::open().unwrap();
+                db.put_worktree("app/wt", "/x/app", &wt, "tg/wt", None, None)
+                    .unwrap();
+                thegn_core::bundle::set_active(
+                    &db,
+                    thegn_core::bundle::Bind::Worktree,
+                    &wt,
+                    None,
+                    "home-mode",
+                )
+                .unwrap();
+                drop(db);
+                launch_spec_full(&cfg, &wt, None, "shell", false, LaunchExtras::default())
+                    .expect("host launch with bundle home");
+                let mode = std::fs::metadata(&home).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o700, "bundle credential home mode {mode:o}");
+            });
+        },
+    );
+}
+
+#[test]
 fn prepare_macos_host_launch_warns_once_for_each_unenforceable_resource_limit() {
     let mut cfg = Config::default();
     // Host-semantics fixture: a `sealed` profile refuses a host landing.
@@ -4922,6 +5142,96 @@ fn auto_provision_sandbox_refuses_an_unreadable_provider_location() {
 }
 
 #[test]
+fn auto_provision_sandbox_reads_location_and_pool_through_one_handle() {
+    // THE-3822: the pool check and the location read used to open the state DB
+    // separately. They now share the handle the location read opens, so the
+    // whole pre-provider stretch costs the sandbox-name and owner resolutions'
+    // opens plus exactly one.
+    use thegn_core::config::{Config, EnvConfig, EnvProviderConfig, PlacementMode};
+    use thegn_core::store::WorkspaceStore;
+
+    let _state = crate::testenv::IsolatedState::new();
+    let dir = tempfile::tempdir().unwrap();
+    let wt = dir.path().to_string_lossy().into_owned();
+    let db = Db::open().unwrap();
+    db.put_worktree("app/wt", &wt, &wt, "main", None, None)
+        .unwrap();
+    drop(db);
+    let cfg = Config {
+        env: [(
+            "cloud".into(),
+            EnvConfig {
+                placement: PlacementMode::Provider,
+                provider: EnvProviderConfig {
+                    api_version: None,
+                    auto_provision: true,
+                    id: "sbx-test".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )]
+        .into(),
+        ..Config::default()
+    };
+
+    let before = thegn_core::db_open_stats::total_opens();
+    let name = crate::provider_factory::provider_sandbox_name_checked(&cfg, &wt, "cloud")
+        .expect("the sandbox name resolves");
+    assert_eq!(name.as_deref(), Some("sbx-test"));
+    let name_opens = thegn_core::db_open_stats::total_opens() - before;
+    let before = thegn_core::db_open_stats::total_opens();
+    let _ = crate::provider_factory::provider_sandbox_owner(&cfg, &wt, "cloud");
+    let owner_opens = thegn_core::db_open_stats::total_opens() - before;
+
+    let before = thegn_core::db_open_stats::total_opens();
+    let result = auto_provision_sandbox(&cfg, "cloud", &wt);
+    let opens = thegn_core::db_open_stats::total_opens() - before;
+    assert!(
+        matches!(&result, Err(error) if format!("{error:#}").contains("could not be built")),
+        "an unbuildable provider stops right after the shared reads: {:?}",
+        result.as_ref().err()
+    );
+    assert_eq!(
+        opens,
+        name_opens + owner_opens + 1,
+        "the location read and the pool check share one open"
+    );
+}
+
+#[test]
+fn late_sandbox_selection_reads_repo_root_and_profile_through_one_handle() {
+    // THE-3822: after ensure_exists_with_object, the repo-root lookup and the
+    // sandbox profile selection used to open the state DB separately. They now
+    // share one handle, released before the egress API calls.
+    use thegn_core::config::SandboxProfile;
+    use thegn_core::store::WorkspaceStore;
+
+    let _state = crate::testenv::IsolatedState::new();
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    let wt = dir.path().join("wt");
+    let repo_text = repo.to_string_lossy().into_owned();
+    let wt_text = wt.to_string_lossy().into_owned();
+    let db = Db::open().unwrap();
+    db.put_worktree("app/wt", &repo_text, &wt_text, "main", None, None)
+        .unwrap();
+    db.set_worktree_sandbox_profile(&wt_text, Some(SandboxProfile::Sealed))
+        .unwrap();
+    drop(db);
+
+    let before = thegn_core::db_open_stats::total_opens();
+    let (repo_root, selection) = late_sandbox_selection(&wt_text, "cloud");
+    let opens = thegn_core::db_open_stats::total_opens() - before;
+
+    assert_eq!(opens, 1, "the repo root and profile share one open");
+    assert_eq!(repo_root, PathBuf::from(&repo_text));
+    let selection = selection.expect("the stored profile selection resolves");
+    assert_eq!(selection.name.as_deref(), Some("cloud"));
+    assert_eq!(selection.profile, Some(SandboxProfile::Sealed));
+}
+
+#[test]
 fn provision_provider_env_named_refuses_an_unreadable_provider_location() {
     use thegn_core::config::{Config, EnvConfig, EnvProviderConfig, PlacementMode};
     use thegn_core::store::WorkspaceStore;
@@ -5184,6 +5494,131 @@ fn record_provider_worktree() -> (tempfile::TempDir, String) {
     (dir, wt)
 }
 
+use crate::provider_route::{ProviderPaneRoute, ProviderPaneRoutes};
+
+const ROUTE_TOKEN_ENV: &str = "TG_TEST_PROVIDER_ROUTE_TOKEN";
+
+/// A Sprites provider env named `cloud`, its token read from [`ROUTE_TOKEN_ENV`].
+fn sprites_route_cfg() -> Config {
+    let mut env = thegn_core::config::EnvConfig {
+        placement: thegn_core::config::PlacementMode::Provider,
+        ..Default::default()
+    };
+    env.provider.provider = "sprites".into();
+    env.provider.api_key_env = ROUTE_TOKEN_ENV.into();
+    Config {
+        env: [("cloud".to_string(), env)].into_iter().collect(),
+        ..Config::default()
+    }
+}
+
+/// [`record_provider_worktree`] with the `cloud` env selected.
+fn record_cloud_worktree() -> (tempfile::TempDir, String) {
+    use thegn_core::store::WorkspaceStore;
+
+    let (dir, wt) = record_provider_worktree();
+    Db::open().unwrap().set_worktree_env(&wt, "cloud").unwrap();
+    (dir, wt)
+}
+
+fn native_sandbox(route: ProviderPaneRoute) -> String {
+    match route {
+        ProviderPaneRoute::Native { shell, program } => {
+            assert_eq!(program, "sh", "no remembered agent ⇒ the login shell");
+            shell.sandbox_id
+        }
+        ProviderPaneRoute::Bridge => panic!("expected a native route, got the bridge"),
+        ProviderPaneRoute::Ssh { .. } => panic!("expected a native route, got ssh"),
+        ProviderPaneRoute::PlainShell { reason } => {
+            panic!("expected a native route, got a plain shell: {reason}")
+        }
+    }
+}
+
+#[test]
+fn without_a_provider_env_nothing_resolves_and_no_database_opens() {
+    let _state = crate::testenv::IsolatedState::new();
+    let (_dir, wt) = record_cloud_worktree();
+    let mut cfg = sprites_route_cfg();
+    cfg.env.get_mut("cloud").unwrap().placement = thegn_core::config::PlacementMode::Ssh;
+
+    let before = thegn_core::db_open_stats::total_opens();
+    let mut routes = ProviderPaneRoutes::resolve(&cfg, &wt, &[1, 2], Some("claude"));
+    assert_eq!(thegn_core::db_open_stats::total_opens() - before, 0);
+    assert_eq!(routes.len(), 0);
+    assert!(matches!(routes.take(1), ProviderPaneRoute::Bridge));
+}
+
+#[test]
+fn a_missing_provider_token_routes_every_leaf_to_the_bridge() {
+    // No token in the environment or any store: the worker decides the
+    // launch-spec route for each leaf, so the loop has nothing to wait on.
+    let cfg = sprites_route_cfg();
+    {
+        let _state = crate::testenv::IsolatedState::new();
+        let (_dir, wt) = record_cloud_worktree();
+        let mut routes = ProviderPaneRoutes::resolve(&cfg, &wt, &[4, 9], None);
+        assert_eq!(routes.len(), 2, "every leaf carries a decision");
+        for leaf in [4, 9] {
+            assert!(
+                matches!(routes.take(leaf), ProviderPaneRoute::Bridge),
+                "leaf {leaf} must open through its launch spec"
+            );
+        }
+    }
+
+    // Positive control: the same fixture with the token present resolves
+    // native exec, so the bridge above is the missing credential's doing.
+    let _state = crate::testenv::IsolatedState::with_env(&[(ROUTE_TOKEN_ENV, "tok")]);
+    let (_dir, wt) = record_cloud_worktree();
+    let mut routes = ProviderPaneRoutes::resolve(&cfg, &wt, &[4], None);
+    native_sandbox(routes.take(4));
+}
+
+#[test]
+fn a_changed_sandbox_binding_is_seen_by_the_next_resolution() {
+    // The first pane opens against the derived sandbox. The worktree is
+    // then bound to a warm-pool spare; the split that follows must target
+    // the spare. Each batch resolves its own decision, nothing is cached.
+    let _state = crate::testenv::IsolatedState::with_env(&[(ROUTE_TOKEN_ENV, "tok")]);
+    let (_dir, wt) = record_cloud_worktree();
+    let cfg = sprites_route_cfg();
+
+    let mut first = ProviderPaneRoutes::resolve(&cfg, &wt, &[1], None);
+    let derived = native_sandbox(first.take(1));
+
+    use thegn_core::store::PoolStore;
+
+    let db = Db::open().unwrap();
+    db.insert_pool_spare("repo-pool-1", &wt, "cloud").unwrap();
+    db.set_pool_spare_ready("repo-pool-1", None, "lock-a")
+        .unwrap();
+    let claimed = db.claim_pool_spare(&wt, "cloud", &wt).unwrap();
+    assert_eq!(
+        claimed.map(|(name, _)| name).as_deref(),
+        Some("repo-pool-1")
+    );
+    drop(db);
+
+    let mut split = ProviderPaneRoutes::resolve(&cfg, &wt, &[2], None);
+    let bound = native_sandbox(split.take(2));
+    assert_eq!(bound, "repo-pool-1");
+    assert_ne!(bound, derived, "the split must not reuse the old sandbox");
+}
+
+#[test]
+fn a_failed_spec_batch_resolves_no_routes() {
+    let _state = crate::testenv::IsolatedState::with_env(&[(ROUTE_TOKEN_ENV, "tok")]);
+    let (_dir, wt) = record_cloud_worktree();
+    let cfg = sprites_route_cfg();
+
+    let before = thegn_core::db_open_stats::total_opens();
+    let failed: Result<Vec<(u32, crate::agent::LaunchSpec)>, String> = Err("halt".into());
+    let routes = ProviderPaneRoutes::resolve_for_specs(&cfg, &wt, &failed, None);
+    assert_eq!(routes.len(), 0);
+    assert_eq!(thegn_core::db_open_stats::total_opens() - before, 0);
+}
+
 #[test]
 fn recorded_provider_launch_keeps_bundle_values_and_drops_host_provider_home() {
     use thegn_core::config::{Bundle, Config};
@@ -5306,6 +5741,64 @@ fn native_exec_opens_the_database_once_with_a_provider_env_and_never_without() {
 }
 
 #[test]
+fn provision_check_opens_the_state_database_once() {
+    use thegn_core::config::PlacementMode;
+
+    let _state = crate::testenv::IsolatedState::new();
+    let (_dir, wt) = record_provider_worktree();
+    let cfg = cfg_with_envs(&[("cloud", PlacementMode::Provider)]);
+
+    let before = thegn_core::db_open_stats::total_opens();
+    let _ = provision_check(&cfg, &wt);
+    assert_eq!(
+        thegn_core::db_open_stats::total_opens() - before,
+        1,
+        "provision check's initial resolution must read location, repo root, selection and profile over one handle"
+    );
+}
+
+#[test]
+fn clear_native_exec_cooldown_opens_the_state_database_once() {
+    use thegn_core::config::{Config, EnvConfig, EnvProviderConfig, PlacementMode};
+    use thegn_core::store::WorkspaceStore;
+
+    let _state = crate::testenv::IsolatedState::new();
+    let (_dir, wt) = record_provider_worktree();
+    let db = Db::open().unwrap();
+    db.set_worktree_env(&wt, "cloud").unwrap();
+    drop(db);
+    let cfg = Config {
+        env: [(
+            "cloud".into(),
+            EnvConfig {
+                placement: PlacementMode::Provider,
+                provider: EnvProviderConfig {
+                    provider: "cooldown-clear-test".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )]
+        .into(),
+        ..Config::default()
+    };
+    native_exec_report("cooldown-clear-test", false);
+    assert!(!native_exec_healthy("cooldown-clear-test"));
+
+    let before = thegn_core::db_open_stats::total_opens();
+    clear_native_exec_cooldown(&cfg, &wt);
+    assert_eq!(
+        thegn_core::db_open_stats::total_opens() - before,
+        1,
+        "clearing the cooldown must resolve the location, repo root, selection and profile over one handle"
+    );
+    assert!(
+        native_exec_healthy("cooldown-clear-test"),
+        "clearing the cooldown must report the selected provider healthy"
+    );
+}
+
+#[test]
 fn remote_provider_exec_env_drops_host_provider_homes_but_keeps_other_passthrough() {
     let _env = crate::testenv::EnvVarGuard::set(&[
         ("CODEX_HOME", "/home/example/.codex"),
@@ -5361,6 +5854,20 @@ fn provider_proxy_refusal_names_an_unreadable_location() {
     assert!(
         refusal.contains("unrecognised worktree location"),
         "{refusal}"
+    );
+}
+
+#[test]
+fn provider_proxy_refusal_reuses_the_location_handle() {
+    let _state = crate::testenv::IsolatedState::new();
+    let (_dir, wt) = record_provider_worktree();
+
+    let before = thegn_core::db_open_stats::total_opens();
+    let _ = provider_proxy_refusal(&wt);
+    assert_eq!(
+        thegn_core::db_open_stats::total_opens() - before,
+        1,
+        "the location error and selection reads must share one handle"
     );
 }
 
@@ -5535,6 +6042,43 @@ fn launch_spec_full_keeps_a_local_only_config_local_on_an_unrecognised_location(
         )
         .is_ok()
     );
+}
+
+#[test]
+fn degraded_provider_fallback_uses_the_local_worktree_cwd() {
+    use thegn_core::config::{Config, SandboxBackend, SandboxConfig};
+    use thegn_core::store::WorkspaceStore;
+
+    let _state = crate::testenv::IsolatedState::new();
+    let (_dir, wt) = record_provider_worktree();
+    let db = Db::open().unwrap();
+    db.set_worktree_env(&wt, "ghost").unwrap();
+    drop(db);
+    let cfg = Config {
+        sandbox: SandboxConfig {
+            backend: SandboxBackend::None,
+            inject_devshell: false,
+            // Host-semantics fixture: a `sealed` profile refuses a host landing.
+            profile: thegn_core::config::SandboxProfile::Hardened,
+            ..SandboxConfig::default()
+        },
+        ..Config::default()
+    };
+
+    let spec = launch_spec_full(
+        &cfg,
+        &wt,
+        None,
+        "shell",
+        true,
+        LaunchExtras {
+            suppress_agent_record: true,
+            ..Default::default()
+        },
+    )
+    .expect("a dropped provider selection degrades to a local shell");
+    assert!(!spec.remote);
+    assert_eq!(spec.cwd, Some(PathBuf::from(&wt)));
 }
 
 #[test]
@@ -5938,4 +6482,202 @@ fn unset_sprites_headless_withholds_and_names_the_config_key() {
     assert!(notice.contains("model_credentials"));
     assert!(notice.contains("ANTHROPIC_API_KEY"));
     assert!(notice.contains("agent logins"));
+}
+
+/// THE-3821: a launch resolves the agent entry's `[[agents]].env` once — the
+/// `file:` secret read and any "did not resolve" warning happen in
+/// `launch_spec_full_with_db_impl`, and the composition reuses that result
+/// instead of reading the secret file from disk a second time.
+#[test]
+fn compose_spec_resolved_reuses_the_callers_expanded_agent_env() {
+    let dir = tempfile::tempdir().expect("secret dir");
+    let secret = dir.path().join("token");
+    let write_secret = |value: &str| {
+        thegn_core::fsperm::write_owner_only_atomic(&secret, value.as_bytes())
+            .expect("owner-only secret");
+    };
+    write_secret("first-read");
+
+    let mut cfg = cfg_with(&[("codex", "codex")], &[]);
+    cfg.agents[0].env.insert(
+        "API_TOKEN".into(),
+        format!("file:{}", secret.to_string_lossy()),
+    );
+    let agent_env = resolved_agent_env(&cfg, "codex", LaunchExtras::default())
+        .expect("configured agent resolves");
+    assert!(agent_env.contains(&("API_TOKEN".into(), "first-read".into())));
+
+    // A second read of the secret file would now observe a different value.
+    write_secret("second-read");
+    let host = outcome_for(None, false, None);
+    let loc = GitLoc::from_db("/wt/x", None);
+    let spec = compose_spec_resolved(
+        &cfg,
+        "/wt/x",
+        None,
+        "codex",
+        &loc,
+        &host,
+        LaunchExtras::default(),
+        CommandAgent::Unresolved,
+        Some(agent_env.as_slice()),
+    )
+    .expect("host pane composes");
+    assert!(
+        spec.env
+            .contains(&("API_TOKEN".into(), "first-read".into())),
+        "composition re-read the secret file: {:?}",
+        spec.env
+    );
+    assert!(
+        !spec
+            .env
+            .contains(&("API_TOKEN".into(), "second-read".into()))
+    );
+
+    // The public entry point still resolves the env itself for callers that
+    // have not (the wizard, tests).
+    let standalone = compose_spec(
+        &cfg,
+        "/wt/x",
+        None,
+        "codex",
+        &loc,
+        &host,
+        LaunchExtras::default(),
+    )
+    .expect("host pane composes");
+    assert!(
+        standalone
+            .env
+            .contains(&("API_TOKEN".into(), "second-read".into()))
+    );
+}
+
+/// Run `f` under a WARN fmt subscriber and return its result with everything it
+/// logged. Used to count secret-expansion attempts without touching the file.
+fn capture_warn_log<T>(f: impl FnOnce() -> T) -> (T, String) {
+    use std::io::{self, Write};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Capture {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    let capture = Capture(Arc::new(Mutex::new(Vec::new())));
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .without_time()
+        .with_ansi(false)
+        .with_writer(capture.clone())
+        .finish();
+    let result = tracing::subscriber::with_default(subscriber, f);
+    let log = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    (result, log)
+}
+
+/// THE-3821: standalone composition expands `[[agents]].env` secrets only at
+/// the original eligibility point — after command selection succeeds. A
+/// permission-refused command must not read the secret file.
+#[test]
+fn compose_spec_skips_agent_env_expansion_when_the_command_is_refused() {
+    let dir = tempfile::tempdir().expect("secret dir");
+    let mut cfg = cfg_with(&[("coder", "pi")], &[]);
+    cfg.agents[0].permissions = vec!["Read".into()];
+    cfg.agents[0].env.insert(
+        "API_TOKEN".into(),
+        format!("file:{}", dir.path().to_string_lossy()),
+    );
+    let host = outcome_for(None, false, None);
+    let loc = GitLoc::from_db("/wt/x", None);
+    let (result, log) = capture_warn_log(|| {
+        compose_spec(
+            &cfg,
+            "/wt/x",
+            None,
+            "coder",
+            &loc,
+            &host,
+            LaunchExtras::default(),
+        )
+    });
+    let error = result.expect_err("permission policy hold refuses the launch");
+    assert!(format!("{error:#}").contains("permission policy hold"), "{error:#}");
+    assert!(
+        !log.contains("file secret refused"),
+        "a refused command must not expand agent env secrets: {log}"
+    );
+}
+
+/// THE-3821: a full host launch expands the agent entry's `file:` secret once
+/// (the provider-home env reads it) and hands the result to composition,
+/// instead of calling the public `compose_spec` wrapper and expanding it a
+/// second time.
+#[test]
+fn launch_spec_full_expands_agent_env_secrets_once() {
+    use thegn_core::config::{Config, SandboxBackend, SandboxConfig};
+    use thegn_core::store::WorkspaceStore;
+
+    let _state = crate::testenv::IsolatedState::new();
+    let dir = tempfile::tempdir().unwrap();
+    let wt = dir.path().to_string_lossy().into_owned();
+    let db = Db::open().unwrap();
+    db.put_worktree("app/wt", &wt, &wt, "main", Some("garbage"), None)
+        .unwrap();
+    drop(db);
+    // An existing directory is refused as a secret file on every platform, so
+    // each expansion attempt emits one "file secret refused" warning.
+    let mut cfg = Config {
+        sandbox: SandboxConfig {
+            backend: SandboxBackend::None,
+            inject_devshell: false,
+            // Host-semantics fixture: a `sealed` profile refuses a host landing.
+            profile: thegn_core::config::SandboxProfile::Hardened,
+            ..SandboxConfig::default()
+        },
+        ..cfg_with(&[("worker", "codex")], &[])
+    };
+    cfg.agents[0].env.insert(
+        "API_TOKEN".into(),
+        format!("file:{}", dir.path().to_string_lossy()),
+    );
+
+    let (result, log) = capture_warn_log(|| {
+        launch_spec_full(
+            &cfg,
+            &wt,
+            None,
+            "worker",
+            false,
+            LaunchExtras {
+                suppress_agent_record: true,
+                ..Default::default()
+            },
+        )
+    });
+    let spec = result.expect("a host launch resolves");
+    assert_eq!(spec.backend, "host");
+    assert_eq!(
+        log.matches("file secret refused").count(),
+        1,
+        "expected exactly one secret expansion attempt: {log}"
+    );
 }

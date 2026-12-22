@@ -182,6 +182,47 @@ fn resident_child_sees_allowlist_but_not_ambient_secrets() {
 }
 
 #[test]
+fn resident_spawn_refuses_a_missing_cwd() {
+    let fixture = FixtureSupervisor::new();
+    let tmp = tempfile::tempdir().unwrap();
+    let missing = tmp.path().join("missing-cwd");
+    let error = match fixture.spawn(
+        &sh("sleep 30"),
+        &BTreeMap::new(),
+        Some(missing.as_path()),
+        |_| {},
+    ) {
+        Ok(_) => panic!("resident spawn accepted a missing cwd"),
+        Err(error) => error,
+    };
+    let message = error.to_string();
+    assert!(message.contains("working directory"), "{message}");
+    assert!(message.contains("does not exist"), "{message}");
+}
+
+#[test]
+fn resident_scrubs_every_repo_targeting_git_env_var() {
+    let mut env = BTreeMap::new();
+    for var in thegn_core::util::GIT_ENV_VARS {
+        env.insert(var.to_string(), "/nonexistent/git-state".to_string());
+    }
+    let (tx, rx) = mpsc::channel();
+    let fixture = FixtureSupervisor::new();
+    let script = r#"printf '{"method":"probe","params":{"dir":"%s","index":"%s","work":"%s","common":"%s","ns":"%s","objects":"%s","alternates":"%s"}}\n' "${GIT_DIR:-unset}" "${GIT_INDEX_FILE:-unset}" "${GIT_WORK_TREE:-unset}" "${GIT_COMMON_DIR:-unset}" "${GIT_NAMESPACE:-unset}" "${GIT_OBJECT_DIRECTORY:-unset}" "${GIT_ALTERNATE_OBJECT_DIRECTORIES:-unset}""#;
+    let _session = fixture
+        .spawn(&sh(script), &env, None, move |ev| drop(tx.send(ev)))
+        .unwrap();
+
+    let events = collect(&rx);
+    let Some(SessionEvent::Message(message)) = events.first() else {
+        panic!("resident git env probe missing: {events:?}");
+    };
+    for key in ["dir", "index", "work", "common", "ns", "objects", "alternates"] {
+        assert_eq!(message.params[key], "unset", "{key} leaked");
+    }
+}
+
+#[test]
 fn invalid_utf8_resident_line_is_junk_and_later_message_is_delivered() {
     let (tx, rx) = mpsc::channel();
     let fixture = FixtureSupervisor::new();
@@ -638,6 +679,55 @@ fn nonblocking_release_admission_observes_replacement_after_probe() {
     );
 
     supervisor.0.registry.lock().unwrap().entries.remove("changing");
+}
+
+#[test]
+fn release_probe_borrows_the_outcome_without_cloning_its_stderr_tail() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let supervisor = ResidentSupervisor::new(runtime.handle().clone());
+    let shared = Shared::new();
+    shared.close(
+        CloseReason::Requested,
+        Instant::now() + Duration::from_secs(30),
+    );
+    shared.outcome.send_replace(Some(SessionOutcome {
+        reason: CloseReason::Requested,
+        leader_reaped: false,
+        code: None,
+        pipes_settled: false,
+        tree: TreeGuarantee::Unproven,
+        termination_requested: false,
+        errors: Vec::new(),
+        stderr_tail: vec![b'x'; MAX_STDERR_TAIL_BYTES],
+        stderr_bytes: MAX_STDERR_TAIL_BYTES as u64,
+        stderr_lines: 0,
+        stderr_dropped_lines: 0,
+        stderr_truncated_lines: 0,
+    }));
+    supervisor.0.registry.lock().unwrap().entries.insert(
+        "borrowed".into(),
+        Entry {
+            shared,
+            task: Arc::new(tokio::sync::Mutex::new(TaskState {
+                handle: None,
+                joined: None,
+                failures: Vec::new(),
+            })),
+            held: Arc::new(Mutex::new(None)),
+        },
+    );
+    let (result, counts) =
+        crate::bridge::test_alloc::measure(|| supervisor.try_wait_for_release("borrowed"));
+    assert!(result.is_err());
+    assert!(
+        counts.requested_bytes < 1024,
+        "release probe allocated {} bytes for a {MAX_STDERR_TAIL_BYTES}-byte outcome",
+        counts.requested_bytes
+    );
 }
 
 #[test]

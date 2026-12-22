@@ -15,7 +15,6 @@ use termwiz::terminal::TerminalWaker;
 use thegn_core::store::{NotificationStore, WorkspaceStore, WorktreeAuxStore};
 use tokio::sync::mpsc as tokio_mpsc;
 
-use crate::actions::open_url_detached;
 use crate::chrome::FrameModel;
 use crate::hydrate::active_tab_path;
 
@@ -1361,10 +1360,13 @@ pub(crate) fn issues_key(key: char, ctx: &mut TrackerCtx) -> bool {
         }
         'o' => {
             if let Some(issue) = cursor_issue(ctx) {
-                ctx.model.status =
-                    crate::actions::open_status(open_url_detached(&issue.url), || {
-                        format!("Opened {} in browser", issue.number)
-                    });
+                crate::actions::spawn_open_url(
+                    issue.url.clone(),
+                    String::new(),
+                    format!("Opened {} in browser", issue.number),
+                    ctx.refresh_tx,
+                    ctx.waker,
+                );
             }
             true
         }

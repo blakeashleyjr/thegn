@@ -125,6 +125,25 @@ fn nothing_is_wanted_until_a_widget_needs_a_topic() {
     );
 }
 
+/// Model-proxy budget alerts ride the usage topic's build: with usage
+/// tracking off but `[model_proxy.budget]` on, the topic must stay wanted or
+/// the daemon never arms the budget poll (the lost
+/// `proxy_budget_poll_remains_armed_when_usage_tracking_is_off`).
+#[test]
+fn proxy_budget_alerts_keep_the_usage_topic_wanted_with_usage_off() {
+    let mut cfg = bare_cfg();
+    cfg.model_proxy.enabled = true;
+    cfg.model_proxy.budget.enabled = true;
+    assert!(wanted_topics(&cfg).contains(&TopicId::Usage));
+    assert!(crate::daemon::view_usage::next_refresh(&cfg).is_some());
+    // Either half alone is not enough.
+    cfg.model_proxy.budget.enabled = false;
+    assert!(!wanted_topics(&cfg).contains(&TopicId::Usage));
+    cfg.model_proxy.budget.enabled = true;
+    cfg.model_proxy.enabled = false;
+    assert!(!wanted_topics(&cfg).contains(&TopicId::Usage));
+}
+
 #[test]
 fn sidebar_fold_is_narrow_idempotent_and_last_good() {
     let mut row = crate::sidebar::SidebarRow::base(

@@ -172,6 +172,7 @@ fn rule(verb: Verb) -> DeviceRule {
         | Verb::GitStageLines
         | Verb::BindingsList
         | Verb::BindingsSet
+        | Verb::ConnectionsAct
         | Verb::WorkspacesList
         | Verb::WorkspacesAdd
         | Verb::WorkspacesRemove
@@ -406,6 +407,41 @@ pub fn check_target(policy: &DevicePolicy, facts: &TargetFacts<'_>) -> Result<()
         return Err(DeviceRefusal::NotAgentPane { verb });
     }
     Ok(())
+}
+
+/// The worktree fence for verbs that are not session-targeted.
+///
+/// `git.*` verbs name their worktree directly: a device may use them only on
+/// a worktree registered in its policy (`target` is that path). The view and
+/// event feeds carry rows for every worktree and cannot be filtered per
+/// worktree, so a device is refused them outright even if its capability list
+/// names them. Every other verb passes (its capability was already checked by
+/// [`check`], and session verbs are fenced by [`check_target`]).
+pub fn check_worktree_fence(
+    policy: &DevicePolicy,
+    verb: Verb,
+    target: &str,
+) -> Result<(), DeviceRefusal> {
+    match verb {
+        Verb::GitStatus
+        | Verb::GitStage
+        | Verb::GitCommit
+        | Verb::GitSync
+        | Verb::GitDiff
+        | Verb::GitUnstage
+        | Verb::GitDiscard
+        | Verb::GitStageLines => {
+            if allows_worktree(policy, target) {
+                Ok(())
+            } else {
+                Err(DeviceRefusal::WorktreeNotAllowed { verb })
+            }
+        }
+        Verb::ViewsSubscribe | Verb::ViewsGet | Verb::Events => {
+            Err(DeviceRefusal::Capability { verb })
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Return whether `path` exactly matches a registered worktree after removing
@@ -659,5 +695,40 @@ mod tests {
         }
         .to_string();
         assert!(open.contains("sessions.open"), "{open}");
+    }
+
+    /// fint-16 review (C): git verbs are fenced to the device's worktrees, and
+    /// the cross-worktree view/event feeds are refused to devices outright.
+    #[test]
+    fn worktree_fence_covers_git_verbs_and_refuses_feeds() {
+        let policy = phone();
+        for verb in [
+            Verb::GitStatus,
+            Verb::GitStage,
+            Verb::GitCommit,
+            Verb::GitSync,
+            Verb::GitDiff,
+            Verb::GitUnstage,
+            Verb::GitDiscard,
+            Verb::GitStageLines,
+        ] {
+            assert_eq!(check_worktree_fence(&policy, verb, "/home/u/wt-a/"), Ok(()));
+            assert_eq!(
+                check_worktree_fence(&policy, verb, "/home/u/other"),
+                Err(DeviceRefusal::WorktreeNotAllowed { verb })
+            );
+            assert_eq!(
+                check_worktree_fence(&policy, verb, ""),
+                Err(DeviceRefusal::WorktreeNotAllowed { verb })
+            );
+        }
+        for verb in [Verb::ViewsSubscribe, Verb::ViewsGet, Verb::Events] {
+            assert_eq!(
+                check_worktree_fence(&policy, verb, "/home/u/wt-a"),
+                Err(DeviceRefusal::Capability { verb })
+            );
+        }
+        assert_eq!(check_worktree_fence(&policy, Verb::Me, ""), Ok(()));
+        assert_eq!(check_worktree_fence(&policy, Verb::Snapshot, ""), Ok(()));
     }
 }
