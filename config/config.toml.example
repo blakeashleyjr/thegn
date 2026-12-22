@@ -4835,6 +4835,12 @@ input_hold_cap_secs = 60
 # Backend TCP bind (override per-run with `thegn serve --bind`). A bind override
 # alone can never authorize plaintext non-loopback exposure.
 bind = "127.0.0.1:5380"
+# Optional isolated health probe bind. Empty disables it. When set, this second
+# listener is unauthenticated and serves only `GET /health` and `GET /ready`
+# (state database, daemon admission, and configured Iroh relay readiness); it
+# never exposes the control API, browser bundle, or pairing routes. Bind it
+# only on a private network such as a Fly 6PN address (`[::]:8080`).
+health_bind = ""
 # `direct`: plaintext and loopback-only. `tls-terminated`: a TLS reverse proxy
 # on this same machine owns certificates and forwards HTTP, WebSocket, and gRPC
 # to the loopback backend. `tunnel`: an SSH/other encrypted tunnel exposes a

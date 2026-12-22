@@ -454,6 +454,13 @@ pub struct ServeConfig {
     /// A non-loopback direct bind is rejected unless the dedicated unsafe opt-in
     /// is set; secure remote topologies keep this backend on loopback.
     pub bind: String,
+    /// Optional bind for an isolated, unauthenticated health probe listener.
+    /// Empty (the default) disables it. When set, the listener serves only
+    /// `GET /health` (liveness) and `GET /ready` (readiness of the state
+    /// database, daemon admission, and configured Iroh relay) and never shares
+    /// the control API, browser bundle, or pairing routes. Bind it only on a
+    /// private network such as a Fly 6PN address.
+    pub health_bind: String,
     /// Public confidentiality topology. `direct` is plaintext and normally
     /// loopback-only. `tls-terminated` and `tunnel` require Thegn's backend to
     /// remain loopback so an arbitrary network peer cannot impersonate the
@@ -509,6 +516,7 @@ impl Default for ServeConfig {
     fn default() -> Self {
         Self {
             bind: "127.0.0.1:5380".into(),
+            health_bind: String::new(),
             topology: ServeTopology::Direct,
             advertise_host: String::new(),
             advertise_port: 0,
@@ -543,6 +551,20 @@ impl ServeConfig {
             ));
         }
         errors
+    }
+
+    /// Parse `[serve] health_bind` as a numeric IP:port. Empty disables the
+    /// health probe listener.
+    pub fn health_bind_addr(&self) -> Result<Option<SocketAddr>, String> {
+        let raw = self.health_bind.trim();
+        if raw.is_empty() {
+            return Ok(None);
+        }
+        raw.parse::<SocketAddr>().map(Some).map_err(|_| {
+            format!(
+                "serve.health_bind must be a numeric IP:port so the probe listener is unambiguous (found {raw:?})"
+            )
+        })
     }
 
     /// Resolve the common confidentiality policy. `unsafe_cli` is the
@@ -981,6 +1003,43 @@ mod tests {
         assert_eq!(policy.http_scheme(), "http");
         assert_eq!(policy.websocket_scheme(), "ws");
         assert_eq!(policy.grpc_scheme(), "grpc");
+    }
+
+    #[test]
+    fn health_bind_is_disabled_by_default_and_parses_a_numeric_probe_address() {
+        let serve = ServeConfig::default();
+        assert!(serve.health_bind.is_empty());
+        assert_eq!(serve.health_bind_addr().unwrap(), None);
+
+        for (raw, expected) in [
+            ("127.0.0.1:8080", "127.0.0.1:8080"),
+            ("[::]:8080", "[::]:8080"),
+            ("0.0.0.0:0", "0.0.0.0:0"),
+            ("  [::1]:9123  ", "[::1]:9123"),
+        ] {
+            let serve = ServeConfig {
+                health_bind: raw.into(),
+                ..ServeConfig::default()
+            };
+            assert_eq!(
+                serve.health_bind_addr().unwrap(),
+                Some(expected.parse().unwrap()),
+                "{raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn health_bind_rejects_a_hostname_or_missing_port() {
+        for raw in ["localhost:8080", "127.0.0.1", "0.0.0.0:http", "::1:8080"] {
+            let serve = ServeConfig {
+                health_bind: raw.into(),
+                ..ServeConfig::default()
+            };
+            let error = serve.health_bind_addr().unwrap_err();
+            assert!(error.contains("serve.health_bind"), "{raw:?}: {error}");
+            assert!(error.contains("numeric IP:port"), "{raw:?}: {error}");
+        }
     }
 
     #[test]

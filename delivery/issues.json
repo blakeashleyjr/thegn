@@ -2749,6 +2749,13 @@
       "changes": [
         "add-bridge-remote-git-owner"
       ]
+    },
+    {
+      "issue": "THE-3721",
+      "project": "Distribution & Release Readiness",
+      "changes": [
+        "the-3721-server-operations"
+      ]
     }
   ]
 }

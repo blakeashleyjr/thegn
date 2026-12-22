@@ -2171,6 +2171,9 @@ fn check_templates(cfg: &Config, errs: &mut Vec<String>) {
 /// its warnings come from `serve_iroh_warnings`.
 fn check_serve(cfg: &Config, errs: &mut Vec<String>) {
     errs.extend(cfg.serve.device_token_errors());
+    if let Err(error) = cfg.serve.health_bind_addr() {
+        errs.push(error);
+    }
     if let Err(error) = cfg.serve.resolve_transport(None, false) {
         errs.push(format!("serve transport: {error}"));
     }
@@ -5115,6 +5118,23 @@ sidebar_workspace_sort = "attention"
         ));
         let errs = validate_str(body);
         assert!(errs.is_empty(), "{errs:#?}");
+    }
+
+    #[test]
+    fn serve_health_bind_requires_a_numeric_ip_and_port() {
+        for bad in ["localhost:8080", "127.0.0.1", "0.0.0.0:http"] {
+            let errors = validate_str(&format!("[serve]\nhealth_bind = {bad:?}\n"));
+            assert!(
+                errors
+                    .iter()
+                    .any(|error| error.contains("serve.health_bind")),
+                "{bad:?}: {errors:#?}"
+            );
+        }
+        for good in ["", "127.0.0.1:8080", "[::]:8080", "0.0.0.0:0"] {
+            let errors = validate_str(&format!("[serve]\nhealth_bind = {good:?}\n"));
+            assert!(errors.is_empty(), "{good:?}: {errors:#?}");
+        }
     }
 
     #[test]

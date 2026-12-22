@@ -4577,6 +4577,18 @@
       "summary": "Build a versioned host-neutral server OCI image with supervised startup and a host-selected registry publication target."
     },
     {
+      "change": "the-3721-server-operations",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3721",
+          "project": "Distribution & Release Readiness"
+        }
+      ],
+      "summary": "Add the isolated serve health probe, host-neutral server operating contract and runbook, and the validated Fly server recipe."
+    },
+    {
       "change": "the-527-s1-s1-version-warm-spares",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
