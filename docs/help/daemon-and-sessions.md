@@ -80,7 +80,7 @@ daemon-backed; select it for the full session rollup. See [[bars]].
 
 ## Live sessions from any shell
 
-Scripts that use `api call sessions.open` should confirm the returned id with `thegn session list`.
+Scripts that use `api call sessions.open` should confirm the returned id with `thegn session list`. When an open requests a security-relevant field such as `secret_env_file_path`, the client requires the daemon to echo it in `honoured`; a daemon that predates the field is refused with `daemon-skew` and the fresh session is killed rather than reported as established.
 
 `thegn session list` shows what the daemon is holding. Each row has an id
 the other verbs take:
@@ -134,7 +134,8 @@ can't silently bug another session), and it needs a **write**-scoped token.
 
 Recordings are terminal output and can contain whatever secrets a tool printed,
 so files are written `0600` under a `0700` directory (`[recording] dir`, default
-`$XDG_STATE_HOME/thegn/recordings`), the API returns only the path — never the
+`$XDG_STATE_HOME/thegn/recordings`; a leading `~` or `~/` expands to `$HOME`,
+with the rest kept under it), the API returns only the path — never the
 contents — and a `[recording] max_bytes` cap finalizes a valid file instead of
 filling the disk. When the recording writer falls behind and its queue or the
 shared in-flight byte budget is full, recording drops output into marked gaps;
@@ -146,7 +147,7 @@ Over the control API the same daemon also answers `GET /v1/worktrees` — the
 worktrees registered with thegn (path, branch, repo root, location) — so a
 thin client can list what it may open before calling `/v1/worktrees/open`.
 
-`thegn attach` with no argument lists sessions to pick from. It normally uses
+`thegn attach` with no argument lists live sessions to pick from. It normally uses
 the local unix socket. When both `THEGN_CONTROL_ADDR` and
 `THEGN_CONTROL_TOKEN` are set, it uses that scoped bearer-authenticated TCP
 endpoint instead.
@@ -488,6 +489,7 @@ the peer a device token is bound to. `thegn pair revoke
 close within five seconds, terminates SSE and gRPC event/attach streams, and
 rejects attach input as soon as revocation is observed. Expiry has the same
 stream termination behavior.
+What a paired phone can and cannot do is in [[device-pairing-security]].
 
 A phone sees only sessions and overview worktrees in its allowlist; pid, cwd,
 recording paths and fork lineage are hidden.
@@ -590,6 +592,14 @@ admission first, the open gets "daemon is shutting down". A daemon started by
 `thegn serve` never idle-exits and does not expire relay session leases. It
 continues provider reaping, measurement scans, and reminder evaluation without
 a UI attached.
+
+The queues keep moving without a UI too. Every daemon sweeps merged worktrees
+past their grace period on its maintenance pass (`thegn help merge-queue`),
+and a `thegn serve` daemon drives an enabled PR queue on its own, without
+`[daemon] headless_producers` (`thegn help pr-queue`). A merge-queue drain the
+daemon runs (`merge.drain`) writes each transition to the queue row and the
+outcome to the notification inbox, so it finishes with nobody attached and a
+client that connects later sees where it got to.
 
 ## Turning it off
 

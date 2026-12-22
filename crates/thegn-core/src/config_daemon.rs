@@ -150,6 +150,7 @@ pub struct DaemonConfig {
     /// mentions, PR queue) so rules and autopilot fire with no UI open
     /// (THE-2208). Off by default; even when on, a producer is armed only
     /// when a rule, autopilot or the PR queue needs it. Read at daemon start.
+    /// `thegn serve` drives an enabled PR queue even with this off.
     pub headless_producers: bool,
     /// Seconds without user input before an injected send may enter an unfinished draft.
     #[schemars(range(max = "crate::time_policy::MAX_DURATION_SECS"))]
@@ -388,6 +389,12 @@ impl ServeIrohConfig {
 pub(crate) fn validate_relay_url(raw: &str) -> Result<(), &'static str> {
     if raw.is_empty() || raw.trim() != raw {
         return Err("must not be empty or padded");
+    }
+    // The URL parser silently drops tabs and line breaks anywhere in its
+    // input, so `https://relay.ex\tample` would otherwise validate as a host
+    // the user never wrote.
+    if raw.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
+        return Err("is not a valid URL");
     }
     if !raw.contains("://") {
         return Err("is not a valid URL");
@@ -640,11 +647,14 @@ fn is_loopback_advertise_host(host: &str) -> bool {
         .strip_prefix('[')
         .and_then(|value| value.strip_suffix(']'))
         .unwrap_or(host);
+    // A fully-qualified name may end in the root dot (`localhost.`), which the
+    // host validator accepts; it names the same loopback host.
+    let name = literal.strip_suffix('.').unwrap_or(literal);
     literal
         .parse::<IpAddr>()
         .is_ok_and(|address| address.is_loopback())
-        || literal.eq_ignore_ascii_case("localhost")
-        || literal.to_ascii_lowercase().ends_with(".localhost")
+        || name.eq_ignore_ascii_case("localhost")
+        || name.to_ascii_lowercase().ends_with(".localhost")
 }
 
 fn validate_advertise_host(host: &str) -> Result<(), String> {
@@ -1076,6 +1086,23 @@ mod tests {
     }
 
     #[test]
+    fn safe_direct_accepts_root_dot_localhost_names() {
+        let mut serve = ServeConfig::default();
+        for local in ["localhost.", "LocalHost.", "thegn.localhost."] {
+            serve.advertise_host = local.into();
+            let policy = serve
+                .resolve_transport(None, false)
+                .unwrap_or_else(|error| panic!("{local}: {error}"));
+            assert_eq!(policy.exposure, ServeExposure::SafeLoopback, "{local}");
+        }
+        // The root dot does not turn a remote name into a loopback one.
+        for remote in ["public.example.test.", "localhost.example.test."] {
+            serve.advertise_host = remote.into();
+            assert!(serve.resolve_transport(None, false).is_err(), "{remote}");
+        }
+    }
+
+    #[test]
     fn tls_termination_requires_loopback_boundary_and_advertises_secure_schemes() {
         let mut serve = ServeConfig {
             topology: ServeTopology::TlsTerminated,
@@ -1243,6 +1270,27 @@ mod tests {
             assert!(
                 diagnostics.errors[0].starts_with("serve.iroh.relay_urls[0] "),
                 "{raw:?}: {diagnostics:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn serve_iroh_custom_rejects_embedded_whitespace_and_control_characters() {
+        // `url::Url::parse` strips tabs and line breaks from anywhere in the
+        // input, so these would otherwise validate as `relay.example`.
+        for raw in [
+            "https://relay.ex\tample",
+            "https://relay.ex\nample",
+            "https://relay.ex\rample",
+            "ht\ttps://relay.example",
+            "https://relay.example\u{0}",
+            "https://relay .example",
+        ] {
+            let diagnostics = iroh(ServeRelayMode::Custom, &[raw]);
+            assert_eq!(
+                diagnostics.errors,
+                ["serve.iroh.relay_urls[0] is not a valid URL"],
+                "{raw:?}"
             );
         }
     }

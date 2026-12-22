@@ -129,6 +129,17 @@ pub fn write_document_fenced(
     write_document_fenced_checked(path, doc, expected, |_, _| Ok(()))
 }
 
+#[cfg(test)]
+thread_local! {
+    static WRITE_SERIALIZATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn serialize_write_doc(doc: &DocumentMut) -> String {
+    #[cfg(test)]
+    WRITE_SERIALIZATIONS.with(|calls| calls.set(calls.get() + 1));
+    doc.to_string()
+}
+
 fn write_document_fenced_checked(
     path: &Path,
     doc: &DocumentMut,
@@ -140,14 +151,14 @@ fn write_document_fenced_checked(
         .transpose()
         .context("config is not UTF-8")?
         .unwrap_or("");
-    let next = doc.to_string();
+    let next = serialize_write_doc(doc);
     crate::config_duration::introduced(
         &crate::config_duration::errors_for_str(prior),
         crate::config_duration::errors_for_str(&next),
     )
     .map_err(anyhow::Error::msg)?;
     crate::custom_cmd::validate_write(prior, &next).map_err(anyhow::Error::msg)?;
-    write_doc_fenced(path, doc, expected, check)
+    write_doc_fenced(path, prior, &next, expected, check)
 }
 
 fn config_lock_path(path: &Path) -> Result<std::path::PathBuf> {
@@ -224,9 +235,58 @@ pub fn seed_if_absent(path: &Path, bytes: &[u8]) -> Result<bool> {
     Ok(true)
 }
 
+fn read_config_generation(path: &Path) -> Result<Option<Vec<u8>>> {
+    match crate::fsperm::open_regular_file_nofollow(path) {
+        Ok(mut file) => {
+            let metadata = file.metadata().context("inspect config destination")?;
+            anyhow::ensure!(
+                crate::fsperm::owned_by_current_user(&metadata),
+                "config destination is not owned by the current user"
+            );
+            reject_shared_hard_link(&metadata)?;
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)
+                .context("read config generation")?;
+            Ok(Some(bytes))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(config_path_error(path, error)),
+    }
+}
+
+/// Verify the writer lock and that the config generation still matches
+/// `expected`, without replacing the file. Used by no-op removals so credential
+/// cleanup cannot race a writer that is publishing a reference to the entry.
+fn check_config_generation(path: &Path, expected: Option<&[u8]>) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    match std::fs::symlink_metadata(parent) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // No parent means no config and no writer can hold a lock there.
+            anyhow::ensure!(
+                expected.is_none(),
+                "config changed during edit; retry the operation"
+            );
+            return Ok(());
+        }
+        Err(error) => return Err(error).with_context(|| format!("inspect {}", parent.display())),
+    }
+    let _writer_lock = lock_config_writer(path)?;
+    let current = read_config_generation(path)?;
+    anyhow::ensure!(
+        current.as_deref() == expected,
+        "config changed during edit; retry the operation"
+    );
+    Ok(())
+}
+
 fn write_doc_fenced(
     path: &Path,
-    doc: &DocumentMut,
+    prior: &str,
+    next: &str,
     expected: Option<&[u8]>,
     check: impl FnOnce(&str, &str) -> Result<()>,
 ) -> Result<()> {
@@ -243,34 +303,13 @@ fn write_doc_fenced(
         Err(error) => return Err(error).with_context(|| format!("inspect {}", parent.display())),
     }
     let _writer_lock = lock_config_writer(path)?;
-    let current = match crate::fsperm::open_regular_file_nofollow(path) {
-        Ok(mut file) => {
-            let metadata = file.metadata().context("inspect config destination")?;
-            anyhow::ensure!(
-                crate::fsperm::owned_by_current_user(&metadata),
-                "config destination is not owned by the current user"
-            );
-            reject_shared_hard_link(&metadata)?;
-            let mut bytes = Vec::new();
-            file.read_to_end(&mut bytes)
-                .context("read config generation")?;
-            Some(bytes)
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(config_path_error(path, error)),
-    };
+    let current = read_config_generation(path)?;
     anyhow::ensure!(
         current.as_deref() == expected,
         "config changed during edit; retry the operation"
     );
 
-    let prior = expected
-        .map(std::str::from_utf8)
-        .transpose()
-        .context("config is not UTF-8")?
-        .unwrap_or("");
-    let next = doc.to_string();
-    check(prior, &next)?;
+    check(prior, next)?;
 
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let tmp = parent.join(format!(
@@ -440,7 +479,9 @@ pub fn env_in_file(config_path: &Path, name: &str) -> Result<bool> {
 /// Remove `[env.<name>]` from the global config. Ok if it wasn't there.
 pub fn remove_env(config_path: &Path, name: &str) -> Result<()> {
     let (mut doc, expected) = read_doc(config_path)?;
-    remove_key_at(doc.as_table_mut(), &["env", name]);
+    if !remove_key_at(doc.as_table_mut(), &["env", name]) {
+        return check_config_generation(config_path, expected.as_deref());
+    }
     write_doc(config_path, &doc, expected.as_deref())
 }
 
@@ -783,20 +824,22 @@ pub fn remove_array_entry(config_path: &Path, array: &str, name: &str) -> Result
     for seg in &parts[..parts.len() - 1] {
         match node.get_mut(seg).and_then(Item::as_table_mut) {
             Some(t) => node = t,
-            None => return write_doc(config_path, &doc, expected.as_deref()), // path absent → nothing to remove
+            None => return Ok(()), // path absent → nothing to remove
         }
     }
-    if let Some(aot) = node
+    let Some(aot) = node
         .get_mut(parts[parts.len() - 1])
         .and_then(Item::as_array_of_tables_mut)
-    {
-        let idx = aot
-            .iter()
-            .position(|t| t.get("name").and_then(|v| v.as_str()) == Some(name.trim()));
-        if let Some(i) = idx {
-            aot.remove(i);
-        }
-    }
+    else {
+        return Ok(());
+    };
+    let Some(i) = aot
+        .iter()
+        .position(|t| t.get("name").and_then(|v| v.as_str()) == Some(name.trim()))
+    else {
+        return Ok(());
+    };
+    aot.remove(i);
     write_doc(config_path, &doc, expected.as_deref())
 }
 
@@ -1290,6 +1333,65 @@ mod tests {
 
         set_key(&p, "picker", "auto").unwrap();
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "picker = \"auto\"\n");
+    }
+
+    #[test]
+    fn removing_absent_env_does_not_rewrite_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.toml");
+        let original = b"[env.dev]\nplacement = \"local\"\n";
+        std::fs::write(&p, original).unwrap();
+        let lock_path = config_lock_path(&p).unwrap();
+        let held = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+            .unwrap();
+        held.try_lock().unwrap();
+
+        assert!(
+            remove_env(&p, "absent").is_err(),
+            "an absent-env removal must still respect the writer lock"
+        );
+        assert_eq!(std::fs::read(&p).unwrap(), original);
+        drop(held);
+
+        WRITE_SERIALIZATIONS.with(|calls| calls.set(0));
+        remove_env(&p, "absent").unwrap();
+        assert_eq!(
+            WRITE_SERIALIZATIONS.with(|calls| calls.get()),
+            0,
+            "an uncontended absent removal must skip the rewrite funnel"
+        );
+        assert_eq!(std::fs::read(&p).unwrap(), original);
+    }
+
+    #[test]
+    fn removing_absent_array_entry_does_not_rewrite_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.toml");
+        let original = b"[[forges]]\nname = \"work\"\nkind = \"github\"\n";
+        std::fs::write(&p, original).unwrap();
+        let lock_path = config_lock_path(&p).unwrap();
+        let held = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+            .unwrap();
+        held.try_lock().unwrap();
+
+        remove_array_entry(&p, "forges", "absent").unwrap();
+        remove_array_entry(&p, "missing.table", "absent").unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), original);
+    }
+
+    #[test]
+    fn write_funnel_serializes_proposed_document_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.toml");
+        WRITE_SERIALIZATIONS.with(|calls| calls.set(0));
+        set_key(&p, "picker", "first").unwrap();
+        assert_eq!(WRITE_SERIALIZATIONS.with(|calls| calls.get()), 1);
     }
 
     #[test]

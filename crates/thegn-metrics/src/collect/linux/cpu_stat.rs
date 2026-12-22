@@ -127,7 +127,7 @@ mod tests {
 
     #[test]
     fn held_fd_reads_rewritten_file_and_marks_samples() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::collect::linux::private_tempdir();
         let path = dir.path().join("stat");
         fs::write(&path, b"cpu 10 0 0 10\ncpu0 10 0 0 10\n").unwrap();
         let mut collector = CpuStatCollector::with_path(&path);
@@ -165,7 +165,7 @@ mod tests {
 
     #[test]
     fn missing_path_and_missing_cpu_line_have_distinct_results() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::collect::linux::private_tempdir();
         let mut missing = CpuStatCollector::with_path(dir.path().join("missing"));
         assert_eq!(
             missing.discover(&Env::default()),

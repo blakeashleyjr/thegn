@@ -2147,6 +2147,7 @@ mod tests {
                     worker_live: false,
                     head_sha: String::new(),
                     merged_into_target: false,
+                    merge_ancestry_unknown: false,
                     enqueued: false,
                     artifact_tracked: true,
                     worktree_unknown: false,
