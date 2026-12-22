@@ -520,6 +520,7 @@ thread_local! {
     static FULL_MANAGED_HOME_VERIFICATIONS: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
     #[cfg(unix)]
+    #[allow(clippy::type_complexity)]
     static MANAGED_HOME_CACHE_HOOK: std::cell::RefCell<Option<Box<dyn FnMut(bool)>>> =
         const { std::cell::RefCell::new(None) };
 }

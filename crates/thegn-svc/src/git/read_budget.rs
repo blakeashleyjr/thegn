@@ -292,6 +292,7 @@ fn reset_watchdog() {
     drop(guard.take());
 }
 
+#[cfg(test)]
 fn registration_count() -> usize {
     watchdog()
         .map(|watchdog| {

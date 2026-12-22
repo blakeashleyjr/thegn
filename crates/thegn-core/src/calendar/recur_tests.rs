@@ -1247,7 +1247,6 @@ fn an_exhausted_subdaily_count_stops_before_scanning_rejected_candidates() {
             local: dt(2026, 2, 3, 9, 0),
             zone: TzRef::new("UTC"),
         }],
-        ..Default::default()
     };
     let mut budget = ExpansionBudget::limited(4, 10, 10, 4, 10, 10_000);
     let got = expand_local_bounded(

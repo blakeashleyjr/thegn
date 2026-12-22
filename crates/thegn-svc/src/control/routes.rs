@@ -582,6 +582,7 @@ fn route_rows() -> &'static [RouteRow] {
     })
 }
 
+#[cfg(test)]
 pub(super) fn route_row_for_request(method: &str, path: &str) -> Option<RouteRow> {
     route_rows()
         .iter()
@@ -605,6 +606,7 @@ pub(super) fn route_row_for_template(method: &str, template: &str) -> Option<Rou
         .copied()
 }
 
+#[cfg(test)]
 fn path_matches(template: &str, path: &str) -> bool {
     let template = template.split('/').filter(|s| !s.is_empty());
     let path = path.split('/').filter(|s| !s.is_empty());

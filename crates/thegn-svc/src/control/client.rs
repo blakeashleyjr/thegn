@@ -3280,7 +3280,7 @@ async fn send_origin_request(
 
 /// Who one raw request is addressed to: the `Host` it names and the bearer
 /// token it carries.
-struct RequestPeer<'a> {
+pub(super) struct RequestPeer<'a> {
     host: &'a str,
     token: Option<&'a str>,
 }
