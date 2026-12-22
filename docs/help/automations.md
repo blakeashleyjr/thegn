@@ -152,7 +152,8 @@ daemon; otherwise only the focused repo is refreshed, and only while a UI is ope
 `[daemon] headless_producers = true` (default `false`, needs `[daemon]
 enabled`) lets the daemon run the producers that feed rules, so they fire with
 no window. The kinds are the tracker refresh (also autopilot pickup), the PR
-poll (`pr_checks`, `pr_review_requested`, `merge_landed` and PR notifications;
+poll (`pr_checks`, `pr_review_requested`, `merge_landed` and `pr_state_changed`
+notifications; `pr_linked` comes from the UI's open-PR list and arms nothing;
 at most 8 worktrees per tick, for the forge rate limit), mention polling
 (`[notifications] github_mentions`) and the PR queue drive (`[pr_queue]
 enabled`).

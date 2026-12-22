@@ -71,7 +71,9 @@ pub fn armed(kind: ProducerKind, i: &ArmInputs<'_>) -> bool {
 }
 
 /// A rule fed by the PR poll: PR checks, review requests, landings, or a
-/// notification rule on a PR kind (or on any kind).
+/// notification rule on `pr_state_changed` (or on any kind). `pr_linked` is
+/// not here: it comes from the repo's open-PR list feed, which stays
+/// UI-hosted, so the daemon's PR poll can never feed such a rule.
 fn needs_pr_poll(rule: &AutomationRule) -> bool {
     match rule.event {
         AutomationEventKind::PrChecks
@@ -79,7 +81,7 @@ fn needs_pr_poll(rule: &AutomationRule) -> bool {
         | AutomationEventKind::MergeLanded => true,
         AutomationEventKind::Notification => matches!(
             rule.predicate.notification_kind,
-            None | Some(NotificationKind::PrStateChanged | NotificationKind::PrLinked)
+            None | Some(NotificationKind::PrStateChanged)
         ),
         _ => false,
     }
@@ -262,19 +264,14 @@ mod tests {
             let rules = [rule(event, None)];
             assert_eq!(kinds(&on(&rules)), [ProducerKind::PrPoll], "{event:?}");
         }
-        for kind in [
-            None,
-            Some(NotificationKind::PrStateChanged),
-            Some(NotificationKind::PrLinked),
-        ] {
+        for kind in [None, Some(NotificationKind::PrStateChanged)] {
             let rules = [rule(AutomationEventKind::Notification, kind)];
             assert!(armed(ProducerKind::PrPoll, &on(&rules)), "{kind:?}");
         }
-        let rules = [rule(
-            AutomationEventKind::Notification,
-            Some(NotificationKind::TestFailed),
-        )];
-        assert!(!armed(ProducerKind::PrPoll, &on(&rules)));
+        for kind in [NotificationKind::TestFailed, NotificationKind::PrLinked] {
+            let rules = [rule(AutomationEventKind::Notification, Some(kind))];
+            assert!(!armed(ProducerKind::PrPoll, &on(&rules)), "{kind:?}");
+        }
         for event in [
             AutomationEventKind::AgentNeedsYou,
             AutomationEventKind::ScheduleDue,
@@ -283,6 +280,19 @@ mod tests {
             let rules = [rule(event, None)];
             assert!(!armed(ProducerKind::PrPoll, &on(&rules)), "{event:?}");
         }
+    }
+
+    #[test]
+    fn a_pr_linked_rule_arms_no_producer() {
+        // `pr_linked` is produced only by the UI's open-PR list feed. Arming
+        // the daemon PR poll for it would spend forge calls every tick (and
+        // make the UI yield its PR refresh) without ever feeding the rule.
+        let rules = [rule(
+            AutomationEventKind::Notification,
+            Some(NotificationKind::PrLinked),
+        )];
+        let inputs = with(&rules, false);
+        assert!(kinds(&inputs).is_empty(), "{:?}", kinds(&inputs));
     }
 
     #[test]
