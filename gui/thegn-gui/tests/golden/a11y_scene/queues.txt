@@ -1,0 +1,12 @@
+window "thegn"
+  dialog "Queues and issues" [modal]
+    button "Close" (actionable)
+    text "mq-1 · tg/quiet-river, ready"
+    text "mq-2 · tg/merry-stream, gating"
+    text "mq-3 · tg/amber-field, waiting"
+    text "prq-2171 · PR #2171 · native client shell, review · 2 reviewers"
+    text "prq-2168 · PR #2168 · diff improvements, blocked · checks failing"
+    text "THE-2171 · Native review surfaces, In Progress · blake"
+    text "THE-2164 · Diff viewer: word-level highlights, In Review · blake"
+    text "THE-2150 · git.unstage and git.discard routes, Todo"
+    ... 1 more text lines

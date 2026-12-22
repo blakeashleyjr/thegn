@@ -277,7 +277,14 @@ mod db_open_memo;
 /// (THE-3074).
 /// v140: CI log rows are keyed by provider run attempt as well as job identity.
 /// v141: immutable client stage-launch intent on the dispatch roster (THE-272).
-pub const SCHEMA_VERSION: i64 = 141;
+/// v142: normalized model-proxy request, attempt, receipt and scope allocation ledger (THE-2257).
+/// v143: tenant-scoped model-proxy idempotency, memberships, holds and adjustments.
+/// v144: value-free credential inventory, leases and audit history (THE-3718).
+/// v145: pairings.allow_topics, the user-level view topics a pairing may read (default none).
+/// v146: control_idempotency, durable exactly-once claims and replay responses for control API mutations.
+/// v147: index remote_events.at_ms so the global age trim is an indexed range delete
+/// instead of a full journal scan on every append (HUNT2-perf-core-38).
+pub const SCHEMA_VERSION: i64 = 147;
 
 /// Escape hatch for [`schema_refusal`] — set to `1`/`true` to run a build older
 /// than the on-disk schema anyway (read-only, as before). Deliberately awkward:
@@ -1095,9 +1102,44 @@ pub struct Db {
     /// Shared-cache URI of a named in-memory database, so [`Db::open_peer`]
     /// can reach it (SQLite reports an empty filename for memory databases).
     memory_uri: Option<String>,
+    /// Counts this handle in [`live_db_handles`] until it is dropped.
+    _live: LiveHandle,
     /// Gate slot held for the connection's lifetime when opened via [`Db::open`]; declared
     /// last so it is returned only after `conn` has closed.
     _slot: Option<crate::db_conn_gate::ConnSlot>,
+}
+
+/// Number of `Db` handles currently alive in this process.
+static LIVE_DB_HANDLES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Live `Db` handles in this process: every one holds a SQLite connection and
+/// therefore file descriptors on the state database (a main-file descriptor,
+/// and the WAL and shared-memory files while it is in WAL mode). Long-lived
+/// background loops must not hold one across awaits or other work: the idle
+/// descriptor ceiling (`bench-idle`'s `db_fds`) is only deterministic while
+/// this stays small. One relaxed atomic per open and per drop.
+pub fn live_db_handles() -> usize {
+    LIVE_DB_HANDLES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Counts one live [`Db`]; dropping it uncounts.
+struct LiveHandle(&'static std::sync::atomic::AtomicUsize);
+
+impl LiveHandle {
+    fn new() -> Self {
+        Self::on(&LIVE_DB_HANDLES)
+    }
+
+    fn on(counter: &'static std::sync::atomic::AtomicUsize) -> Self {
+        counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self(counter)
+    }
+}
+
+impl Drop for LiveHandle {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 static BACKGROUND_WORKER_HOOK: OnceLock<fn()> = OnceLock::new();
@@ -1179,6 +1221,7 @@ fn spawn_semantic_sweep(path: PathBuf) -> std::io::Result<std::thread::JoinHandl
                 let sweep_db = Db {
                     conn,
                     schema_mismatch: None,
+                    _live: LiveHandle::new(),
                     _slot: None,
                     memory_uri: None,
                 };
@@ -1191,6 +1234,24 @@ fn spawn_semantic_sweep(path: PathBuf) -> std::io::Result<std::thread::JoinHandl
             }
         }
     })
+}
+
+/// Keep a decoded notification row, or log and return its decode error. A
+/// legacy or hand-edited row with an unexpected NULL or type must not vanish
+/// from the inbox, unread feed or badge counts without a trace.
+fn log_undecodable_notification_row<T>(row: rusqlite::Result<T>, query: &str) -> Result<T> {
+    match row {
+        Ok(row) => Ok(row),
+        Err(error) => {
+            tracing::warn!(
+                target: "thegn::db",
+                query,
+                %error,
+                "notification row failed to decode"
+            );
+            Err(error.into())
+        }
+    }
 }
 
 impl Db {
@@ -1242,11 +1303,7 @@ impl Db {
             peer.memory_uri = Some(uri.clone());
             Ok(peer)
         } else {
-            let path = self
-                .conn
-                .path()
-                .filter(|path| !path.is_empty())
-                .map(PathBuf::from)
+            let path = connection_file(&self.conn)
                 .ok_or_else(|| anyhow::anyhow!("database connection has no backing path"))?;
             Self::open_existing_write_at(&path)?
                 .ok_or_else(|| anyhow::anyhow!("database backing file disappeared"))
@@ -1257,7 +1314,9 @@ impl Db {
     /// changing journal mode, or running startup pruning. Callers must hold the
     /// shared maintenance lease before using the returned handle.
     pub fn open_existing_write_at(path: &std::path::Path) -> Result<Option<Db>> {
-        if !path.is_file() {
+        // Only a missing file is absence. A directory, a dangling link or a
+        // path that cannot be inspected is an error, not an empty store.
+        if !Self::read_only_file_exists(path)? {
             return Ok(None);
         }
         let conn = Connection::open_with_flags(
@@ -1286,6 +1345,7 @@ impl Db {
             schema_mismatch: crate::db_migrate::detect_newer_schema(ver, SCHEMA_VERSION),
             _slot: None,
             memory_uri: None,
+            _live: LiveHandle::new(),
         }))
     }
 
@@ -1383,6 +1443,31 @@ impl Db {
     pub(crate) fn conn_mut(&mut self) -> &mut Connection {
         &mut self.conn
     }
+}
+
+/// The main database file behind `conn`, or `None` for an in-memory or
+/// temporary database.
+///
+/// SQLite's narrow filename API returns the original native path bytes even
+/// when the path is not UTF-8 or the database uses a UTF-16 schema encoding;
+/// reading them directly also cannot be redirected by a shadowing table.
+fn connection_file(conn: &Connection) -> Option<PathBuf> {
+    // SAFETY: `conn` keeps the SQLite handle alive for this call, `c"main"` is
+    // a valid NUL-terminated database name, and `sqlite3_db_filename` returns
+    // either NULL or a connection-owned NUL-terminated filename that stays
+    // valid until the connection closes. Copy it into an owned buffer before
+    // releasing the connection borrow.
+    let bytes = unsafe {
+        let filename = rusqlite::ffi::sqlite3_db_filename(conn.handle(), c"main".as_ptr());
+        if filename.is_null() {
+            return None;
+        }
+        std::ffi::CStr::from_ptr(filename).to_bytes().to_vec()
+    };
+    if bytes.is_empty() {
+        return None;
+    }
+    util::path_from_native_bytes(&bytes)
 }
 
 fn checkout_folder_absent(worktree: &str) -> bool {
@@ -1959,12 +2044,20 @@ impl Db {
         }
     }
 
+    /// SQLite's `data_version` for this connection: it differs between two
+    /// reads exactly when ANOTHER connection (another process, or another
+    /// handle in this one) committed in between. Its own commits never move it.
+    /// A cheap change signal for a reader that must notice other writers
+    /// without scanning tables (the daemon's DB-backed view topics).
+    pub fn data_version(&self) -> Result<i64> {
+        Ok(self
+            .conn()
+            .query_row("PRAGMA data_version", [], |row| row.get(0))?)
+    }
+
     /// File path used by the merge drain's lease heartbeat to open its own connection.
     pub fn file_path(&self) -> Option<PathBuf> {
-        self.conn()
-            .path()
-            .filter(|path| !path.is_empty())
-            .map(PathBuf::from)
+        connection_file(self.conn())
     }
 
     /// Open the canonical state DB for one explicitly cataloged operation,
@@ -1987,7 +2080,8 @@ impl Db {
         if operation.access() == SchemaRequirementAccess::ReadWrite {
             refuse_real_state_write(path);
         }
-        if !path.is_file() {
+        // `None` is reserved for a missing file: callers bootstrap on it.
+        if !Self::read_only_file_exists(path)? {
             return Ok(None);
         }
 
@@ -2024,6 +2118,7 @@ impl Db {
             db: Db {
                 conn,
                 schema_mismatch: None,
+                _live: LiveHandle::new(),
                 _slot: None,
                 memory_uri: None,
             },
@@ -2055,6 +2150,7 @@ impl Db {
         Ok(Some(Db {
             conn,
             schema_mismatch: crate::db_migrate::detect_newer_schema(ver, SCHEMA_VERSION),
+            _live: LiveHandle::new(),
             _slot: None,
             memory_uri: None,
         }))
@@ -2089,6 +2185,7 @@ impl Db {
         Ok(Some(Db {
             conn,
             schema_mismatch: crate::db_migrate::detect_newer_schema(ver, SCHEMA_VERSION),
+            _live: LiveHandle::new(),
             _slot: None,
             memory_uri: None,
         }))
@@ -2278,8 +2375,17 @@ impl Db {
         // Schema verification can be memoized, but `quick_check` must run on
         // every open: another process can corrupt a data page in place while
         // leaving the schema stamp readable.
-        let verification_key = shared_path
-            .and_then(|path| db_open_memo::VerificationKey::for_path(path, SCHEMA_VERSION));
+        let verification_key = if open_mode(ver, SCHEMA_VERSION) == OpenMode::Fast
+            && ver == SCHEMA_VERSION
+            && shared_path.is_some()
+        {
+            let schema_cookie: i64 = conn.query_row("PRAGMA schema_version", [], |row| row.get(0))?;
+            shared_path.and_then(|path| {
+                db_open_memo::VerificationKey::for_path(path, SCHEMA_VERSION, schema_cookie)
+            })
+        } else {
+            None
+        };
         let schema_verified = open_mode(ver, SCHEMA_VERSION) == OpenMode::Fast
             && ver == SCHEMA_VERSION
             && verification_key
@@ -2353,6 +2459,7 @@ impl Db {
             return Ok(Db {
                 conn,
                 schema_mismatch: Some(ver),
+                _live: LiveHandle::new(),
                 _slot: None,
                 memory_uri: None,
             });
@@ -2455,6 +2562,12 @@ impl Db {
                     crate::db_migrate::verify_hibernations_v139_schema(&conn)?;
                     crate::db_migrate::verify_v140_schema(&conn)?;
                     crate::db_migrate::verify_v141_schema(&conn)?;
+                    crate::db_model_proxy::verify_v142_schema(&conn)?;
+                    crate::db_model_proxy::verify_v143_schema(&conn)?;
+                    crate::db_migrate::verify_v144_schema(&conn)?;
+                    crate::db_control::verify_pairing_allow_topics_schema(&conn)?;
+                    crate::db_control::verify_control_idempotency_schema(&conn)?;
+                    crate::db_migrate::verify_v147_schema(&conn)?;
                     Ok(())
                 };
                 if let Some(key) = verification_key {
@@ -2466,6 +2579,7 @@ impl Db {
             return Ok(Db {
                 conn,
                 schema_mismatch: None,
+                _live: LiveHandle::new(),
                 _slot: None,
                 memory_uri: None,
             });
@@ -3224,6 +3338,15 @@ impl Db {
         crate::db_migrate::migrate_v138(&conn)?;
         crate::db_migrate::migrate_v140(&conn)?;
         crate::db_migrate::migrate_v141(&conn)?;
+        // Gated on the tables, not only on `ver`: a native-client dev build
+        // stamped v143 without them (see `ledger_tables_present`).
+        if ver < 143 || !crate::db_model_proxy::ledger_tables_present(&conn)? {
+            crate::db_model_proxy::migrate_v142(&conn)?;
+            crate::db_model_proxy::migrate_v143(&conn)?;
+        }
+        crate::db_control::migrate_pairing_allow_topics(&conn)?;
+        crate::db_control::migrate_control_idempotency(&conn)?;
+        crate::db_migrate::migrate_v147(&conn)?;
         if ver < SCHEMA_VERSION {
             crate::db_migrate::verify_v62_schema(&conn)?;
             crate::db_migrate::verify_v63_schema(&conn)?;
@@ -3358,6 +3481,12 @@ impl Db {
             crate::db_migrate::verify_hibernations_v139_schema(&conn)?;
             crate::db_migrate::verify_v140_schema(&conn)?;
             crate::db_migrate::verify_v141_schema(&conn)?;
+            crate::db_model_proxy::verify_v142_schema(&conn)?;
+            crate::db_model_proxy::verify_v143_schema(&conn)?;
+            crate::db_migrate::verify_v144_schema(&conn)?;
+            crate::db_control::verify_pairing_allow_topics_schema(&conn)?;
+            crate::db_control::verify_control_idempotency_schema(&conn)?;
+            crate::db_migrate::verify_v147_schema(&conn)?;
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         if let Some(guard) = migration_guard.take() {
@@ -3366,6 +3495,7 @@ impl Db {
         let db = Db {
             conn,
             schema_mismatch,
+            _live: LiveHandle::new(),
             _slot: None,
             memory_uri: None,
         };
@@ -3509,16 +3639,12 @@ impl Db {
             ))
         })?;
         let mut out = Vec::new();
-        // Propagate decode/step errors: silently skipping a bad row would
-        // return a short inbox with no indication anything was lost.
         for row in rows {
-            let row = row?;
+            let row = log_undecodable_notification_row(row, "list")?;
             if out.len() >= limit {
                 break;
             }
-            let kind: crate::notification::NotificationKind =
-                serde_json::from_str(&format!("\"{}\"", row.1))
-                    .unwrap_or(crate::notification::NotificationKind::StatusChanged);
+            let kind = crate::db_notification::decode_notification_kind(&row.1);
             out.push(crate::notification::Notification {
                 id: row.0,
                 kind,
@@ -3556,9 +3682,8 @@ impl Db {
         let rows = stmt.query_map(rusqlite::params_from_iter(kinds.iter()), |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
         })?;
-        // Propagate decode/step errors rather than under-counting the badge.
         for row in rows {
-            let row = row?;
+            let row = log_undecodable_notification_row(row, "unread_counts")?;
             counts.insert(row.0, row.1 as usize);
         }
         Ok(counts)

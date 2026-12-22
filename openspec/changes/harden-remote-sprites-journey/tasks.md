@@ -4,6 +4,7 @@
 
 - [x] 1.1 Record before create, proof before delete, unrecorded sprites never deleted
 - [x] 1.2 `env reap --provider sprites` and `env down --all` skip counts
+- [x] 1.3 Ledger-only disown, old-controller reap suppression, and C §4.6 handover runbook (THE-3712)
 
 ## 2. Hold, size, background creates
 

@@ -1897,6 +1897,44 @@ SQL
     "[[ $dry_stale_human_rc -eq 0 && $dry_stale_json_rc -eq 0 ]] && [[ \"$dry_stale_source_before\" == \"$dry_stale_source_after\" ]] && [[ \"$dry_stale_target_before\" == \"$dry_stale_target_after\" ]] && [[ \"$dry_stale_db_before\" == \"$dry_stale_db_after\" ]]"
   check "session move stale dry-run outputs remain redacted" \
     "grep -q 'opaque payload warning:' <<<\"\$dry_stale_human\" && grep -q '\"opaque_payload_warning\"' <<<\"\$dry_stale_json\" && ! grep -q 'SMOKE_OPAQUE_' <<<\"\$dry_stale_human\$dry_stale_json\""
+
+  # Client preferences leg: the sidebar pin and collapse mark of a profile that
+  # already imported its legacy rows live in client-prefs.json, so the move must
+  # carry them across the two profiles' documents (the stale database rows are
+  # ignored) and remove only the moved entries from the source.
+  PREFS="$TMP/session-move-prefs"
+  init_move_case "$PREFS"
+  PREFS_WT="$PREFS/git-worktree"
+  git init -q "$PREFS_WT"
+  git -c commit.gpgsign=false -C "$PREFS_WT" commit -q --allow-empty -m move-prefs-smoke
+  seed_move_rows "$PREFS" "$PREFS_WT" move-prefs ""
+  PREFS_SRC_DIR="$PREFS/state/thegn"
+  PREFS_SRC="$PREFS_SRC_DIR/client-prefs.json"
+  PREFS_TARGET="$PREFS/thegn/profiles/target/state/thegn/client-prefs.json"
+  mkdir -p "$PREFS_SRC_DIR"
+  chmod 700 "$PREFS_SRC_DIR"
+  printf '%s\n' '{"version":1,"sidebar":{"collapsed":["move-prefs"],"pins":["other","move-prefs"],"cols":44},"migrated":["sidebar"]}' >"$PREFS_SRC"
+  chmod 600 "$PREFS_SRC"
+  set +e
+  # shellcheck disable=SC2034 # read by the `check` body below through `eval`
+  prefs_out="$(move_cli "$PREFS" session move "$PREFS_WT" --to-profile target 2>&1)"
+  # shellcheck disable=SC2034 # read by the `check` body below through `eval`
+  prefs_rc=$?
+  set -e
+  prefs_target_db="$PREFS/thegn/profiles/target/state/thegn/thegn.db"
+  # shellcheck disable=SC2034 # read by the `check` body below through `eval`
+  prefs_target_rows="$(sqlite3 "$prefs_target_db" "SELECT count(*) FROM ui_state WHERE scope='sidebar';" 2>/dev/null || echo no-target-db)"
+  # shellcheck disable=SC2034 # read by the `check` body below through `eval`
+  prefs_target_hits="$(grep -c '"move-prefs"' "$PREFS_TARGET" 2>/dev/null || true)"
+  # shellcheck disable=SC2034 # read by the `check` body below through `eval`
+  prefs_source_hits="$(grep -c '"move-prefs"' "$PREFS_SRC" 2>/dev/null || true)"
+  check "session move carries sidebar pins and collapse marks between client preferences" \
+    "[[ \$prefs_rc -eq 0 ]] && grep -q 'client prefs: carried (pins=1 collapsed=1)' <<<\"\$prefs_out\" && [[ \"\$prefs_target_hits\" == 2 ]]"
+  check "session move removes only the moved entries from the source preferences" \
+    "[[ \"\$prefs_source_hits\" == 0 ]] && grep -q '\"other\"' \"$PREFS_SRC\" && grep -q '\"cols\": 44' \"$PREFS_SRC\""
+  # shellcheck disable=SC2016 # expanded by the `eval` inside `check`, not here
+  check "session move ignores stale database sidebar rows once preferences own them" \
+    '[[ "$prefs_target_rows" == 0 ]]'
 fi
 # Pairing management is pure DB — must work with NO daemon running.
 # NOTE: command output is never interpolated into check()'s eval'd condition —

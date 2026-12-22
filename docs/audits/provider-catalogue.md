@@ -4,6 +4,251 @@ This catalogue records remote execution candidates that have a concrete
 provider fit but need evidence before Thegn adopts a provider integration.
 Evidence labels distinguish vendor documentation from live verification.
 
+## Boat
+
+- **Reviewed:** 2026-12-18, current vendor documentation. This refreshes the
+  2026-11-18 review named in THE-2304. No account-backed or live test was run.
+- **Priority:** Bounded provider evaluation.
+- **Candidate use:** Persistent interactive worktrees accessed through Boat's
+  documented SSH recipe. Boat advertises full Ubuntu VMs, SSH/SCP, a CLI and an
+  HTTP API. The fit is close to an ordinary remote worktree, with little
+  translation from Thegn's SSH workflow.
+- **Decision:** **Pursue a bounded live evaluation; defer integration and any
+  supported-provider claim.** The current docs show a plausible fit and
+  document useful ownership and recovery controls, but they do not establish
+  live ownership behavior, PTY resizing, SSH exit status, or billing cleanup.
+- **Authentication:** The API accepts bearer API keys. The CLI and docs provide
+  a `ci` key preset for sandbox create/use/delete, and scoped keys can be
+  restricted by actions and sandbox IDs. This supports noninteractive API
+  requests after a user creates the credential. Initial account setup uses
+  browser sign-in, and a paid plan requires a card. No service credential was
+  tested.
+- **Ownership and cleanup:** API keys have scopes. Newly issued `ci` keys
+  include `sandbox.delete-own`, which limits sandbox deletion to sandboxes
+  created with that API key. The sandbox inventory supports the
+  `createdByApiKeyId` filter. Organization keys have a fixed organization
+  scope; account keys can select a wallet. These controls define provider-side
+  key ownership and inventory visibility, not Thegn's worktree ownership: Thegn
+  still must persist its own resource ID and account fingerprint before create,
+  and must preserve that ownership record regardless of provider filtering.
+  Sandbox deletion completes asynchronously. Separately saved snapshots have
+  their own list/delete operations and survive deletion of their source
+  sandbox. Cleanup must record saved snapshot name and scope, and use a
+  credential that remains valid after VM deletion because Boat removes keys
+  restricted exclusively to that sandbox. Live checks must verify the
+  creator-key filter and attempt ownership-restricted deletion with disposable
+  sandboxes created by different keys, then confirm async deletion completion
+  before attributing cleanup.
+- **Create recovery:** The API documents `Idempotency-Key` for sandbox create.
+  A retry with the same account, key, and body returns the same sandbox after a
+  lost response; an in-progress retry returns `409 idempotency_in_progress`.
+  Keys are retained for 24 hours. A lost response can leave Thegn without the
+  returned sandbox ID, including across a client restart. Consistent with the
+  remote-provider recipe, Thegn would need to persist the account/wallet
+  fingerprint, unique worktree label, and full create intent (idempotency key
+  and request body) before sending create. Qualification must recover from
+  that retained intent, exercise an immediate same-key retry, and after the
+  24-hour deduplication window reconcile the labeled inventory before any
+  fresh create. A fresh create without that reconciliation could duplicate a
+  still-existing billable sandbox.
+- **Lifecycle and SSH continuity:** The default auto-stop deadline is one hour
+  from create or resume and can interrupt active user commands; paid accounts
+  can configure the deadline. Boat guarantees retention of the latest
+  automatic snapshot for at least 14 days after stop. Restoring disk on a new
+  machine does not preserve hand-started processes or open connections. SSH
+  requires a running sandbox, and resume or fork can change its address and
+  host key. Boat documents retrieving the host key through the authenticated
+  API for pinning with an independent SSH client; the CLI recipe uses trust on
+  first connection. These limits affect session continuity and safe
+  reconnection. Qualification must stop and resume a sandbox containing a
+  dirty worktree, reconnect using the refreshed address and host key, and
+  verify the worktree contents and expected process/connection loss.
+- **SSH and command results:** The CLI documents `boat ssh <id>` and
+  `boat scp`, and automatically creates/authorizes its SSH key and checks the
+  host key. The SSH guide does not specify PTY allocation or resize semantics.
+  The API command response documents `exitCode`, but the reviewed SSH guide
+  does not promise propagation of a remote nonzero status through the SSH
+  recipe. Test an interactive PTY resize and a known nonzero exit status over
+  SSH; compare the exit result with the API command response.
+- **Commercial terms reviewed 2026-12-18:** The current $20/month plan
+  includes $20 of VM-time usage credit. `small` (2 vCPU / 4 GB) costs $0.018
+  per running hour and `default` (4 vCPU / 8 GB) costs $0.036 per running hour,
+  billed by the second. Extra starts cost $0.03 to $0.07 depending on the
+  included-start bracket. New accounts need the $100/month plan to save
+  snapshots; that plan includes 50, and each saved snapshot above the included
+  count costs $0.0448 per day. One saved snapshot on a fresh $100 plan occupies
+  one included slot, so it demonstrates retention and slot release but
+  produces no metered snapshot overage by itself. Confirming that a snapshot
+  charge stops requires an account with chargeable snapshot usage or equivalent
+  billing evidence. Deleting a sandbox stops its VM billing, while separately
+  saved snapshots survive source deletion and require their own deletion. For
+  a charge cleanup trial, record the snapshot name and scope, wait until it is
+  ready before VM deletion, and use a cleanup credential that remains valid
+  after VM deletion. Confirm asynchronous VM deletion is complete before
+  interpreting billing changes. These published prices and plan terms can
+  change; recheck before a trial or implementation.
+- **Evidence and remaining limits:** Vendor documentation only; no Boat
+  account, API key, sandbox, SSH session, PTY resize, exit status, or charge
+  cleanup was exercised. The $0.056/day snapshot figure in the issue brief is
+  stale against the current pricing page. Review sources: [Quickstart](https://docs.boat.dev/quickstart)
+  for API keys and CLI/API create/use; [API overview](https://docs.boat.dev/api/v1)
+  for idempotent creation, command exit codes, listing and deletion;
+  [API keys](https://docs.boat.dev/api-keys) and
+  [API key scopes](https://docs.boat.dev/api-keys/scopes) for organization and
+  account key scope and sandbox deletion permissions;
+  [SSH](https://docs.boat.dev/ssh-access) for SSH/SCP setup, host-key handling,
+  and authenticated host-key retrieval; [Auto-stop](https://docs.boat.dev/long-running-tasks/auto-stop)
+  and [Snapshots](https://docs.boat.dev/snapshots) for deadlines, retention,
+  and restoration behavior;
+  [List sandboxes](https://docs.boat.dev/api/reference/sandboxes/list-sandboxes)
+  for creator-key filtering and inventory scope;
+  [Delete sandbox](https://docs.boat.dev/api/reference/sandboxes/permanently-delete-sandbox-data)
+  and [Saved snapshots](https://docs.boat.dev/snapshots/templates) for
+  retention after source deletion; [Delete a saved snapshot](https://docs.boat.dev/api/reference/snapshots/delete-saved-snapshot)
+  and [Deletion operation](https://docs.boat.dev/api/reference/account/get-deletion-operation)
+  for cleanup; and [Pricing](https://docs.boat.dev/pricing) and
+  [Limits and errors](https://docs.boat.dev/limits) for rates, included usage,
+  starts, and saved snapshot limits.
+- **Qualification plan:** With disposable sandboxes, distinct keys, and a
+  unique worktree label, (1) create and list noninteractively; (2) verify the
+  `createdByApiKeyId` filter and test `sandbox.delete-own` against sandboxes
+  created by each key, while confirming Thegn's own ownership record remains
+  authoritative; (3) persist a create intent before create, simulate losing the
+  response, restart the client and recover from the retained intent, then test
+  an immediate retry with the same idempotency key; (4) after 24 hours,
+  reconcile inventory by the unique label before any new create and confirm a
+  surviving sandbox is not duplicated; (5) connect over SSH, resize the PTY,
+  and run commands with known zero and nonzero statuses; (6) stop and resume a
+  sandbox with a dirty worktree, reconnect with the current address and pinned
+  host key, and check retained files alongside expected process and connection
+  loss; (7) save a snapshot, record its name and scope, wait for readiness,
+  delete the VM, and verify asynchronous deletion completion. Confirm saved
+  snapshot retention and included-slot release separately from charges. To
+  verify that snapshot charges stop, use chargeable snapshot usage or equivalent
+  billing evidence, a cleanup credential valid after VM deletion, and delete
+  the saved snapshot by name. Record date, plan, key scopes, sandbox and
+  snapshot identifiers, observed results, async deletion completion, and
+  billing evidence.
+- **Revisit integration when:** The live checks establish reliable SSH
+  interaction and resize, exit-status behavior, idempotent recovery, safe
+  resource ownership/deletion, and independent sandbox/snapshot billing
+  cleanup. Until then, Boat remains an evaluation candidate for the
+  interactive-worktree use case.
+
+## DigitalOcean Harness Runtime
+
+- **Reviewed:** 2026-12-18; vendor documentation rechecked after the
+  2026-11-18 baseline review. No account-backed or live test was run.
+- **Priority:** pursue a bounded live evaluation; defer integration.
+- **Candidate use:** headless jobs that need arbitrary commands, file and
+  directory transfer, or access to a sandbox service, operated through
+  `doctl` or the API. The `harness: none` sandbox starts without an agent and
+  exposes `exec`, `upload`, `download`, and `port-forward`.
+- **Create and execute:** `doctl harness-runtime create --template sandbox`
+  creates a no-harness sandbox and waits until it is ready. `exec` runs a
+  command in `/workspace` by default and returns output and exit status; calls
+  are independent, so working-directory changes do not persist. The API can
+  keep stdin open for a running command, but interactive stdin must be enabled
+  for the team or requests return `403`, and older sessions created from an
+  incompatible template image return `409`. An individual `exec` can be used
+  for command jobs, but the interactive stdin feature is not evidence of a
+  PTY. See the [interactive stdin
+  guide](https://docs.digitalocean.com/products/managed-agents/agent-harness-runtime/how-to/send-exec-stdin/).
+- **Transfer and networking:** files and directories move both ways, with a
+  maximum size of 50 GiB per file. Port forwarding makes a guest TCP port
+  available through an authenticated local tunnel; it is not a public URL.
+  Transfers are staged. Confirm behavior and limits for a representative
+  worktree archive during qualification.
+- **Lifecycle and retained state:** the no-harness guide documents
+  `idle_timeout` and `keep_warm` with the same behavior as agent sessions: the
+  default idle pause is 15 minutes, `keep_warm` prevents idle pause, and
+  `exec` and port-forward activity resets the idle timer. Either activity can
+  also resume a paused sandbox. A paused sandbox runs nothing, including
+  background commands, so long-running headless jobs need an explicit idle
+  policy and deadline; qualify actual account behavior before relying on it.
+  The vendor documents checkpoint, fork, and rollback for no-harness sessions.
+  Fork and rollback require the Environment Config saved when the sandbox was
+  created; config-less inline sessions cannot use them. A fork is an
+  independent session and consumes another concurrency slot. Pausing stops
+  compute charges but retains session state and holds its slot; removing the
+  session releases the slot and removes its snapshots and checkpoints. A
+  checkpoint can also be deleted while keeping the session. Snapshot and
+  checkpoint storage costs $0.05/GiB-month and continues accruing while
+  paused, including at zero balance. The Environment Config survives session
+  removal, and each fork requires its own cleanup. An optional persistent
+  workspace also survives removal and must be deleted separately. Verify
+  destruction, retained resources, and billing settlement during
+  qualification. See the [Run a Sandbox
+  guide](https://docs.digitalocean.com/products/managed-agents/agent-harness-runtime/how-to/run-sandbox/),
+  [Agent Adapters](https://docs.digitalocean.com/products/managed-agents/agent-harness-runtime/concepts/agent-adapters/#sandboxes-without-a-harness),
+  [checkpoint, fork, and rollback guide](https://docs.digitalocean.com/products/managed-agents/agent-harness-runtime/how-to/checkpoint-fork-rollback-sessions/),
+  [pricing](https://docs.digitalocean.com/products/managed-agents/agent-harness-runtime/details/pricing/#snapshots-and-checkpoints),
+  [session states](https://docs.digitalocean.com/products/managed-agents/agent-harness-runtime/concepts/sessions/#session-states),
+  [Manage Sessions](https://docs.digitalocean.com/products/managed-agents/agent-harness-runtime/how-to/manage-sessions/),
+  and [persistent workspaces](https://docs.digitalocean.com/products/managed-agents/agent-harness-runtime/how-to/use-persistent-workspaces/).
+  Creating a sandbox also saves an Environment Config; removing the session
+  does not delete that config, so cleanup must account for it.
+- **PTY:** not established by the reviewed documentation. `keep_stdin_open`
+  allows stdin to be written to a command; the docs do not promise a terminal
+  device, terminal resize, or shell reattachment. The terminal attached by
+  `doctl harness-runtime launch` is an agent-session interface and does not
+  prove a general-purpose PTY for `harness: none`. See the [interactive stdin
+  contract](https://docs.digitalocean.com/products/managed-agents/agent-harness-runtime/how-to/send-exec-stdin/).
+- **Commercial terms and account controls:** at full allocation, the published
+  rates are $0.0535/hour for 1 vCPU / 1 GB and $0.126/hour for 2 vCPU / 4 GB.
+  CPU is charged on actual consumption, memory on allocated capacity, and
+  session storage separately at $0.05/GiB-month; public egress is
+  $0.01/GiB. A funded Agent Droplets subscription balance, promotional credit,
+  Inference and Agents balance, or general prepay balance is required to start
+  sessions. Usage draws first from the Agent Droplets subscription balance,
+  then promotional credits, the Inference and Agents balance, and general
+  prepay balance. The subscription alone cannot cap spend; usage continues
+  from the other balances, and auto-reload can replenish the Inference and
+  Agents balance. A dedicated Inference and Agents balance isolates these
+  workloads from other DigitalOcean products, while organization teams share
+  the organization's balances; only a standalone team has separate balances.
+  Harness Runtime has no per-session or per-product spend limit. When all
+  applicable balances are empty, sessions pause at a safe stopping point, but
+  retained checkpoints continue to incur storage charges. Thegn would need
+  to account for all balances and replenishment, impose a per-job budget and
+  deadline, and settle retained storage when stopping; the service does not
+  supply a Harness Runtime spend cap. See [How Your Usage Is Paid
+  For](https://docs.digitalocean.com/products/managed-agents/agent-harness-runtime/how-to/pay-for-harness-runtime/#how-your-usage-is-paid-for).
+- **Evidence and remaining limits:** vendor docs only; no account, sandbox,
+  API credential, or `doctl` lifecycle was exercised. Review covered the
+  [harness-free sandbox guide](https://docs.digitalocean.com/products/managed-agents/agent-harness-runtime/how-to/run-sandbox/),
+  [session concepts](https://docs.digitalocean.com/products/managed-agents/agent-harness-runtime/concepts/sessions/),
+  [API reference](https://docs.digitalocean.com/products/managed-agents/agent-harness-runtime/reference/api/harness-runtime/),
+  [file transfers](https://docs.digitalocean.com/products/managed-agents/agent-harness-runtime/how-to/transfer-files/),
+  [port forwarding](https://docs.digitalocean.com/products/managed-agents/agent-harness-runtime/how-to/forward-ports/),
+  [Agent Adapters](https://docs.digitalocean.com/products/managed-agents/agent-harness-runtime/concepts/agent-adapters/),
+  [limits](https://docs.digitalocean.com/products/managed-agents/agent-harness-runtime/details/limits/),
+  [pricing](https://docs.digitalocean.com/products/managed-agents/agent-harness-runtime/details/pricing/),
+  [how balances pay for usage](https://docs.digitalocean.com/products/managed-agents/agent-harness-runtime/how-to/pay-for-harness-runtime/),
+  and the [interactive stdin guide](https://docs.digitalocean.com/products/managed-agents/agent-harness-runtime/how-to/send-exec-stdin/).
+  Current published limits include up to 100 concurrent sessions per team,
+  depending on account tier/history, a 744-hour monthly active-compute cap per
+  session, and a 900-second maximum timeout for streaming exec with open stdin.
+  Rates and account-specific limits can change.
+- **Qualification still needed:** with a funded account, create a tagged
+  no-harness session; exercise create, upload/download byte equality, command
+  stdout/stderr and non-zero exit status, port forwarding, pause/resume state
+  retention, checkpoint, fork, rollback, and removal. Confirm team-level
+  interactive stdin enablement and use a template image that supports it;
+  record whether a PTY can be allocated and resized and whether a command
+  survives client disconnect. Record the effective API scopes and account
+  limits, all available balances and auto-reload settings, and whether the
+  job budget/deadline stops work as intended. After removal, verify session,
+  snapshot, checkpoint, Environment Config, fork, and persistent-workspace
+  cleanup and storage settlement. Compare session and storage settlement
+  with a Droplet for the target job. All these documented capabilities and
+  account-specific outcomes remain subject to live qualification.
+- **Decision:** pursue that bounded evaluation only; defer integration and
+  any claim of PTY support. The documented execution and transfer surface is a
+  credible headless-job fit, but missing PTY evidence, lack of service spend
+  limits, and absent live lifecycle and billing results leave key Thegn
+  requirements unsettled.
+
 ## Jcode Cloud
 
 - **Reviewed:** 2026-12-12; refreshes the evidence date in THE-2314's brief.
@@ -48,6 +293,7 @@ Evidence labels distinguish vendor documentation from live verification.
   execution, teardown, authentication, and billing after included
   machine-hours. A harness-specific integration can be evaluated separately
   if Jcode becomes a supported Thegn harness.
+
 # Remote sandbox provider catalogue
 
 This catalogue records candidate providers and the evidence that supports their
@@ -68,17 +314,17 @@ session. Callback-streamed `run()` also stops its command on disconnect; a
 determines which jobs can survive a dropped client connection. It does not
 establish that an interactive process has a terminal allocated to it.
 
-| Area | Evidence and assessment |
-| --- | --- |
-| CLI lifecycle | The CLI documents sandbox create, list, get, update, pause, resume, and delete. It also documents snapshot create/list/get/rename/delete/wait and `superserve shell`. |
-| SDK lifecycle | The SDK documents create/connect, pause/resume/kill, and snapshot creation, listing, rename, deletion, and forks. Pause persists VM memory and disk; resume continues processes. |
-| CLI file transfer | The CLI documents `files ls/cat/write/upload/download` and `cp` between the local machine and a sandbox; its quickstart stages a local directory with `superserve cp`. |
-| SDK file transfer | The SDK documents text and binary reads/writes plus directory download as ZIP. To upload a directory, pack it into a tar archive, write that archive to the sandbox, and run a command there to extract it. The SDK handles data-plane routing and authentication. |
-| Interactive processes | `commands.spawn()` supports stdin writes/close, signals, and streamed output. If its connection drops, the process stops; reconnecting to the sandbox lets the client start a new session, not reattach to the old one. Callback-streamed `commands.run()` also stops its command on disconnect, while `run()` without callbacks continues until exit or timeout. This is documented process streaming, not proof of PTY allocation. |
-| Terminal behavior | The CLI documents `shell`, but the reviewed docs do not establish PTY allocation details, resize behavior, or reconnecting to a terminal session. Verify all three independently from streamed stdin before treating this as a terminal provider. |
-| Snapshots and forks | A snapshot captures memory and disk; forks start with files, packages, and running processes and are independent. Snapshots survive deletion of their source sandbox and must be deleted separately. Deleting a snapshot leaves existing forks intact, so cleanup must delete forks and snapshots separately. Per the docs, secrets deleted since the snapshot are omitted; attached secrets are restored, but already-running processes retain their old environment and must be restarted to use them. Check cleanup and actual fork behavior in a live run. |
-| Credential brokering | Vendor docs describe host-scoped secret substitution: sandbox code receives a stand-in token, and the platform attaches the credential to outbound requests for allowed hosts. Docs describe secret revocation as fail-closed and detaching a secret as effective for an existing process within about a minute. Open authenticated WebSockets are checked periodically and close shortly after secret deletion or when network rules stop allowing the host. Verify rejection of new requests, closure timing for an existing WebSocket, and revocation behavior in a live run before relying on this boundary. |
-| Commercial terms | The pricing page currently lists Developer at $20/month including $20 usage; compute at $0.0504/vCPU-hour, memory at $0.0162/GiB-hour, and storage at $0.000108/GiB-hour. Storage applies while templates and retained sandbox diffs remain stored, including while paused. Rates and plan terms can change. |
+| Area                  | Evidence and assessment                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| --------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| CLI lifecycle         | The CLI documents sandbox create, list, get, update, pause, resume, and delete. It also documents snapshot create/list/get/rename/delete/wait and `superserve shell`.                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| SDK lifecycle         | The SDK documents create/connect, pause/resume/kill, and snapshot creation, listing, rename, deletion, and forks. Pause persists VM memory and disk; resume continues processes.                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| CLI file transfer     | The CLI documents `files ls/cat/write/upload/download` and `cp` between the local machine and a sandbox; its quickstart stages a local directory with `superserve cp`.                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| SDK file transfer     | The SDK documents text and binary reads/writes plus directory download as ZIP. To upload a directory, pack it into a tar archive, write that archive to the sandbox, and run a command there to extract it. The SDK handles data-plane routing and authentication.                                                                                                                                                                                                                                                                                                                                               |
+| Interactive processes | `commands.spawn()` supports stdin writes/close, signals, and streamed output. If its connection drops, the process stops; reconnecting to the sandbox lets the client start a new session, not reattach to the old one. Callback-streamed `commands.run()` also stops its command on disconnect, while `run()` without callbacks continues until exit or timeout. This is documented process streaming, not proof of PTY allocation.                                                                                                                                                                             |
+| Terminal behavior     | The CLI documents `shell`, but the reviewed docs do not establish PTY allocation details, resize behavior, or reconnecting to a terminal session. Verify all three independently from streamed stdin before treating this as a terminal provider.                                                                                                                                                                                                                                                                                                                                                                |
+| Snapshots and forks   | A snapshot captures memory and disk; forks start with files, packages, and running processes and are independent. Snapshots survive deletion of their source sandbox and must be deleted separately. Deleting a snapshot leaves existing forks intact, so cleanup must delete forks and snapshots separately. Per the docs, secrets deleted since the snapshot are omitted; attached secrets are restored, but already-running processes retain their old environment and must be restarted to use them. Check cleanup and actual fork behavior in a live run.                                                   |
+| Credential brokering  | Vendor docs describe host-scoped secret substitution: sandbox code receives a stand-in token, and the platform attaches the credential to outbound requests for allowed hosts. Docs describe secret revocation as fail-closed and detaching a secret as effective for an existing process within about a minute. Open authenticated WebSockets are checked periodically and close shortly after secret deletion or when network rules stop allowing the host. Verify rejection of new requests, closure timing for an existing WebSocket, and revocation behavior in a live run before relying on this boundary. |
+| Commercial terms      | The pricing page currently lists Developer at $20/month including $20 usage; compute at $0.0504/vCPU-hour, memory at $0.0162/GiB-hour, and storage at $0.000108/GiB-hour. Storage applies while templates and retained sandbox diffs remain stored, including while paused. Rates and plan terms can change.                                                                                                                                                                                                                                                                                                     |
 
 **Decision:** pursue a bounded, account-backed qualification; defer changing the
 community-plugin disposition and defer integration. The docs make Superserve a
@@ -98,6 +344,7 @@ the results before changing the plugin disposition.
 - [Snapshots and forks](https://docs.superserve.ai/sandbox/snapshots#list-rename-and-delete) — snapshot contents, fork behavior, secret handling, persistence after source deletion, and existing forks surviving snapshot deletion.
 - [Secrets](https://docs.superserve.ai/secrets/overview), [binding](https://docs.superserve.ai/secrets/binding#supported-connections), and [audit](https://docs.superserve.ai/secrets/audit) — host scope, detach/revocation behavior, periodic checks of open WebSockets, and audit surface.
 - [Pricing](https://www.superserve.ai/pricing/) — plan and usage rates.
+
 # Remote sandbox provider catalogue
 
 Evaluations of remote sandbox services considered for Thegn. Evidence is
@@ -155,7 +402,7 @@ provider for live use.
   reviewed docs do not show a general service-account credential for arbitrary
   devbox lifecycle operations. [Automation API](https://boxes.dev/help/automation-api).
 - **Stable identity, listing, and deletion:** `dvb devboxes list --project
-  <fingerprint> --json` returns each project's `instanceId`; inventory is
+<fingerprint> --json` returns each project's `instanceId`; inventory is
   complete in one response. Project inventory does not establish which boxes
   Thegn created. The documented CLI create command requires an idempotency key
   and returns the generated machine name and ID. CLI destroy targets an ID
@@ -201,6 +448,7 @@ provider for live use.
   Thegn interactive worktree, and how ownership, cleanup, listing and SSH
   proxying behave end to end. Do not treat these documentation findings as
   verified live-provider behavior.
+
 # Remote provider candidate catalogue
 
 This catalogue records adoption decisions for remote compute candidates that
@@ -208,9 +456,151 @@ do not yet have a Thegn provider integration. Vendor statements are marked as
 documentation evidence; no live account or service behavior is implied unless
 the entry says it was exercised.
 
-| Candidate | Candidate use | Decision | Evidence |
-| --- | --- | --- | --- |
-| [Tesser](#tesser) | Worktree build/test jobs; CLI and sync | Pursue headless build/test qualification; defer remote agent editing until safe round-trip behavior is demonstrated | Vendor docs reviewed 2026-11-18 per THE-2308 brief; current docs rechecked 2026-12-12; Thegn source reviewed |
+| Candidate                       | Candidate use                                                    | Decision                                                                                                            | Evidence                                                                                                     |
+| ------------------------------- | ---------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| [Agent37 Cloud](#agent37-cloud) | Headless shell jobs and persistent Linux workspaces; SSH and PTY | Pursue bounded live qualification; defer Thegn integration                                                          | Vendor docs reviewed 2026-12-18; initial THE-2305 review was 2026-11-18; no live account available           |
+| [Tesser](#tesser)               | Worktree build/test jobs; CLI and sync                           | Pursue headless build/test qualification; defer remote agent editing until safe round-trip behavior is demonstrated | Vendor docs reviewed 2026-11-18 per THE-2308 brief; current docs rechecked 2026-12-12; Thegn source reviewed |
+
+## Agent37 Cloud
+
+### Candidate and decision
+
+Agent37 Cloud provisions persistent Linux sandboxes and full VMs through an
+instance API. Pursue a bounded live qualification for headless shell jobs and
+persistent workspaces. Defer a Thegn provider integration until a live run
+establishes timeout cancellation, file round-trip, lifecycle and billing
+behavior. This catalogue entry does not add a runtime provider.
+
+### Supported use cases from vendor documentation
+
+- **Headless shell jobs:** `POST /v1/instances/{id}/exec` runs a shell command
+  through `sh -c` and returns an exit code, stdout and stderr independently of
+  the hosted agent chat API. Each output stream is capped at 512 KiB. A request
+  waits up to 900 seconds; after that it returns `504 try_again` while the
+  command continues running. Blindly retrying can start a duplicate command.
+  A background command returns its PID and runs without a time limit; its
+  output must be redirected if it needs to be retained. A later exec can signal
+  the process group. A named request is deduplicated while running and for five
+  minutes after completion, not as a durable job record.
+- **File transfer:** SSH supports `scp` and `sftp` for every template. The
+  agent-template Files API can read and write individual raw-byte files and
+  download directories as tar archives, but it is unavailable on the base
+  template and has no folder-upload operation. Uploading a tree through that
+  API requires a write per file. Verify bytes and metadata on a representative
+  round-trip; documentation does not establish Thegn worktree sync semantics.
+- **Persistence and sleep:** the instance disk persists across stop, start,
+  restart and resize. Auto-sleep can checkpoint memory, releasing CPU and
+  memory charges while retaining the disk charge. A running process or
+  outbound request does not count as activity, so an unattended long job can
+  sleep. A wake normally restores processes but can cold-boot instead, in
+  which case files remain and processes and memory are lost. The job must
+  tolerate that recovery path.
+- **Interactive terminal:** the vendor documents SSH through its CLI tunnel as
+  a supported OpenSSH transport, including interactive shells with a PTY,
+  `scp`, `sftp`, port forwarding and VS Code Remote SSH on any template. The
+  tunnel is a WebSocket authenticated by a workspace API key; the SSH server
+  separately checks a registered public key. Workspace keys can reach all
+  current and future instances. The CLI sets `StrictHostKeyChecking no` and
+  disables known-hosts storage because relocation changes host keys; SSH logs
+  in as `root` by default. Revocation propagates within about two minutes and
+  prevents new logins, but established sessions continue until they exit or
+  the instance restarts/stops. The agent-template Files API key can access
+  paths anywhere on the instance filesystem, outside the agent workspace.
+  These access limits matter for both headless jobs and interactive panes.
+  PTY transport is documented, but resize fidelity and reconnecting to an
+  existing shell still need a live check before proposing interactive panes.
+- **Image and runtime choice:** instances can use vendor templates or custom
+  Docker images. The vendor has three compute tiers: default instances at 1×
+  use shared hardware; VM instances at 2.5× provide a full VM for steady CPU
+  work and runtime/kernel needs; Performance instances at 4× use dedicated
+  cores and are recommended for builds, compiles and other sustained heavy
+  CPU work. Only VM instances are available in regions outside the US (EU and
+  India). The intended build workload should therefore be costed at the
+  Performance rate where available, or the VM rate in non-US regions. Record
+  the region, type, image, resource shape, shell/tooling and worktree setup in
+  any qualification.
+
+### Commercial terms and evidence
+
+The billing reference lists $0.80 per vCPU-month, $0.70 per GB-month of RAM
+and $0.08 per GB-month of disk (monthly rates divided by 730 hours). For a
+2-vCPU, 4-GB instance this is about $0.00603/hour default compute, $0.01507/hour
+VM compute, or $0.02411/hour Performance compute, before disk. A retained
+4-GB disk adds about $0.00044/hour; this underlying $0.08/GB-month disk rate
+explains the rounded hourly figure. Compute rates are metered by the minute.
+The 2026-11-18 issue brief's $0.0011/vCPU-hour, $0.00096/GB-hour RAM, and
+$0.00012/GB-hour disk figures do not describe the higher tiers and differ
+slightly from the current monthly-rate conversion. Confirm the workspace's
+effective rates and tier before purchase or cost comparison. These rates do
+not include models, tools, taxes or measured workload costs.
+
+Vendor documentation reviewed on 2026-12-18:
+
+- [Cloud product and pricing](https://www.agent37.com/cloud) — instance API,
+  compute tiers, regional availability, unit rates and compute/disk metering.
+- [VM instances](https://www.agent37.com/docs/agents-api/vm-instances.md) —
+  VM capabilities and regional availability.
+- [REST API reference](https://www.agent37.com/docs/agents-api/overview.md),
+  [run commands](https://www.agent37.com/docs/agents-api/exec.md) and
+  [instance lifecycle](https://www.agent37.com/docs/agents-api/instance-lifecycle.md)
+  — shell command, output, timeout, background process and persistence
+  behavior, including foreground timeout errors without a process ID and
+  background exec process IDs.
+- [SSH](https://www.agent37.com/docs/agents-api/ssh.md) and
+  [Files API](https://www.agent37.com/docs/agents-api/files.md) — PTY,
+  transfer mechanisms, credential scope and access/revocation limits.
+- [Auto-sleep](https://www.agent37.com/docs/agents-api/instance-auto-sleep.md),
+  [billing](https://www.agent37.com/docs/agents-api/billing.md) and
+  [privacy policy](https://www.agent37.com/privacy) — sleep billing, deletion
+  billing, wallet refills and retained recovery copies. The privacy policy says
+  a deleted Cloud instance's recovery copy remains for seven days before
+  permanent purge; verify the account's disk charges and deletion outcome
+  separately.
+
+**Live qualification status (2026-12-18): blocked; no trial results.** This
+worktree has no `AGENT37_API_KEY` and no `agent37` CLI, so no instance was
+created and no live shell, cancellation, file transfer, sleep/wake, deletion,
+or disk-retention behavior is claimed as passed. Documentation review is the
+only evidence here. Keep THE-2305 open until an account-backed run records:
+
+1. The workspace plan and effective rates, image/template, instance type,
+   region, resource shape and configured disk size. Read and record the wallet's
+   auto-top-up enabled state, threshold and refill amount before funding or
+   creating the instance; disable the default refill unless the trial explicitly
+   intends to exercise it.
+2. A shell workload independent of hosted chat that returns known stdout,
+   stderr and exit status.
+3. Establish process identity before testing cancellation. For a cancellable
+   long job, launch it with background exec, capture its returned PID, and
+   redirect output; then signal that PID's process group and verify that the
+   command and its children have stopped. Foreground exec returns a timeout
+   error after 900 seconds without a PID, so if testing that path, have the
+   command record its own PID/process identity before it can time out. A named
+   request only deduplicates submission; it has no cancellation endpoint.
+   Separately exercise background exec if that is the intended production
+   mechanism. Also retry a named request after a dropped response and verify
+   whether it reuses the existing command within the documented window.
+4. Upload and download a known file through SSH/SCP or the documented file
+   endpoint; compare bytes and relevant metadata.
+5. Sleep and wake a named process and marker file, then distinguish successful
+   memory restoration from a cold-boot fallback.
+6. Record lifecycle states and their metering, including that running and
+   transitional states (`starting`, `restarting`, `updating`, `stopping`) bill
+   compute while `sleeping`, `stopped` and `waking` bill disk alone. Delete the
+   instance, then allow for the final metered minutes to settle (up to two
+   hours) and inspect the ledger/usage for final charges. An immediate wallet
+   balance is not evidence that billing has ended. Confirm auto-top-up remained
+   disabled (or record any refill) and determine actual retained disk/recovery-
+   copy behavior and post-delete charges.
+7. Open an SSH PTY, resize it, disconnect and reconnect, recording whether the
+   original shell and process survive.
+
+Pursue a Thegn integration only if the trial demonstrates useful independent
+shell execution, recoverable file transfer, safe timeout handling and an
+acceptable deletion/retention model. Documentation confirms a supported PTY
+transport, but interactive-pane support remains deferred pending the terminal
+resize and reconnect checks. No account-backed behavior is established by this
+review.
 
 ## Tesser
 
@@ -238,7 +628,7 @@ below passes. This catalogue entry does not add a runtime provider.
 - **Box ownership and lifecycle:** each worktree has separate workbench and
   service boxes. A headless qualification should capture the explicit ID
   printed by `tesser make`, then cross-check that ID with `tesser status
-  <box_id>` and `tesser ls --json`, including the listed worktree association.
+<box_id>` and `tesser ls --json`, including the listed worktree association.
   Carry that same ID through `sync`, `ssh`, artifact retrieval and `rm`.
   A bare `tesser status` describes the current worktree's box association;
   that association alone does not prove which job owns the box. Likewise,

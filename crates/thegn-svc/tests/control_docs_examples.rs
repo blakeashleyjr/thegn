@@ -173,7 +173,7 @@ fn transport_matrix_names_every_exposure() {
 #[test]
 fn scope_write_rustdoc_has_no_browser_claim() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../crates/thegn-core/src/control.rs");
+        .join("../../crates/thegn-proto/src/control.rs");
     let source = std::fs::read_to_string(&path)
         .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
     let lines: Vec<&str> = source.lines().collect();

@@ -13,4 +13,4 @@
 
 ## 3. Live verification (THE-2200)
 
-- [ ] 3.1 Live run: an unattended `merge` land through a sealed gate, and a sealed gate that needs the network going red and asking
+- [ ] 3.1 Live run with a disposable profile: verify an unattended `merge` land through a sealed gate and a sealed gate that needs the network going red and asking. Record the seal result, actual refusal and infrastructure hold messages, and user-visible outcome before closing THE-2367. This remains pending security review; unattended merge is not yet enabled in this release. Behavior: [sealed merge gate](https://github.com/blakeashleyjr/thegn/commit/05c69ef651), [gate review fixes](https://github.com/blakeashleyjr/thegn/commit/2efccce4fa).

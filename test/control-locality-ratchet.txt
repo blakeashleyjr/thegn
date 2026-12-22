@@ -1,0 +1,58 @@
+# control-locality-ratchet — every production use of the transport-locality
+# predicate `AuthCtx::is_local()`, every construction of the owner ctx
+# `AuthCtx::local_admin()`, every peer-identity test `implicit_local_admin(`
+# (true for an admitted dispatch too), every `dispatch_owner(` (the owner's own
+# handle; the push inbox must never call it) and every `pairing_id` set to or
+# compared with the literal "local", under the control-API surface.
+#
+# THE RULE. `is_local()` answers "does this caller have no stored pairing row?"
+# (a TRANSPORT fact). It is true for the machine's owner AND for an in-process
+# dispatch the push inbox admitted on behalf of a REMOTE sender
+# (`AuthCtx::admitted`). Any ENTITLEMENT — whole vs redacted reports, user-level
+# view topics, "may override", cap and rate-limit exemptions, an owner-only
+# namespace — must ask `AuthCtx::is_local_owner()` instead, so an admitted
+# remote sender is never treated as the owner (R14-M1; the same class as
+# `info.get`, `views.get notifications`, the notification inbox verbs).
+#
+# This file lists the only sites where transport locality (no pairing row to
+# re-verify, or constructing the owner) is genuinely what is meant. A new
+# use of any of those outside this list fails
+# `control_locality_uses_are_pinned` in
+# crates/thegn-svc/src/control/locality_ratchet_tests.rs: use
+# `is_local_owner()` for an entitlement, or add a line here WITH a reason.
+#
+# Format: `<file>::<enclosing fn>::<token> = <count>  # <why transport-only>`.
+# Scanned: crates/thegn-svc/src/control, crates/thegn-host/src/control_handle*
+# and crates/thegn-host/src/daemon (not tests.rs / *_tests.rs; inline test
+# modules are skipped, a `mod tests;` declaration skips nothing). `thegn-core`
+# has no AuthCtx; its `is_local()` calls are `Placement::is_local`, a different
+# type.
+#
+# SHRINK-ONLY: a count may only fall; a stale entry must be deleted.
+thegn-host/src/control_handle.rs::pairing_change::dispatch_owner( = 1  # the owner's own CLI handle (`thegn pair approve|revoke`) approves and revokes as the local admin; never reachable from a remote sender
+thegn-host/src/control_handle/in_process.rs::new::AuthCtx::local_admin() = 1  # CONSTRUCTS the owner's own in-process authority
+thegn-svc/src/control/auth.rs::implicit_local_admin::implicit_local_admin( = 1  # the DEFINITION of the peer-identity test (true for same-uid unix peers and in-process dispatch, so never an ownership test)
+thegn-svc/src/control/auth.rs::is_local_owner::.is_local() = 1  # DEFINES ownership: transport-local and not admitted
+thegn-svc/src/control/auth.rs::local_admin::pairing_id "local" = 1  # CONSTRUCTS the owner ctx with the reserved local pairing id
+thegn-svc/src/control/auth.rs::principal::.is_local() = 1  # the owner namespace, reached only after the admitted check has returned
+thegn-svc/src/control/grpc.rs::checked_auth_needing::AuthCtx::local_admin() = 1  # CONSTRUCTS the owner from a kernel-authenticated same-uid peer
+thegn-svc/src/control/grpc.rs::checked_auth_needing::implicit_local_admin( = 1  # decides whether the transport peer is the owner; gRPC has no in-process admitted path
+thegn-svc/src/control/http.rs::authenticate::AuthCtx::local_admin() = 1  # CONSTRUCTS the owner from implicit_local_admin; the admitted branch is matched first
+thegn-svc/src/control/http.rs::authenticate::implicit_local_admin( = 1  # the one transport decision: in-process or same-uid peer; an admitted extension then narrows the ctx
+thegn-svc/src/control/http.rs::dispatch_owner::dispatch_owner( = 1  # the DEFINITION of the owner's in-process executor (a wrapper over dispatch_in_process)
+thegn-svc/src/control/http.rs::events_sse::.is_local() = 1  # SSE keep-alive only for remote sockets; not an entitlement
+thegn-svc/src/control/http.rs::mint_ws_ticket::implicit_local_admin( = 1  # a ticket is token-backed only when the bearer was not an implicit local admin; admitted callers are refused earlier
+thegn-svc/src/control/http.rs::pump_attach::.is_local() = 1  # liveness ping only for remote sockets; not an entitlement
+thegn-svc/src/control/http.rs::pump_events::.is_local() = 1  # liveness ping only for remote sockets (half-open detection); not an entitlement
+thegn-svc/src/control/http.rs::revoke_pairing_local::implicit_local_admin( = 1  # main's local daemon-management revoke, carried unchanged: refuses any bearer and requires a same-uid peer (transport locality). Not re-audited against an admitted push-inbox dispatch in this rebase
+thegn-svc/src/control/http_lead.rs::lead_post::implicit_local_admin( = 1  # approvals.redeem is open to the local transport and the inbox but never a token; same-uid peer being allowed is an open owner decision (S1 report)
+thegn-svc/src/control/stream_guard.rs::new::.is_local() = 1  # PairingWatch: no revocation feed to subscribe for a ctx without a pairing row
+thegn-svc/src/control/stream_guard.rs::revokes::.is_local() = 1  # a Revoked frame names a stored pairing; local has none
+thegn-svc/src/control/stream_guard.rs::still_authorised::.is_local() = 2  # no pairing row to re-verify (free fn and ReauthCache); an admitted caller is refused before this check
+thegn-svc/src/control/stream_guard.rs::timer_only::.is_local() = 1  # PairingWatch: no re-verification timer for a ctx without a pairing row
+thegn-svc/src/control/ws_ticket.rs::may_mint_ticket::.is_local() = 1  # a ticket carries only a stored pairing identity; local transport authority must stay local (the admitted case is refused in the handler too)
+thegn-svc/src/control/grpc.rs::is_pairing_revocation::pairing_id "local" = 1  # transport identity: the owner has no pairing row, so no revocation frame can name it
+thegn-svc/src/control/grpc.rs::pairing_is_live::pairing_id "local" = 1  # transport identity: no pairing row to re-verify for the owner's socket
+thegn-svc/src/control/http.rs::is_pairing_revocation::pairing_id "local" = 1  # transport identity: the owner has no pairing row, so no revocation frame can name it
+thegn-svc/src/control/http.rs::pairing_is_live::pairing_id "local" = 1  # transport identity: no pairing row to re-verify for the owner's socket
+thegn-svc/src/control/http.rs::pairing_is_live_after_lag::pairing_id "local" = 1  # transport identity: no pairing row to re-verify for the owner's socket (the lag-path twin of pairing_is_live)

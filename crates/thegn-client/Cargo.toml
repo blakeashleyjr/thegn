@@ -1,0 +1,72 @@
+[package]
+name = "thegn-client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+license.workspace = true
+description = "Reconnecting thegn control-plane client for graphical frontends"
+
+# The control client a graphical frontend links: list sessions, attach a pane,
+# send input and resizes, follow the event feed, and reconnect with a fresh
+# snapshot when the transport drops. The stream contract itself (Hello first,
+# stale-delta discard, distinct failure outcomes) is `thegn_proto::attach_stream`;
+# this crate drives it over a `Transport`.
+#
+# The core is runtime-agnostic and depends on `thegn-proto` only — never on
+# `thegn-core` or `thegn-svc`, which carry a database and native substrates.
+# `src/platform/native.rs` is the tokio + tokio-tungstenite transport (unix
+# socket / Windows named pipe, or TCP with a bearer token);
+# `src/platform/web.rs` is the browser transport (fetch + WebSocket,
+# authenticated per connect with a single-use ticket). tokio is native-only;
+# the web-sys stack is wasm-only, so each target links just its own substrate.
+
+[lints]
+workspace = true
+
+[dependencies]
+thegn-proto.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+futures.workspace = true
+base64 = "0.22"
+getrandom = { version = "0.4", features = ["wasm_js"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tokio = { workspace = true, features = ["net", "io-util", "time", "rt"] }
+tokio-tungstenite.workspace = true
+
+# `geteuid` for the unix-socket peer check (platform/unix_peer.rs).
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+# JS handles are !Send; wasm32-unknown-unknown is single-threaded, so the
+# transport wraps them to satisfy the crate's `Send` seam (see web.rs).
+send_wrapper = { version = "0.6", features = ["futures"] }
+web-sys = { version = "0.3", features = [
+  "AbortController",
+  "AbortSignal",
+  "BinaryType",
+  "CloseEvent",
+  "Event",
+  "Headers",
+  "MessageEvent",
+  "RequestCache",
+  "RequestCredentials",
+  "RequestInit",
+  "RequestMode",
+  "Response",
+  "WebSocket",
+] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+tempfile.workspace = true
+# The integration test serves the real control router over a temp unix socket.
+thegn-svc.workspace = true
+thegn-core.workspace = true
+axum.workspace = true

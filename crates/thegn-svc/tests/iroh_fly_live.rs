@@ -25,6 +25,21 @@ use thegn_svc::iroh_reach::{FnVerifier, IrohHome, TokenVerifier};
 use thegn_svc::provider::{ExecFrame, ExecSpec, RemoteProvider};
 use thegn_svc::vps::registry;
 
+fn scoped_key(token: &str, name: &str) -> registry::ScopedKey {
+    let authority =
+        thegn_svc::provider::authority_key(thegn_svc::fly::machines::DEFAULT_API_BASE).unwrap();
+    let account = registry::account_fingerprint("fly", &authority, token);
+    let controller = thegn_svc::vps::controller::controller_id().unwrap();
+    registry::ScopedKey::new(
+        "fly",
+        &authority,
+        &account,
+        &controller,
+        &thegn_svc::fly::app_name(name),
+    )
+    .unwrap()
+}
+
 fn ephemeral_key(dir: &std::path::Path) -> (std::path::PathBuf, String) {
     let key = dir.join("id_ed25519");
     let out = std::process::Command::new("ssh-keygen")
@@ -72,6 +87,7 @@ async fn machine_dials_home_and_serves_shell_over_iroh() {
     eprintln!("[{name}] home node = {home_node}");
 
     // 2) Provision a Fly machine that boots tg-agent with the injected env.
+    let ledger_key = scoped_key(&token, &name);
     let spec = FlySpec {
         api_base: String::new(),
         graphql_url: String::new(),
@@ -100,7 +116,10 @@ async fn machine_dials_home_and_serves_shell_over_iroh() {
 
     let result = async {
         created?;
-        anyhow::ensure!(registry::read(&name).is_some(), "ledger record");
+        anyhow::ensure!(
+            registry::read_scoped_at(&registry::dir(), &ledger_key)?.is_some(),
+            "scoped ledger record"
+        );
 
         // 3) The machine's agent should register within the boot budget.
         eprintln!("[{name}] waiting for the agent to dial home…");
@@ -149,7 +168,12 @@ async fn machine_dials_home_and_serves_shell_over_iroh() {
 
     eprintln!("[{name}] destroying…");
     prov.destroy(&name).await.expect("destroy");
-    assert!(registry::read(&name).is_none(), "ledger cleared");
+    assert!(
+        registry::read_scoped_at(&registry::dir(), &ledger_key)
+            .unwrap()
+            .is_none(),
+        "ledger cleared"
+    );
 
     result.expect("iroh call-home lifecycle");
     eprintln!("[{name}] ✓ provision → auto-dial-home → shell over iroh verified");

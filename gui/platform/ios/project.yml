@@ -1,0 +1,25 @@
+name: Thegn
+options:
+  bundleIdPrefix: dev.thegn
+  deploymentTarget:
+    iOS: "15.0"
+settings:
+  base:
+    PRODUCT_BUNDLE_IDENTIFIER: dev.thegn.mobile
+    INFOPLIST_FILE: Info.plist
+    HEADER_SEARCH_PATHS: $(inherited)
+    OTHER_LDFLAGS: $(inherited) -framework UIKit -framework Foundation -framework Metal -framework QuartzCore -framework CoreGraphics -framework CoreText -framework CoreVideo -framework IOSurface -framework Security
+targets:
+  Thegn:
+    type: application
+    platform: iOS
+    sources:
+      - path: main.m
+    dependencies:
+      - framework: Rust/Thegn.xcframework
+        embed: false
+    settings:
+      base:
+        PRODUCT_NAME: Thegn
+        TARGETED_DEVICE_FAMILY: "1,2"
+        CODE_SIGNING_ALLOWED: NO

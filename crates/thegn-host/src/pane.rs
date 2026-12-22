@@ -556,7 +556,21 @@ pub fn program_name(argv: &[String]) -> String {
             // carrying shell metacharacters (e.g. the `${SHELL:-/bin/sh}`
             // login-shell placeholder) is not a path; stemming it yields
             // garbage like `sh}`, so fall back to the outer shell name.
-            if !word.contains(['$', '{', '}', '(', ')', '`']) {
+            //
+            // Likewise an inline SCRIPT rather than a command: a first word
+            // that is an assignment (`i=0;`), carries a separator or
+            // redirection, or is a shell keyword/builtin (`while`, `cd`, …)
+            // names no program. Those sessions are the shell's.
+            const NOT_A_PROGRAM: &[&str] = &[
+                "while", "until", "for", "if", "case", "do", "then", "else", "function", "time",
+                "!", "[", "[[", ":", ".", "cd", "export", "set", "unset", "trap", "source", "eval",
+                "local", "readonly", "declare", "typeset", "umask", "ulimit", "wait", "true",
+                "false", "test", "printf", "echo", "read",
+            ];
+            let scripty = word.contains([
+                '$', '{', '}', '(', ')', '`', ';', '=', '|', '&', '<', '>', '"', '\'', '\\',
+            ]) || NOT_A_PROGRAM.contains(&word);
+            if !scripty {
                 return stem(word);
             }
         }
@@ -2665,6 +2679,17 @@ mod tests {
             ]),
             "sh"
         );
+        // An inline script names no program: the session is the shell's.
+        for script in [
+            "i=0; while :; do echo $i; done",
+            "while :; do date; sleep 1; done",
+            "cd /tmp && ls",
+            "FOO=1 make",
+            "echo hi | cat",
+            "'quoted prog' --flag",
+        ] {
+            assert_eq!(program_name(&sh(script)), "sh", "{script}");
+        }
         // A login shell with no inline command is just the shell.
         assert_eq!(program_name(&["/bin/zsh".into(), "-i".into()]), "zsh");
         // Regression: the `${SHELL:-/bin/sh} -l` login-shell placeholder must
