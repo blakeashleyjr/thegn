@@ -35395,6 +35395,62 @@ mod startup_deferred_work_tests {
 }
 
 #[cfg(test)]
+mod materialize_gate_tests {
+    #[test]
+    fn lazy_materialize_preparation_runs_only_inside_the_needs_kick_gate() {
+        let source = include_str!("run.rs");
+        let missing_marker =
+            "let missing = panes.missing_leaves(&session.worktrees[session.active].tabs[ti]);";
+        let missing = source
+            .find(missing_marker)
+            .expect("lazy materialize missing-leaf scan");
+        let gate = source
+            .find("if crate::handlers::materialize::needs_kick(")
+            .expect("lazy materialize needs_kick gate");
+        assert!(gate > missing);
+        let before_gate = &source[missing..gate];
+        let gate_open = source[gate..].find('{').expect("needs_kick gate body") + gate;
+        let mut depth = 0usize;
+        let gate_close = source[gate_open..]
+            .char_indices()
+            .find_map(|(offset, ch)| {
+                match ch {
+                    '{' => depth += 1,
+                    '}' => depth -= 1,
+                    _ => {}
+                }
+                (depth == 0).then_some(gate_open + offset)
+            })
+            .expect("closed needs_kick gate");
+        let gated = &source[gate_open..=gate_close];
+
+        for work in [
+            "let target_leaves =",
+            "let quiet = panes.tab_has_live_pane",
+            "crate::agent::force_host_requested(&path)",
+            ".sidebar_db_terminals",
+            ".sidebar_db_worktrees",
+            "crate::handlers::materialize::MaterializeTx {",
+            "spec_tx: spec_tx.clone()",
+            "provision_tx: provision_tx.clone()",
+            "waker: waker.clone()",
+            "host_ui: host_ui.clone()",
+            "tokio::runtime::Handle::current()",
+            "crate::handlers::materialize::maybe_materialize(",
+        ] {
+            assert!(
+                !before_gate.contains(work),
+                "materialize input prepared before the needs_kick gate: {work}"
+            );
+            assert!(
+                gated.contains(work),
+                "materialize input missing from the needs_kick gate: {work}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
 #[path = "run_tests.rs"]
 mod tests;
 
