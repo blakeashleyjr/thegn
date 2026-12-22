@@ -220,13 +220,23 @@ impl GrpcControl {
                 move || -> Result<Result<AuthCtx, auth::AuthFailure>, ()> {
                     let store = store.lock().map_err(|_| ())?;
                     let now = now_ms();
-                    Ok(auth::verify_detailed(&*store, &token, now).map(|ctx| {
-                        let ctx = ctx.on_listener(lead_listener);
-                        if ctx.lead_confined && lead_token_ttl_secs > 0 {
-                            auth::slide_lead_expiry(&*store, &ctx, now, lead_token_ttl_secs);
-                        }
-                        ctx
-                    }))
+                    Ok(
+                        auth::verify_detailed_with_lifetime(&*store, &token, now).map(
+                            |(ctx, lifetime)| {
+                                let ctx = ctx.on_listener(lead_listener);
+                                if ctx.lead_confined && lead_token_ttl_secs > 0 {
+                                    auth::slide_lead_expiry_from(
+                                        &*store,
+                                        &ctx,
+                                        lifetime,
+                                        now,
+                                        lead_token_ttl_secs,
+                                    );
+                                }
+                                ctx
+                            },
+                        ),
+                    )
                 },
             )
             .await;
