@@ -1007,21 +1007,26 @@ fn wait_for_proxy_exit(old_cfg: &ModelProxyConfig) -> bool {
 /// private runtime directory and re-reads and re-validates the secret file.
 fn wait_for_proxy_exit_with(
     old_cfg: &ModelProxyConfig,
-    load_secret: impl FnOnce() -> Result<Vec<u8>>,
+    mut load_secret: impl FnMut() -> Result<Vec<u8>>,
     mut reap: impl FnMut() -> bool,
     mut probe_addr: impl FnMut(SocketAddr, &[u8]) -> ProbeState,
     interval: Duration,
 ) -> bool {
-    // Matches `probe`: a missing secret or invalid address is never `Down`, so
-    // only a reaped child can end the wait early.
-    let target = load_secret()
-        .ok()
-        .and_then(|secret| listen_addr(old_cfg).ok().map(|addr| (addr, secret)));
+    // A reaped child needs no secret or network work. Retry failed secret loads
+    // on later polls, and cache the first usable probe target.
+    let mut target = None;
     let mut exited = || {
-        reap()
-            || target
-                .as_ref()
-                .is_some_and(|(addr, secret)| matches!(probe_addr(*addr, secret), ProbeState::Down))
+        if reap() {
+            return true;
+        }
+        if target.is_none() {
+            target = load_secret()
+                .ok()
+                .and_then(|secret| listen_addr(old_cfg).ok().map(|addr| (addr, secret)));
+        }
+        target
+            .as_ref()
+            .is_some_and(|(addr, secret)| matches!(probe_addr(*addr, secret), ProbeState::Down))
     };
     for _ in 0..50 {
         if exited() {
@@ -2484,6 +2489,55 @@ mod tests {
         assert!(exited);
         assert_eq!(probes.get(), 5);
         assert_eq!(loads.get(), 1, "the secret is loaded once per wait");
+    }
+
+    #[test]
+    fn wait_for_proxy_exit_reaps_before_loading_or_probing() {
+        let cfg = ModelProxyConfig {
+            enabled: true,
+            ..ModelProxyConfig::default()
+        };
+        let exited = wait_for_proxy_exit_with(
+            &cfg,
+            || -> Result<Vec<u8>> { panic!("secret must not load after a successful reap") },
+            || true,
+            |_addr, _secret| panic!("probe must not run after a successful reap"),
+            Duration::ZERO,
+        );
+
+        assert!(exited);
+    }
+
+    #[test]
+    fn wait_for_proxy_exit_retries_a_failed_secret_load() {
+        let cfg = ModelProxyConfig {
+            enabled: true,
+            ..ModelProxyConfig::default()
+        };
+        let loads = std::cell::Cell::new(0u32);
+        let probes = std::cell::Cell::new(0u32);
+        let exited = wait_for_proxy_exit_with(
+            &cfg,
+            || {
+                loads.set(loads.get() + 1);
+                if loads.get() == 1 {
+                    Err(anyhow::anyhow!("secret temporarily unreadable"))
+                } else {
+                    Ok(b"test-secret".to_vec())
+                }
+            },
+            || false,
+            |_addr, secret| {
+                assert_eq!(secret, b"test-secret");
+                probes.set(probes.get() + 1);
+                ProbeState::Down
+            },
+            Duration::ZERO,
+        );
+
+        assert!(exited);
+        assert_eq!(loads.get(), 2);
+        assert_eq!(probes.get(), 1);
     }
 
     #[test]
