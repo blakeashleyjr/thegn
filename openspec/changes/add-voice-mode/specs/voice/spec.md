@@ -54,8 +54,10 @@ SHALL fall back to `$HOME/.local/share`. Capture SHALL wait until acquisition
 completes. A local path SHALL be supported; relative local paths SHALL be saved
 as absolute paths for the worker, and a `~/...` path SHALL be expanded against
 the home directory when resolved. Setup SHALL reject an English-only catalogue
-model when the selected language is not `en` or `english`. CLI SHALL expose
-setup, status and model list/pull/rm.
+model when the selected language is not `en` or `english`. Model removal SHALL
+validate the model name before touching the store, so an unknown name leaves
+installed models and stale temporary files untouched. CLI SHALL expose setup,
+status and model list/pull/rm.
 
 #### Scenario: Corrupt or cancelled download
 
@@ -76,6 +78,8 @@ setup, status and model list/pull/rm.
 - **WHEN** a user runs voice status or doctor
 - **THEN** report whether configuration is complete, naming the first missing step
   in order: enabled, native build, model or provider
+- **AND** for HTTP, check provider configuration and credential transport,
+  including that any configured credential is a valid non-empty reference
 - **AND** never open the microphone, so readiness does not prove device access
 
 ### Requirement: HTTP provider and command compatibility
@@ -84,7 +88,8 @@ HTTP SHALL support configured endpoint/model/language and broker credential
 references, multipart WAV input and JSON text output. It SHALL bound deadlines,
 cancellation and response sizes, surface failures, and never silently fall back.
 When HTTP setup omits `--model`, it SHALL preserve an already configured model
-instead of replacing it with the embedded Whisper recommendation. Whenever setup
+instead of replacing it with the embedded Whisper recommendation. Setup SHALL validate the effective credential reference,
+including one inherited from configuration, before saving it. Whenever setup
 receives `--endpoint`, it SHALL validate the URL before saving it, regardless of
 the selected provider kind.
 HTTP setup SHALL reject an empty or whitespace-only model and an inherited

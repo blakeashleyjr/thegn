@@ -116,6 +116,8 @@ fn readiness(cfg: &VoiceConfig, facts: &Facts) -> Option<String> {
                     "invalid endpoint ({error}); run `thegn voice setup --kind http --endpoint URL`"
                 ));
             }
+            // Readiness follows the broker's parsing: bare names are environment
+            // references here, while setup requires an explicit reference kind.
             if invalid_credential_reference(cfg.credential.as_deref()) {
                 return Some(
                     "credential reference is empty; run `thegn voice setup --kind http --endpoint URL --credential env:NAME`"
@@ -203,11 +205,9 @@ fn validate_language(language: &str) -> Result<()> {
 }
 
 fn validate_credential_reference(reference: &str) -> Result<()> {
-    let operand = ["env:", "file:", "keyring:"]
-        .iter()
-        .find_map(|prefix| reference.strip_prefix(prefix));
+    let parsed = SecretRef::parse(reference, BareAs::Literal);
     anyhow::ensure!(
-        operand.is_some_and(|operand| !operand.trim().is_empty()),
+        !parsed.is_literal() && parsed.is_configured(),
         "credential must be an env:, file:, or keyring: reference"
     );
     Ok(())
@@ -271,6 +271,9 @@ fn model_path_setting(
 }
 
 fn remove_model(dir: &std::path::Path, name: &str) -> Result<()> {
+    // models::remove sweeps stale temps before it validates the name, so
+    // reject an unknown name here first and leave the store untouched.
+    models::model(name)?;
     models::remove(dir, name)
 }
 
@@ -391,8 +394,10 @@ fn run_with_current_dir(
             voice.live_preview = !final_only;
             set_endpoint(&mut voice, endpoint)?;
             if let Some(reference) = credential {
-                validate_credential_reference(&reference)?;
                 voice.credential = Some(reference);
+            }
+            if let Some(reference) = voice.credential.as_deref() {
+                validate_credential_reference(reference)?;
             }
             match provider {
                 VoiceKind::Embedded => {
@@ -543,9 +548,10 @@ mod tests {
         assert!(validate_language("bad/locale").is_err());
         assert!(validate_credential_reference("env:STT_TOKEN").is_ok());
         assert!(validate_credential_reference("file:/tmp/token").is_ok());
+        assert!(validate_credential_reference(" env:STT_TOKEN ").is_ok());
         assert!(validate_credential_reference("literal-token").is_err());
         assert!(validate_credential_reference("env:").is_err());
-        assert!(validate_credential_reference("file:  ").is_err());
+        assert!(validate_credential_reference("file:   ").is_err());
         assert!(validate_credential_reference("keyring:").is_err());
         assert!(thegn_svc::voice_http::validate_endpoint("http://127.0.0.1:8000/stt").is_ok());
         assert!(thegn_svc::voice_http::validate_endpoint("file:///tmp/audio").is_err());
@@ -997,6 +1003,33 @@ mod tests {
         );
         cfg.endpoint = "http://127.0.0.1:8000/v1/audio/transcriptions".into();
         assert_eq!(readiness(&cfg, &facts(true, true, false)), None);
+        cfg.endpoint = "not a url".into();
+        assert!(
+            readiness(&cfg, &facts(true, true, false))
+                .unwrap()
+                .contains("invalid endpoint")
+        );
+        cfg.endpoint = "http://build-host-1/stt".into();
+        cfg.credential = Some("env:STT_TOKEN".into());
+        assert!(
+            readiness(&cfg, &facts(true, true, false))
+                .unwrap()
+                .contains("https")
+        );
+        cfg.endpoint = "https://build-host-1/stt".into();
+        assert_eq!(readiness(&cfg, &facts(true, true, false)), None);
+        for invalid in ["env:", "file:   ", "keyring:"] {
+            cfg.credential = Some(invalid.into());
+            assert!(
+                readiness(&cfg, &facts(true, true, false))
+                    .unwrap()
+                    .contains("credential reference is empty")
+            );
+        }
+        cfg.credential = Some("sk-literal-token".into());
+        assert!(validate_credential_reference("sk-literal-token").is_err());
+        cfg.credential = Some(" env:STT_TOKEN ".into());
+        assert_eq!(readiness(&cfg, &facts(true, true, false)), None);
         cfg.kind = VoiceKind::Command;
         cfg.command.clear();
         cfg.capture_command = vec!["rec".into()];
@@ -1016,6 +1049,99 @@ mod tests {
                 .contains("Hex CLI not found")
         );
         assert_eq!(readiness(&cfg, &facts(true, false, false)), None);
+    }
+
+    #[test]
+    fn setup_rejects_a_literal_credential_inherited_from_config_without_writing() {
+        // HUNT2-sec-host-39: setup validated only --credential, so a raw token
+        // already in [voice].credential was rewritten to disk unchanged.
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut cfg = Config::default();
+        cfg.voice.kind = VoiceKind::Command;
+        cfg.voice.command = vec!["transcribe".into(), "{wav}".into()];
+        cfg.voice.capture_command = vec!["capture-audio".into(), "--wav".into()];
+        cfg.voice.credential = Some("sk-literal-token".into());
+        let original = toml::to_string(&cfg).unwrap();
+        std::fs::write(&path, &original).unwrap();
+
+        let result = run(
+            &cfg,
+            Action::Setup {
+                language: Some("en".into()),
+                model: Some("custom-command-model".into()),
+                kind: "command".into(),
+                endpoint: None,
+                credential: None,
+                model_path: None,
+                final_only: true,
+                yes: false,
+            },
+            path.clone(),
+        );
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("credential must be an env:, file:, or keyring: reference")
+        );
+        assert_eq!(std::fs::read_to_string(path).unwrap(), original);
+    }
+
+    #[test]
+    fn setup_accepts_an_inherited_padded_credential_reference() {
+        // HUNT2-sec-host-39: SecretRef::parse trims the whole reference and its
+        // operand, so an inherited padded reference must still be accepted.
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut cfg = Config::default();
+        cfg.voice.kind = VoiceKind::Command;
+        cfg.voice.command = vec!["transcribe".into(), "{wav}".into()];
+        cfg.voice.capture_command = vec!["capture-audio".into(), "--wav".into()];
+        cfg.voice.credential = Some(" env:STT_TOKEN ".into());
+
+        run(
+            &cfg,
+            Action::Setup {
+                language: Some("en".into()),
+                model: Some("custom-command-model".into()),
+                kind: "command".into(),
+                endpoint: None,
+                credential: None,
+                model_path: None,
+                final_only: true,
+                yes: false,
+            },
+            path.clone(),
+        )
+        .unwrap();
+        let saved: Config = toml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(saved.voice.credential.as_deref(), Some(" env:STT_TOKEN "));
+    }
+
+    #[test]
+    fn model_remove_rejects_unknown_name_without_touching_the_store() {
+        // HUNT2-sec-host-39: models::remove sweeps stale temps before it checks
+        // the model name, so an unknown NAME deleted files before erroring.
+        let state = thegn_core::testenv::IsolatedState::new();
+        let dir = state.root().join("models");
+        std::fs::create_dir_all(&dir).unwrap();
+        let installed = dir.join("ggml-tiny.bin");
+        std::fs::write(&installed, b"model").unwrap();
+        let stale = dir.join(".thegn-voice-model-stale");
+        std::fs::write(&stale, b"temp").unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60 * 60 + 1);
+        std::fs::File::open(&stale)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(old))
+            .unwrap();
+
+        assert!(remove_model(&dir, "../ggml-tiny").is_err());
+        assert!(remove_model(&dir, "unknown").is_err());
+        assert!(installed.exists());
+        assert!(stale.exists(), "an unknown model name must not sweep the store");
     }
 
     #[test]
