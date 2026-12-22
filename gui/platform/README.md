@@ -1,0 +1,22 @@
+# Native mobile shells
+
+The mobile targets reuse `thegn-gui`'s winit shell and renderer. Both start in
+demo mode until a native pairing flow is available. `thegn-gui` handles mobile
+touch input with the same recognizer as the browser: taps, long-press context
+menus, two-finger scrollback, pinch zoom, and the Esc/Ctrl/Tab/arrow accessory
+row.
+
+The application handler releases its window and GPU state on mobile suspend,
+creates a fresh surface on resume, and asks the retained control client to
+refresh its topics. A reconnecting client resubscribes with fresh snapshots.
+The OS-managed content bounds drive the existing responsive layout. The iOS
+client area is winit's safe area; Android keeps system bar fitting enabled and
+uses `adjustResize` for the soft keyboard. Confirm the exact inset behavior on
+the supported emulator and device profiles during the M6 smoke run.
+
+- Android: see [`android/README.md`](android/README.md).
+- iOS: see [`ios/README.md`](ios/README.md).
+
+Pairing, persistent credentials, and live-daemon packaging are still pending.
+The initial native app entry points intentionally run the demo and do not claim
+the M6 pairing smoke test is complete.

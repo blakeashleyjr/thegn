@@ -30,6 +30,7 @@
     ".cargo"
     "crates"
     "vendor/termwiz" # Cargo.toml patches termwiz to this path dependency.
+    "vendor/alacritty_terminal" # Likewise alacritty_terminal (wasm-portable `pty` feature).
     "config"
     "extensions"
     "nix/batteries.nix"

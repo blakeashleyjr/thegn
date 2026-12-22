@@ -13,7 +13,7 @@
 
 ## 3. Live verification (THE-2208)
 
-- [ ] 3.1 Live run: with no window open, an `issue_matched` rule fires, a UI opened later yields, and killing the daemon lets the UI resume after the TTL
+- [ ] 3.1 Live run with a disposable profile: with no window open, an `issue_matched` rule fires, a UI opened later yields, and killing the daemon lets the UI resume after the TTL. Record the observed setup/login result, the exact working help lookup, producer wake and yield, and any user-visible failure messages before closing THE-2367. Behavior: [login](https://github.com/blakeashleyjr/thegn/commit/670dd7ba7b), [headless producers](https://github.com/blakeashleyjr/thegn/commit/d47aa86303).
 
 ## 4. Amendments (batch 163)
 

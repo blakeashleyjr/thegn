@@ -39,8 +39,8 @@ sole source of truth in each member repo and no super-repo state is invented
   `thegn_core::capability::CATALOG` rows gated by `required_scope(verb)`.
 - **Batched feature creation (linked naming)**: `thegn wt new <name>
 --program <p> [--repos a,b]` resolves ONE branch name (configured prefix +
-  slug) and creates that exact branch + worktree in every member repo (or the
-  subset), reporting per-member outcomes; a re-run attaches to members that
+  literal feature name) and creates that exact branch + worktree in every
+  member repo (or the subset), reporting per-member outcomes; a re-run attaches to members that
   already have the branch, giving retry semantics after partial failure.
 - **Feature sets**: a pure `thegn-core` model that derives, from a program's
   member repos and their worktree/branch lists, the groups of same-named

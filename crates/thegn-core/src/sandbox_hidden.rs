@@ -39,6 +39,8 @@ pub const STANDARD_CREDENTIAL_PATHS: &[&str] = &[
     ".config/hcloud",
     ".config/op",
     ".config/sops",
+    ".config/thegn/secrets",
+    ".config/thegn/seal.key",
     ".config/age",
     ".config/rclone",
     ".secrets",
@@ -177,6 +179,10 @@ pub fn standard_hidden_paths_with_env(
         if let Some(target) = hide_target(&home.join(rel), &home_canon) {
             push(target);
         }
+    }
+    let managed_secrets = crate::util::thegn_config_dir_for(os, env).join("secrets");
+    if let Some(target) = hide_target(&managed_secrets, &home_canon) {
+        push(target);
     }
 
     let mut atuin_roots = vec![home.join(".atuin"), home.join(".atuin/data")];
@@ -601,6 +607,8 @@ mod tests {
     #[test]
     fn credential_locations_are_hidden() {
         let f = fixture();
+        std::fs::create_dir_all(f.home.join(".config/thegn/secrets")).unwrap();
+        std::fs::write(f.home.join(".config/thegn/seal.key"), b"seal-key").unwrap();
         let h = hidden(&f);
         for rel in [
             ".aws",
@@ -610,6 +618,8 @@ mod tests {
             ".docker/config.json",
             ".keychain",
             ".gnupg",
+            ".config/thegn/secrets",
+            ".config/thegn/seal.key",
         ] {
             assert!(h.contains(&f.home.join(rel)), "{rel} missing from {h:?}");
         }

@@ -101,6 +101,7 @@ struct RunView {
     error: Option<String>,
     started_at: i64,
     autonomy: Option<String>,
+    headless_capability_code: Option<thegn_core::agent_task::HeadlessCapabilityCode>,
 }
 
 #[derive(Debug, Serialize)]
@@ -231,13 +232,7 @@ fn runs(rule: Option<String>, limit: Option<usize>, json: bool) -> Result<()> {
         "/v1/automations/runs",
         serde_json::json!({ "rule": rule, "limit": limit }),
     )?;
-    let rows: Vec<RunView> = serde_json::from_value(
-        reply
-            .get("runs")
-            .cloned()
-            .unwrap_or_else(|| serde_json::json!([])),
-    )
-    .context("decode automation runs")?;
+    let rows = decode_runs(reply)?;
     if json {
         return super::emit_json(&rows);
     }
@@ -247,14 +242,24 @@ fn runs(rule: Option<String>, limit: Option<usize>, json: bool) -> Result<()> {
     Ok(())
 }
 
+/// The `runs` rows of an `automations.runs` reply. The reply is owned, so the
+/// array is moved out of it rather than cloned row by row before decoding.
+fn decode_runs(mut reply: serde_json::Value) -> Result<Vec<RunView>> {
+    let runs = reply
+        .get_mut("runs")
+        .map(serde_json::Value::take)
+        .unwrap_or_else(|| serde_json::json!([]));
+    serde_json::from_value(runs).context("decode automation runs")
+}
+
 /// The runs table: time, rule, trigger, cap, outcome, autonomy, error.
 fn format_runs(rows: &[RunView]) -> Vec<String> {
     if rows.is_empty() {
         return vec!["No automation runs recorded.".into()];
     }
     let mut out = vec![format!(
-        "{:<19}  {:<24} {:<18} {:<16} {:<10} {:<8} {}",
-        "TIME", "RULE", "TRIGGER", "CAP", "OUTCOME", "AUTONOMY", "ERROR"
+        "{:<19}  {:<24} {:<18} {:<16} {:<10} {:<8} {:<34} {}",
+        "TIME", "RULE", "TRIGGER", "CAP", "OUTCOME", "AUTONOMY", "CAPABILITY", "ERROR"
     )];
     for row in rows {
         let time = chrono::DateTime::from_timestamp(row.started_at, 0)
@@ -270,17 +275,22 @@ fn format_runs(rows: &[RunView]) -> Vec<String> {
             .or(row.skip_reason.as_deref())
             .unwrap_or("-")
             .replace(['\n', '\r'], " ");
+        let capability = row
+            .headless_capability_code
+            .map(thegn_core::agent_task::HeadlessCapabilityCode::as_str)
+            .unwrap_or("-");
         // Action errors carry provider/tool output; make every cell inert
         // before it reaches the terminal.
         let cell = |s: &str| thegn_core::terminal_text::display_text(s).into_owned();
         out.push(format!(
-            "{:<19}  {:<24} {:<18} {:<16} {:<10} {:<8} {}",
+            "{:<19}  {:<24} {:<18} {:<16} {:<10} {:<8} {:<34} {}",
             time,
             cell(&row.rule_id),
             cell(&row.trigger_kind),
             cell(&row.action_cap),
             cell(&row.outcome),
             cell(row.autonomy.as_deref().unwrap_or("-")),
+            cell(capability),
             cell(&error)
         ));
     }
@@ -667,13 +677,50 @@ mod tests {
             outcome: "failed".into(),
             error: Some("a\nb".into()),
             autonomy: Some("review".into()),
+            headless_capability_code: Some(
+                thegn_core::agent_task::HeadlessCapabilityCode::UnsupportedHeadlessPlatform,
+            ),
             ..Default::default()
         };
         let lines = format_runs(&[row]);
         assert_eq!(lines.len(), 2);
         assert!(lines[0].contains("AUTONOMY"));
+        assert!(lines[0].contains("CAPABILITY"));
         assert!(lines[1].contains("r1") && lines[1].contains("review"));
+        assert!(lines[1].contains("unsupported_headless_platform"));
         assert!(lines[1].ends_with("a b"));
+    }
+
+    #[test]
+    fn runs_reply_decodes_rows_and_tolerates_a_missing_list() {
+        let rows = decode_runs(serde_json::json!({
+            "runs": [
+                {"rule_id": "r1", "outcome": "ok", "started_at": 5, "extra": true},
+                {"rule_id": "r2", "error": "boom"}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].rule_id, "r1");
+        assert_eq!(rows[0].started_at, 5);
+        assert_eq!(rows[1].error.as_deref(), Some("boom"));
+        assert!(decode_runs(serde_json::json!({})).unwrap().is_empty());
+        let err = decode_runs(serde_json::json!({"runs": "nope"})).unwrap_err();
+        assert!(format!("{err:#}").contains("decode automation runs"));
+
+        let rule_id = "r1".repeat(1024);
+        let rule_id_ptr = rule_id.as_ptr();
+        let mut reply = serde_json::json!({
+            "runs": [{"rule_id": "", "outcome": "ok", "started_at": 5}]
+        });
+        *reply
+            .get_mut("runs")
+            .and_then(|runs| runs.get_mut(0))
+            .and_then(|run| run.get_mut("rule_id"))
+            .expect("rule_id slot") = serde_json::Value::String(rule_id);
+        let rows = decode_runs(reply).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].rule_id.as_ptr(), rule_id_ptr);
     }
 
     #[test]

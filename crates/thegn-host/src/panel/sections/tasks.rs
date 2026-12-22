@@ -72,6 +72,12 @@ fn fmt_ms(ms: u64) -> String {
 // ---- main entry point -------------------------------------------------------
 
 pub fn content(ctx: &SectionCtx) -> Vec<PanelRow> {
+    if ctx.pipeline_lane.is_some() {
+        return vec![PanelRow::plain(Line::segs(vec![seg(
+            g2(),
+            "no task run is linked to this lane",
+        )]))];
+    }
     if ctx.model.panel.task_specs.is_empty() {
         return empty_view();
     }
@@ -541,6 +547,7 @@ mod tests {
             ..Default::default()
         };
         let rows = full_view(&SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 150,
@@ -586,6 +593,7 @@ mod tests {
             ..Default::default()
         };
         let rows = full_view(&SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 150,
@@ -703,6 +711,7 @@ mod tests {
             ..Default::default()
         };
         let rows = half_view(&SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 75,
@@ -781,6 +790,7 @@ mod tests {
                 ..Default::default()
             };
             let rows = content(&SectionCtx {
+                pipeline_lane: None,
                 model: &model,
                 ui: &ui,
                 cols,

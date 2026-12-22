@@ -1,0 +1,6 @@
+# GUI calls must be typed NetCmd/thegn-client operations tied to the
+# capability catalog; ad-hoc /v1/ URL literals belong only in gui/thegn-gui/src/net/.
+# Replace a literal with the typed route and delete its path; the coordinator
+# seeds today's baseline with `just ratchet-update` on the gate box.
+
+gui/thegn-gui/src/live/conformance.rs

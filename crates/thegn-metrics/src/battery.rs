@@ -345,11 +345,48 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::time::Duration;
 
+    use nix::sys::stat::{Mode, umask};
+
     fn fixture(name: &str) -> tempfile::TempDir {
         let prefix = format!("tg-battery-{}-{name}-", std::process::id());
-        let dir = tempfile::Builder::new().prefix(&prefix).tempdir().unwrap();
-        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-        dir
+        tempfile::Builder::new()
+            .prefix(&prefix)
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap()
+    }
+
+    /// Restore the process umask when the test ends, even on panic.
+    struct UmaskGuard(Mode);
+
+    impl UmaskGuard {
+        fn set(mode: Mode) -> Self {
+            Self(umask(mode))
+        }
+    }
+
+    impl Drop for UmaskGuard {
+        fn drop(&mut self) {
+            umask(self.0);
+        }
+    }
+
+    #[test]
+    fn fixtures_with_same_purpose_are_distinct_and_private() {
+        let _guard = UmaskGuard::set(Mode::empty());
+        let first = fixture("shared-purpose");
+        let second = fixture("shared-purpose");
+
+        assert_ne!(first.path(), second.path());
+        for dir in [&first, &second] {
+            let mode = std::fs::metadata(dir.path()).unwrap().permissions().mode();
+            assert_eq!(
+                mode & 0o077,
+                0,
+                "fixture root {:?} exposed group/other permissions",
+                dir.path()
+            );
+        }
     }
 
     fn supply(base: &std::path::Path, name: &str, values: &[(&str, &str)]) {
@@ -362,41 +399,40 @@ mod tests {
 
     #[test]
     fn read_battery_parses_fixture_tree() {
-        let base = std::env::temp_dir().join(format!("tg-batt-{}", std::process::id()));
+        let dir = fixture("tree");
+        let base = dir.path();
         let bat = base.join("BAT0");
         let ac = base.join("AC");
-        let _ = std::fs::remove_dir_all(&base); // best-effort: test tmp cleanup
         std::fs::create_dir_all(&bat).unwrap();
         std::fs::create_dir_all(&ac).unwrap();
         std::fs::write(ac.join("type"), "Mains\n").unwrap();
         std::fs::write(bat.join("type"), "Battery\n").unwrap();
         std::fs::write(bat.join("capacity"), "73\n").unwrap();
         std::fs::write(bat.join("status"), "Charging\n").unwrap();
-        assert_eq!(read_battery(&base), Some((73, true)));
+        assert_eq!(read_battery(base), Some((73, true)));
 
         // Unplugged, no adapter `online` file: status alone drives it.
         std::fs::write(bat.join("status"), "Discharging\n").unwrap();
-        assert_eq!(read_battery(&base), Some((73, false)));
+        assert_eq!(read_battery(base), Some((73, false)));
 
         // Charge-capped: battery reports Discharging while plugged in, but the
         // Mains adapter's online=1 still reads as on-AC (the bug fix).
         std::fs::write(ac.join("online"), "1\n").unwrap();
-        assert_eq!(read_battery(&base), Some((73, true)));
+        assert_eq!(read_battery(base), Some((73, true)));
         std::fs::write(ac.join("online"), "0\n").unwrap();
-        assert_eq!(read_battery(&base), Some((73, false)));
+        assert_eq!(read_battery(base), Some((73, false)));
 
         // No battery dir at all → None (desktop).
         let empty = base.join("none");
         std::fs::create_dir_all(&empty).unwrap();
         assert_eq!(read_battery(&empty), None);
-        let _ = std::fs::remove_dir_all(&base); // best-effort: test tmp cleanup
     }
 
     #[test]
     fn read_battery_power_computes_watts_and_eta() {
-        let base = std::env::temp_dir().join(format!("tg-battp-{}", std::process::id()));
+        let dir = fixture("power");
+        let base = dir.path();
         let bat = base.join("BAT0");
-        let _ = std::fs::remove_dir_all(&base); // best-effort: test tmp cleanup
         std::fs::create_dir_all(&bat).unwrap();
         std::fs::write(bat.join("type"), "Battery\n").unwrap();
         // Discharging at 10 W with 20 Wh left → 2 h = 7200 s.
@@ -404,11 +440,11 @@ mod tests {
         std::fs::write(bat.join("power_now"), "10000000\n").unwrap(); // µW
         std::fs::write(bat.join("energy_now"), "20000000\n").unwrap(); // µWh
         std::fs::write(bat.join("energy_full"), "50000000\n").unwrap();
-        assert_eq!(read_battery_power(&base), (Some(10.0), Some(7200)));
+        assert_eq!(read_battery_power(base), (Some(10.0), Some(7200)));
 
         // Charging: ETA is time to FULL (30 Wh needed at 10 W → 3 h).
         std::fs::write(bat.join("status"), "Charging\n").unwrap();
-        assert_eq!(read_battery_power(&base), (Some(10.0), Some(10800)));
+        assert_eq!(read_battery_power(base), (Some(10.0), Some(10800)));
 
         // current/voltage fallback when power_now is absent: 2 A · 12 V = 24 W;
         // 24 Ah-equivalent... use charge tree: 12 Ah left at 2 A → 6 h.
@@ -419,13 +455,12 @@ mod tests {
         std::fs::write(bat.join("current_now"), "2000000\n").unwrap(); // µA
         std::fs::write(bat.join("voltage_now"), "12000000\n").unwrap(); // µV
         std::fs::write(bat.join("charge_now"), "12000000\n").unwrap(); // µAh
-        assert_eq!(read_battery_power(&base), (Some(24.0), Some(21600)));
+        assert_eq!(read_battery_power(base), (Some(24.0), Some(21600)));
 
         // Idle / no power info → no watts, no eta.
         let empty = base.join("none");
         std::fs::create_dir_all(&empty).unwrap();
         assert_eq!(read_battery_power(&empty), (None, None));
-        let _ = std::fs::remove_dir_all(&base); // best-effort: test tmp cleanup
     }
 
     #[test]

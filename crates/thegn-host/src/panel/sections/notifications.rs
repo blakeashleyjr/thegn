@@ -103,6 +103,17 @@ pub(crate) fn visible_indices(
     idx
 }
 
+/// Resolve the selected notification through the same order the section
+/// renders, including read visibility and approval pinning.
+pub(crate) fn selected_notification<'a>(
+    panel: &'a crate::panel::PanelData,
+    ui: &crate::panel::PanelUi,
+) -> Option<&'a Notification> {
+    visible_indices(panel, ui)
+        .get(ui.notifications_cursor)
+        .and_then(|&i| panel.notifications.get(i))
+}
+
 /// True for an approval-request row (`agent_attention` with a well-formed
 /// `approval:` source ref).
 pub(crate) fn is_approval(n: &Notification) -> bool {
@@ -335,7 +346,7 @@ fn normal_view(ctx: &SectionCtx) -> Vec<PanelRow> {
         ("a", "clear all"),
         (
             "g",
-            if crate::panel::scope::system_all() {
+            if ctx.model.panel.scope.system_all {
                 "this repo"
             } else {
                 "all worktrees"
@@ -467,7 +478,7 @@ fn half_view(ctx: &SectionCtx) -> Vec<PanelRow> {
         ("a", "clear all"),
         (
             "g",
-            if crate::panel::scope::system_all() {
+            if ctx.model.panel.scope.system_all {
                 "this repo"
             } else {
                 "all worktrees"
@@ -713,6 +724,7 @@ mod tests {
             ..Default::default()
         };
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 60,
@@ -745,6 +757,7 @@ mod tests {
             ..Default::default()
         };
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 70,
@@ -846,6 +859,7 @@ mod tests {
             ..Default::default()
         };
         let rows = content(&SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 75,
@@ -880,6 +894,7 @@ mod tests {
             ..Default::default()
         };
         let rows = content(&SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &expanded,
             cols: 39,
@@ -902,6 +917,7 @@ mod tests {
             ..Default::default()
         };
         let compact_rows = content(&SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &compact,
             cols: 39,
@@ -928,6 +944,7 @@ mod tests {
                 ..Default::default()
             };
             let text = rendered_text(&content(&SectionCtx {
+                pipeline_lane: None,
                 model: &model,
                 ui: &ui,
                 cols: 75,
@@ -951,6 +968,7 @@ mod tests {
             ..Default::default()
         };
         let text = rendered_text(&content(&SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 75,
@@ -984,6 +1002,7 @@ mod tests {
             ..Default::default()
         };
         let text = rendered_text(&content(&SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 150,
@@ -1013,6 +1032,7 @@ mod tests {
         ];
         let render = |ui: &crate::panel::PanelUi| {
             rendered_text(&content(&SectionCtx {
+                pipeline_lane: None,
                 model: &model,
                 ui,
                 cols: 150,
@@ -1054,6 +1074,7 @@ mod tests {
             ..Default::default()
         };
         let rows = content(&SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 150,
@@ -1092,6 +1113,7 @@ mod tests {
             ..Default::default()
         };
         let rows = content(&SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 150,
@@ -1131,6 +1153,7 @@ mod tests {
             ..Default::default()
         };
         let rows = content(&SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 40,

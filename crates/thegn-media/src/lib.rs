@@ -83,6 +83,12 @@ pub const MEDIA_OP_BUDGET: Duration = Duration::from_secs(5);
 /// preflight/post-operation read or by one aggregate child.
 pub const MEDIA_READ_BUDGET: Duration = Duration::from_secs(2);
 
+/// Each optional auto-discovery source gets its own short probe window. One
+/// stalled service must not consume the full GUI operation budget before a
+/// healthy source later in the list is considered.
+#[cfg(target_os = "linux")]
+const DISCOVERY_PROBE_BUDGET: Duration = Duration::from_secs(1);
+
 /// What went wrong talking to a player. Callers can distinguish a healthy empty
 /// listing from a transport or provider failure and surface this display text.
 /// Hand-rolled `Display` (no `thiserror` dep), mirroring `thegn_core::ci::CiError`.
@@ -335,6 +341,11 @@ pub struct ResolveOpts {
     pub mpd_socket: String,
     /// Optional MPD password.
     pub mpd_password: Option<MpdPassword>,
+    /// Controls follow the player the last snapshot read (a read-then-write
+    /// client such as the GUI) instead of re-selecting the active one at
+    /// each call (the TUI's contract, and the default). Honoured by the
+    /// MPRIS and AppleScript backends.
+    pub pin_controls: bool,
 }
 
 /// A resolved MPD credential with one owner, no printable representation, and
@@ -418,7 +429,10 @@ pub async fn client_for(mut opts: ResolveOpts) -> Result<MediaClient, Unavailabl
             mpris_client(&opts).await
         }
         BackendKind::Mpv => mpv_client(&opts),
-        BackendKind::Mpd => mpd_client(&mut opts).await,
+        BackendKind::Mpd => {
+            let password = opts.mpd_password.take();
+            mpd_client(&opts.mpd_socket, password).await
+        }
         BackendKind::Smtc => {
             if !cfg!(windows) {
                 return Err(Unavailable::NotOnThisPlatform(kind));
@@ -470,19 +484,21 @@ async fn auto_client(opts: &mut ResolveOpts) -> Option<MediaClient> {
 /// source alone; several ⇒ an [`aggregate::Aggregate`].
 #[cfg(target_os = "linux")]
 async fn linux_auto_client(opts: &mut ResolveOpts) -> Option<MediaClient> {
-    let mut sources: Vec<MediaClient> = Vec::new();
-    if let Some(c) = mpris_client(opts).await {
-        sources.push(c);
-    }
     // The implicit default endpoint is never dialled by `auto`: that probe was
     // a TCP connect to 127.0.0.1 on a first run, with no user intent behind it.
     // MPD joins `auto` only when the endpoint was configured (`[media.mpd]`
-    // socket or `MPD_HOST`); `backend = "mpd"` always dials.
-    if auto_probes_mpd(&opts.mpd_socket)
-        && let Some(c) = mpd_client(opts).await
-    {
-        sources.push(c);
-    }
+    // socket or `MPD_HOST`); `backend = "mpd"` always dials. A configured but
+    // stalled endpoint still only costs its own probe window, and that window
+    // overlaps the MPRIS probe instead of following it.
+    let mpd_probe = if auto_probes_mpd(&opts.mpd_socket) {
+        // Taken out first so both probes can share `opts` immutably.
+        let password = opts.mpd_password.take();
+        Some(mpd_client(&opts.mpd_socket, password))
+    } else {
+        None
+    };
+    let mut sources: Vec<MediaClient> =
+        join_discovery_probes(DISCOVERY_PROBE_BUDGET, mpris_client(opts), mpd_probe).await;
     // Only add mpv when its socket is actually present, else it just fails every
     // poll. mpv-via-`mpv-mpris` still shows up through the MPRIS source above.
     if !opts.mpv_socket.is_empty() && std::path::Path::new(&opts.mpv_socket).exists() {
@@ -496,6 +512,26 @@ async fn linux_auto_client(opts: &mut ResolveOpts) -> Option<MediaClient> {
             opts.players_priority.clone(),
         ))),
     }
+}
+
+/// Run the two independent discovery probes concurrently, each under its own
+/// `budget`, and return the sources that answered in the fixed `first`-then-
+/// `second` order (whichever finished first). `second` is `None` when that
+/// source is not probed at all.
+#[cfg(any(target_os = "linux", test))]
+async fn join_discovery_probes<T>(
+    budget: Duration,
+    first: impl Future<Output = Option<T>>,
+    second: Option<impl Future<Output = Option<T>>>,
+) -> Vec<T> {
+    let second = async {
+        match second {
+            Some(probe) => tokio::time::timeout(budget, probe).await.ok().flatten(),
+            None => None,
+        }
+    };
+    let (first, second) = tokio::join!(tokio::time::timeout(budget, first), second);
+    first.ok().flatten().into_iter().chain(second).collect()
 }
 
 /// Whether `auto` may dial MPD: only for an endpoint the user chose.
@@ -524,6 +560,7 @@ async fn macos_auto_client(opts: &ResolveOpts) -> Option<MediaClient> {
 async fn mpris_client(opts: &ResolveOpts) -> Option<MediaClient> {
     match MprisZbus::connect(opts.players_priority.clone()).await {
         Ok(m) => {
+            let m = m.with_pinned_controls(opts.pin_controls);
             // Connecting to the session bus isn't enough: the native path can
             // still fail to *read* a player — a broken proxy squatting on the
             // bus (e.g. a `playerctld` whose object doesn't exist), an
@@ -543,7 +580,10 @@ async fn mpris_client(opts: &ResolveOpts) -> Option<MediaClient> {
                             ?probe, players = ?players,
                             "native MPRIS read yielded no track despite players present; degrading to playerctl",
                         );
-                        Some(Box::new(MprisCli::new(opts.players_priority.clone())))
+                        Some(Box::new(
+                            MprisCli::new(opts.players_priority.clone())
+                                .with_pinned_controls(opts.pin_controls),
+                        ))
                     } else {
                         // No player on the bus yet — keep the native push path so
                         // the badge appears the instant one shows up.
@@ -556,7 +596,10 @@ async fn mpris_client(opts: &ResolveOpts) -> Option<MediaClient> {
         Err(e) => {
             tracing::debug!(target: "thegn::media", error = %e, "MPRIS zbus connect failed; trying playerctl");
             if MprisCli::available().await {
-                Some(Box::new(MprisCli::new(opts.players_priority.clone())))
+                Some(Box::new(
+                    MprisCli::new(opts.players_priority.clone())
+                        .with_pinned_controls(opts.pin_controls),
+                ))
             } else {
                 tracing::debug!(target: "thegn::media", "playerctl not found; media inert");
                 None
@@ -575,11 +618,11 @@ fn mpv_client(opts: &ResolveOpts) -> Option<MediaClient> {
 
 /// Build the native MPD backend, probing that the daemon actually answers so a
 /// dead endpoint doesn't sit in the aggregator. `None` when unreachable.
-async fn mpd_client(opts: &mut ResolveOpts) -> Option<MediaClient> {
-    if opts.mpd_socket.is_empty() {
+async fn mpd_client(socket: &str, password: Option<MpdPassword>) -> Option<MediaClient> {
+    if socket.is_empty() {
         return None;
     }
-    let endpoint = match mpd::MpdEndpoint::resolve(&opts.mpd_socket, opts.mpd_password.take()) {
+    let endpoint = match mpd::MpdEndpoint::resolve(socket, password) {
         Ok(ep) => ep,
         Err(e) => {
             // Configuration error: surface it, never dial a guessed endpoint.
@@ -618,8 +661,10 @@ async fn smtc_client(_opts: &ResolveOpts) -> Option<MediaClient> {
 }
 
 #[cfg(target_os = "macos")]
-fn applescript_client(_opts: &ResolveOpts) -> Option<MediaClient> {
-    Some(Box::new(applescript::AppleScript::new()))
+fn applescript_client(opts: &ResolveOpts) -> Option<MediaClient> {
+    Some(Box::new(
+        applescript::AppleScript::new().with_pinned_controls(opts.pin_controls),
+    ))
 }
 #[cfg(not(target_os = "macos"))]
 fn applescript_client(_opts: &ResolveOpts) -> Option<MediaClient> {
@@ -636,6 +681,7 @@ mod spawn_ratchet_tests;
 #[cfg(test)]
 mod resolve_tests {
     use super::{BackendKind, ResolveOpts, Unavailable, client_for};
+    use std::time::Duration;
 
     fn opts(backend: BackendKind) -> ResolveOpts {
         ResolveOpts {
@@ -644,6 +690,7 @@ mod resolve_tests {
             mpv_socket: String::new(),
             mpd_socket: String::new(),
             mpd_password: None,
+            pin_controls: false,
         }
     }
 
@@ -681,6 +728,41 @@ mod resolve_tests {
         assert!(!super::auto_probes_mpd(" "));
         assert!(super::auto_probes_mpd("music.lan:6600"));
         assert!(super::auto_probes_mpd("/run/mpd/socket"));
+    }
+
+    /// THE-3840: the probes overlap. The first can only finish once the second
+    /// has run, so a serial runner times the first out and loses it.
+    #[tokio::test]
+    async fn discovery_probes_run_concurrently_in_fixed_order() {
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let first = async move { rx.await.ok().map(|()| "mpris") };
+        let second = async move { tx.send(()).ok().map(|()| "mpd") };
+        let sources =
+            super::join_discovery_probes(Duration::from_secs(5), first, Some(second)).await;
+        assert_eq!(sources, ["mpris", "mpd"]);
+    }
+
+    /// A stalled second probe costs only its own window and never drops the
+    /// first source; an unprobed second source is simply absent.
+    #[tokio::test]
+    async fn discovery_probe_stall_or_absence_keeps_the_other_source() {
+        let stalled = std::future::pending::<Option<&str>>();
+        let sources = super::join_discovery_probes(
+            Duration::from_millis(20),
+            async { Some("mpris") },
+            Some(stalled),
+        )
+        .await;
+        assert_eq!(sources, ["mpris"]);
+
+        let unprobed: Option<std::future::Ready<Option<&str>>> = None;
+        let sources = super::join_discovery_probes(
+            Duration::from_millis(20),
+            std::future::pending::<Option<&str>>(),
+            unprobed,
+        )
+        .await;
+        assert!(sources.is_empty());
     }
 
     #[test]

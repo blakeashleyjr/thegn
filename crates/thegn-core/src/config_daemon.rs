@@ -133,12 +133,13 @@ pub struct DaemonConfig {
     pub socket: String,
     /// Exit after this long with no live sessions; `0` = never. Ignored by
     /// `thegn serve` — a serving daemon keeps its TCP listener up for thin
-    /// clients that haven't connected yet, so it never idle-exits.
+    /// clients that have not connected yet, so it never idle-exits.
     #[schemars(range(max = "crate::time_policy::MAX_DURATION_SECS"))]
     pub idle_exit_secs: u64,
     /// Keep a detached session's PTY warm this long (the relay lease grace);
     /// `0` = never reap — a detached session lives until explicitly killed
-    /// (or the machine restarts).
+    /// (or the machine restarts). `thegn serve` always uses an untimed lease,
+    /// regardless of this setting.
     #[schemars(range(max = "crate::time_policy::MAX_DURATION_SECS"))]
     pub lease_grace_secs: u64,
     /// End a pane after this long of repeated attach-stream sequence gaps;
@@ -149,6 +150,7 @@ pub struct DaemonConfig {
     /// mentions, PR queue) so rules and autopilot fire with no UI open
     /// (THE-2208). Off by default; even when on, a producer is armed only
     /// when a rule, autopilot or the PR queue needs it. Read at daemon start.
+    /// `thegn serve` drives an enabled PR queue even with this off.
     pub headless_producers: bool,
     /// Seconds without user input before an injected send may enter an unfinished draft.
     #[schemars(range(max = "crate::time_policy::MAX_DURATION_SECS"))]
@@ -388,6 +390,12 @@ pub(crate) fn validate_relay_url(raw: &str) -> Result<(), &'static str> {
     if raw.is_empty() || raw.trim() != raw {
         return Err("must not be empty or padded");
     }
+    // The URL parser silently drops tabs and line breaks anywhere in its
+    // input, so `https://relay.ex\tample` would otherwise validate as a host
+    // the user never wrote.
+    if raw.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
+        return Err("is not a valid URL");
+    }
     if !raw.contains("://") {
         return Err("is not a valid URL");
     }
@@ -487,6 +495,11 @@ pub struct ServeConfig {
     /// by `thegn serve`. Empty disables public asset serving. Invalid paths
     /// refuse startup rather than silently leaving the browser client broken.
     pub browser_bundle_dir: String,
+    /// Sliding idle window in days for paired-device (phone) tokens.
+    pub device_token_idle_days: u32,
+    /// Hard lifetime in days for paired-device (phone) tokens, measured from
+    /// creation.
+    pub device_token_max_days: u32,
     /// `[serve.iroh]` — Iroh relay policy: `off` is the default, while `custom`
     /// selects self-hosted relays and `n0` opts into n0's public relays.
     pub iroh: ServeIrohConfig,
@@ -504,12 +517,34 @@ impl Default for ServeConfig {
             local_admin: true,
             cors_origins: Vec::new(),
             browser_bundle_dir: String::new(),
+            device_token_idle_days: 30,
+            device_token_max_days: 90,
             iroh: ServeIrohConfig::default(),
         }
     }
 }
 
 impl ServeConfig {
+    /// Validate the idle window and hard lifetime for paired-device tokens.
+    pub fn device_token_errors(&self) -> Vec<String> {
+        let mut errors = Vec::new();
+        if !(1..=365).contains(&self.device_token_max_days) {
+            errors.push(format!(
+                "serve.device_token_max_days must be between 1 and 365 (got {})",
+                self.device_token_max_days
+            ));
+        }
+        if self.device_token_idle_days == 0
+            || self.device_token_idle_days > self.device_token_max_days
+        {
+            errors.push(format!(
+                "serve.device_token_idle_days must be between 1 and device_token_max_days ({}) (got {})",
+                self.device_token_max_days, self.device_token_idle_days
+            ));
+        }
+        errors
+    }
+
     /// Resolve the common confidentiality policy. `unsafe_cli` is the
     /// dedicated trusted command-line opt-in; a bind override alone cannot
     /// widen plaintext exposure.
@@ -590,11 +625,14 @@ fn is_loopback_advertise_host(host: &str) -> bool {
         .strip_prefix('[')
         .and_then(|value| value.strip_suffix(']'))
         .unwrap_or(host);
+    // A fully-qualified name may end in the root dot (`localhost.`), which the
+    // host validator accepts; it names the same loopback host.
+    let name = literal.strip_suffix('.').unwrap_or(literal);
     literal
         .parse::<IpAddr>()
         .is_ok_and(|address| address.is_loopback())
-        || literal.eq_ignore_ascii_case("localhost")
-        || literal.to_ascii_lowercase().ends_with(".localhost")
+        || name.eq_ignore_ascii_case("localhost")
+        || name.to_ascii_lowercase().ends_with(".localhost")
 }
 
 fn validate_advertise_host(host: &str) -> Result<(), String> {
@@ -895,6 +933,39 @@ mod tests {
     }
 
     #[test]
+    fn device_token_days_default_30_and_90() {
+        let serve = ServeConfig::default();
+        assert_eq!(serve.device_token_idle_days, 30);
+        assert_eq!(serve.device_token_max_days, 90);
+        assert!(serve.device_token_errors().is_empty());
+    }
+
+    #[test]
+    fn device_token_idle_cannot_exceed_max() {
+        let mut serve = ServeConfig {
+            device_token_idle_days: 91,
+            ..ServeConfig::default()
+        };
+        assert!(serve.device_token_errors()[0].contains("device_token_idle_days"));
+        serve.device_token_idle_days = 0;
+        assert!(serve.device_token_errors()[0].contains("device_token_idle_days"));
+        serve.device_token_idle_days = 30;
+        serve.device_token_max_days = 0;
+        assert!(serve
+            .device_token_errors()
+            .iter()
+            .any(|error| error.contains("max_days")));
+        serve.device_token_max_days = 366;
+        assert!(serve
+            .device_token_errors()
+            .iter()
+            .any(|error| error.contains("max_days")));
+        serve.device_token_idle_days = 365;
+        serve.device_token_max_days = 365;
+        assert!(serve.device_token_errors().is_empty());
+    }
+
+    #[test]
     fn non_loopback_plaintext_requires_the_named_unsafe_opt_in() {
         let serve = ServeConfig {
             bind: "0.0.0.0:5380".into(),
@@ -953,6 +1024,23 @@ mod tests {
             serve.resolve_transport(None, false).unwrap().exposure,
             ServeExposure::TlsTerminated
         );
+    }
+
+    #[test]
+    fn safe_direct_accepts_root_dot_localhost_names() {
+        let mut serve = ServeConfig::default();
+        for local in ["localhost.", "LocalHost.", "thegn.localhost."] {
+            serve.advertise_host = local.into();
+            let policy = serve
+                .resolve_transport(None, false)
+                .unwrap_or_else(|error| panic!("{local}: {error}"));
+            assert_eq!(policy.exposure, ServeExposure::SafeLoopback, "{local}");
+        }
+        // The root dot does not turn a remote name into a loopback one.
+        for remote in ["public.example.test.", "localhost.example.test."] {
+            serve.advertise_host = remote.into();
+            assert!(serve.resolve_transport(None, false).is_err(), "{remote}");
+        }
     }
 
     #[test]
@@ -1123,6 +1211,27 @@ mod tests {
             assert!(
                 diagnostics.errors[0].starts_with("serve.iroh.relay_urls[0] "),
                 "{raw:?}: {diagnostics:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn serve_iroh_custom_rejects_embedded_whitespace_and_control_characters() {
+        // `url::Url::parse` strips tabs and line breaks from anywhere in the
+        // input, so these would otherwise validate as `relay.example`.
+        for raw in [
+            "https://relay.ex\tample",
+            "https://relay.ex\nample",
+            "https://relay.ex\rample",
+            "ht\ttps://relay.example",
+            "https://relay.example\u{0}",
+            "https://relay .example",
+        ] {
+            let diagnostics = iroh(ServeRelayMode::Custom, &[raw]);
+            assert_eq!(
+                diagnostics.errors,
+                ["serve.iroh.relay_urls[0] is not a valid URL"],
+                "{raw:?}"
             );
         }
     }

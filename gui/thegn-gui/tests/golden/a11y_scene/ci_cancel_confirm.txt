@@ -1,0 +1,4 @@
+window "thegn"
+  dialog "Cancel this CI run?" [modal] -- "Run: ci / test Id: 4242 Jobs that are running will be stopped."
+    button "Keep running" [focused, default] (actionable)
+    button "Cancel run" (actionable)
