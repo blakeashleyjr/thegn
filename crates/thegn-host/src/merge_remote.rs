@@ -2330,16 +2330,12 @@ mod tests {
         drop(ingested);
     }
 
-    #[cfg(unix)]
     #[test]
     fn fetch_from_custody_reads_a_bundle_under_a_non_utf8_temp_dir() {
-        use std::os::unix::ffi::OsStrExt;
         let fixture = stores("source");
-        let temp_root = fixture
-            ._root
-            .path()
-            .join(std::ffi::OsStr::from_bytes(b"bundle-\xff-temp"));
-        std::fs::create_dir(&temp_root).unwrap();
+        let Some(temp_root) = crate::platform::non_utf8_root_for_test(fixture._root.path()) else {
+            return;
+        };
         let (custody, generated) = custody_for_fixture(&fixture, &temp_root);
         assert!(custody.path().to_str().is_none());
         fetch_from_custody(
@@ -2358,7 +2354,6 @@ mod tests {
         assert_eq!(std::fs::read_dir(&temp_root).unwrap().count(), 0);
     }
 
-    #[cfg(unix)]
     #[test]
     fn tip_mismatch_survives_a_custody_cleanup_failure() {
         let fixture = stores("source");
