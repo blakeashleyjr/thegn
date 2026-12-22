@@ -221,9 +221,11 @@ pub fn identity_mounts_at(home: &Path, covered: &[String]) -> Vec<Mount> {
     let original = std::fs::read_to_string(home.join(".ssh/config")).ok();
     let flattened = flattened_config(home);
     let config = flattened.as_deref().or(original.as_deref());
+    // Resolve the covered prefixes once, not once per candidate per hop.
+    let covered = covered_roots(covered);
     let mut out: Vec<Mount> = Vec::new();
     for cand in identity_candidates(home, config) {
-        if let Some((dest, host)) = out_of_tree_target(&cand, covered)
+        if let Some((dest, host)) = out_of_tree_target_in(&cand, &covered)
             && !out.iter().any(|m| m.dest == dest)
         {
             out.push(Mount {
@@ -352,8 +354,8 @@ fn ssh_relative_file(path: &Path, ssh_dir: &Path) -> Option<PathBuf> {
 /// `(dest = that as-referenced path, host = canonicalized final target)`.
 /// Returns `None` for non-symlinks, dangling or cyclic chains, chains that
 /// resolve entirely inside covered prefixes, or final targets that are not
-/// regular files.
-fn out_of_tree_target(link: &Path, covered: &[String]) -> Option<(String, String)> {
+/// regular files. `covered` comes from `covered_roots`, resolved once.
+fn out_of_tree_target_in(link: &Path, covered: &[CoveredRoot]) -> Option<(String, String)> {
     let mut cur = link.to_path_buf();
     for _ in 0..16 {
         // Not a symlink: a regular covered file (or a dangling path) — either
@@ -401,12 +403,33 @@ fn split_keyword(line: &str) -> Option<(&str, &str)> {
     Some((key, rest))
 }
 
-fn is_covered_resolved(referenced: &Path, resolved: &Path, covered: &[String]) -> bool {
-    covered.iter().any(|path| {
-        let covered_path = Path::new(path);
-        std::fs::canonicalize(covered_path)
-            .map(|canonical| resolved.starts_with(canonical))
-            .unwrap_or_else(|_| referenced.starts_with(covered_path))
+/// Test shorthand: `out_of_tree_target_in` over unresolved prefixes.
+#[cfg(test)]
+fn out_of_tree_target(link: &Path, covered: &[String]) -> Option<(String, String)> {
+    out_of_tree_target_in(link, &covered_roots(covered))
+}
+
+/// One covered prefix as given, plus its canonical form when it resolves.
+struct CoveredRoot {
+    path: PathBuf,
+    canonical: Option<PathBuf>,
+}
+
+/// Canonicalize every covered prefix once, up front.
+fn covered_roots(covered: &[String]) -> Vec<CoveredRoot> {
+    covered
+        .iter()
+        .map(|path| CoveredRoot {
+            path: PathBuf::from(path),
+            canonical: std::fs::canonicalize(path).ok(),
+        })
+        .collect()
+}
+
+fn is_covered_resolved(referenced: &Path, resolved: &Path, covered: &[CoveredRoot]) -> bool {
+    covered.iter().any(|root| match &root.canonical {
+        Some(canonical) => resolved.starts_with(canonical),
+        None => referenced.starts_with(&root.path),
     })
 }
 
@@ -562,17 +585,35 @@ fn parse_include_args(args: &str) -> Option<Vec<String>> {
     Some(tokens)
 }
 
-/// Minimal shell-style glob matcher supporting `*` and `?` (no char classes).
+/// Minimal shell-style glob matcher supporting `*` and `?` (no char classes),
+/// byte-wise. Greedy with a single backtrack point, so it runs in
+/// O(pattern × name) time however many `*` the pattern holds.
 fn wildcard_match(pat: &str, name: &str) -> bool {
-    fn helper(p: &[u8], n: &[u8]) -> bool {
-        match p.first() {
-            None => n.is_empty(),
-            Some(b'*') => helper(&p[1..], n) || (!n.is_empty() && helper(p, &n[1..])),
-            Some(b'?') => !n.is_empty() && helper(&p[1..], &n[1..]),
-            Some(&c) => n.first() == Some(&c) && helper(&p[1..], &n[1..]),
+    let (p, n) = (pat.as_bytes(), name.as_bytes());
+    let (mut pi, mut ni) = (0, 0);
+    // The most recent `*` and the name position it is currently matched up to.
+    let mut star: Option<(usize, usize)> = None;
+    while ni < n.len() {
+        match p.get(pi) {
+            Some(b'*') => {
+                star = Some((pi, ni));
+                pi += 1;
+            }
+            Some(&c) if c == b'?' || c == n[ni] => {
+                pi += 1;
+                ni += 1;
+            }
+            _ => match star {
+                Some((sp, sn)) => {
+                    star = Some((sp, sn + 1));
+                    pi = sp + 1;
+                    ni = sn + 1;
+                }
+                None => return false,
+            },
         }
     }
-    helper(pat.as_bytes(), name.as_bytes())
+    p[pi..].iter().all(|&c| c == b'*')
 }
 
 #[cfg(all(test, unix))]
@@ -639,6 +680,47 @@ mod tests {
         assert!(wildcard_match("*", "anything"));
         assert!(!wildcard_match("*.conf", "a.txt"));
         assert!(!wildcard_match("h?st", "ht"));
+    }
+
+    #[test]
+    fn wildcard_match_backtracks_correctly() {
+        for (pat, name, want) in [
+            ("", "", true),
+            ("", "a", false),
+            ("*", "", true),
+            ("**", "ab", true),
+            ("a*", "a", true),
+            ("*a", "ba", true),
+            ("*a", "ab", false),
+            ("a*b*c", "aXbYbZc", true),
+            ("a*b*c", "aXbYbZ", false),
+            ("*.conf", "a.conf.conf", true),
+            ("*.conf", "a.conf.bak", false),
+            ("?*?", "ab", true),
+            ("?*?", "a", false),
+            ("*ab", "aab", true),
+            ("x*?y", "xy", false),
+            ("x*?y", "xzy", true),
+        ] {
+            assert_eq!(wildcard_match(pat, name), want, "{pat:?} vs {name:?}");
+        }
+    }
+
+    /// A many-star `Include` glob against a long file name finishes at once.
+    /// The old recursive matcher tried every split of the name between the
+    /// stars, about C(64, 11) attempts here, and never returned.
+    #[test]
+    fn wildcard_match_is_not_exponential_in_stars() {
+        let name = "a".repeat(64);
+        let pat = format!("{}b", "*a".repeat(11));
+        let started = std::time::Instant::now();
+        assert!(!wildcard_match(&pat, &name));
+        assert!(wildcard_match(&format!("{}*", "*a".repeat(11)), &name));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "took {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]
@@ -1064,6 +1146,43 @@ mod tests {
         // symlink resolves; host is the fully-resolved real file.
         assert_eq!(dest, s(&root.join("run/agenix/key")));
         assert_eq!(host, s(&fs::canonicalize(agenix_d.join("key")).unwrap()));
+    }
+
+    /// `identity_mounts_at` resolves the covered prefixes once for every
+    /// candidate and hop: a covered symlink retargeted after the roots were
+    /// resolved does not change the answer.
+    #[test]
+    fn covered_roots_are_resolved_once_up_front() {
+        let root = scratch("covered-once");
+        let ssh = root.join("real-home/.ssh");
+        let secrets = root.join("secrets");
+        fs::create_dir_all(&ssh).unwrap();
+        fs::create_dir_all(&secrets).unwrap();
+        fs::create_dir_all(root.join("elsewhere")).unwrap();
+        fs::write(secrets.join("key"), "SECRET").unwrap();
+        symlink(secrets.join("key"), ssh.join("id_rsa")).unwrap();
+        let home_link = root.join("home");
+        symlink(root.join("real-home"), &home_link).unwrap();
+
+        let roots = covered_roots(&[s(&home_link)]);
+        assert_eq!(
+            roots[0].canonical.as_deref(),
+            Some(fs::canonicalize(root.join("real-home")).unwrap().as_path())
+        );
+        fs::remove_file(&home_link).unwrap();
+        symlink(root.join("elsewhere"), &home_link).unwrap();
+
+        let (dest, host) = out_of_tree_target_in(&ssh.join("id_rsa"), &roots).unwrap();
+        assert_eq!(dest, s(&secrets.join("key")));
+        assert_eq!(host, s(&fs::canonicalize(secrets.join("key")).unwrap()));
+        // A prefix that does not resolve still matches by its spelling.
+        let missing = covered_roots(&[s(&root.join("missing"))]);
+        assert!(missing[0].canonical.is_none());
+        assert!(is_covered_resolved(
+            &root.join("missing/x"),
+            &root.join("other/x"),
+            &missing
+        ));
     }
 
     #[test]
