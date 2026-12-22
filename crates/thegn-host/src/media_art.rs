@@ -368,7 +368,14 @@ async fn load_raster_with(
         })
         .await?;
     }
-    if !(art_url.starts_with("http://") || art_url.starts_with("https://")) {
+    // URL schemes are case-insensitive (RFC 3986 §3.1); the parsed URL is
+    // re-admitted on its lowercased scheme by `fetch_http_with`.
+    let has_prefix = |prefix: &str| {
+        art_url
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+    };
+    if !(has_prefix("http://") || has_prefix("https://")) {
         return Err(Reject::Scheme);
     }
     let bytes = tokio::time::timeout(FETCH_TOTAL_TIMEOUT, fetch_http_with(art_url, policy))
@@ -1132,6 +1139,35 @@ mod tests {
             }
             finish_test_server(server).await;
         }
+    }
+
+    /// Regression: schemes are case-insensitive, but `HTTP://` art URLs were
+    /// refused with `Reject::Scheme` before the URL was ever parsed.
+    #[tokio::test]
+    async fn uppercase_http_scheme_is_fetched() {
+        let body = png_with_dimension(1);
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let (address, server) = test_server([response.as_bytes(), &body].concat()).await;
+        let url = format!("HTTP://{address}/image.png");
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            load_raster_with(&url, &test_policy(address)),
+        )
+        .await
+        .unwrap();
+        assert!(
+            result.is_ok(),
+            "uppercase scheme refused: {:?}",
+            result.err()
+        );
+        finish_test_server(server).await;
+        assert!(matches!(
+            load_raster_with("ftp://example.com/a.png", &STRICT_FETCH_POLICY).await,
+            Err(Reject::Scheme)
+        ));
     }
 
     #[tokio::test]
