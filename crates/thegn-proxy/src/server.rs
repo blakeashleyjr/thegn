@@ -152,6 +152,7 @@ async fn chat_completions(
     let identity = resolve_identity(virtual_key(&headers).as_deref());
     let downgrade = match check_budget(&state.db, &state.config.budget, &identity, now_ms()) {
         BudgetVerdict::Refuse(msg) => return error_json(402, &msg, "budget_exceeded"),
+        BudgetVerdict::Unavailable(msg) => return error_json(503, &msg, "budget_unavailable"),
         BudgetVerdict::Downgrade => true,
         BudgetVerdict::Allow => false,
     };
@@ -200,6 +201,7 @@ async fn anthropic_messages(
     let identity = resolve_identity(virtual_key(&headers).as_deref());
     let downgrade = match check_budget(&state.db, &state.config.budget, &identity, now_ms()) {
         BudgetVerdict::Refuse(msg) => return anthropic_error(402, &msg),
+        BudgetVerdict::Unavailable(msg) => return anthropic_error(503, &msg),
         BudgetVerdict::Downgrade => true,
         BudgetVerdict::Allow => false,
     };
