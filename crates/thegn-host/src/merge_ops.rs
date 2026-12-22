@@ -478,9 +478,12 @@ pub(crate) fn target_guard_for_mode(
 /// on failure so a rejected push is a visible error, never a false success.
 pub fn push_target(repo_root: &Path, target: &str) -> Result<()> {
     let target = thegn_core::git_operand::branch_name(target)?;
+    // A bare `target` refspec is ambiguous when a tag shares the branch's name
+    // ("src refspec main matches more than one"); name the branch ref exactly.
+    let refspec = format!("refs/heads/{target}:refs/heads/{target}");
     #[expect(clippy::disallowed_methods)] // one-shot CLI push, not a loop read
     let out = util::git_cmd(repo_root)
-        .args(["push", "origin", target])
+        .args(["push", "origin", &refspec])
         .output()
         .with_context(|| format!("spawning `git push origin {target}`"))?;
     if !out.status.success() {
@@ -1097,7 +1100,21 @@ pub(crate) fn commit_remote_enqueue_with_lead(
 /// and guarded host-side to lifecycle-managed folders; dropping the row is the
 /// operation that can fail.
 pub fn dequeue_worktree(cfg: &Config, db: &Db, worktree: &Path) -> Result<()> {
-    let worktree = &canonical_worktree(worktree);
+    // Callers such as `clear_repo` and the panel's Remove pass a row's stored
+    // key. A key that is not its own canonical form (a remote row's path that
+    // resolves through a local symlink, or a legacy pre-canonical row) must be
+    // removed as stored: canonicalizing it would delete nothing and still
+    // report success, leaving the row queued.
+    let literal = worktree.to_string_lossy().into_owned();
+    let has_literal_row = db
+        .list_merge_queue()?
+        .iter()
+        .any(|row| row.worktree == literal);
+    let worktree = &if has_literal_row {
+        worktree.to_path_buf()
+    } else {
+        canonical_worktree(worktree)
+    };
     let wt_s = worktree.to_string_lossy().to_string();
     db.remove_merge_entry(&wt_s)?;
     // `apply` only needs the worktree + repo root for a dequeue (the branch is
@@ -2451,6 +2468,40 @@ mod tests {
     }
 
     #[test]
+    fn dequeue_removes_a_row_stored_under_a_non_canonical_key() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let alias = dir.path().join("alias");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let key = alias.to_string_lossy().into_owned();
+        let db = db_with_row(&key).unwrap();
+        dequeue_worktree(&Config::default(), &db, Path::new(&key)).unwrap();
+        assert!(db.list_merge_queue().unwrap().is_empty());
+
+        let rows = [MergeQueueRow {
+            worktree: key.clone(),
+            ..land_row("queued", None, "local", "feature")
+        }];
+        let db = db_with_row(&key).unwrap();
+        let removed = clear_rows(&rows, |row| {
+            dequeue_worktree(&Config::default(), &db, Path::new(&row.worktree))
+        })
+        .unwrap();
+        assert_eq!(removed, 1);
+        assert!(
+            db.list_merge_queue().unwrap().is_empty(),
+            "clear must not report a row removed while it stays queued"
+        );
+    }
+
+    fn db_with_row(key: &str) -> Result<Db> {
+        let db = Db::open_memory()?;
+        db.enqueue_merge(key, "feature", "main")?;
+        Ok(db)
+    }
+
+    #[test]
     fn claim_conflict_dequeue_of_a_claimed_row_is_typed_and_keeps_the_row() {
         let db = Db::open_memory().unwrap();
         db.put_worktree(
@@ -2610,6 +2661,59 @@ mod operand_tests {
     fn push_target_refuses_dash_branch_before_spawn() {
         let e = super::push_target(std::path::Path::new("/nonexistent"), "--mirror").unwrap_err();
         assert!(e.to_string().contains("must not begin with '-'"), "{e}");
+    }
+
+    #[test]
+    fn push_target_pushes_the_branch_when_a_tag_shares_its_name() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let origin = dir.path().join("origin.git");
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&origin).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&origin, &["init", "-q", "--bare"]);
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(
+            &repo,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "fixture",
+            ],
+        );
+        git(
+            &repo,
+            &["remote", "add", "origin", origin.to_str().unwrap()],
+        );
+        git(&repo, &["tag", "main"]);
+
+        super::push_target(&repo, "main").unwrap();
+
+        git(
+            &origin,
+            &["rev-parse", "--verify", "--quiet", "refs/heads/main"],
+        );
+    }
+
+    #[allow(clippy::disallowed_methods, reason = "test fixture git")]
+    fn git(path: &std::path::Path, args: &[&str]) {
+        let status = thegn_core::util::git_cmd(path)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(
+            status.success(),
+            "git {args:?} failed in {}",
+            path.display()
+        );
     }
 }
 
