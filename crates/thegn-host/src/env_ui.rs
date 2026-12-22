@@ -401,20 +401,38 @@ fn spawn_pull(
 fn run_pull_child(worktree: &str) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| format!("pull failed: {e}"))?;
     let out = std::process::Command::new(exe)
-        .args(["env", "pull", worktree])
+        .args(pull_child_args(worktree))
         .stdin(std::process::Stdio::null())
         .output()
         .map_err(|e| format!("pull failed: {e}"))?;
     if out.status.success() {
         return Ok(());
     }
-    let text = String::from_utf8_lossy(&out.stderr);
-    let tail = text
-        .lines()
-        .rev()
-        .find(|l| !l.trim().is_empty())
-        .unwrap_or("");
-    Err(format!("pull failed: {}", tail.trim()))
+    Err(pull_failure_message(
+        &out.status.to_string(),
+        &String::from_utf8_lossy(&out.stderr),
+    ))
+}
+
+/// The `thegn env pull` argv for `worktree`: the `--worktree=` flag (the bare
+/// positional is a hidden deprecated spelling, and a value starting with `-`
+/// would parse as a flag there).
+fn pull_child_args(worktree: &str) -> [String; 3] {
+    [
+        "env".to_string(),
+        "pull".to_string(),
+        format!("--worktree={worktree}"),
+    ]
+}
+
+/// The toast for a failed pull child: its last non-empty stderr line, else its
+/// exit status (a child killed by a signal, or one that failed silently, must
+/// not produce a bare `pull failed:`).
+fn pull_failure_message(status: &str, stderr: &str) -> String {
+    match stderr.lines().rev().map(str::trim).find(|l| !l.is_empty()) {
+        Some(tail) => format!("pull failed: {tail}"),
+        None => format!("pull failed: thegn env pull exited with {status}"),
+    }
 }
 
 pub(crate) fn confirm_bind(
@@ -1172,6 +1190,35 @@ mod tests {
         // Marked but not vercel: never.
         v.kind = "fly".into();
         assert!(!pull_available(&[v], 0));
+    }
+
+    #[test]
+    fn pull_failure_names_the_exit_status_when_stderr_is_empty() {
+        // Regression: a pull child that died without stderr (signal, silent
+        // failure) toasted a bare "pull failed: " with no reason.
+        assert_eq!(
+            pull_failure_message("signal: 9 (SIGKILL)", ""),
+            "pull failed: thegn env pull exited with signal: 9 (SIGKILL)"
+        );
+        assert_eq!(
+            pull_failure_message("exit status: 1", " \n\t\n"),
+            "pull failed: thegn env pull exited with exit status: 1"
+        );
+        assert_eq!(
+            pull_failure_message("exit status: 1", "warning: x\n  sandbox gone  \n\n"),
+            "pull failed: sandbox gone"
+        );
+    }
+
+    #[test]
+    fn pull_child_targets_the_worktree_with_the_flag() {
+        use clap::Parser as _;
+        let args = pull_child_args("-odd/wt");
+        assert_eq!(args[2], "--worktree=-odd/wt");
+        let cli = crate::Cli::try_parse_from(
+            std::iter::once("thegn".to_string()).chain(args.iter().cloned()),
+        );
+        assert!(cli.is_ok(), "{:?}", cli.err());
     }
 
     #[test]
