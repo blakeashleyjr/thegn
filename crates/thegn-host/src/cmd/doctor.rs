@@ -7280,8 +7280,9 @@ fn merge_guard_report(cfg: &Config) {
                              invoked from there it fails migration mode"
                         }
                         merge_guard::Fault::ChainedConflict => {
-                            "not installed — different foreign hooks are present at the slot and \
-                             .thegn-orig; neither was overwritten"
+                            "not installed — different foreign hooks are present at the install path \
+                             (the slot, or .legacy under a framework shim) and .thegn-orig; \
+                             neither was overwritten"
                         }
                         merge_guard::Fault::NotInstalled => {
                             "not installed — a sandboxed merge here is unguarded"
