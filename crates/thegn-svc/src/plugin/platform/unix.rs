@@ -43,6 +43,14 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test-only errno that the non-reaping leader observation reports instead
+    /// of calling `waitid`, so a test can model a failed observation while the
+    /// fixture's identity stays pinned.
+    static WAITID_ERRNO: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+}
+
 #[cfg(target_os = "linux")]
 fn proc_read_dir(path: &Path) -> io::Result<std::fs::ReadDir> {
     #[cfg(test)]
@@ -230,7 +238,7 @@ fn linux_descendants_subtree_walk(
                 let Ok(child) = child.parse::<libc::pid_t>() else {
                     continue;
                 };
-                if !visited.insert(child) {
+                if visited.contains(&child) {
                     continue;
                 }
                 if descendants.len() == MAX_TRACKED_DESCENDANTS {
@@ -241,9 +249,19 @@ fn linux_descendants_subtree_walk(
                 else {
                     continue;
                 };
-                let Some((_, start_time)) = proc_stat_ppid_start(&stat) else {
+                let Some((ppid, start_time)) = proc_stat_ppid_start(&stat) else {
                     continue;
                 };
+                // The pid named by the children snapshot may have exited and
+                // been reused by an unrelated process. Its stat must still name
+                // the parent we are walking, or tracking it would later kill a
+                // stranger whose start time we recorded from the reused pid.
+                if ppid != parent {
+                    continue;
+                }
+                if !visited.insert(child) {
+                    continue;
+                }
                 descendants.push((child, start_time));
                 if depth < MAX_DESCENDANT_DEPTH {
                     pending.push_back((child, depth + 1));
@@ -856,6 +874,7 @@ impl Leader {
         let Some(child) = self.child.as_ref() else {
             return Ok(true);
         };
+        let child_pid = child.id() as libc::id_t;
         // SAFETY: zeroed siginfo is a valid output buffer; WNOHANG avoids a
         // blocking wait and WNOWAIT retains identity until group signaling ends.
         let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
@@ -863,10 +882,17 @@ impl Leader {
         {
             self.wait_calls += 1;
         }
+        #[cfg(test)]
+        if let Some(errno) = WAITID_ERRNO.with(std::cell::Cell::get) {
+            if errno == libc::ECHILD {
+                self.identity_lost = true;
+            }
+            return Err(io::Error::from_raw_os_error(errno));
+        }
         let result = unsafe {
             libc::waitid(
                 libc::P_PID,
-                child.id() as libc::id_t,
+                child_pid,
                 &mut info,
                 libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
             )
@@ -879,6 +905,17 @@ impl Leader {
             return Err(error);
         }
         Ok(unsafe { info.si_pid() } != 0)
+    }
+
+    /// Observe leader exit without reaping, retrying an interrupted `waitid`.
+    fn observed_exit(&mut self) -> io::Result<bool> {
+        loop {
+            match self.exited_without_reaping() {
+                Ok(exited) => return Ok(exited),
+                Err(error) if error.raw_os_error() == Some(libc::EINTR) => continue,
+                Err(error) => return Err(error),
+            }
+        }
     }
 
     pub async fn wait_ready(&mut self) -> io::Result<()> {
@@ -909,13 +946,34 @@ impl Leader {
                 "leader identity was lost; signaling forbidden",
             ));
         }
+        // A child reaped outside this owner leaves its numeric pid reusable;
+        // detect that ECHILD before discovering descendants or signaling a
+        // group through a pid that may already name another process. Any other
+        // observation failure also forbids signaling because ownership is
+        // unproven.
+        match self.observed_exit() {
+            Ok(_) => {}
+            Err(_) if self.identity_lost => {
+                return Err(io::Error::other(
+                    "leader identity was lost; signaling forbidden",
+                ));
+            }
+            Err(error) => return Err(error),
+        }
         let leader_pid = self
             .child
             .as_ref()
             .ok_or_else(|| io::Error::other("leader already reaped"))?
             .id() as libc::pid_t;
         #[cfg(target_os = "linux")]
-        self.refresh_descendants();
+        {
+            self.refresh_descendants();
+            if self.identity_lost {
+                return Err(io::Error::other(
+                    "leader identity was lost; signaling forbidden",
+                ));
+            }
+        }
         let tracked = {
             #[cfg(test)]
             if self.signal_override.is_some() {
@@ -1034,7 +1092,12 @@ impl Leader {
         }
         let mut roots = Vec::new();
         let mut known = std::collections::BTreeSet::new();
-        if let Some(child) = self.child.as_ref() {
+        // A leader reaped outside this owner leaves a reusable pid; walking it
+        // would record that stranger's children with their own genuine start
+        // times, which cleanup would later signal. Only walk the leader root
+        // while ownership is still observed.
+        let leader_owned = self.observed_exit().is_ok();
+        if leader_owned && let Some(child) = self.child.as_ref() {
             let leader = child.id() as libc::pid_t;
             roots.push(leader);
             known.insert(leader);
@@ -1153,6 +1216,18 @@ mod tests {
     use std::task::{Context, Poll, Wake, Waker};
     use std::time::Duration;
 
+    struct WaitidErrnoGuard;
+    impl Drop for WaitidErrnoGuard {
+        fn drop(&mut self) {
+            WAITID_ERRNO.with(|errno| errno.set(None));
+        }
+    }
+
+    fn fail_waitid_with(errno: i32) -> WaitidErrnoGuard {
+        WAITID_ERRNO.with(|cell| cell.set(Some(errno)));
+        WaitidErrnoGuard
+    }
+
     #[cfg(target_os = "linux")]
     fn fake_proc_stat(pid: libc::pid_t, ppid: libc::pid_t, start_time: u64) -> String {
         let mut fields = vec!["0".to_owned(); 20];
@@ -1264,6 +1339,66 @@ mod tests {
             vec![(622, 11), (623, 12)]
         );
         GLOBAL_PROC_SCANS.with(|scans| assert_eq!(scans.get(), 0));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_descendants_subtree_rejects_a_reused_child_pid() {
+        let root = tempfile::tempdir().unwrap();
+        let leader = 671;
+        fake_proc_process(root.path(), leader, &fake_proc_stat(leader, 1, 10), "672");
+        // The pid listed as the leader's child has exited and been reused by an
+        // unrelated process, visible because its stat names another parent.
+        fake_proc_process(root.path(), 672, &fake_proc_stat(672, 999, 11), "");
+
+        assert!(linux_descendants_in(root.path(), leader).is_empty());
+        assert!(
+            linux_descendants_subtree(root.path(), leader)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(linux_descendants_subtree_only_in(root.path(), leader).is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_descendants_subtree_tracks_a_reused_pid_under_its_real_parent() {
+        let root = tempfile::tempdir().unwrap();
+        let leader = 681;
+        let first = 682;
+        let second = 683;
+        let child = 684;
+        fake_proc_process(
+            root.path(),
+            leader,
+            &fake_proc_stat(leader, 1, 10),
+            &format!("{first} {second}"),
+        );
+        // Both siblings still list the reused pid as their child, but the pid's
+        // stat names only the second sibling as its parent.
+        fake_proc_process(
+            root.path(),
+            first,
+            &fake_proc_stat(first, leader, 11),
+            &child.to_string(),
+        );
+        fake_proc_process(
+            root.path(),
+            second,
+            &fake_proc_stat(second, leader, 12),
+            &child.to_string(),
+        );
+        fake_proc_process(
+            root.path(),
+            child,
+            &fake_proc_stat(child, second, 13),
+            "",
+        );
+
+        assert_eq!(
+            linux_descendants_subtree(root.path(), leader).unwrap(),
+            vec![(first, 11), (second, 12), (child, 13)]
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -1713,6 +1848,95 @@ mod tests {
         assert!(process.leader.terminate().is_err());
         assert_eq!(calls.load(Ordering::Relaxed), 0);
         assert!(runtime.block_on(process.settle_pipes(Instant::now())));
+    }
+
+    #[test]
+    fn resident_unix_external_reap_before_terminate_forbids_signals() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let entered = runtime.enter();
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", "exit 0"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut process = Prepared::new().unwrap().spawn(command).unwrap();
+        drop(entered);
+        runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(2), process.leader.wait_ready())
+                .await
+                .unwrap()
+                .unwrap();
+        });
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observed = calls.clone();
+        process.leader.signal_override = Some(Box::new(move |_| {
+            observed.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }));
+        // Model an external reaper consuming the completed fixture child before
+        // this owner observes ECHILD, while the fixture stays pinned to this
+        // owner so a regression can only signal this test's own zombie.
+        let guard = fail_waitid_with(libc::ECHILD);
+        assert!(process.leader.terminate().is_err());
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        assert!(process.leader.identity_lost);
+        drop(guard);
+        process.leader.identity_lost = false;
+        process.leader.reap().unwrap();
+        assert!(runtime.block_on(process.settle_pipes(Instant::now())));
+    }
+
+    #[test]
+    fn resident_unix_observation_error_before_terminate_forbids_signals() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let entered = runtime.enter();
+        let mut command = Command::new("sleep");
+        command
+            .arg("30")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut process = Prepared::new().unwrap().spawn(command).unwrap();
+        drop(entered);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observed = calls.clone();
+        process.leader.signal_override = Some(Box::new(move |_| {
+            observed.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }));
+        let guard = fail_waitid_with(libc::EPERM);
+        let error = process.leader.terminate().unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EPERM));
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        assert!(!process.leader.identity_lost);
+        drop(guard);
+        assert!(
+            process
+                .leader
+                .child
+                .as_mut()
+                .unwrap()
+                .try_wait()
+                .unwrap()
+                .is_none(),
+            "observation failure still signalled the leader"
+        );
+        process.leader.signal_override = None;
+        process.leader.terminate().unwrap();
+        runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(2), process.leader.wait_ready())
+                .await
+                .unwrap()
+                .unwrap();
+        });
+        process.leader.reap().unwrap();
     }
 
     #[cfg(target_os = "linux")]
@@ -2518,6 +2742,57 @@ mod tests {
             stopped,
             "tracked setsid descendant {grandchild_pid} survived successful leader exit"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn resident_linux_refresh_skips_a_reused_leader_after_external_reap() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let entered = runtime.enter();
+        let mut command = Command::new("sleep");
+        command
+            .arg("30")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut process = Prepared::new().unwrap().spawn(command).unwrap();
+        drop(entered);
+        let leader = process.leader.child.as_ref().unwrap().id() as libc::pid_t;
+        let root = tempfile::tempdir().unwrap();
+        // A pid that cannot exist in the live pid space, so a regression that
+        // tracks it cannot make cleanup signal a real process.
+        let fake_child = 2_147_483_647;
+        fake_proc_process(
+            root.path(),
+            leader,
+            &fake_proc_stat(leader, 1, 10),
+            &fake_child.to_string(),
+        );
+        fake_proc_process(
+            root.path(),
+            fake_child,
+            &fake_proc_stat(fake_child, leader, 11),
+            "",
+        );
+        let guard = fail_waitid_with(libc::ECHILD);
+        with_subtree_proc_root_for_test(root.path(), || {
+            process.leader.refresh_descendants();
+        });
+        assert!(process.leader.tracked_descendants.is_empty());
+        assert!(process.leader.identity_lost);
+        drop(guard);
+        process.leader.identity_lost = false;
+        process.leader.terminate().unwrap();
+        runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(2), process.leader.wait_ready())
+                .await
+                .unwrap()
+                .unwrap();
+        });
+        process.leader.reap().unwrap();
     }
 
     #[cfg(target_os = "linux")]
