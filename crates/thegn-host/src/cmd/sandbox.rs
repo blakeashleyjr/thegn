@@ -732,6 +732,21 @@ mod tests {
     }
 
     #[test]
+    fn host_prune_does_not_force_remove_a_container_that_started() {
+        let plan = PruneReport {
+            containers: vec!["thegn-wt".into()],
+            ..Default::default()
+        };
+        let execute = |cmd: &str| -> HostExecResult {
+            assert_eq!(cmd, "podman rm 'thegn-wt'");
+            Ok((false, String::new(), "container is running".into()))
+        };
+        let done = host_execute(&execute, Backend::Podman, &plan);
+        assert!(done.containers.is_empty());
+        assert_eq!(done.failed, vec!["container thegn-wt"]);
+    }
+
+    #[test]
     fn host_prune_never_forces_a_started_container() {
         let plan = PruneReport {
             containers: vec!["thegn-wt".into()],

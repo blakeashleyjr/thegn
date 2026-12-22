@@ -265,6 +265,24 @@ bearer is never printed; legitimate metadata keeps its parsed value.
 - **WHEN** `thegn open no-such-repo --no-launch` fails to resolve
 - **THEN** the process exits with code 3
 
+### Requirement: Human CLI output neutralizes repository and container text
+
+Human-readable output that quotes untrusted repository or container text —
+`thegn search` matches and replace previews, `thegn repo trust` pending
+requests and recorded decisions, and `thegn sandbox logs` — SHALL neutralize
+terminal control characters, DEL, C1 controls, and invisible formatting
+characters (including bidirectional overrides) before writing them to the
+terminal. Single-row fields SHALL collapse line breaks so hostile text cannot
+spoof additional rows; log output SHALL preserve ordinary line breaks and tabs.
+`--json` output SHALL retain the machine-readable field values.
+
+#### Scenario: A repository file or container log contains terminal escapes
+
+- **WHEN** a `thegn search` match, a `thegn repo trust` request summary, or a
+  `thegn sandbox logs` line contains terminal control sequences or bidi controls
+- **THEN** human output makes them inert without executing them and keeps
+  ordinary text intact
+
 ### Requirement: Top-level failures hide internal error details
 
 When a command fails, the CLI SHALL print a concise actionable message without

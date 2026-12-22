@@ -274,7 +274,8 @@ underlying OS or Git error in the status message and worker warning.
 The offline `thegn repo forget` command SHALL resolve a nested path to a
 registered workspace only when that path names an existing directory, and MUST
 refuse an unmatched path without changing the registry. It MUST leave files
-and git worktrees untouched.
+and git worktrees untouched. Its backup and `--copy-from` destination database
+and parent directory SHALL be created owner-private before the copy is written.
 
 #### Scenario: A nonexistent nested path does not forget its parent repo
 
@@ -282,6 +283,12 @@ and git worktrees untouched.
   registered workspace
 - **THEN** the command refuses and leaves the registry and filesystem
   unchanged
+
+#### Scenario: forget backups and copied seeds are owner-private
+
+- **WHEN** `thegn repo forget --apply` writes its backup or seeds the destination
+  from `--copy-from`
+- **THEN** the database file and its parent directory are owner-private
 
 ### Requirement: A workspace may belong to a zone
 

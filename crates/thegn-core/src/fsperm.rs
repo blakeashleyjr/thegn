@@ -1355,15 +1355,38 @@ pub fn sync_parent_dir(_parent: &Path) -> std::io::Result<()> {
 
 /// Make `path` a private (owner-only) real directory, creating it if absent.
 ///
-/// Refuses a symlink or non-directory at `path` (checked with
-/// `symlink_metadata` after creation, so a symlink that `create_dir_all`
-/// followed is still caught) and, on Unix, a directory owned by another user.
-/// A directory we own is tightened to 0700 (Windows: owner-only DACL). Only
-/// `path` itself is vetted: ancestors and later replacement of the directory
-/// are out of scope. Use [`ensure_private_dir_beneath`] when the ancestor path
-/// can be hostile or replaced concurrently.
+/// Missing components are created owner-only from the start, so a permissive
+/// umask never leaves a newly created directory readable by others even
+/// briefly. Refuses a symlink or non-directory at `path` (checked with
+/// `symlink_metadata` after creation, so a raced symlink is still caught) and,
+/// on Unix, a directory owned by another user. A directory we own is tightened
+/// to 0700 (Windows: owner-only DACL). Only `path` itself is vetted: ancestors
+/// and later replacement of the directory are out of scope. Use
+/// [`ensure_private_dir_beneath`] when the ancestor path can be hostile or
+/// replaced concurrently.
 pub fn ensure_private_dir(path: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(path)?;
+    let mut missing = Vec::new();
+    let mut cursor = path;
+    loop {
+        match std::fs::symlink_metadata(cursor) {
+            Ok(_) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                missing.push(cursor);
+            }
+            Err(error) => return Err(error),
+        }
+        match cursor.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => cursor = parent,
+            _ => break,
+        }
+    }
+    for dir in missing.into_iter().rev() {
+        match create_owner_only_dir_exclusive(dir) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
     let meta = std::fs::symlink_metadata(path)?;
     if meta.file_type().is_symlink() {
         return Err(std::io::Error::new(
@@ -4486,6 +4509,20 @@ mod tests {
             0o700
         );
     }
+
+    #[test]
+    fn ensure_private_dir_creates_missing_parents_owner_only() {
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path().join("parent").join("child");
+        ensure_private_dir(&d).unwrap();
+        for path in [t.path().join("parent"), d] {
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+        }
+    }
+
     #[test]
     fn restricts_to_0600_on_unix() {
         let p = std::env::temp_dir().join(format!("thegn-fsperm-{}", std::process::id()));
