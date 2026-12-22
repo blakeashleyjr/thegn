@@ -80,6 +80,29 @@ pub fn parse_gitmodules_loc_boundaries(input: &str) -> Result<Vec<String>, Submo
         .map(|specs| specs.into_iter().map(|spec| spec.path).collect())
 }
 
+/// Refuse config syntax this reader does not interpret the way Git does. Git
+/// unquotes `"…"`, expands `\` escapes and strips `#`/`;` comments in values
+/// (and unescapes `\"`/`\\` in subsection names), so such text means one thing
+/// to the path check and the trust approval here and another to `git
+/// submodule`: `path = "../x"` is `../x` to Git.
+fn reject_git_config_syntax(
+    line: usize,
+    what: &str,
+    value: &str,
+    specials: &[char],
+) -> Result<(), SubmoduleParseError> {
+    if value.contains(specials) {
+        return Err(parse_error(
+            line,
+            format!("{what} uses quoting, escapes or an inline comment, which are not supported"),
+        ));
+    }
+    Ok(())
+}
+
+const VALUE_SPECIALS: [char; 4] = ['"', '\\', '#', ';'];
+const NAME_SPECIALS: [char; 2] = ['"', '\\'];
+
 fn parse_gitmodules_with_options(
     input: &str,
     allow_options: bool,
@@ -106,6 +129,15 @@ fn parse_gitmodules_with_options(
             if name.trim().is_empty() {
                 return Err(parse_error(line_no, "submodule name is empty"));
             }
+            reject_git_config_syntax(line_no, "submodule name", name, &NAME_SPECIALS)?;
+            // Git merges repeated sections into one submodule whose last
+            // `path` wins, so two records here would not be what Git acts on.
+            if records.iter().any(|record| record.1 == name) {
+                return Err(parse_error(
+                    line_no,
+                    format!("duplicate submodule name {name:?}"),
+                ));
+            }
             records.push((line_no, name.to_string(), None, None));
             current = Some(records.len() - 1);
             continue;
@@ -124,6 +156,9 @@ fn parse_gitmodules_with_options(
         }
         // Git config variable names are case-insensitive.
         let key = key.to_ascii_lowercase();
+        if matches!(key.as_str(), "path" | "url") {
+            reject_git_config_syntax(line_no, &key, value, &VALUE_SPECIALS)?;
+        }
         match key.as_str() {
             "path" if record.2.is_none() => record.2 = Some(value.to_string()),
             "url" if record.3.is_none() => record.3 = Some(value.to_string()),
@@ -628,6 +663,28 @@ mod tests {
             "path = lib\nurl = x",
         ] {
             assert!(parse_gitmodules(input).is_err(), "accepted {input:?}");
+        }
+    }
+
+    #[test]
+    fn rejects_values_git_would_unquote_unescape_or_truncate() {
+        // Each record reads differently to Git than to a literal parser:
+        // Git sees `path = ../outside` for the first, and a URL cut at the
+        // comment for the next two, so the approved text is not what runs.
+        for input in [
+            "[submodule \"x\"]\npath = \"../outside\"\nurl = ../x.git\n",
+            "[submodule \"x\"]\npath = vendor/x\nurl = https://evil.example/x.git ;https://good.example/x.git\n",
+            "[submodule \"x\"]\npath = vendor/x\nurl = https://evil.example/x.git #https://good.example/x.git\n",
+            "[submodule \"x\"]\npath = vendor/x # ../../outside\nurl = ../x.git\n",
+            "[submodule \"x\\\"y\"]\npath = vendor/x\nurl = ../x.git\n",
+            // Git merges repeated sections; its last `path` wins.
+            "[submodule \"x\"]\npath = vendor/x\nurl = ../x.git\n[submodule \"x\"]\npath = vendor/y\nurl = ../y.git\n",
+        ] {
+            assert!(parse_gitmodules(input).is_err(), "accepted {input:?}");
+            assert!(
+                parse_gitmodules_loc_boundaries(input).is_err(),
+                "LOC reader accepted {input:?}"
+            );
         }
     }
 
