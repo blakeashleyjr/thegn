@@ -51,6 +51,34 @@ the same core matcher as the overlay. Output lines SHALL pass through the
 existing log redactor. MCP exposure SHALL require `[mcp] terminal_search =
 true` and a client with `read` scope; it is disabled by default.
 
+A `sessions.search` reply to a Lead-confined caller SHALL additionally
+redact complete credential shapes (pairing codes and control tokens) within
+each returned hit line, using the same `lead_confine` credential redaction
+as the Lead-confined pane snapshot. An ordinary caller's hit lines SHALL
+remain unchanged. This covers complete credentials within an individual
+returned hit line; a credential split across retained history entries is
+not covered by this requirement.
+
+#### Scenario: A Lead search cannot read back a credential
+
+- **WHEN** a Lead-confined caller searches retained history for a token
+  prefix and a returned hit line contains a complete pairing code or
+  control token
+- **THEN** that credential shape is replaced by the redaction marker in the
+  returned hit line
+
+#### Scenario: An ordinary search hit is unchanged
+
+- **WHEN** a caller that is not Lead-confined runs the same search
+- **THEN** the returned hit line shows the credential shape unchanged
+
+#### Scenario: Both control transports redact Lead search hits
+
+- **WHEN** the same search is issued by a Lead-confined caller over HTTP or
+  gRPC
+- **THEN** both replies redact complete credential shapes in the hit lines
+  identically
+
 The control service SHALL also provide a tombstone-only query for the current
 daemon profile. Each match SHALL include the closed pane identity, display
 label, close time and a stable locator made from the daemon id, session id,

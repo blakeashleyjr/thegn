@@ -40,6 +40,7 @@ pub const ACTION_SPECS: &[ActionSpec] = &[
         palette: true,
         keywords: &[
             "worktree",
+            "thegn wt new",
             "branch",
             "new branch",
             "add worktree",
@@ -73,6 +74,7 @@ pub const ACTION_SPECS: &[ActionSpec] = &[
         palette: true,
         keywords: &[
             "search",
+            "thegn search",
             "replace",
             "find",
             "substitute",
@@ -169,6 +171,7 @@ pub const ACTION_SPECS: &[ActionSpec] = &[
         palette: true,
         keywords: &[
             "welcome",
+            "thegn setup",
             "tour",
             "agent",
             "theme",
@@ -673,6 +676,7 @@ pub const ACTION_SPECS: &[ActionSpec] = &[
             "drop worktree",
             "from disk",
             "wt rm",
+            "thegn wt rm",
         ],
     },
     ActionSpec {
@@ -906,6 +910,8 @@ pub const ACTION_SPECS: &[ActionSpec] = &[
             "file worktree",
             "organize worktree",
             "group worktree",
+            "wt folder",
+            "thegn wt folder",
         ],
     },
     ActionSpec {
@@ -1483,6 +1489,7 @@ pub const ACTION_SPECS: &[ActionSpec] = &[
         palette: true,
         keywords: &[
             "ci",
+            "thegn ci",
             "cicd",
             "ci/cd",
             "runs",
@@ -1529,6 +1536,7 @@ pub const ACTION_SPECS: &[ActionSpec] = &[
         palette: true,
         keywords: &[
             "usage",
+            "thegn usage",
             "account usage",
             "rate limit",
             "rate limits",
@@ -1548,6 +1556,7 @@ pub const ACTION_SPECS: &[ActionSpec] = &[
         palette: true,
         keywords: &[
             "info",
+            "thegn info",
             "details",
             "workspace info",
             "worktree info",
@@ -1597,6 +1606,22 @@ pub const ACTION_SPECS: &[ActionSpec] = &[
             "flag",
             "attention",
             "activity",
+        ],
+    },
+    ActionSpec {
+        id: "explain-config",
+        label: "Explain configuration key…",
+        message_key: "action-explain-config",
+        hint: "config explain",
+        default_chords: &[],
+        palette: true,
+        keywords: &[
+            "config",
+            "configuration",
+            "setting",
+            "effective value",
+            "layer",
+            "source",
         ],
     },
     ActionSpec {
@@ -1688,6 +1713,7 @@ pub const ACTION_SPECS: &[ActionSpec] = &[
         palette: true,
         keywords: &[
             "merge queue",
+            "thegn merge list",
             "queue",
             "folds",
             "landing",
@@ -2025,6 +2051,8 @@ pub const ACTION_SPECS: &[ActionSpec] = &[
         palette: true,
         keywords: &[
             "diff",
+            "thegn diff",
+            "thegn wt diff",
             "git diff",
             "changes",
             "show diff",
@@ -2670,6 +2698,23 @@ mod tests {
             assert!(spec.palette);
             assert!(!spec.keywords.is_empty());
         }
+    }
+
+    #[test]
+    fn worktree_lifecycle_actions_are_searchable_by_cli_alias() {
+        let remove = ACTION_SPECS
+            .iter()
+            .find(|spec| spec.id == "close-worktree")
+            .expect("close-worktree action spec");
+        assert!(remove.keywords.contains(&"wt rm"));
+        assert!(remove.keywords.contains(&"thegn wt rm"));
+
+        let folder = ACTION_SPECS
+            .iter()
+            .find(|spec| spec.id == "move-worktree-to-folder")
+            .expect("move-worktree-to-folder action spec");
+        assert!(folder.keywords.contains(&"wt folder"));
+        assert!(folder.keywords.contains(&"thegn wt folder"));
     }
 
     /// `default_chords` must be what the keymap actually binds.

@@ -1,0 +1,12 @@
+window "thegn"
+  dialog "Account usage" [modal]
+    button "Close" (actionable)
+    text "Stale: Usage data is stale · as of 5m ago"
+    text "Model proxy spend, last 7 days: $12.48, 143 requests, avg $0.087 / request"
+    text "claude · work, max plan"
+    text "claude · work, 5h window: 31% used, resets in 2h 14m"
+    text "claude · work, weekly window: 62% used, resets in 3d 5h"
+    text "codex · home, pro plan"
+    text "codex · home, 5h window: 78% used, nearly full, resets in 48m"
+    text "codex · home, 7d window: 95% used, almost exhausted, resets in 5d 0h"
+    ... 2 more text lines

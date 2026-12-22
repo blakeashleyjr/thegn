@@ -142,9 +142,11 @@ One concrete violation was established (the table below); it was repaired in bat
 - Frame writer: queue operations are guarded, but the worker invokes the sink only
   after leaving the queue scope; its source comment states this explicitly
   (`crates/thegn-host/src/frame_writer.rs:698-699`; sink write/flush at `:900-903`).
-- Metrics: the supervisor owns its state on a named background OS thread and sends
-  snapshots through a channel (`crates/thegn-host/src/metrics.rs:72-78,119-181`). It
-  has no shared metrics mutex to flush under. The perf CPU ledger drains atomic
+- Metrics: scrape memory lives in one process-wide `Mutex<HashMap<..>>` in the
+  service's producer (`crates/thegn-host/src/daemon/view_metrics.rs`, `MEMORY`), taken
+  only for the short per-target fold after a scrape returns (the scrape itself runs
+  on the blocking pool with no guard held). The UI process owns no metrics thread: the
+  widget reads the `metrics` view topic. The perf CPU ledger drains atomic
   counters (`crates/thegn-host/src/perf.rs:326-350`); the diagnostics WARN+ ring uses
   `try_lock` for both push and snapshot (`crates/thegn-core/src/diagnostics.rs:151-166`).
 - Glyph persistence: rows are cloned/snapshotted before persistence; SQLite writes

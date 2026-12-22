@@ -88,15 +88,38 @@ the retained window. `e` exports the retained history as a `.cast` file under
 the recordings directory; when history is partial, the toast and cast marker
 identify it as partial.
 
+In the native GUI, replay and cast export also use the selected pane's retained
+scrollback and current screen. Export writes that pane-only cast with owner-only
+permissions; whole-session recording remains a separate action.
+
 ## Registers
 
 Yanks land in named registers, vim-style. `"` is the default and `+` is
 the system clipboard. Registers live in memory only by default, so yanked
 text is never written to disk and does not survive a restart. To keep them
 across restarts, set `[clipboard] persist_registers = true`; the text is then
-stored in the state database (`"+` is never stored). **Paste from register** (palette, or bind
+stored in the state database (`"+` is never stored). The native GUI client
+instead keeps its registers in `client-prefs.json` (per profile), so a yank
+survives a restart there. **Paste from register** (palette, or bind
 `paste-register`) prompts for the register character and pastes it into the
 focused pane.
+
+In the native GUI client both register actions open a filterable list.
+**Paste from register** lists every register that holds text, each with a
+preview, then the system clipboard (`+`); **Copy selection to register** lists
+every register name, so an old one is overwritten knowingly. `↵` applies the
+highlighted entry and `Esc` leaves everything as it was. The client keeps its
+registers in its own settings file (`client-prefs.json`), not in the state database.
+
+**Paste safety.** When the program in the pane has turned on bracketed paste
+(shells and editors usually do), thegn wraps the paste in the bracket markers
+and removes every escape and other control character except tab, newline and
+carriage return from the text first, so a pasted payload cannot close the
+bracket and have the rest run as typed input. Newlines inside the bracket are
+left alone, so the program decides whether they run. When the program has not
+turned bracketed paste on, thegn cannot make a paste safe: the text reaches it
+as ordinary keystrokes, newlines included. Review text you copy from an
+untrusted page before pasting it into such a program.
 
 ## Paste an image
 

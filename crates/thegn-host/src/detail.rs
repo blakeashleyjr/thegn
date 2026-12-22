@@ -38,7 +38,7 @@ pub struct StatusCtx<'a> {
     pub hist: &'a TelemetryHistory,
     pub loop_perf: &'a crate::telemetry::LoopPerfHistory,
     pub daemon: &'a crate::chrome::DaemonStatus,
-    /// The daemon's live session list (probe state included).
+    /// The daemon's live session list from the shared sessions view topic.
     pub sessions: &'a DaemonSessions,
     /// Seconds since the session list landed (`None` until a probe answers).
     pub sessions_age_secs: Option<u64>,
@@ -129,6 +129,8 @@ pub struct GraphDetail {
 /// the loop needs to execute it without re-borrowing the model.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DetailAction {
+    /// Ask for a key and explain it for the repository shown by the Info popup.
+    ExplainConfig { repo: String },
     /// Open a URL in the system browser.
     OpenUrl(String),
     /// Drill a CI run's detail *in place* in the modal. Carries the cached run so
@@ -283,9 +285,7 @@ pub(crate) mod info;
 pub(crate) mod placement;
 pub(crate) mod usage_dash;
 use ci_drill::{ci_fmt_secs, ci_glyph_marker, ci_state_word};
-pub use usage_dash::{
-    TokenRollupView, UsagePayload, apply_usage, history_key, usage_loading, usage_overlay,
-};
+pub use usage_dash::{TokenRollupView, apply_usage, history_key, usage_loading, usage_overlay};
 pub(crate) mod status_modal;
 pub use status_modal::DaemonSessions;
 
@@ -543,6 +543,8 @@ pub struct DetailOverlay {
     /// the calendar and the CI drill — clamp `rows` to it, so `rows` never
     /// exceeds what is actually drawn. `usize::MAX` until a screen is known.
     max_rows: usize,
+    /// Repository identity attached to the project/worktree Info popup.
+    info_repo: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -578,6 +580,12 @@ impl DetailRefusal {
 }
 
 impl DetailOverlay {
+    /// Attach the repository path used by the Info screen's config explanation
+    /// shortcut.
+    pub(crate) fn with_info_repo(mut self, repo: String) -> Self {
+        self.info_repo = Some(repo);
+        self
+    }
     /// The overlay's title bar text — lets the loop recognise an already-open
     /// surface (e.g. to toggle the unified notifications overlay shut).
     pub fn title(&self) -> &str {
@@ -918,6 +926,12 @@ impl DetailOverlay {
         }
         if crate::input::is_escape_key(key) {
             return DetailOutcome::Close;
+        }
+        if key == &KeyCode::Char('c')
+            && !mods.intersects(Modifiers::CTRL | Modifiers::ALT | Modifiers::SUPER)
+            && let Some(repo) = self.info_repo.clone()
+        {
+            return DetailOutcome::Act(DetailAction::ExplainConfig { repo });
         }
         let actionable = self.actionable();
         // Row-cursor max for actionable lists; scroll-offset max otherwise
@@ -1897,6 +1911,7 @@ fn graph(
         screen_cap: None,
 
         max_rows: usize::MAX,
+        info_repo: None,
     }
 }
 
@@ -1926,6 +1941,7 @@ fn keyval(
         screen_cap: None,
 
         max_rows: usize::MAX,
+        info_repo: None,
     }
 }
 
@@ -1949,6 +1965,7 @@ fn table(title: &str, t: TableDetail, cols: usize, height: usize) -> DetailOverl
         screen_cap: None,
 
         max_rows: usize::MAX,
+        info_repo: None,
     }
 }
 
@@ -2004,6 +2021,7 @@ fn sections_detail(
         screen_cap: None,
 
         max_rows: usize::MAX,
+        info_repo: None,
     };
     fit_to_screen(&mut ov, screen);
     ov.set_sections(detail);
@@ -2042,6 +2060,7 @@ fn list(
         screen_cap: None,
 
         max_rows: usize::MAX,
+        info_repo: None,
     }
 }
 
@@ -3277,9 +3296,7 @@ fn notification_row(n: &thegn_core::notification::Notification) -> DetailRow {
     // their opaque source reference.  Evidence-ready rows expose the same
     // human-authorized action as the CI drill; all other notifications remain
     // generic and cannot accidentally dispatch a handoff.
-    if n.message.contains("CI log evidence is ready")
-        && let Some(candidate) = crate::ci_refresh::ci_autofix::candidate_from_notification(n)
-    {
+    if let Some(candidate) = crate::ci_refresh::ci_autofix::fix_action_candidate(n) {
         row = row.action('f', DetailAction::CiAutofix { candidate });
     }
     // One clear/dismiss convention across every surface: `x` dismisses this row,

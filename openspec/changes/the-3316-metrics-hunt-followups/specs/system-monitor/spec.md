@@ -37,14 +37,33 @@ data SHALL remain Uniform.
 - **THEN** cores above the largest gap are shown as Performance
 - **AND** cores below the gap are shown as Efficiency
 
-### Requirement: CPU frequency sampling rediscovers online CPUs
+### Requirement: CPU frequency sampling rediscovers policies and late files
 
-The slow-tier CPU frequency sampler SHALL include newly online CPUs in its
-mean after their per-CPU frequency files become available, including when the
-online CPU list does not change between incomplete discovery attempts.
+The CPU frequency sampler SHALL periodically rediscover policy directories so
+newly online CPUs join the shared policy readings. It SHALL also retry missing
+frequency files when the online CPU set does not change. Base-tier frequency
+consumers SHALL use the shared policy reader and report the across-core mean,
+weighted by the number of CPUs represented by each policy.
+
+#### Scenario: A policy appears after the initial discovery
+
+- **WHEN** a newly online CPU creates a policy directory after discovery
+- **THEN** a subsequent frequency sample includes that policy's reading
 
 #### Scenario: Frequency file appears after an incomplete scan
 
 - **WHEN** a CPU is listed online but its frequency file is not yet available
 - **AND** that file becomes available while the online list remains unchanged
 - **THEN** the CPU is included in a subsequent frequency mean
+
+### Requirement: Unsupported frequency platforms report explicit health
+
+Platforms without a native CPU frequency reader SHALL publish frequency
+collector health as `NotOnThisOs`. Coverage and the frequency panel SHALL retain
+that reason and SHALL NOT display a fabricated numeric reading.
+
+#### Scenario: Frequency is unsupported on the current OS
+
+- **WHEN** collector discovery runs on an unsupported platform
+- **THEN** frequency coverage is `NotOnThisOs`
+- **AND** the frequency panel shows the active missing-value glyph without a numeric frequency
