@@ -137,7 +137,7 @@ pub(crate) fn resolve_oci_endpoint(sb: &thegn_core::config::SandboxConfig) -> Op
         if binary == "docker" && !docker_context_is_default() {
             return None;
         }
-        let path = thegn_core::util::which_path(binary).map(PathBuf::from)?;
+        let path = thegn_core::util::which_pathbuf(binary)?;
         let path = path.canonicalize().ok()?;
         if !path.is_file() {
             return None;
@@ -1386,6 +1386,57 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn endpoint_resolution_keeps_non_utf8_engine_distinct_from_utf8_lookalike() {
+        use std::os::unix::ffi::OsStringExt;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let non_utf8_dir = dir
+            .path()
+            .join(std::ffi::OsString::from_vec(b"engine-\xff".to_vec()));
+        let lookalike_dir = dir.path().join("engine-\u{fffd}");
+        std::fs::create_dir(&non_utf8_dir).unwrap();
+        std::fs::create_dir(&lookalike_dir).unwrap();
+        let selected = non_utf8_dir.join("podman");
+        let lookalike = lookalike_dir.join("podman");
+        for engine in [&selected, &lookalike] {
+            std::fs::write(engine, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(engine, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let selected = selected.canonicalize().unwrap();
+        let lookalike = lookalike.canonicalize().unwrap();
+        let mut sandbox = thegn_core::config::SandboxConfig::default();
+        sandbox.backend_chain = vec!["podman-rootless".into()];
+
+        let endpoint = {
+            let _guard = crate::testenv::ENV_LOCK
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let previous = std::env::var_os("PATH");
+            let mut path = non_utf8_dir.into_os_string();
+            if let Some(previous) = &previous {
+                path.push(":");
+                path.push(previous);
+            }
+            // SAFETY: the crate env lock is held and PATH is restored below.
+            unsafe { std::env::set_var("PATH", &path) };
+            let endpoint = resolve_oci_endpoint(&sandbox);
+            // SAFETY: serialized setup above; restore before releasing the lock.
+            match previous {
+                Some(value) => unsafe { std::env::set_var("PATH", value) },
+                None => unsafe { std::env::remove_var("PATH") },
+            }
+            endpoint
+        }
+        .expect("rootless Podman under a non-UTF-8 PATH directory resolves");
+        // A lossy `which_path` conversion maps the engine directory onto the
+        // UTF-8 lookalike and silently selects the wrong executable.
+        assert_eq!(endpoint.executable, selected);
+        assert_ne!(endpoint.executable, lookalike);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn cli_exec_argv_refuses_a_non_utf8_engine_path() {
         use std::os::unix::ffi::OsStrExt;
 
@@ -1685,6 +1736,53 @@ mod tests {
                 .to_string_lossy()
                 .starts_with(".thegn-devcontainer-")
         }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn provider_refuses_a_non_utf8_engine_path_before_preparing_startup() {
+        use std::os::unix::ffi::OsStringExt;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        let config_path = ws.join(".devcontainer/devcontainer.json");
+        let content = b"{\"image\":\"approved\"}";
+        std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+        std::fs::write(&config_path, content).unwrap();
+        let digest = config_digest(&config_path).unwrap();
+        let config_identity = identity(&ws, &config_path);
+        // Otherwise successful CLI and engine fixtures: reverting the guard must
+        // let preparation reach `Ok(PreparedStartup)` so this regression fails.
+        let script = dir.path().join("devcontainer");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then printf '0.70.0\\n'; exit 0; fi\nif [ \"$1\" = read-configuration ]; then printf '{\"configuration\":{\"image\":\"approved\"},\"mergedConfiguration\":{\"image\":\"approved\"}}'; exit 0; fi\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let engine = dir
+            .path()
+            .join(std::ffi::OsString::from_vec(b"engine-\xff".to_vec()));
+        std::fs::write(&engine, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&engine, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let endpoint = OciEndpoint {
+            executable: engine,
+            context: OciEndpointContext::Local,
+        };
+
+        let error = CliProvider::with_executable(&script)
+            .prepare_start(ProviderStartInput {
+                endpoint: &endpoint,
+                workspace_folder: &ws,
+                config_path: &config_path,
+                config_identity: &config_identity,
+                config_digest: &digest,
+                config_content: content,
+                env: &[],
+            })
+            .expect_err("non-UTF-8 engine path must refuse preparation before up");
+        assert!(error.to_string().contains("not valid UTF-8"), "{error}");
     }
 
     #[test]
