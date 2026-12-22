@@ -527,6 +527,11 @@ impl AdmissionMeter {
         Ok(())
     }
 
+    fn release_record(&mut self) {
+        self.records = self.records.saturating_sub(1);
+        self.lease.release(1, 0);
+    }
+
     /// Start accounting a new event, abandoning any unfinished one.
     pub fn begin_event(&mut self) {
         self.abandon_event();
@@ -592,7 +597,11 @@ impl AdmissionMeter {
             .checked_add(ENTRY_OVERHEAD)
             .ok_or(AdmissionError::new(AdmissionLimit::Arithmetic))?;
         self.reserve_record()?;
-        self.reserve_retained(bytes)
+        if let Err(error) = self.reserve_retained(bytes) {
+            self.release_record();
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// Charge retained bytes that belong to the page rather than an event (a
@@ -622,7 +631,11 @@ impl AdmissionMeter {
     /// Admit an already-materialized event (record + footprint).
     pub fn admit_materialized(&mut self, e: &CalEvent) -> Result<(), AdmissionError> {
         self.reserve_decoded()?;
-        self.charge_decoded(e)
+        if let Err(error) = self.charge_decoded(e) {
+            self.release_record();
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// Where the meter stands now, to [`Self::rollback`] to if a unit of input
@@ -693,6 +706,19 @@ impl AdmissionMeter {
         let t = self.transient;
         self.release_transient(t);
         std::mem::take(&mut self.lease)
+    }
+
+    /// A separate reservation for temporary parser scratch (revision history
+    /// and duplicate-resolution indexes). It shares the meter's pool so the
+    /// scratch is bounded and released on drop, but it is not part of the
+    /// account's retained output or its record capacity.
+    pub fn scratch_lease(&self) -> AdmissionLease {
+        self.lease
+            .pool
+            .as_ref()
+            .map_or_else(AdmissionLease::empty, |pool| {
+                AdmissionLease::with_pool(Arc::clone(pool))
+            })
     }
 }
 

@@ -406,6 +406,26 @@ fn derive_missing_landed_oid(
 /// In that case force retires only the landed queue row, leaving the edited
 /// worktree and branch for the user to manage.
 pub fn sweep(cfg: &Config, repo_root: &Path, force: bool) -> SweepReport {
+    sweep_with_cancel(cfg, repo_root, force, || false)
+}
+
+/// Sweep only the landed rows selected by the daemon's registered-local
+/// cadence pass. This keeps unrelated repositories out of Git identity probes.
+pub(crate) fn sweep_selected(
+    cfg: &Config,
+    repo_root: &Path,
+    selected: &[MergedEntry],
+    cancelled: impl Fn() -> bool,
+) -> SweepReport {
+    sweep_selected_inner(cfg, repo_root, false, selected, cancelled)
+}
+
+fn sweep_with_cancel(
+    cfg: &Config,
+    repo_root: &Path,
+    force: bool,
+    cancelled: impl Fn() -> bool,
+) -> SweepReport {
     let mut report = SweepReport::default();
     if let Some(refusal) = cfg.workspace_overlay_refusal(repo_root) {
         report.bookkeeping_errors.push(format!(
@@ -431,7 +451,37 @@ pub fn sweep(cfg: &Config, repo_root: &Path, force: bool) -> SweepReport {
             return report;
         }
     };
-    sweep_with_db(cfg, repo_root, force, &db)
+    sweep_with_db_cancel(cfg, repo_root, force, &db, None, &cancelled)
+}
+
+fn sweep_selected_inner(
+    cfg: &Config,
+    repo_root: &Path,
+    force: bool,
+    selected: &[MergedEntry],
+    cancelled: impl Fn() -> bool,
+) -> SweepReport {
+    let mut report = SweepReport::default();
+    if let Some(refusal) = cfg.workspace_overlay_refusal(repo_root) {
+        report.bookkeeping_errors.push(format!(
+            "sweep skipped for {}: {refusal}",
+            repo_root.display()
+        ));
+        return report;
+    }
+    if cfg.repo_merge_queue(repo_root).on_landed != OnLanded::Expire {
+        return report;
+    }
+    let db = match Db::open() {
+        Ok(db) => db,
+        Err(error) => {
+            report
+                .bookkeeping_errors
+                .push(format!("sweep database unavailable: {error}"));
+            return report;
+        }
+    };
+    sweep_with_db_cancel(cfg, repo_root, force, &db, Some(selected), &cancelled)
 }
 
 /// Manual non-expiry row clearing is a short compare-and-delete transaction;
@@ -452,6 +502,17 @@ pub(crate) fn clear_selected_landed(db: &Db, selected: &[MergeQueueRow]) -> anyh
 }
 
 fn sweep_with_db(cfg: &Config, repo_root: &Path, force: bool, db: &Db) -> SweepReport {
+    sweep_with_db_cancel(cfg, repo_root, force, db, None, &|| false)
+}
+
+fn sweep_with_db_cancel(
+    cfg: &Config,
+    repo_root: &Path,
+    force: bool,
+    db: &Db,
+    selected: Option<&[MergedEntry]>,
+    cancelled: &dyn Fn() -> bool,
+) -> SweepReport {
     let mut report = SweepReport::default();
     // THE-515: a refused trusted overlay may have said `on_landed = "move"`;
     // never delete worktrees under the global policy in its place (the
@@ -468,7 +529,7 @@ fn sweep_with_db(cfg: &Config, repo_root: &Path, force: bool, db: &Db) -> SweepR
         return report;
     }
     let target = crate::integrate::resolve_target(&mq, repo_root);
-    let rows = match landed_entries(db, &target) {
+    let mut rows = match landed_entries(db, &target) {
         Ok(rows) => rows,
         Err(error) => {
             report
@@ -477,6 +538,9 @@ fn sweep_with_db(cfg: &Config, repo_root: &Path, force: bool, db: &Db) -> SweepR
             return report;
         }
     };
+    if let Some(selected) = selected {
+        rows.retain(|(row, _)| selected.iter().any(|entry| entry.worktree == row.worktree));
+    }
     let identity = match crate::merge_lifecycle::repository_identity(repo_root) {
         Ok(identity) => identity,
         Err(error) => {
@@ -489,6 +553,9 @@ fn sweep_with_db(cfg: &Config, repo_root: &Path, force: bool, db: &Db) -> SweepR
     let mut entries = Vec::new();
     let now = util::now();
     for (row, enqueue_identity) in &rows {
+        if cancelled() {
+            break;
+        }
         let held = merge_sweep::CleanupHold::from_detail(row.error_detail.as_deref()).is_some();
         // Held rows have already completed worktree collection, so their
         // deleted paths cannot establish ownership. Use the repository
@@ -590,6 +657,9 @@ fn sweep_with_db(cfg: &Config, repo_root: &Path, force: bool, db: &Db) -> SweepR
         merge_sweep::due(&entries, now, mq.merged_ttl_secs)
     };
     for entry in due {
+        if cancelled() {
+            break;
+        }
         let snapshot = rows
             .iter()
             .find(|(r, _)| r.worktree == entry.worktree)

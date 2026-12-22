@@ -7421,6 +7421,13 @@ impl ControlApi for DaemonService {
         Box::pin(self.native_bindings_set(req))
     }
 
+    fn connections_act(
+        &self,
+        req: thegn_svc::control::ConnectionActionReq,
+    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::BindingsReply>> {
+        Box::pin(self.native_connections_act(req))
+    }
+
     fn workspaces_list(
         &self,
     ) -> BoxFuture<'_, ControlResult<Vec<thegn_svc::control::WorkspaceInfo>>> {

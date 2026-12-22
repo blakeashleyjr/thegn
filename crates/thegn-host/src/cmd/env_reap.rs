@@ -562,6 +562,39 @@ mod sprites {
     /// A `creating` record with no sprite older than this is stale.
     const STALE_CREATING_SECS: i64 = 3600;
 
+    /// Test-only semantic observations of the reap pass's work: ledger-wide
+    /// set builds, per-account index builds and apply-target lookups.
+    #[cfg(test)]
+    mod semantic_observation {
+        use std::cell::RefCell;
+
+        thread_local! {
+            static EVENTS: RefCell<Option<Vec<&'static str>>> = const { RefCell::new(None) };
+        }
+
+        pub(super) fn record(event: &'static str) {
+            EVENTS.with_borrow_mut(|events| {
+                if let Some(events) = events {
+                    events.push(event);
+                }
+            });
+        }
+
+        pub(super) fn capture<T>(action: impl FnOnce() -> T) -> (T, Vec<&'static str>) {
+            struct Restore(Option<Vec<&'static str>>);
+            impl Drop for Restore {
+                fn drop(&mut self) {
+                    EVENTS.with_borrow_mut(|events| *events = self.0.take());
+                }
+            }
+            let restore = Restore(EVENTS.replace(Some(Vec::new())));
+            let result = action();
+            let events = EVENTS.replace(None).expect("active observation");
+            drop(restore);
+            (result, events)
+        }
+    }
+
     /// The provider calls the sprites reap makes. Production wraps a scoped
     /// [`thegn_svc::provider::SpritesProvider`]; tests use a fake.
     pub(super) trait SpritesReapApi {
@@ -569,8 +602,13 @@ mod sprites {
         fn scope(&self) -> Option<OwnerScope>;
         /// The account's sprites, every page.
         fn listing(&self) -> Listing;
-        /// Usage for a sprite during the last 30 days.
-        fn usage_30d(&self, name: &str) -> Result<Option<thegn_svc::sprites::usage::SpriteUsage>>;
+        /// Usage for each of `names` during the last 30 days, in order: one
+        /// provider round (one runtime, one connection pool) for the whole
+        /// batch, never one per sprite.
+        fn usage_30d(
+            &self,
+            names: &[String],
+        ) -> Vec<Result<Option<thegn_svc::sprites::usage::SpriteUsage>>>;
         /// `SpritesProvider::destroy`: its own ownership proof, then DELETE.
         fn destroy(&self, name: &str) -> Result<()>;
     }
@@ -590,11 +628,33 @@ mod sprites {
             }
         }
 
-        fn usage_30d(&self, name: &str) -> Result<Option<thegn_svc::sprites::usage::SpriteUsage>> {
+        fn usage_30d(
+            &self,
+            names: &[String],
+        ) -> Vec<Result<Option<thegn_svc::sprites::usage::SpriteUsage>>> {
             let start = unix_to_rfc3339(
                 thegn_core::util::now().saturating_sub(30_i64.saturating_mul(24 * 60 * 60)),
             );
-            crate::agent::block_on_provider(|| async { self.0.usage_since(name, &start).await })
+            // `block_on_provider` spawns a thread and builds a runtime per
+            // call, and a pooled connection does not outlive its runtime: one
+            // call per sprite would pay a fresh TLS handshake for each.
+            let batch = crate::agent::block_on_provider(|| async {
+                let mut readings = Vec::with_capacity(names.len());
+                for name in names {
+                    readings.push(self.0.usage_since(name, &start).await);
+                }
+                Ok(readings)
+            });
+            match batch {
+                Ok(readings) => readings,
+                Err(error) => {
+                    let reason = format!("{error:#}");
+                    names
+                        .iter()
+                        .map(|_| Err(anyhow::anyhow!("{reason}")))
+                        .collect()
+                }
+            }
         }
 
         fn destroy(&self, name: &str) -> Result<()> {
@@ -844,6 +904,42 @@ mod sprites {
         }
     }
 
+    /// Ledger-wide name sets: they depend only on the ledger, never on the
+    /// account being judged.
+    fn ledger_wide_name_sets(records: &[VpsRecord]) -> (BTreeSet<&str>, BTreeSet<&str>) {
+        let any_record: BTreeSet<&str> = records.iter().map(|r| r.name.as_str()).collect();
+        let disowned_names: BTreeSet<&str> = records
+            .iter()
+            .filter(|record| record.provider == LEDGER_PROVIDER && record.state == "disowned")
+            .map(|record| record.name.as_str())
+            .collect();
+        #[cfg(test)]
+        semantic_observation::record("sprites_ledger_any_record_set");
+        #[cfg(test)]
+        semantic_observation::record("sprites_ledger_disowned_set");
+        (any_record, disowned_names)
+    }
+
+    /// First record per name, as a linear search of the slice would find.
+    fn first_record_index<'a>(records: &[&'a VpsRecord]) -> BTreeMap<&'a str, &'a VpsRecord> {
+        let mut index = BTreeMap::new();
+        for record in records {
+            index.entry(record.name.as_str()).or_insert(*record);
+        }
+        #[cfg(test)]
+        semantic_observation::record("sprites_target_index_build");
+        index
+    }
+
+    fn indexed_record<'a>(
+        index: &BTreeMap<&'a str, &'a VpsRecord>,
+        name: &str,
+    ) -> Option<&'a VpsRecord> {
+        #[cfg(test)]
+        semantic_observation::record("sprites_target_lookup");
+        index.get(name).copied()
+    }
+
     /// The reap pass (testable core: no stdout, no tty, no config). The ledger
     /// is the process registry dir (tests isolate it with `IsolatedState`).
     pub(super) fn reap(
@@ -910,6 +1006,9 @@ mod sprites {
             ));
         }
 
+        // Ledger-wide name sets: the same for every account, so built once.
+        let (any_record, disowned_names) = ledger_wide_name_sets(&view.records);
+
         let mut complete = true;
         let mut accounts = Vec::new();
         let mut targets: Vec<(usize, String, Class, VpsRecord)> = Vec::new();
@@ -944,14 +1043,8 @@ mod sprites {
             };
             let by_name: BTreeMap<&str, &SandboxInfo> =
                 rows.iter().map(|row| (row.id.as_str(), row)).collect();
-            let recorded_names: BTreeSet<&str> = mine.iter().map(|r| r.name.as_str()).collect();
-            let any_record: BTreeSet<&str> = view.records.iter().map(|r| r.name.as_str()).collect();
-            let disowned_names: BTreeSet<&str> = view
-                .records
-                .iter()
-                .filter(|record| record.provider == LEDGER_PROVIDER && record.state == "disowned")
-                .map(|record| record.name.as_str())
-                .collect();
+            // First record per name, as a linear search of `mine` would find.
+            let mine_by_name = first_record_index(&mine);
             let index = accounts.len();
             let mut entries = Vec::new();
 
@@ -1040,7 +1133,7 @@ mod sprites {
             // Sprites in the account with no record of ours.
             let mut seen = BTreeSet::new();
             for row in &rows {
-                if recorded_names.contains(row.id.as_str())
+                if mine_by_name.contains_key(row.id.as_str())
                     || disowned_names.contains(row.id.as_str())
                     || !seen.insert(row.id.clone())
                 {
@@ -1071,7 +1164,7 @@ mod sprites {
             entries.sort_by(|a, b| a.name.cmp(&b.name));
             for entry in &entries {
                 if entry.class.action().is_some()
-                    && let Some(record) = mine.iter().find(|record| record.name == entry.name)
+                    && let Some(record) = indexed_record(&mine_by_name, entry.name.as_str())
                 {
                     targets.push((index, entry.name.clone(), entry.class, (*record).clone()));
                 }
@@ -1194,8 +1287,18 @@ mod sprites {
             let Some(api) = api else {
                 continue;
             };
-            for entry in account.entries.iter_mut().take(50) {
-                match api.usage_30d(&entry.name) {
+            let names: Vec<String> = account
+                .entries
+                .iter()
+                .take(50)
+                .map(|entry| entry.name.clone())
+                .collect();
+            if names.is_empty() {
+                continue;
+            }
+            let readings = api.usage_30d(&names);
+            for (entry, reading) in account.entries.iter_mut().zip(readings) {
+                match reading {
                     Ok(Some(usage)) => {
                         entry.cpu_hours_30d = Some(usage.cpu_seconds / 3600.0);
                         entry.gb_hours_30d = Some(usage.reserved_gb_hours);
@@ -1348,10 +1451,23 @@ mod sprites {
     }
 
     fn safe_adopt_name(name: &str) -> bool {
-        (1..=63).contains(&name.len())
-            && name
-                .bytes()
-                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+        let bytes = name.as_bytes();
+        (1..=63).contains(&bytes.len())
+            && bytes[0].is_ascii_alphanumeric()
+            && bytes[bytes.len() - 1].is_ascii_alphanumeric()
+            && bytes
+                .iter()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
+    }
+
+    /// A configured env key safe to print unquoted in a pasteable command.
+    fn safe_adopt_env(name: &str) -> bool {
+        let bytes = name.as_bytes();
+        !bytes.is_empty()
+            && bytes[0].is_ascii_alphanumeric()
+            && bytes.iter().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(*byte, b'.' | b'_' | b'-')
+            })
     }
 
     fn render_unrecorded(report: &SpritesReport) -> String {
@@ -1391,16 +1507,18 @@ mod sprites {
             out.push("The Sprites API reports no size; 30-day usage is shown instead.".into());
             out.push("To let thegn manage one (env down / env reap can then remove it):".into());
             let first_env = account.envs.first().map(String::as_str).unwrap_or("?");
+            let paste_env = safe_adopt_env(first_env).then_some(first_env);
             for entry in &account.entries {
-                if safe_adopt_name(&entry.name) {
-                    out.push(format!(
-                        "  thegn env adopt {} --env {}",
-                        entry.name,
-                        cell(first_env)
-                    ));
-                } else {
+                if !safe_adopt_name(&entry.name) {
                     out.push(format!(
                         "  {}: unusual name, adopt by hand",
+                        cell(&entry.name)
+                    ));
+                } else if let Some(env) = paste_env {
+                    out.push(format!("  thegn env adopt {} --env {env}", entry.name));
+                } else {
+                    out.push(format!(
+                        "  {}: unusual env name, adopt by hand",
                         cell(&entry.name)
                     ));
                 }
@@ -1437,6 +1555,8 @@ mod sprites {
                 >,
             >,
             usage_calls: Mutex<Vec<String>>,
+            /// Provider rounds (`usage_30d` calls), however many names each.
+            usage_rounds: Mutex<usize>,
             destroys: Mutex<Vec<String>>,
         }
 
@@ -1453,15 +1573,21 @@ mod sprites {
             }
             fn usage_30d(
                 &self,
-                name: &str,
-            ) -> Result<Option<thegn_svc::sprites::usage::SpriteUsage>> {
-                self.usage_calls.lock().unwrap().push(name.to_string());
-                self.usage
-                    .lock()
-                    .unwrap()
-                    .remove(name)
-                    .unwrap_or(Ok(None))
-                    .map_err(|error| anyhow::anyhow!("{error}"))
+                names: &[String],
+            ) -> Vec<Result<Option<thegn_svc::sprites::usage::SpriteUsage>>> {
+                *self.usage_rounds.lock().unwrap() += 1;
+                names
+                    .iter()
+                    .map(|name| {
+                        self.usage_calls.lock().unwrap().push(name.clone());
+                        self.usage
+                            .lock()
+                            .unwrap()
+                            .remove(name)
+                            .unwrap_or(Ok(None))
+                            .map_err(|error| anyhow::anyhow!("{error}"))
+                    })
+                    .collect()
             }
             fn destroy(&self, name: &str) -> Result<()> {
                 self.destroys.lock().unwrap().push(name.to_string());
@@ -1482,6 +1608,7 @@ mod sprites {
                 listing: Mutex::new(Some(listing)),
                 usage: Mutex::new(BTreeMap::new()),
                 usage_calls: Mutex::new(Vec::new()),
+                usage_rounds: Mutex::new(0),
                 destroys: Mutex::new(Vec::new()),
             })
         }
@@ -1540,6 +1667,10 @@ mod sprites {
                 .iter()
                 .map(|e| (e.name.clone(), e.class))
                 .collect()
+        }
+
+        fn count_events(events: &[&'static str], name: &str) -> usize {
+            events.iter().filter(|event| **event == name).count()
         }
 
         fn unrecorded_report(fake: &Arc<Fake>, yes: bool) -> SpritesReport {
@@ -1630,7 +1761,10 @@ mod sprites {
             )
             .unwrap();
 
-            assert_eq!(classes(&report), [("sx-legacy".to_string(), Class::Unrecorded)]);
+            assert_eq!(
+                classes(&report),
+                [("sx-legacy".to_string(), Class::Unrecorded)]
+            );
             assert!(fake.destroys.lock().unwrap().is_empty());
             assert!(
                 thegn_svc::sprites::ledger::scoped_record(&scope(), "sx-handed-over")
@@ -1969,6 +2103,7 @@ mod sprites {
                 listing: Mutex::new(None),
                 usage: Mutex::new(BTreeMap::new()),
                 usage_calls: Mutex::new(Vec::new()),
+                usage_rounds: Mutex::new(0),
                 destroys: Mutex::new(Vec::new()),
             });
             let report = reap(
@@ -2182,6 +2317,60 @@ mod sprites {
         }
 
         #[test]
+        fn unrecorded_render_never_suggests_an_option_like_name() {
+            let _state = crate::testenv::IsolatedState::new();
+            let fake = fake(Listing::Complete(vec![
+                row("--yes", Some(NOW_MS - HOUR_MS)),
+                row("-leading", Some(NOW_MS - 2 * HOUR_MS)),
+                row("trailing-", Some(NOW_MS - 3 * HOUR_MS)),
+            ]));
+            let report = unrecorded_report(&fake, false);
+            let text = render(&report);
+            for name in ["--yes", "-leading", "trailing-"] {
+                assert!(
+                    text.contains(&format!("  {name}: unusual name, adopt by hand")),
+                    "{text}"
+                );
+                assert!(!text.contains(&format!("thegn env adopt {name}")), "{text}");
+            }
+        }
+
+        #[test]
+        fn unrecorded_render_never_suggests_an_unsafe_env_argument() {
+            let _state = crate::testenv::IsolatedState::new();
+            let long = "a".repeat(70);
+            for env_name in ["prod east", "prod;rm", "prod$()", long.as_str()] {
+                let api_fake = fake(Listing::Complete(vec![row(
+                    "safe-name-1",
+                    Some(NOW_MS - HOUR_MS),
+                )]));
+                let sprites_envs = vec![SpritesEnv {
+                    name: env_name.into(),
+                    api: Some(Box::new(api_fake.clone()) as Box<dyn SpritesReapApi>),
+                    max_lifetime_secs: 3600,
+                }];
+                let mut report = reap(
+                    &sprites_envs,
+                    DRY,
+                    &mut no_tty,
+                    &crate::sprites_reaper::BoundSet::default(),
+                    NOW_MS,
+                )
+                .unwrap();
+                prepare_unrecorded(&mut report, &sprites_envs);
+                let text = render(&report);
+                assert!(
+                    !text.contains("thegn env adopt safe-name-1"),
+                    "{env_name}: {text}"
+                );
+                assert!(
+                    text.contains("safe-name-1: unusual env name, adopt by hand"),
+                    "{env_name}: {text}"
+                );
+            }
+        }
+
+        #[test]
         fn usage_error_is_a_note_not_a_failure() {
             let _state = crate::testenv::IsolatedState::new();
             let fake = fake(Listing::Complete(vec![row(
@@ -2270,6 +2459,232 @@ mod sprites {
             let fake = fake(Listing::Complete(rows));
             let _report = unrecorded_report(&fake, false);
             assert_eq!(fake.usage_calls.lock().unwrap().len(), 50);
+        }
+
+        /// Each provider round costs a thread, a runtime and a TLS handshake,
+        /// so the unrecorded view reads every sprite's usage in one round.
+        #[test]
+        fn unrecorded_usage_is_read_in_one_provider_round_per_account() {
+            let _state = crate::testenv::IsolatedState::new();
+            let fake = fake(Listing::Complete(vec![
+                row("sx-a", Some(NOW_MS - 3 * HOUR_MS)),
+                row("sx-b", Some(NOW_MS - 2 * HOUR_MS)),
+                row("sx-c", Some(NOW_MS - HOUR_MS)),
+            ]));
+            for (name, cpu_seconds) in [("sx-a", 3600.0), ("sx-c", 10_800.0)] {
+                fake.usage.lock().unwrap().insert(
+                    name.into(),
+                    Ok(Some(thegn_svc::sprites::usage::SpriteUsage {
+                        cpu_seconds,
+                        reserved_gb_hours: 0.0,
+                        partial: false,
+                    })),
+                );
+            }
+            fake.usage
+                .lock()
+                .unwrap()
+                .insert("sx-b".into(), Err("usage endpoint failed".into()));
+            let report = unrecorded_report(&fake, false);
+            assert_eq!(*fake.usage_rounds.lock().unwrap(), 1);
+            assert_eq!(
+                *fake.usage_calls.lock().unwrap(),
+                ["sx-a", "sx-b", "sx-c"],
+                "oldest first, each asked once"
+            );
+            // Each reading lands on its own entry, a failure on that one only.
+            let cells: Vec<(&str, Option<f64>, bool)> = report.accounts[0]
+                .entries
+                .iter()
+                .map(|entry| (entry.name.as_str(), entry.cpu_hours_30d, entry.usage_error))
+                .collect();
+            assert_eq!(
+                cells,
+                [
+                    ("sx-a", Some(1.0), false),
+                    ("sx-b", None, true),
+                    ("sx-c", Some(3.0), false),
+                ]
+            );
+        }
+
+        #[test]
+        fn unrecorded_mode_with_nothing_unrecorded_reads_no_usage() {
+            let _state = crate::testenv::IsolatedState::new();
+            write("sx-recorded", "ready", NOW_MS / 1000 - 100, "ctl-a");
+            let fake = fake(Listing::Complete(vec![row(
+                "sx-recorded",
+                Some(NOW_MS - HOUR_MS),
+            )]));
+            let _report = unrecorded_report(&fake, false);
+            assert_eq!(*fake.usage_rounds.lock().unwrap(), 0);
+        }
+
+        /// The apply targets carry each record's own ledger row, in every
+        /// account: the per-account name index must not mix accounts up.
+        #[test]
+        fn sprites_reap_apply_targets_each_accounts_own_records() {
+            let _state = crate::testenv::IsolatedState::new();
+            let now_s = NOW_MS / 1000;
+            write("sx-a-gone", "ready", now_s - 7200, "ctl-a");
+            write("sx-a-old", "ready", now_s - 7200, "ctl-a");
+            let mut other = VpsRecord {
+                name: "sx-b-gone".into(),
+                provider: LEDGER_PROVIDER.into(),
+                state: "ready".into(),
+                instance_id: String::new(),
+                ip: String::new(),
+                created_at: now_s - 7200,
+                intent_id: None,
+                owner: "ctl-a".into(),
+                account: "acct1-b".into(),
+                worktree: String::new(),
+            };
+            registry::write(&other).unwrap();
+            other.name = "sx-b-old".into();
+            registry::write(&other).unwrap();
+            let a = fake(Listing::Complete(vec![row(
+                "sx-a-old",
+                Some(NOW_MS - 5 * HOUR_MS),
+            )]));
+            let b = Arc::new(Fake {
+                scope: Some(OwnerScope {
+                    owner: "ctl-a".into(),
+                    account: "acct1-b".into(),
+                }),
+                listing: Mutex::new(Some(Listing::Complete(vec![row(
+                    "sx-b-old",
+                    Some(NOW_MS - 5 * HOUR_MS),
+                )]))),
+                usage: Mutex::new(BTreeMap::new()),
+                usage_calls: Mutex::new(Vec::new()),
+                usage_rounds: Mutex::new(0),
+                destroys: Mutex::new(Vec::new()),
+            });
+            let envs = vec![
+                SpritesEnv {
+                    name: "sa".into(),
+                    api: Some(Box::new(a.clone()) as Box<dyn SpritesReapApi>),
+                    max_lifetime_secs: 3600,
+                },
+                SpritesEnv {
+                    name: "sb".into(),
+                    api: Some(Box::new(b.clone()) as Box<dyn SpritesReapApi>),
+                    max_lifetime_secs: 3600,
+                },
+            ];
+            let report = reap(
+                &envs,
+                APPLY_YES,
+                &mut no_tty,
+                &crate::sprites_reaper::BoundSet::default(),
+                NOW_MS,
+            )
+            .unwrap();
+            assert_eq!(report.accounts.len(), 2);
+            assert_eq!(report.failed(), 0, "{:?}", report.results);
+            assert_eq!(
+                report
+                    .results
+                    .iter()
+                    .map(|r| (r.name.as_str(), r.class))
+                    .collect::<Vec<_>>(),
+                [
+                    ("sx-a-gone", Class::OrphanRecord),
+                    ("sx-a-old", Class::OverLifetime),
+                    ("sx-b-gone", Class::OrphanRecord),
+                    ("sx-b-old", Class::OverLifetime),
+                ]
+            );
+            assert_eq!(*a.destroys.lock().unwrap(), ["sx-a-old"]);
+            assert_eq!(*b.destroys.lock().unwrap(), ["sx-b-old"]);
+            assert!(registry::read_checked("sx-a-gone").unwrap().is_none());
+            assert!(registry::read_checked("sx-b-gone").unwrap().is_none());
+        }
+
+        /// The ledger-wide name sets depend only on the ledger and the
+        /// per-account record index replaces a linear scan per apply target:
+        /// many accounts and actionable records must build each set once,
+        /// build one index per account and look up each target once.
+        #[test]
+        fn sprites_reap_indexes_ledger_sets_and_apply_targets_once() {
+            let _state = crate::testenv::IsolatedState::new();
+            let now_s = NOW_MS / 1000;
+            let accounts = ["acct1-a", "acct1-b", "acct1-c"];
+            let mut envs = Vec::new();
+            let mut actionable = 0_usize;
+            for (ai, account) in accounts.iter().enumerate() {
+                let mut rows = Vec::new();
+                for ri in 0..8 {
+                    let name = format!("sx-{ai}-{ri:02}");
+                    registry::write(&VpsRecord {
+                        name: name.clone(),
+                        provider: LEDGER_PROVIDER.into(),
+                        state: "ready".into(),
+                        instance_id: String::new(),
+                        ip: String::new(),
+                        created_at: now_s - 7200,
+                        intent_id: None,
+                        owner: "ctl-a".into(),
+                        account: (*account).into(),
+                        worktree: String::new(),
+                    })
+                    .unwrap();
+                    if ri % 2 == 0 {
+                        rows.push(row(&name, Some(NOW_MS - 5 * HOUR_MS)));
+                    }
+                    actionable += 1;
+                }
+                let fake = Arc::new(Fake {
+                    scope: Some(OwnerScope {
+                        owner: "ctl-a".into(),
+                        account: (*account).into(),
+                    }),
+                    listing: Mutex::new(Some(Listing::Complete(rows))),
+                    usage: Mutex::new(BTreeMap::new()),
+                    usage_calls: Mutex::new(Vec::new()),
+                    usage_rounds: Mutex::new(0),
+                    destroys: Mutex::new(Vec::new()),
+                });
+                envs.push(SpritesEnv {
+                    name: format!("env-{ai}"),
+                    api: Some(Box::new(fake.clone()) as Box<dyn SpritesReapApi>),
+                    max_lifetime_secs: 3600,
+                });
+            }
+            let (report, events) = super::semantic_observation::capture(|| {
+                reap(
+                    &envs,
+                    APPLY_YES,
+                    &mut no_tty,
+                    &crate::sprites_reaper::BoundSet::default(),
+                    NOW_MS,
+                )
+                .unwrap()
+            });
+            assert_eq!(report.accounts.len(), accounts.len());
+            assert_eq!(report.failed(), 0, "{:?}", report.results);
+            assert_eq!(report.results.len(), actionable);
+            assert_eq!(
+                count_events(&events, "sprites_ledger_any_record_set"),
+                1,
+                "{events:?}"
+            );
+            assert_eq!(
+                count_events(&events, "sprites_ledger_disowned_set"),
+                1,
+                "{events:?}"
+            );
+            assert_eq!(
+                count_events(&events, "sprites_target_index_build"),
+                accounts.len(),
+                "{events:?}"
+            );
+            assert_eq!(
+                count_events(&events, "sprites_target_lookup"),
+                actionable,
+                "one indexed lookup per target, not a record scan per target: {events:?}"
+            );
         }
     }
 }
