@@ -1,1 +1,14 @@
-Use the current RootedDir::read_regular API for both anchored builder image digests, preserving the held-parent security behavior covered by the swap regression test.
+fix(core): bound tunnel sync preamble, keep truncated review frames on their own lines
+
+Fix four bug-hunt findings in thegn-core. FrameDecoder::sync_to now rejects a
+SYNC_MAGIC marker found past max_skip instead of accepting a preamble over the
+documented bound. Review feedback truncation closes open data frames on their
+own lines before the marker (reserving the newline in the byte budget) so the
+line-based frame tags stay intact. Alert hysteresis treats a non-finite
+clear_margin (TOML nan/inf) as the default margin instead of latching a
+standing alert forever. ReconnectPolicy::backoff keeps doubling past attempt
+21 until max_delay_ms instead of plateauing at base * 2^20.
+
+Regression tests cover each fix.
+
+Refs: HUNT2-bug-core-86

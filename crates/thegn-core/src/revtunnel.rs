@@ -186,7 +186,7 @@ impl FrameDecoder {
     /// buffering forever. See [`SYNC_MAGIC`].
     pub fn sync_to(&mut self, marker: &[u8], max_skip: usize) -> SyncOutcome {
         match find_subslice(&self.buf, marker) {
-            Some(pos) => {
+            Some(pos) if pos <= max_skip => {
                 let preview: Vec<u8> = self.buf[..pos.min(PREVIEW_LEN)].to_vec();
                 self.buf.drain(..pos + marker.len());
                 SyncOutcome::Synced {
@@ -194,9 +194,13 @@ impl FrameDecoder {
                     preview,
                 }
             }
+            // The marker arrived past the accepted preamble bound: treat it
+            // the same as never syncing so a contaminated stream cannot
+            // exceed `max_skip` just by carrying a late marker.
+            Some(_) => SyncOutcome::Overflow,
             // Not yet — but if we've buffered well past the bound (and could still
             // hold a partial marker at the tail), give up.
-            None if self.buf.len() > max_skip + marker.len() => SyncOutcome::Overflow,
+            None if self.buf.len() > max_skip.saturating_add(marker.len()) => SyncOutcome::Overflow,
             None => SyncOutcome::NeedMore,
         }
     }
@@ -510,6 +514,23 @@ mod tests {
         let mut d = FrameDecoder::new();
         d.push(&[b'x'; 64]);
         assert_eq!(d.sync_to(SYNC_MAGIC, 32), SyncOutcome::Overflow);
+    }
+
+    #[test]
+    fn sync_to_rejects_a_marker_past_the_bound() {
+        // A late marker must not let the accepted preamble exceed max_skip.
+        let mut d = FrameDecoder::new();
+        d.push(&[b'x'; 64]);
+        d.push(SYNC_MAGIC);
+        assert_eq!(d.sync_to(SYNC_MAGIC, 32), SyncOutcome::Overflow);
+        // A marker starting exactly at the bound is still accepted.
+        let mut d = FrameDecoder::new();
+        d.push(&[b'x'; 32]);
+        d.push(SYNC_MAGIC);
+        assert!(matches!(
+            d.sync_to(SYNC_MAGIC, 32),
+            SyncOutcome::Synced { skipped: 32, .. }
+        ));
     }
 
     #[test]
