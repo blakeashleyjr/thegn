@@ -412,20 +412,42 @@ pub(crate) fn spawn_err(e: std::io::Error) -> GhError {
 /// `"https://…"`) emptied, so words inside a repository, branch or URL name
 /// cannot select an error class. A quote right after a letter or digit is an
 /// apostrophe (`can't`), not a span opener, and an unclosed quote is kept.
+/// Backslashes escape the next character inside a double-quoted span.
 fn without_quoted_spans(stderr: &str) -> String {
     let mut out = String::with_capacity(stderr.len());
     let mut rest = stderr;
     let mut prev: Option<char> = None;
+    let mut unclosed_single = false;
+    let mut unclosed_double = false;
     while let Some(c) = rest.chars().next() {
         let after = &rest[c.len_utf8()..];
+        if c == '\n' {
+            out.push(c);
+            prev = Some(c);
+            unclosed_single = false;
+            unclosed_double = false;
+            rest = after;
+            continue;
+        }
         if matches!(c, '\'' | '"') && !prev.is_some_and(char::is_alphanumeric) {
-            let line = &after[..after.find('\n').unwrap_or(after.len())];
-            if let Some(end) = line.find(c) {
-                out.push(c);
-                out.push(c);
-                prev = Some(c);
-                rest = &after[end + c.len_utf8()..];
-                continue;
+            let already_unclosed = if c == '"' {
+                unclosed_double
+            } else {
+                unclosed_single
+            };
+            if !already_unclosed {
+                if let Some(end) = quoted_span_end(after, c) {
+                    out.push(c);
+                    out.push(c);
+                    prev = Some(c);
+                    rest = &after[end..];
+                    continue;
+                }
+                if c == '"' {
+                    unclosed_double = true;
+                } else {
+                    unclosed_single = true;
+                }
             }
         }
         out.push(c);
@@ -433,6 +455,38 @@ fn without_quoted_spans(stderr: &str) -> String {
         rest = after;
     }
     out
+}
+
+/// Byte offset just past the closing `quote` in `after`, or `None` when the
+/// span is unclosed on its line. A backslash escapes the next character inside
+/// a double-quoted span.
+fn quoted_span_end(after: &str, quote: char) -> Option<usize> {
+    let mut chars = after.char_indices();
+    while let Some((index, ch)) = chars.next() {
+        if ch == '\n' {
+            return None;
+        }
+        if ch == '\\' && quote == '"' {
+            match chars.next() {
+                Some((_, '\n')) | None => return None,
+                Some(_) => continue,
+            }
+        }
+        if ch == quote {
+            return Some(index + ch.len_utf8());
+        }
+    }
+    None
+}
+
+/// Whether `stderr` contains an explicit HTTP 5xx server-error status.
+fn has_http_5xx(stderr: &str) -> bool {
+    stderr.match_indices("http 5").any(|(index, _)| {
+        stderr
+            .as_bytes()
+            .get(index + 6..index + 8)
+            .is_some_and(|digits| digits.iter().all(u8::is_ascii_digit))
+    })
 }
 
 pub(crate) fn classify(stderr: &str) -> GhError {
@@ -476,6 +530,11 @@ pub(crate) fn classify(stderr: &str) -> GhError {
         GhError::NotAuthenticated
     } else if stderr.contains("rate limit") || stderr.contains("api rate") {
         GhError::RateLimited
+    } else if has_http_5xx(stderr) {
+        // An explicit HTTP server error is an answer from GitHub, not a
+        // transport failure; keep it Other even when the body mentions a
+        // timeout or reset.
+        GhError::Other(original.trim().to_string())
     } else if stderr.contains("error connecting to")
         || stderr.contains("could not resolve host")
         || stderr.contains("no such host")
@@ -1279,6 +1338,7 @@ mod bounded_probe_tests {
         for stderr in [
             "graphql: could not resolve to a repository with the name 'acme/sso-authentication'. (repository)",
             "a pull request for branch \"authentication\" into branch \"main\" already exists",
+            "a pull request for branch \"fix\\\"authentication\" into branch \"main\" already exists",
         ] {
             assert_eq!(
                 super::classify(stderr),
@@ -1315,6 +1375,36 @@ mod bounded_probe_tests {
         ] {
             assert_eq!(super::classify(stderr), GhError::Offline, "{stderr}");
         }
+    }
+
+    #[test]
+    fn http_server_errors_are_not_offline_even_with_timeout_text() {
+        for stderr in [
+            "gh: http 504: operation timed out (https://api.github.com/graphql)",
+            "gh: http 503: connection reset by peer",
+        ] {
+            assert_eq!(
+                super::classify(stderr),
+                GhError::Other(stderr.into()),
+                "{stderr}"
+            );
+        }
+    }
+
+    #[test]
+    fn long_quoted_line_classifies_in_linear_time() {
+        let stderr = "\"x\" ".repeat(1_000_000);
+        let started = Instant::now();
+        let error = super::classify(&stderr);
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(&error, GhError::Other(_)),
+            "unexpected class: {error:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "classify took {elapsed:?} on a long quoted line"
+        );
     }
 
     #[test]
