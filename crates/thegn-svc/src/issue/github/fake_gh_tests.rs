@@ -476,7 +476,7 @@ fn fake_gh_enterprise(dir: &std::path::Path) -> std::path::PathBuf {
     let log = dir.join("argv.log");
     let row = r#"{"number":7,"title":"t","state":"OPEN","url":"https://ghe.example/o/r/issues/7"}"#;
     let body = format!(
-        "#!/bin/sh\necho \"$*\" >> '{}'\nif [ \"$1\" = auth ] && [ \"$2\" = status ]; then\n  [ \"$4\" = ghe.example ] || [ \"$4\" = github.com ]\n  exit $?\nfi\ncase \"$2\" in\n  view) echo '{row}' ;;\n  *) echo '[{row}]' ;;\nesac\n",
+        "#!/bin/sh\necho \"$*\" >> '{}'\nif [ \"$1\" = auth ] && [ \"$2\" = status ]; then\n  case \"$4\" in\n    ghe.example|github.com) exit 0 ;;\n  esac\n  echo 'You are not logged into any GitHub hosts. To log in, run: gh auth login' >&2\n  exit 1\nfi\ncase \"$2\" in\n  view) echo '{row}' ;;\n  *) echo '[{row}]' ;;\nesac\n",
         log.display()
     );
     make_exec(&script, &body);
@@ -569,6 +569,129 @@ async fn worktree_host_selection_skips_unauthenticated_remote_and_uses_rewrite()
     assert!(auth_calls.contains("auth status --hostname gitlab.example"));
     // github.com is the default host, so it is taken without an auth probe.
     assert!(!auth_calls.contains("auth status --hostname github.com"));
+}
+
+/// Regression (HUNT2-perf-svc-25): remotes that share one host with a
+/// confirmed lack of authentication cost one `gh auth status` probe per
+/// lookup, not one per remote.
+#[tokio::test]
+async fn worktree_host_selection_probes_a_shared_remote_host_once() {
+    let d = tempfile::tempdir().unwrap();
+    let wt = git_worktree_with_remotes(
+        d.path(),
+        &[
+            ("upstream", "https://gitlab.example/group/project.git"),
+            ("github", "https://GitLab.example/me/project.git"),
+            ("origin", "https://ghe.example/o/r.git"),
+        ],
+    );
+    let gh = fake_gh_enterprise(d.path());
+    let mut b = GitHubIssuesBackend::new(Vec::new());
+    b.program = Some(gh.into_os_string());
+    b.gh_host_override = Some(None);
+    b.set_dir(Some(wt));
+
+    // `upstream` and `github` both outrank `origin`, so the shared host is
+    // reached twice before the authenticated origin is found.
+    assert_eq!(
+        b.expected_host(None).await.unwrap().as_deref(),
+        Some("ghe.example")
+    );
+    let probes = calls(d.path())
+        .into_iter()
+        .filter(|call| {
+            call.to_ascii_lowercase()
+                .starts_with("auth status --hostname gitlab.example")
+        })
+        .count();
+    assert_eq!(probes, 1, "one probe per distinct remote host");
+}
+
+/// Regression (HUNT2-perf-svc-25): a transient auth-probe failure must not
+/// cache the host as unauthenticated, so a later remote sharing it is probed.
+#[tokio::test]
+async fn worktree_host_selection_retries_after_transient_auth_probe() {
+    let d = tempfile::tempdir().unwrap();
+    let wt = git_worktree_with_remotes(
+        d.path(),
+        &[
+            ("upstream", "https://ghe.example/a/b.git"),
+            ("github", "https://ghe.example/c/d.git"),
+            ("origin", "https://github.com/o/r.git"),
+        ],
+    );
+    let script = d.path().join("gh-transient");
+    let log = d.path().join("argv.log");
+    let marker = d.path().join("failed-once");
+    let body = format!(
+        "#!/bin/sh\necho \"$*\" >> '{}'\nif [ \"$1\" = auth ] && [ \"$2\" = status ]; then\n  if [ ! -f '{}' ]; then\n    : > '{}'\n    echo 'HTTP 503 Service Unavailable' >&2\n    exit 1\n  fi\n  exit 0\nfi\n",
+        log.display(),
+        marker.display(),
+        marker.display(),
+    );
+    make_exec(&script, &body);
+    let mut b = GitHubIssuesBackend::new(Vec::new());
+    b.program = Some(script.into_os_string());
+    b.gh_host_override = Some(None);
+    b.set_dir(Some(wt));
+
+    assert_eq!(
+        b.expected_host(None).await.unwrap().as_deref(),
+        Some("ghe.example")
+    );
+    let probes = calls(d.path())
+        .into_iter()
+        .filter(|call| {
+            call.to_ascii_lowercase()
+                .starts_with("auth status --hostname ghe.example")
+        })
+        .count();
+    assert_eq!(probes, 2, "a transient failure is retried for the next remote");
+}
+
+/// Regression (HUNT2-perf-svc-25): a transient `ssh -G` failure is retried for
+/// the next remote sharing the alias instead of caching the unresolved alias.
+#[tokio::test]
+async fn worktree_host_selection_retries_ssh_after_failed_resolution() {
+    let d = tempfile::tempdir().unwrap();
+    let wt = git_worktree_with_remotes(
+        d.path(),
+        &[
+            ("upstream", "git@ghe-alias:o/one.git"),
+            ("github", "git@ghe-alias:o/two.git"),
+            ("origin", "https://github.com/o/r.git"),
+        ],
+    );
+    let ssh = d.path().join("ssh");
+    let ssh_log = d.path().join("ssh.log");
+    let marker = d.path().join("ssh-failed-once");
+    let ssh_body = format!(
+        "#!/bin/sh\necho \"$*\" >> '{}'\nif [ ! -f '{}' ]; then\n  : > '{}'\n  echo 'ssh: connect to host ghe-alias port 22: Connection timed out' >&2\n  exit 255\nfi\nprintf 'hostname ghe.example\\n'\n",
+        ssh_log.display(),
+        marker.display(),
+        marker.display(),
+    );
+    make_exec(&ssh, &ssh_body);
+    let gh = d.path().join("gh-ssh");
+    let log = d.path().join("argv.log");
+    let gh_body = format!(
+        "#!/bin/sh\necho \"$*\" >> '{}'\nif [ \"$1\" = auth ] && [ \"$2\" = status ]; then\n  if [ \"$4\" = ghe.example ]; then\n    exit 0\n  fi\n  echo 'You are not logged into any GitHub hosts. To log in, run: gh auth login' >&2\n  exit 1\nfi\n",
+        log.display(),
+    );
+    make_exec(&gh, &gh_body);
+
+    let host = worktree_remote_host_with_ssh(&wt, Some(gh.as_os_str()), ssh.as_os_str()).await;
+    assert_eq!(host.as_deref(), Some("ghe.example"));
+    let probes = calls(d.path())
+        .into_iter()
+        .filter(|call| {
+            call.to_ascii_lowercase()
+                .starts_with("auth status --hostname ghe-alias")
+        })
+        .count();
+    assert_eq!(probes, 1, "unresolved alias is probed before retrying ssh");
+    let ssh_calls = std::fs::read_to_string(&ssh_log).unwrap_or_default();
+    assert_eq!(ssh_calls.lines().count(), 2, "failed ssh -G is retried");
 }
 
 /// A github.com worktree keeps the default (unqualified ids), and a remote

@@ -317,6 +317,10 @@ files under your home directory.
 - **Quit and kill sessions** (`quit-kill`) — the explicit "I'm done":
   ends the sessions too.
 
+When a restored or crashed pane shows the bottom relaunch prompt, credential-
+shaped command arguments are redacted on screen. Pressing `Enter` still replays
+the original command line.
+
 Only the first two are things you reach for daily; `quit-kill` has no
 default chord and lives in the palette. [[daemon-and-sessions]] explains
 what survives which.

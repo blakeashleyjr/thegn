@@ -103,10 +103,10 @@ libc.workspace = true
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
 
-# Off Linux: the Windows activity scanner (src/activity.rs — per-process cwd +
-# CPU via the PEB read) and `util::platform_hostname` on every non-Linux target.
-# macOS takes the libproc path above for the scanner but still needs this for
-# the hostname, so the gate stays "not linux" rather than narrowing further.
+# Off Linux: `util::platform_hostname` on every non-Linux target, plus the
+# sysinfo activity-scanner fallback on targets other than Linux, macOS and
+# Windows (those three read processes natively). The gate stays "not linux"
+# rather than narrowing to the hostname users alone.
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 sysinfo = { workspace = true }
 

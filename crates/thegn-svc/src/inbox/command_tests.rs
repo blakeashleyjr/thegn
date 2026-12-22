@@ -190,6 +190,43 @@ fn malformed_id_types_fail_the_message_but_missing_ids_are_dropped() {
     assert!(matches!(s.error, Some(InboxError::Parse(_))));
 }
 
+/// `jq` prints `null` for a field its input lacks (`title: .subject`), so a
+/// null optional field reads as an omitted one instead of failing the run.
+#[test]
+fn null_optional_item_fields_read_as_omitted() {
+    let mut s = sink(false, 10);
+    assert!(
+        s.line(
+            r#"{"method":"items","params":{"items":[{"id":"a","title":null,"url":null,"from":null,"labels":null,"due":null,"updated_at":null,"priority":null},{"id":"b","title":"B","labels":["x"]}]}}"#
+        ),
+        "{:?}",
+        s.error
+    );
+    let page = finish(stream(s), false).unwrap();
+    assert_eq!(page.items.len(), 2);
+    let a = &page.items[0];
+    assert_eq!((a.id.as_str(), a.title.as_str()), ("a", ""));
+    assert_eq!((a.url.as_str(), a.from.as_str()), ("", ""));
+    assert!(a.labels.is_empty());
+    assert_eq!(
+        (a.due.as_deref(), a.updated_at, a.priority),
+        (None, None, None)
+    );
+    assert_eq!(page.items[1].title, "B");
+    assert_eq!(page.items[1].labels, ["x"]);
+
+    // Null is not a licence for other types, and `id` stays strict.
+    for bad in [
+        r#"{"method":"items","params":{"items":[{"id":"a","title":7}]}}"#,
+        r#"{"method":"items","params":{"items":[{"id":"a","labels":"x"}]}}"#,
+        r#"{"method":"items","params":{"items":[{"id":null}]}}"#,
+    ] {
+        let mut s = sink(false, 10);
+        assert!(!s.line(bad), "{bad}");
+        assert!(matches!(s.error, Some(InboxError::Parse(_))), "{bad}");
+    }
+}
+
 #[test]
 fn himalaya_v3_json_shape_maps_into_the_command_items_protocol() {
     let body = r#"printf '%s\n' '{"envelopes":[{"id":"1","subject":null,"from":[{"name":"Ann","email":"ann@example.org"}],"flags":[{"raw":"\\Seen","iana":"seen"}]},{"id":"2","subject":"Hello","from":[{"name":null,"email":"bob@example.org"}],"flags":[]}],"nextPage":null,"total":null,"errors":[]}' | jq -c '{method:"items", params:{mode:"snapshot", items:[.envelopes[] | {id:("msg-" + .id), title:(.subject // ""), from:([.from[]? | (.name // .email // "")] | join(", ")), labels:[.flags[]? | (.iana // .raw)]}]}}'"#;

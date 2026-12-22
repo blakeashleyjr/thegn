@@ -122,6 +122,13 @@ unbound worktree is pinned to `pipeline` when that environment exists.
 - **THEN** the transport and the daemon's own re-check refuse it naming the
   field, as they refuse `agent.fork`, before any launch resolution or spawn
 
+#### Scenario: A Lead-confined open cannot add per-launch permissions
+
+- **WHEN** a Lead-confined `sessions.open` request sets a non-empty
+  `agent.permissions` list
+- **THEN** the transport and the daemon's own re-check refuse it naming
+  `permissions`, before any launch resolution or spawn
+
 #### Scenario: Malformed dispatch identity is refused before launch
 
 - **WHEN** a caller supplies a malformed issue identity

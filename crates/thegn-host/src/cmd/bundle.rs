@@ -230,10 +230,16 @@ fn redact_url_secrets(s: &str) -> String {
 /// dropping the whole tail.
 fn redacted_tail(path: &std::path::Path, n: usize) -> String {
     use std::io::{Seek as _, SeekFrom};
-    let Ok(mut file) = std::fs::File::open(path) else {
+    let Ok(mut file) = crate::platform::open_read_nofollow(path) else {
         return String::new();
     };
-    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let Ok(metadata) = file.metadata() else {
+        return String::new();
+    };
+    if !metadata.file_type().is_file() {
+        return String::new();
+    }
+    let len = metadata.len();
     let start = len.saturating_sub(MAX_TAIL_READ_BYTES);
     let starts_at_line_boundary = if start == 0 {
         true
@@ -264,29 +270,33 @@ fn redacted_tail(path: &std::path::Path, n: usize) -> String {
         // The first line was cut mid-way by the byte window.
         lines.remove(0);
     }
-    let start = lines.len().saturating_sub(n);
-    let tail = lines[start..].join("\n");
-    // The window may begin inside a PEM body: a closing marker before any
-    // opening one means it did. Then redact through that first closing marker.
-    let starts_inside_private_key = len > MAX_TAIL_READ_BYTES
-        && tail
-            .lines()
-            .map(|line| line.trim_end_matches('\r'))
-            .find(|line| {
-                (line.starts_with("-----BEGIN ") || line.starts_with("-----END "))
-                    && line.ends_with(" PRIVATE KEY-----")
-            })
-            .is_some_and(|marker| marker.starts_with("-----END "));
-    if starts_inside_private_key {
-        let guarded = format!("-----BEGIN PRIVATE KEY-----\n{tail}");
+    // Redact the bounded window with its PEM context before selecting the
+    // final `n` lines: a BEGIN marker just outside the line limit must still
+    // redact the key body it opens. The window may itself begin inside a PEM
+    // body (byte truncation): a closing marker before any opening one means it
+    // did, so redact through that first closing marker conservatively.
+    let window = lines.join("\n");
+    let starts_inside_private_key = window
+        .lines()
+        .map(str::trim)
+        .find(|line| {
+            (line.starts_with("-----BEGIN ") || line.starts_with("-----END "))
+                && line.ends_with(" PRIVATE KEY-----")
+        })
+        .is_some_and(|marker| marker.starts_with("-----END "));
+    let redacted = if starts_inside_private_key {
+        let guarded = format!("-----BEGIN PRIVATE KEY-----\n{window}");
         let redacted = thegn_core::log_redact::redact_text(&guarded);
         redacted
             .split_once('\n')
             .map(|(_, remainder)| remainder.to_string())
             .unwrap_or_default()
     } else {
-        thegn_core::log_redact::redact_text(&tail)
-    }
+        thegn_core::log_redact::redact_text(&window)
+    };
+    let redacted_lines: Vec<&str> = redacted.lines().collect();
+    let start = redacted_lines.len().saturating_sub(n);
+    redacted_lines[start..].join("\n")
 }
 
 /// Render the WARN ring captured by this bundle process. A bundle command is a
@@ -538,6 +548,52 @@ mod tests {
         assert!(!tail.contains(key_body.as_str()));
         assert!(!tail.contains("key-body-sentinel-7f31"));
         assert!(tail.contains("after-block-safe"), "{tail:?}");
+    }
+
+    #[test]
+    fn log_tail_redacts_indented_pem_when_the_byte_window_starts_inside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("indented-pem.log");
+        let mut body = b"  -----BEGIN PRIVATE KEY-----\n".to_vec();
+        body.resize(MAX_TAIL_READ_BYTES as usize + 20, b'K');
+        body.extend_from_slice(
+            b"\n  key-body-sentinel-4b8e\n  -----END PRIVATE KEY-----\n  after-block-safe\n",
+        );
+        std::fs::write(&path, body).unwrap();
+        let tail = redacted_tail(&path, 500);
+        assert!(!tail.contains("key-body-sentinel-4b8e"), "{tail:?}");
+        assert!(tail.contains("after-block-safe"), "{tail:?}");
+    }
+
+    #[test]
+    fn log_tail_redacts_pem_when_the_line_limit_starts_inside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pem-lines.log");
+        let mut body = String::from(
+            "-----BEGIN PRIVATE KEY-----\nkey-body-sentinel-9c4d\n-----END PRIVATE KEY-----\n",
+        );
+        for index in 0..498 {
+            body.push_str(&format!("ordinary line {index}\n"));
+        }
+        std::fs::write(&path, body).unwrap();
+        let tail = redacted_tail(&path, 500);
+        assert!(!tail.contains("key-body-sentinel-9c4d"), "{tail:?}");
+        assert!(!tail.contains("PRIVATE KEY"), "{tail:?}");
+        assert!(tail.contains("ordinary line 0"), "{tail:?}");
+        assert!(tail.contains("ordinary line 497"), "{tail:?}");
+    }
+
+    #[test]
+    fn log_tail_does_not_follow_a_symlink_sink() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("outside.log");
+        let link = dir.path().join("thegn.log");
+        std::fs::write(&target, b"outside-sentinel-2e7a\n").unwrap();
+        if crate::platform::symlink_file(&target, &link).is_err() {
+            return;
+        }
+        let tail = redacted_tail(&link, 500);
+        assert!(!tail.contains("outside-sentinel-2e7a"), "{tail:?}");
     }
 
     #[test]

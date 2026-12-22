@@ -179,86 +179,95 @@ fn with_drive_terminal(
     drive(&mut guarded_send);
 }
 
+/// What a queue drain will work on once its entry gates have passed.
+pub(crate) struct DrivePlan {
+    /// The repository's main checkout.
+    pub root: PathBuf,
+    /// The repo-resolved `[merge_queue]` policy.
+    pub mq: thegn_core::config::MergeQueueConfig,
+    /// The handle the driver writes its status transitions through.
+    pub db: Db,
+    /// The pending rows, in queue order. Empty when there is nothing to drain.
+    pub items: Vec<QueueItem>,
+}
+
+/// The entry gates of a queue drain, shared by the UI's off-loop drain and the
+/// daemon's service worker: resolve the main checkout, apply the THE-515
+/// overlay refusal and the repo's own `enabled` switch, the remote-target
+/// guard, and collect the rows still to drain. `Err` is the refusal to report.
+/// **Blocking** (git and the database).
+pub(crate) fn plan_drive(cfg: &Config, any_path: &std::path::Path) -> Result<DrivePlan, String> {
+    let Some(root) = integrate::main_checkout(any_path) else {
+        return Err("not inside a git repository".into());
+    };
+    // THE-515: the dispatch is armed on the GLOBAL `enabled` flag; the
+    // repo's resolved policy decides here. A refused (ambiguous) trusted
+    // overlay, or a queue the repo's own overlay turned off, drains
+    // nothing — no gates, no conflict agents.
+    if let Some(refusal) = cfg.workspace_overlay_refusal(&root) {
+        return Err(format!("{}: {refusal}", root.display()));
+    }
+    // Repo-resolved, inside the blocking task: the loop must not pay for the
+    // git call that derives the workspace slug.
+    let mq = cfg.repo_merge_queue(&root);
+    if !mq.enabled {
+        return Err(format!(
+            "Merge queue disabled for {} by its [project.*.merge_queue] block",
+            root.display()
+        ));
+    }
+    let db = Db::open().map_err(|e| format!("db: {e}"))?;
+    // The fold runs in the target repo's object store; a remote target must
+    // be drained on its own host (see the guidance).
+    let push_mode = mq.remote_mode == thegn_core::config::MergeRemoteMode::Push;
+    match crate::merge_ops::target_guard_for_mode(&db, &root, push_mode) {
+        Ok(Some(msg)) => return Err(msg),
+        Err(error) => return Err(format!("remote-target guard: {error}")),
+        Ok(None) => {}
+    }
+    let rows = merge_driver::rows_for_repo(&db, &root)
+        .map_err(|error| format!("merge queue unavailable: {error}"))?;
+    let items: Vec<QueueItem> = rows
+        .into_iter()
+        .filter(|r| r.status != "landed" && r.status != "ready")
+        .map(|r| QueueItem {
+            worktree: r.worktree,
+            branch: r.branch,
+            location: r.location,
+        })
+        .collect();
+    Ok(DrivePlan {
+        root,
+        mq,
+        db,
+        items,
+    })
+}
+
 /// The blocking body of [`spawn_drive`], separated so the entry gates are
 /// testable without a runtime.
 fn drive_blocking(cfg: &Config, any_path: &std::path::Path, mut send: impl FnMut(DriveMsg)) {
-    {
-        let Some(root) = integrate::main_checkout(any_path) else {
-            send(DriveMsg::Failed("not inside a git repository".into()));
-            return;
-        };
-        // THE-515: the dispatch is armed on the GLOBAL `enabled` flag; the
-        // repo's resolved policy decides here. A refused (ambiguous) trusted
-        // overlay, or a queue the repo's own overlay turned off, drains
-        // nothing — no gates, no conflict agents.
-        if let Some(refusal) = cfg.workspace_overlay_refusal(&root) {
-            send(DriveMsg::Failed(format!("{}: {refusal}", root.display())));
+    let plan = match plan_drive(cfg, any_path) {
+        Ok(plan) => plan,
+        Err(refusal) => {
+            send(DriveMsg::Failed(refusal));
             return;
         }
-        // Repo-resolved, inside the blocking task: the loop must not pay for the
-        // git call that derives the workspace slug.
-        let mq = cfg.repo_merge_queue(&root);
-        if !mq.enabled {
-            send(DriveMsg::Failed(format!(
-                "Merge queue disabled for {} by its [project.*.merge_queue] block",
-                root.display()
-            )));
-            return;
-        }
-        let db = match Db::open() {
-            Ok(d) => d,
-            Err(e) => {
-                send(DriveMsg::Failed(format!("db: {e}")));
-                return;
-            }
-        };
-        // The fold runs in the target repo's object store; a remote target must
-        // be drained on its own host (see the guidance).
-        let push_mode = mq.remote_mode == thegn_core::config::MergeRemoteMode::Push;
-        match crate::merge_ops::target_guard_for_mode(&db, &root, push_mode) {
-            Ok(Some(msg)) => {
-                send(DriveMsg::Failed(msg));
-                return;
-            }
-            Err(error) => {
-                send(DriveMsg::Failed(format!("remote-target guard: {error}")));
-                return;
-            }
-            Ok(None) => {}
-        }
-        let rows = match merge_driver::rows_for_repo(&db, &root) {
-            Ok(rows) => rows,
-            Err(error) => {
-                send(DriveMsg::Failed(format!(
-                    "merge queue unavailable: {error}"
-                )));
-                return;
-            }
-        };
-        let items: Vec<QueueItem> = rows
-            .into_iter()
-            .filter(|r| r.status != "landed" && r.status != "ready")
-            .map(|r| QueueItem {
-                worktree: r.worktree,
-                branch: r.branch,
-                location: r.location,
-            })
-            .collect();
-        if items.is_empty() {
-            send(DriveMsg::Done(DriveOutcome::default()));
-            return;
-        }
-        let out = merge_driver::drive_queue(&mq, cfg, &root, &db, items, |s| {
-            send(DriveMsg::Step {
-                worktree: s.worktree.to_string(),
-                branch: s.branch.to_string(),
-                status: s.status.to_string(),
-                detail: s.detail.to_string(),
-                fields: s.fields.clone(),
-            });
-        });
-        send(DriveMsg::Done(out));
+    };
+    if plan.items.is_empty() {
+        send(DriveMsg::Done(DriveOutcome::default()));
+        return;
     }
+    let out = merge_driver::drive_queue(&plan.mq, cfg, &plan.root, &plan.db, plan.items, |s| {
+        send(DriveMsg::Step {
+            worktree: s.worktree.to_string(),
+            branch: s.branch.to_string(),
+            status: s.status.to_string(),
+            detail: s.detail.to_string(),
+            fields: s.fields.clone(),
+        });
+    });
+    send(DriveMsg::Done(out));
 }
 
 // ---------------------------------------------------------------------------
@@ -355,7 +364,7 @@ pub(crate) fn dispatch_drain(
 // Loop-side channel drains
 // ---------------------------------------------------------------------------
 
-fn fold_summary(landed: usize, deferred: usize, complete: bool) -> String {
+pub(crate) fn fold_summary(landed: usize, deferred: usize, complete: bool) -> String {
     let prefix = if complete {
         "Integrated"
     } else {
