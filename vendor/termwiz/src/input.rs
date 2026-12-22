@@ -648,7 +648,7 @@ pub struct InputParser {
     buf: ReadBuffer,
     state: InputState,
     /// THE-2753b: when set, an incomplete CSI (`ESC [` plus parameter bytes and
-    /// no final byte) stays buffered even when `maybe_more` is false, until more
+    /// no final byte) stays buffered regardless of read fullness, until more
     /// bytes arrive or `flush_pending` is called. Off by default (upstream behaviour).
     hold_partial_csi: bool,
     /// Set by `flush_pending` to let a held partial CSI resolve once.
@@ -929,24 +929,57 @@ impl InputParser {
         }
     }
 
-    /// Hold an incomplete CSI across reads instead of resolving `ESC [` as Alt+`[`
-    /// (THE-2753b). The caller must call `flush_pending` after a short timeout.
+    /// Hold an incomplete ESC/CSI across reads instead of resolving it as keys
+    /// (THE-2753b, THE-3702). The caller must flush or discard it after a timeout.
     pub fn set_hold_partial_csi(&mut self, hold: bool) {
         self.hold_partial_csi = hold;
     }
 
-    /// True when the buffer holds an incomplete CSI that `hold_partial_csi` is deferring.
+    /// True when the buffer holds an incomplete ESC/CSI that `hold_partial_csi` defers.
     pub fn has_pending_csi(&self) -> bool {
         self.hold_partial_csi && self.state == InputState::Normal && self.is_partial_csi()
     }
 
+    /// True when the held input has the shape of an incomplete SGR mouse report.
+    pub fn has_pending_sgr_mouse(&self) -> bool {
+        self.hold_partial_csi && self.state == InputState::Normal && self.is_partial_sgr_mouse()
+    }
+
+    /// Drop the currently held partial CSI after its safety cap.
+    pub fn discard_pending_csi(&mut self) {
+        if self.has_pending_csi() {
+            self.buf.advance(self.buf.len());
+        }
+    }
+
     fn is_partial_csi(&self) -> bool {
         let b = self.buf.as_slice();
-        b.len() >= 2
-            && b.len() <= 64
+        (b.len() == 1 && b[0] == 0x1b)
+            || (b.len() >= 2
+                && b.len() <= 128
             && b[0] == 0x1b
             && b[1] == b'['
-            && b[2..].iter().all(|c| (0x20..=0x3f).contains(c))
+            && b[2..].iter().all(|c| (0x20..=0x3f).contains(c)))
+    }
+
+    fn is_partial_sgr_mouse(&self) -> bool {
+        let b = self.buf.as_slice();
+        if b.len() < 3 || b.len() > 128 || !b.starts_with(b"\x1b[<") {
+            return false;
+        }
+        let mut fields = 0;
+        let mut has_digit = false;
+        for byte in &b[3..] {
+            match byte {
+                b'0'..=b'9' => has_digit = true,
+                b';' if fields < 2 && has_digit => {
+                    fields += 1;
+                    has_digit = false;
+                }
+                _ => return false,
+            }
+        }
+        true
     }
 
     /// Resolve whatever is buffered as if no more input will arrive (the hold timed out).
@@ -2069,17 +2102,66 @@ mod test {
                     if modifiers.contains(Modifiers::ALT))
             });
             assert!(!alt, "cut {cut}: {evs:?}");
-            if cut == 1 {
-                // A lone ESC is still immediate.
-                assert!(matches!(evs[0], InputEvent::Key(KeyEvent { key: KeyCode::Escape, .. })));
-                continue;
-            }
             assert!(
                 evs.iter().any(|e| matches!(e, InputEvent::Mouse(_))),
                 "cut {cut}: {evs:?}"
             );
             assert_eq!(evs.len(), 1, "cut {cut}: {evs:?}");
         }
+    }
+
+    #[test]
+    fn split_sgr_wheel_report_across_100ms_gap_yields_one_mouse_event() {
+        let mut parser = InputParser::new();
+        parser.set_hold_partial_csi(true);
+        assert!(parser.parse_as_vec(b"\x1b[<65;40;", true).is_empty());
+
+        std::thread::sleep(std::time::Duration::from_millis(100));
+
+        let events = parser.parse_as_vec(b"12M", false);
+        assert_eq!(events.len(), 1, "unexpected key or paste event: {events:?}");
+        assert!(matches!(events.first(), Some(InputEvent::Mouse(_))), "{:?}", events);
+    }
+
+    #[test]
+    fn opted_in_parser_holds_lone_escape_for_following_mouse_report() {
+        let mut parser = InputParser::new();
+        parser.set_hold_partial_csi(true);
+        assert!(parser.parse_as_vec(b"\x1b", false).is_empty());
+        assert!(parser.has_pending_csi());
+        let events = parser.parse_as_vec(b"[<65;40;12M", false);
+        assert_eq!(events.len(), 1, "{:?}", events);
+        assert!(matches!(events.first(), Some(InputEvent::Mouse(_))), "{:?}", events);
+    }
+
+    #[test]
+    fn opted_in_parser_flushes_standalone_escape_after_timeout() {
+        let mut parser = InputParser::new();
+        parser.set_hold_partial_csi(true);
+        assert!(parser.parse_as_vec(b"\x1b", false).is_empty());
+        let mut events = Vec::new();
+        parser.flush_pending(|event| events.push(event));
+        assert_eq!(events, vec![InputEvent::Key(KeyEvent {
+            key: KeyCode::Escape,
+            modifiers: Modifiers::NONE,
+        })]);
+    }
+
+    #[test]
+    fn discarding_held_sgr_mouse_at_safety_cap_drops_bytes() {
+        let mut parser = InputParser::new();
+        parser.set_hold_partial_csi(true);
+        assert!(parser.parse_as_vec(b"\x1b[<65;40;", false).is_empty());
+        assert!(parser.has_pending_sgr_mouse());
+        parser.discard_pending_csi();
+        assert!(!parser.has_pending_csi());
+        assert_eq!(
+            parser.parse_as_vec(b"x", false),
+            vec![InputEvent::Key(KeyEvent {
+                key: KeyCode::Char('x'),
+                modifiers: Modifiers::NONE,
+            })]
+        );
     }
 
     #[test]

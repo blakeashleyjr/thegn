@@ -10,7 +10,8 @@ description = "thegn substrate-agnostic core: state, git, sandbox, config, theme
 [features]
 test-utils = ["dep:tempfile"]
 
-# `cfg(kani)` (the `#[cfg(kani)]` proof module in `termcaps.rs`, run via
+# `cfg(kani)` (the `#[cfg(kani)]` proof module in
+# `thegn-proto/src/termcaps.rs`, run via
 # `just verify-kani`) is declared as a known cfg in the workspace lints.
 [lints]
 workspace = true
@@ -22,11 +23,13 @@ workspace = true
 ignored = ["thegn-sandbox-proto"]
 
 [dependencies]
+base64 = "0.23"
 # Portable wire types shared with the standalone Windows sandbox helper. The
 # helper must not link core, and Win32 FFI must not enter core, so both sides
 # depend on this serde-only leaf (`crate_boundaries::core_is_substrate_free`
 # pins the edge).
 thegn-sandbox-proto.workspace = true
+thegn-proto.workspace = true
 # The media model lives in the C-dep-free `thegn-media` leaf (so its per-OS
 # control backends cross-check); core re-exports it via `media.rs` and lowers
 # `MediaConfig` into the leaf's `ResolveOpts`. Pure-Rust dep — does not affect
@@ -100,10 +103,10 @@ libc.workspace = true
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
 
-# Off Linux: the Windows activity scanner (src/activity.rs — per-process cwd +
-# CPU via the PEB read) and `util::platform_hostname` on every non-Linux target.
-# macOS takes the libproc path above for the scanner but still needs this for
-# the hostname, so the gate stays "not linux" rather than narrowing further.
+# Off Linux: `util::platform_hostname` on every non-Linux target, plus the
+# sysinfo activity-scanner fallback on targets other than Linux, macOS and
+# Windows (those three read processes natively). The gate stays "not linux"
+# rather than narrowing to the hostname users alone.
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 sysinfo = { workspace = true }
 
@@ -111,7 +114,6 @@ sysinfo = { workspace = true }
 # Integration tests (tests/*.rs) use `testenv::require_or_skip`, which is
 # compiled only under `test-utils`; enable it for this crate's own tests.
 thegn-core = { path = ".", features = ["test-utils"] }
-base64 = "0.22"
 criterion.workspace = true
 log = "0.4"
 tempfile.workspace = true

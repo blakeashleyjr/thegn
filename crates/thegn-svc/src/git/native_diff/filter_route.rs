@@ -104,6 +104,51 @@ impl ProcessDrivers {
         self.route_side(repo, workdir, rela, path, platform)
     }
 
+    /// Whether `rela`'s `filter` attribute names one of the captured process
+    /// drivers. Only such a path is cleaned through the owned route; any other
+    /// path keeps whatever gix's own comparison concluded.
+    pub(super) fn routes(
+        &self,
+        repo: &gix::Repository,
+        rela: &gix::bstr::BStr,
+        platform: &mut gix::diff::blob::Platform,
+    ) -> Result<bool> {
+        Ok(self.routed_driver(repo, rela, platform)?.is_some())
+    }
+
+    /// Index into `drivers` of the process driver that `rela`'s `filter`
+    /// attribute selects, if any.
+    fn routed_driver(
+        &self,
+        repo: &gix::Repository,
+        rela: &gix::bstr::BStr,
+        platform: &mut gix::diff::blob::Platform,
+    ) -> Result<Option<usize>> {
+        if self.drivers.is_empty() {
+            return Ok(None);
+        }
+        let mut attributes = platform.attr_stack.selected_attribute_matches(["filter"]);
+        platform
+            .attr_stack
+            .at_entry(rela, None, &repo.objects)?
+            .matching_attributes(&mut attributes);
+        let Some(matched) = attributes.iter_selected().next() else {
+            return Ok(None);
+        };
+        let Some(driver_name) = matched
+            .assignment
+            .state
+            .as_bstr()
+            .and_then(|name| name.to_str().ok())
+        else {
+            return Ok(None);
+        };
+        Ok(self
+            .drivers
+            .iter()
+            .position(|driver| driver.name == driver_name))
+    }
+
     fn route_side(
         &mut self,
         repo: &gix::Repository,
@@ -112,32 +157,10 @@ impl ProcessDrivers {
         path: &str,
         platform: &mut gix::diff::blob::Platform,
     ) -> Result<StatusClean> {
-        if self.drivers.is_empty() {
-            return Ok(StatusClean::NotRouted);
-        }
-        let mut attributes = platform.attr_stack.selected_attribute_matches(["filter"]);
-        platform
-            .attr_stack
-            .at_entry(rela, None, &repo.objects)?
-            .matching_attributes(&mut attributes);
-        let Some(matched) = attributes.iter_selected().next() else {
+        let Some(index) = self.routed_driver(repo, rela, platform)? else {
             return Ok(StatusClean::NotRouted);
         };
-        let Some(driver_name) = matched
-            .assignment
-            .state
-            .as_bstr()
-            .and_then(|name| name.to_str().ok())
-        else {
-            return Ok(StatusClean::NotRouted);
-        };
-        let Some(driver) = self
-            .drivers
-            .iter()
-            .find(|driver| driver.name == driver_name)
-        else {
-            return Ok(StatusClean::NotRouted);
-        };
+        let driver = &self.drivers[index];
         let pathname = workdir.join(path);
         let metadata = match std::fs::metadata(&pathname) {
             Ok(metadata) if metadata.is_file() => metadata,

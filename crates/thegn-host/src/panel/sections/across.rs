@@ -37,12 +37,7 @@ fn scope_hint(all: bool) -> &'static str {
 
 /// Add a short path hint when a display label belongs to multiple worktrees,
 /// keeping the distinguishing suffix visible in the Full view's clipped list.
-fn group_label(
-    agg: &Aggregation,
-    label: &str,
-    worktree: &str,
-    width: Option<usize>,
-) -> String {
+fn group_label(agg: &Aggregation, label: &str, worktree: &str, width: Option<usize>) -> String {
     if !agg
         .excerpts()
         .iter()
@@ -157,10 +152,10 @@ fn full_view(ctx: &SectionCtx) -> Vec<PanelRow> {
                 list_rows.push(vec![
                     seg(
                         hue(Hue::Blue),
-                        display_cell(&worktree.map_or(label.clone(), |worktree| {
+                        display_cell(&worktree.map_or(label.to_string(), |worktree| {
                             group_label(
                                 agg,
-                                &label,
+                                label.as_str(),
                                 worktree,
                                 Some(list_w.saturating_sub(count_width)),
                             )
@@ -169,10 +164,11 @@ fn full_view(ctx: &SectionCtx) -> Vec<PanelRow> {
                     seg(d(), count_text),
                 ]);
                 list_hits.push(None);
-                group_start += count;
+                group_start += *count;
             }
             AggRow::Excerpt(i) => {
-                let Some(e) = agg.jump_target(i) else {
+                let index = *i;
+                let Some(e) = agg.jump_target(index) else {
                     continue;
                 };
                 let sel = excerpts.len() == ctx.ui.cursor;
@@ -184,8 +180,8 @@ fn full_view(ctx: &SectionCtx) -> Vec<PanelRow> {
                         format!(" {}", display_cell(&e.text)),
                     ),
                 ]);
-                list_hits.push(Some(i));
-                excerpts.push(i);
+                list_hits.push(Some(index));
+                excerpts.push(index);
             }
         }
     }
@@ -288,16 +284,17 @@ fn build_rows(agg: &Aggregation, deep: bool) -> Vec<PanelRow> {
                 rows.push(PanelRow::plain(Line::segs(vec![
                     seg(
                         hue(Hue::Blue),
-                        worktree.map_or(label.clone(), |worktree| {
-                            group_label(agg, &label, worktree, None)
+                        worktree.map_or(label.to_string(), |worktree| {
+                            group_label(agg, label.as_str(), worktree, None)
                         }),
                     ),
                     seg(d(), format!(" ·{count}")),
                 ])));
-                group_start += count;
+                group_start += *count;
             }
             AggRow::Excerpt(i) => {
-                let Some(e) = agg.jump_target(i) else {
+                let index = *i;
+                let Some(e) = agg.jump_target(index) else {
                     continue;
                 };
                 let mut segs = vec![kind_glyph(e.kind), seg(d(), " ")];
@@ -314,7 +311,8 @@ fn build_rows(agg: &Aggregation, deep: bool) -> Vec<PanelRow> {
                     segs.push(seg(f(), format!("  {}", display_cell(&e.detail))));
                 }
                 rows.push(
-                    PanelRow::plain(Line::segs(segs)).with_hit(PanelHit::Row(Section::Across, i)),
+                    PanelRow::plain(Line::segs(segs))
+                        .with_hit(PanelHit::Row(Section::Across, index)),
                 );
             }
         }
@@ -417,6 +415,7 @@ mod tests {
             ..Default::default()
         };
         let rows = full_view(&SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 120,
@@ -441,6 +440,7 @@ mod tests {
         };
 
         let rows = full_view(&SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 120,

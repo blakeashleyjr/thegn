@@ -144,6 +144,41 @@ to its registered workspace.
   change to the shared worktree administration directory
 - **THEN** a later hydration relists it and adds its row to the sidebar
 
+### Requirement: Worktree lifecycle actions are discoverable from context
+
+The sidebar and selected-worktree action catalogs SHALL expose typed folder,
+reopen, and remove operations searchable by their task names and CLI aliases
+(`wt folder`, `wt reopen`, and `wt rm`). Folder assignment and clearing SHALL
+use the existing repo-scoped folder mutation path. Reopen SHALL be scoped to
+the selected repository and identify registered closed worktrees that are
+absent from the active worktree list. Remove SHALL preserve the existing
+destructive-choice confirmation and transaction. Every operation SHALL carry
+the exact repository and worktree identity from its selected context.
+
+#### Scenario: Folder actions assign and clear in the selected repo
+
+- **WHEN** the user invokes the folder action from a selected worktree and
+  assigns or clears a folder
+- **THEN** only that exact worktree in its owning repository is changed
+
+#### Scenario: Reopen finds a closed worktree
+
+- **WHEN** the user invokes reopen from a repository with a registered closed
+  worktree
+- **THEN** the closed worktree is offered despite being absent from the active
+  worktree list, and a successful reopen refreshes the sidebar
+
+#### Scenario: Remove cancellation preserves the checkout
+
+- **WHEN** the user cancels the remove confirmation
+- **THEN** the checkout and its registration remain intact
+
+#### Scenario: Cleanup failure preserves the row and explains the reason
+
+- **WHEN** worktree cleanup fails after the user confirms removal
+- **THEN** the exact worktree row is preserved or restored and the UI reports
+  the failure reason
+
 ### Requirement: Manual ordering independent of recency
 
 Workspace ordering in the sidebar SHALL default to an explicit persisted
@@ -427,6 +462,39 @@ unfocused MUST NOT reposition the window.
 - **THEN** the window moves and the cursor stays on its row; a subsequent
   cursor-relative key first re-anchors the cursor into the visible window so no
   action can target an off-screen row
+
+### Requirement: Native sidebar virtualization preserves daemon-backed rows
+
+The native sidebar SHALL build hit regions only for rows in the viewport and
+its bounded overscan window, while keeping every row in the full daemon-backed
+sidebar model. Scrolling SHALL preserve the selected stable `RowKey` and the
+worktree roster and sidebar detail supplied by the daemon. A context-menu
+pointer event SHALL target the row beneath the pointer after the virtualized
+window moves. The accessibility tree SHALL expose off-window rows beneath its
+tree root; focusing one SHALL select and reveal it, and activating it SHALL
+select it without losing its stable identity.
+
+#### Scenario: A long roster scroll replaces a bounded row window
+
+- **WHEN** the user wheels a long registered-worktree list far enough to move
+  beyond the current overscan window
+- **THEN** the native sidebar builds a new viewport and overscan window with a
+  bounded number of hit regions, while the selected `RowKey`, daemon worktree
+  roster, and daemon sidebar detail remain unchanged
+
+#### Scenario: A context menu follows the scrolled row
+
+- **WHEN** the user right-clicks a worktree row after scrolling the virtualized
+  window
+- **THEN** the row under the pointer becomes selected and its context menu
+  contains actions for that worktree
+
+#### Scenario: Off-window worktrees remain accessible
+
+- **WHEN** an accessibility client focuses or activates a worktree outside the
+  currently built row window
+- **THEN** the row remains reachable from the accessibility tree, keeps its
+  stable key, and is selected and revealed without requiring pointer scrolling
 
 ### Requirement: Truncation is never silent
 
@@ -1306,3 +1374,19 @@ TERMINALS section.
   terminals
 - **THEN** the matching terminal, its host group, and the TERMINALS section
   become visible
+
+### Requirement: Inactive workspace rows
+
+`[sidebar] inactive_workspaces` MUST accept `"all"` (the default) and
+`"main"`. In `"main"` mode, the sidebar MUST show all rows in the workspace
+holding the active worktree, and only the workspace header and its `home`
+worktree row for every other workspace. If a workspace has no `home` row, its
+header is the only row shown. A folded header MUST show the number of hidden
+worktree rows and the most urgent hidden state (failed, blocked, waiting).
+Hidden rows MUST not be navigation or drag targets. Enter or clicking the
+folded header MUST expand it for the session while that workspace remains
+inactive; switching workspaces MUST fold the workspace being left and fully
+show the newly active workspace in the same rebuild. This fold composes with
+batch groups, external-worktree groups, folders, filters, and row limits.
+The option applies to the grouped workspace tree; flat layout has no workspace
+headers to fold.

@@ -282,6 +282,9 @@ harness_worktrees = "group"
 # requests; "attention" includes blocked and failed work; "activity" marks
 # unread activity; "off" disables emphasis. Default: ready.
 emphasize = "ready"
+# Inactive workspaces: "all" shows every worktree; "main" shows only the
+# repo's home worktree until you open that workspace. Default: all.
+inactive_workspaces = "all"
 
 # Visual tuning. The focus accent recolors every thegn surface (plugins,
 # pickers, dashboard). `focus_border` frames whatever owns focus — the focused
@@ -963,12 +966,16 @@ auto_fetch_notify = false           # opt in to ALSO get an inbox entry (kind
                                     # is the surface. For a transient toast on top,
                                     # see the [[notifications.rules]] example below
 structural_diff = "off"  # how the READ-ONLY diff surfaces (the Alt+/ full-screen
-                         # DiffView and `thegn diff --structural`) render:
+                         # DiffView and `thegn wt diff --structural`) render:
                          #   off    internal unified view (the default)
                          #   auto   structural (difftastic) WHEN difft resolves
                          #          via [managed_tools.difft] path or PATH, else internal
-                         #   difft  always structural; falls back to internal with
-                         #          a one-line notice on any tool failure
+                         #   difft  always structural in the modal; falls back to
+                         #          internal with a notice on modal tool failure
+                         # The CLI `thegn wt diff --structural` forces structural
+                         # mode even when this setting is `off`. If the CLI resolves
+                         # difft but it fails, the command returns an error; only a
+                         # missing/unresolved tool falls back to internal output.
                          # Structural output is NEVER fed to `git apply`: every
                          # STAGEABLE diff keeps `--no-ext-diff` regardless of this.
                          # NB: the default `[[tools]]` seed includes
@@ -977,7 +984,8 @@ structural_diff = "off"  # how the READ-ONLY diff surfaces (the Alt+/ full-scree
                          # (structural) modal AHEAD of that tool — an explicit
                          # opt-in wins over the seeded default. Resolve difft via
                          # [managed_tools.difft] path or PATH; managed downloads
-                         # are disabled until reviewed pins ship. See `thegn doctor`.
+                         # are unavailable until THE-182 supplies a reviewed pin.
+                         # See `thegn doctor`.
                          # Also `THEGN_GIT_STRUCTURAL_DIFF`.
 auto_fetch_colocated = false  # also run background auto_fetch in repos colocated
                               # with jujutsu (a `.jj/` beside `.git/`). Off by
@@ -1601,12 +1609,14 @@ command = "aider --model sonnet"
 #
 # `[mcp.serve] scopes` is the GLOBAL ceiling on what those state tools may do,
 # resolved clamp-only: this ceiling, narrowed by the active profile overlay
-# (`[profiles.<p>.mcp_serve] scopes`), narrowed by the project overlay
-# (`[project.<slug>.mcp_serve] scopes`), with the `--scopes` flag intersecting
-# last. An inner level may only NARROW the outer one — a repo-local overlay can
-# never widen what you granted globally. Omit the key for no clamp (the `--scopes`
-# flag, defaulting to `read`, decides); an unknown/empty list serves docs only.
-# `thegn doctor` prints the effective ceiling and which level clamped it.
+# (`[profiles.<p>.mcp_serve] scopes`), narrowed by the startup worktree's trusted
+# workspace overlay (`[workspace.<slug>.mcp_serve] scopes`), with the `--scopes`
+# flag intersecting last. An inner level may only NARROW the outer one — a
+# workspace overlay can never widen what you granted globally. Omit a level's
+# key for no clamp at that level; when all configuration levels and the flag are
+# absent the built-in default is `read`, and when all configuration levels are
+# absent `--scopes` supplies the set directly. An unknown/empty list serves docs
+# only. `thegn doctor` prints the effective ceiling and which level clamped it.
 # [mcp.serve]
 # scopes = ["read"]     # read | write | git | exec | admin (read = listing/observing
 #                       #   tools; write adds session open/kill)
@@ -1743,6 +1753,8 @@ command = "git diff"
 # Secret values never sit in this file in plaintext — reference them through a
 # resolver scheme and thegn runs the command at launch (off-loop, never
 # persisted; a failure degrades to skipping the key):
+# [secrets]
+# key_source = "env:THEGN_SEAL_KEY"  # or file:~/.config/thegn/seal.key; seals the managed file store
 # [secrets.resolvers]
 # pass = "pass show {ref}"        # value "pass:work/anthropic" → runs `pass show work/anthropic`
 # op   = "op read {value}"        # {value} = the full "op://vault/item/field"
@@ -2123,7 +2135,7 @@ command = "git diff"
 # [[workflows.project.steps]]
 # name = "land"
 # kind = "land"
-
+#
 # Headless transport-error retry (THE-86): the daemon parks nonzero exits for
 # human review unless a future trusted typed exit signal is available. Final
 # terminal screen is ignored as exit evidence and never authorizes a relaunch.
@@ -3652,7 +3664,7 @@ on_floor_miss = "fail"
 # keepalive_interval_secs = 15   # ssh ServerAliveInterval (0 = off)
 # keepalive_count_max = 4        # ssh ServerAliveCountMax (~60s to declare dead)
 # connect_timeout_secs = 10      # ssh ConnectTimeout
-# control_persist_secs = 300     # idle ControlMaster lifetime
+# control_persist_secs = 300     # idle ControlMaster lifetime (0 = 1s; ssh treats 0 as indefinite)
 # tcp_keepalive = true           # kernel-level probes alongside ServerAlive
 # retry_attempts = 4             # transient retries per bring-up step
 # retry_base_delay_ms = 1000     # first backoff; doubles per attempt…
@@ -4783,13 +4795,15 @@ enabled = true
 socket = ""
 # The daemon exits after this long with no live sessions. 0 = never exit on
 # idle. Ignored by `thegn serve`: a serving daemon keeps its TCP listener up for
-# thin clients that haven't attached yet, so it never idle-exits.
+# thin clients that haven't attached yet, so it never idle-exits. Server mode
+# also keeps relay sessions indefinitely regardless of lease_grace_secs.
 idle_exit_secs = 1800
 # When the last client detaches from a session, keep its PTY warm this long
 # (the relay lease). Reconnect within the grace resumes the same live screen;
 # expiry reaps the process. 0 (the default) = never reap: a detached session
 # lives until you close its pane, kill it (`thegn session list`), or the
-# machine restarts — that's what makes "come back tomorrow" work.
+# machine restarts — that's what makes "come back tomorrow" work. `thegn serve`
+# always uses this untimed policy, even when a nonzero grace is configured.
 # (Env kill-switch: THEGN_NO_DAEMON=1 force-disables daemon routing for one
 # run — test/bench harnesses that kill the compositor without a quit use it.)
 lease_grace_secs = 0
@@ -4802,6 +4816,8 @@ stream_gap_window_secs = 600
 # events, an [autopilot] repo, or [pr_queue] enabled. Only one poller of each
 # kind runs at a time; an open UI reads the daemon's results instead of
 # polling. Read when the daemon starts: restart the daemon after changing it.
+# `thegn serve` drives an enabled PR queue even with this off: a server has no
+# UI that could.
 headless_producers = false
 # Hold injected messages while a user draft is open until this many seconds of
 # quiet have passed. Set to 0 to release immediately.
@@ -4857,6 +4873,10 @@ cors_origins = []
 # makes `thegn serve` fail before it opens the TCP listener. Override with
 # THEGN_SERVE_BROWSER_BUNDLE_DIR when packaging the GUI separately.
 browser_bundle_dir = ""
+# Sliding idle expiry for paired-device tokens, in days.
+device_token_idle_days = 30
+# Maximum paired-device token lifetime from creation, in days.
+device_token_max_days = 90
 
 [serve.iroh]
 # Relay for the Iroh listener: "off" (default, no relay), "custom" (your own
@@ -5350,7 +5370,10 @@ persist = false                 # mirror rings to $XDG_STATE_HOME/thegn/replay/<
 # files are written 0600 under an 0700 directory, the control API returns only
 # the path (never the contents), and the verb is not exposed on MCP/plugins.
 [recording]
-# Where .cast files go. Empty ⇒ $XDG_STATE_HOME/thegn/recordings (per profile).
+# Where .cast files go. Empty (or whitespace only) ⇒
+# $XDG_STATE_HOME/thegn/recordings (per profile). A nonblank value is trimmed;
+# a leading `~` or `~/` expands to $HOME and everything after it stays under
+# that home (`~//casts` is $HOME/casts, not /casts).
 dir = ""
 # Size cap per recording (bytes). At the cap the writer finalizes a valid file
 # rather than filling the disk; the session is unaffected. 0 ⇒ no cap. (256 MiB)

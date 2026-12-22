@@ -3174,7 +3174,6 @@ fn resolve_placed_with(
     } else {
         Vec::new()
     };
-
     let mut env_overrides = std::collections::HashMap::new();
     let mut env_block: Vec<String> = crate::util::GIT_ENV_VARS
         .iter()

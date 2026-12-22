@@ -1,0 +1,4 @@
+window "thegn"
+  dialog "Pipeline board" [modal]
+    button "Close" (actionable)
+    text "Unknown: Pipeline data freshness is not reported by this daemon"

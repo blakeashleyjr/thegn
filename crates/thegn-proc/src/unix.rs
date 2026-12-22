@@ -53,9 +53,11 @@ impl Drop for Guard {
         if !self.active {
             return;
         }
-        if self.generation_bound && !owner_identity_is_pinned(self) {
+        if self.generation_bound && self.reaped.is_none() && !owner_identity_is_pinned(self) {
             // The owner cannot prove this PID still pins its original PGID.
             // Suppress both the group signal and waitpid when identity is lost.
+            // A reaped leader never pins it; that case takes the confirmed
+            // post-reap path below instead (THE-3793).
             return;
         }
         if self.reaped.is_some() {
@@ -72,9 +74,7 @@ impl Drop for Guard {
             // The group may already be empty while unwinding; still reap the
             // pinned leader below.
         }
-        // SAFETY: this guard owns the spawned child and is the sole waitpid
-        // caller during unwind.
-        unsafe { libc::waitpid(self.pid, std::ptr::null_mut(), 0) };
+        reap_pid(self.pid);
     }
 }
 
@@ -90,14 +90,18 @@ pub(super) struct TreeOwnerInner {
 }
 
 impl TreeOwnerInner {
-    fn group_empty(&mut self) -> Option<bool> {
-        owner_group_empty(&self.guard)
+    fn group_empty(&mut self, liveness: &mut LivenessScan) -> Option<bool> {
+        owner_group_empty(&self.guard, liveness)
     }
 
-    fn wait_group_empty(&mut self, deadline: Instant) -> Option<bool> {
+    fn wait_group_empty(
+        &mut self,
+        deadline: Instant,
+        liveness: &mut LivenessScan,
+    ) -> Option<bool> {
         let mut backoff = POLL_INTERVAL;
         loop {
-            match self.group_empty() {
+            match self.group_empty(liveness) {
                 Some(true) => return Some(true),
                 None => return None,
                 Some(false) => {}
@@ -114,20 +118,22 @@ impl TreeOwnerInner {
     pub(super) fn stop(mut self, term_grace: Duration, kill_settle: Duration) -> TreeStopOutcome {
         let term_grace = term_grace.min(MAX_OWNER_PHASE);
         let kill_settle = kill_settle.min(MAX_OWNER_PHASE);
-        let state = if self.group_empty() == Some(true) {
+        let mut liveness = LivenessScan::default();
+        let state = if self.group_empty(&mut liveness) == Some(true) {
             TreeStopState::Drained
         } else {
             let term_empty = if term_grace.is_zero() {
                 false
             } else {
                 owner_signal_group(&self.guard, Signal::SIGTERM);
-                self.wait_group_empty(owner_deadline(term_grace)) == Some(true)
+                self.wait_group_empty(owner_deadline(term_grace), &mut liveness) == Some(true)
             };
             if term_empty {
                 TreeStopState::Terminated
             } else {
                 owner_signal_group(&self.guard, Signal::SIGKILL);
-                if self.wait_group_empty(owner_deadline(kill_settle)) == Some(true) {
+                if self.wait_group_empty(owner_deadline(kill_settle), &mut liveness) == Some(true)
+                {
                     TreeStopState::Terminated
                 } else {
                     TreeStopState::Unverified
@@ -328,11 +334,29 @@ impl Accumulator {
                     }
                 }
                 Stream::Tail { cap } => {
-                    self.capture.bytes.extend_from_slice(bytes);
-                    if self.capture.bytes.len() > cap {
-                        let excess = self.capture.bytes.len() - cap;
-                        self.capture.bytes.drain(..excess);
+                    let old_len = self.capture.bytes.len();
+                    let total = old_len.saturating_add(bytes.len());
+                    if total > cap {
                         self.capture.truncated = true;
+                        if bytes.len() >= cap {
+                            // The newest chunk alone fills the tail: replace the
+                            // buffer instead of growing to the full chunk size
+                            // and shifting the old bytes out again.
+                            self.capture.bytes.clear();
+                            self.capture.bytes.extend_from_slice(&bytes[bytes.len() - cap..]);
+                        } else {
+                            self.capture.bytes.extend_from_slice(bytes);
+                            // Let the buffer grow to 2x cap before trimming so a
+                            // long flood pays one memmove per cap bytes instead of
+                            // one per read chunk.
+                            let len = self.capture.bytes.len();
+                            if len > cap.saturating_mul(2) {
+                                let excess = len - cap;
+                                self.capture.bytes.drain(..excess);
+                            }
+                        }
+                    } else {
+                        self.capture.bytes.extend_from_slice(bytes);
                     }
                 }
                 Stream::Consume => {}
@@ -340,6 +364,16 @@ impl Accumulator {
             if drained >= 1024 * 1024 {
                 return Ok((true, false));
             }
+        }
+    }
+
+    fn finish(&mut self) {
+        if let Stream::Tail { cap } = self.stream
+            && self.capture.bytes.len() > cap
+        {
+            let excess = self.capture.bytes.len() - cap;
+            self.capture.bytes.drain(..excess);
+            self.capture.truncated = true;
         }
     }
 }
@@ -393,7 +427,15 @@ fn sink_abandoned(file: File) {
     }
 }
 
-fn leader_exited(pid: libc::pid_t) -> io::Result<bool> {
+fn leader_exited_once(pid: libc::pid_t) -> io::Result<bool> {
+    #[cfg(test)]
+    if LEADER_EXITED_INTERRUPTS.with(|interrupts| {
+        let left = interrupts.get();
+        interrupts.set(left.saturating_sub(1));
+        left > 0
+    }) {
+        return Err(io::Error::from_raw_os_error(libc::EINTR));
+    }
     let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
     // SAFETY: waitid initializes siginfo on success. WNOWAIT leaves the leader
     // waitable and pins its pid.
@@ -410,6 +452,43 @@ fn leader_exited(pid: libc::pid_t) -> io::Result<bool> {
     } else {
         // SAFETY: successful waitid initialized the siginfo structure.
         Ok(unsafe { info.assume_init().si_pid() } != 0)
+    }
+}
+
+fn leader_exited(pid: libc::pid_t) -> io::Result<bool> {
+    loop {
+        match leader_exited_once(pid) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            result => return result,
+        }
+    }
+}
+
+fn waitpid_once(pid: libc::pid_t) -> io::Result<()> {
+    #[cfg(test)]
+    if WAITPID_INTERRUPTS.with(|interrupts| {
+        let left = interrupts.get();
+        interrupts.set(left.saturating_sub(1));
+        left > 0
+    }) {
+        return Err(io::Error::from_raw_os_error(libc::EINTR));
+    }
+    // SAFETY: the caller owns waiting for this pid, and a null status pointer
+    // discards the status.
+    let result = unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
+    if result < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+fn reap_pid(pid: libc::pid_t) {
+    loop {
+        match waitpid_once(pid) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            _ => return,
+        }
     }
 }
 
@@ -430,12 +509,50 @@ thread_local! {
     static POLL_FAILURES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// Fault injection: interrupt this many upcoming `poll_pipes` calls.
     static POLL_INTERRUPTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// Fault injection: drop this many upcoming forced group signals sent
+    /// through `signal_group`.
+    static MISS_GROUP_SIGKILL: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// Fault injection: interrupt this many upcoming waitid probes.
+    static LEADER_EXITED_INTERRUPTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// Fault injection: interrupt this many upcoming waitpid calls.
+    static WAITPID_INTERRUPTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// Fault injection: make the next detached reaper thread spawn fail.
+    static FAIL_REAPER_SPAWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct LivenessScan {
     #[cfg(target_os = "linux")]
     global: Option<(PathBuf, libc::pid_t, Instant, bool)>,
+    #[cfg(target_os = "linux")]
+    owner: Option<(PathBuf, libc::pid_t, Instant, Option<bool>)>,
+}
+
+/// Reusable state for process-group liveness observations.
+///
+/// On Linux, repeated observations of the same group reuse a `/proc` scan for
+/// up to 50 ms. A direct observation of a live group leader or a vanished
+/// process group is still returned immediately.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Default)]
+pub struct GroupLiveness {
+    scan: LivenessScan,
+}
+
+#[cfg(target_os = "linux")]
+impl GroupLiveness {
+    /// Return whether `pgid` currently has a live member.
+    ///
+    /// On Linux, the fallback `/proc` scan may be reused for up to 50 ms when
+    /// the group leader has exited or is a zombie. The group-existence check
+    /// remains immediate.
+    pub fn group_has_live_members(&mut self, pgid: u32) -> bool {
+        self.group_has_live_members_in(Path::new("/proc"), pgid as libc::pid_t)
+    }
+
+    fn group_has_live_members_in(&mut self, proc_root: &Path, pid: libc::pid_t) -> bool {
+        group_live_with_scan(proc_root, pid, &mut self.scan)
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -467,7 +584,7 @@ fn proc_stat_state_pgrp(stat: &[u8]) -> Option<(u8, libc::pid_t)> {
 #[cfg(target_os = "linux")]
 fn proc_stat_is_live(stat: &[u8]) -> Option<bool> {
     let (state, _) = proc_stat_state_pgrp(stat)?;
-    Some(state != b'Z' && state != b'X')
+    Some(state != b'Z' && state != b'X' && state != b'x')
 }
 
 #[cfg(target_os = "linux")]
@@ -496,7 +613,7 @@ fn global_group_scan(proc_root: &Path, pid: libc::pid_t) -> bool {
         let Some((state, pgrp)) = proc_stat_state_pgrp(&stat) else {
             return true;
         };
-        let live = state != b'Z' && state != b'X';
+        let live = state != b'Z' && state != b'X' && state != b'x';
         if live && ((member == pid) || pgrp == pid) {
             return true;
         }
@@ -506,6 +623,8 @@ fn global_group_scan(proc_root: &Path, pid: libc::pid_t) -> bool {
 
 #[cfg(target_os = "linux")]
 fn owner_group_scan(proc_root: &Path, pid: libc::pid_t) -> Option<bool> {
+    #[cfg(test)]
+    GLOBAL_PROC_SCANS.with(|scans| scans.set(scans.get().saturating_add(1)));
     let entries = proc_read_dir(proc_root).ok()?;
     for entry in entries {
         let entry = entry.ok()?;
@@ -524,7 +643,7 @@ fn owner_group_scan(proc_root: &Path, pid: libc::pid_t) -> Option<bool> {
             Err(_) => return None,
         };
         let (state, pgrp) = proc_stat_state_pgrp(&stat)?;
-        if state != b'Z' && state != b'X' && pgrp == pid {
+        if state != b'Z' && state != b'X' && state != b'x' && pgrp == pid {
             return Some(true);
         }
     }
@@ -536,7 +655,7 @@ fn owner_identity_is_pinned(guard: &Guard) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn owner_group_empty(guard: &Guard) -> Option<bool> {
+fn owner_group_empty(guard: &Guard, liveness: &mut LivenessScan) -> Option<bool> {
     #[cfg(test)]
     if OWNER_FORCE_GROUP_LIVE.with(std::cell::Cell::get) {
         return Some(false);
@@ -548,12 +667,13 @@ fn owner_group_empty(guard: &Guard) -> Option<bool> {
     match leader_exited(guard.pid) {
         Ok(false) => Some(false),
         Err(_) => None,
-        Ok(true) => owner_group_scan(Path::new("/proc"), guard.pid).map(|live| !live),
+        Ok(true) => cached_owner_group_scan(Path::new("/proc"), guard.pid, liveness)
+            .map(|live| !live),
     }
 }
 
 #[cfg(target_os = "macos")]
-fn owner_group_empty(guard: &Guard) -> Option<bool> {
+fn owner_group_empty(guard: &Guard, _liveness: &mut LivenessScan) -> Option<bool> {
     #[cfg(test)]
     if OWNER_FORCE_GROUP_LIVE.with(std::cell::Cell::get) {
         return Some(false);
@@ -573,8 +693,26 @@ fn owner_group_empty(guard: &Guard) -> Option<bool> {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn owner_group_empty(_guard: &Guard) -> Option<bool> {
+fn owner_group_empty(_guard: &Guard, _liveness: &mut LivenessScan) -> Option<bool> {
     None
+}
+
+#[cfg(target_os = "linux")]
+fn cached_owner_group_scan(
+    proc_root: &Path,
+    pid: libc::pid_t,
+    scan: &mut LivenessScan,
+) -> Option<bool> {
+    if let Some((root, cached_pid, at, result)) = &scan.owner
+        && root == proc_root
+        && *cached_pid == pid
+        && at.elapsed() <= GLOBAL_SCAN_CACHE
+    {
+        return *result;
+    }
+    let result = owner_group_scan(proc_root, pid);
+    scan.owner = Some((proc_root.to_path_buf(), pid, Instant::now(), result));
+    result
 }
 
 #[cfg(target_os = "linux")]
@@ -619,7 +757,13 @@ fn proc_stat_live_in_session_group(
     let _ppid = fields.next()?;
     let pgrp: libc::pid_t = std::str::from_utf8(fields.next()?).ok()?.parse().ok()?;
     let member_session: libc::pid_t = std::str::from_utf8(fields.next()?).ok()?.parse().ok()?;
-    Some(state != b'Z' && state != b'X' && pgrp == pid && member_session == session)
+    Some(
+        state != b'Z'
+            && state != b'X'
+            && state != b'x'
+            && pgrp == pid
+            && member_session == session,
+    )
 }
 
 /// Fresh (uncached) `/proc` walk for a live process in group `pid` and session
@@ -669,22 +813,21 @@ fn group_confirmed_after_reap(_pid: libc::pid_t) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-/// Return whether the process group has a live member using the cached `/proc`
-/// liveness scan used by the supervisor.
+/// Return whether the process group has a live member.
 ///
 /// This handles groups whose leader the caller cannot reap (it is not the
 /// caller's child, e.g. a detached survivor group) and run-owned groups after
 /// their leader is reaped. A zombie can keep `killpg(pgid, 0)` succeeding, so
-/// emptiness needs the global `/proc` walk.
+/// emptiness needs the global `/proc` walk. This convenience function creates
+/// a fresh cache; callers polling repeatedly should retain a [`GroupLiveness`]
+/// handle, which reuses fallback scans for up to 50 ms.
 pub fn group_has_live_members(pgid: u32) -> bool {
-    let mut scan = LivenessScan::default();
-    group_live_with_scan(Path::new("/proc"), pgid as libc::pid_t, &mut scan)
+    GroupLiveness::default().group_has_live_members(pgid)
 }
 
 #[cfg(all(test, target_os = "linux"))]
 fn group_has_live_members_in(proc_root: &Path, pid: libc::pid_t) -> bool {
-    let mut scan = LivenessScan::default();
-    group_live_with_scan(proc_root, pid, &mut scan)
+    GroupLiveness::default().group_has_live_members_in(proc_root, pid)
 }
 
 #[cfg(any(
@@ -828,18 +971,22 @@ fn wait_leader(child: &mut Child) -> Leader {
 /// Whether the run's own process group still has a live member.
 ///
 /// - Leader alive: the group is live; no `/proc` read.
-/// - Linux leader exited: reap it now (its status is kept in `guard.reaped` and
-///   returned by `reap_after` unchanged), then probe at once with
-///   `killpg(pgid, 0)`: `ESRCH` proves the group empty, success means members
-///   remain. An unreaped zombie leader would keep that probe succeeding,
-///   which is what forced the old global `/proc` walk.
+/// - Linux leader exited: reap it now (its status, or a reap error, is kept in
+///   `guard.reaped` and returned by `reap_after` unchanged), then probe at once
+///   with `killpg(pgid, 0)`: `ESRCH` proves the group empty and skips the
+///   `/proc` walk. Success proves nothing, because zombie-only members (and a
+///   leader whose reap failed, which stays pinned as a zombie) keep the probe
+///   succeeding, so it falls through to the cached global `/proc` scan, which
+///   ignores zombies. Even after a failed reap this path deliberately skips a
+///   separate leader-stat check, since the leader has already exited.
 /// - Accepted risk: once the group drains, its pgid could in principle be
 ///   recycled before the next probe. A post-reap probe therefore only answers
 ///   "keep waiting?"; destructive signals go through `signal_group`, which
 ///   re-confirms the group first.
-/// - Reaping impossible (`waitid`/`waitpid` fails, i.e. the leader is not our
-///   waitable child): the cached global `/proc` scan answers instead, as it
-///   does for `group_has_live_members`.
+/// - Exit probe impossible (`waitid` fails, i.e. the leader is not our waitable
+///   child): the same `ESRCH`-then-cached-scan answer applies, with a leader
+///   `/proc/<pid>/stat` check first since the leader may still be alive, as for
+///   `group_has_live_members`.
 ///
 /// macOS keeps the leader pinned and uses libproc to ignore zombie-only
 /// membership; other non-Linux Unix targets keep the leader pinned and use
@@ -882,8 +1029,13 @@ fn own_group_live(
 #[cfg(target_os = "linux")]
 fn reaped_group_live(proc_root: &Path, pid: libc::pid_t, liveness: &mut LivenessScan) -> bool {
     // A failed reap can leave the leader pinned as a zombie; the scan handles
-    // that case and ignores zombie-only group membership too.
-    group_live_with_scan(proc_root, pid, liveness)
+    // that case and ignores zombie-only group membership too. The leader has
+    // already exited here, so skip a separate leader-stat probe that would only
+    // re-read (or fail to open) /proc/<pid>/stat before scanning the group.
+    if !group_exists(pid) {
+        return false;
+    }
+    cached_global_group_scan(proc_root, pid, liveness)
 }
 
 fn poll_pipes(pipes: &Pipes<'_>, timeout: Duration) -> io::Result<Option<bool>> {
@@ -1007,10 +1159,13 @@ fn nap(pipes: &mut Pipes<'_>, backoff: Duration) -> io::Result<()> {
             }
             Err(error) => {
                 pipes.poll_errors = POLL_ERROR_LIMIT;
+                let feed_pending = pipes.feed.pending();
                 pipes.out_open = false;
                 pipes.err_open = false;
                 pipes.feed.close();
-                pipes.feed.state.error = Some(error.kind());
+                if feed_pending {
+                    pipes.feed.state.error = Some(error.kind());
+                }
                 std::thread::sleep(backoff);
             }
         }
@@ -1035,6 +1190,7 @@ fn wait_empty(
     err: &mut Accumulator,
     backoff: &mut Duration,
     liveness: &mut LivenessScan,
+    retry_sigkill: bool,
 ) -> io::Result<WaitEmpty> {
     let mut output_limit = None;
     loop {
@@ -1049,6 +1205,9 @@ fn wait_empty(
                 empty: false,
                 output_limit,
             });
+        }
+        if retry_sigkill {
+            signal_group(guard, Signal::SIGKILL);
         }
         let before = out.capture.total.saturating_add(err.capture.total);
         if let Some(which) = drain(pipes, out, err)? {
@@ -1076,6 +1235,16 @@ fn send_group_signal(pid: libc::pid_t, signal: Signal) {
 /// `group_confirmed_after_reap` re-confirms the group, never on the strength
 /// of a post-reap `killpg(pgid, 0)` alone.
 fn signal_group(guard: &Guard, signal: Signal) {
+    #[cfg(test)]
+    if matches!(signal, Signal::SIGKILL)
+        && MISS_GROUP_SIGKILL.with(|remaining| {
+            let left = remaining.get();
+            remaining.set(left.saturating_sub(1));
+            left > 0
+        })
+    {
+        return;
+    }
     if guard.reaped.is_some() && !group_confirmed_after_reap(guard.pid) {
         return;
     }
@@ -1138,18 +1307,19 @@ fn owner_reap_after(child: &mut Child, guard: &mut Guard, budget: Duration) -> L
     }
 }
 
+fn start_reap_thread(pid: u32) -> io::Result<()> {
+    #[cfg(test)]
+    if FAIL_REAPER_SPAWN.with(|fail| fail.replace(false)) {
+        return Err(io::Error::other("injected reaper spawn failure"));
+    }
+    std::thread::Builder::new()
+        .name("thegn-proc-reap".to_owned())
+        .spawn(move || reap_pid(pid as libc::pid_t))
+        .map(drop)
+}
+
 fn detach_bounded(child: &mut Child) -> Leader {
-    let pid = child.id();
-    detach_bounded_with(pid, move |pid| {
-        std::thread::Builder::new()
-            .name("thegn-proc-reap".to_owned())
-            .spawn(move || {
-                // SAFETY: this thread takes sole ownership of waiting for the
-                // detached child process.
-                unsafe { libc::waitpid(pid as libc::pid_t, std::ptr::null_mut(), 0) };
-            })
-            .map(drop)
-    })
+    detach_bounded_with(child.id(), start_reap_thread)
 }
 
 fn detach_bounded_with(pid: u32, start_reaper: impl FnOnce(u32) -> io::Result<()>) -> Leader {
@@ -1162,19 +1332,11 @@ fn detach_bounded_with(pid: u32, start_reaper: impl FnOnce(u32) -> io::Result<()
 }
 
 fn detach(child: &mut Child) -> Leader {
-    let pid = child.id();
-    let result = std::thread::Builder::new()
-        .name("thegn-proc-reap".to_owned())
-        .spawn(move || {
-            // SAFETY: this thread takes sole ownership of waiting for the
-            // detached child process.
-            unsafe { libc::waitpid(pid as libc::pid_t, std::ptr::null_mut(), 0) };
-        });
-    match result {
-        Ok(handle) => {
-            drop(handle);
-            Leader::Detached
-        }
+    match start_reap_thread(child.id()) {
+        Ok(()) => Leader::Detached,
+        // Reaper startup failed, so this thread remains the only owner able to
+        // wait for the leader. Blocking here preserves eventual reaping instead
+        // of dropping Child and leaving a zombie.
         Err(_spawn_error) => match child.wait() {
             Ok(status) => Leader::Reaped(status),
             Err(error) => Leader::ReapFailed(error),
@@ -1478,6 +1640,7 @@ fn run_inner(
                 &mut err,
                 &mut backoff,
                 &mut liveness,
+                false,
             ) {
                 Ok(wait) => {
                     if let Some(which) = wait.output_limit {
@@ -1501,6 +1664,7 @@ fn run_inner(
                 &mut err,
                 &mut backoff,
                 &mut liveness,
+                true,
             );
             group = match wait {
                 Ok(wait) => {
@@ -1537,6 +1701,7 @@ fn run_inner(
                     &mut err,
                     &mut backoff,
                     &mut liveness,
+                    false,
                 ) {
                     Ok(wait) => {
                         if let Some(which) = wait.output_limit {
@@ -1556,6 +1721,7 @@ fn run_inner(
                 &mut err,
                 &mut backoff,
                 &mut liveness,
+                true,
             ) {
                 Ok(wait) => {
                     if let Some(which) = wait.output_limit {
@@ -1612,6 +1778,8 @@ fn run_inner(
     // A reader-grace OutputLimit overrides the end; the flag only ever
     // accompanies TimedOut.
     let idle_expired = idle_expired && matches!(&end, End::TimedOut);
+    out.finish();
+    err.finish();
     let mut run = Run {
         end,
         group,
@@ -1751,6 +1919,82 @@ mod tests {
         assert!(group_live_with_scan(root.path(), pid, &mut scan));
         assert!(reaped_group_live(root.path(), pid, &mut scan));
         GLOBAL_PROC_SCANS.with(|scans| assert_eq!(scans.get(), 1));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn public_group_liveness_reuses_scan_until_cache_expiry() {
+        let root = tempfile::tempdir().unwrap();
+        let pid = fixture_group_pid();
+        fake_proc_process(root.path(), pid, &fake_proc_stat(pid, 'Z', pid), "");
+        fake_proc_process(root.path(), 301, &fake_proc_stat(301, 'S', pid), "");
+        let mut liveness = GroupLiveness::default();
+        GLOBAL_PROC_SCANS.with(|scans| scans.set(0));
+
+        assert!(liveness.group_has_live_members_in(root.path(), pid));
+        assert!(liveness.group_has_live_members_in(root.path(), pid));
+        GLOBAL_PROC_SCANS.with(|scans| assert_eq!(scans.get(), 1));
+
+        thread::sleep(GLOBAL_SCAN_CACHE + Duration::from_millis(10));
+        let zombie_stat = fake_proc_stat(301, 'Z', pid);
+        fs::write(root.path().join("301/stat"), zombie_stat.as_bytes()).unwrap();
+        assert!(!liveness.group_has_live_members_in(root.path(), pid));
+        GLOBAL_PROC_SCANS.with(|scans| assert_eq!(scans.get(), 2));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reaped_group_live_skips_the_redundant_leader_stat_read() {
+        let root = tempfile::tempdir().unwrap();
+        let pid = fixture_group_pid();
+        fake_proc_process(root.path(), pid, &fake_proc_stat(pid, 'Z', pid), "");
+        fake_proc_process(root.path(), 301, &fake_proc_stat(301, 'S', pid), "");
+        PROC_READS.with(|reads| reads.set(0));
+        let mut scan = LivenessScan::default();
+        assert!(reaped_group_live(root.path(), pid, &mut scan));
+        // One directory listing plus the two fixture stat reads; the reaped
+        // leader is not probed separately before the group scan.
+        PROC_READS.with(|reads| assert_eq!(reads.get(), 3));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn owner_group_scan_reuses_live_result_within_the_scan_window() {
+        let root = tempfile::tempdir().unwrap();
+        let pid = fixture_group_pid();
+        fake_proc_process(root.path(), 301, &fake_proc_stat(301, 'S', pid), "");
+        GLOBAL_PROC_SCANS.with(|scans| scans.set(0));
+        let mut scan = LivenessScan::default();
+        assert_eq!(
+            cached_owner_group_scan(root.path(), pid, &mut scan),
+            Some(true)
+        );
+        assert_eq!(
+            cached_owner_group_scan(root.path(), pid, &mut scan),
+            Some(true)
+        );
+        GLOBAL_PROC_SCANS.with(|scans| assert_eq!(scans.get(), 1));
+    }
+
+    #[test]
+    fn tail_accumulator_bounds_transient_buffer_growth() {
+        let (read, mut write) = test_pipe();
+        write.write_all(&[7_u8; 512]).unwrap();
+        let mut out = Accumulator {
+            capture: Capture::default(),
+            stream: Stream::Tail { cap: 64 },
+            which: Which::Stdout,
+            consume: false,
+        };
+        let mut consume = |_which: Which, _bytes: &[u8]| {};
+        assert_eq!(out.read(read.as_raw_fd(), &mut consume).unwrap(), (false, false));
+        assert_eq!(out.capture.bytes, vec![7_u8; 64]);
+        assert!(out.capture.truncated);
+        assert!(
+            out.capture.bytes.capacity() <= 4 * 64,
+            "tail buffer grew to {} bytes for a 64-byte cap",
+            out.capture.bytes.capacity()
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -2015,6 +2259,63 @@ mod tests {
         guard.disarm();
     }
 
+    /// THE-3793: a generation-bound guard whose leader was already reaped must
+    /// still kill confirmed survivors on drop instead of returning early.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn generation_bound_guard_with_reaped_leader_kills_confirmed_survivors_on_drop() {
+        let dir = Scripts::new();
+        let pid_file = dir.path().join("member.pid");
+        let script = dir.write(
+            "survivor.sh",
+            &format!(
+                "sleep 30 >/dev/null 2>&1 &\necho $! > '{}'\nexit 0\n",
+                pid_file.display()
+            ),
+        );
+        let mut cmd = command(&script);
+        cmd.process_group(0);
+        let mut child = cmd.spawn().unwrap();
+        let pid = child.id() as libc::pid_t;
+        let mut guard = Guard {
+            pid,
+            active: true,
+            generation_bound: false,
+            reaped: None,
+        };
+        let mut liveness = LivenessScan::default();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while guard.reaped.is_none() {
+            assert!(
+                own_group_live(&mut guard, &mut child, &mut liveness),
+                "the background member keeps the group live across the reap"
+            );
+            assert!(Instant::now() < deadline, "the leader was never reaped");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            own_group_live(&mut guard, &mut child, &mut liveness),
+            "post-reap probe must still see the background member"
+        );
+        let member = fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse::<u32>()
+            .unwrap();
+        assert!(!proc_state_gone_or_zombie(member).unwrap());
+        guard.generation_bound = true;
+        drop(guard);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while matches!(proc_state_gone_or_zombie(member), Ok(false)) && Instant::now() < deadline {
+            thread::sleep(POLL_INTERVAL);
+        }
+        let killed = proc_state_gone_or_zombie(member).unwrap();
+        if !killed {
+            send_group_signal(pid, Signal::SIGKILL);
+        }
+        assert!(killed, "drop must SIGKILL the confirmed post-reap group");
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn leader_is_reaped_while_its_group_drains_and_keeps_its_exit_code() {
@@ -2126,16 +2427,30 @@ mod tests {
         // member is not our child.
         child.wait().unwrap();
         GLOBAL_PROC_SCANS.with(|scans| scans.set(0));
-        let live = group_has_live_members(pgid);
+        let mut liveness = GroupLiveness::default();
+        let live = liveness.group_has_live_members(pgid);
         GLOBAL_PROC_SCANS
             .with(|scans| assert!(scans.get() >= 1, "the fallback did not scan /proc"));
         fs::write(&release, "").unwrap();
         assert!(live, "the lingering member must be found by the scan");
         let deadline = Instant::now() + Duration::from_secs(10);
-        while group_has_live_members(pgid) {
+        while liveness.group_has_live_members(pgid) {
             assert!(Instant::now() < deadline, "the group never drained");
             thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn lowercase_x_state_is_dead_in_all_linux_liveness_scans() {
+        let root = tempfile::tempdir().unwrap();
+        let pid = 400;
+        let stat = fake_proc_stat(pid, 'x', pid);
+        assert_eq!(proc_stat_is_live(stat.as_bytes()), Some(false));
+        fake_proc_process(root.path(), pid, &stat, "");
+        assert!(!global_group_scan(root.path(), pid));
+        assert_eq!(owner_group_scan(root.path(), pid), Some(false));
+        assert!(!group_confirmed_in(root.path(), pid, 0), "dead x member");
     }
 
     #[cfg(target_os = "linux")]
@@ -2421,6 +2736,84 @@ mod tests {
             &AtomicBool::new(false),
         );
         assert_eq!(result.group, GroupState::Terminated);
+        let pid: u32 = fs::read_to_string(pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(proc_state_gone_or_zombie(pid).unwrap());
+    }
+
+    #[test]
+    fn missed_first_sigkill_is_retried_after_timeout() {
+        if !Path::new("/proc/self/stat").exists() {
+            return;
+        }
+        let dir = Scripts::new();
+        let pid_file = dir.path().join("missed-timeout.pid");
+        let script = dir.write(
+            "missed-timeout.sh",
+            &format!(
+                "trap '' TERM; sleep 5 & child=$!; echo $child > '{}'; wait\n",
+                pid_file.display()
+            ),
+        );
+        let configured = Limits {
+            term_grace: Duration::from_millis(50),
+            kill_settle: Duration::from_millis(500),
+            ..limits(Duration::from_millis(150))
+        };
+        MISS_GROUP_SIGKILL.with(|miss| miss.set(1));
+        let started = Instant::now();
+        let result = run(&mut command(&script), &configured, &AtomicBool::new(false));
+        let elapsed = started.elapsed();
+        MISS_GROUP_SIGKILL.with(|miss| miss.set(0));
+        assert!(matches!(&result.end, End::TimedOut), "{:?}", result.end);
+        assert_eq!(result.group, GroupState::Terminated);
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "kept retrying past the settle deadline: {elapsed:?}"
+        );
+        let pid: u32 = fs::read_to_string(pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(proc_state_gone_or_zombie(pid).unwrap());
+    }
+
+    #[test]
+    fn missed_first_sigkill_is_retried_after_leader_exit() {
+        if !Path::new("/proc/self/stat").exists() {
+            return;
+        }
+        let dir = Scripts::new();
+        let pid_file = dir.path().join("missed-leader.pid");
+        let script = dir.write(
+            "missed-leader.sh",
+            &format!(
+                "trap '' TERM; sleep 5 & child=$!; echo $child > '{}'; exit 0\n",
+                pid_file.display()
+            ),
+        );
+        let configured = Limits {
+            quiesce_after_leader: Some(Duration::from_millis(50)),
+            term_grace: Duration::from_millis(50),
+            kill_settle: Duration::from_millis(500),
+            ..limits(Duration::from_secs(2))
+        };
+        MISS_GROUP_SIGKILL.with(|miss| miss.set(1));
+        let started = Instant::now();
+        let result = run(&mut command(&script), &configured, &AtomicBool::new(false));
+        let elapsed = started.elapsed();
+        MISS_GROUP_SIGKILL.with(|miss| miss.set(0));
+        assert!(matches!(&result.end, End::LeaderExited), "{:?}", result.end);
+        assert!(result.leader_exited_first);
+        assert_eq!(result.group, GroupState::Terminated);
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "kept retrying past the settle deadline: {elapsed:?}"
+        );
         let pid: u32 = fs::read_to_string(pid_file)
             .unwrap()
             .trim()
@@ -3639,6 +4032,39 @@ mod tests {
     }
 
     #[test]
+    fn nap_does_not_mark_complete_input_as_failed() {
+        let (out_read, _out_write) = test_pipe();
+        let mut consume = |_which: Which, _bytes: &[u8]| {};
+        let mut pipes = Pipes {
+            stdout: Some(out_read),
+            stderr: None,
+            out_open: true,
+            err_open: false,
+            feed: Feed {
+                stdin: None,
+                input: b"payload",
+                pos: 7,
+                state: InputFeed {
+                    written: 7,
+                    complete: true,
+                    error: None,
+                },
+            },
+            poll_errors: 0,
+            consume: &mut consume,
+        };
+
+        POLL_FAILURES.with(|failures| failures.set(POLL_ERROR_LIMIT));
+        for _ in 0..POLL_ERROR_LIMIT {
+            nap(&mut pipes, Duration::from_millis(1)).unwrap();
+        }
+        POLL_FAILURES.with(|failures| failures.set(0));
+        assert!(pipes.feed.state.complete);
+        assert_eq!(pipes.feed.state.error, None);
+        assert!(!pipes.out_open);
+    }
+
+    #[test]
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn spawn_tree_hands_off_requested_live_pipes() {
         use std::io::Read;
@@ -3798,6 +4224,87 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(1));
         child.kill().unwrap();
         child.wait().unwrap();
+    }
+
+    #[test]
+    fn reap_after_reaps_leader_when_reaper_cannot_start() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 0.2; exit 0"]);
+        let mut child = cmd.spawn().unwrap();
+        let mut guard = Guard {
+            pid: child.id() as libc::pid_t,
+            active: true,
+            reaped: None,
+            generation_bound: false,
+        };
+        FAIL_REAPER_SPAWN.with(|fail| fail.set(true));
+        let started = Instant::now();
+        let leader = reap_after(&mut child, &mut guard, Duration::from_millis(10), true);
+        FAIL_REAPER_SPAWN.with(|fail| fail.set(false));
+        assert!(
+            matches!(&leader, Leader::Reaped(status) if status.success()),
+            "{leader:?}"
+        );
+        assert!(started.elapsed() >= Duration::from_millis(100));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        // SAFETY: the fallback already reaped this child; WNOHANG only checks
+        // that a second wait returns ECHILD and cannot block.
+        let again = unsafe { libc::waitpid(guard.pid, std::ptr::null_mut(), libc::WNOHANG) };
+        assert_eq!(again, -1, "leader was not collected by the fallback");
+        assert_eq!(
+            io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+        guard.disarm();
+    }
+
+    #[test]
+    fn leader_exited_retries_eintr() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "exit 0"]);
+        let mut child = cmd.spawn().unwrap();
+        let pid = child.id() as libc::pid_t;
+        LEADER_EXITED_INTERRUPTS.with(|interrupts| interrupts.set(1));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match leader_exited(pid) {
+                Ok(true) => break,
+                Ok(false) => {
+                    assert!(Instant::now() < deadline, "leader never exited");
+                    std::thread::sleep(POLL_INTERVAL);
+                }
+                Err(error) => panic!("waitid EINTR was not retried: {error}"),
+            }
+        }
+        LEADER_EXITED_INTERRUPTS.with(|interrupts| assert_eq!(interrupts.get(), 0));
+        child.wait().unwrap();
+    }
+
+    #[test]
+    // The raw waitpid below is deliberately the operation under test; Clippy's
+    // zombie_processes lint cannot see that `reap_pid` is the actual reaper.
+    #[allow(clippy::zombie_processes)]
+    fn reap_pid_retries_eintr() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "exit 0"]);
+        let child = cmd.spawn().unwrap();
+        let pid = child.id() as libc::pid_t;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !leader_exited(pid).unwrap() {
+            assert!(Instant::now() < deadline, "leader did not exit");
+            std::thread::sleep(POLL_INTERVAL);
+        }
+        WAITPID_INTERRUPTS.with(|interrupts| interrupts.set(1));
+        reap_pid(pid);
+        WAITPID_INTERRUPTS.with(|interrupts| assert_eq!(interrupts.get(), 0));
+        // SAFETY: the child was just reaped by `reap_pid`; WNOHANG only checks
+        // that a second wait returns ECHILD and cannot block.
+        let again = unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) };
+        assert_eq!(again, -1, "child was left unreaped");
+        assert_eq!(
+            io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD)
+        );
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 ### Requirement: Portable job inputs and results
 
-The submission parser SHALL validate the version, reject unknown execution fields and ambiguous environments or commands, expose positive one-based shards and require one offering to satisfy all required features. The result schema SHALL represent a terminal rejection with its reason and zero attempts.
+The submission parser SHALL validate the version, reject unknown execution fields and ambiguous environments or commands, expose positive one-based shards and require one offering to satisfy all required features. It SHALL reject control characters in job names, labels, step and service names, image and flake references and cache keys and restore keys, and SHALL bound guest paths to 1024 bytes with components of at most 255 bytes. Result ingestion SHALL reject artifact paths that are not confined relative paths subject to the same byte, component, empty-component, dot-component and control-character rules. The result schema SHALL represent a terminal rejection with its reason and zero attempts.
 
 #### Scenario: Runnable work and unsupported work
 
@@ -16,8 +16,13 @@ The submission parser SHALL validate the version, reject unknown execution field
 
 #### Scenario: Out-of-policy limits and degenerate paths
 
-- **WHEN** a job asks for a run or step timeout above 168 hours or more than 1024 shards, names a guest path that is blank, padded with whitespace or contains a blank, `.` or `..` component, or gives a cache restore key containing a `${` expression
+- **WHEN** a job asks for a run or step timeout above 168 hours or more than 1024 shards, names a guest path that is blank, padded with whitespace, contains a control character, exceeds 1024 bytes (or a component above 255 bytes), or contains a blank, `.` or `..` component, gives a name, label, image, flake or cache key containing a control character, gives a cache restore key containing a `${` expression or a control character, gives a cache key whose `${hash(...)}` names a directory-marked path ending in `/`, or gives a cache key whose `${hash(...)}` file argument contains `$`, `{`, `}`, `(` or `)` (such as a nested `${` expression)
 - **THEN** submission fails before placement
+
+#### Scenario: Unsafe artifact paths in a result
+
+- **WHEN** a received job result contains an artifact path that is absolute, traverses above its root, has an empty or dot component, contains a backslash, drive prefix or control character, or exceeds the path length limits
+- **THEN** result ingestion rejects the result before artifact materialization
 
 ### Requirement: Canonical snapshot identity
 
@@ -27,6 +32,53 @@ The CAS library SHALL encode REAPI Directory objects with entries sorted within 
 
 - **WHEN** two encoders receive the same files, executable bits, child directory references and symlinks in different orders
 - **THEN** they produce identical bytes and the same root digest
+
+### Requirement: Coherent local workspace capture
+
+Local workspace capture SHALL establish one coherent workspace view across
+the complete inventory, including file contents, file kinds, executable
+modes, symlink identities, absent tracked inputs and directory membership.
+The supported protected view is a Unix descriptor rooted at the canonical
+worktree, with no-follow component traversal; capture validates file and
+directory identities and repeats the Git inventory and directory view before
+accepting the root. Platforms without this protected view SHALL fail closed.
+Capture SHALL reject symlinked or otherwise unknown ancestry before reading
+payload bytes, and SHALL return an error when the complete view cannot be
+proven so callers can retry. Capture exclusions SHALL be applied to the
+workspace-relative inventory before opening inputs. Tracked paths hidden by a
+stable file/directory transition SHALL be represented as deletions, except
+gitlinks and other unsupported index kinds, which SHALL be validation errors.
+
+#### Scenario: An ancestor is replaced by an external symlink
+
+- **WHEN** a tracked input's directory ancestor is replaced by a symlink
+  before capture reads the input
+- **THEN** capture rejects the input without following the symlink
+
+#### Scenario: An editor replaces an input during capture
+
+- **WHEN** an editor atomically replaces an input while capture is reading
+- **THEN** capture returns an error for a changed input or captures a complete
+  version of that input
+
+#### Scenario: Multiple inputs change during capture
+
+- **WHEN** tracked files, directory membership, or an absent tracked path
+  changes while capture is reading the workspace
+- **THEN** capture returns an error or the root represents one complete
+  validated workspace view, including every input and deletion
+
+#### Scenario: A tracked directory becomes a file
+
+- **WHEN** a tracked directory is replaced by a regular file
+- **THEN** hidden tracked descendants are treated as deleted and the file is
+  captured at the directory path
+
+#### Scenario: A tracked file becomes a directory
+
+- **WHEN** a tracked file is replaced by a directory containing new inputs
+- **THEN** the old file is treated as deleted and the new descendants are
+  captured
 
 ### Requirement: Verified CAS object storage
 

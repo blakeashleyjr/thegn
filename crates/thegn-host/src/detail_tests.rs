@@ -1467,8 +1467,7 @@ fn status_modal_distinguishes_probe_states() {
     use crate::detail::DaemonSessions;
     let sc = Rect::full(120, 40);
     for (state, want) in [
-        (DaemonSessions::Probing, "probing"),
-        (DaemonSessions::NoDaemon, "inline panes only"),
+        (DaemonSessions::Unknown, "unavailable"),
         (DaemonSessions::Live(vec![]), "none"),
     ] {
         let text = rendered_text(&status_modal_on(&state, sc), sc);

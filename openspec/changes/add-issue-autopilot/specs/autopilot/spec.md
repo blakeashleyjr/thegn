@@ -146,12 +146,21 @@ scope, never a second policy table. Run-state transitions SHALL surface as
 notifications (picked up, PR opened, needs human, done) and as a badge on the
 linked issue's panel rows. Every surface MUST be inert while the feature is
 disabled.
+When autopilot is enabled but the headless runner is unavailable, status SHALL
+expose `unsupported_headless_platform` and its human-readable reason, including
+when no autopilot run has been recorded.
 
 #### Scenario: Status reports the fleet of runs
 
 - **WHEN** a user runs `thegn autopilot status --json`
 - **THEN** every recorded run is reported with its issue, state, worktree,
   branch, attempt count, and pull request number when one exists
+
+#### Scenario: Unsupported platform reports an autopilot hold
+
+- **WHEN** autopilot is enabled on a platform without the headless runner
+- **THEN** status reports `unsupported_headless_platform` and its reason when the run list is empty
+- **AND** pickup leaves claim and attempt records unchanged
 
 #### Scenario: Ambiguous repository paths fail closed
 

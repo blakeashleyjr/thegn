@@ -327,10 +327,16 @@ else. A week is how long you have to notice.
   once the changes are committed or discarded. `--force` retires only its
   landed row ("edited since landing") and leaves the worktree and branch for
   you to remove; nothing collects it afterwards.
-- The sweep runs at startup and after each land. There is no timer, so
-  something that comes due while thegn is closed is collected at the next
+- The sweep runs at startup and after each land. The terminal UI has no timer,
+  so something that comes due while thegn is closed is collected at the next
   launch rather than at the stroke of the deadline.
   Sweep results appear in the status line; an empty startup sweep is silent.
+- The pane daemon also sweeps, with no window open: on its five-minute
+  maintenance pass it reads the queue and sweeps any repository that has a
+  landed worktree past its grace period. That is what collects merged
+  worktrees on a `thegn serve` host nobody launches a UI on. A daemon sweep
+  never forces, logs what it collected, and records a worktree it had to keep
+  as an unread **queue held** notification (once, until you read it).
   **Sweep merged** from the palette reports `merge queue: nothing to sweep`
   when there is nothing to do.
   After an in-app drain or panel land, worktree cleanup results appear as
