@@ -815,43 +815,6 @@ fn builtin_chords() -> &'static [Vec<Chord>] {
     })
 }
 
-/// Most distinct config warnings remembered before the memo is reset, so a
-/// long session that edits its config many times stays bounded.
-const WARN_ONCE_CAP: usize = 256;
-
-#[cfg(test)]
-thread_local! {
-    /// Warnings this thread actually emitted through `warn_once`.
-    static WARNED_IN_THREAD: std::cell::RefCell<Vec<String>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-}
-
-/// Emit a user-config warning once per process. Registry resolution runs on
-/// every host event-loop pass, so a single bad `[keybinds]` chord or
-/// `[[actions]]` entry otherwise logged the same line on every frame.
-fn warn_once(message: String) {
-    use std::collections::HashSet;
-    use std::sync::{Mutex, OnceLock};
-
-    static SEEN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-    {
-        let mut seen = SEEN
-            .get_or_init(|| Mutex::new(HashSet::new()))
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if seen.contains(&message) {
-            return;
-        }
-        if seen.len() >= WARN_ONCE_CAP {
-            seen.clear();
-        }
-        seen.insert(message.clone());
-    }
-    crate::msg::warn(&message);
-    #[cfg(test)]
-    WARNED_IN_THREAD.with(|warned| warned.borrow_mut().push(message));
-}
-
 /// Pre-alpha ids still accepted in `[keybinds]` — the registry was renamed to
 /// the host's action vocabulary (one id per action everywhere: hint strip,
 /// palette, help page, `thegn keys list`) and these are the old spellings.
@@ -933,7 +896,9 @@ pub fn effective_with_keybind_layers(
             if let Some(r) = out.iter_mut().find(|r| r.id == id) {
                 match Chord::parse_loose(chord) {
                     Ok(c) => r.chords = vec![c],
-                    Err(e) => warn_once(format!("[keybinds] {id}: {e}; keeping previous binding")),
+                    Err(e) => crate::msg::warn(&format!(
+                        "[keybinds] {id}: {e}; keeping previous binding"
+                    )),
                 }
             }
         }
@@ -953,14 +918,14 @@ pub fn effective_with_keybind_layers(
                 params: a.params.clone(),
             },
             (Some(_), Some(_)) => {
-                warn_once(format!(
+                crate::msg::warn(&format!(
                     "[[actions]] {}: set exactly one of `run` or `action`; skipped",
                     a.name
                 ));
                 continue;
             }
             (None, None) => {
-                warn_once(format!(
+                crate::msg::warn(&format!(
                     "[[actions]] {}: needs a `run` command or an `action`; skipped",
                     a.name
                 ));
@@ -970,7 +935,7 @@ pub fn effective_with_keybind_layers(
         let chords = match Chord::parse_loose(&a.key) {
             Ok(c) => vec![c],
             Err(e) => {
-                warn_once(format!("[[actions]] {}: {e}; skipped", a.name));
+                crate::msg::warn(&format!("[[actions]] {}: {e}; skipped", a.name));
                 continue;
             }
         };
@@ -1570,28 +1535,6 @@ mod tests {
             BUILTIN_CHORD_PARSES.load(std::sync::atomic::Ordering::SeqCst),
             total
         );
-    }
-
-    #[test]
-    fn bad_user_keybind_warns_once_across_repeated_resolution() {
-        // A bad rebind used to log one warning per resolution, i.e. per host
-        // frame. The probe text is unique to this test.
-        let mut cfg = Config::default();
-        cfg.keybinds
-            .insert("new-worktree".into(), "Bogus warnonceprobe".into());
-        for _ in 0..3 {
-            let acts = effective(&cfg);
-            let nw = acts.iter().find(|a| a.id == "new-worktree").unwrap();
-            assert_eq!(nw.chords[0].to_kdl(), "Alt w");
-        }
-        let hits = WARNED_IN_THREAD.with(|warned| {
-            warned
-                .borrow()
-                .iter()
-                .filter(|m| m.contains("warnonceprobe"))
-                .count()
-        });
-        assert_eq!(hits, 1);
     }
 
     #[test]
