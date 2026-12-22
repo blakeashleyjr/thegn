@@ -143,31 +143,9 @@ pub(crate) fn spawn_fold(fold_tx: &FoldTx, waker: &TerminalWaker, cfg: Config, a
     });
 }
 
-/// Why the repo containing `root` refuses queue work that gates, folds, lands
-/// or enqueues: a refused (ambiguous) trusted overlay, or a
-/// `[workspace.<slug>] merge_queue` block that turned the queue off. The
-/// in-app dispatches are armed on the GLOBAL `enabled` flag only, so every
-/// such entry point resolves the repo layer here, matching the CLI verbs.
-fn repo_queue_refusal(cfg: &Config, root: &Path) -> Option<String> {
-    if let Some(refusal) = cfg.workspace_overlay_refusal(root) {
-        return Some(format!("{}: {refusal}", root.display()));
-    }
-    (!cfg.repo_merge_queue(root).enabled).then(|| {
-        format!(
-            "Merge queue disabled for {} by its [project.*.merge_queue] block",
-            root.display()
-        )
-    })
-}
-
-/// The blocking body of [`spawn_fold`]: refuse a repo whose own queue policy
-/// is off (CLI parity with `thegn integrate`), then run the shared fold.
+/// The blocking body of [`spawn_fold`]: run the shared fold, which enforces the
+/// actual repository's effective queue policy before any DB access or fold.
 fn fold_blocking(cfg: &Config, any_path: &Path) -> anyhow::Result<FoldReport> {
-    if let Some(root) = integrate::main_checkout(any_path)
-        && let Some(refusal) = repo_queue_refusal(cfg, &root)
-    {
-        anyhow::bail!("{refusal}");
-    }
     integrate::fold_active_repo(cfg, any_path)
 }
 
@@ -1631,10 +1609,13 @@ fn conflict_row_status(driver_refusal: Option<&str>) -> MqStatus {
 fn land_ready(cfg: &thegn_core::config::Config, wt: &str) -> DriveMsg {
     // CLI parity with `thegn merge land`: a repo whose own queue policy is off
     // (or whose overlay is refused) never runs its gate or advances its target
-    // from the panel/sidebar, even though the keypress is armed globally.
-    if let Some(root) = integrate::main_checkout(Path::new(wt))
-        && let Some(refusal) = repo_queue_refusal(cfg, &root)
-    {
+    // from the panel/sidebar, even though the keypress is armed globally. Require
+    // a resolved checkout before admitting the operation; never skip the check
+    // on a transient lookup failure.
+    let Some(root) = integrate::main_checkout(Path::new(wt)) else {
+        return DriveMsg::Failed("land: repository root unavailable".into());
+    };
+    if let Some(refusal) = integrate::repo_queue_refusal(cfg, &root) {
         return DriveMsg::Failed(format!("land: {refusal}"));
     }
     let db = Db::open().map_err(|error| error.to_string());
@@ -1650,6 +1631,9 @@ fn land_ready(cfg: &thegn_core::config::Config, wt: &str) -> DriveMsg {
         Some(root) => root,
         None => return DriveMsg::Failed("land: repository root unavailable".into()),
     };
+    if let Some(refusal) = integrate::repo_queue_refusal(cfg, &root) {
+        return DriveMsg::Failed(format!("land: {refusal}"));
+    }
     let push_mode =
         cfg.repo_merge_queue(&root).remote_mode == thegn_core::config::MergeRemoteMode::Push;
     match crate::merge_ops::target_guard_for_mode(db_ref, &root, push_mode) {
@@ -2377,6 +2361,20 @@ mod tests {
         );
         let folded = fold_blocking(&cfg, &repo).expect_err("integrate must refuse");
         assert!(folded.to_string().contains("disabled"), "{folded:#}");
+        let shared_fold = integrate::fold_active_repo(&cfg, &repo)
+            .expect_err("the shared fold entry must refuse without the handler lookup");
+        assert!(
+            shared_fold.to_string().contains("disabled"),
+            "{shared_fold:#}"
+        );
+        let shared_land = match crate::cmd::land::land_branch_pinned_pulled(&cfg, &repo, None) {
+            Ok(_) => panic!("the queue-aware land entry must refuse without the handler lookup"),
+            Err(error) => error,
+        };
+        assert!(
+            shared_land.to_string().contains("disabled"),
+            "{shared_land:#}"
+        );
     }
 
     #[test]
