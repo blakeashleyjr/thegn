@@ -25,8 +25,9 @@ members = [
 ]
 # Belt-and-braces: nothing in-tree lives at these paths, but if a contributor
 # drops a scratch checkout at apps/ or vendor/, cargo must not absorb it into
-# this workspace when a command runs from an arbitrary cwd.
-exclude = ["apps", "vendor", "gui"]
+# this workspace when a command runs from an arbitrary cwd. mobile/ holds
+# standalone Android packages with their own lockfiles.
+exclude = ["apps", "vendor", "mobile", "gui"]
 
 [patch.crates-io]
 # THE-618: preserve cleanup after PTY hangup without a panic in Drop.
