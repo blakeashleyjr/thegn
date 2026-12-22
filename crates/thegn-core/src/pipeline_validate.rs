@@ -176,6 +176,14 @@ const COMPILE_MARKERS: &[&str] = &[
     // Deliberately NOT `fatal error:` on its own: clang and gcc emit that for a
     // missing header, but so does the Go runtime for a deadlock in a test.
     "compilation terminated",
+    // elixir / mix — the per-file banner and the raised compiler exceptions.
+    // Spelled with the `** (` prefix so they cannot collide with prose; the
+    // `elixir` test markers include a bare `** (`, so without these a compile
+    // break was filed as a test failure.
+    "== Compilation error in file",
+    "** (CompileError)",
+    "** (SyntaxError)",
+    "** (TokenMissingError)",
     // generic build drivers
     "ninja: build stopped",
 ];
@@ -424,12 +432,15 @@ pub fn digest(output: &str, class: ValidationClass, matcher: Option<&str>) -> St
         ValidationClass::Inconclusive | ValidationClass::EnvironmentError => &[],
         ValidationClass::Green => unreachable!("handled above"),
     };
-    let markers =
-        if class == ValidationClass::TestFailure && matches!(matcher, Some("rspec" | "ruby")) {
-            RSPEC_DIGEST_MARKERS
-        } else {
-            markers
-        };
+    // Trimmed like `test_failure_markers` trims it, so a matcher that
+    // classified with the rspec rules also digests with them.
+    let markers = if class == ValidationClass::TestFailure
+        && matches!(matcher.map(str::trim), Some("rspec" | "ruby"))
+    {
+        RSPEC_DIGEST_MARKERS
+    } else {
+        markers
+    };
 
     let mut picked: Vec<&str> = Vec::new();
     if markers.is_empty() {
@@ -1021,6 +1032,51 @@ error[E0308]: mismatched types";
         assert!(
             !d.contains("trailer chatter"),
             "fell back to the tail instead of the marker lines: {d}"
+        );
+    }
+
+    #[test]
+    fn an_rspec_digest_trims_the_matcher_like_classify_does() {
+        // `classify` trims the matcher before choosing rules; the digest's
+        // rspec special case did not, so ` rspec ` classified as a test
+        // failure and then digested to the tail instead of the failures.
+        let mut out = String::from("\nFailures:\n\n  1) Widget renders\n");
+        out.push_str("rspec ./spec/widget_spec.rb:12 # Widget renders\n");
+        for i in 0..20 {
+            writeln!(out, "trailer chatter {i}").expect("write to String");
+        }
+        let matcher = Some(" rspec ");
+        assert_eq!(
+            classify(Some(1), false, matcher, &out),
+            ValidationClass::TestFailure
+        );
+        let d = digest(&out, ValidationClass::TestFailure, matcher);
+        assert!(d.contains("rspec ./spec/widget_spec.rb:12"), "{d}");
+        assert!(!d.contains("trailer chatter"), "fell back to the tail: {d}");
+    }
+
+    #[test]
+    fn an_elixir_compile_break_is_a_compile_error_not_a_test_failure() {
+        // The `elixir` test markers include `** (`, which every Mix compile
+        // failure also prints, and no compile marker named Elixir's output.
+        for out in [
+            "Compiling 3 files (.ex)\n\n== Compilation error in file lib/widget.ex ==\n\
+             ** (CompileError) lib/widget.ex:4: undefined function frob/0",
+            "** (CompileError) test/widget_test.exs: cannot compile file (errors have been logged)",
+            "** (SyntaxError) invalid syntax found on lib/widget.ex:3:5:",
+            "** (TokenMissingError) lib/widget.ex:9:1: missing terminator: end",
+        ] {
+            assert_eq!(
+                classify(Some(1), false, Some("elixir"), out),
+                ValidationClass::CompileError,
+                "{out:?}"
+            );
+        }
+        // A genuine ExUnit failure keeps its class.
+        let failure = "  1) test renders (WidgetTest)\n     ** (RuntimeError) boom";
+        assert_eq!(
+            classify(Some(2), false, Some("elixir"), failure),
+            ValidationClass::TestFailure
         );
     }
 

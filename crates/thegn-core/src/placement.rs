@@ -541,6 +541,17 @@ pub struct K8sPlacement {
 }
 
 impl K8sPlacement {
+    /// The bare pod name. `pod` may be written in kubectl's `pod/<name>` (or
+    /// `pods/<name>`) resource form, which `kubectl exec` accepts as-is but
+    /// `run`, `delete pod` and the `pod/…` operands built below do not: they
+    /// would see `pod/pod/<name>`.
+    fn pod_name(&self) -> &str {
+        self.pod
+            .strip_prefix("pods/")
+            .or_else(|| self.pod.strip_prefix("pod/"))
+            .unwrap_or(&self.pod)
+    }
+
     fn base(&self) -> Vec<String> {
         let mut v = vec![self.kubectl.clone()];
         if let Some(c) = &self.context {
@@ -566,7 +577,7 @@ impl K8sPlacement {
         } else if let Some(img) = &self.image {
             v.extend([
                 "run".into(),
-                self.pod.clone(),
+                self.pod_name().to_string(),
                 format!("--image={img}"),
                 "--restart=Never".into(),
                 "--command".into(),
@@ -586,7 +597,7 @@ impl K8sPlacement {
         v.extend([
             "wait".into(),
             "--for=condition=Ready".into(),
-            format!("pod/{}", self.pod),
+            format!("pod/{}", self.pod_name()),
             "--timeout=120s".into(),
         ]);
         v
@@ -605,7 +616,7 @@ impl K8sPlacement {
             None => v.extend([
                 "delete".into(),
                 "pod".into(),
-                self.pod.clone(),
+                self.pod_name().to_string(),
                 "--ignore-not-found".into(),
             ]),
         }
@@ -618,7 +629,7 @@ impl K8sPlacement {
         let mut v = self.base();
         v.extend([
             "port-forward".into(),
-            format!("pod/{}", self.pod),
+            format!("pod/{}", self.pod_name()),
             spec.to_string(),
         ]);
         v
@@ -2188,6 +2199,44 @@ mod tests {
         assert!(Placement::Local.ensure().is_ok());
         assert!(Placement::Local.teardown().is_ok());
         assert!(Placement::Local.port_forward_argv("80").is_none());
+    }
+
+    #[test]
+    fn k8s_lifecycle_argv_accepts_a_pod_resource_form() {
+        // `[env.k8s] pod` is documented as a name or selector, and `kubectl
+        // exec pod/tg` works, but the lifecycle argv prefixed it again:
+        // `kubectl wait pod/pod/tg`, `kubectl delete pod pod/tg`.
+        for spelling in ["pod/tg", "pods/tg"] {
+            let k = K8sPlacement {
+                kubectl: "kubectl".into(),
+                context: None,
+                namespace: None,
+                pod: spelling.into(),
+                container: None,
+                pod_template: None,
+                image: Some("debian:stable".into()),
+            };
+            let ensure = k.ensure_argv().expect("image spawns a pod");
+            assert!(
+                ensure.windows(2).any(|w| w == ["run", "tg"]),
+                "{spelling}: {ensure:?}"
+            );
+            assert!(
+                k.wait_argv().contains(&"pod/tg".to_string()),
+                "{spelling}: {:?}",
+                k.wait_argv()
+            );
+            assert!(
+                k.teardown_argv().windows(2).any(|w| w == ["pod", "tg"]),
+                "{spelling}: {:?}",
+                k.teardown_argv()
+            );
+            assert!(
+                k.port_forward_argv("8080").contains(&"pod/tg".to_string()),
+                "{spelling}: {:?}",
+                k.port_forward_argv("8080")
+            );
+        }
     }
 
     #[test]
