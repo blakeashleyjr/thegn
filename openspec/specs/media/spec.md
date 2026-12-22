@@ -83,16 +83,28 @@ succeeds.
 
 ### Requirement: Queue row labels skip invisible-only fields
 
-Queue row labels MUST treat an artist or title containing no visible content
-after display filtering as absent, falling back to the remaining field or the
-row id without a dangling separator.
+Queue row labels SHALL treat an artist or title containing no visible content
+after display filtering as absent. They MUST fall back to the remaining field,
+or the display-filtered row id when both fields are empty, without a dangling
+separator or empty label.
 
-#### Scenario: Invisible-only queue fields fall back without a dangling separator
+#### Scenario: Invisible-only fields fall back without a dangling separator
 
 - **WHEN** a queue row has an artist or title containing only invisible
   formatting characters
 - **THEN** its label uses the other field, or the row id when both are empty,
   with no leading or trailing separator
+
+#### Scenario: Invisible-only queue title keeps a clean artist label
+
+- **WHEN** a queue row has a visible artist and a title made only of
+  invisible format characters
+- **THEN** the label contains the artist without a trailing separator
+
+#### Scenario: Invisible-only queue fields fall back to the id
+
+- **WHEN** a queue row's artist and title both contain no visible text
+- **THEN** the label falls back to the display-filtered row id
 
 ### Requirement: MPD loop mode reflects repeat and single flags
 
@@ -105,26 +117,15 @@ MUST report `LoopMode::None`.
 - **WHEN** an MPD status reports `repeat: 0` and `single: 1`
 - **THEN** the decoded loop mode is `None`, not `Track`
 
-### Requirement: MPD authentication failures do not echo the password
-
-When the MPD `password` command fails with a server ACK, the backend MUST
-replace it with a fixed authentication-failed error that does not include the
-password or any server-supplied ACK text. Non-ACK authentication failures keep
-their existing error classification.
-
-#### Scenario: Authentication ACK does not echo the password
-
-- **WHEN** the server rejects the configured password with an ACK containing
-  that password
-- **THEN** the connection fails with an error that says authentication failed
-  and does not contain the password
-### Requirement: MPD endpoint and authentication diagnostics are redacted
+### Requirement: MPD authentication failures and endpoint diagnostics are redacted
 
 MPD endpoint resolution SHALL reject unix socket paths containing control
-characters. Authentication failures SHALL report a fixed failure diagnostic
-that does not echo the peer's ACK text or the configured password. Dial
-failure diagnostics SHALL display-filter embedded endpoint text without
-changing the address actually used to connect.
+characters. When the MPD `password` command fails with a server ACK, the
+backend MUST replace it with a fixed authentication-failed diagnostic that
+does not include the password or any server-supplied ACK text. Non-ACK
+authentication failures keep their existing error classification. Dial failure
+diagnostics SHALL display-filter embedded endpoint text without changing the
+address used to connect.
 
 #### Scenario: Unix socket path with control characters is rejected
 
@@ -133,10 +134,10 @@ changing the address actually used to connect.
 - **THEN** endpoint resolution returns an invalid socket path error and never
   dials the path
 
-#### Scenario: MPD authentication ACK cannot echo the password
+#### Scenario: Authentication ACK does not echo the password
 
-- **WHEN** MPD rejects authentication with an ACK that includes the password
-  or other peer-supplied text
+- **WHEN** the server rejects the configured password with an ACK containing
+  that password or other peer-supplied text
 - **THEN** the connection error reports only that MPD authentication failed
   and contains neither the password nor the ACK text
 
@@ -146,21 +147,3 @@ changing the address actually used to connect.
   separators or invisible format characters fails
 - **THEN** the error normalizes or removes those characters from the endpoint
   text while the connection still addresses the configured endpoint
-
-### Requirement: Queue labels use display-filtered fields
-
-Queue row labels SHALL treat an artist or title containing no visible text
-after display filtering as missing. When both fields are missing, the label
-SHALL fall back to the item id instead of rendering a dangling separator or an
-empty label.
-
-#### Scenario: Invisible-only queue title keeps a clean artist label
-
-- **WHEN** a queue row has a visible artist and a title made only of
-  invisible format characters
-- **THEN** the label contains the artist without a trailing separator
-
-#### Scenario: Invisible-only queue fields fall back to the id
-
-- **WHEN** a queue row's artist and title both contain no visible text
-- **THEN** the label falls back to the display-filtered row id

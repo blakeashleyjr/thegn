@@ -112,9 +112,11 @@ co-tenancy, and dedicated exclusivity, so that two concurrent spawns racing
 for the last slot resolve to exactly one winner; the loser MUST re-rank and
 retry bounded times before falling to the exhaustion policy. A reservation
 whose driver dies MUST be swept after a TTL.
-Memory floors and optional memory ceilings MUST be persisted exactly; values
-outside SQLite's signed integer range MUST be rejected before the ledger is
-modified, including for forced pinned reservations.
+Memory floors MUST be persisted exactly, and values outside SQLite's signed
+integer range MUST be rejected before the ledger is modified, including for
+forced pinned reservations. Optional memory ceilings MUST round-trip bit-exact
+as `u64` through the ledger, including values above `i64::MAX`, and guarded
+release MUST compare the observed ceiling using the same bit-exact encoding.
 
 #### Scenario: Two spawns race for the last slot
 
@@ -141,10 +143,17 @@ numeric boundary and is not covered by this in-memory guarantee.
 
 #### Scenario: Unrepresentable memory request leaves the ledger unchanged
 
-- **WHEN** a reservation or forced pin requests a memory floor or optional
-  ceiling greater than `i64::MAX`
+- **WHEN** a reservation or forced pin requests a memory floor greater than
+  `i64::MAX`
 - **THEN** the request is rejected without inserting or replacing a tenancy
   row, and existing reserved totals remain intact
+
+#### Scenario: Oversized optional memory ceiling round-trips and releases
+
+- **WHEN** a reservation or forced pin requests an optional memory ceiling
+  greater than `i64::MAX`
+- **THEN** the stored tenancy reads the ceiling back as the exact same `u64`
+  and a compare-and-swap release matching the observed row succeeds
 
 ### Requirement: Hosts with unknown specs never pack
 
@@ -189,6 +198,32 @@ The controller ceiling MUST compose with the provider's independent
 per-account create ceiling; configuring `max_hosts` MUST NOT replace or weaken
 the provider ceiling. An explicit provider refusal before submission retires
 the controller admission, while an ambiguous create result retains it.
+
+Config validation SHALL warn about a template lane that can never create a
+host: a provider that is not a sizable VPS kind, a `size` that is not a valid
+plan slug, or a `cpu` or `memory` that does not parse. It SHALL warn when an
+entry omits `size` or sets it to `"auto"`: the provider's default plan is
+created, the declared `cpu`/`memory` is still used for capacity accounting,
+and no concrete `provider:size` price entry can match. It SHALL also warn when
+two entries share a provider and size, because a lane is keyed by provider and
+size alone and the two entries then share one host count and one create-failure
+cooldown.
+
+#### Scenario: Inert template lane is reported by config validation
+
+- **WHEN** a `[[placement.autoscale.managed]]` entry has an invalid `size`
+  slug, has an unparseable `cpu` or `memory`, names a provider that is not a
+  sizable VPS kind, or repeats an earlier entry's provider and size
+- **THEN** config validation reports a warning naming
+  `placement.autoscale.managed[<index>]`
+
+#### Scenario: Default-size template lane is reported by config validation
+
+- **WHEN** a `[[placement.autoscale.managed]]` entry omits `size` or sets it
+  to `"auto"`
+- **THEN** config validation reports a warning naming
+  `placement.autoscale.managed[<index>].size` that the provider's default plan
+  is created and capacity/price accounting expects an explicit plan
 
 #### Scenario: Lane failure fails over and fails back
 
@@ -722,6 +757,13 @@ finite, non-negative amount in USD; zero means uncapped. Config validation and
 checked host config admission MUST reject negative or non-finite values and
 name `zone.<name>.budget.limit_compute_cost` in the diagnostic.
 
+The global `[placement] max_monthly_spend` cap and every `[placement.price]`
+rate MUST likewise be finite, non-negative amounts in USD. Config validation
+and checked host config admission MUST reject a negative or non-finite value
+and name `placement.max_monthly_spend` or `placement.price.<key>` in the
+diagnostic, because such a cap reads as uncapped and such a rate meters a paid
+host at zero.
+
 The background placement sync and `placement budget` CLI MUST apply the same
 config reconciliation: positive global and zone caps are written, while
 non-positive global caps, configured zones without a positive cap, and capped
@@ -777,6 +819,13 @@ Provider and worktree ledger scopes are not changed by config reconciliation.
 - **WHEN** a zone's `budget.limit_compute_cost` is negative, NaN, or infinite
 - **THEN** config validation and checked host config admission reject it with
   `zone.<name>.budget.limit_compute_cost` in the diagnostic
+
+#### Scenario: Invalid global spend cap or price rate is refused by config validation
+
+- **WHEN** `[placement] max_monthly_spend` or a `[placement.price]` rate is
+  negative, NaN, or infinite
+- **THEN** config validation rejects it with `placement.max_monthly_spend` or
+  `placement.price.<key>` in the diagnostic
 
 #### Scenario: Relative placement target resolves to its Git worktree root
 

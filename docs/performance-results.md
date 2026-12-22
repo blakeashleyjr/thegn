@@ -5,6 +5,10 @@ Measured numbers only. Nothing here is a target; targets live in
 section records the machine, versions and command, so a number can be reproduced
 or discarded.
 
+## Blocking-pool admission under saturated background work (THE-655)
+
+The checked-in raw records were produced by an earlier harness revision and are retained as historical data only. Corrected paired evidence has not been regenerated, so no latency or sizing conclusion is currently supported. The measurement model, limitations and follow-up are in [pool-sizing-experiment.md](pool-sizing-experiment.md). No default was changed.
+
 ## gix native diff vs Git CLI (THE-673)
 
 ### Method
@@ -197,10 +201,18 @@ With the daemon enabled (next table) the same host idles at 0.012 to 0.024 cores
 
 RSS is the resident set of the host and daemon processes at the sample window
 boundaries; each soak opens a handful of panes (4 to 5 sessions on Linux), so
-daemon RSS includes those panes' scrollback. macOS has no per-thread CPU axis.
-These rows preserve the earlier run's output; the five-minute idle recipe now
-records Darwin thread and descriptor peaks and uses Endpoint Security for both
-processes' spawn counts.
+daemon RSS includes those panes' scrollback. These are 60-second alpha.150
+measurements, not the two-hour THE-3013 soak. The old macOS artifacts predate
+Darwin descriptor/thread sampling and contain `resources: null`; they do not
+establish that Mac resource ceilings passed. Acceptance evidence remains
+pending: run `bash test/perf/cpu-sample.sh --scenario soak-daemon --window-ms
+7200000 --rss-ceiling 210000 --json` from the reviewed commit on Mac and Linux, then append the raw
+JSON, log, machine manifest, commit, completed workload cycle count, fixed RSS
+ceiling, FD and thread readings, and exit status here. Linux also
+measures process starts with strace; macOS reports that axis as unsupported.
+macOS has no per-thread CPU axis. These rows preserve the earlier run's output;
+the five-minute idle recipe records Darwin thread and descriptor peaks and uses
+Endpoint Security for both processes' spawn counts.
 The Linux exit-2 results are real ceiling breaches, recorded rather than
 discarded; one run per cell, so no variance is available.
 

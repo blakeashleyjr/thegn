@@ -537,9 +537,9 @@ listener, as Lead-confined, whatever its scopes. A Lead-confined call:
   sandbox (bwrap, podman, docker, smolmachines or apple). A worktree that
   resolves to `host` (or `systemd`, which only caps resources) is refused with
   a message naming the worktree and its backend. A raw `argv`, an `env`
-  override, a `cwd` outside the worktree, `widen_permissions`, a fork, an
-  in-place `resume` or `continue_last` of a harness session, and prompts over
-  64 KiB are refused.
+  override, a `cwd` outside the worktree, `widen_permissions`, a non-empty
+  per-launch `permissions` grant, a fork, an in-place `resume` or
+  `continue_last` of a harness session, and prompts over 64 KiB are refused.
 - **May type into a worker it opened** (`sessions.input`), to answer a worker
   that is waiting on a question. The daemon records which sessions a
   Lead-confined `sessions.open` launched and allows input only into a live one
