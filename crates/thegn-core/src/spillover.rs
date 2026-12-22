@@ -57,8 +57,17 @@ pub fn classify_spill(status: Option<u16>, error: &str) -> SpillKind {
     match sniff_status(error) {
         Some(402) => SpillKind::Budget,
         Some(429) => SpillKind::Quota,
-        _ => {
-            if error.to_ascii_lowercase().contains("payment") {
+        // A real HTTP status that is neither 402 nor 429 outranks the keyword
+        // fallbacks, like an explicit `status` does.
+        Some(_) => SpillKind::CreateFailure,
+        None => {
+            // Provider messages with no `status <n>` marker: Daytona's
+            // `(429 Too Many Requests)` and Sprites' `rate limited; retry
+            // after N seconds`.
+            let lower = error.to_ascii_lowercase();
+            if lower.contains("too many requests") || lower.contains("rate limit") {
+                SpillKind::Quota
+            } else if lower.contains("payment") {
                 SpillKind::Budget
             } else {
                 SpillKind::CreateFailure
@@ -205,6 +214,26 @@ mod tests {
         assert_eq!(
             classify_spill(Some(402), "connect timeout"),
             SpillKind::Budget
+        );
+    }
+
+    #[test]
+    fn text_status_outranks_payment_keyword_and_provider_quota_shapes_are_quota() {
+        assert_eq!(
+            classify_spill(
+                None,
+                "runner exited with status 127: control call returned status 503: \
+                 payment service unavailable"
+            ),
+            SpillKind::CreateFailure
+        );
+        assert_eq!(
+            classify_spill(None, "daytona create failed (429 Too Many Requests)"),
+            SpillKind::Quota
+        );
+        assert_eq!(
+            classify_spill(None, "sprites: create rate limited; retry after 60 seconds"),
+            SpillKind::Quota
         );
     }
 
