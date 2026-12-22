@@ -3482,25 +3482,55 @@ pub fn provision_check(cfg: &Config, worktree: &str) -> ProvisionCheck {
 /// Worktrees the user pinned to the HOST via the failover `ask` modal's "run on
 /// host" choice — the launch path degrades instead of blocking until an explicit
 /// env retry ([`clear_force_host`]) un-pins it.
+///
+/// Worktree path pins and path-less terminal group-name pins share the registry
+/// but use separate key prefixes, so a terminal named exactly like a pinned
+/// worktree path (or a worktree whose path equals a pinned terminal name) can
+/// never alias the other pin.
 fn force_host_registry() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
     static R: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
         std::sync::OnceLock::new();
     R.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
 }
 
+fn force_host_path_key(worktree: &str) -> String {
+    format!("path\0{worktree}")
+}
+
+fn force_host_name_key(name: &str) -> String {
+    format!("name\0{name}")
+}
+
 /// Pin `worktree` to run on the host for this session (the ask modal's `[h]`).
 pub fn request_force_host(worktree: &str) {
     if let Ok(mut s) = force_host_registry().lock() {
-        s.insert(worktree.to_string());
+        s.insert(force_host_path_key(worktree));
     }
     crate::sandbox_fallback_memo::clear_worktree(worktree);
+}
+
+/// Pin a path-less terminal group `name` to run on the host for this session.
+pub(crate) fn request_force_host_name(name: &str) {
+    if let Ok(mut s) = force_host_registry().lock() {
+        s.insert(force_host_name_key(name));
+    }
+    crate::sandbox_fallback_memo::clear_worktree(name);
 }
 
 /// Whether `worktree` is pinned to the host (see [`request_force_host`]).
 pub(crate) fn force_host_requested(worktree: &str) -> bool {
     force_host_registry()
         .lock()
-        .map(|s| s.contains(worktree))
+        .map(|s| s.contains(&force_host_path_key(worktree)))
+        .unwrap_or(false)
+}
+
+/// Whether a path-less terminal group `name` is pinned to the host
+/// (see `request_force_host_name`).
+pub(crate) fn force_host_name_requested(name: &str) -> bool {
+    force_host_registry()
+        .lock()
+        .map(|s| s.contains(&force_host_name_key(name)))
         .unwrap_or(false)
 }
 
@@ -3537,9 +3567,17 @@ fn auto_chain_names_host(sandbox: &thegn_core::config::SandboxConfig) -> bool {
 /// Un-pin `worktree` from the host so an explicit retry re-attempts the real env.
 pub fn clear_force_host(worktree: &str) {
     if let Ok(mut s) = force_host_registry().lock() {
-        s.remove(worktree);
+        s.remove(&force_host_path_key(worktree));
     }
     crate::sandbox_fallback_memo::clear_worktree(worktree);
+}
+
+/// Un-pin a path-less terminal group `name` from the host.
+pub(crate) fn clear_force_host_name(name: &str) {
+    if let Ok(mut s) = force_host_registry().lock() {
+        s.remove(&force_host_name_key(name));
+    }
+    crate::sandbox_fallback_memo::clear_worktree(name);
 }
 
 /// Clear the failure cooldown for the worktree's provider native exec so a

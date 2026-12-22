@@ -410,7 +410,9 @@ pub(crate) fn handle_sandbox_retry_choice(
                 crate::agent::clear_force_host(&wt);
             }
             if let Some(key) = active_key {
-                crate::agent::clear_force_host(&key.0);
+                if active_pathless {
+                    crate::agent::clear_force_host_name(&key.0);
+                }
                 materialize_failed.remove(&key);
                 prewarm_failed.remove(&key);
             }
@@ -467,7 +469,7 @@ pub(crate) fn handle_sandbox_retry_choice(
             }
             if let Some(key) = active_key {
                 if active_pathless {
-                    crate::agent::request_force_host(&key.0);
+                    crate::agent::request_force_host_name(&key.0);
                 }
                 materialize_failed.remove(&key);
                 prewarm_failed.remove(&key);
@@ -3887,6 +3889,7 @@ mod tests {
     fn run_on_host_pins_a_pathless_terminal_by_group_name() {
         let group_name = "terminal-run-on-host-regression";
         crate::agent::clear_force_host(group_name);
+        crate::agent::clear_force_host_name(group_name);
         let session = Session {
             worktrees: vec![WorktreeGroup::terminal(group_name)],
             active: 0,
@@ -3916,7 +3919,8 @@ mod tests {
             wake_loop.clone(),
             runner.clone(),
         ));
-        assert!(crate::agent::force_host_requested(group_name));
+        assert!(crate::agent::force_host_name_requested(group_name));
+        assert!(!crate::agent::force_host_requested(group_name));
         assert_eq!(
             status,
             "Running on the host (env unavailable) — retry from the env menu"
@@ -3935,7 +3939,8 @@ mod tests {
             wake_loop,
             runner,
         ));
-        assert!(!crate::agent::force_host_requested(group_name));
+        assert!(!crate::agent::force_host_name_requested(group_name));
+        crate::agent::clear_force_host_name(group_name);
         crate::agent::clear_force_host(group_name);
     }
 
@@ -3949,6 +3954,7 @@ mod tests {
         let path = "/tmp/build-host-1/worktree-run-on-host-name-leak";
         crate::agent::clear_force_host(group_name);
         crate::agent::clear_force_host(path);
+        crate::agent::clear_force_host_name(group_name);
         let session = Session {
             worktrees: vec![WorktreeGroup::new(group_name, GroupKind::Branch, path)],
             active: 0,
@@ -3979,9 +3985,128 @@ mod tests {
             !crate::agent::force_host_requested(group_name),
             "a worktree group's name must not be pinned to the host"
         );
+        assert!(
+            !crate::agent::force_host_name_requested(group_name),
+            "a worktree group's name must not be pinned to the host"
+        );
         assert!(halt_dismissed.contains(&(group_name.to_string(), 0)));
         crate::agent::clear_force_host(group_name);
         crate::agent::clear_force_host(path);
+        crate::agent::clear_force_host_name(group_name);
+    }
+
+    #[test]
+    fn retrying_a_worktree_clears_only_its_path_pin() {
+        let group_name = "worktree-retry-name-pin";
+        let path = "/tmp/build-host-1/worktree-retry-name-pin";
+        crate::agent::clear_force_host(path);
+        crate::agent::clear_force_host_name(group_name);
+        crate::agent::request_force_host(path);
+        crate::agent::request_force_host_name(group_name);
+        let session = Session {
+            worktrees: vec![WorktreeGroup::new(group_name, GroupKind::Branch, path)],
+            active: 0,
+            ..Session::default()
+        };
+        let mut materialize_failed = std::collections::HashSet::new();
+        let mut prewarm_failed = std::collections::HashSet::new();
+        let mut halt_dismissed = std::collections::HashSet::new();
+        let mut center_dormant = true;
+        let mut status = String::new();
+        let (start_tx, _start_rx) = tokio::sync::mpsc::unbounded_channel();
+        assert!(handle_sandbox_retry_choice(
+            &menu::MenuChoice::SandboxRetry,
+            &thegn_core::config::Config::default(),
+            &session,
+            Some(std::path::Path::new(path)),
+            &mut materialize_failed,
+            &mut prewarm_failed,
+            &mut halt_dismissed,
+            &mut center_dormant,
+            &mut status,
+            &start_tx,
+            std::sync::Arc::new(|| {}),
+            std::sync::Arc::new(crate::sandbox_start::run),
+        ));
+        assert!(!crate::agent::force_host_requested(path));
+        assert!(
+            crate::agent::force_host_name_requested(group_name),
+            "retrying a worktree must not clear a terminal's name pin"
+        );
+        assert_eq!(status, "Retrying environment bring-up…");
+        crate::agent::clear_force_host_name(group_name);
+        crate::agent::clear_force_host(path);
+    }
+
+    /// Even when a worktree path and a terminal name are the exact same string,
+    /// the two pin kinds stay distinct: pinning one never pins the other.
+    #[test]
+    fn terminal_name_and_worktree_path_pins_do_not_collide() {
+        let shared = "/tmp/build-host-1/equal-pin-identity";
+        crate::agent::clear_force_host(shared);
+        crate::agent::clear_force_host_name(shared);
+        let worktree_session = Session {
+            worktrees: vec![WorktreeGroup::new(
+                "equal-pin-worktree",
+                GroupKind::Branch,
+                shared,
+            )],
+            active: 0,
+            ..Session::default()
+        };
+        let mut materialize_failed = std::collections::HashSet::new();
+        let mut prewarm_failed = std::collections::HashSet::new();
+        let mut halt_dismissed = std::collections::HashSet::new();
+        let mut center_dormant = false;
+        let mut status = String::new();
+        let (start_tx, _start_rx) = tokio::sync::mpsc::unbounded_channel();
+        assert!(handle_sandbox_retry_choice(
+            &menu::MenuChoice::SandboxRunOnHost,
+            &thegn_core::config::Config::default(),
+            &worktree_session,
+            Some(std::path::Path::new(shared)),
+            &mut materialize_failed,
+            &mut prewarm_failed,
+            &mut halt_dismissed,
+            &mut center_dormant,
+            &mut status,
+            &start_tx,
+            std::sync::Arc::new(|| {}),
+            std::sync::Arc::new(crate::sandbox_start::run),
+        ));
+        assert!(crate::agent::force_host_requested(shared));
+        assert!(
+            !crate::agent::force_host_name_requested(shared),
+            "a worktree path pin must not pin a same-named terminal"
+        );
+
+        crate::agent::clear_force_host(shared);
+        let terminal_session = Session {
+            worktrees: vec![WorktreeGroup::terminal(shared)],
+            active: 0,
+            ..Session::default()
+        };
+        assert!(handle_sandbox_retry_choice(
+            &menu::MenuChoice::SandboxRunOnHost,
+            &thegn_core::config::Config::default(),
+            &terminal_session,
+            None,
+            &mut materialize_failed,
+            &mut prewarm_failed,
+            &mut halt_dismissed,
+            &mut center_dormant,
+            &mut status,
+            &start_tx,
+            std::sync::Arc::new(|| {}),
+            std::sync::Arc::new(crate::sandbox_start::run),
+        ));
+        assert!(crate::agent::force_host_name_requested(shared));
+        assert!(
+            !crate::agent::force_host_requested(shared),
+            "a terminal name pin must not pin a worktree at that path"
+        );
+        crate::agent::clear_force_host_name(shared);
+        crate::agent::clear_force_host(shared);
     }
 
     #[test]

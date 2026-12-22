@@ -228,10 +228,11 @@ pub(crate) fn maybe_materialize(
             // what spawns in the live session.
             let (conn, sandbox) = crate::handlers::terminal::live_choice(&gname)
                 .unwrap_or_else(|| crate::run::terminal_launch_for(&gname));
-            // Honor a host pin (the splash Esc-cancel, keyed by group name or
-            // worktree path): drop the sandbox wrap so the retry opens a plain
-            // host shell instead of re-entering the bring-up the user bailed on.
-            let sandbox = if crate::agent::force_host_requested(&gname)
+            // Honor a host pin (the splash Esc-cancel, keyed by terminal group
+            // name or worktree path): drop the sandbox wrap so the retry opens a
+            // plain host shell instead of re-entering the bring-up the user
+            // bailed on.
+            let sandbox = if crate::agent::force_host_name_requested(&gname)
                 || (!wt.is_empty() && crate::agent::force_host_requested(&wt))
             {
                 String::new()
