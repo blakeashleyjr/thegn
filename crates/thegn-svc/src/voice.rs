@@ -173,10 +173,14 @@ impl CommandVoiceProvider {
         } else {
             None
         };
+        let wav_arg = match &wav_file {
+            Some(file) => Some(wav_path_arg(file.path())?),
+            None => None,
+        };
         let command_argv = command_argv
             .into_iter()
-            .map(|arg| match &wav_file {
-                Some(file) if arg == "{wav}" => file.path().to_string_lossy().into_owned(),
+            .map(|arg| match &wav_arg {
+                Some(path) if arg == "{wav}" => path.clone(),
                 _ => arg,
             })
             .collect();
@@ -442,6 +446,17 @@ impl TranscriberWorkers {
     }
 }
 
+/// The temporary WAV path as an argv string. The argv is `String`-typed, so a
+/// non-UTF-8 path (a non-UTF-8 `TMPDIR`) is refused here rather than passed
+/// lossily, which would name a file that does not exist.
+fn wav_path_arg(path: &std::path::Path) -> Result<String, VoiceError> {
+    path.to_str().map(str::to_owned).ok_or_else(|| {
+        VoiceError::Failed(
+            "temporary WAV path is not valid UTF-8; set TMPDIR to a UTF-8 directory".into(),
+        )
+    })
+}
+
 fn try_recv<T, E>(rx: &Receiver<Result<T, E>>) -> Option<Result<T, E>> {
     rx.try_recv().ok()
 }
@@ -599,6 +614,23 @@ mod tests {
         let used_path = std::fs::read_to_string(used_path).unwrap();
         assert!(used_path.ends_with(".wav"));
         assert!(!std::path::Path::new(&used_path).exists());
+    }
+
+    /// A non-UTF-8 temporary path must not reach the transcriber mangled
+    /// (U+FFFD in place of the raw bytes names a different, absent file).
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_temporary_wav_path_is_refused_not_mangled() {
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::path::Path::new(std::ffi::OsStr::from_bytes(b"/tmp/thegn-\xff.wav"));
+        assert!(matches!(
+            wav_path_arg(path),
+            Err(VoiceError::Failed(reason)) if reason.contains("not valid UTF-8")
+        ));
+        assert_eq!(
+            wav_path_arg(std::path::Path::new("/tmp/thegn-voice-1.wav")).unwrap(),
+            "/tmp/thegn-voice-1.wav"
+        );
     }
 
     #[test]

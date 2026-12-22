@@ -221,6 +221,8 @@ pub(super) async fn drive_stream<O: StreamOps>(
 
 /// SIGTERM, wait up to `KILL_GRACE` for a confirmed command exit (forwarding its
 /// last output and exit), then SIGKILL if the log stream is lost or times out.
+/// A log stream that ends cleanly is a confirmed exit, as in `drive_stream`:
+/// its code comes from `StreamOps::wait_exit` and no SIGKILL follows.
 async fn terminate<O: StreamOps>(
     ops: &O,
     logs: &mut tokio::sync::mpsc::Receiver<LogLine>,
@@ -244,7 +246,17 @@ async fn terminate<O: StreamOps>(
                 LogStep::Ignore => {}
             }
         }
-        false
+        // The log stream ended cleanly: the command has exited.
+        let code = match ops.wait_exit().await {
+            Ok(Some(code)) => code,
+            Ok(None) => EXEC_EXIT_STATUS_UNKNOWN,
+            Err(e) => {
+                tracing::debug!(target: "thegn::provider", error = %e, "vercel stream exit wait failed");
+                EXEC_EXIT_STATUS_UNKNOWN
+            }
+        };
+        send_exit(frames_tx, code).await;
+        true
     })
     .await;
     if !matches!(exited, Ok(true))
@@ -510,6 +522,38 @@ mod tests {
         drop(log_tx);
         assert_eq!(drain(&mut sess).await, (Vec::new(), None));
         assert_eq!(fake.calls(), vec![Call::Kill(15), Call::Kill(9)]);
+    }
+
+    /// After a close, a log stream that ends cleanly (the command exited with
+    /// no `Command` line) forwards the exit from `wait_exit` and sends no
+    /// SIGKILL, as a clean end does outside a close.
+    #[tokio::test(start_paused = true)]
+    async fn close_forwards_the_exit_when_the_logs_end_cleanly_in_the_grace() {
+        let fake = Fake {
+            exit: Some(143),
+            ..Fake::default()
+        };
+        let (log_tx, log_rx) = tokio::sync::mpsc::channel(8);
+        let mut sess = spawn_stream(fake.clone(), LogStream::from_receiver(log_rx), "s".into());
+        sess.control.send(ExecControl::Close).await.expect("close");
+        for _ in 0..10_000 {
+            if fake.calls() == vec![Call::Kill(15)] {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            fake.calls(),
+            vec![Call::Kill(15)],
+            "SIGTERM before the logs end"
+        );
+        log_tx
+            .send(LogLine::Stdout(b"bye".to_vec()))
+            .await
+            .expect("log");
+        drop(log_tx);
+        assert_eq!(drain(&mut sess).await, (b"bye".to_vec(), Some(143)));
+        assert_eq!(fake.calls(), vec![Call::Kill(15), Call::Wait]);
     }
 
     #[tokio::test(start_paused = true)]
