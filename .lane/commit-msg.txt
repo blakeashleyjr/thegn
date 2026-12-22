@@ -1,4 +1,4 @@
-fix(merge-cleanup): require complete OCI inspect batches
+fix(merge-cleanup): encode OCI mount sources unambiguously
 
-Reject automatic cleanup when an OCI runtime returns fewer or more terminated container records than the requested IDs, so an omitted container mount cannot be treated as absent.
-Refs: THE-111
+Hex-encode inspected mount paths so carriage returns and other record bytes cannot be mistaken for line framing. Add a Unix regression test for a mounted worktree path ending in a carriage return.
+Refs: HUNT2-bug-host-111
