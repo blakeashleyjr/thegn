@@ -108,7 +108,8 @@ Note two deliberate differences from the other overlays: `Space` is pause here
 top (use `Home` or `G`).
 
 `j`/`k` and the arrows scroll; `PgUp`/`PgDn` page; `Home` and `G` jump to the
-ends. `Esc` or `q` closes, as does a click outside the box.
+ends. `Esc` or `q` closes, as does a click outside the box. `Ctrl-C` closes
+even while the filter or a confirmation is open; it never counts as a typed `c`.
 
 On the **list** tabs — Processes, Disk and Containers — those same
 keys move a **row cursor** rather than the viewport: the highlighted row moves
