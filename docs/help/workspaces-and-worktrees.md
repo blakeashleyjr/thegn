@@ -284,7 +284,9 @@ name, so `feat/a`, `feat-a` and `feat_a` — or two repos that share a basename 
 get distinct checkouts. A digest collision cannot alias two checkouts; it can
 only make a later create refuse. Existing worktrees are never moved and keep
 their longer 64-hex names; they stay where Git has them. A destination that already exists is refused rather than reused, and a rename
-whose `git worktree move` fails rolls the branch rename back. Each rename
+whose `git worktree move` fails rolls the branch rename back. A rename to a
+name beneath an existing branch (such as `tg/new` while `tg` exists) is refused
+without changing anything, after any interrupted rename journal is recovered. Each rename
 writes an owner-only intent record in the repository Git directory; the next
 rename or worktree creation in that repository, and a check at every launch,
 resolve an interrupted move or refuse an ambiguous state, keep the record and

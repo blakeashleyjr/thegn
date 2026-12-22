@@ -44,8 +44,10 @@ headers literally, without turning them into internal page links.
 Every registered help page, including generated pages, SHALL render at 60 and
 100 columns without a panic or a line wider than the requested width. Rendering
 MUST preserve every complete heading and the ordered contents and boundaries
-of code blocks, wrapping long text rather than clipping it. Width checks MUST
-measure the rendered segment runs and repeated fill glyphs. Every rendered
+of code blocks, wrapping long text rather than clipping it. Generated
+keybindings action labels MUST replace control characters with spaces so a
+custom action name cannot split a table row or inject markdown. Width checks
+MUST measure the rendered segment runs and repeated fill glyphs. Every rendered
 internal link MUST resolve to a registered page. Representative index,
 environments and troubleshooting rendered body rows SHALL have golden coverage
 alongside their heading outlines.
@@ -65,6 +67,13 @@ alongside their heading outlines.
   action label in one intact table row
 - **AND** the stable config reference omits `[observe]` tables while preserving
   the prose immediately preceding the next table
+
+#### Scenario: Multiline custom action label stays in one generated row
+
+- **WHEN** a configured `[[actions]]` name contains a line break or other
+  control character
+- **THEN** the generated keybindings page replaces each control character with
+  a space and keeps the label inside one intact two-column table row
 
 ### Requirement: Actions, zones and panel contexts are documented
 
@@ -87,7 +96,9 @@ Keyboard focus with `/` SHALL search all registered help pages using the same
 search engine and ranker as the F1 overlay. The user SHALL be able to move
 through matches and open a result in the docked panel at its matched section.
 The F1 overlay SHALL also open each body result at its matched section, even
-when multiple headings on the page have the same text.
+when multiple headings on the page have the same text. Pressing Enter in the
+F1 overlay with no matching results SHALL keep search open with the typed query
+intact rather than closing search or discarding the query.
 
 #### Scenario: Search from the docked panel
 
@@ -100,3 +111,10 @@ when multiple headings on the page have the same text.
 - **WHEN** a body result is under the second of two headings with identical
   text and the user opens it from the F1 overlay
 - **THEN** the overlay scrolls to the second heading
+
+#### Scenario: Enter without search results keeps the query
+
+- **WHEN** the F1 overlay search has no matching results and the user presses
+  Enter
+- **THEN** search stays open with the typed query intact and the current page
+  remains open
