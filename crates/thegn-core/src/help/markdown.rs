@@ -75,7 +75,11 @@ fn table_cells(line: &str) -> Vec<String> {
                 .rev()
                 .take_while(|&b| b == b'\\')
                 .count();
-            if backslashes % 2 == 0 { without } else { t }
+            if backslashes.is_multiple_of(2) {
+                without
+            } else {
+                t
+            }
         }
         None => t,
     };

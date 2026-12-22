@@ -522,6 +522,10 @@ struct ShellWord {
     value: String,
 }
 
+fn is_shell_operator(ch: char) -> bool {
+    matches!(ch, '|' | '&' | ';' | '<' | '>' | '(' | ')')
+}
+
 /// Parse shell word boundaries and their literal value while retaining source
 /// spans, so option edits do not reformat prompts or unrelated shell syntax.
 fn shell_words_with_spans(command: &str) -> Vec<ShellWord> {
@@ -531,7 +535,7 @@ fn shell_words_with_spans(command: &str) -> Vec<ShellWord> {
     let mut quote = None;
     let mut escaped = false;
     for (index, ch) in command.char_indices() {
-        if start.is_none() && !ch.is_whitespace() {
+        if start.is_none() && !ch.is_whitespace() && !is_shell_operator(ch) {
             start = Some(index);
         }
         if escaped {
@@ -552,12 +556,19 @@ fn shell_words_with_spans(command: &str) -> Vec<ShellWord> {
         match ch {
             '\'' | '"' => quote = Some(ch),
             '\\' => escaped = true,
-            c if c.is_whitespace() => {
+            c if c.is_whitespace() || is_shell_operator(c) => {
                 if let Some(begin) = start.take() {
                     words.push(ShellWord {
                         start: begin,
                         end: index,
                         value: std::mem::take(&mut value),
+                    });
+                }
+                if is_shell_operator(c) {
+                    words.push(ShellWord {
+                        start: index,
+                        end: index + c.len_utf8(),
+                        value: c.to_string(),
                     });
                 }
             }
@@ -1166,6 +1177,23 @@ mod tests {
             kept.contains("-c 'sandbox_mode=\"danger-full-access\"'"),
             "{kept}"
         );
+    }
+
+    #[test]
+    fn codex_provider_sandbox_preserves_attached_redirections_and_prompt() {
+        let codex = harness("codex").expect("registered Codex harness");
+        for command in [
+            "codex exec -sread-only>run.log pwd",
+            r#"codex exec --config 'sandbox_mode="read-only"'>run.log pwd"#,
+        ] {
+            let rewritten = codex
+                .provider_sandbox_command(command)
+                .expect("Codex has provider sandbox policy");
+            assert_eq!(
+                rewritten,
+                r#"codex exec -c 'sandbox_mode="danger-full-access"' >run.log pwd"#
+            );
+        }
     }
 
     // --- caps bitset -------------------------------------------------------

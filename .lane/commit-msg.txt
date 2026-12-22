@@ -1,8 +1,8 @@
-fix(core): harden Codex sandbox rewrite and markdown table parsing
+fix(core): preserve shell operators in Codex sandbox rewrite
 
-Normalize Codex sandbox selectors for provider-VM launches across long
-`--config` and attached `-s` forms while preserving unrelated config
-overrides, and keep escaped trailing pipes, trailing backslashes, and
-following markdown blocks intact in help tables.
+Split unquoted shell operators into their own tokens so sandbox selector
+removal keeps attached redirections and command separators, use
+`is_multiple_of` for the markdown table escape parity check, and document
+the table parsing boundaries in the help spec.
 
 Refs: HUNT2-bug-core-55
