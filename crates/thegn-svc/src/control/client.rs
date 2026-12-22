@@ -398,6 +398,17 @@ fn required_array<'a>(value: &'a Value, field: &str) -> Result<&'a Value> {
     Ok(value)
 }
 
+fn take_required_array(value: &mut Value, field: &str) -> Result<Value> {
+    let field_value = value
+        .get_mut(field)
+        .ok_or_else(|| anyhow!("control response is missing required `{field}` field"))?;
+    anyhow::ensure!(
+        field_value.is_array(),
+        "control response field `{field}` was not an array"
+    );
+    Ok(std::mem::take(field_value))
+}
+
 fn is_json_content_type(value: &str) -> bool {
     value
         .split(';')
@@ -890,13 +901,12 @@ fn view_body_json(body: &str) -> Value {
     serde_json::from_str(body).unwrap_or_else(|_| Value::String(body.to_owned()))
 }
 
-fn parse_session_roster(v: Value) -> Result<Vec<SessionInfo>> {
-    let sessions: Vec<SessionInfo> = serde_json::from_value(
-        v.get("sessions")
-            .context("session roster is missing sessions")?
-            .clone(),
-    )
-    .context("invalid session roster")?;
+fn parse_session_roster(mut v: Value) -> Result<Vec<SessionInfo>> {
+    let sessions_value = v
+        .get_mut("sessions")
+        .ok_or_else(|| anyhow!("session roster is missing sessions"))?;
+    let sessions: Vec<SessionInfo> =
+        serde_json::from_value(std::mem::take(sessions_value)).context("invalid session roster")?;
     anyhow::ensure!(
         sessions.iter().all(|session| !session.id.is_empty()),
         "session roster contains an empty identifier"
@@ -1064,7 +1074,11 @@ impl ControlClient {
                     })
                     .await?;
                 drop(snapshot_tx);
-                send_request(stream, method, path, self.token(), body, connect, max).await
+                let peer = RequestPeer {
+                    host: "thegn-iroh",
+                    token: self.token(),
+                };
+                send_request(stream, method, path, peer, body, connect, max).await
             }
         }
     }
@@ -1089,7 +1103,21 @@ impl ControlClient {
         } else {
             Deadline::Long
         };
-        self.request_with(method, path, body, deadline).await
+        let sent = if is_sessions_open_route(method, path, http_origin) {
+            body.as_ref()
+                .and_then(|body| serde_json::from_value::<OpenSpec>(body.clone()).ok())
+                .map(|spec| super::open_fields::OpenSpecSecurity::security_fields(&spec))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let response = self.request_with(method, path, body, deadline).await?;
+        if sent.is_empty() {
+            return Ok(response);
+        }
+        let info: SessionInfo = serde_json::from_value(response)?;
+        let info = self.refuse_on_skew(&sent, info).await?;
+        Ok(serde_json::to_value(info)?)
     }
 
     /// `GET /health` liveness probe.
@@ -1140,11 +1168,15 @@ impl ControlClient {
                     iroh_control_stream(endpoint, relay),
                 )
                 .await?;
+                let peer = RequestPeer {
+                    host: "thegn-iroh",
+                    token: self.token(),
+                };
                 let (status, value) = send_request(
                     stream,
                     "GET",
                     "/v1/me",
-                    self.token(),
+                    peer,
                     None,
                     connect,
                     self.body_cap(false),
@@ -1194,7 +1226,12 @@ impl ControlClient {
         let v = self
             .request("GET", &session_path(session, "/model")?, None)
             .await?;
-        Ok(serde_json::from_value(v)?)
+        let model: SessionModel = serde_json::from_value(v)?;
+        anyhow::ensure!(
+            model.session_id == session,
+            "session model identity did not match the request"
+        );
+        Ok(model)
     }
 
     /// Apply an ordered semantic layout operation batch.
@@ -1203,7 +1240,14 @@ impl ControlClient {
         let v = self
             .request("POST", &path, Some(serde_json::to_value(request)?))
             .await?;
-        Ok(serde_json::from_value(v)?)
+        let reply: LayoutApplyReply = serde_json::from_value(v)?;
+        if let LayoutApplyReply::Delta { delta } = &reply {
+            anyhow::ensure!(
+                delta.session_id == request.session_id,
+                "layout delta identity did not match the request"
+            );
+        }
+        Ok(reply)
     }
 
     /// Search daemon-retained terminal history; the daemon returns bounded hits only.
@@ -1241,10 +1285,10 @@ impl ControlClient {
     /// ([`ControlRequestError`]; redirects are refused); or the reply has no `worktrees` array or
     /// it does not decode.
     pub async fn worktrees(&self) -> Result<Vec<super::WorktreeInfo>> {
-        let v = self.request_long("GET", "/v1/worktrees", None).await?;
-        Ok(serde_json::from_value(
-            required_array(&v, "worktrees")?.clone(),
-        )?)
+        let mut v = self.request_long("GET", "/v1/worktrees", None).await?;
+        Ok(serde_json::from_value(take_required_array(
+            &mut v, "worktrees",
+        )?)?)
     }
 
     /// Open a session. Every client path that opens one goes through here, so
@@ -1529,8 +1573,8 @@ impl ControlClient {
     /// ([`ControlRequestError`]; redirects are refused); or the reply has no `prs` array or it
     /// does not decode.
     pub async fn pr_status(&self) -> Result<Vec<super::PrStatusRow>> {
-        let v = self.request_long("GET", "/v1/pr/status", None).await?;
-        Ok(serde_json::from_value(required_array(&v, "prs")?.clone())?)
+        let mut v = self.request_long("GET", "/v1/pr/status", None).await?;
+        Ok(serde_json::from_value(take_required_array(&mut v, "prs")?)?)
     }
 
     /// `GET /v1/ci/runs` — cache-first CI run history for a worktree.
@@ -1602,10 +1646,10 @@ impl ControlClient {
     /// ([`ControlRequestError`]; redirects are refused); or the reply has no `rules` array or it
     /// does not decode.
     pub async fn automations_list(&self) -> Result<Vec<super::AutomationRuleInfo>> {
-        let value = self.request("GET", "/v1/automations", None).await?;
-        Ok(serde_json::from_value(
-            required_array(&value, "rules")?.clone(),
-        )?)
+        let mut value = self.request("GET", "/v1/automations", None).await?;
+        Ok(serde_json::from_value(take_required_array(
+            &mut value, "rules",
+        )?)?)
     }
 
     /// `POST /v1/automations/test` — dry-run a rule against a sample event.
@@ -2499,6 +2543,23 @@ fn is_session_wait_route(method: &str, path: &str, http_origin: Option<&str>) ->
         })
 }
 
+fn is_sessions_open_route(method: &str, path: &str, http_origin: Option<&str>) -> bool {
+    if method != "POST" {
+        return false;
+    }
+    let normalized_path = match http_origin {
+        Some(origin) => match origin_request_url(origin, path) {
+            Ok(url) => url.path().to_owned(),
+            Err(_) => return false,
+        },
+        None => path
+            .split_once('?')
+            .map_or(path, |(path, _)| path)
+            .to_owned(),
+    };
+    normalized_path == "/v1/sessions"
+}
+
 fn issue_list_path(filter: &thegn_core::issue::IssueFilter, repo: Option<&str>) -> String {
     let mut path = String::from("/v1/issues");
     let mut params: Vec<String> = Vec::new();
@@ -2652,6 +2713,28 @@ fn status_for_code(code: ControlErrorCode) -> u16 {
     }
 }
 
+/// Bound and sanitize peer-controlled refusal text before it reaches an error
+/// line or UI: control characters could inject terminal escapes and an
+/// unbounded reason could flood the caller.
+fn sanitize_peer_error(text: &str) -> String {
+    const MAX_CHARS: usize = 512;
+    let mut out = String::new();
+    let mut kept = 0usize;
+    let mut truncated = false;
+    for ch in text.chars().filter(|ch| !ch.is_control()) {
+        if kept == MAX_CHARS {
+            truncated = true;
+            break;
+        }
+        out.push(ch);
+        kept += 1;
+    }
+    if truncated {
+        out.push_str("...");
+    }
+    out
+}
+
 /// The error for the server's attach-failure envelope (a JSON text frame sent
 /// instead of the greeting). A current server sends `{"error","code"}` and the
 /// result is a typed [`ControlRequestError`] — the same type an HTTP refusal
@@ -2660,10 +2743,12 @@ fn status_for_code(code: ControlErrorCode) -> u16 {
 fn attach_refusal(text: &str) -> anyhow::Error {
     // best-effort: malformed refusal envelopes stay readable as raw text.
     let body = serde_json::from_str::<Value>(text).ok();
-    let message = body
-        .as_ref()
-        .and_then(|v| v.get("error").and_then(Value::as_str))
-        .map_or_else(|| text.to_string(), str::to_string);
+    let message = sanitize_peer_error(
+        &body
+            .as_ref()
+            .and_then(|v| v.get("error").and_then(Value::as_str))
+            .map_or_else(|| text.to_string(), str::to_string),
+    );
     let code = body
         .as_ref()
         .and_then(|v| v.get("code"))
@@ -3368,6 +3453,19 @@ mod tests {
         assert!(old.downcast_ref::<ControlRequestError>().is_none());
         assert_eq!(old.to_string(), "attach refused: no such session");
         assert_eq!(attach_refusal("plain").to_string(), "attach refused: plain");
+    }
+
+    #[test]
+    fn attach_refusal_strips_control_characters_and_bounds_peer_text() {
+        let typed = attach_refusal("{\"error\":\"bad\\u001b[31mred\",\"code\":\"bad_request\"}");
+        let message = typed.to_string();
+        assert!(!message.chars().any(char::is_control), "{message:?}");
+        assert!(message.contains("bad[31mred"), "{message:?}");
+
+        let plain = attach_refusal(&format!("\u{1b}[2J{}", "x".repeat(2048)));
+        let message = plain.to_string();
+        assert!(!message.chars().any(char::is_control), "{message:?}");
+        assert!(message.chars().count() < 600, "{message}");
     }
 
     #[tokio::test]
@@ -4363,6 +4461,20 @@ mod tests {
             path if path.ends_with("/snapshot") => {
                 client.snapshot("s1").await.map(|_| Value::Bool(true))
             }
+            "/v1/sessions/s1/model" => client
+                .session_model("s1")
+                .await
+                .map(|_| Value::Bool(true)),
+            "/v1/sessions/s1/layout/apply" => client
+                .apply_layout(&ApplyLayoutRequest {
+                    session_id: "s1".into(),
+                    expected_epoch: "epoch".into(),
+                    base_revision: 1,
+                    operation_id: "op".into(),
+                    operations: Vec::new(),
+                })
+                .await
+                .map(|_| Value::Bool(true)),
             _ => client.call_raw("GET", path, None).await,
         };
         server.await.unwrap();
@@ -4590,6 +4702,104 @@ mod tests {
         assert!(
             request_line.starts_with("DELETE /v1/sessions/s-skew "),
             "the refused session must be killed: {request_line}"
+        );
+    }
+
+    /// A security-relevant `OpenSpec` field sent the generic way
+    /// (`thegn api call sessions.open`, MCP, plugin `host.call`) must still
+    /// require the daemon's `honoured` echo: an older daemon ignores the field,
+    /// so `call_raw` kills the fresh session and refuses with `daemon-skew`.
+    #[tokio::test]
+    async fn call_raw_sessions_open_refuses_unhonoured_security_field() {
+        use super::super::open_fields::{DaemonSkew, OpenField};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let reply = serde_json::to_string(&SessionInfo {
+            id: "s-skew".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let server = tokio::spawn(async move {
+            let mut lines = Vec::new();
+            for index in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let header_end = loop {
+                    let mut chunk = [0; 1024];
+                    let n = stream.read(&mut chunk).await.unwrap();
+                    assert!(n > 0, "client closed before sending request");
+                    request.extend_from_slice(&chunk[..n]);
+                    assert!(request.len() <= 64 * 1024, "request headers exceeded bound");
+                    if let Some(end) = request.windows(4).position(|window| window == b"\r\n\r\n") {
+                        break end + 4;
+                    }
+                };
+                let content_length = String::from_utf8_lossy(&request[..header_end])
+                    .lines()
+                    .find_map(|line| {
+                        line.strip_prefix("Content-Length:")
+                            .or_else(|| line.strip_prefix("content-length:"))
+                    })
+                    .and_then(|value| value.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                let needed = header_end.saturating_add(content_length);
+                assert!(needed <= 64 * 1024, "request body exceeded bound");
+                while request.len() < needed {
+                    let mut chunk = [0; 1024];
+                    let n = stream.read(&mut chunk).await.unwrap();
+                    assert!(n > 0, "client closed before sending request body");
+                    request.extend_from_slice(&chunk[..n]);
+                    assert!(request.len() <= 64 * 1024, "request body exceeded bound");
+                }
+                let body = if index == 0 { reply.as_str() } else { "{}" };
+                let header = format!(
+                    concat!(
+                        "HTTP/1.1 200 OK\r\n",
+                        "Content-Type: application/json\r\n",
+                        "Content-Length: {}\r\n",
+                        "Connection: close\r\n\r\n"
+                    ),
+                    body.len()
+                );
+                stream.write_all(header.as_bytes()).await.unwrap();
+                stream.write_all(body.as_bytes()).await.unwrap();
+                lines.push(
+                    String::from_utf8_lossy(&request)
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .to_string(),
+                );
+            }
+            lines
+        });
+        let client = ControlClient::new(ControlAddr::HttpOrigin {
+            origin: format!("http://{addr}"),
+            token: "skew-token".into(),
+        });
+        let body = serde_json::to_value(&OpenSpec {
+            rows: 24,
+            cols: 80,
+            secret_env_file_path: Some("/state/thegn/sandbox-env/pane.env".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let error = client
+            .call_raw("POST", "/v1/sessions", Some(body))
+            .await
+            .expect_err("an unhonoured security field must refuse through call_raw");
+        let skew = error
+            .downcast_ref::<DaemonSkew>()
+            .expect("the refusal stays typed");
+        assert_eq!(skew.missing, vec![OpenField::SecretEnvFile]);
+        let lines = server.await.unwrap();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].starts_with("POST /v1/sessions "), "{lines:?}");
+        assert!(
+            lines[1].starts_with("DELETE /v1/sessions/s-skew "),
+            "the refused session must be killed: {lines:?}"
         );
     }
 
@@ -4887,6 +5097,46 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn session_model_and_layout_delta_require_matching_session_identity() {
+        let model_match = br#"{"session_id":"s1","revision":1,"model":{}}"#;
+        let model_other = br#"{"session_id":"s2","revision":1,"model":{}}"#;
+        let delta_match = br#"{
+            "outcome":"delta",
+            "delta":{
+                "session_id":"s1",
+                "base_revision":1,
+                "revision":2,
+                "operations":[]
+            }
+        }"#;
+        let delta_other = br#"{
+            "outcome":"delta",
+            "delta":{
+                "session_id":"s2",
+                "base_revision":1,
+                "revision":2,
+                "operations":[]
+            }
+        }"#;
+        for origin in [false, true] {
+            for (path, body, expected) in [
+                ("/v1/sessions/s1/model", model_match.as_slice(), true),
+                ("/v1/sessions/s1/model", model_other.as_slice(), false),
+                ("/v1/sessions/s1/layout/apply", delta_match.as_slice(), true),
+                ("/v1/sessions/s1/layout/apply", delta_other.as_slice(), false),
+            ] {
+                let result = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    one_response_client(origin, Some("application/json"), body, path),
+                )
+                .await
+                .expect("identity probe exceeded timeout");
+                assert_eq!(result.is_ok(), expected, "origin={origin}, path={path}");
+            }
+        }
+    }
+
     #[test]
     fn authoritative_roster_rejects_missing_malformed_or_empty_identities() {
         assert!(
@@ -4912,6 +5162,44 @@ mod tests {
         ] {
             assert!(parse_session_roster(invalid).is_err());
         }
+    }
+
+    #[test]
+    fn session_roster_moves_owned_sessions_without_copying_ids() {
+        let session = SessionInfo {
+            id: "roster-session-id-retained".into(),
+            ..Default::default()
+        };
+        let response = serde_json::json!({"sessions": [session]});
+        let source_ptr = response["sessions"][0]["id"]
+            .as_str()
+            .expect("fixture id is a string")
+            .as_ptr();
+        let parsed = parse_session_roster(response).unwrap();
+        assert_eq!(parsed[0].id.as_ptr(), source_ptr);
+    }
+
+    #[test]
+    fn take_required_array_moves_the_field_and_preserves_shape_errors() {
+        let mut response = serde_json::json!({"items": [{"name": "retained-name"}]});
+        let source_ptr = response["items"][0]["name"]
+            .as_str()
+            .expect("fixture name is a string")
+            .as_ptr();
+        let moved = take_required_array(&mut response, "items").unwrap();
+        assert_eq!(moved[0]["name"].as_str().unwrap().as_ptr(), source_ptr);
+        assert!(response["items"].is_null());
+
+        let mut missing = serde_json::json!({});
+        assert!(take_required_array(&mut missing, "items")
+            .unwrap_err()
+            .to_string()
+            .contains("missing required `items` field"));
+        let mut wrong_shape = serde_json::json!({"items": {}});
+        assert!(take_required_array(&mut wrong_shape, "items")
+            .unwrap_err()
+            .to_string()
+            .contains("was not an array"));
     }
 
     #[test]

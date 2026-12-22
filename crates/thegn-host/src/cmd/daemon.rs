@@ -369,11 +369,11 @@ fn stop(cfg: &Config) -> Result<()> {
             &ours,
             stop_deadline,
             |path| async move {
-                ControlClient::new(ControlAddr::Unix(path))
-                    .call_raw("POST", "/v1/daemon/shutdown", None)
-                    .await
-                    .map(|_| ())
-                    .map_err(|error| error.to_string())
+                shutdown_request_outcome(
+                    ControlClient::new(ControlAddr::Unix(path))
+                        .call_raw("POST", "/v1/daemon/shutdown", None)
+                        .await,
+                )
             },
             |path| async move {
                 let health = ControlClient::new(ControlAddr::Unix(path)).health().await;
@@ -429,6 +429,19 @@ fn status_line(prefix: &str, label: &str) -> String {
     format!("{prefix} {}", single_line(label))
 }
 
+/// What one shutdown request means for its listener. A request that proves
+/// nothing is listening any more (the daemon exited between classification and
+/// this request, e.g. a second `daemon stop` racing this one) is not a
+/// refusal: the listener goes on to the wait, whose health probe confirms it
+/// is gone.
+fn shutdown_request_outcome<T>(reply: anyhow::Result<T>) -> std::result::Result<(), String> {
+    match reply {
+        Ok(_) => Ok(()),
+        Err(error) if crate::daemon::client::proves_no_listener(&error) => Ok(()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 fn still_live(health: &anyhow::Result<()>) -> bool {
     match health {
         Ok(()) => true,
@@ -447,8 +460,8 @@ async fn probe_before_deadline<F: Future>(
 mod tests {
     use super::{
         Classified, ShutdownResult, classify_targets, peer_line, probe_before_deadline,
-        shutdown_failures, shutdown_ours, single_line, status_line, still_live, stop_targets,
-        stop_verdict, wait_until_stopped,
+        shutdown_failures, shutdown_ours, shutdown_request_outcome, single_line, status_line,
+        still_live, stop_targets, stop_verdict, wait_until_stopped,
     };
     use std::collections::HashMap;
     use std::path::PathBuf;
@@ -692,6 +705,45 @@ mod tests {
         assert!(still_live(&healthy));
         assert!(still_live(&timeout));
         assert!(!still_live(&refused));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_listener_that_vanished_before_its_shutdown_request_counts_as_stopped() {
+        let gone = PathBuf::from("gone");
+        let refusing = PathBuf::from("refusing");
+        let ours = vec![gone.clone(), refusing.clone()];
+        let results = shutdown_ours(
+            &ours,
+            tokio::time::Instant::now() + Duration::from_secs(3),
+            |path| async move {
+                shutdown_request_outcome::<()>(Err(if path.as_os_str() == "gone" {
+                    anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::ConnectionRefused))
+                        .context("connect to the pane daemon")
+                } else {
+                    anyhow::Error::new(
+                        thegn_svc::control::client::ControlBoundError::RequestTimeout,
+                    )
+                }))
+            },
+            |path| async move {
+                let health: anyhow::Result<()> = Err(anyhow::Error::new(std::io::Error::from(
+                    if path.as_os_str() == "gone" {
+                        std::io::ErrorKind::ConnectionRefused
+                    } else {
+                        std::io::ErrorKind::TimedOut
+                    },
+                )));
+                still_live(&health)
+            },
+        )
+        .await;
+
+        assert_eq!(results[0], (gone, ShutdownResult::Stopped));
+        assert!(
+            matches!(&results[1], (path, ShutdownResult::Refused(_)) if *path == refusing),
+            "a request that failed against a present listener stays a refusal: {results:?}"
+        );
+        assert_eq!(shutdown_request_outcome(Ok(())), Ok(()));
     }
 
     #[tokio::test(start_paused = true)]

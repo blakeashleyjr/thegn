@@ -8,6 +8,7 @@ struct FakeFs {
     identities: HashMap<PathBuf, (u64, u64)>,
     opens: Vec<PathBuf>,
     read_paths: Vec<PathBuf>,
+    identity_reads: usize,
 }
 impl ThermalFs for FakeFs {
     type Handle = PathBuf;
@@ -21,6 +22,7 @@ impl ThermalFs for FakeFs {
     }
     fn entry_identity(&mut self, path: &Path) -> io::Result<(u64, u64)> {
         use std::hash::{Hash, Hasher};
+        self.identity_reads += 1;
         if let Some(identity) = self.identities.get(path) {
             return Ok(*identity);
         }
@@ -211,6 +213,17 @@ fn sample_minute(collector: &mut ThermalZoneCollector<FakeFs>, frame: &mut Monit
             )
             .unwrap();
     }
+}
+
+#[test]
+fn rediscovery_reads_each_zone_directory_identity_once() {
+    let (fs, root) = fixture();
+    let mut collector = ThermalZoneCollector::with_fs(fs, &root);
+    collector.discover(&Env::default());
+    collector.fs.identity_reads = 0;
+    collector.discover(&Env::default());
+    // Five fingerprint entries, two old zone identities and two new ones.
+    assert_eq!(collector.fs.identity_reads, 9);
 }
 
 #[test]

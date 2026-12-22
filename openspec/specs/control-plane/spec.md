@@ -226,7 +226,7 @@ Daemon routing SHALL be the default for local center-tree panes (`[daemon] enabl
 
 A client SHALL be able to warm-reattach to a daemon-owned session and MUST receive the current emulator screen as an initial snapshot followed by a live delta stream, and an inbound pane delta MUST mark only the affected pane dirty so the render plan is `Panes` (a bounded pane diff) rather than a chrome recompose.
 
-When an initial reattach fails because the session is gone (expired, reaped, or the daemon restarted — e.g. after a reboot), the pane MUST degrade to a freshly spawned shell showing the persisted scrollback tail and, when a foreground command was recorded, the relaunch overlay — never an error husk or dead pane. To support this, the daemon SHALL report each session's child pid so the compositor's cwd/foreground-command capture works for daemon panes, and scrollback snapshots SHALL be persisted for daemon panes like host panes.
+When an initial reattach fails because the session is gone (expired, reaped, or the daemon restarted — e.g. after a reboot), the pane MUST degrade to a freshly spawned shell showing the persisted scrollback tail and, when a foreground command was recorded, the relaunch overlay — never an error husk or dead pane. To support this, the daemon SHALL report each session's child pid so the compositor's cwd/foreground-command capture works for daemon panes, and scrollback snapshots SHALL be persisted for daemon panes like host panes. The relaunch overlay SHALL render the command with credential-shaped arguments redacted while preserving the recorded shell-ready command for Enter-to-relaunch.
 
 #### Scenario: Reattach restores live screen
 
@@ -247,6 +247,11 @@ When an initial reattach fails because the session is gone (expired, reaped, or 
 
 - **WHEN** the compositor reattaches a persisted daemon session that no longer exists
 - **THEN** the pane opens a fresh shell in the persisted cwd, repaints the persisted scrollback tail, and arms the relaunch overlay for the recorded foreground command
+
+#### Scenario: Relaunch overlay redacts credential arguments
+
+- **WHEN** the recorded foreground command carries a credential-shaped argument such as `--token=…`, a quoted secret value, an authorization header, or URL userinfo
+- **THEN** the overlay hides the secret value while still showing the relaunch prompt, and pressing Enter replays the original unredacted command
 
 #### Scenario: Daemon pane state is captured for resurrection
 
@@ -494,6 +499,66 @@ requiring UI hydration; in-process mode retains compositor-owned scheduling.
 - **WHEN** a server has no attached clients and no panes
 - **THEN** it remains available and continues provider reaping, measurement, and due-reminder evaluation
 
+### Requirement: Queue workers run in the service without a client
+
+The merge-queue driver, the fold actor, the merged-worktree sweep and the
+PR-queue driver SHALL be runnable by the daemon service and SHALL make progress
+with zero event subscribers and no attached client. A service queue worker MUST
+run off the runtime's async workers, MUST NOT require a terminal waker or a UI
+channel, and SHALL leave its result where a client that attaches later reads
+it: the queue rows, and the notification inbox for settled transitions and
+summaries. Publishing to the event feed is best-effort and a feed with no
+subscriber MUST NOT stop or fail a worker.
+
+The merge-queue driver and the fold actor both move a target ref, so the
+service SHALL run at most one of them per repository at a time, sharing the
+slot `merge.drain` holds for its drain; a second request for the same
+repository is refused, not queued. The sweep SHALL have its own per-repository
+slot. A worker SHALL observe daemon shutdown as cancellation, and a graceful
+shutdown SHALL wait a bounded time for running workers.
+
+Every daemon SHALL sweep merged worktrees on its existing maintenance cadence
+with no timer of its own: one read of the queue table per pass, and Git only
+for a repository that has a local, registered, landed worktree whose grace
+period (`on_landed = "expire"`, `merged_ttl_secs`) has elapsed. The pass at
+daemon start is skipped. A daemon sweep is never forced.
+
+A daemon started in server mode SHALL arm the PR-queue producer whenever
+`[pr_queue] enabled` is on, without `[daemon] headless_producers`, under the
+same single-producer lease and automation pause as an opted-in daemon. A local
+pane daemon SHALL keep the opt-in, and no other producer kind is armed by
+server mode alone.
+
+#### Scenario: A drain finishes with nobody subscribed
+
+- **WHEN** the service drains a repository's merge queue while no client is attached and the event feed has no subscriber
+- **THEN** the queued branch lands, its row reads `landed`, and the landing is in the notification inbox
+
+#### Scenario: The fold actor reports headlessly
+
+- **WHEN** the service batch-folds a repository's queued branches with no subscriber
+- **THEN** the target advances and one summary notification records how many landed and how many were deferred
+
+#### Scenario: One target-ref worker per repository
+
+- **WHEN** a drain or fold is requested for a repository that already has one running in the service
+- **THEN** the request is refused as already running and the queue rows are untouched
+
+#### Scenario: The daemon sweep waits for the grace period
+
+- **WHEN** a landed worktree is still inside `merged_ttl_secs` at a maintenance pass
+- **THEN** the pass runs no Git for its repository and the worktree stays
+
+#### Scenario: A server drives the PR queue without the opt-in
+
+- **WHEN** `thegn serve` starts with `[pr_queue] enabled = true` and `[daemon] headless_producers = false`
+- **THEN** the PR-queue producer is armed and takes the PR-queue lease, and no other producer kind is armed
+
+#### Scenario: A local pane daemon keeps the opt-in
+
+- **WHEN** a local pane daemon starts with `[pr_queue] enabled = true` and `[daemon] headless_producers = false`
+- **THEN** no producer is installed and the terminal UI drives the PR queue
+
 ### Requirement: Paired read-mostly clients can monitor and lightly control an instance
 
 The control API and event feed SHALL support a read-mostly paired client that
@@ -681,6 +746,23 @@ query fields with JSON `null` SHALL be omitted where the route treats them as
 absent; unsupported fields on strict query routes SHALL be retained for handler
 validation, including when their value is null. Other `POST` parameters SHALL
 remain in the JSON body.
+
+### Requirement: Security-relevant OpenSpec fields need a daemon honoured echo
+
+A client open request that sets a security-relevant `OpenSpec` field SHALL be
+accepted only when the daemon's `SessionInfo` reply echoes that field in
+`honoured`. On a missing echo, every client path that opens a session —
+including `thegn api call sessions.open`, MCP generic dispatch, and
+`ControlClient::call_raw` — SHALL kill the freshly opened session and refuse
+with `daemon-skew` naming the missing fields rather than report the session as
+established.
+
+#### Scenario: Generic sessions.open against an older daemon
+
+- **WHEN** `thegn api call sessions.open` sends `secret_env_file_path` to a
+  daemon whose open reply has no matching `honoured` entry
+- **THEN** the client kills the new session and returns `daemon-skew` naming
+  `secret_env_file_path`
 
 ### Requirement: The control wire schema is pinned
 
@@ -876,12 +958,14 @@ authentication requirements.
 
 ### Requirement: Mutating control calls emit audit records
 
-Every control invocation whose required scope is `write`, `git`, `exec` or `admin`,
+Every control invocation whose required scope is anything other than `read`,
 and every authentication or scope rejection, SHALL emit one structured audit
 record on the tracing target `thegn::control::audit` carrying the caller's
 pairing id and label, the capability id, the target resource, and the
-outcome. Records MUST never contain a token secret, and emission MUST be free
-when no tracing subscriber is installed.
+outcome. The target resource SHALL be bounded to at most 256 bytes on a UTF-8
+character boundary, so no transport can log an oversized request target.
+Records MUST never contain a token secret, and emission MUST be free when no
+tracing subscriber is installed.
 
 #### Scenario: A commit from a paired phone is attributable
 
@@ -911,6 +995,13 @@ when no tracing subscriber is installed.
   `agent-hook:<agent>@<worktree>` over HTTP
 - **THEN** the audit record's resource is the worktree; an ordinary push with
   no agent-hook source keeps an empty resource
+- **AND** the delimiter is an `@` in the agent-name portion (which cannot
+  contain `/` or `\`) followed by an absolute worktree path (a leading `/` or
+  `\`, or a Windows drive prefix such as `C:/` or `C:\`), so an agent name
+  containing `@` keeps the whole absolute worktree
+- **AND** a relative worktree path still splits at the first `@`, so an agent
+  name containing `@` followed by a relative path is ambiguous and the worktree
+  is taken from the first `@`
 
 ### Requirement: Sessions record server-side as asciicast
 
@@ -923,11 +1014,23 @@ actor, so it MUST continue while no client is attached and MUST stop
 (finalizing the file) when the session exits. When no recording is active
 the tee MUST cost a single null check per output event — no allocation.
 Resizes are recorded as asciicast resize events. Files live under the
-per-profile recordings directory (directory 0700, files 0600), bounded by a
+per-profile recordings directory (directory 0700, files 0600) unless
+`[recording] dir` is nonblank, in which case it is the destination: the value
+is trimmed and a leading `~` or `~/` SHALL expand to `$HOME`, with the
+remainder always resolved beneath that home, so repeated separators after the
+`~/` cannot escape it. Files are bounded by a
 configured `[recording] max_bytes` cap that finalizes the file rather than
 filling the disk, and the control API returns recording status and path —
 never file content. A session being recorded MUST show a recording indicator
 in any attached UI.
+
+#### Scenario: A configured directory overrides the profile default
+
+- **WHEN** `[recording] dir` is set to a nonblank path, including a leading
+  `~` or `~/`, and a recording starts
+- **THEN** the cast file is written there (still 0600 under an 0700
+  directory) and the reported path names that directory, not the per-profile
+  default
 
 #### Scenario: Recording survives detach
 
@@ -1298,7 +1401,16 @@ shell command. Canonical JSON SHALL sort object keys recursively so equivalent
 parameter objects produce the same signed bytes regardless of insertion order.
 Failed verification, replays, and refused capabilities SHALL
 be dropped with counters visible to doctor/logs; replies to an optional reply
-topic MUST be truncated to a fixed size cap.
+topic MUST be truncated to a fixed size cap and SHALL publish to the configured
+outbound ntfy server and token on `reply_topic` explicitly, independently of
+any named outbound sinks.
+
+#### Scenario: Replies ignore named outbound sinks
+
+- **WHEN** the inbox has `reply_topic` set and outbound push configures named
+  sinks
+- **THEN** command replies target the explicit reply topic on the outbound
+  ntfy server and token, not a named sink
 
 #### Scenario: A signed, allowlisted read command executes
 
@@ -1785,6 +1897,13 @@ defaults, repository overlays, or an unrelated bind-address change.
 - **WHEN** configuration changes the listener from loopback to `0.0.0.0`
   without selecting a supported secure topology or unsafe opt-in
 - **THEN** validation/startup refuses the listener with actionable guidance
+
+#### Scenario: Root-dot localhost stays safe loopback
+
+- **WHEN** a direct loopback listener advertises a root-dot localhost name such
+  as `localhost.` or `thegn.localhost.`
+- **THEN** validation classifies the advertised host as loopback and accepts
+  the plaintext loopback listener
 
 ### Requirement: Every TCP control surface shares confidentiality policy
 
