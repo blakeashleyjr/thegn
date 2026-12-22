@@ -18378,7 +18378,7 @@ async fn event_loop<T: Terminal>(
             model.ctrl_digits_reportable,
             sb.view.sort,
         );
-        model.splash_hints = crate::logotype::splash_hints(keymap.config());
+        model.splash_hints = crate::logotype::splash_hints_with_layers(keymap.keybind_layers());
         // Chords the chrome names inline (see `FrameModel::chord`). Kept to the
         // handful of ids actually mentioned in draw code, not the whole registry.
         model.chord_hints = crate::chrome::INLINE_CHORD_IDS
