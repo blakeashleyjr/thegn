@@ -1,1 +1,10 @@
-Use the current RootedDir::read_regular API for both anchored builder image digests, preserving the held-parent security behavior covered by the swap regression test.
+fix(core): hold closed lanes and refuse unobservable handoffs
+
+pipeline_supervise holds closed lane dispositions (landed, superseded,
+keep) and unrecognized statuses instead of planning a validation run for a
+lane nobody should touch. pipeline_run's verify_report now rejects escaping
+artifact paths even when the supplied facts claim they exist, and reports an
+unknown Git probe or moved snapshot as an unobservable snapshot rather than
+an uncommitted artifact. Adds regressions and an OpenSpec scenario.
+
+Refs: HUNT2-bug-core-74
