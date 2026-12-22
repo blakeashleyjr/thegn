@@ -732,6 +732,55 @@ pub fn forget_with_report(name: &str) -> ForgetReport {
     forget_with_dir_result(name, secrets_dir_path(), keyring_del)
 }
 
+/// Prefix of the per-attempt broker account `thegn env create` stores a pasted
+/// provider token under (the env's `api_key_env` then names that account).
+pub(crate) const ENV_CREATE_ACCOUNT_PREFIX: &str = "thegn-env-create-";
+
+/// The broker account holding the token thegn stored for env `env_name`, read
+/// from that env's `api_key_env` reference: a `keyring:` account or a managed
+/// `file:` token under the secrets directory, owned by this env (an env-create
+/// account, or the legacy account named after the env). `None` when the
+/// reference names a variable, a user file, or another account — removing the
+/// env must never forget a credential thegn did not store for it.
+pub(crate) fn env_token_account(env_name: &str, reference: &str) -> Option<String> {
+    let dir = secrets_dir_path().ok();
+    env_token_account_in(dir.as_deref(), env_name, reference)
+}
+
+fn env_token_account_in(
+    dir: Option<&std::path::Path>,
+    env_name: &str,
+    reference: &str,
+) -> Option<String> {
+    let owned = |account: &str| {
+        !account.is_empty()
+            && (account == env_name || account.starts_with(ENV_CREATE_ACCOUNT_PREFIX))
+    };
+    match SecretRef::parse(reference, BareAs::EnvName) {
+        SecretRef::Keyring { account } => owned(&account).then_some(account),
+        SecretRef::File { path } => {
+            let path = std::path::Path::new(&path);
+            if path.parent()? != dir? {
+                return None;
+            }
+            let file = path.file_name()?.to_str()?;
+            let parsed = file
+                .strip_suffix(".token")
+                .and_then(|stem| stem.rsplit_once('-'))
+                .map(|(account, _)| account.to_string());
+            [Some(env_name.to_string()), parsed]
+                .into_iter()
+                .flatten()
+                .find(|account| {
+                    owned(account)
+                        && (token_name(account).ok().as_deref() == Some(file)
+                            || legacy_token_name(account).ok().as_deref() == Some(file))
+                })
+        }
+        SecretRef::Env { .. } | SecretRef::Literal(_) => None,
+    }
+}
+
 fn forget_with_dir_result(
     name: &str,
     dir: Result<PathBuf>,
@@ -2443,6 +2492,58 @@ mod tests {
     use super::*;
     use std::io::Write;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn env_token_account_names_only_the_token_thegn_stored_for_that_env() {
+        // Regression: removing an env forgot the account named after the env,
+        // but `thegn env create` stores the token under a per-attempt account,
+        // so the real token stayed in the keyring.
+        let dir = std::path::Path::new("/cfg/secrets");
+        let created = format!("{ENV_CREATE_ACCOUNT_PREFIX}42-1700-1");
+        assert_eq!(
+            env_token_account_in(Some(dir), "fly", &format!("keyring:{created}")),
+            Some(created.clone())
+        );
+        let managed = dir.join(token_name(&created).unwrap());
+        assert_eq!(
+            env_token_account_in(Some(dir), "fly", &format!("file:{}", managed.display())),
+            Some(created.clone())
+        );
+        // Legacy layout: the token stored under the env's own name.
+        assert_eq!(
+            env_token_account_in(Some(dir), "team dev", "keyring:team dev"),
+            Some("team dev".into())
+        );
+        let legacy = dir.join(token_name("team dev").unwrap());
+        assert_eq!(
+            env_token_account_in(Some(dir), "team dev", &format!("file:{}", legacy.display())),
+            Some("team dev".into())
+        );
+        // Never a credential thegn did not store for this env.
+        for reference in [
+            "FLY_API_TOKEN",
+            "env:FLY_API_TOKEN",
+            "keyring:work-linear",
+            "file:/home/u/fly.token",
+            "",
+        ] {
+            assert_eq!(
+                env_token_account_in(Some(dir), "fly", reference),
+                None,
+                "{reference}"
+            );
+        }
+        let elsewhere = std::path::Path::new("/other").join(token_name(&created).unwrap());
+        assert_eq!(
+            env_token_account_in(Some(dir), "fly", &format!("file:{}", elsewhere.display())),
+            None
+        );
+        let other = dir.join(token_name("work-linear").unwrap());
+        assert_eq!(
+            env_token_account_in(Some(dir), "fly", &format!("file:{}", other.display())),
+            None
+        );
+    }
 
     #[derive(Clone, Default)]
     struct AuditCapture(Arc<Mutex<Vec<u8>>>);

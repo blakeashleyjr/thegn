@@ -530,15 +530,20 @@ pub(crate) fn effective_token_env(pc: &EnvProviderConfig) -> String {
 }
 
 /// The CONFIRMED env removal (the `env-remove` menu tag): delete the
-/// `[env.<name>]` table from config.toml and forget its stored token
-/// (keyring + secrets file). Returns the user-facing toast.
+/// `[env.<name>]` table from config.toml and forget the token thegn stored for
+/// it (keyring + secrets file). `token_ref` is the env's `api_key_env`: the
+/// stored token lives under the account it names (`thegn env create` uses a
+/// per-attempt account), not under the env name. Returns the user-facing toast.
 pub(crate) fn remove_env_confirmed(
     name: &str,
+    token_ref: &str,
     refresh_tx: &tokio::sync::mpsc::UnboundedSender<crate::hydrate::RefreshKind>,
 ) -> String {
     let path = Config::path();
+    let account = crate::secret::env_token_account(name, token_ref);
     let status = remove_env_confirmed_with(
         name,
+        account.as_deref(),
         |name| thegn_core::config_write::remove_env(&path, name).map_err(|error| error.to_string()),
         crate::secret::forget_with_report,
     );
@@ -548,17 +553,23 @@ pub(crate) fn remove_env_confirmed(
 
 fn remove_env_confirmed_with(
     name: &str,
+    account: Option<&str>,
     remove_config: impl FnOnce(&str) -> Result<(), String>,
     forget_secret: impl FnOnce(&str) -> crate::secret::ForgetReport,
 ) -> String {
     if let Err(error) = remove_config(name) {
         return format!("remove failed: {error}");
     }
-    removed_env_status(name, &forget_secret(name))
+    match account {
+        Some(account) => removed_env_status(name, account, &forget_secret(account)),
+        // The token comes from a variable, a user file, or a credential thegn
+        // did not store for this env: leave it alone.
+        None => format!("removed env '{name}'"),
+    }
 }
 
 /// The status line for a removed env, given how its stored token's removal went.
-fn removed_env_status(name: &str, report: &crate::secret::ForgetReport) -> String {
+fn removed_env_status(name: &str, account: &str, report: &crate::secret::ForgetReport) -> String {
     use crate::secret::{ForgetFileOutcome, ForgetKeyringOutcome};
     let mut has_problems = false;
     match &report.keyring {
@@ -581,12 +592,12 @@ fn removed_env_status(name: &str, report: &crate::secret::ForgetReport) -> Strin
     } else {
         format!(
             "secret may remain; retry: thegn secret rm -- {}",
-            shell_quote(name)
+            shell_quote(account)
         )
     }
 }
 
-/// Quote one env name as a POSIX shell argument for the suggested retry command.
+/// Quote one secret account as a POSIX shell argument for the suggested retry command.
 fn shell_quote(name: &str) -> String {
     format!("'{}'", name.replace('\'', "'\\''"))
 }
@@ -1083,7 +1094,7 @@ mod tests {
             file: ForgetFileOutcome::Absent,
         };
         assert_eq!(
-            removed_env_status("fly", &ok),
+            removed_env_status("fly", "fly", &ok),
             "removed env 'fly' (token forgotten)"
         );
         for report in [
@@ -1100,7 +1111,7 @@ mod tests {
                 file: ForgetFileOutcome::Failed("denied".into()),
             },
         ] {
-            let status = remove_env_confirmed_with("fly", |_| Ok(()), |_| report);
+            let status = remove_env_confirmed_with("fly", Some("fly"), |_| Ok(()), |_| report);
             assert!(status.starts_with("secret may remain; retry:"), "{status}");
             assert!(!status.contains("token forgotten"), "{status}");
             assert!(status.contains("thegn secret rm -- 'fly'"), "{status}");
@@ -1109,7 +1120,8 @@ mod tests {
             keyring: ForgetKeyringOutcome::OutcomeUnknown,
             file: ForgetFileOutcome::Absent,
         };
-        let visible = remove_env_confirmed_with("team dev", |_| Ok(()), |_| report);
+        let visible =
+            remove_env_confirmed_with("team dev", Some("team dev"), |_| Ok(()), |_| report);
         assert_eq!(
             visible,
             "secret may remain; retry: thegn secret rm -- 'team dev'"
@@ -1118,6 +1130,45 @@ mod tests {
             visible.chars().count() <= 60,
             "toast is fully visible: {visible}"
         );
+    }
+
+    #[test]
+    fn remove_forgets_the_account_the_env_token_ref_names_not_the_env_name() {
+        // Regression: `x` forgot the secret account named after the env, while
+        // `thegn env create` stores the token under a per-attempt account the
+        // env's `api_key_env` names, so the token stayed and the toast lied.
+        use crate::secret::{ForgetFileOutcome, ForgetKeyringOutcome, ForgetReport};
+        use std::cell::RefCell;
+        let account = format!("{}1-2-3", crate::secret::ENV_CREATE_ACCOUNT_PREFIX);
+        let resolved = crate::secret::env_token_account("fly", &format!("keyring:{account}"));
+        assert_eq!(resolved.as_deref(), Some(account.as_str()));
+        let forgotten = RefCell::new(Vec::new());
+        let status = remove_env_confirmed_with(
+            "fly",
+            resolved.as_deref(),
+            |_| Ok(()),
+            |name| {
+                forgotten.borrow_mut().push(name.to_string());
+                ForgetReport {
+                    keyring: ForgetKeyringOutcome::Removed,
+                    file: ForgetFileOutcome::Absent,
+                }
+            },
+        );
+        assert_eq!(status, "removed env 'fly' (token forgotten)");
+        assert_eq!(forgotten.borrow().as_slice(), [account]);
+
+        // A token read from a variable is not thegn's to forget, and nothing
+        // stored under the env's name is touched either.
+        let resolved = crate::secret::env_token_account("fly", "FLY_API_TOKEN");
+        assert_eq!(resolved, None);
+        let status = remove_env_confirmed_with(
+            "fly",
+            resolved.as_deref(),
+            |_| Ok(()),
+            |name| panic!("must not forget {name}"),
+        );
+        assert_eq!(status, "removed env 'fly'");
     }
 
     #[test]
