@@ -672,7 +672,7 @@ mod tests {
                     let attempt = worker_attempts.fetch_add(1, Ordering::Relaxed);
                     let mut command = Command::new("/bin/sh");
                     if attempt == 0 {
-                        command.args(["-c", "sleep 30"]);
+                        command.args(["-c", "exec sleep 30"]);
                     } else {
                         command.args(["-c", "exit 0"]);
                     }

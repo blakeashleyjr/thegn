@@ -45,7 +45,9 @@ active helper has remained live through the helper deadline, the dispatcher
 SHALL attempt to terminate and reap that owned helper before resuming delivery
 from its queue. The deadline starts the termination attempt;
 it does not guarantee bounded completion if the platform termination request
-fails while the child remains live.
+fails while the child remains live. If the owned helper has already been reaped
+and only the process-group cleanup signal fails, the dispatcher SHALL treat
+termination as complete and resume delivery instead of quarantining itself.
 
 #### Scenario: Helper exits after the delivery deadline
 
@@ -53,6 +55,13 @@ fails while the child remains live.
   termination succeeds
 - **THEN** the dispatcher reaps it and resumes delivery of the next queued
   notification
+
+#### Scenario: Cleanup signal fails after the helper was reaped
+
+- **WHEN** an overdue desktop helper has been reaped but its process-group
+  cleanup signal fails
+- **THEN** the dispatcher treats termination as complete and resumes delivery
+  of the next queued notification
 
 ### Requirement: Notification age classification
 

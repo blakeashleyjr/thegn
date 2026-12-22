@@ -55,8 +55,12 @@ event loop.
 The background DB writer SHALL contain panics from individual jobs, report a
 failed best-effort job through the dropped-write count and a failed critical
 job through the required-write loss count and notice, then reopen the
-connection before continuing to drain later jobs. A shutdown flush SHALL
-report these losses even when the failed job has already left the queue.
+connection before continuing to drain later jobs. A critical write sent to a
+disconnected writer SHALL restart the writer once and be retried before it is
+counted lost. Replacing a disconnected writer SHALL carry the session's
+accumulated dropped-write and required-write loss totals into the new writer
+so earlier losses remain reported. A shutdown flush SHALL report these losses
+even when the failed job has already left the queue.
 
 #### Scenario: Critical write panics before committing
 
@@ -64,6 +68,13 @@ report these losses even when the failed job has already left the queue.
   jobs remain queued
 - **THEN** shutdown reports one required write lost and the writer continues
   draining the queued jobs and accepting later writes
+
+#### Scenario: Critical write restarts a disconnected writer
+
+- **WHEN** a critical write is sent to a disconnected writer after an earlier
+  required write was already counted lost
+- **THEN** the writer restarts, the retried write is saved, and a drained
+  shutdown still reports the earlier required write lost
 
 ### Requirement: Single versioned SQLite store
 

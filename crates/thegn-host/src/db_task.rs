@@ -198,6 +198,25 @@ fn spawn_writer_shared(open: impl Fn() -> anyhow::Result<Shared> + Send + 'stati
     Writer { tx, state }
 }
 
+/// Spawn a replacement writer for a disconnected channel, preserving the
+/// session's accumulated loss totals while keeping the new writer's queue
+/// reservations and pending slots scoped to its own state.
+fn spawn_writer_replacing(
+    previous: &Writer,
+    open: impl Fn() -> anyhow::Result<Shared> + Send + 'static,
+) -> Writer {
+    let replacement = spawn_writer_shared(open);
+    replacement
+        .state
+        .dropped
+        .store(previous.state.dropped.load(Ordering::Relaxed), Ordering::Relaxed);
+    replacement.state.critical_lost.store(
+        previous.state.critical_lost.load(Ordering::Relaxed),
+        Ordering::Relaxed,
+    );
+    replacement
+}
+
 /// Spawn the writer thread with a connection opener and return its send handle.
 /// Split from [`writer`] so tests can drive [`run`] with an isolated DB.
 #[cfg(test)]
@@ -436,7 +455,8 @@ fn enqueue_recovering(
         Ok(accepted) => return accepted,
         Err(job) => job,
     };
-    *writer = spawn_writer_shared(open);
+    let replacement = spawn_writer_replacing(writer, open);
+    *writer = replacement;
     match enqueue_job(writer, job) {
         Ok(accepted) => accepted,
         Err(_job) => {
@@ -513,7 +533,8 @@ fn persist_critical_recovering(
         Ok(()) => return true,
         Err(job) => job,
     };
-    *writer = spawn_writer_shared(open);
+    let replacement = spawn_writer_replacing(writer, open);
+    *writer = replacement;
     persist_critical_for(writer, job)
 }
 
@@ -800,6 +821,8 @@ mod tests {
             state: Arc::new(QueueState::default()),
         };
         let open_path = path.clone();
+        assert!(!enqueue(&writer, |_db| {}));
+        assert_eq!(writer.state.dropped.load(Ordering::Relaxed), 1);
 
         assert!(enqueue_recovering(
             &mut writer,
@@ -809,6 +832,15 @@ mod tests {
             move || Db::open_at(&open_path).map(|db| Arc::new(Mutex::new(db))),
         ));
         barrier(&writer);
+
+        assert_eq!(writer.state.dropped.load(Ordering::Relaxed), 1);
+        let shutdown = shutdown_flush_for(&writer, Duration::from_secs(5));
+        assert!(shutdown.drained);
+        assert_eq!(shutdown.dropped, 1);
+        assert_eq!(
+            shutdown_notice(&shutdown).as_deref(),
+            Some("thegn: 1 best-effort database write(s) were dropped this session")
+        );
 
         let db = Db::open_at(&path).unwrap();
         assert_eq!(
@@ -831,6 +863,8 @@ mod tests {
             state: Arc::new(QueueState::default()),
         };
         let open_path = path.clone();
+        assert!(!persist_critical_for(&writer, |_db| {}));
+        assert_eq!(writer.state.critical_lost.load(Ordering::Relaxed), 1);
 
         assert!(persist_critical_recovering(
             &mut writer,
@@ -841,7 +875,15 @@ mod tests {
         ));
         barrier(&writer);
 
-        assert_eq!(writer.state.critical_lost.load(Ordering::Relaxed), 0);
+        assert_eq!(writer.state.critical_lost.load(Ordering::Relaxed), 1);
+        let shutdown = shutdown_flush_for(&writer, Duration::from_secs(5));
+        assert!(shutdown.drained);
+        assert_eq!(shutdown.critical_lost, 1);
+        assert!(
+            shutdown_notice(&shutdown)
+                .unwrap()
+                .contains("1 required write(s) lost")
+        );
         let db = Db::open_at(&path).unwrap();
         assert_eq!(
             db.get_ui_state("t", "critical-recovered")
