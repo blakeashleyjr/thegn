@@ -6393,3 +6393,201 @@ fn unset_sprites_headless_withholds_and_names_the_config_key() {
     assert!(notice.contains("ANTHROPIC_API_KEY"));
     assert!(notice.contains("agent logins"));
 }
+
+/// THE-3821: a launch resolves the agent entry's `[[agents]].env` once — the
+/// `file:` secret read and any "did not resolve" warning happen in
+/// `launch_spec_full_with_db_impl`, and the composition reuses that result
+/// instead of reading the secret file from disk a second time.
+#[test]
+fn compose_spec_resolved_reuses_the_callers_expanded_agent_env() {
+    let dir = tempfile::tempdir().expect("secret dir");
+    let secret = dir.path().join("token");
+    let write_secret = |value: &str| {
+        thegn_core::fsperm::write_owner_only_atomic(&secret, value.as_bytes())
+            .expect("owner-only secret");
+    };
+    write_secret("first-read");
+
+    let mut cfg = cfg_with(&[("codex", "codex")], &[]);
+    cfg.agents[0].env.insert(
+        "API_TOKEN".into(),
+        format!("file:{}", secret.to_string_lossy()),
+    );
+    let agent_env = resolved_agent_env(&cfg, "codex", LaunchExtras::default())
+        .expect("configured agent resolves");
+    assert!(agent_env.contains(&("API_TOKEN".into(), "first-read".into())));
+
+    // A second read of the secret file would now observe a different value.
+    write_secret("second-read");
+    let host = outcome_for(None, false, None);
+    let loc = GitLoc::from_db("/wt/x", None);
+    let spec = compose_spec_resolved(
+        &cfg,
+        "/wt/x",
+        None,
+        "codex",
+        &loc,
+        &host,
+        LaunchExtras::default(),
+        CommandAgent::Unresolved,
+        Some(agent_env.as_slice()),
+    )
+    .expect("host pane composes");
+    assert!(
+        spec.env
+            .contains(&("API_TOKEN".into(), "first-read".into())),
+        "composition re-read the secret file: {:?}",
+        spec.env
+    );
+    assert!(
+        !spec
+            .env
+            .contains(&("API_TOKEN".into(), "second-read".into()))
+    );
+
+    // The public entry point still resolves the env itself for callers that
+    // have not (the wizard, tests).
+    let standalone = compose_spec(
+        &cfg,
+        "/wt/x",
+        None,
+        "codex",
+        &loc,
+        &host,
+        LaunchExtras::default(),
+    )
+    .expect("host pane composes");
+    assert!(
+        standalone
+            .env
+            .contains(&("API_TOKEN".into(), "second-read".into()))
+    );
+}
+
+/// Run `f` under a WARN fmt subscriber and return its result with everything it
+/// logged. Used to count secret-expansion attempts without touching the file.
+fn capture_warn_log<T>(f: impl FnOnce() -> T) -> (T, String) {
+    use std::io::{self, Write};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Capture {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    let capture = Capture(Arc::new(Mutex::new(Vec::new())));
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .without_time()
+        .with_ansi(false)
+        .with_writer(capture.clone())
+        .finish();
+    let result = tracing::subscriber::with_default(subscriber, f);
+    let log = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    (result, log)
+}
+
+/// THE-3821: standalone composition expands `[[agents]].env` secrets only at
+/// the original eligibility point — after command selection succeeds. A
+/// permission-refused command must not read the secret file.
+#[test]
+fn compose_spec_skips_agent_env_expansion_when_the_command_is_refused() {
+    let dir = tempfile::tempdir().expect("secret dir");
+    let mut cfg = cfg_with(&[("coder", "pi")], &[]);
+    cfg.agents[0].permissions = vec!["Read".into()];
+    cfg.agents[0].env.insert(
+        "API_TOKEN".into(),
+        format!("file:{}", dir.path().to_string_lossy()),
+    );
+    let host = outcome_for(None, false, None);
+    let loc = GitLoc::from_db("/wt/x", None);
+    let (result, log) = capture_warn_log(|| {
+        compose_spec(
+            &cfg,
+            "/wt/x",
+            None,
+            "coder",
+            &loc,
+            &host,
+            LaunchExtras::default(),
+        )
+    });
+    let error = result.expect_err("permission policy hold refuses the launch");
+    assert!(format!("{error:#}").contains("permission policy hold"), "{error:#}");
+    assert!(
+        !log.contains("file secret refused"),
+        "a refused command must not expand agent env secrets: {log}"
+    );
+}
+
+/// THE-3821: a full host launch expands the agent entry's `file:` secret once
+/// (the provider-home env reads it) and hands the result to composition,
+/// instead of calling the public `compose_spec` wrapper and expanding it a
+/// second time.
+#[test]
+fn launch_spec_full_expands_agent_env_secrets_once() {
+    use thegn_core::config::{Config, SandboxBackend, SandboxConfig};
+    use thegn_core::store::WorkspaceStore;
+
+    let _state = crate::testenv::IsolatedState::new();
+    let dir = tempfile::tempdir().unwrap();
+    let wt = dir.path().to_string_lossy().into_owned();
+    let db = Db::open().unwrap();
+    db.put_worktree("app/wt", &wt, &wt, "main", Some("garbage"), None)
+        .unwrap();
+    drop(db);
+    // An existing directory is refused as a secret file on every platform, so
+    // each expansion attempt emits one "file secret refused" warning.
+    let mut cfg = Config {
+        sandbox: SandboxConfig {
+            backend: SandboxBackend::None,
+            inject_devshell: false,
+            // Host-semantics fixture: a `sealed` profile refuses a host landing.
+            profile: thegn_core::config::SandboxProfile::Hardened,
+            ..SandboxConfig::default()
+        },
+        ..cfg_with(&[("worker", "codex")], &[])
+    };
+    cfg.agents[0].env.insert(
+        "API_TOKEN".into(),
+        format!("file:{}", dir.path().to_string_lossy()),
+    );
+
+    let (result, log) = capture_warn_log(|| {
+        launch_spec_full(
+            &cfg,
+            &wt,
+            None,
+            "worker",
+            false,
+            LaunchExtras {
+                suppress_agent_record: true,
+                ..Default::default()
+            },
+        )
+    });
+    let spec = result.expect("a host launch resolves");
+    assert_eq!(spec.backend, "host");
+    assert_eq!(
+        log.matches("file secret refused").count(),
+        1,
+        "expected exactly one secret expansion attempt: {log}"
+    );
+}
