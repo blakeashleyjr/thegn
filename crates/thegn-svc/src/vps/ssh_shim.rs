@@ -160,12 +160,34 @@ async fn run_script(argv: &[String], script: &str) -> Result<RawOutput> {
 }
 
 /// A remote `cat`'s result as file bytes: stdout only, so a warning on stderr
-/// can never be appended to the file contents.
+/// can never be appended to the file contents. A failure names the remote
+/// reason (stderr) so a missing file and a refused connection are told apart.
 fn read_result(path: &str, raw: RawOutput) -> Result<Vec<u8>> {
     if raw.code == 0 {
         Ok(raw.stdout)
     } else {
-        Err(anyhow!("read {path}: exit {}", raw.code))
+        Err(read_failure(path, raw.code, &raw.stderr))
+    }
+}
+
+fn read_failure(path: &str, code: i32, stderr: &[u8]) -> anyhow::Error {
+    let reason = String::from_utf8_lossy(stderr);
+    let reason = reason.trim();
+    if reason.is_empty() {
+        anyhow!("read {path}: exit {code}")
+    } else {
+        anyhow!("read {path}: exit {code}: {reason}")
+    }
+}
+
+/// `path` as a shell word that a command can never take for an option: a
+/// relative path starting with `-` is prefixed with `./` (needed by `find`,
+/// which has no `--` for its starting points).
+fn path_operand(path: &str) -> String {
+    if path.starts_with('-') {
+        thegn_core::util::sh_quote(&format!("./{path}"))
+    } else {
+        thegn_core::util::sh_quote(path)
     }
 }
 
@@ -393,8 +415,8 @@ impl SshShim {
     /// Read a remote file's bytes; `Err` when missing (the provision-marker
     /// contract: a missing marker must be an error, not empty bytes).
     pub async fn read(&self, path: &str) -> Result<Vec<u8>> {
-        let p = thegn_core::util::sh_quote(path);
-        let raw = self.run_raw(&format!("cat {p}\n")).await?;
+        let p = path_operand(path);
+        let raw = self.run_raw(&format!("cat -- {p}\n")).await?;
         read_result(path, raw)
     }
 
@@ -438,7 +460,17 @@ impl SshShim {
             Ok(()) => {}
             Err(error) => tracing::debug!(%error, "ssh stdin feeder task failed"),
         }
-        drop(stderr_reader.await);
+        let stderr = match stderr_reader.await {
+            Ok(Ok((stderr, _dropped))) => stderr,
+            Ok(Err(error)) => {
+                tracing::debug!(%error, "ssh stderr read failed");
+                Vec::new()
+            }
+            Err(error) => {
+                tracing::debug!(%error, "ssh stderr reader task failed");
+                Vec::new()
+            }
+        };
         let Some(bytes) = head.context("read ssh stdout")? else {
             anyhow::bail!("read {path}: the file exceeds the {max}-byte limit");
         };
@@ -446,7 +478,7 @@ impl SshShim {
         if code == 0 {
             Ok(bytes)
         } else {
-            Err(anyhow!("read {path}: exit {code}"))
+            Err(read_failure(path, code, &stderr))
         }
     }
 
@@ -470,7 +502,7 @@ impl SshShim {
 
     /// List a remote directory (GNU `find`, one level).
     pub async fn list_dir(&self, path: &str) -> Result<Vec<crate::provider::FileEntry>> {
-        let p = thegn_core::util::sh_quote(path);
+        let p = path_operand(path);
         let script = format!("find {p} -maxdepth 1 -mindepth 1 -printf '%y\\t%s\\t%f\\0'");
         let raw = self.run_raw(&format!("{script}\n")).await?;
         if raw.code != 0 {
@@ -481,8 +513,8 @@ impl SshShim {
 
     /// Delete a remote path recursively (idempotent).
     pub async fn delete(&self, path: &str) -> Result<()> {
-        let p = thegn_core::util::sh_quote(path);
-        let raw = self.run_raw(&format!("rm -rf {p}\n")).await?;
+        let p = path_operand(path);
+        let raw = self.run_raw(&format!("rm -rf -- {p}\n")).await?;
         if raw.code == 0 {
             Ok(())
         } else {
@@ -769,6 +801,87 @@ mod tests {
             _dir: dir,
             original_path,
         }
+    }
+
+    /// A fake `ssh` that ignores its arguments and runs the streamed script
+    /// with a real `/bin/sh -s` inside `workdir` (never the test's own cwd).
+    #[cfg(unix)]
+    fn local_exec_ssh(workdir: &std::path::Path) -> FakeSsh {
+        use std::os::unix::fs::PermissionsExt;
+
+        let lock = FAKE_SSH_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = tempfile::tempdir().unwrap();
+        let executable = dir.path().join("ssh");
+        std::fs::write(
+            &executable,
+            format!(
+                "#!/bin/sh\ncd {} || exit 98\nexec /bin/sh -s\n",
+                thegn_core::util::sh_quote(workdir.to_str().unwrap())
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let original_path = std::env::var_os("PATH");
+        let mut path = dir.path().as_os_str().to_os_string();
+        path.push(":");
+        if let Some(original) = &original_path {
+            path.push(original);
+        }
+        // SAFETY: tests using the fake ssh are serialized by FAKE_SSH_LOCK.
+        unsafe { std::env::set_var("PATH", path) };
+        FakeSsh {
+            _lock: lock,
+            _dir: dir,
+            original_path,
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn file_ops_never_take_a_dash_leading_path_for_an_option() {
+        let work = tempfile::tempdir().unwrap();
+        std::fs::write(work.path().join("-n"), b"payload").unwrap();
+        std::fs::create_dir(work.path().join("-sub")).unwrap();
+        std::fs::write(work.path().join("-sub").join("inner"), b"abc").unwrap();
+        std::fs::write(work.path().join("-victim"), b"x").unwrap();
+        let _fake_ssh = local_exec_ssh(work.path());
+        let shim = fake_shim();
+
+        // `cat -n` would number an empty stdin and "succeed" with no bytes.
+        assert_eq!(shim.read("-n").await.unwrap(), b"payload");
+        // `find -sub ...` is an unknown predicate, not a starting point.
+        assert_eq!(
+            shim.list_dir("-sub").await.unwrap(),
+            vec![crate::provider::FileEntry {
+                name: "inner".into(),
+                is_dir: false,
+                size: 3,
+            }]
+        );
+        // `rm -rf -victim` is an invalid option and leaves the file behind.
+        shim.delete("-victim").await.unwrap();
+        assert!(!work.path().join("-victim").exists());
+        assert!(work.path().join("-n").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_reads_report_the_remote_reason() {
+        let work = tempfile::tempdir().unwrap();
+        let _fake_ssh = local_exec_ssh(work.path());
+        let shim = fake_shim();
+
+        let error = shim.read("absent-file").await.unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("absent-file: exit"), "{message}");
+        assert!(message.contains("No such file"), "{message}");
+
+        let error = shim.read_limited("absent-file", 64).await.unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("absent-file: exit"), "{message}");
+        assert!(message.contains("No such file"), "{message}");
     }
 
     #[cfg(unix)]
