@@ -198,9 +198,16 @@ fn openai_messages_to_anthropic(msgs: &[Value]) -> Vec<Value> {
             }
             _ => {
                 // user or anything else collapses to a user text message.
+                // Anthropic rejects an empty text block (e.g. a turn whose
+                // only parts were images, which the bridge drops), so use the
+                // same single-space placeholder as an empty assistant turn.
+                let mut text = openai_text(m.get("content"));
+                if text.is_empty() {
+                    text = " ".to_string();
+                }
                 out.push(json!({
                     "role": "user",
-                    "content": [{"type": "text", "text": openai_text(m.get("content"))}],
+                    "content": [{"type": "text", "text": text}],
                 }));
             }
         }
@@ -900,6 +907,23 @@ mod tests {
         let out = openai_to_anthropic(raw, "c").unwrap();
         let msgs = out["messages"].as_array().unwrap();
         assert_eq!(msgs[0]["content"][0]["text"], json!(" "));
+    }
+
+    #[test]
+    fn empty_user_turn_never_sends_an_empty_text_block() {
+        let raw = br#"{"model":"m","messages":[
+            {"role":"user","content":[{"type":"image_url","image_url":{"url":"data:x"}}]},
+            {"role":"assistant","content":"ok"},
+            {"role":"user","content":""},
+            {"role":"assistant","content":"ok"},
+            {"role":"user","content":null}
+        ]}"#;
+        let out = openai_to_anthropic(raw, "c").unwrap();
+        let msgs = out["messages"].as_array().unwrap();
+        for i in [0, 2, 4] {
+            assert_eq!(msgs[i]["role"], json!("user"));
+            assert_eq!(msgs[i]["content"][0]["text"], json!(" "), "message {i}");
+        }
     }
 
     #[test]
