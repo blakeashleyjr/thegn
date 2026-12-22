@@ -387,7 +387,10 @@ impl PlacementStore for Db {
                 observed.req.cpu_floor_milli as i64,
                 sql_u64(observed.req.mem_floor_mb),
                 observed.req.cpu_ceiling_milli.map(|v| v as i64),
-                observed.req.mem_ceiling_mb.map(sql_u64),
+                // Same bit-exact encoding `tenancy_reserve`/`tenancy_force`
+                // store (and `tenancy_from` decodes): saturating here would
+                // never match a stored ceiling above `i64::MAX`.
+                observed.req.mem_ceiling_mb.map(|v| v as i64),
                 now,
             ],
         )?;
@@ -1098,6 +1101,24 @@ mod tests {
         let current = db.tenancy_for("sb").unwrap().unwrap();
         assert_eq!(current.host, replacement_host);
         assert_eq!(current.state, TenancyState::Reserved);
+    }
+
+    #[test]
+    fn release_if_matches_releases_a_row_with_an_oversized_memory_ceiling() {
+        // The ceiling is stored bit-exact (`v as i64`), so the observed row
+        // read back via `tenancy_for` must match it; a saturating bind made
+        // the guarded release a permanent no-op for such rows.
+        let db = db();
+        let host = HostId::named("box");
+        let mut request = ten("big-ceiling", &host, "", TenancyMode::Packed, 1, 1);
+        request.req.mem_ceiling_mb = Some(u64::MAX);
+        db.tenancy_reserve(&request, (100, 100), 1).unwrap();
+        let observed = db.tenancy_for("big-ceiling").unwrap().unwrap();
+
+        assert!(db.tenancy_release_if_matches(&observed, 2).unwrap());
+        let row = db.tenancy_for("big-ceiling").unwrap().unwrap();
+        assert_eq!(row.state, TenancyState::Released);
+        assert_eq!(db.reserved_totals(&host).unwrap().tenants, 0);
     }
 
     #[test]
