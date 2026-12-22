@@ -330,12 +330,19 @@ the repo's merge target). `--json` emits one JSON object with each worktree's
 class. A bare `wt prune` is refused.
 
 A worktree is kept when it is the primary checkout, holds the target branch,
-is bound to a provider sandbox, is locked in Git, has a detached HEAD, has
-patch-equivalent, unique, or unknown commits without `--cherry`, has unique or
-unknown commits with `--cherry`, has a branch tip equal to the target without
-`--cherry`, has uncommitted or untracked files, has a process running inside
-it (Linux only), is held by a live session or dispatch, or is referenced by a
-queued or running fleet lane or a merge-queue row. Only with
+is bound to a provider sandbox, is locked in Git, or has a detached HEAD.
+Merge eligibility depends on the selected pruning mode: default mode accepts
+branches whose tips are ancestors of the target; `--cherry` also accepts
+patch-equivalent and empty branches; `--contained` also accepts branches whose
+changes are already present in the target tree or a local branch merged into
+the target; and `--merged-into` accepts branches whose exact tips are ancestors
+of any selected base. Branches classified `unique` or `unknown` remain
+ineligible. A clean branch whose tip equals the target is kept unless it is
+merged into a selected `--merged-into` base or `--cherry` is enabled and
+classifies it as `empty`. A worktree is also kept when it has uncommitted or
+untracked files, has a process running inside it (Linux only), is held by a
+live session or dispatch, or is referenced by a queued or running fleet lane
+or a merge-queue row. Only with
 `--ignore-thegn-metadata` are untracked files under the worktree's root
 `.thegn/` metadata directory treated as disposable (tracked changes there still
 keep it); on apply, that directory is removed only after its canonical path is
