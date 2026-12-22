@@ -307,7 +307,7 @@ mod tests {
         // to the next interval from that same sample.
         let (fired, advanced) = wake_advance(&rules, &advanced, due, anchor);
         assert_eq!(fired, vec!["every-minute".to_string()]);
-        assert_eq!(advanced.get("every-minute"), Some(&due + 60));
+        assert_eq!(advanced.get("every-minute").copied(), Some(due + 60));
     }
 
     /// THE-3415: both the replacement and the old task can be exiting when
