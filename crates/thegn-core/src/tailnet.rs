@@ -179,6 +179,51 @@ impl HostCandidate {
     }
 }
 
+/// Why [`select_candidate`] could not pick exactly one candidate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CandidateSelectError {
+    /// Nothing matched the selector.
+    NotFound,
+    /// More than one candidate matched; carries their FQDNs so the user can
+    /// re-run with an unambiguous one.
+    Ambiguous(Vec<String>),
+}
+
+/// Resolve a promotion selector to exactly one candidate. An exact FQDN match
+/// wins; otherwise the short name must match exactly one candidate.
+///
+/// The short name is the device-reported `HostName`, which any tailnet member
+/// chooses for itself, so a peer can claim another machine's short name. Taking
+/// the first match would let it win `--promote nuc` whenever its FQDN sorts
+/// first; an ambiguous selector is refused instead.
+pub fn select_candidate<'a>(
+    candidates: &'a [HostCandidate],
+    sel: &str,
+) -> Result<&'a HostCandidate, CandidateSelectError> {
+    let s = sel.trim();
+    let pick = |hits: Vec<&'a HostCandidate>| match hits.as_slice() {
+        [] => Err(CandidateSelectError::NotFound),
+        [one] => Ok(*one),
+        many => Err(CandidateSelectError::Ambiguous(
+            many.iter().map(|c| c.fqdn.clone()).collect(),
+        )),
+    };
+    match pick(
+        candidates
+            .iter()
+            .filter(|c| c.fqdn.eq_ignore_ascii_case(s))
+            .collect(),
+    ) {
+        Err(CandidateSelectError::NotFound) => pick(
+            candidates
+                .iter()
+                .filter(|c| c.name.eq_ignore_ascii_case(s))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
 /// A parsed `tailscale status --json` capture — control-plane-agnostic (a
 /// headscale `login_server` produces the identical schema).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -369,6 +414,23 @@ fn cap_is_ssh(cap: &str) -> bool {
     cap.contains("cap/ssh")
 }
 
+/// Drop control characters from a control-plane string. Candidate fields are
+/// printed verbatim by `thegn host discover` and the doctor probe, so an
+/// escape sequence in a peer's `HostName` or `OS` must never reach the
+/// terminal.
+fn strip_control(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control()).collect()
+}
+
+/// Whether `fqdn` is a plain DNS host name that is safe to persist as an ssh
+/// destination. A promoted FQDN is written to the state DB, whose host defs
+/// skip config validation, and later handed to ssh as a positional argument:
+/// a name such as `-oProxyCommand=…` would be parsed as an ssh option.
+fn is_safe_ssh_host(fqdn: &str) -> bool {
+    !fqdn.contains('@')
+        && crate::config_validate::validate_ssh_host_setting("tailnet peer", fqdn).is_ok()
+}
+
 impl RawPeer {
     fn ssh_advert(&self) -> SshAdvert {
         // Any positive signal wins.
@@ -396,14 +458,14 @@ impl RawPeer {
         let fqdn = self
             .dns_name
             .as_deref()
-            .map(|d| d.trim().trim_end_matches('.').to_string())
+            .map(|d| strip_control(d.trim().trim_end_matches('.')))
             .filter(|d| !d.is_empty())
             .or_else(|| {
                 self.host_name
                     .as_deref()
                     .map(str::trim)
                     .filter(|h| !h.is_empty())
-                    .map(str::to_string)
+                    .map(strip_control)
             })
             .unwrap_or_default();
         let name = self
@@ -411,30 +473,39 @@ impl RawPeer {
             .as_deref()
             .map(str::trim)
             .filter(|h| !h.is_empty())
-            .map(str::to_string)
+            .map(strip_control)
             .unwrap_or_else(|| fqdn.split('.').next().unwrap_or_default().to_string());
         let ssh = self.ssh_advert();
         let node_id = self
             .id
             .filter(|s| !s.trim().is_empty())
             .or(self.public_key)
+            .map(|id| strip_control(&id))
             .unwrap_or_default();
+        let clean_all = |v: Option<Vec<String>>| -> Vec<String> {
+            v.unwrap_or_default()
+                .iter()
+                .map(|s| strip_control(s))
+                .collect()
+        };
         HostCandidate {
             name,
             fqdn,
-            os: self.os.unwrap_or_default(),
+            os: self.os.as_deref().map(strip_control).unwrap_or_default(),
             online: self.online.unwrap_or(false),
-            tags: self.tags.unwrap_or_default(),
+            tags: clean_all(self.tags),
             node_id,
             ssh,
-            tailnet_ips: self.tailscale_ips.unwrap_or_default(),
+            tailnet_ips: clean_all(self.tailscale_ips),
         }
     }
 }
 
 /// Parse a `tailscale status --json` capture into a [`TailnetStatus`]. Pure:
 /// operates only on the bytes. Peers are returned sorted by FQDN so the output
-/// is deterministic (the wire `Peer` map is unordered).
+/// is deterministic (the wire `Peer` map is unordered). A peer whose FQDN is
+/// not a plain DNS host name (empty, option-shaped, or carrying `@`, spaces or
+/// shell text) is dropped: it could not be promoted to a safe ssh target.
 pub fn parse_status_json(bytes: &str) -> Result<TailnetStatus, TailnetParseError> {
     let raw: RawStatus =
         serde_json::from_str(bytes).map_err(|e| TailnetParseError::Json(e.to_string()))?;
@@ -450,10 +521,11 @@ pub fn parse_status_json(bytes: &str) -> Result<TailnetStatus, TailnetParseError
         .into_values()
         .take(MAX_PEERS)
         .map(RawPeer::into_candidate)
+        .filter(|c| is_safe_ssh_host(&c.fqdn))
         .collect();
     peers.sort_by(|a, b| a.fqdn.cmp(&b.fqdn).then_with(|| a.node_id.cmp(&b.node_id)));
     let tailnet = raw.current_tailnet;
-    let opt = |s: Option<String>| s.map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    let opt = |s: Option<String>| s.map(|v| strip_control(v.trim())).filter(|v| !v.is_empty());
     let tailnet_name = opt(tailnet.as_ref().and_then(|t| t.name.clone()));
     let magic_dns_suffix = opt(raw
         .magic_dns_suffix
@@ -463,7 +535,11 @@ pub fn parse_status_json(bytes: &str) -> Result<TailnetStatus, TailnetParseError
         .or_else(|| tailnet.and_then(|t| t.control_url)));
     Ok(TailnetStatus {
         backend_state,
-        version: raw.version.unwrap_or_default(),
+        version: raw
+            .version
+            .as_deref()
+            .map(strip_control)
+            .unwrap_or_default(),
         tailnet_name,
         magic_dns_suffix,
         control_url,
@@ -487,7 +563,7 @@ pub fn parse_prefs_control_url(bytes: &str) -> Option<String> {
     prefs
         .control_url
         .or_else(|| prefs.config.and_then(|c| c.control_url))
-        .map(|u| u.trim().to_string())
+        .map(|u| strip_control(u.trim()))
         .filter(|u| !u.is_empty())
 }
 
@@ -918,6 +994,94 @@ mod tests {
         assert!(nuc.matches("nuc.tail9a1b2.ts.net"));
         assert!(nuc.matches("  nuc.tail9a1b2.ts.net  "));
         assert!(!nuc.matches("pixel"));
+    }
+
+    /// A hostile control plane (or a peer with no MagicDNS name, whose
+    /// self-chosen `HostName` becomes the FQDN) must not produce a candidate
+    /// whose ssh destination ssh would parse as an option or that carries
+    /// shell text: promotion persists it unvalidated as the DB host's target.
+    #[test]
+    fn option_shaped_or_unsafe_fqdn_is_not_a_candidate() {
+        let st = parse(
+            r#"{ "BackendState": "Running", "Peer": {
+            "a": { "ID": "nA", "HostName": "a", "DNSName": "-oProxyCommand=touch /tmp/pwn." },
+            "b": { "ID": "nB", "HostName": "-oProxyCommand=id" },
+            "c": { "ID": "nC", "HostName": "c", "DNSName": "root@c.ts.net." },
+            "d": { "ID": "nD", "HostName": "d", "DNSName": "d;id.ts.net." },
+            "e": { "ID": "nE" },
+            "f": { "ID": "nF", "HostName": "ok", "DNSName": "ok.ts.net." }
+        } }"#,
+        );
+        let fqdns: Vec<&str> = st.peers.iter().map(|p| p.fqdn.as_str()).collect();
+        assert_eq!(fqdns, ["ok.ts.net"]);
+        for p in &st.peers {
+            let (_, hc) = p.to_host_config();
+            assert!(!hc.ssh.host.starts_with('-'), "{:?}", hc.ssh.host);
+        }
+    }
+
+    /// Candidate fields are printed verbatim by `thegn host discover` and the
+    /// doctor probe; terminal escape sequences from the control plane or a
+    /// peer's self-reported fields must not survive parsing.
+    #[test]
+    fn control_characters_are_stripped_from_reported_fields() {
+        let st = parse(
+            r#"{ "BackendState": "Running", "Version": "1.0\u001b]0;x\u0007",
+            "CurrentTailnet": { "Name": "t\u001b[2J" },
+            "ControlURL": "https://c.example\u001b[31m",
+            "Peer": { "k": {
+                "ID": "n1\u001b[0m", "HostName": "nuc\u001b[2J", "DNSName": "nuc.ts.net.",
+                "OS": "linux\u001b]52;c;aGk=\u0007", "Tags": ["tag:x\u009b31m"],
+                "TailscaleIPs": ["100.64.0.9\r"]
+        } } }"#,
+        );
+        assert!(
+            !st.version.chars().any(char::is_control),
+            "{:?}",
+            st.version
+        );
+        assert_eq!(st.tailnet_name.as_deref(), Some("t[2J"));
+        assert!(!st.control_url.unwrap().chars().any(char::is_control));
+        let p = &st.peers[0];
+        for field in [&p.name, &p.os, &p.node_id, &p.tags[0], &p.tailnet_ips[0]] {
+            assert!(!field.chars().any(char::is_control), "{field:?}");
+        }
+        assert_eq!(p.name, "nuc[2J");
+        assert_eq!(p.node_id, "n1[0m");
+        assert_eq!(
+            parse_prefs_control_url("{\"ControlURL\":\"https://h\\u001b[2J\"}").as_deref(),
+            Some("https://h[2J")
+        );
+    }
+
+    /// Any tailnet member chooses its own `HostName`. A peer that claims
+    /// `nuc` gets the MagicDNS name `nuc-1…`, which sorts before `nuc.…`, so a
+    /// first-match selection would promote the impostor for `--promote nuc`.
+    #[test]
+    fn short_name_selection_refuses_an_impostor_instead_of_picking_first() {
+        let st = parse(
+            r#"{ "BackendState": "Running", "Peer": {
+            "real": { "ID": "nReal", "HostName": "nuc", "DNSName": "nuc.tail1.ts.net." },
+            "evil": { "ID": "nEvil", "HostName": "nuc", "DNSName": "nuc-1.tail1.ts.net." }
+        } }"#,
+        );
+        assert_eq!(st.peers[0].node_id, "nEvil", "impostor sorts first");
+        match select_candidate(&st.peers, "nuc") {
+            Err(CandidateSelectError::Ambiguous(fqdns)) => {
+                assert_eq!(fqdns, ["nuc-1.tail1.ts.net", "nuc.tail1.ts.net"]);
+            }
+            other => panic!("{other:?}"),
+        }
+        // The FQDN still selects exactly one machine, case-folded and trimmed.
+        let real = select_candidate(&st.peers, " NUC.tail1.ts.net ").unwrap();
+        assert_eq!(real.node_id, "nReal");
+        // A unique short name still works; an unknown one is NotFound.
+        let one = parse(TAILSCALE_STATUS);
+        assert_eq!(select_candidate(&one.peers, "pixel").unwrap().name, "pixel");
+        assert_eq!(
+            select_candidate(&one.peers, "nope"),
+            Err(CandidateSelectError::NotFound)
+        );
     }
 
     #[test]

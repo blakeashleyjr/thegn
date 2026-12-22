@@ -756,11 +756,16 @@ fn promote_candidate(
     install: &str,
 ) -> Result<()> {
     use thegn_core::host_config::{InstallConsent, validate_host_alias};
-    let cand = candidates.iter().find(|c| c.matches(sel)).ok_or_else(|| {
-        anyhow::anyhow!(
+    use thegn_core::tailnet::{CandidateSelectError, select_candidate};
+    let cand = select_candidate(candidates, sel).map_err(|e| match e {
+        CandidateSelectError::NotFound => anyhow::anyhow!(
             "no discovered candidate matching {sel:?} \
              (run `thegn host discover` to list; offline peers need `--all`)"
-        )
+        ),
+        CandidateSelectError::Ambiguous(fqdns) => anyhow::anyhow!(
+            "{sel:?} matches more than one discovered candidate ({fqdns:?}); \
+             promote by MagicDNS FQDN and check the node id"
+        ),
     })?;
     if cand.node_id.trim().is_empty() {
         anyhow::bail!(

@@ -817,7 +817,12 @@ unrelated to `[sandbox.vpn]` (a sandbox's own egress tunnel). Promotion pins
 the reported node ID with the MagicDNS target and refuses to reuse that target
 if it is later reported with a different node ID. If the target is already a
 host defined without a node ID, promotion refuses and names that alias; resolve
-the existing host definition before promoting the candidate.
+the existing host definition before promoting the candidate. A short name
+matches only when exactly one candidate reports it: peers choose their own
+host names, so when two claim the same one, promotion refuses and lists their
+MagicDNS names; promote by MagicDNS name instead. Peers whose MagicDNS name is
+not a plain DNS host name are not listed, and control characters are removed
+from the names, OS and tags that discovery prints.
 
 `thegn host add <target> --name <alias> --replace` takes over an alias with
 stale recorded state from a host no longer defined in configuration and clears

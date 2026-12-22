@@ -150,6 +150,26 @@ node-ID conflict.
 - **THEN** promotion fails with a message that names the existing alias and
   says it has no node ID, and the saved host definition is unchanged
 
+### Requirement: Tailnet discovery treats peer reports as untrusted
+
+Tailnet discovery SHALL list only peers whose MagicDNS name is a plain DNS
+host name, so a promoted SSH target can never be read as an ssh option or
+carry shell text. Control characters MUST be removed from every reported
+string before it is listed or printed. A short-name promotion selector MUST
+match exactly one candidate; when several candidates report the same short
+name, promotion MUST fail and list their MagicDNS names instead of picking
+one.
+
+#### Scenario: Option-shaped MagicDNS name
+
+- **WHEN** the tailnet reports a peer whose MagicDNS name starts with `-`
+- **THEN** discovery does not list it and it cannot be promoted
+
+#### Scenario: Two peers claim the same short name
+
+- **WHEN** two peers report the host name `nuc` and the user promotes `nuc`
+- **THEN** promotion fails, names both MagicDNS targets and saves nothing
+
 ### Requirement: Host listing reports catalog read failures
 
 `thegn host list` SHALL read stored host definitions before deciding that the
