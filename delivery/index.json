@@ -1916,6 +1916,18 @@
       "summary": "Filter device session and overview list replies to the paired worktree allowlist; remote verification remains open."
     },
     {
+      "change": "device-me-policy-summary",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3152",
+          "project": "Client API & Remote Access"
+        }
+      ],
+      "summary": "Return the bound device policy summary from /v1/me while leaving ordinary replies unchanged; remote verification remains open."
+    },
+    {
       "change": "device-token-peer-binding",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
@@ -3916,7 +3928,7 @@
       "disposition": "alpha-delivery",
       "owners": [],
       "untracked_rationale": "Public launch of 30 November 2026 (Linear project 'Public launch'); tracked by launch-project issues.",
-      "summary": "Make Sprites and Vercel environments and selected-runner jobs available on the stable channel; other providers stay dev-only."
+      "summary": "Make Sprites and Vercel environments and selected-runner jobs available on the stable channel; other providers stay dev-only. The paid Sprites and Vercel live run on a stable binary remains pending, so remote offload is pitched as a preview."
     },
     {
       "change": "ship-ssh-clientserver-on-stable",
@@ -4484,6 +4496,19 @@
         }
       ],
       "summary": "Unsafe reused-gate directory refusals retain the path, owner UID and octal mode in the fallback diagnostic; ARM VM cause verification remains open."
+    },
+    {
+      "change": "the-3137-pair-direct-qr",
+      "lifecycle": "delivered-awaiting-archive",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3137",
+          "project": "Client API & Remote Access"
+        }
+      ],
+      "summary": "Direct Iroh invitations can be printed as a terminal QR code; the shared invitation QR text uses compact JSON and fits an 80-column terminal.",
+      "delivered_at": "2026-12-21"
     },
     {
       "change": "the-3316-metrics-hunt-followups",

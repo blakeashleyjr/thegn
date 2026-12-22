@@ -627,11 +627,10 @@ impl UiEngine {
                                         let input_width = inner
                                             .width
                                             .saturating_sub(if f.multiline { 2 } else { label });
-                                        e.follow_caret(
+                                        let (line, col) = e.follow_caret(
                                             input_width as usize,
                                             if f.multiline { 3 } else { 1 },
                                         );
-                                        let (line, col) = e.line_column();
                                         let x = inner
                                             .x
                                             .saturating_add(if f.multiline { 2 } else { label })
@@ -675,8 +674,7 @@ impl UiEngine {
         {
             let area = inner(*rect);
             let width = area.width.saturating_sub(8);
-            popup.query.follow_caret(width as usize, 1);
-            let (_, column) = popup.query.line_column();
+            let (_, column) = popup.query.follow_caret(width as usize, 1);
             let x = area
                 .x
                 .saturating_add(8)

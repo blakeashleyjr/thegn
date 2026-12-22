@@ -707,6 +707,19 @@ impl AdmissionMeter {
         self.release_transient(t);
         std::mem::take(&mut self.lease)
     }
+
+    /// A separate reservation for temporary parser scratch (revision history
+    /// and duplicate-resolution indexes). It shares the meter's pool so the
+    /// scratch is bounded and released on drop, but it is not part of the
+    /// account's retained output or its record capacity.
+    pub fn scratch_lease(&self) -> AdmissionLease {
+        self.lease
+            .pool
+            .as_ref()
+            .map_or_else(AdmissionLease::empty, |pool| {
+                AdmissionLease::with_pool(Arc::clone(pool))
+            })
+    }
 }
 
 /// Conservative retained footprint of a materialized event: `(bytes, children)`.

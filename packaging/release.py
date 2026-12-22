@@ -654,6 +654,7 @@ def stage_verified_binary(
     binary_name = manifest["project"]["binary"]
     metadata = {
         "schema_version": 1,
+        "context": "release",
         "tag": tag,
         "target": target,
         "source_digest": source_digest,

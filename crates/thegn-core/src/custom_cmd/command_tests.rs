@@ -485,3 +485,39 @@ fn write_admission_matches_retained_definitions_only_once() {
 
     assert!(error.starts_with("git_commands[1]:"), "{error}");
 }
+
+#[test]
+fn empty_object_names_and_paths_count_as_missing_selections() {
+    // The host builds the context from panel state that starts out empty (no
+    // repository, a read still in flight): `Some("")` is not a selection.
+    let mut cmd = config("");
+    cmd.template_policy = None;
+    for path in [
+        "SelectedCommit.Sha",
+        "SelectedLocalCommit.Short",
+        "SelectedBranch.Name",
+        "SelectedLocalBranch.Upstream",
+        "CheckedOutBranch.Name",
+        "CheckedOutBranch.Upstream",
+        "SelectedFile",
+        "SelectedFile.Name",
+        "WorktreePath",
+    ] {
+        cmd.argv = vec!["printf".into(), format!("{{{{.{path}}}}}")];
+        assert!(compile(&cmd, &context("")).is_err(), "argv {path}");
+        let shell = config(&format!("git push origin {{{{.{path}}}}}"));
+        assert!(compile(&shell, &context("")).is_err(), "shell {path}");
+        assert!(compile(&shell, &context("main")).is_ok(), "shell {path}");
+    }
+    // Free text may be empty, and stays one (empty) argument.
+    for path in [
+        "SelectedCommit.Subject",
+        "SelectedCommit.Author",
+        "SelectedStash.Message",
+        "Form.Answer",
+    ] {
+        cmd.argv = vec!["printf".into(), format!("{{{{.{path}}}}}")];
+        let argv = compile(&cmd, &context("")).unwrap().terminal_argv();
+        assert_eq!(argv, ["printf", ""], "{path}");
+    }
+}

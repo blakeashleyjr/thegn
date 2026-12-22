@@ -408,6 +408,8 @@ fn rooted_parent(
 fn validate_symlink_target(root: &Path, link: &str, target: &str) -> Result<(), TreeManifestError> {
     let target_path = Path::new(target);
     if target_path.is_absolute()
+        || target.contains('\\')
+        || target.split('/').any(|part| part.contains(':'))
         || target_path
             .components()
             .any(|c| matches!(c, Component::Prefix(_)))
@@ -431,14 +433,33 @@ fn validate_symlink_target(root: &Path, link: &str, target: &str) -> Result<(), 
             }
         }
     }
-    if is_protected_path(&normalized.to_string_lossy()) {
+    if is_protected_relative_path(&normalized) {
         return Err(TreeManifestError::EscapingPath(link.to_owned()));
     }
-    let resolved = fs::canonicalize(root.join(&normalized)).map_err(TreeManifestError::Io)?;
+    // Resolve the original joined path: on Unix a `..` after a symlink acts on
+    // the resolved directory, not on the lexical form checked above.
+    let resolved = fs::canonicalize(root.join(&joined)).map_err(TreeManifestError::Io)?;
     if !resolved.starts_with(root) {
         return Err(TreeManifestError::EscapingPath(link.to_owned()));
     }
+    if let Ok(relative) = resolved.strip_prefix(root)
+        && is_protected_relative_path(relative)
+    {
+        return Err(TreeManifestError::EscapingPath(link.to_owned()));
+    }
     Ok(())
+}
+
+fn is_protected_relative_path(path: &Path) -> bool {
+    let text = path
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/");
+    is_protected_path(&text)
 }
 
 const PROTECTED_COMPONENTS: &[&str] = &[
@@ -916,6 +937,81 @@ mod tests {
         let inside = dir.path().join("tracked.txt");
         assert!(matches!(
             validate_symlink_target(dir.path(), "link", inside.to_str().unwrap()),
+            Err(TreeManifestError::EscapingPath(path)) if path == "link"
+        ));
+    }
+
+    #[test]
+    fn refuses_symlink_chains_that_resolve_inside_to_protected_files() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join(".ssh")).unwrap();
+        fs::write(dir.path().join(".ssh/id_ed25519"), "dummy").unwrap();
+        if !crate::testenv::symlink_file(Path::new(".ssh/id_ed25519"), &dir.path().join("hop"))
+            .unwrap()
+        {
+            return;
+        }
+        let root = fs::canonicalize(dir.path()).unwrap();
+        assert!(matches!(
+            validate_symlink_target(&root, "link", "hop"),
+            Err(TreeManifestError::EscapingPath(path)) if path == "link"
+        ));
+    }
+
+    #[test]
+    fn refuses_windows_separator_symlink_targets() {
+        if !cfg!(unix) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        // On Unix a backslash is an ordinary filename byte, so this target can
+        // exist inside the checkout while a Windows rebuild would traverse out.
+        fs::write(dir.path().join("..\\..\\escape"), "fixture").unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        assert!(matches!(
+            validate_symlink_target(&root, "link", "..\\..\\escape"),
+            Err(TreeManifestError::EscapingPath(path)) if path == "link"
+        ));
+    }
+
+    #[test]
+    fn refuses_symlink_target_through_a_symlink_before_parent_dir() {
+        let dir = base_repo();
+        use std::io::Write as _;
+        fs::OpenOptions::new()
+            .append(true)
+            .open(dir.path().join(".git/info/exclude"))
+            .unwrap()
+            .write_all(b"\n.ssh/\n")
+            .unwrap();
+        fs::create_dir_all(dir.path().join(".ssh/subdir")).unwrap();
+        fs::write(dir.path().join(".ssh/note"), "secret").unwrap();
+        fs::write(dir.path().join("note"), "decoy").unwrap();
+        if !crate::testenv::symlink_file(Path::new(".ssh/subdir"), &dir.path().join("hop")).unwrap()
+        {
+            return;
+        }
+        git(dir.path(), &["add", "hop", "note"]);
+        git(
+            dir.path(),
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "-qm",
+                "hop fixture",
+            ],
+        );
+        let base = git(dir.path(), &["rev-parse", "HEAD"]);
+        if !crate::testenv::symlink_file(Path::new("hop/../note"), &dir.path().join("link"))
+            .unwrap()
+        {
+            return;
+        }
+        assert!(matches!(
+            collect(dir.path(), base.trim()),
             Err(TreeManifestError::EscapingPath(path)) if path == "link"
         ));
     }
