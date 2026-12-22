@@ -614,10 +614,13 @@ fn publish_locked(
     private
         .write_owner_only_atomic(&name, &serde_json::to_vec_pretty(&stamped)?)
         .with_context(|| format!("publish managed SSH custody record {}", path.display()))?;
-    if legacy_name != name {
-        private
+    // The row write above already synced the directory; only an actual
+    // legacy-row unlink needs another directory fsync.
+    if legacy_name != name
+        && private
             .remove_file(&legacy_name)
-            .with_context(|| format!("remove {}", legacy.display()))?;
+            .with_context(|| format!("remove {}", legacy.display()))?
+    {
         private
             .sync()
             .context("sync managed SSH custody directory")?;
@@ -729,14 +732,18 @@ fn remove_record_path(
             check_tuple(&record, provider, account, instance, path)?;
         }
     }
+    let mut removed = false;
     for (name, path) in [(&canonical_name, &canonical), (&legacy_name, &legacy)] {
-        private
+        removed |= private
             .remove_file(name)
             .with_context(|| format!("remove {}", path.display()))?;
     }
-    private
-        .sync()
-        .context("sync managed SSH custody directory")?;
+    // Nothing unlinked means no directory metadata changed to make durable.
+    if removed {
+        private
+            .sync()
+            .context("sync managed SSH custody directory")?;
+    }
     Ok(())
 }
 

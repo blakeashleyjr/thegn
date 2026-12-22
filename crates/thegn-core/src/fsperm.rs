@@ -29,6 +29,18 @@ thread_local! {
     static DIR_SYNCS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
+/// Directory fsyncs this thread has issued through private-directory writes
+/// and `PrivateDir::sync`; tests reset it with `reset_dir_sync_count`.
+#[cfg(all(test, unix))]
+pub(crate) fn dir_sync_count() -> u32 {
+    DIR_SYNCS.get()
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn reset_dir_sync_count() {
+    DIR_SYNCS.set(0);
+}
+
 #[cfg(test)]
 struct PrivateWriteFaultGuard;
 
@@ -1909,7 +1921,10 @@ impl PrivateDir {
     pub fn sync(&self) -> std::io::Result<()> {
         #[cfg(unix)]
         {
-            nix::unistd::fsync(&self.fd).map_err(nix_io_error)
+            nix::unistd::fsync(&self.fd).map_err(nix_io_error)?;
+            #[cfg(test)]
+            DIR_SYNCS.set(DIR_SYNCS.get().saturating_add(1));
+            Ok(())
         }
         #[cfg(not(unix))]
         {
