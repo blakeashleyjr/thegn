@@ -17,7 +17,8 @@ settings can consume.
 
 #### Scenario: A declared server appears in the settings block
 
-- **WHEN** a `[mcp_servers.<name>]` is configured and the settings block is built
+- **WHEN** a `[mcp_servers.<name>]` is configured with a launch command and the
+  settings block is built
 - **THEN** the block contains an `<name>` entry with its command, args, and env
 
 #### Scenario: Arguments are never promoted to the program

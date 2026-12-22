@@ -3488,6 +3488,7 @@ mod tests {
             ("..", false),
             ("a/b", false),
             ("-x", false),
+            ("_worker", false),
             (".hidden", false),
             ("", false),
         ] {

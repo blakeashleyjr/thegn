@@ -204,7 +204,7 @@ pub fn run(cfg: &Config, action: Action, config_path: PathBuf) -> Result<()> {
                 let leaks: Vec<&String> = cfg
                     .mcp_servers
                     .iter()
-                    .filter(|(_, s)| !s.env.is_empty())
+                    .filter(|(_, s)| !s.command.is_empty() && !s.env.is_empty())
                     .map(|(n, _)| n)
                     .collect();
                 if !leaks.is_empty() {

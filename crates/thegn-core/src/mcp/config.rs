@@ -499,6 +499,7 @@ mod tests {
         });
         let servers: BTreeMap<String, McpServerConfig> = [
             ("-worker", source.clone()),
+            ("_worker", source.clone()),
             ("worker/ops", source),
             ("ops/docs", None),
         ]
@@ -515,9 +516,13 @@ mod tests {
         })
         .collect();
         let errs = validate_server_names(&servers);
-        assert_eq!(errs.len(), 2, "{errs:?}");
+        assert_eq!(errs.len(), 3, "{errs:?}");
         assert!(
             errs.iter().any(|error| error.contains("-worker")),
+            "{errs:?}"
+        );
+        assert!(
+            errs.iter().any(|error| error.contains("_worker")),
             "{errs:?}"
         );
         assert!(
