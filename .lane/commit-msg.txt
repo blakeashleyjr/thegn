@@ -1,1 +1,10 @@
-Use the current RootedDir::read_regular API for both anchored builder image digests, preserving the held-parent security behavior covered by the swap regression test.
+fix(core): harden brand migration and union edge cases
+
+Fix bug-hunt findings in thegn-core: treat a single-newline file as one
+blank line in append-only text union instead of an empty file, ignore an
+empty THEGN_DIR when deciding whether to migrate the default app home,
+recognize dangling symlinks at the new migration root, carry SQLite's
+rollback journal with the renamed DB, and reject duplicate Prometheus
+label names.
+
+Refs: HUNT2-bug-core-68

@@ -7,7 +7,7 @@
 //! **iff** the new one doesn't exist yet:
 //!
 //! - `$XDG_STATE_HOME/superzej/` → `$XDG_STATE_HOME/thegn/` (then
-//!   `superzej.db{,-wal,-shm}` → `thegn.db*` inside it),
+//!   `superzej.db{,-wal,-shm,-journal}` → `thegn.db*` inside it),
 //! - `$XDG_CONFIG_HOME/superzej/` → `$XDG_CONFIG_HOME/thegn/`,
 //! - `~/.superzej/` → `~/.thegn/` (skipped when `THEGN_DIR` relocates the
 //!   app home — there is nothing default-located to migrate).
@@ -119,7 +119,7 @@ impl MigrationReport {
 
 /// Pure decision for one root pair.
 pub(crate) fn plan_root(old: &Path, new: &Path) -> RootAction {
-    if new.exists() {
+    if path_entry_exists(new) {
         RootAction::NewExists
     } else if path_entry_exists(old) {
         RootAction::Migrate
@@ -176,7 +176,7 @@ fn record_migrate_result(
 ) {
     match result {
         Ok(()) => report.moved.push((old.to_path_buf(), new.to_path_buf())),
-        Err(_) if new.exists() && path_entry_exists(old) => {
+        Err(_) if path_entry_exists(new) && path_entry_exists(old) => {
             report.notices.push(both_exist_notice(old, new));
         }
         Err(e) => {
@@ -215,10 +215,10 @@ fn old_db_busy(db: &Path) -> bool {
     }
 }
 
-/// Rename `superzej.db{,-wal,-shm}` → `thegn.db*` inside the moved state dir.
+/// Rename `superzej.db{,-wal,-shm,-journal}` → `thegn.db*` inside the moved state dir.
 fn rename_db_files(state_new: &Path) -> Vec<String> {
     let mut warnings = Vec::new();
-    for suffix in ["", "-wal", "-shm"] {
+    for suffix in ["", "-wal", "-shm", "-journal"] {
         let old = state_new.join(format!("superzej.db{suffix}"));
         let new = state_new.join(format!("thegn.db{suffix}"));
         if old.exists()
@@ -443,7 +443,7 @@ pub fn run_startup_migration() -> MigrationReport {
     }
     // A relocated app home (THEGN_DIR) has no default-located ~/.superzej
     // counterpart to migrate.
-    let migrate_app_home = std::env::var_os("THEGN_DIR").is_none();
+    let migrate_app_home = std::env::var_os("THEGN_DIR").is_none_or(|value| value.is_empty());
     let state_parent = util::xdg_state_home();
     let config_parent = util::xdg_config_home();
     let home = util::home();
@@ -526,6 +526,33 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn dangling_new_symlink_counts_as_both_existing() {
+        use std::os::unix::fs::symlink;
+
+        let t = tempfile::tempdir().unwrap();
+        let old = t.path().join("old");
+        let new = t.path().join("new");
+        std::fs::create_dir_all(&old).unwrap();
+        symlink(t.path().join("missing"), &new).unwrap();
+
+        assert_eq!(plan_root(&old, &new), RootAction::NewExists);
+
+        let mut report = MigrationReport::default();
+        record_migrate_result(
+            &mut report,
+            &old,
+            &new,
+            Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists)),
+        );
+        assert!(report.moved.is_empty(), "nothing moved: {report:?}");
+        assert_eq!(report.notices.len(), 1, "{report:?}");
+        assert!(report.notices[0].contains("both"), "{report:?}");
+        assert!(report.warnings.is_empty(), "{report:?}");
+        assert!(old.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn dangling_old_symlink_after_planning_is_reported_not_moved() {
         use std::os::unix::fs::symlink;
 
@@ -561,6 +588,7 @@ mod tests {
         );
         touch(&state.join("superzej/superzej.db"));
         touch(&state.join("superzej/superzej.db-wal"));
+        touch(&state.join("superzej/superzej.db-journal"));
         touch(&state.join("superzej/logs/thegn.log"));
         touch(&config.join("superzej/config.toml"));
         touch(&home.join(".superzej/activity.json"));
@@ -572,6 +600,8 @@ mod tests {
         // contract is only that no superzej-named db files remain.
         assert!(!state.join("thegn/superzej.db").exists());
         assert!(!state.join("thegn/superzej.db-wal").exists());
+        assert!(!state.join("thegn/superzej.db-journal").exists());
+        assert!(state.join("thegn/thegn.db-journal").exists());
         assert!(state.join("thegn/logs/thegn.log").exists());
         assert!(config.join("thegn/config.toml").exists());
         assert!(home.join(".thegn/activity.json").exists());
@@ -875,6 +905,28 @@ mod tests {
             "moved worktree healthy after repair: {}",
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    #[test]
+    fn empty_thegn_dir_still_migrates_the_default_app_home() {
+        let t = tempfile::tempdir().unwrap();
+        let home = t.path().join("hm");
+        touch(&home.join(".superzej/activity.json"));
+        let state = home.join("st").to_string_lossy().into_owned();
+        let config = home.join("cf").to_string_lossy().into_owned();
+        let home_s = home.to_string_lossy().into_owned();
+
+        let _env = EnvGuard::mutate_pairs(&[
+            ("HOME", Some(home_s.as_str())),
+            ("XDG_STATE_HOME", Some(state.as_str())),
+            ("XDG_CONFIG_HOME", Some(config.as_str())),
+            ("THEGN_NO_MIGRATE", None),
+            ("THEGN_DIR", Some("")),
+        ]);
+        let report = run_startup_migration();
+        assert!(report.migrated_anything(), "{:?}", report.warnings);
+        assert!(home.join(".thegn/activity.json").exists());
+        assert!(!home.join(".superzej").exists());
     }
 
     #[test]
