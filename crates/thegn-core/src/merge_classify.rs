@@ -124,15 +124,24 @@ fn hint(section: &[&str]) -> String {
     }
 }
 
-/// The length of the conflict marker of `ch` that opens `line`: a run of at
-/// least seven `ch` followed by the end of the line or whitespace (the label).
-/// A longer run of content, such as a reStructuredText `==========` heading
-/// underline, is a marker only when its length equals the hunk's marker size.
+/// The length of the conflict marker run of `ch` that opens `line`, or `None`.
+///
+/// A `<<<<<<<`, `|||||||` or `>>>>>>>` marker is a run of at least seven `ch`
+/// followed by the end of the line or whitespace (then git's label). The
+/// `=======` separator has no label, so only the bare run is a marker. Callers
+/// compare the returned length with the hunk's marker size
+/// (`conflict-marker-size`), keeping content such as a reStructuredText
+/// `==========` underline from being read as a marker.
 fn marker_len(line: &str, ch: char) -> Option<usize> {
     let n = line.chars().take_while(|c| *c == ch).count();
     // `ch` is ASCII, so `n` chars are `n` bytes.
     let rest = &line[n..];
-    (n >= 7 && (rest.is_empty() || rest.starts_with(char::is_whitespace))).then_some(n)
+    let suffix_ok = if ch == '=' {
+        rest.is_empty()
+    } else {
+        rest.is_empty() || rest.starts_with(char::is_whitespace)
+    };
+    (n >= 7 && suffix_ok).then_some(n)
 }
 
 /// Parse and classify every conflict hunk in one file's contents.
@@ -147,8 +156,17 @@ fn marker_len(line: &str, ch: char) -> Option<usize> {
 /// answer: "someone has to look at this" is never actively wrong, whereas a
 /// false safe classification tells a worker to keep both sides of a rewrite.
 pub fn classify_file(contents: &str) -> Vec<Hunk> {
+    classify_file_with_malformed(contents).0
+}
+
+/// [`classify_file`], plus whether any recognized opening marker did not form
+/// a complete hunk (a malformed or unclosed conflict). Callers that report
+/// unclassified files use the flag instead of counting opening prefixes, so
+/// marker-shaped content inside a hunk is not mistaken for a broken marker.
+pub fn classify_file_with_malformed(contents: &str) -> (Vec<Hunk>, bool) {
     let lines: Vec<&str> = contents.lines().collect();
     let mut out = Vec::new();
+    let mut malformed = false;
     let mut i = 0usize;
     while i < lines.len() {
         // Git sizes every marker of a hunk alike (`conflict-marker-size`,
@@ -173,7 +191,7 @@ pub fn classify_file(contents: &str) -> Vec<Hunk> {
             } else if is_marker(l, '>') {
                 end = Some(j);
                 break;
-            } else if l.starts_with("<<<<<<<") {
+            } else if is_marker(l, '<') {
                 // A new hunk opened before this one closed: the first is
                 // malformed. Re-scan from here rather than pairing markers
                 // across hunks.
@@ -182,6 +200,7 @@ pub fn classify_file(contents: &str) -> Vec<Hunk> {
             j += 1;
         }
         let (Some(sep_i), Some(end_i)) = (sep, end) else {
+            malformed = true;
             i = start + 1;
             continue;
         };
@@ -210,7 +229,7 @@ pub fn classify_file(contents: &str) -> Vec<Hunk> {
         });
         i = end_i + 1;
     }
-    out
+    (out, malformed)
 }
 
 /// Roll a set of classified files into the chunk-spec skeleton a Lead

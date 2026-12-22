@@ -192,6 +192,29 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
     }
 }
 
+/// Classify a conflicted file's UTF-8 body for `merge conflicts`.
+fn inspect_conflict_body(
+    body: &str,
+) -> (Vec<thegn_core::merge_classify::Hunk>, Option<String>) {
+    let (hunks, malformed) = thegn_core::merge_classify::classify_file_with_malformed(body);
+    if malformed {
+        (
+            hunks,
+            Some("one or more textual conflict markers are malformed or incomplete".into()),
+        )
+    } else if hunks.is_empty() {
+        (
+            hunks,
+            Some(
+                "no textual conflict markers (binary, rename, delete/modify, or submodule conflict)"
+                    .into(),
+            ),
+        )
+    } else {
+        (hunks, None)
+    }
+}
+
 /// `merge conflicts` — the mechanical half of writing a reconcile chunk.
 ///
 /// A reconcile chunk written as generic prose is worse than none: the one used
@@ -223,32 +246,7 @@ fn conflicts(issue: &str, summary: bool, json: bool, decision_args: &[String]) -
                     vec![],
                     Some("file is not UTF-8 (binary or encoded conflict)".into()),
                 ),
-                Ok(body) => {
-                    let hunks = thegn_core::merge_classify::classify_file(body);
-                    let marker_count = body
-                        .lines()
-                        .filter(|line| line.starts_with("<<<<<<<"))
-                        .count();
-                    if marker_count != hunks.len() {
-                        (
-                            hunks,
-                            Some(
-                                "one or more textual conflict markers are malformed or incomplete"
-                                    .into(),
-                            ),
-                        )
-                    } else if hunks.is_empty() {
-                        (
-                            hunks,
-                            Some(
-                                "no textual conflict markers (binary, rename, delete/modify, or submodule conflict)"
-                                    .into(),
-                            ),
-                        )
-                    } else {
-                        (hunks, None)
-                    }
-                }
+                Ok(body) => inspect_conflict_body(body),
             },
         };
         files.push(thegn_core::merge_classify::FileConflicts {
@@ -1846,9 +1844,9 @@ fn land(cfg: &Config, worktree: Option<String>) -> Result<()> {
 
 #[cfg(test)]
 mod conflict_tests {
-    use super::{parse_conflicted_paths, parse_decisions};
+    use super::{inspect_conflict_body, parse_conflicted_paths, parse_decisions};
     use std::path::PathBuf;
-    use thegn_core::merge_classify::{FileConflicts, classify_file};
+    use thegn_core::merge_classify::{FileConflicts, HunkClass, classify_file};
 
     fn conflicted(path: &str) -> FileConflicts {
         let body = "a\n<<<<<<< ours\nx = 1\n||||||| base\n=======\ny = 2\n>>>>>>> theirs\nb\n";
@@ -1865,6 +1863,82 @@ mod conflict_tests {
             hunks: vec![],
             inspection_error: Some("binary conflict".to_string()),
         }
+    }
+
+    #[test]
+    fn host_inspection_accepts_marker_shaped_content_in_both_forms() {
+        let labeled_separator = concat!(
+            "<<<<<<< HEAD\n",
+            "ours\n",
+            "||||||| base\n",
+            "======= not the separator\n",
+            "original content\n",
+            "=======\n",
+            "theirs\n",
+            ">>>>>>> main\n",
+        );
+        let (hunks, error) = inspect_conflict_body(labeled_separator);
+        assert!(error.is_none(), "{error:?}");
+        assert_eq!(hunks.len(), 1);
+        assert_eq!(hunks[0].class, HunkClass::Restructure);
+
+        let smaller_opening = concat!(
+            "<<<<<<<<< HEAD\n",
+            "before\n",
+            "<<<<<<< example\n",
+            "after\n",
+            "||||||||| base\n",
+            "base\n",
+            "=========\n",
+            "theirs\n",
+            ">>>>>>>>> main\n",
+        );
+        let (hunks, error) = inspect_conflict_body(smaller_opening);
+        assert!(error.is_none(), "{error:?}");
+        assert_eq!(hunks.len(), 1);
+        assert_eq!(hunks[0].class, HunkClass::Restructure);
+    }
+
+    #[test]
+    fn host_inspection_reports_malformed_markers_and_recovers_inner_hunks() {
+        let (hunks, error) = inspect_conflict_body("<<<<<<< HEAD\nours\n");
+        assert!(hunks.is_empty());
+        assert!(
+            error
+                .as_deref()
+                .is_some_and(|e| e.contains("malformed or incomplete")),
+            "{error:?}"
+        );
+
+        let tangled = concat!(
+            "<<<<<<< HEAD\n",
+            "ours\n",
+            "<<<<<<< HEAD\n",
+            "ours2\n",
+            "||||||| base\n",
+            "b\n",
+            "=======\n",
+            "theirs2\n",
+            ">>>>>>> main\n",
+        );
+        let (hunks, error) = inspect_conflict_body(tangled);
+        assert_eq!(hunks.len(), 1);
+        assert_eq!(hunks[0].class, HunkClass::Restructure);
+        assert!(
+            error
+                .as_deref()
+                .is_some_and(|e| e.contains("malformed or incomplete")),
+            "{error:?}"
+        );
+
+        let (hunks, error) = inspect_conflict_body("fn main() {}\n");
+        assert!(hunks.is_empty());
+        assert!(
+            error
+                .as_deref()
+                .is_some_and(|e| e.contains("no textual conflict markers")),
+            "{error:?}"
+        );
     }
 
     /// THE-3305: a path containing `=` must not be split at its first `=`.

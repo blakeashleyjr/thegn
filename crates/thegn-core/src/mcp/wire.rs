@@ -191,15 +191,21 @@ fn path_exists(root: &Value, path: &[&str]) -> bool {
 pub const TOML_MARKER: &str = "# x-thegn-managed: written by `thegn mcp wire`; \
                                undo with `thegn mcp wire --remove`";
 
-/// The substring that proves a TOML table is thegn's (see [`TOML_MARKER`]).
+/// The tag named in thegn's marker and refusal diagnostics.
 const TOML_MARKER_TAG: &str = "x-thegn-managed";
+
+/// Whether `line` (with or without its line ending) is the generated
+/// [`TOML_MARKER`] comment, not user text that merely mentions the tag.
+fn toml_marker_line(line: &str) -> bool {
+    line.trim_end() == TOML_MARKER
+}
 
 /// Whether a TOML item is a table carrying thegn's marker comment.
 pub fn toml_is_thegn_managed(item: &toml_edit::Item) -> bool {
     item.as_table()
         .and_then(|t| t.decor().prefix())
         .and_then(|p| p.as_str())
-        .is_some_and(|s| s.contains(TOML_MARKER_TAG))
+        .is_some_and(|s| s.split_inclusive('\n').any(toml_marker_line))
 }
 
 /// Whether the marked table `table` already holds exactly `command` + `args`.
@@ -292,6 +298,9 @@ pub fn apply_toml(
              (no `{TOML_MARKER_TAG}` comment) — refusing to overwrite it"
         ));
     }
+    let position = existing
+        .and_then(toml_edit::Item::as_table)
+        .and_then(toml_edit::Table::position);
     let user = existing
         .and_then(toml_edit::Item::as_table)
         .map(toml_user_prefix)
@@ -307,6 +316,7 @@ pub fn apply_toml(
         WireOutcome::Added
     };
     let mut table = toml_entry(command, args);
+    table.set_position(position);
     if !user.trim().is_empty() {
         table
             .decor_mut()
@@ -326,7 +336,7 @@ fn toml_user_prefix(table: &toml_edit::Table) -> String {
         .and_then(|p| p.as_str())
         .unwrap_or("")
         .split_inclusive('\n')
-        .filter(|line| !line.contains(TOML_MARKER_TAG))
+        .filter(|line| !toml_marker_line(line))
         .collect()
 }
 
@@ -1588,6 +1598,73 @@ mod tests {
             doc.to_string(),
             "[mcp_servers.git]\ncommand = \"git\"\n# keep git pinned\n"
         );
+    }
+
+    #[test]
+    fn toml_update_keeps_the_marked_table_position_after_an_unrelated_table() {
+        // Regression: a fresh `Table::new()` had no document position, so
+        // replacing the marked table moved it (and the comment in its prefix)
+        // ahead of the intervening table.
+        let wired = format!(
+            "[mcp_servers.git]\ncommand = \"git\"\n\n[other]\nk = 1\n\
+             # keep other pinned\n\n{TOML_MARKER}\n[mcp_servers.thegn]\n\
+             command = \"t\"\nargs = [\"mcp\", \"proxy\"]\n"
+        );
+
+        let mut doc = toml_doc(&wired);
+        let out = apply_toml(
+            &mut doc,
+            "mcp_servers",
+            ENTRY_KEY,
+            "t2",
+            &["mcp", "proxy"],
+            false,
+        )
+        .unwrap();
+        assert_eq!(out, WireOutcome::Updated);
+        assert_eq!(doc.to_string(), wired.replace("\"t\"", "\"t2\""));
+    }
+
+    #[test]
+    fn toml_comment_mentioning_the_marker_is_kept_and_does_not_mark_its_table() {
+        // Regression: a user comment that mentions the marker tag was filtered
+        // out with the generated marker, and then could not be distinguished
+        // from ownership when it moved onto another table.
+        let wired = format!(
+            "[mcp_servers.git]\ncommand = \"git\"\n\
+             # git is manual; leave x-thegn-managed off it\n\n{TOML_MARKER}\n\
+             [mcp_servers.thegn]\ncommand = \"t\"\nargs = [\"mcp\", \"proxy\"]\n\n\
+             [other]\nk = 1\n"
+        );
+
+        let mut doc = toml_doc(&wired);
+        let out = apply_toml(
+            &mut doc,
+            "mcp_servers",
+            ENTRY_KEY,
+            "t2",
+            &["mcp", "proxy"],
+            false,
+        )
+        .unwrap();
+        assert_eq!(out, WireOutcome::Updated);
+        assert_eq!(doc.to_string(), wired.replace("\"t\"", "\"t2\""));
+
+        let mut doc = toml_doc(&wired);
+        let out = apply_toml(&mut doc, "mcp_servers", ENTRY_KEY, "", &[], true).unwrap();
+        assert_eq!(out, WireOutcome::Removed);
+        assert_eq!(
+            doc.to_string(),
+            "[mcp_servers.git]\ncommand = \"git\"\n\
+             # git is manual; leave x-thegn-managed off it\n\n[other]\nk = 1\n"
+        );
+
+        // The preserved comment moved onto `[other]`; mentioning the tag must
+        // not mark that table as owned by thegn.
+        let err = apply_toml(&mut doc, "mcp_servers", "other", "x", &[], false).unwrap_err();
+        assert!(err.contains("refusing to overwrite"), "{err}");
+        let err = apply_toml(&mut doc, "mcp_servers", "other", "", &[], true).unwrap_err();
+        assert!(err.contains("refusing to remove"), "{err}");
     }
 
     #[test]
