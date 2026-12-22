@@ -194,6 +194,54 @@ pub fn find_literal(line: &str, needle: &str) -> Option<(usize, usize)> {
     find_literal_with(line, needle, needle.chars().any(char::is_uppercase))
 }
 
+/// Smart case for a regex query: whether `pattern` names an uppercase letter
+/// outside escape syntax. Escape letters (`\S`, `\W`, `\B`, `\pL`, `\p{Lu}`,
+/// `\x{1F}`) and the `P` of `(?P<name>…)` are syntax, not text to match, so
+/// they do not make the search case-sensitive.
+fn regex_has_uppercase(pattern: &str) -> bool {
+    let mut chars = pattern.chars().peekable();
+    // The two characters before `ch`, to recognise the `(?` of `(?P<`.
+    let mut last = ['\0'; 2];
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            last = ['\0'; 2];
+            let Some(esc) = chars.next() else { break };
+            if matches!(esc, 'p' | 'P' | 'x' | 'u' | 'U') {
+                if chars.peek() == Some(&'{') {
+                    for inner in chars.by_ref() {
+                        if inner == '}' {
+                            break;
+                        }
+                    }
+                } else if matches!(esc, 'p' | 'P') {
+                    chars.next();
+                } else {
+                    let digits = match esc {
+                        'x' => 2,
+                        'u' => 4,
+                        _ => 8,
+                    };
+                    for _ in 0..digits {
+                        if chars.next_if(char::is_ascii_hexdigit).is_none() {
+                            break;
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        if last == ['(', '?'] && ch == 'P' && chars.peek() == Some(&'<') {
+            last = ['\0'; 2];
+            continue;
+        }
+        last = [last[1], ch];
+        if ch.is_uppercase() {
+            return true;
+        }
+    }
+    false
+}
+
 fn on_word_boundaries(line: &str, (s, e): (usize, usize)) -> bool {
     let word = |c: char| c.is_alphanumeric() || c == '_';
     !line[..s].chars().next_back().is_some_and(word) && !line[e..].chars().next().is_some_and(word)
@@ -711,9 +759,7 @@ impl SearchEngine {
                         trimmed.clone()
                     };
                     let regex = match RegexBuilder::new(&pattern)
-                        .case_insensitive(
-                            !options.exact_case && !trimmed.chars().any(char::is_uppercase),
-                        )
+                        .case_insensitive(!options.exact_case && !regex_has_uppercase(&trimmed))
                         .size_limit(1 << 20)
                         .dfa_size_limit(1 << 20)
                         .build()
@@ -1315,6 +1361,25 @@ mod tests {
         eng.set_query(r"err(or)?:", &srcs);
         assert_eq!(lines_of(&eng), ["err:", "error: failed"]);
         assert_eq!(eng.matches()[0].span, Some((0, 4)));
+    }
+
+    #[test]
+    fn regex_smart_case_ignores_escape_letters() {
+        let buf = buf_from(&["Error: disk full", "ERROR 42"]);
+        let srcs: Vec<SearchSource<'_>> = vec![(1, "p", &buf)];
+        let mut eng = engine(SearchScope::Pane(1));
+        eng.set_mode(MatchMode::Regex, &srcs);
+        // `\S`, `\W`, `\pL` and `(?P<…>)` are syntax: the query stays
+        // case-insensitive and finds both spellings.
+        for query in [r"error\S*", r"error\W", r"\pLrror", r"(?P<word>error)"] {
+            eng.set_query(query, &srcs);
+            assert_eq!(eng.matches().len(), 2, "{query}");
+        }
+        // A real uppercase letter still makes the regex case-sensitive.
+        eng.set_query(r"Error\S*", &srcs);
+        assert_eq!(lines_of(&eng), ["Error: disk full"]);
+        assert!(regex_has_uppercase(r"\x{1F}A"));
+        assert!(!regex_has_uppercase(r"\x1F\u00E9\p{Lu}"));
     }
 
     #[test]
