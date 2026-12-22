@@ -22,9 +22,7 @@ use termwiz::terminal::buffered::BufferedTerminal;
 use termwiz::terminal::{Terminal, TerminalWaker, new_terminal};
 use tokio::task;
 
-use crate::actions::{
-    CiActionCtx, open_argv_pane, open_command_pane, open_command_tab, open_url_detached,
-};
+use crate::actions::{CiActionCtx, open_argv_pane, open_command_pane, open_command_tab};
 use crate::chrome::{BarBadge, BarItemId, FrameModel, render_tab};
 use crate::compositor::Rect;
 use crate::detail::apply_ci_detail;
@@ -4288,6 +4286,7 @@ struct GitWires<'a> {
     cfg: &'a thegn_core::config::Config,
     op_tx: &'a tokio_mpsc::UnboundedSender<GitOpDone>,
     doc_tx: &'a tokio_mpsc::UnboundedSender<(u64, GitDoc)>,
+    refresh_tx: &'a tokio_mpsc::UnboundedSender<RefreshKind>,
     waker: &'a TerminalWaker,
 }
 
@@ -5894,9 +5893,13 @@ fn handle_git_msg(
         GitMsg::OpenPrInBrowser => {
             match sel_branch(panel_ui, model).and_then(|b| b.pr.map(|p| p.url)) {
                 Some(url) => {
-                    model.status = crate::actions::open_status(open_url_detached(&url), || {
-                        "opened PR in the browser".into()
-                    });
+                    crate::actions::spawn_open_url(
+                        url,
+                        String::new(),
+                        "opened PR in the browser".into(),
+                        wires.refresh_tx,
+                        wires.waker,
+                    );
                 }
                 None => model.status = "no PR for this branch".into(),
             }
@@ -18861,16 +18864,21 @@ async fn event_loop<T: Terminal>(
                                 };
                                 if current_config.forward.open_on_detect {
                                     // Forward surface: honours `[forward] browser`.
-                                    if let Err(e) = crate::actions::open_url_with(
-                                        &started.url,
-                                        &current_config.forward.browser,
-                                    ) {
-                                        tracing::warn!(
-                                            target: "thegn::actions",
-                                            "open_on_detect: {}",
-                                            e.label()
-                                        );
-                                    }
+                                    // Spawned on the blocking pool so process
+                                    // creation stays off the event loop.
+                                    let url = started.url.clone();
+                                    let browser = current_config.forward.browser.clone();
+                                    drop(tokio::task::spawn_blocking(move || {
+                                        if let Err(e) =
+                                            crate::actions::open_url_with(&url, &browser)
+                                        {
+                                            tracing::warn!(
+                                                target: "thegn::actions",
+                                                "open_on_detect: {}",
+                                                e.label()
+                                            );
+                                        }
+                                    }));
                                 }
                                 model.forwards =
                                     current_forward_views(&forward_supervisor, &session);
@@ -22156,6 +22164,7 @@ async fn event_loop<T: Terminal>(
                                                 cfg: keymap.config(),
                                                 op_tx: &gitop_tx,
                                                 doc_tx: &gitdoc_tx,
+                                                refresh_tx: &refresh_tx,
                                                 waker: &waker,
                                             };
                                             let mut ov = GitOverlays {
@@ -25247,6 +25256,7 @@ async fn event_loop<T: Terminal>(
                                 cfg: keymap.config(),
                                 op_tx: &gitop_tx,
                                 doc_tx: &gitdoc_tx,
+                                refresh_tx: &refresh_tx,
                                 waker: &waker,
                             };
                             let mut ov = GitOverlays {
@@ -25336,6 +25346,7 @@ async fn event_loop<T: Terminal>(
                                     cfg: keymap.config(),
                                     op_tx: &gitop_tx,
                                     doc_tx: &gitdoc_tx,
+                                    refresh_tx: &refresh_tx,
                                     waker: &waker,
                                 };
                                 let mut ov = GitOverlays {
@@ -27272,6 +27283,7 @@ async fn event_loop<T: Terminal>(
                         cfg: keymap.config(),
                         op_tx: &gitop_tx,
                         doc_tx: &gitdoc_tx,
+                        refresh_tx: &refresh_tx,
                         waker: &waker,
                     };
                     let mut ov = GitOverlays {
@@ -27886,9 +27898,12 @@ async fn event_loop<T: Terminal>(
                                                         ));
                                                     }
                                                     crate::panel::sections::my_work::EnterTarget::Browser(url) => {
-                                                        model.status = crate::actions::open_status(
-                                                            open_url_detached(&url),
-                                                            || format!("Opened {} in browser", row.number),
+                                                        crate::actions::spawn_open_url(
+                                                            url,
+                                                            String::new(),
+                                                            format!("Opened {} in browser", row.number),
+                                                            &refresh_tx,
+                                                            &waker,
                                                         );
                                                     }
                                                     crate::panel::sections::my_work::EnterTarget::Nothing => {
@@ -27937,7 +27952,7 @@ async fn event_loop<T: Terminal>(
                                                 let mark_read = !matches!(&target, crate::handlers::take_me_there::NotificationTarget::Nothing);
                                                 match target {
                                                     crate::handlers::take_me_there::NotificationTarget::Jump(target) => { let (hydrate, pending) = activate_row!(target); sb.focus_active_row(&mut model); set_jump_status!(pending, format!("Jumped to {}", notification.worktree_path)); if hydrate { kick_model_hydration!(); } }
-                                                    crate::handlers::take_me_there::NotificationTarget::Browser(url) => model.status = crate::actions::open_status(open_url_detached(&url), || format!("Opened {} in browser", notification.source_ref)),
+                                                    crate::handlers::take_me_there::NotificationTarget::Browser(url) => crate::actions::spawn_open_url(url, String::new(), format!("Opened {} in browser", notification.source_ref), &refresh_tx, &waker),
                                                     crate::handlers::take_me_there::NotificationTarget::Nothing => model.status = "nothing to jump to — space expands".into(),
                                                 }
                                                 if mark_read && !notification.read {
@@ -29301,20 +29316,20 @@ async fn event_loop<T: Terminal>(
                                     }
                                     _ => forward_url_at(&model, panel_ui.cursor).map(str::to_owned),
                                 } {
-                                    model.status = crate::actions::open_status(
-                                        crate::actions::open_url_with(
-                                            &url,
-                                            &current_config.forward.browser,
-                                        ),
-                                        || "Opened preview in browser".to_string(),
+                                    let note = match &model.preview {
+                                        Some(preview) if panel_ui.cursor == 0 => {
+                                            crate::preview::status_note(preview.status)
+                                        }
+                                        _ => "",
+                                    };
+                                    crate::actions::spawn_open_url_with_note(
+                                        url,
+                                        current_config.forward.browser.clone(),
+                                        "Opened preview in browser".into(),
+                                        note.into(),
+                                        &refresh_tx,
+                                        &waker,
                                     );
-                                    if panel_ui.cursor == 0
-                                        && let Some(preview) = &model.preview
-                                    {
-                                        model
-                                            .status
-                                            .push_str(crate::preview::status_note(preview.status));
-                                    }
                                 } else {
                                     model.status = "No preview selected".into();
                                 }
@@ -29328,9 +29343,12 @@ async fn event_loop<T: Terminal>(
                                 panel_ui.cursor,
                             ) {
                                 crate::handlers::share_panel::ShareOpen::Open(url) => {
-                                    model.status = crate::actions::open_status(
-                                        open_url_detached(&url),
-                                        || "Opened share link in browser".to_string(),
+                                    crate::actions::spawn_open_url(
+                                        url,
+                                        String::new(),
+                                        "Opened share link in browser".to_string(),
+                                        &refresh_tx,
+                                        &waker,
                                     );
                                 }
                                 crate::handlers::share_panel::ShareOpen::Status(status) => {
@@ -29456,9 +29474,12 @@ async fn event_loop<T: Terminal>(
                             if let Some(row) = rows.get(panel_ui.cursor)
                                 && !row.url.is_empty()
                             {
-                                model.status = crate::actions::open_status(
-                                    open_url_detached(&row.url),
-                                    || format!("Opened {} in browser", row.number),
+                                crate::actions::spawn_open_url(
+                                    row.url.clone(),
+                                    String::new(),
+                                    format!("Opened {} in browser", row.number),
+                                    &refresh_tx,
+                                    &waker,
                                 );
                             }
                             true
@@ -29727,9 +29748,12 @@ async fn event_loop<T: Terminal>(
                                 .map(|n| n.source_ref.clone())
                             {
                                 if source.starts_with("http://") || source.starts_with("https://") {
-                                    model.status = crate::actions::open_status(
-                                        open_url_detached(&source),
-                                        || format!("Opened {source} in browser"),
+                                    crate::actions::spawn_open_url(
+                                        source.clone(),
+                                        String::new(),
+                                        format!("Opened {source} in browser"),
+                                        &refresh_tx,
+                                        &waker,
                                     );
                                 } else {
                                     model.status = format!("{source} is not a link");
