@@ -241,16 +241,22 @@ pub fn parse_frontmatter(md: &str) -> Result<ChunkScope, ParseError> {
 /// Drop a trailing comment only after the closing bracket of an inline list.
 /// Elsewhere `#` remains literal because valid path and scalar values can
 /// contain it, including after whitespace.
+///
+/// The comment starts at the first `#` that directly follows a `]` (modulo
+/// whitespace), so a comment that itself contains `]` (`# see [THE-12]`)
+/// cannot pull its text into the list's last item.
 fn strip_inline_list_comment(value: &str) -> &str {
-    let Some(close) = value.rfind(']') else {
-        return value.trim();
-    };
-    let suffix = value[close + 1..].trim_start();
-    if suffix.starts_with('#') {
-        value[..=close].trim()
-    } else {
-        value.trim()
+    let value = value.trim();
+    if !value.starts_with('[') {
+        return value;
     }
+    for (hash, _) in value.match_indices('#') {
+        let before = value[..hash].trim_end();
+        if before.ends_with(']') {
+            return before;
+        }
+    }
+    value
 }
 
 const MAX_PATTERNS: usize = 64;
@@ -874,6 +880,33 @@ mod tests {
                 .unwrap()
                 .after,
             s(&["issue#12"])
+        );
+    }
+
+    #[test]
+    fn a_trailing_comment_containing_a_bracket_stays_out_of_the_scope() {
+        // The comment used to be found by the LAST `]` on the line, so a `]`
+        // inside the comment glued the comment onto the list's last item and
+        // the chunk's real path was never declared (no collision detected).
+        let scope =
+            parse_frontmatter("---\nfiles: [src/a.rs, src/b.rs] # see [THE-12]\n---\n").unwrap();
+        assert_eq!(scope.files, s(&["src/a.rs", "src/b.rs"]));
+        assert!(matches!(
+            verdict(&scope, &[active(1, "chunk-9", &["src/b.rs"])], &done(&[])),
+            ScopeVerdict::Conflict { .. }
+        ));
+        assert_eq!(
+            parse_frontmatter("---\nafter: [chunk-1] # [x], [y]\n---\n")
+                .unwrap()
+                .after,
+            s(&["chunk-1"])
+        );
+        // `#` stays literal in a scalar value, even after a `]`.
+        assert_eq!(
+            parse_frontmatter("---\nafter: x] # y\n---\n")
+                .unwrap()
+                .after,
+            s(&["x] # y"])
         );
     }
 

@@ -218,12 +218,11 @@ impl FileBuilder {
             .flatten()
             .or_else(|| guess.map(|g| g.1))
             .unwrap_or_default();
-        let submodule = self.submodule
-            || self
-                .hunks
-                .iter()
-                .flat_map(|h| &h.lines)
-                .any(|line| line.text.starts_with("Subproject commit "));
+        // Without a mode-160000 header, only a body that is nothing but
+        // gitlink pointer lines reads as a submodule: a text file that merely
+        // contains a `Subproject commit …` line stays line-stageable.
+        let submodule =
+            self.submodule || (!self.hunks.is_empty() && self.hunks.iter().all(is_gitlink_hunk));
         let kind = if submodule {
             FileKind::Submodule
         } else if self.binary {
@@ -250,6 +249,18 @@ impl FileBuilder {
             hunks: self.hunks,
         }
     }
+}
+
+/// A gitlink hunk replaces at most one pointer line per side and carries no
+/// context: every body line is a `-`/`+` `Subproject commit …` line.
+fn is_gitlink_hunk(hunk: &PatchHunk) -> bool {
+    hunk.old_count <= 1
+        && hunk.new_count <= 1
+        && !hunk.lines.is_empty()
+        && hunk.lines.iter().all(|line| {
+            matches!(line.kind, LineKind::Add | LineKind::Del)
+                && line.text.starts_with("Subproject commit ")
+        })
 }
 
 fn is_submodule_header(line: &str) -> bool {
@@ -1169,6 +1180,38 @@ mod tests {
             Err(SelectionError::SubmoduleAtomic)
         );
         assert_eq!(transform(file, &selection, false), None);
+    }
+
+    #[test]
+    fn headerless_gitlink_body_is_still_a_submodule() {
+        let file = &parse_patch(&d(&[
+            "diff --git a/lib b/lib",
+            "@@ -1 +1 @@",
+            "-Subproject commit aaaaaaa",
+            "+Subproject commit bbbbbbb",
+        ]))[0];
+        assert_eq!(file.kind, FileKind::Submodule);
+    }
+
+    #[test]
+    fn text_file_mentioning_subproject_commit_stays_line_stageable() {
+        // A regular file whose content happens to contain a line starting
+        // with `Subproject commit ` used to be classified as a gitlink, which
+        // made every line of it unstageable.
+        let file = &parse_patch(&d(&[
+            "diff --git a/docs/submodules.md b/docs/submodules.md",
+            "index 1111111..2222222 100644",
+            "--- a/docs/submodules.md",
+            "+++ b/docs/submodules.md",
+            "@@ -1,2 +1,3 @@",
+            " # Submodules",
+            "+Subproject commit abc is what git diff prints",
+            " end",
+        ]))[0];
+        assert_eq!(file.kind, FileKind::Modified);
+        let selection = Selection::whole_file(file);
+        assert_eq!(selection.validate(file), Ok(()));
+        assert!(transform(file, &selection, false).is_some());
     }
 
     #[test]
