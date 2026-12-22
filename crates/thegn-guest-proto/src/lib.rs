@@ -2,6 +2,7 @@
 
 use hmac::{Hmac, KeyInit, Mac};
 use prost::Message;
+use prost::encoding::{WireType, encode_key, encode_varint};
 use sha2::Sha256;
 use std::collections::HashSet;
 use std::io::{self, Read, Write};
@@ -146,18 +147,8 @@ fn missing_capabilities(local: &[String], peer: &[String]) -> Vec<String> {
 pub fn sign_assignment(assignment: &mut Assignment, key: &[u8]) -> io::Result<()> {
     validate_assignment(assignment)?;
     validate_key(key)?;
-    let previous = std::mem::take(&mut assignment.authenticator);
-    let payload = assignment.encode_to_vec();
-    let mut mac = match Hmac::<Sha256>::new_from_slice(key) {
-        Ok(mac) => mac,
-        Err(_) => {
-            assignment.authenticator = previous;
-            return Err(invalid("invalid assignment key"));
-        }
-    };
-    mac.update(&payload);
+    let mac = assignment_mac(assignment, key)?;
     assignment.authenticator = mac.finalize().into_bytes().to_vec();
-    drop(previous);
     Ok(())
 }
 
@@ -175,17 +166,50 @@ pub fn verify_assignment(assignment: &Assignment, key: &[u8], now_ms: u64) -> io
     if assignment.authenticator.len() != ASSIGNMENT_AUTH_BYTES {
         return Err(invalid("assignment.authenticator: expected HMAC-SHA256"));
     }
-    let mut unsigned = assignment.clone();
-    unsigned.authenticator.clear();
-    let mut mac =
-        Hmac::<Sha256>::new_from_slice(key).map_err(|_| invalid("invalid assignment key"))?;
-    mac.update(&unsigned.encode_to_vec());
-    mac.verify_slice(&assignment.authenticator)
+    assignment_mac(assignment, key)?
+        .verify_slice(&assignment.authenticator)
         .map_err(|_| invalid("assignment.authenticator: verification failed"))?;
     if now_ms >= assignment.lease_deadline_ms {
         return Err(invalid("assignment.lease_deadline_ms: lease expired"));
     }
     Ok(())
+}
+
+/// HMAC-SHA256 state fed with the assignment's canonical prost encoding as if
+/// `authenticator` (field 6) were empty, streamed from borrowed fields so no
+/// copy of the assignment or its encoding is allocated.
+fn assignment_mac(assignment: &Assignment, key: &[u8]) -> io::Result<Hmac<Sha256>> {
+    let mut mac =
+        Hmac::<Sha256>::new_from_slice(key).map_err(|_| invalid("invalid assignment key"))?;
+    // Mirror prost's proto3 encoding: fields in tag order, defaults omitted.
+    for (tag, value) in [
+        (1, &assignment.run_id),
+        (2, &assignment.attempt_id),
+        (3, &assignment.worker_id),
+    ] {
+        if !value.is_empty() {
+            mac_field_header(&mut mac, tag, WireType::LengthDelimited, value.len() as u64);
+            mac.update(value.as_bytes());
+        }
+    }
+    for (tag, value) in [(4, assignment.epoch), (5, assignment.lease_deadline_ms)] {
+        if value != 0 {
+            mac_field_header(&mut mac, tag, WireType::Varint, value);
+        }
+    }
+    Ok(mac)
+}
+
+/// Feed a field key followed by one varint (a length or a scalar value).
+fn mac_field_header(mac: &mut Hmac<Sha256>, tag: u32, wire_type: WireType, varint: u64) {
+    // Two varints of at most 10 bytes each.
+    const HEADER_BYTES: usize = 20;
+    let mut header = [0u8; HEADER_BYTES];
+    let mut cursor = &mut header[..];
+    encode_key(tag, wire_type, &mut cursor);
+    encode_varint(varint, &mut cursor);
+    let written = HEADER_BYTES - cursor.len();
+    mac.update(&header[..written]);
 }
 
 fn validate_assignment(assignment: &Assignment) -> io::Result<()> {

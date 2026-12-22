@@ -158,6 +158,57 @@ fn assignment_authentication_binds_attempt_and_epoch() {
     assert!(verify_assignment(&assignment, &key, 8999).is_err());
 }
 
+/// Independent reference: HMAC over prost's own encoding of the assignment
+/// with `authenticator` cleared, which is the wire contract in guest.proto.
+fn reference_authenticator(assignment: &Assignment, key: &[u8]) -> Vec<u8> {
+    use hmac::{Hmac, KeyInit, Mac};
+    use prost::Message;
+    let mut unsigned = assignment.clone();
+    unsigned.authenticator.clear();
+    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(key).unwrap();
+    mac.update(&unsigned.encode_to_vec());
+    mac.finalize().into_bytes().to_vec()
+}
+
+#[test]
+fn assignment_authenticator_matches_canonical_unsigned_encoding() {
+    let key = [0x3c; 48];
+    let long = "x".repeat(300);
+    let cases = [
+        ("r", "a", "w", 1, 2),
+        ("run-1", "attempt-1", "worker-1", 7, 9000),
+        // Multi-byte length varints and maximal scalar varints.
+        (
+            long.as_str(),
+            "ä-attempt",
+            long.as_str(),
+            u64::MAX,
+            u64::MAX,
+        ),
+        ("run", "attempt", "worker", 128, 1 << 35),
+    ];
+    for (run_id, attempt_id, worker_id, epoch, lease_deadline_ms) in cases {
+        let mut assignment = Assignment {
+            run_id: run_id.into(),
+            attempt_id: attempt_id.into(),
+            worker_id: worker_id.into(),
+            epoch,
+            lease_deadline_ms,
+            // A stale authenticator must not leak into the signed bytes.
+            authenticator: vec![0xff; 32],
+        };
+        let expected = reference_authenticator(&assignment, &key);
+        sign_assignment(&mut assignment, &key).unwrap();
+        assert_eq!(assignment.authenticator, expected);
+        verify_assignment(&assignment, &key, 0).unwrap();
+        for byte in 0..assignment.authenticator.len() {
+            let mut forged = assignment.clone();
+            forged.authenticator[byte] ^= 1;
+            assert!(verify_assignment(&forged, &key, 0).is_err());
+        }
+    }
+}
+
 #[test]
 fn verified_assignment_is_rejected_once_its_lease_expires() {
     let key = [0x5a; 32];
