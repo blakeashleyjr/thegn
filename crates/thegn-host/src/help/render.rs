@@ -170,8 +170,35 @@ fn link_meta_for(
     idx: usize,
 ) -> Option<&(usize, LinkTarget, String)> {
     meta.get(idx)
-        .filter(|(i, _, _)| *i == idx)
-        .or_else(|| meta.iter().find(|(i, _, _)| *i == idx))
+        .filter(|(i, _, _)| link_meta_candidate_matches(*i, idx))
+        .or_else(|| {
+            meta.iter()
+                .find(|(i, _, _)| link_meta_candidate_matches(*i, idx))
+        })
+}
+
+/// Whether a metadata slot's recorded index is the one being looked up,
+/// counting the candidate inspected in test builds so the dense lookup's
+/// linear cost can be asserted.
+fn link_meta_candidate_matches(recorded: usize, idx: usize) -> bool {
+    #[cfg(test)]
+    LINK_META_CANDIDATES.with(|count| count.set(count.get() + 1));
+    recorded == idx
+}
+
+#[cfg(test)]
+thread_local! {
+    static LINK_META_CANDIDATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn reset_link_meta_candidates() {
+    LINK_META_CANDIDATES.with(|count| count.set(0));
+}
+
+#[cfg(test)]
+fn link_meta_candidates_examined() -> usize {
+    LINK_META_CANDIDATES.with(|count| count.get())
 }
 
 struct Flow {
@@ -1262,11 +1289,13 @@ mod tests {
     }
 
     /// The hard-split loop used to re-copy the whole remaining tail of an
-    /// oversized token for every row it emitted: O(len² / width) bytes, about
-    /// 250 GB for this 2 MB token at width 8. It now advances a slice.
+    /// oversized token for every row it emitted, and `seg_like` cloned the
+    /// whole token for every row: O(len² / width) bytes, about 250 GB for a
+    /// 2 MB token at width 8. A linear flow's allocation volume stays
+    /// proportional to the token length instead.
     #[test]
     fn huge_unbroken_token_hard_splits_in_linear_time() {
-        let token = "abcdefghij".repeat(200_000);
+        let token = "abcdefghij".repeat(3_200);
         let mut flow = Flow {
             width: 8,
             lines: Vec::new(),
@@ -1275,7 +1304,16 @@ mod tests {
         };
         let mut atoms = Vec::new();
         split_runs(&token, &seg(Tok::Slot(S::Text), ""), &mut atoms);
-        flow.flow(atoms, &[], &[], &[]);
+        let (_, counts) = crate::proc_workload_alloc::measure(|| {
+            flow.flow(atoms, &[], &[], &[]);
+        });
+        let budget = 256 * token.len() as u64;
+        assert!(
+            counts.requested_bytes <= budget,
+            "hard split allocated {} bytes for a {}-byte token; linear budget {budget}",
+            counts.requested_bytes,
+            token.len()
+        );
         assert_eq!(flow.lines.len(), token.len().div_ceil(8));
         let mut joined = String::with_capacity(token.len());
         for line in &flow.lines {
@@ -1288,7 +1326,8 @@ mod tests {
 
     /// Every flowed link used to scan the page's whole link table for its
     /// metadata, O(links²) per render: ~5e9 comparisons for this page. Slot
-    /// `idx` now holds link `idx`, so the lookup is direct.
+    /// `idx` now holds link `idx`, so the lookup is direct and examines one
+    /// metadata candidate per link.
     #[test]
     fn link_heavy_paragraph_registers_every_link_in_order() {
         const LINKS: usize = 100_000;
@@ -1317,7 +1356,13 @@ mod tests {
             links: Vec::new(),
             headings: Vec::new(),
         };
+        reset_link_meta_candidates();
         flow.flow(atom_list, &[], &[], &meta);
+        let candidates = link_meta_candidates_examined();
+        assert!(
+            (LINKS..=LINKS * 2).contains(&candidates),
+            "dense lookup examined {candidates} metadata candidates for {LINKS} links"
+        );
         assert_eq!(flow.links.len(), LINKS);
         for (i, link) in flow.links.iter().enumerate() {
             assert_eq!(link.label, format!("l{i}"));
@@ -1346,6 +1391,13 @@ mod tests {
         assert_eq!(link_meta_for(&meta, 7).map(|m| m.2.as_str()), Some("g"));
         assert_eq!(link_meta_for(&meta, 3).map(|m| m.2.as_str()), Some("c"));
         assert!(link_meta_for(&meta, 1).is_none());
+        // An in-bounds slot holding another link's index is rejected by the
+        // direct-slot check and still found by the fallback scan.
+        let swapped = vec![
+            (1, LinkTarget::Page("b".into()), "b".to_string()),
+            (0, LinkTarget::Page("a".into()), "a".to_string()),
+        ];
+        assert_eq!(link_meta_for(&swapped, 0).map(|m| m.2.as_str()), Some("a"));
     }
 
     #[test]
