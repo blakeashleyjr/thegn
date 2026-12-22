@@ -914,6 +914,14 @@ pub const AGENT_EXEC_CONFIG: &[(&str, &[AgentExecConfigEntry])] = &[
                 kind: AgentExecConfigKind::Directory,
                 placeholder: None,
             },
+            // Codex sources these snapshot scripts before the commands it runs,
+            // so the writable runtime carve must be pinned back read-only (the
+            // same rule as Claude's `shell-snapshots`).
+            AgentExecConfigEntry {
+                path: "shell_snapshots",
+                kind: AgentExecConfigKind::Directory,
+                placeholder: None,
+            },
         ],
     ),
 ];
@@ -3329,6 +3337,47 @@ mod tests {
         assert!(pinned.contains(&dir.path().join("hooks")));
         assert!(unpinnable.contains(&dir.path().join("settings.link.json")));
         assert!(!pinned.contains(&dir.path().join("settings.link.json")));
+    }
+
+    #[test]
+    fn codex_shell_snapshots_carve_is_pinned_read_only() {
+        // Codex sources `shell_snapshots/*.sh` before each command it runs on
+        // the host. The runtime carve makes the dir writable, so the exec-config
+        // pin must re-bind it read-only on top, exactly like Claude's.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("shell_snapshots")).unwrap();
+        let snapshots = dir.path().join("shell_snapshots");
+        assert!(
+            agent_runtime_state_paths("codex", "auth.json", dir.path()).contains(&snapshots),
+            "precondition: the runtime carve includes shell_snapshots"
+        );
+        let (pinned, _) = agent_exec_config_paths("codex", dir.path());
+        assert!(pinned.contains(&snapshots), "{pinned:?}");
+        let pin = agent_exec_config_mounts("codex", dir.path())
+            .into_iter()
+            .find(|m| Path::new(&m.host) == snapshots)
+            .expect("shell_snapshots pin");
+        assert!(pin.ro);
+    }
+
+    #[test]
+    fn every_snapshot_runtime_carve_has_a_read_only_pin() {
+        // Snapshot dirs hold scripts the host agent sources; any provider that
+        // carves one writable must also list it as executable config.
+        for (provider, names) in [
+            ("claude", CLAUDE_RUNTIME_STATE),
+            ("codex", CODEX_RUNTIME_STATE),
+        ] {
+            for name in names.iter().filter(|name| name.contains("snapshot")) {
+                assert!(
+                    agent_exec_config_entries(provider)
+                        .iter()
+                        .any(|entry| entry.path == *name
+                            && entry.kind == AgentExecConfigKind::Directory),
+                    "{provider}: {name} is carved writable but never pinned read-only"
+                );
+            }
+        }
     }
 
     #[test]

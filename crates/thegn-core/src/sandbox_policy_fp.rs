@@ -167,12 +167,26 @@ pub fn policy_fingerprint(spec: &SandboxSpec, vpn_join: bool) -> String {
     optional(&mut encoded, "gpu", spec.gpu.as_deref());
     optional(&mut encoded, "seal_home", spec.seal_home.as_deref());
     // THE-2695: the masks `standard` lays over its read-only `$HOME`. Absent
-    // masks add no entries to the encoding.
-    for value in sorted_values(
-        spec.hidden_paths
-            .iter()
-            .map(|path| path.to_str().unwrap_or("<non-utf8>")),
-    ) {
+    // masks add no entries to the encoding. A non-UTF-8 path is encoded by its
+    // bytes: a shared placeholder would collapse distinct paths (and dedup them
+    // into one entry), so adding a second such mask left the identity unchanged.
+    let hidden: Vec<String> = spec
+        .hidden_paths
+        .iter()
+        .map(|path| match path.to_str() {
+            Some(path) => path.to_string(),
+            None => {
+                let mut hex = String::from("<non-utf8:");
+                for byte in path.as_os_str().as_encoded_bytes() {
+                    use std::fmt::Write;
+                    write!(&mut hex, "{byte:02x}").expect("writing to String cannot fail");
+                }
+                hex.push('>');
+                hex
+            }
+        })
+        .collect();
+    for value in sorted_values(hidden.iter().map(String::as_str)) {
         field(&mut encoded, "hidden_path", value);
     }
     // FileAccess has no stable label method yet; its Debug form is the enum's
@@ -474,6 +488,52 @@ mod tests {
         assert_ne!(
             policy_fingerprint(&original, false),
             policy_fingerprint(&hidden, false)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fingerprint_distinguishes_non_utf8_hidden_paths() {
+        use std::os::unix::ffi::OsStrExt;
+        let repo = |bytes: &[u8]| {
+            PathBuf::from("/home/test/code").join(std::ffi::OsStr::from_bytes(bytes))
+        };
+        let one = SandboxSpec {
+            hidden_paths: vec![repo(b"caf\xff")],
+            ..spec()
+        };
+        // A second non-UTF-8 sibling repository appears: the container that
+        // masks only the first must not be reused.
+        let two = SandboxSpec {
+            hidden_paths: vec![repo(b"caf\xff"), repo(b"caf\xfe")],
+            ..spec()
+        };
+        let other = SandboxSpec {
+            hidden_paths: vec![repo(b"caf\xfe")],
+            ..spec()
+        };
+        assert_ne!(
+            policy_fingerprint(&one, false),
+            policy_fingerprint(&two, false)
+        );
+        assert_ne!(
+            policy_fingerprint(&one, false),
+            policy_fingerprint(&other, false)
+        );
+    }
+
+    #[test]
+    fn fingerprint_keeps_utf8_hidden_path_encoding() {
+        // UTF-8 masks keep their plain encoding, so containers created before
+        // non-UTF-8 paths were byte-encoded keep a valid policy label. The
+        // value was computed with the previous encoder.
+        let hidden = SandboxSpec {
+            hidden_paths: vec!["/home/test/.aws".into()],
+            ..spec()
+        };
+        assert_eq!(
+            policy_fingerprint(&hidden, false),
+            "541853b06124a0225cf925405f6f8fa149b7b26fa36e705fefcf8b61e744cfa9"
         );
     }
 
