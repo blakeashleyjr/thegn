@@ -18132,7 +18132,7 @@ async fn event_loop<T: Terminal>(
                 .map(|g| (g.name.clone(), g.active_tab));
             let (derived, ticker_visible) = crate::loading::derive_splash(&loading_state, &session);
             if model.load_steps != derived {
-                model.load_steps = derived;
+                model.load_steps = derived.to_vec();
                 // Refresh the splash context block (see `LoadingTracker::load_context`).
                 model.load_context = loading_state.load_context(
                     &model.load_steps,
