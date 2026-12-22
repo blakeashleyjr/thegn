@@ -33,20 +33,28 @@ fn parse_span(s: &str) -> (u32, u32) {
     (start, end)
 }
 
+#[cfg(test)]
+thread_local! {
+    static PATH_IDENTITY_RESOLUTIONS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
 /// Move all incident edges from an obsolete entity ID to its replacement.
-fn remap_semantic_edges(conn: &rusqlite::Connection, old_id: &str, new_id: &str) -> Result<()> {
-    conn.execute(
+fn remap_semantic_edges(tx: &rusqlite::Connection, old_id: &str, new_id: &str) -> Result<()> {
+    tx.prepare_cached(
         "INSERT OR IGNORE INTO sem_edge (src_id, dst_id, kind) \
          SELECT ?1, dst_id, kind FROM sem_edge WHERE src_id=?2",
-        params![new_id, old_id],
-    )?;
-    conn.execute(
+    )?
+    .execute(params![new_id, old_id])?;
+    tx.prepare_cached(
         "INSERT OR IGNORE INTO sem_edge (src_id, dst_id, kind) \
          SELECT src_id, ?1, kind FROM sem_edge WHERE dst_id=?2",
-        params![new_id, old_id],
-    )?;
-    conn.execute("DELETE FROM sem_edge WHERE src_id=?1", params![old_id])?;
-    conn.execute("DELETE FROM sem_edge WHERE dst_id=?1", params![old_id])?;
+    )?
+    .execute(params![new_id, old_id])?;
+    tx.prepare_cached("DELETE FROM sem_edge WHERE src_id=?1")?
+        .execute(params![old_id])?;
+    tx.prepare_cached("DELETE FROM sem_edge WHERE dst_id=?1")?
+        .execute(params![old_id])?;
     Ok(())
 }
 
@@ -54,14 +62,14 @@ impl SemanticStore for Db {
     /// Replace file entities and remove edges for ids that vanished in the parse.
     fn replace_file_entities(&self, file: &str, entities: &[SemEntityRow]) -> Result<()> {
         self.transaction_immediate(|db| {
-            let conn = db.conn();
+            let tx = db.conn();
             // Preserve edges when a surviving declaration's line-based ID moves.
             // Pair declarations by name/kind and source order, then migrate both
             // edge directions before removing rows that truly disappeared.
             let retained_ids: HashSet<&str> =
                 entities.iter().map(|entity| entity.id.as_str()).collect();
             let old_rows = {
-                let mut stmt = conn.prepare(
+                let mut stmt = tx.prepare(
                     "SELECT id, name, kind, span FROM sem_entity WHERE file=?1 AND kind != ?2",
                 )?;
                 let rows = stmt.query_map(params![file, FILE_HASH_KIND], |row| {
@@ -98,37 +106,45 @@ impl SemanticStore for Db {
                 if let Some(new) = new_by_name.get(&key) {
                     for ((old_id, _), entity) in old.iter().zip(new.iter()) {
                         if old_id != &entity.id {
-                            remap_semantic_edges(conn, old_id, &entity.id)?;
+                            remap_semantic_edges(&tx, old_id, &entity.id)?;
                         }
                     }
                 }
             }
             let vanished_ids = {
-                let mut stmt = conn.prepare("SELECT id FROM sem_entity WHERE file=?1")?;
+                let mut stmt = tx.prepare("SELECT id FROM sem_entity WHERE file=?1")?;
                 let rows = stmt.query_map(params![file], |row| row.get::<_, String>(0))?;
                 rows.collect::<rusqlite::Result<Vec<_>>>()?
             };
-            for id in vanished_ids {
-                if !retained_ids.contains(id.as_str()) {
-                    conn.execute("DELETE FROM sem_edge WHERE src_id=?1", params![id])?;
-                    conn.execute("DELETE FROM sem_edge WHERE dst_id=?1", params![id])?;
+            let vanished_ids: Vec<String> = vanished_ids
+                .into_iter()
+                .filter(|id| !retained_ids.contains(id.as_str()))
+                .collect();
+            if !vanished_ids.is_empty() {
+                let mut delete_src = tx.prepare("DELETE FROM sem_edge WHERE src_id=?1")?;
+                let mut delete_dst = tx.prepare("DELETE FROM sem_edge WHERE dst_id=?1")?;
+                for id in vanished_ids {
+                    delete_src.execute(params![id])?;
+                    delete_dst.execute(params![id])?;
                 }
             }
-            conn.execute("DELETE FROM sem_entity WHERE file=?1", params![file])?;
-            for e in entities {
-                conn.execute(
+            tx.execute("DELETE FROM sem_entity WHERE file=?1", params![file])?;
+            if !entities.is_empty() {
+                let mut insert = tx.prepare(
                     r#"INSERT OR REPLACE INTO sem_entity
-                         (id, file, name, kind, span, source_hash)
-                       VALUES(?1,?2,?3,?4,?5,?6)"#,
-                    params![
+                     (id, file, name, kind, span, source_hash)
+                   VALUES(?1,?2,?3,?4,?5,?6)"#,
+                )?;
+                for e in entities {
+                    insert.execute(params![
                         e.id,
                         e.file,
                         e.name,
                         e.kind.as_db_str(),
                         span_str(e.start_line, e.end_line),
                         e.source_hash
-                    ],
-                )?;
+                    ])?;
+                }
             }
             Ok(())
         })
@@ -136,9 +152,9 @@ impl SemanticStore for Db {
 
     fn upsert_entity(&self, e: &SemEntityRow) -> Result<()> {
         self.transaction_immediate(|db| {
-            let conn = db.conn();
+            let tx = db.conn();
             let old_ids = {
-                let mut stmt = conn.prepare(
+                let mut stmt = tx.prepare(
                     "SELECT id FROM sem_entity WHERE file=?1 AND name=?2 AND kind=?3 AND id != ?4",
                 )?;
                 let rows = stmt
@@ -148,13 +164,13 @@ impl SemanticStore for Db {
                 rows.collect::<rusqlite::Result<Vec<_>>>()?
             };
             if let [old_id] = old_ids.as_slice() {
-                remap_semantic_edges(conn, old_id, &e.id)?;
-                conn.execute("DELETE FROM sem_entity WHERE id=?1", params![old_id])?;
+                remap_semantic_edges(&tx, old_id, &e.id)?;
+                tx.execute("DELETE FROM sem_entity WHERE id=?1", params![old_id])?;
             }
-            conn.execute(
+            tx.execute(
                 r#"INSERT OR REPLACE INTO sem_entity
-                     (id, file, name, kind, span, source_hash)
-                   VALUES(?1,?2,?3,?4,?5,?6)"#,
+                 (id, file, name, kind, span, source_hash)
+               VALUES(?1,?2,?3,?4,?5,?6)"#,
                 params![
                     e.id,
                     e.file,
@@ -170,24 +186,28 @@ impl SemanticStore for Db {
 
     fn replace_file_without_entities(&self, file: &str, source_hash: &str) -> Result<()> {
         self.transaction_immediate(|db| {
-            let conn = db.conn();
+            let tx = db.conn();
             let vanished_ids = {
-                let mut stmt = conn.prepare("SELECT id FROM sem_entity WHERE file=?1")?;
+                let mut stmt = tx.prepare("SELECT id FROM sem_entity WHERE file=?1")?;
                 let rows = stmt.query_map(params![file], |row| row.get::<_, String>(0))?;
                 rows.collect::<rusqlite::Result<Vec<_>>>()?
             };
-            for id in vanished_ids {
-                conn.execute("DELETE FROM sem_edge WHERE src_id=?1", params![id])?;
-                conn.execute("DELETE FROM sem_edge WHERE dst_id=?1", params![id])?;
+            if !vanished_ids.is_empty() {
+                let mut delete_src = tx.prepare("DELETE FROM sem_edge WHERE src_id=?1")?;
+                let mut delete_dst = tx.prepare("DELETE FROM sem_edge WHERE dst_id=?1")?;
+                for id in vanished_ids {
+                    delete_src.execute(params![id])?;
+                    delete_dst.execute(params![id])?;
+                }
             }
-            conn.execute("DELETE FROM sem_entity WHERE file=?1", params![file])?;
+            tx.execute("DELETE FROM sem_entity WHERE file=?1", params![file])?;
             // The marker lives in `sem_entity` (no schema change): its kind is not
             // an `EntityKind`, so every entity reader skips it, while the file-keyed
             // delete/prune paths drop it together with the file.
-            conn.execute(
+            tx.execute(
                 r#"INSERT OR REPLACE INTO sem_entity
-                     (id, file, name, kind, span, source_hash)
-                   VALUES(?1,?2,'',?3,'0-0',?4)"#,
+                 (id, file, name, kind, span, source_hash)
+               VALUES(?1,?2,'',?3,'0-0',?4)"#,
                 params![
                     format!("{FILE_HASH_KIND}:{file}"),
                     file,
@@ -216,16 +236,21 @@ impl SemanticStore for Db {
 
     fn replace_edges_for_dsts(&self, dst_ids: &[String], edges: &[SemEdgeRow]) -> Result<()> {
         self.transaction_immediate(|db| {
-            let conn = db.conn();
-            for dst in dst_ids {
-                conn.execute("DELETE FROM sem_edge WHERE dst_id=?1", params![dst])?;
+            let tx = db.conn();
+            if !dst_ids.is_empty() {
+                let mut delete_dst = tx.prepare("DELETE FROM sem_edge WHERE dst_id=?1")?;
+                for dst in dst_ids {
+                    delete_dst.execute(params![dst])?;
+                }
             }
-            for e in edges {
-                conn.execute(
+            if !edges.is_empty() {
+                let mut insert = tx.prepare(
                     r#"INSERT OR REPLACE INTO sem_edge (src_id, dst_id, kind)
-                       VALUES(?1,?2,?3)"#,
-                    params![e.src_id, e.dst_id, e.kind],
+                   VALUES(?1,?2,?3)"#,
                 )?;
+                for e in edges {
+                    insert.execute(params![e.src_id, e.dst_id, e.kind])?;
+                }
             }
             Ok(())
         })
@@ -255,12 +280,13 @@ impl SemanticStore for Db {
 
     fn delete_edges(&self, edges: &[(String, String)]) -> Result<()> {
         self.transaction_immediate(|db| {
-            let conn = db.conn();
-            for (src, dst) in edges {
-                conn.execute(
-                    "DELETE FROM sem_edge WHERE src_id=?1 AND dst_id=?2",
-                    params![src, dst],
-                )?;
+            let tx = db.conn();
+            if !edges.is_empty() {
+                let mut delete =
+                    tx.prepare("DELETE FROM sem_edge WHERE src_id=?1 AND dst_id=?2")?;
+                for (src, dst) in edges {
+                    delete.execute(params![src, dst])?;
+                }
             }
             Ok(())
         })
@@ -269,7 +295,7 @@ impl SemanticStore for Db {
     fn callers_of(&self, dst_id: &str) -> Result<Vec<SemEntityRow>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            r#"SELECT DISTINCT e.id, e.file, e.name, e.kind, e.span, e.source_hash
+            r#"SELECT e.id, e.file, e.name, e.kind, e.span, e.source_hash
                FROM sem_edge g
                JOIN sem_entity e ON e.id = g.src_id
                WHERE g.dst_id = ?1"#,
@@ -376,65 +402,79 @@ impl Db {
         root: &str,
         listed: &HashSet<String>,
     ) -> Result<usize> {
-        // A crawl root spelled with a trailing slash (or other non-canonical
-        // separators) must still match its files and its registered owner.
-        let root_identity = path_identity(Path::new(trim_root(root)));
-        let files = {
-            let mut stmt = self
-                .conn()
-                .prepare("SELECT DISTINCT file FROM sem_entity")?;
-            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        let roots: Vec<(String, std::path::PathBuf)> = {
-            let mut stmt = self
-                .conn()
-                .prepare("SELECT worktree FROM worktrees WHERE worktree != ''")?;
-            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()?
-                .into_iter()
-                .map(|root| {
-                    let identity = path_identity(Path::new(trim_root(&root)));
-                    (root, identity)
-                })
-                .collect()
-        };
-        let listed: HashSet<std::path::PathBuf> = listed
-            .iter()
-            .map(|path| path_identity(Path::new(path)))
-            .collect();
-        let stale: Vec<String> = files
-            .into_iter()
-            .filter(|file| {
-                let identity = path_identity(Path::new(file));
-                identity.starts_with(&root_identity)
-                    && !listed.contains(&identity)
-                    && file_is_gone(Path::new(file))
-            })
-            .filter(|file| {
-                let path = Path::new(file);
-                let identity = path_identity(path);
-                owning_root(&roots, path, &identity)
+        self.transaction_immediate(|db| {
+            // A crawl root spelled with a trailing slash (or other non-canonical
+            // separators) must still match its files and its registered owner.
+            let root_identity = path_identity(Path::new(trim_root(root)));
+            let files = {
+                let mut stmt = self
+                    .conn()
+                    .prepare("SELECT DISTINCT file FROM sem_entity")?;
+                let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            let roots = {
+                let mut stmt = self
+                    .conn()
+                    .prepare("SELECT worktree FROM worktrees WHERE worktree != ''")?;
+                let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            let listed: HashSet<std::path::PathBuf> = listed
+                .iter()
+                .map(|path| path_identity(Path::new(path)))
+                .collect();
+            let mut registered_roots: Option<Vec<(String, std::path::PathBuf)>> = None;
+            let mut stale = Vec::new();
+            for file in files {
+                let identity = path_identity(Path::new(&file));
+                if !identity.starts_with(&root_identity)
+                    || listed.contains(&identity)
+                    || !file_is_gone(Path::new(&file))
+                {
+                    continue;
+                }
+                let owners = registered_roots.get_or_insert_with(|| {
+                    roots
+                        .iter()
+                        .map(|registered| {
+                            (
+                                registered.clone(),
+                                path_identity(Path::new(trim_root(registered))),
+                            )
+                        })
+                        .collect()
+                });
+                if owners
+                    .iter()
+                    .filter(|(registered, canonical)| {
+                        identity.starts_with(canonical)
+                            || Path::new(&file).starts_with(trim_root(registered))
+                    })
+                    .max_by_key(|(_, canonical)| canonical.as_os_str().len())
                     .is_none_or(|(_, owner)| owner == &root_identity)
-            })
-            .collect();
-        if stale.is_empty() {
-            return Ok(0);
-        }
-        self.transaction_immediate(|db| -> Result<()> {
-            let conn = db.conn();
-            for file in &stale {
-                conn.execute(
-                    r#"DELETE FROM sem_edge
-                       WHERE src_id IN (SELECT id FROM sem_entity WHERE file=?1)
-                          OR dst_id IN (SELECT id FROM sem_entity WHERE file=?1)"#,
-                    params![file],
-                )?;
-                conn.execute("DELETE FROM sem_entity WHERE file=?1", params![file])?;
+                {
+                    stale.push(file);
+                }
             }
-            Ok(())
-        })?;
-        Ok(stale.len())
+            if stale.is_empty() {
+                return Ok(0);
+            }
+            let tx = db.conn();
+            {
+                let mut delete_edges = tx.prepare(
+                    r#"DELETE FROM sem_edge
+                   WHERE src_id IN (SELECT id FROM sem_entity WHERE file=?1)
+                      OR dst_id IN (SELECT id FROM sem_entity WHERE file=?1)"#,
+                )?;
+                let mut delete_entities = tx.prepare("DELETE FROM sem_entity WHERE file=?1")?;
+                for file in &stale {
+                    delete_edges.execute(params![file])?;
+                    delete_entities.execute(params![file])?;
+                }
+            }
+            Ok(stale.len())
+        })
     }
 
     /// Sweep one bounded slice of semantic entities whose source files are gone.
@@ -449,99 +489,80 @@ impl Db {
         after_rowid: i64,
         limit: usize,
     ) -> Result<(usize, i64)> {
-        let roots = {
-            let mut stmt = self
-                .conn()
-                .prepare("SELECT worktree FROM worktrees WHERE worktree != ''")?;
-            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        let root_identities: Vec<(String, std::path::PathBuf)> = roots
-            .into_iter()
-            .map(|root| {
-                let identity = path_identity(Path::new(trim_root(&root)));
-                (root, identity)
-            })
-            .collect();
-        let candidates = {
-            let mut stmt = self.conn().prepare(
-                "SELECT rowid, id, file FROM sem_entity WHERE rowid>?1 ORDER BY rowid LIMIT ?2",
-            )?;
-            let rows = stmt.query_map(params![after_rowid, limit as i64], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            })?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        let scanned = candidates.len();
-        let next_rowid = candidates
-            .last()
-            .map_or(after_rowid, |(rowid, _, _)| *rowid);
-        let candidate_files: std::collections::BTreeSet<&str> = candidates
-            .iter()
-            .map(|(_, _, file)| file.as_str())
-            .collect();
-        let mut root_liveness: HashMap<&str, bool> = HashMap::new();
-        let stale_files: Vec<&str> = candidate_files
-            .into_iter()
-            .filter(|file| {
-                let path = Path::new(file);
-                if !file_is_gone(path) {
-                    return false;
-                }
-                let identity = path_identity(path);
-                let matching_root = owning_root(&root_identities, path, &identity);
-                matching_root.is_none_or(|(root, _)| {
-                    *root_liveness.entry(root.as_str()).or_insert_with(|| {
-                        let root_path = Path::new(root.as_str());
-                        root_path.is_dir() && root_path.join(".git").exists()
+        self.transaction_immediate(|db| {
+            let tx = db.conn();
+            let roots = {
+                let mut stmt = self
+                    .conn()
+                    .prepare("SELECT worktree FROM worktrees WHERE worktree != ''")?;
+                let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            let candidates = {
+                let mut stmt = tx.prepare(
+                    "SELECT rowid, id, file FROM sem_entity WHERE rowid>?1 ORDER BY rowid LIMIT ?2",
+                )?;
+                let rows = stmt.query_map(params![after_rowid, limit as i64], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                })?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            let scanned = candidates.len();
+            let next_rowid = candidates
+                .last()
+                .map_or(after_rowid, |(rowid, _, _)| *rowid);
+            let candidate_files: std::collections::BTreeSet<&str> = candidates
+                .iter()
+                .map(|(_, _, file)| file.as_str())
+                .collect();
+            let mut root_liveness: HashMap<&str, bool> = HashMap::new();
+            let stale_files: Vec<&str> = candidate_files
+                .into_iter()
+                .filter(|file| {
+                    let path = Path::new(file);
+                    if !file_is_gone(path) {
+                        return false;
+                    }
+                    let matching_root = roots
+                        .iter()
+                        .filter(|root| path.starts_with(Path::new(root.as_str())))
+                        .max_by_key(|root| root.len());
+                    matching_root.is_none_or(|root| {
+                        *root_liveness.entry(root.as_str()).or_insert_with(|| {
+                            let root_path = Path::new(root);
+                            root_path.is_dir() && root_path.join(".git").exists()
+                        })
                     })
                 })
-            })
-            .collect();
-        if !stale_files.is_empty() {
-            let stale_file_set: std::collections::BTreeSet<&str> =
-                stale_files.into_iter().collect();
-            self.transaction_immediate(|db| -> Result<()> {
-                let conn = db.conn();
-                for (_, id, file) in &candidates {
-                    if !stale_file_set.contains(file.as_str()) {
-                        continue;
+                .collect();
+            if !stale_files.is_empty() {
+                let stale_file_set: std::collections::BTreeSet<&str> =
+                    stale_files.into_iter().collect();
+                {
+                    let mut delete_edges =
+                        tx.prepare("DELETE FROM sem_edge WHERE src_id=?1 OR dst_id=?1")?;
+                    let mut delete_entities = tx.prepare("DELETE FROM sem_entity WHERE id=?1")?;
+                    for (_, id, file) in &candidates {
+                        if !stale_file_set.contains(file.as_str()) {
+                            continue;
+                        }
+                        delete_edges.execute(params![id])?;
+                        delete_entities.execute(params![id])?;
                     }
-                    conn.execute(
-                        "DELETE FROM sem_edge WHERE src_id=?1 OR dst_id=?1",
-                        params![id],
-                    )?;
-                    conn.execute("DELETE FROM sem_entity WHERE id=?1", params![id])?;
                 }
-                Ok(())
-            })?;
-        }
-        if scanned == 0 {
-            self.prune_orphan_worktree_caches(crate::db_workspace::ORPHAN_CACHE_SWEEP_MAX_KEYS)?;
-        }
-        Ok((scanned, next_rowid))
-    }
-}
-
-/// Most-specific registered worktree owning `file`: a root matches either the
-/// canonical identity or the stored lexical spelling, so a symlink alias does
-/// not let a live outer root claim a nested worktree's file.
-fn owning_root<'a>(
-    roots: &'a [(String, std::path::PathBuf)],
-    file: &Path,
-    identity: &Path,
-) -> Option<&'a (String, std::path::PathBuf)> {
-    roots
-        .iter()
-        .filter(|entry| {
-            let (root, registered) = *entry;
-            identity.starts_with(registered) || file.starts_with(trim_root(root))
+            }
+            if scanned == 0 {
+                self.prune_orphan_worktree_caches(
+                    crate::db_workspace::ORPHAN_CACHE_SWEEP_MAX_KEYS,
+                )?;
+            }
+            Ok((scanned, next_rowid))
         })
-        .max_by_key(|(_, registered)| registered.as_os_str().len())
+    }
 }
 
 /// `true` only when the file is positively absent. `Path::exists()` folds
@@ -554,6 +575,8 @@ fn file_is_gone(path: &Path) -> bool {
 /// Resolve existing ancestors so absent files reached through a symlink share
 /// the canonical identity of their worktree root.
 fn path_identity(path: &Path) -> std::path::PathBuf {
+    #[cfg(test)]
+    PATH_IDENTITY_RESOLUTIONS.with(|count| count.set(count.get() + 1));
     let mut ancestor = path;
     let mut suffix = Vec::new();
     loop {
@@ -580,6 +603,16 @@ fn path_identity(path: &Path) -> std::path::PathBuf {
     identity
 }
 
+#[cfg(test)]
+fn reset_path_identity_resolutions() {
+    PATH_IDENTITY_RESOLUTIONS.with(|count| count.set(0));
+}
+
+#[cfg(test)]
+fn path_identity_resolutions() -> usize {
+    PATH_IDENTITY_RESOLUTIONS.with(|count| count.get())
+}
+
 /// A worktree root without trailing separators, so `/wt/` and `/wt` select and
 /// own the same files. The filesystem root `/` trims to `""`, whose prefix
 /// bounds still anchor on it.
@@ -598,6 +631,48 @@ fn path_prefix_bounds(root: &str) -> (String, String) {
 mod tests {
     use super::*;
     use crate::semantic_graph::entity_id;
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+
+    fn count_auth(
+        db: &mut Db,
+        classify: for<'a> fn(AuthAction<'a>) -> Option<&'static str>,
+    ) -> Arc<Mutex<BTreeMap<&'static str, usize>>> {
+        let counts = Arc::new(Mutex::new(BTreeMap::new()));
+        let log = Arc::clone(&counts);
+        db.conn_mut()
+            .authorizer(Some(move |ctx: AuthContext<'_>| {
+                if let Some(key) = classify(ctx.action) {
+                    *log.lock().unwrap().entry(key).or_default() += 1;
+                }
+                Authorization::Allow
+            }))
+            .unwrap();
+        counts
+    }
+
+    fn auth_count(counts: &Arc<Mutex<BTreeMap<&'static str, usize>>>, key: &str) -> usize {
+        counts.lock().unwrap().get(key).copied().unwrap_or(0)
+    }
+
+    fn classify_semantic<'a>(action: AuthAction<'a>) -> Option<&'static str> {
+        match action {
+            AuthAction::Insert {
+                table_name: "sem_entity",
+            } => Some("entity_insert"),
+            AuthAction::Insert {
+                table_name: "sem_edge",
+            } => Some("edge_insert"),
+            AuthAction::Delete {
+                table_name: "sem_edge",
+            } => Some("edge_delete"),
+            AuthAction::Delete {
+                table_name: "sem_entity",
+            } => Some("entity_delete"),
+            _ => None,
+        }
+    }
 
     fn row(id: &str, file: &str, name: &str, kind: EntityKind, hash: &str) -> SemEntityRow {
         SemEntityRow {
@@ -1474,6 +1549,259 @@ mod tests {
             db.file_source_hash("/wt/src/lib.rs").unwrap().as_deref(),
             Some("old-hash")
         );
+    }
+
+    #[test]
+    fn semantic_batch_prepares_entity_insert_once() {
+        let mut db = Db::open_memory().unwrap();
+        let counts = count_auth(&mut db, classify_semantic);
+        let entities = [
+            row("a", "/wt/a.rs", "a", EntityKind::Function, "h"),
+            row("b", "/wt/a.rs", "b", EntityKind::Function, "h"),
+            row("c", "/wt/a.rs", "c", EntityKind::Function, "h"),
+        ];
+
+        db.replace_file_entities("/wt/a.rs", &entities).unwrap();
+        assert_eq!(auth_count(&counts, "entity_insert"), 1);
+        assert_eq!(
+            auth_count(&counts, "edge_delete"),
+            0,
+            "a fresh file must not prepare unused edge deletes"
+        );
+
+        // Replacing a file whose entity IDs all survive prepares no edge deletes.
+        db.replace_file_entities("/wt/a.rs", &entities).unwrap();
+        assert_eq!(auth_count(&counts, "entity_insert"), 2);
+        assert_eq!(auth_count(&counts, "edge_delete"), 0);
+    }
+
+    #[test]
+    fn semantic_edge_rewrites_prepare_statements_once() {
+        let mut db = Db::open_memory().unwrap();
+        let counts = count_auth(&mut db, classify_semantic);
+        let edge = |src: &str, dst: &str| SemEdgeRow {
+            src_id: src.to_string(),
+            dst_id: dst.to_string(),
+            kind: "ref".to_string(),
+        };
+        let dsts = vec!["d1".to_string(), "d2".to_string(), "d3".to_string()];
+        db.replace_edges_for_dsts(&dsts, &[edge("s", "d1"), edge("s", "d2"), edge("s", "d3")])
+            .unwrap();
+        assert_eq!(auth_count(&counts, "edge_insert"), 1);
+        assert_eq!(auth_count(&counts, "edge_delete"), 1);
+
+        counts.lock().unwrap().clear();
+        db.replace_edges_for_dsts(&dsts, &[]).unwrap();
+        assert_eq!(auth_count(&counts, "edge_delete"), 1);
+        assert_eq!(
+            auth_count(&counts, "edge_insert"),
+            0,
+            "an empty edge batch must not prepare an INSERT"
+        );
+
+        counts.lock().unwrap().clear();
+        db.delete_edges(&[("s".into(), "d1".into()), ("s".into(), "d2".into())])
+            .unwrap();
+        assert_eq!(auth_count(&counts, "edge_delete"), 1);
+    }
+
+    #[test]
+    fn replace_file_without_entities_prepares_edge_deletes_once() {
+        let mut db = Db::open_memory().unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO sem_entity(id,file,name,kind,span,source_hash) VALUES
+                 ('a','/wt/a.rs','a','function','1-1','h'),
+                 ('b','/wt/a.rs','b','function','2-2','h')",
+                [],
+            )
+            .unwrap();
+        let counts = count_auth(&mut db, classify_semantic);
+
+        db.replace_file_without_entities("/wt/a.rs", "h").unwrap();
+        assert_eq!(
+            auth_count(&counts, "edge_delete"),
+            2,
+            "both edge deletes should be prepared once, not once per row"
+        );
+
+        counts.lock().unwrap().clear();
+        db.replace_file_without_entities("/wt/empty.rs", "h")
+            .unwrap();
+        assert_eq!(
+            auth_count(&counts, "edge_delete"),
+            0,
+            "a file with no old entities must not prepare edge deletes"
+        );
+    }
+
+    #[test]
+    fn repeated_edge_remaps_prepare_each_statement_once() {
+        let mut db = Db::open_memory().unwrap();
+        db.conn()
+            .execute_batch(
+                "INSERT INTO sem_entity(id,file,name,kind,span,source_hash) VALUES
+                   ('old-a','/wt/a.rs','a','function','1-1','h'),
+                   ('old-b','/wt/a.rs','b','function','2-2','h'),
+                   ('x','/wt/x.rs','x','function','1-1','h'),
+                   ('y','/wt/y.rs','y','function','1-1','h');
+                 INSERT INTO sem_edge(src_id,dst_id,kind) VALUES
+                   ('x','old-a','call'),
+                   ('old-a','old-b','call'),
+                   ('old-b','y','call');",
+            )
+            .unwrap();
+        let counts = count_auth(&mut db, classify_semantic);
+
+        db.upsert_entity(&row("new-a", "/wt/a.rs", "a", EntityKind::Function, "h"))
+            .unwrap();
+        db.upsert_entity(&row("new-b", "/wt/a.rs", "b", EntityKind::Function, "h"))
+            .unwrap();
+        assert_eq!(auth_count(&counts, "edge_insert"), 2);
+        assert_eq!(auth_count(&counts, "edge_delete"), 2);
+
+        let edges: i64 = db
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM sem_edge WHERE (src_id,dst_id) IN
+                   (VALUES('x','new-a'),('new-a','new-b'),('new-b','y'))",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(edges, 3);
+        let total: i64 = db
+            .conn()
+            .query_row("SELECT COUNT(*) FROM sem_edge", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(total, 3);
+    }
+
+    #[test]
+    fn prune_unlisted_resolves_registered_roots_lazily_once() {
+        use crate::store::WorkspaceStore;
+        use std::fs;
+
+        let mut db = Db::open_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let root_s = root.to_string_lossy().into_owned();
+        db.put_worktree("root", &root_s, &root_s, "main", None, None)
+            .unwrap();
+        for index in 0..2 {
+            let other = tempfile::tempdir().unwrap();
+            let other_s = other.path().to_string_lossy().into_owned();
+            db.put_worktree(
+                &format!("other{index}"),
+                &other_s,
+                &other_s,
+                "main",
+                None,
+                None,
+            )
+            .unwrap();
+        }
+        let present = root.join("present.rs");
+        fs::write(&present, "fn present() {}\n").unwrap();
+        let present_s = present.to_string_lossy().into_owned();
+        db.upsert_entity(&row(
+            "present",
+            &present_s,
+            "present",
+            EntityKind::Function,
+            "h",
+        ))
+        .unwrap();
+
+        // No stale candidate: only the root and file identities resolve.
+        reset_path_identity_resolutions();
+        assert_eq!(
+            db.prune_unlisted_semantic_files(&root_s, &HashSet::new())
+                .unwrap(),
+            0
+        );
+        assert_eq!(path_identity_resolutions(), 2);
+
+        // A missing file that is still listed skips the ownership check too.
+        let listed_s = root.join("listed.rs").to_string_lossy().into_owned();
+        db.upsert_entity(&row(
+            "listed",
+            &listed_s,
+            "listed",
+            EntityKind::Function,
+            "h",
+        ))
+        .unwrap();
+        reset_path_identity_resolutions();
+        let listed = HashSet::from([listed_s]);
+        assert_eq!(
+            db.prune_unlisted_semantic_files(&root_s, &listed).unwrap(),
+            0
+        );
+        assert_eq!(path_identity_resolutions(), 4);
+
+        // Multiple stale candidates resolve the registered roots once per prune.
+        for name in ["a.rs", "b.rs"] {
+            let file = root.join(name).to_string_lossy().into_owned();
+            db.upsert_entity(&row(name, &file, name, EntityKind::Function, "h"))
+                .unwrap();
+        }
+        reset_path_identity_resolutions();
+        assert_eq!(
+            db.prune_unlisted_semantic_files(&root_s, &HashSet::new())
+                .unwrap(),
+            3
+        );
+        // Root (1) + four files (4) + three registered roots resolved once (3).
+        assert_eq!(path_identity_resolutions(), 8);
+    }
+
+    #[test]
+    fn prune_unlisted_prepares_delete_statements_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("gone");
+        let file_a = root.join("a.rs").to_string_lossy().into_owned();
+        let file_b = root.join("b.rs").to_string_lossy().into_owned();
+        let mut db = Db::open_memory().unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO sem_entity(id,file,name,kind,span,source_hash) VALUES
+                 ('a',?1,'a','function','1-1','h'),
+                 ('b',?2,'b','function','1-1','h')",
+                params![file_a, file_b],
+            )
+            .unwrap();
+        let counts = count_auth(&mut db, classify_semantic);
+
+        let root_s = root.to_string_lossy().into_owned();
+        assert_eq!(
+            db.prune_unlisted_semantic_files(&root_s, &HashSet::new())
+                .unwrap(),
+            2
+        );
+        assert_eq!(auth_count(&counts, "entity_delete"), 1);
+    }
+
+    #[test]
+    fn prune_missing_prepares_delete_statements_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let gone = dir.path().join("gone");
+        let file_a = gone.join("a.rs").to_string_lossy().into_owned();
+        let file_b = gone.join("b.rs").to_string_lossy().into_owned();
+        let mut db = Db::open_memory().unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO sem_entity(id,file,name,kind,span,source_hash) VALUES
+                 ('a',?1,'a','function','1-1','h'),
+                 ('b',?2,'b','function','1-1','h')",
+                params![file_a, file_b],
+            )
+            .unwrap();
+        let counts = count_auth(&mut db, classify_semantic);
+
+        let (scanned, _) = db.prune_missing_semantic_files(0, 10).unwrap();
+        assert_eq!(scanned, 2);
+        assert_eq!(auth_count(&counts, "entity_delete"), 1);
     }
 
     #[test]
