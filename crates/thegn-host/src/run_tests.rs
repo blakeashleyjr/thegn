@@ -1083,6 +1083,23 @@ fn a_yank_is_remembered_by_the_client_prefs_but_the_clipboard_register_is_not() 
 }
 
 #[test]
+fn a_nonpersisted_yank_moves_the_payload_into_the_default_register() {
+    crate::client_prefs::reset_for_test();
+    let mut registers = thegn_core::registers::Registers::new();
+    let payload = String::from("a nonempty yank payload");
+    let original = payload.as_ptr();
+
+    store_yank(&mut registers, thegn_core::registers::DEFAULT, payload, false);
+
+    let stored = registers
+        .get(thegn_core::registers::DEFAULT)
+        .expect("default register holds the yank");
+    assert_eq!(stored.as_ptr(), original);
+    assert!(crate::client_prefs::snapshot().registers.pairs().is_empty());
+    crate::client_prefs::reset_for_test();
+}
+
+#[test]
 fn rebase_status_error_keeps_todo_locked_and_unchanged() {
     let todos = vec![thegn_core::rebase_todo::TodoEntry {
         action: thegn_core::rebase_todo::TodoAction::Pick,
