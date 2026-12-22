@@ -33,6 +33,7 @@
 
 use crate::capability::{lookup, scope_of};
 use crate::control::Scope;
+use crate::worker_untrusted::{OUTPUT_CLOSE, OUTPUT_OPEN};
 use serde_json::{Map, Value, json};
 
 /// One declared argument's JSON type, for both `inputSchema` generation and
@@ -2041,27 +2042,46 @@ fn sync_transcript_cursor(value: &mut Value, first_seq: Option<i64>) {
 }
 
 /// Remove complete rows in batches so large rosters do not require one full
-/// serialization per row. Strings are shortened only as a fallback.
+/// serialization per row. A transcript page keeps its last event, shortening
+/// the event instead of dropping it so later pages stay reachable. Strings are
+/// shortened only as a fallback, and untrusted-output delimiters survive.
 fn shrink_result(value: &mut Value) -> bool {
+    shrink_result_inner(value, false)
+}
+
+fn shrink_result_inner(value: &mut Value, preserve_lone_event: bool) -> bool {
     match value {
         Value::Object(map) => {
+            let transcript = map.contains_key("next_after_seq")
+                && map.get("events").is_some_and(Value::is_array);
             // Shrink the largest field first: with insertion-ordered maps a
             // small leading array would otherwise be emptied row by row before
             // a large trailing blob is touched.
-            let mut children: Vec<&mut Value> = map.values_mut().collect();
-            children.sort_by_cached_key(|child| {
+            let mut children: Vec<(&mut Value, bool)> = map
+                .iter_mut()
+                .map(|(key, child)| (child, transcript && key.as_str() == "events"))
+                .collect();
+            children.sort_by_cached_key(|(child, _)| {
                 std::cmp::Reverse(serde_json::to_vec(child).map_or(0, |bytes| bytes.len()))
             });
-            children.into_iter().any(shrink_result)
+            children
+                .into_iter()
+                .any(|(child, preserve)| shrink_result_inner(child, preserve))
         }
         Value::Array(items) => {
             if items.len() > 1 {
                 items.truncate(items.len().div_ceil(2));
                 return true;
             }
+            if items.len() == 1 && preserve_lone_event {
+                return shrink_result_inner(&mut items[0], false);
+            }
             items.pop().is_some()
         }
         Value::String(text) if !text.is_empty() => {
+            if text.starts_with(OUTPUT_OPEN) && text.ends_with(OUTPUT_CLOSE) {
+                return shrink_envelope_text(text);
+            }
             if text.len() % 4 == 0
                 && text
                     .bytes()
@@ -2079,6 +2099,30 @@ fn shrink_result(value: &mut Value) -> bool {
         }
         _ => false,
     }
+}
+
+/// Shorten an untrusted-output envelope's body while preserving both visible
+/// delimiters and valid UTF-8.
+fn shrink_envelope_text(text: &mut String) -> bool {
+    if text.len() <= OUTPUT_OPEN.len() + OUTPUT_CLOSE.len() {
+        return false;
+    }
+    let body_start = OUTPUT_OPEN.len();
+    let body_end = text.len() - OUTPUT_CLOSE.len();
+    let body = &text[body_start..body_end];
+    if body.is_empty() {
+        return false;
+    }
+    let mut end = body.len() / 2;
+    while !body.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut shortened = String::with_capacity(body_start + end + OUTPUT_CLOSE.len());
+    shortened.push_str(OUTPUT_OPEN);
+    shortened.push_str(&body[..end]);
+    shortened.push_str(OUTPUT_CLOSE);
+    *text = shortened;
+    true
 }
 
 /// Build a tool's `inputSchema` from its declared arguments.
@@ -3612,37 +3656,74 @@ mod tests {
     }
 
     #[test]
-    fn worker_transcript_truncation_rewinds_cursor_when_every_event_is_dropped() {
-        // One event whose encoded form alone exceeds the cap (control bytes
-        // expand six-fold as `\u001b`): the page is emptied, and the cursor
-        // must not claim the dropped event was delivered.
-        let mut reply = json!({
-            "id": "wk-example",
-            "next_after_seq": 7,
-            "events": [{ "seq": 7, "kind": "output", "n": 1 }],
+    fn worker_transcript_truncation_keeps_oversized_event_and_paging_reaches_the_next() {
+        use crate::db_workers::WorkerEventRow;
+        use crate::worker_api::{WorkerEventView, WorkerTranscriptReply};
+        use crate::worker_untrusted::{MAX_UNTRUSTED_TEXT_BYTES, OUTPUT_CLOSE, OUTPUT_OPEN};
+
+        let big = WorkerEventView::from_row(&WorkerEventRow {
+            seq: 7,
+            provider_event_id: "e7".into(),
+            at_ms: 1,
+            kind: "output".into(),
+            detail: "\"".repeat(MAX_UNTRUSTED_TEXT_BYTES),
+            approval_id: None,
+            approval_summary: None,
         });
-        reply["events"][0]["blob"] = json!([json!("\u{1b}".repeat(MAX_STATE_RESULT_BYTES))]);
+        let small = WorkerEventView::from_row(&WorkerEventRow {
+            seq: 8,
+            provider_event_id: "e8".into(),
+            at_ms: 2,
+            kind: "output".into(),
+            detail: "small follow-up".into(),
+            approval_id: None,
+            approval_summary: None,
+        });
+        let full = serde_json::to_value(WorkerTranscriptReply {
+            id: "wk-example".into(),
+            events: vec![big, small],
+            next_after_seq: 8,
+        })
+        .expect("transcript reply serializes");
+        let mut reply = full.clone();
         let encoded = truncate_result(&mut reply);
         assert!(encoded.len() <= MAX_STATE_RESULT_BYTES);
-        let page: Value = serde_json::from_str(&encoded).unwrap();
+        let page: Value = serde_json::from_str(&encoded).expect("valid JSON");
         assert_eq!(page["truncated"], true);
-        assert_eq!(page["events"], json!([]));
-        assert_eq!(page["next_after_seq"], 6);
+        let events = page["events"].as_array().expect("events array");
+        assert_eq!(events.len(), 1);
+        let event = &events[0];
+        assert_eq!(event["seq"], 7);
+        assert!(event["at_ms"].is_i64());
+        assert_eq!(event["kind"], "output");
+        let envelope = &event["text"];
+        assert_eq!(envelope["untrusted"], true);
+        let text = envelope["text"].as_str().expect("envelope text is a string");
+        assert!(text.starts_with(OUTPUT_OPEN));
+        assert!(text.ends_with(OUTPUT_CLOSE));
+        assert_eq!(page["next_after_seq"], 7);
 
-        // Several events halved to one and then dropped: rewind to before the
-        // first event of the page, not to the last survivor of the halving.
-        let mut reply = json!({
-            "id": "wk-example",
-            "next_after_seq": 12,
-            "events": (10..=12).map(|seq| json!({
-                "seq": seq,
-                "blob": [json!("\u{1b}".repeat(MAX_STATE_RESULT_BYTES))],
-            })).collect::<Vec<_>>(),
-        });
-        let encoded = truncate_result(&mut reply);
-        let page: Value = serde_json::from_str(&encoded).unwrap();
-        assert_eq!(page["events"], json!([]));
-        assert_eq!(page["next_after_seq"], 9);
+        // Paging from the returned cursor reaches the later small event.
+        let cursor = page["next_after_seq"].as_i64().expect("cursor is an integer");
+        let later: Vec<&Value> = full["events"]
+            .as_array()
+            .expect("full events")
+            .iter()
+            .filter(|event| event["seq"].as_i64().is_some_and(|seq| seq > cursor))
+            .collect();
+        assert_eq!(later.len(), 1);
+        assert_eq!(later[0]["seq"], 8);
+
+        // A page containing only the oversized event (after_seq=6, limit=1)
+        // still delivers it instead of stalling on an empty page.
+        let mut lone = full.clone();
+        lone["events"].as_array_mut().unwrap().truncate(1);
+        let lone_encoded = truncate_result(&mut lone);
+        assert!(lone_encoded.len() <= MAX_STATE_RESULT_BYTES);
+        let lone_page: Value = serde_json::from_str(&lone_encoded).unwrap();
+        assert_eq!(lone_page["events"].as_array().unwrap().len(), 1);
+        assert_eq!(lone_page["events"][0]["seq"], 7);
+        assert_eq!(lone_page["next_after_seq"], 7);
     }
 
     #[test]
