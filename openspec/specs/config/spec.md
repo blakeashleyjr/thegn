@@ -154,6 +154,11 @@ absent.
 - **WHEN** the repository has `core.ignorecase = true` and a sandbox ref differs from the merge target, the default branch or a `sandbox.git.deny_refs` glob only in ASCII case (for example `refs/heads/MAIN` against `main`, or a `TG/x` lane against target `tg/main`)
 - **THEN** pull-back, push-lane and the commit-only carve-out treat it as the protected ref, because the loose ref is the same file
 
+#### Scenario: Malformed sandbox lane branch is refused
+
+- **WHEN** a linked-worktree lane branch contains a component git itself refuses, such as `./x`, `refs/heads/tg/./x`, or a component ending in `.lock`
+- **THEN** the mount planner refuses it as a malformed lane branch and the launch falls back to a read-only shared `.git` instead of widening the writable ref carve-out to all of `refs/heads/`; the documented `mode = "full"` structural fallback for a main checkout, detached HEAD or top-level branch is unchanged
+
 #### Scenario: Final config symlink
 
 - **WHEN** a config source is a final symlink, even when its target is an ordinary file

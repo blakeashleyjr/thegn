@@ -328,10 +328,10 @@ with thegn. With the default `credential = "none"`, `GH_TOKEN` and
 `GITHUB_TOKEN` are not passed into sandboxes or provider provisioning even
 though the default `[sandbox] env_passthrough` lists them (nor are
 `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN`, `GITLAB_TOKEN`,
-`GITLAB_ACCESS_TOKEN`, `GL_TOKEN` and glab's `OAUTH_TOKEN` alias), and
-provisioning does not install a git token credential helper. Only
-`mode = "full"` with `credential = "repo-token"` or `"user-token"` passes the
-host token through.
+`GITLAB_ACCESS_TOKEN`, `OAUTH_TOKEN`, `CI_JOB_TOKEN` (glab's GitLab CI
+auto-login credential) and `GL_TOKEN`), and provisioning does not install a
+git token credential helper. Only `mode = "full"` with
+`credential = "repo-token"` or `"user-token"` passes the host token through.
 `ANTHROPIC_API_KEY` and other agent credentials are unaffected.
 `credential = "deploy-key"` with `deploy_key = "~/.ssh/deploy"` (local
 placements only) binds that key read-only into the sandbox and sets
