@@ -7,6 +7,7 @@
 
 use crate::forge::model::{PrComment, PrConversation, PrDiff, PrReview, ReviewThread};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 /// A complete, identity-bearing review snapshot for one worktree.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -55,6 +56,17 @@ const MAX_AUTHOR_CHARS: usize = 256;
 /// diff line. Deleted-side, missing, renamed-path, and otherwise stale anchors
 /// are never guessed onto a nearby line.
 pub fn anchor_threads(diff: &PrDiff, threads: &[ReviewThread]) -> AnchoredReview {
+    anchor_threads_counted(diff, threads, &mut 0)
+}
+
+/// [`anchor_threads`], counting in `probes` how many candidate threads were
+/// examined against a diff line, so a test can pin the work to linear in the
+/// input rather than `diff lines × threads`.
+fn anchor_threads_counted(
+    diff: &PrDiff,
+    threads: &[ReviewThread],
+    probes: &mut usize,
+) -> AnchoredReview {
     let mut result = AnchoredReview {
         files: diff
             .files
@@ -67,6 +79,19 @@ pub fn anchor_threads(diff: &PrDiff, threads: &[ReviewThread]) -> AnchoredReview
         general: Vec::new(),
     };
 
+    // Index threads by their exact (path, new-side line) anchor, in source
+    // order, so each diff line looks up its threads instead of rescanning
+    // every thread: a large PR with many threads was `lines × threads`.
+    let mut by_anchor: HashMap<(&str, u64), Vec<usize>> = HashMap::new();
+    for (thread_index, thread) in threads.iter().enumerate() {
+        if let Some(line) = thread.line {
+            by_anchor
+                .entry((thread.path.as_str(), line))
+                .or_default()
+                .push(thread_index);
+        }
+    }
+
     let mut anchored = vec![false; threads.len()];
     for (file_index, file) in diff.files.iter().enumerate() {
         for hunk in &file.hunks {
@@ -74,15 +99,15 @@ pub fn anchor_threads(diff: &PrDiff, threads: &[ReviewThread]) -> AnchoredReview
                 let Some(new_lineno) = line.new_lineno else {
                     continue;
                 };
-                for (thread_index, thread) in threads.iter().enumerate() {
-                    if anchored[thread_index]
-                        || thread.path != file.path
-                        || thread.line != Some(new_lineno)
-                    {
-                        continue;
-                    }
+                // The first matching diff line takes every thread on that
+                // anchor, so the entry is spent once it has been used.
+                let Some(candidates) = by_anchor.remove(&(file.path.as_str(), new_lineno)) else {
+                    continue;
+                };
+                for thread_index in candidates {
+                    *probes += 1;
                     result.files[file_index].threads.push(AnchoredThread {
-                        thread: thread.clone(),
+                        thread: threads[thread_index].clone(),
                         line: new_lineno,
                     });
                     anchored[thread_index] = true;
@@ -91,6 +116,11 @@ pub fn anchor_threads(diff: &PrDiff, threads: &[ReviewThread]) -> AnchoredReview
         }
     }
 
+    // First bucket per path, matching a front-to-back search of `files`.
+    let mut file_by_path: HashMap<&str, usize> = HashMap::new();
+    for (file_index, file) in diff.files.iter().enumerate() {
+        file_by_path.entry(file.path.as_str()).or_insert(file_index);
+    }
     for (index, thread) in threads.iter().enumerate() {
         if anchored[index] {
             continue;
@@ -99,15 +129,12 @@ pub fn anchor_threads(diff: &PrDiff, threads: &[ReviewThread]) -> AnchoredReview
             result.general.push(thread.clone());
             continue;
         }
-        if let Some(file) = result
-            .files
-            .iter_mut()
-            .find(|file| file.path == thread.path)
-        {
-            file.outdated.push(thread.clone());
+        if let Some(&file_index) = file_by_path.get(thread.path.as_str()) {
+            result.files[file_index].outdated.push(thread.clone());
         } else {
             // Preserve a renamed/missing path as an explicit feedback bucket;
             // inventing a matching file would make the anchor look current.
+            file_by_path.insert(thread.path.as_str(), result.files.len());
             result.files.push(AnchoredReviewFile {
                 path: thread.path.clone(),
                 outdated: vec![thread.clone()],
@@ -442,6 +469,40 @@ mod tests {
         assert_eq!(review.files[1].path, "src/old.rs");
         assert_eq!(review.files[1].outdated[0].id, "renamed");
         assert_eq!(review.general[0].id, "general");
+    }
+
+    #[test]
+    fn anchoring_work_is_linear_in_threads_not_lines_times_threads() {
+        // Regression: every new-side diff line rescanned every thread, so a
+        // 2000-line diff with 2000 threads did four million probes per call
+        // (and the host re-anchors on render paths).
+        const N: u64 = 2_000;
+        let lines: Vec<(DiffLineKind, Option<u64>)> =
+            (1..=N).map(|n| (DiffLineKind::Add, Some(n))).collect();
+        let mut threads: Vec<ReviewThread> = (1..=N)
+            .map(|n| thread(&format!("t{n}"), "src/lib.rs", Some(n), false))
+            .collect();
+        threads.push(thread("dup", "src/lib.rs", Some(7), false));
+        threads.push(thread("gone", "src/lib.rs", Some(N + 1), false));
+        threads.push(thread("moved-a", "src/old.rs", Some(1), false));
+        threads.push(thread("moved-b", "src/old.rs", Some(2), false));
+        let mut probes = 0;
+        let review = anchor_threads_counted(&diff("src/lib.rs", &lines), &threads, &mut probes);
+        assert!(
+            probes <= threads.len(),
+            "{probes} probes for {} threads",
+            threads.len()
+        );
+        let file = &review.files[0];
+        assert_eq!(file.threads.len(), N as usize + 1);
+        assert_eq!(file.threads[6].thread.id, "t7");
+        assert_eq!(file.threads[7].thread.id, "dup", "source order on one line");
+        assert_eq!(file.threads[8].thread.id, "t8", "then diff-line order");
+        assert_eq!(file.outdated.len(), 1);
+        assert_eq!(file.outdated[0].id, "gone");
+        assert_eq!(review.files.len(), 2, "one bucket per missing path");
+        assert_eq!(review.files[1].path, "src/old.rs");
+        assert_eq!(review.files[1].outdated.len(), 2);
     }
 
     #[test]
