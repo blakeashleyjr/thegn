@@ -1084,6 +1084,37 @@ fn single_line_selection_and_caret_stay_off_scrolled_helper_row() {
     assert!(rendered.contains("helper text"));
     assert!(!rendered.contains("draft"));
 }
+#[test]
+fn recovery_index_is_clamped_when_a_refresh_shrinks_recoveries() {
+    let rendered = |ui: &UiEngine| {
+        let mut buffer = Buffer::empty(ui.area);
+        ui.paint(&mut buffer);
+        buffer
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>()
+    };
+    let mut ui = ui(form("a", "1", ""));
+    ui.input(InputEvent::key(Key::Char('x')));
+    ui.replace_view(form("a", "2", "")).unwrap();
+    ui.input(InputEvent::key(Key::Char('y')));
+    ui.replace_view(form("a", "3", "")).unwrap();
+    assert_eq!(ui.recovery_count(), 2);
+    ui.toggle_recovery();
+    ui.input(InputEvent::key(Key::Right));
+    assert_eq!(ui.recovery_index, 1);
+    // The refresh makes draft a/2 current again, so only a/1 is recoverable.
+    ui.replace_view(form("a", "2", "")).unwrap();
+    assert_eq!(ui.recovery_count(), 1);
+    assert_eq!(ui.recovery_index, 0);
+    let screen = rendered(&ui);
+    assert!(screen.contains("Record 1/1"), "{screen}");
+    assert!(!screen.contains("No removed unsaved forms"));
+    ui.input(ctrl(Key::Delete));
+    assert_eq!(ui.recovery_count(), 0);
+    assert!(ui.recovery_values("a", "edit", "1").is_none());
+}
 
 #[test]
 fn status_and_diagnostics_neutralize_bidi_and_invisible_format_controls() {

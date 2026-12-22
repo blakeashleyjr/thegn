@@ -533,11 +533,12 @@ pub(super) fn paint(ui: &UiEngine, buf: &mut Buffer) {
         block.render(area, buf);
         let records = ui.recoveries();
         let mut lines = Vec::new();
-        if let Some((scope, widget, instance)) = records.get(ui.recovery_index) {
+        let index = ui.recovery_cursor(records.len());
+        if let Some((scope, widget, instance)) = records.get(index) {
             lines.push(Line::styled(
                 format!(
                     "Record {}/{} {} scope: {} {} form: {} {} instance: {}",
-                    ui.recovery_index + 1,
+                    index + 1,
                     records.len(),
                     ui.glyphs.middot,
                     display_safe(scope),
