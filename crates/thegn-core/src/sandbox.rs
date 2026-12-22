@@ -166,35 +166,69 @@ fn redact_stderr(mut stderr: String, secrets: &[String]) -> String {
 /// Replacing value by value instead lets a short value (`DEBUG=1`) cut a
 /// longer one (`ghp_a1b2…`) into pieces that no longer match, leaving the
 /// rest of the longer secret in the diagnostic.
+///
+/// Each value is preprocessed once and matched in a single linear pass, and
+/// covered byte ranges are merged before replacing, so repetitive payloads
+/// cannot make redaction quadratic.
 fn redact_payload_stderr(stderr: String, secrets: &[String]) -> String {
-    let mut covered = vec![false; stderr.len()];
-    let mut any = false;
+    let haystack = stderr.as_bytes();
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
     for secret in secrets.iter().filter(|secret| !secret.is_empty()) {
-        let mut start = 0;
-        while let Some(offset) = stderr[start..].find(secret.as_str()) {
-            let at = start + offset;
-            covered[at..at + secret.len()].fill(true);
-            any = true;
-            // Step one character so overlapping occurrences are covered too.
-            start = at + stderr[at..].chars().next().map_or(1, char::len_utf8);
+        let needle = secret.as_bytes();
+        // KMP prefix function: preprocess each value once so overlapping
+        // matches are found in one linear scan rather than restarting `find`.
+        let mut prefix = vec![0usize; needle.len()];
+        let mut matched = 0usize;
+        for index in 1..needle.len() {
+            while matched > 0 && needle[index] != needle[matched] {
+                matched = prefix[matched - 1];
+            }
+            if needle[index] == needle[matched] {
+                matched += 1;
+            }
+            prefix[index] = matched;
+        }
+        matched = 0;
+        for (index, &byte) in haystack.iter().enumerate() {
+            while matched > 0 && byte != needle[matched] {
+                matched = prefix[matched - 1];
+            }
+            if byte == needle[matched] {
+                matched += 1;
+            }
+            if matched == needle.len() {
+                let end = index + 1;
+                ranges.push((end - needle.len(), end));
+                // Fall back to the longest proper border so overlapping
+                // occurrences are recorded too.
+                matched = prefix[matched - 1];
+            }
         }
     }
-    if !any {
+    if ranges.is_empty() {
         return stderr;
     }
+    ranges.sort_unstable_by_key(|&(start, _)| start);
     let mut redacted = String::with_capacity(stderr.len());
-    let mut in_run = false;
-    for (index, ch) in stderr.char_indices() {
-        if covered[index] {
-            if !in_run {
-                redacted.push_str("[REDACTED]");
-                in_run = true;
+    let mut cursor = 0usize;
+    let mut ranges = ranges.into_iter();
+    if let Some((mut run_start, mut run_end)) = ranges.next() {
+        for (start, end) in ranges {
+            if start <= run_end {
+                run_end = run_end.max(end);
+                continue;
             }
-        } else {
-            in_run = false;
-            redacted.push(ch);
+            redacted.push_str(&stderr[cursor..run_start]);
+            redacted.push_str("[REDACTED]");
+            cursor = run_end;
+            run_start = start;
+            run_end = end;
         }
+        redacted.push_str(&stderr[cursor..run_start]);
+        redacted.push_str("[REDACTED]");
+        cursor = run_end;
     }
+    redacted.push_str(&stderr[cursor..]);
     redacted
 }
 

@@ -5752,6 +5752,22 @@ fn payload_redaction_covers_overlapping_and_repeated_values() {
     );
 }
 
+#[test]
+fn payload_redaction_bounds_work_on_repetitive_near_limit_payload() {
+    use std::time::Instant;
+
+    let secret = "a".repeat(60 * 1024);
+    let stderr = format!("head {} tail", "a".repeat(256 * 1024));
+    let started = Instant::now();
+    let redacted = redact_payload_stderr(stderr, std::slice::from_ref(&secret));
+    assert_eq!(redacted, "head [REDACTED] tail");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "repetitive near-limit redaction took {:?}",
+        started.elapsed()
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn secret_env_file_replaces_a_planted_symlink_without_touching_its_target() {
