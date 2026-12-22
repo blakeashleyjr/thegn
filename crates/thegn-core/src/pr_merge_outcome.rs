@@ -36,6 +36,9 @@ pub fn classify_merge(
     {
         return match expected_head {
             Some(head) if status.head_ref_oid.eq_ignore_ascii_case(head) => MergeOutcome::Confirmed,
+            Some(_) if status.head_ref_oid.is_empty() => {
+                MergeOutcome::Unknown("forge reports merged but omitted the PR head".into())
+            }
             Some(_) => MergeOutcome::Unknown(format!(
                 "forge reports merged at unexpected head {}",
                 status.head_ref_oid
@@ -55,7 +58,11 @@ pub fn classify_merge(
         };
     }
 
+    // An omitted head is missing evidence, not proof that the head moved: the
+    // merge request itself was fenced to `expected_head`, so fall through and
+    // classify it from the operation result.
     if let Some(status) = after
+        && !status.head_ref_oid.is_empty()
         && expected_head.is_some_and(|head| !status.head_ref_oid.eq_ignore_ascii_case(head))
     {
         return MergeOutcome::StaleHead {
@@ -143,6 +150,33 @@ mod tests {
                 Some("reviewed")
             ),
             MergeOutcome::Requested
+        );
+    }
+
+    #[test]
+    fn an_omitted_follow_up_head_is_not_reported_as_a_stale_head() {
+        // The native forge reads a missing `headRefOid` as "". An accepted,
+        // head-fenced merge must not be reported as "head moved; nothing merged".
+        assert_eq!(
+            classify_merge(true, &Ok(()), Some(&status("OPEN", "")), Some("reviewed")),
+            MergeOutcome::Requested
+        );
+        assert_eq!(
+            classify_merge(false, &Ok(()), Some(&status("OPEN", "")), Some("reviewed")),
+            MergeOutcome::AutoMergeArmed
+        );
+        assert_eq!(
+            classify_merge(
+                true,
+                &Err(ForgeError::Other("rule blocked".into())),
+                Some(&status("OPEN", "")),
+                Some("reviewed")
+            ),
+            MergeOutcome::Rejected("rule blocked".into())
+        );
+        assert_eq!(
+            classify_merge(true, &Ok(()), Some(&status("MERGED", "")), Some("reviewed")),
+            MergeOutcome::Unknown("forge reports merged but omitted the PR head".into())
         );
     }
 
