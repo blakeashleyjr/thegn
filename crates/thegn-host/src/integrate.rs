@@ -66,17 +66,20 @@ fn parse_merge_config(bytes: &[u8]) -> Result<RefusedDrivers> {
     );
     for record in bytes[..bytes.len() - 1].split(|byte| *byte == 0) {
         // `--null` separates key and value with a newline, but a valueless
-        // boolean (`[merge] autostash`) is printed as the bare key with no
-        // separator. Only `merge.default` needs its value decoded; an
-        // unrelated key's value (e.g. a non-UTF-8 `merge.<name>.name`
-        // description) must not make the whole configuration unreadable.
+        // setting (`[merge] autostash`) is printed as the bare key with no
+        // separator. Booleans and unknown metadata may be valueless; string
+        // settings Git requires a value for must stay errors so the probe
+        // holds the fold instead of letting Git fail lazily mid-merge. Only
+        // `merge.default` needs its value decoded; an unrelated key's value
+        // (e.g. a non-UTF-8 `merge.<name>.name` description) must not make the
+        // whole configuration unreadable.
         let (key, value) = match record.iter().position(|byte| *byte == b'\n') {
             Some(split) => (&record[..split], Some(&record[split + 1..])),
             None => (record, None),
         };
         anyhow::ensure!(!key.is_empty(), "invalid git merge config record");
         let key = std::str::from_utf8(key)?;
-        if let Some((name, _)) = key
+        if let Some((name, var)) = key
             .strip_prefix("merge.")
             .and_then(|key| key.rsplit_once('.'))
         {
@@ -85,15 +88,16 @@ fn parse_merge_config(bytes: &[u8]) -> Result<RefusedDrivers> {
             // command is missing. In particular, this takes precedence over a
             // built-in named by `merge.default`.
             validate_driver_name(name)?;
+            anyhow::ensure!(
+                value.is_some() || !matches!(var, "driver" | "name" | "recursive"),
+                "valueless git merge driver setting"
+            );
             out.names.insert(name.to_owned());
         } else if key == "merge.default" {
-            // A valueless `merge.default` is rejected by Git itself; it names
-            // no driver, so there is nothing to refuse.
-            if let Some(value) = value {
-                let value = std::str::from_utf8(value)?;
-                validate_driver_name(value)?;
-                out.default = Some(value.to_owned());
-            }
+            let value = value.ok_or_else(|| anyhow::anyhow!("valueless git merge default"))?;
+            let value = std::str::from_utf8(value)?;
+            validate_driver_name(value)?;
+            out.default = Some(value.to_owned());
         }
     }
     // Git resolves `merge.default` to a configured custom driver first and
@@ -3585,18 +3589,24 @@ mod tests {
 
     /// `git config --null` prints a valueless boolean as the bare key with no
     /// newline. That valid configuration used to fail the probe and hold
-    /// every candidate; a non-UTF-8 description did the same.
+    /// every candidate; a non-UTF-8 description did the same. String settings
+    /// Git requires a value for must still fail the probe.
     #[test]
-    fn parse_merge_config_accepts_valueless_keys_and_opaque_descriptions() {
+    fn parse_merge_config_accepts_valueless_boolean_and_rejects_valueless_strings() {
         let parsed = parse_merge_config(
-            b"merge.autostash\0merge.foo.driver\ncmd\0merge.bare.driver\0merge.foo.name\n\xff\xfe\0merge.log\n5\0",
+            b"merge.autostash\0merge.foo.driver\ncmd\0merge.foo.name\n\xff\xfe\0merge.log\n5\0",
         )
         .unwrap();
-        assert_eq!(parsed.names, HashSet::from(["foo".into(), "bare".into()]));
+        assert_eq!(parsed.names, HashSet::from(["foo".into()]));
         assert_eq!(parsed.default, None);
-        let valueless_default =
-            parse_merge_config(b"merge.default\0merge.foo.driver\ncmd\0").unwrap();
-        assert_eq!(valueless_default.default, None);
+        for setting in [
+            &b"merge.bare.driver\0"[..],
+            &b"merge.foo.name\0"[..],
+            &b"merge.foo.recursive\0"[..],
+            &b"merge.default\0"[..],
+        ] {
+            assert!(parse_merge_config(setting).is_err(), "{setting:?}");
+        }
         assert!(parse_merge_config(b"\0").is_err());
         assert!(parse_merge_config(b"merge.default\n\xff\0").is_err());
     }
@@ -3658,6 +3668,37 @@ mod tests {
         let report = run_fold(&cfg("true"), &repo.dir, repo.branch_set()).unwrap();
         assert!(report.advanced, "{report:?}");
         assert_eq!(report.landed.len(), 1, "{report:?}");
+    }
+
+    /// Git defers validating a valueless string setting until it needs a
+    /// content merge, so a clean candidate could otherwise land on a broken
+    /// config and only the next both-sides edit would fail.
+    #[test]
+    fn valueless_merge_default_holds_clean_candidate() {
+        let repo = Repo::new("valueless-merge-default");
+        if !repo.history_supported_or_refused() {
+            return;
+        }
+        repo.feature("feat", "feat.txt", "feature\n");
+        let config = repo.dir.join(".git/config");
+        let mut text = std::fs::read_to_string(&config).unwrap();
+        text.push_str("[merge]\n\tdefault\n");
+        std::fs::write(&config, text).unwrap();
+        assert!(configured_merge_drivers(&repo.dir).is_err());
+
+        let original = repo.out(&["rev-parse", "main"]);
+        let report = run_fold(&cfg("true"), &repo.dir, repo.branch_set()).unwrap();
+        assert!(!report.advanced, "{report:?}");
+        assert!(report.landed.is_empty(), "{report:?}");
+        assert!(
+            matches!(
+                &report.gate,
+                GateOutcome::Errored { reason, .. }
+                    if reason == "merge driver configuration unreadable"
+            ),
+            "{report:?}"
+        );
+        assert_eq!(repo.out(&["rev-parse", "main"]), original);
     }
 
     #[test]
