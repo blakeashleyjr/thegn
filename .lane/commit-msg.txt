@@ -1,7 +1,9 @@
-fix(core): harden fleet cost rate lookup and timestamp/state edge cases
+fix(remote-health): skip errored machine0 VMs without an idle-sleep clue
 
-Make bundled rate lookup honor region-specific flat rows when a sandbox reports
-no size, clamp UTC day start from overflowing at i64::MIN, and treat machine0
-paused/suspend/errored states as non-burning. Add regression tests for each.
+Treat machine0's errored state as terminated in the remote health sampler so a
+skipped errored sample does not mark the sandbox cold and misreport the next
+restart as an idle sleep. Record the machine0 fleet-cost billing-state contract
+in the placement spec. Correct the Sprites subnormal-window finding and report
+verdict.
 
 Refs: HUNT2-bug-core-76

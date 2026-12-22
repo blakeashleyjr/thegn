@@ -559,6 +559,28 @@ toward that admission limit, matching Vercel's billing policy.
   configured `max_hourly`
 - **THEN** a new sandbox is refused by the fleet budget
 
+### Requirement: machine0 fleet cost follows compute billing states
+
+Fleet cost SHALL report zero current hourly compute burn for machine0 VMs in
+`paused`, `suspend`, or `errored`, and those VMs SHALL NOT count as running or
+prevent admission under `[placement.fleet_budget.machine0].max_hourly` on their
+own. A machine0 VM in the transitional `stopping` or `suspending` state SHALL
+continue to count as hourly compute burn and SHALL count toward that admission
+limit, matching machine0's billing and start state machine.
+
+#### Scenario: Paused, suspended, and errored machine0 VMs do not block fleet admission
+
+- **WHEN** the fleet has only priced machine0 VMs in `paused`, `suspend`, or
+  `errored` and the fleet budget is otherwise available
+- **THEN** those rows contribute zero current compute burn and do not block a
+  new sandbox under `max_hourly`
+
+#### Scenario: Stopping and suspending machine0 VMs count toward fleet admission
+
+- **WHEN** priced machine0 VMs in `stopping` or `suspending` bring hourly burn
+  to the configured `max_hourly`
+- **THEN** a new sandbox is refused by the fleet budget
+
 ### Requirement: Partial fleet reads do not imply an idle fleet
 
 The fleet badge SHALL keep its active polling cadence after a read that reports
