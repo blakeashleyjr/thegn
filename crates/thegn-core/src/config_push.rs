@@ -118,6 +118,7 @@ impl PushConfig {
     /// Resolve the ntfy auth token, distinguishing an intentionally empty
     /// public topic (`Ok(None)`) from a configured ref that failed to resolve
     /// (`Err(())`).
+    #[allow(clippy::result_unit_err)]
     pub fn resolve_token(&self) -> Result<Option<String>, ()> {
         resolve_ntfy_token(&self.token)
     }
@@ -265,6 +266,7 @@ impl PushSinkConfig {
     /// Resolve this sink's ntfy auth token, distinguishing an intentionally
     /// empty public topic (`Ok(None)`) from a configured ref that failed to
     /// resolve (`Err(())`).
+    #[allow(clippy::result_unit_err)]
     pub fn resolve_token(&self) -> Result<Option<String>, ()> {
         resolve_ntfy_token(&self.token)
     }

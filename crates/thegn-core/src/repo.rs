@@ -331,8 +331,9 @@ pub fn verified_checkout_roots(dir: &Path) -> Option<Vec<PathBuf>> {
     let metadata = std::fs::metadata(&dot_git).ok()?;
     let mut roots = vec![checkout.clone()];
     if metadata.is_dir() {
-        if !dot_git.join("HEAD").is_file()
-            || !(dot_git.join("objects").is_dir() && dot_git.join("refs").is_dir())
+        if !(dot_git.join("HEAD").is_file()
+            && dot_git.join("objects").is_dir()
+            && dot_git.join("refs").is_dir())
         {
             return None;
         }
