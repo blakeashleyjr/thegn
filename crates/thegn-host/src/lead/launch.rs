@@ -58,6 +58,9 @@ struct LeadHost<'a> {
     cache_home: PathBuf,
     /// `$HOME` (credentials and harness homes are masked beneath it).
     home: Option<PathBuf>,
+    /// The account (passwd) home: a `file:~/...` secret ref resolves there
+    /// first (`secret::file_ref_candidates`), so it is masked there too.
+    account_home: Option<PathBuf>,
     /// thegn's own home (`util::thegn_dir()`): masked, with registered repos
     /// beneath it re-exposed read-only.
     thegn_dir: PathBuf,
@@ -150,6 +153,7 @@ fn host_paths() -> LeadHost<'static> {
         data_home: xdg_home("XDG_DATA_HOME", ".local/share"),
         cache_home: xdg_home("XDG_CACHE_HOME", ".cache"),
         home: env_home(),
+        account_home: crate::platform::account_home(),
         thegn_dir: thegn_core::util::thegn_dir(),
         config_path: Config::path(),
         agent_program: &which_program_at,
@@ -971,18 +975,27 @@ fn readable_under_masks(
 }
 
 /// Hide a `file:` secret ref's file (and its resolved target when that
-/// differs) behind `/dev/null`. Missing paths and directories are skipped.
-fn hide_secret_file(path: &str, masked_files: &mut Vec<PathBuf>) {
-    let path = PathBuf::from(thegn_core::util::expand_tilde(path.trim()));
-    if !path.is_absolute() || !std::fs::metadata(&path).is_ok_and(|m| !m.is_dir()) {
-        return;
+/// differs) behind `/dev/null`, at every path the resolver tries
+/// (`secret::file_ref_candidates`: a `~` path at the account home first, then
+/// at `$HOME`). Missing paths and directories are skipped.
+fn hide_secret_file(
+    path: &str,
+    account_home: Option<&Path>,
+    env_home: &Path,
+    masked_files: &mut Vec<PathBuf>,
+) {
+    for candidate in crate::secret::file_ref_candidates(path.trim(), account_home, env_home) {
+        let path = PathBuf::from(candidate);
+        if !path.is_absolute() || !std::fs::metadata(&path).is_ok_and(|m| !m.is_dir()) {
+            continue;
+        }
+        if let Ok(target) = std::fs::canonicalize(&path)
+            && target != path
+        {
+            masked_files.push(target);
+        }
+        masked_files.push(path);
     }
-    if let Ok(target) = std::fs::canonicalize(&path)
-        && target != path
-    {
-        masked_files.push(target);
-    }
-    masked_files.push(path);
 }
 
 /// The roots the Lead sandbox masks, for `thegn doctor` and `thegn lead
@@ -994,7 +1007,10 @@ pub(crate) fn masked_roots(cfg: &Config) -> anyhow::Result<Vec<PathBuf>> {
 }
 
 /// Key files and forge tokens under `$HOME`: the Lead never pushes, and the
-/// read-only root would otherwise expose them.
+/// read-only root would otherwise expose them. Masked together with every
+/// `sandbox_hidden::STANDARD_CREDENTIAL_PATHS` entry (cloud CLI logins,
+/// password stores, keyrings): the Lead must hide at least what a `standard`
+/// worker pane hides.
 const HOME_CREDENTIALS: &[&str] = &[
     ".ssh",
     ".gnupg",
@@ -1129,7 +1145,10 @@ fn mask_set_for_platform(
         .map(PathBuf::from)
         .filter(|p| std::fs::metadata(p).is_ok_and(|m| !m.is_dir()))
         .collect::<Vec<_>>();
-    for c in HOME_CREDENTIALS {
+    for c in HOME_CREDENTIALS
+        .iter()
+        .chain(thegn_core::sandbox_hidden::STANDARD_CREDENTIAL_PATHS)
+    {
         let path = home.join(c);
         match std::fs::metadata(&path) {
             Ok(meta) if meta.is_dir() => {
@@ -1138,7 +1157,12 @@ fn mask_set_for_platform(
                     masked.push(dir);
                 }
             }
-            Ok(_) => masked_files.push(path),
+            Ok(_) => {
+                let target = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                if !masked.iter().any(|m| target.starts_with(m)) && !masked_files.contains(&path) {
+                    masked_files.push(path);
+                }
+            }
             Err(_) => {}
         }
     }
@@ -1205,7 +1229,7 @@ fn mask_set_for_platform(
     let mut unset_env: Vec<String> = Vec::new();
     for field in thegn_core::secret_scan::secret_refs(cfg) {
         if let thegn_core::secretref::SecretRef::File { path } = &field.reference {
-            hide_secret_file(path, &mut masked_files);
+            hide_secret_file(path, host.account_home.as_deref(), home, &mut masked_files);
         }
     }
     let push = &cfg.notifications.push;
@@ -1223,7 +1247,7 @@ fn mask_set_for_platform(
                 }
             }
             thegn_core::secretref::SecretRef::File { path } => {
-                hide_secret_file(&path, &mut masked_files);
+                hide_secret_file(&path, host.account_home.as_deref(), home, &mut masked_files);
             }
             _ => {}
         }
@@ -1615,6 +1639,7 @@ mod tests {
                 data_home: fx.root.join("data"),
                 cache_home: fx.root.join("cache"),
                 home: Some(fx.root.join("home")),
+                account_home: None,
                 thegn_dir: fx.root.join("thegn-home"),
                 config_path: fx.root.join("config/thegn/config.toml"),
                 agent_program: &agent_program,
@@ -1685,6 +1710,7 @@ mod tests {
                 data_home: fx.root.join("data"),
                 cache_home: fx.root.join("cache"),
                 home: Some(fx.root.join("home")),
+                account_home: None,
                 thegn_dir: fx.root.join("thegn-home"),
                 config_path: fx.root.join("config/thegn/config.toml"),
                 agent_program: &agent_program,
@@ -2568,6 +2594,15 @@ mod tests {
     }
 
     fn fixture_masks_for_platform(fx: &Fixture, control: Vec<PathBuf>, platform: &str) -> MaskSet {
+        fixture_masks_with_account(fx, control, platform, None)
+    }
+
+    fn fixture_masks_with_account(
+        fx: &Fixture,
+        control: Vec<PathBuf>,
+        platform: &str,
+        account_home: Option<PathBuf>,
+    ) -> MaskSet {
         let no = || Err(anyhow::anyhow!(NO_BWRAP));
         let roots = || -> anyhow::Result<Vec<PathBuf>> { Ok(Vec::new()) };
         let dirs = move |_: &Config| control.clone();
@@ -2589,6 +2624,7 @@ mod tests {
                 data_home: fx.root.join("data"),
                 cache_home: fx.root.join("cache"),
                 home: Some(fx.root.join("home")),
+                account_home,
                 thegn_dir: fx.root.join("thegn-home"),
                 config_path: fx.root.join("config/thegn/config.toml"),
                 agent_program: &none,
@@ -2598,6 +2634,78 @@ mod tests {
             platform,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn mask_set_hides_the_cloud_and_password_store_credentials_a_standard_pane_hides() {
+        let fx = fixture();
+        let home = fx.root.join("home");
+        for dir in [
+            ".aws",
+            ".kube",
+            ".config/gcloud",
+            ".password-store",
+            ".gnupg",
+        ] {
+            std::fs::create_dir_all(home.join(dir)).unwrap();
+        }
+        std::fs::create_dir_all(home.join(".docker")).unwrap();
+        std::fs::write(home.join(".docker/config.json"), "{\"auths\":{}}").unwrap();
+        std::fs::write(home.join(".vault-token"), "s.x").unwrap();
+        std::fs::write(home.join(".gnupg/secring.gpg"), "k").unwrap();
+        let masks = fixture_masks(&fx, Vec::new());
+        for dir in [
+            ".aws",
+            ".kube",
+            ".config/gcloud",
+            ".password-store",
+            ".gnupg",
+        ] {
+            assert!(masks.dirs.contains(&home.join(dir)), "{dir}: {masks:?}");
+        }
+        for file in [".docker/config.json", ".vault-token"] {
+            assert!(masks.files.contains(&home.join(file)), "{file}: {masks:?}");
+        }
+        // A file beneath an already masked dir needs no bind of its own.
+        assert!(
+            !masks.files.contains(&home.join(".gnupg/secring.gpg")),
+            "{masks:?}"
+        );
+        // Every standard credential path that exists is a mask root.
+        let roots = masks.roots();
+        for rel in thegn_core::sandbox_hidden::STANDARD_CREDENTIAL_PATHS {
+            let path = home.join(rel);
+            if std::fs::symlink_metadata(&path).is_ok() {
+                assert!(
+                    roots.iter().any(|root| path.starts_with(root)),
+                    "{rel}: {roots:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_tilde_file_secret_is_hidden_at_the_account_home_too() {
+        let mut fx = fixture();
+        let account = fx.root.join("account");
+        std::fs::create_dir_all(&account).unwrap();
+        std::fs::write(account.join(".linear-token"), "lin_x").unwrap();
+        fx.cfg.issues.issue_accounts = vec![
+            toml::from_str("name = \"a\"\nprovider = \"linear\"\ntoken = \"file:~/.linear-token\"")
+                .unwrap(),
+        ];
+        // `$HOME` (the fixture's `home`) has no such file: the resolver reads
+        // it from the account home, so that copy must read as empty.
+        let masks = fixture_masks_with_account(
+            &fx,
+            Vec::new(),
+            std::env::consts::OS,
+            Some(account.clone()),
+        );
+        assert!(
+            masks.files.contains(&account.join(".linear-token")),
+            "{masks:?}"
+        );
     }
 
     #[test]
