@@ -244,7 +244,9 @@ fn build_graph_with_loc_and_file_persist_hook(
         }
 
         let file_entities = semantic::parse_entities(&src, lang);
-        let changed = semantic::entities_for_diff(&src, lang, &f.hunks);
+        // Attribute the diff over the entities just parsed: one tree-sitter
+        // parse per changed file, not two.
+        let changed = semantic::entities_for_diff_in(&file_entities, &f.hunks);
 
         // Persist entities with an incomplete marker. The completed hash is
         // recorded only after all outgoing edges have been reconciled.
