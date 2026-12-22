@@ -1008,11 +1008,27 @@ fn theme_keys_via_get_set_and_env() {
 }
 
 fn tmpdir(tag: &str) -> std::path::PathBuf {
-    let d = std::env::temp_dir().join(format!("tg-cfg-{}-{tag}", std::process::id()));
+    // Atomically create a fresh private (0700), randomly named directory so a
+    // shared temp dir cannot pre-create a predictable path or symlink fixture.
+    let prefix = format!("tg-cfg-{tag}-");
+    tempfile::Builder::new()
+        .prefix(&prefix)
+        .tempdir()
+        .unwrap()
+        .keep()
+}
+
+#[test]
+fn tmpdir_same_tag_creates_distinct_dirs() {
+    let first = tmpdir("same-tag");
+    let sentinel = first.join("sentinel");
+    std::fs::write(&sentinel, "keep").unwrap();
+    let second = tmpdir("same-tag");
+    assert_ne!(first, second);
+    assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "keep");
     // best-effort: test cleanup: scratch removal must never fail the test
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
+    let _ = std::fs::remove_dir_all(&first);
+    let _ = std::fs::remove_dir_all(&second);
 }
 
 fn map_env(pairs: &[(&str, &str)]) -> MapEnv {
