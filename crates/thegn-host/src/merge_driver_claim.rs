@@ -358,7 +358,7 @@ impl RowClaim {
 }
 
 pub(super) fn claim_is_lost_at(claim: &MergeClaim, lost: &AtomicBool, now_ms: i64) -> bool {
-    lost.load(Ordering::Acquire) || claim.lease_until_ms < now_ms
+    lost.load(Ordering::Acquire) || claim.lease_until_ms <= now_ms
 }
 
 impl Drop for RowClaim {

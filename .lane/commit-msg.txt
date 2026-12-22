@@ -1,1 +1,5 @@
-Use the current RootedDir::read_regular API for both anchored builder image digests, preserving the held-parent security behavior covered by the swap regression test.
+fix(merge-queue): expire claims at the lease deadline
+
+Treat a merge claim as lost when its lease deadline equals the current time, matching the database fence and allowing recovery at the documented boundary. Cover the equality and neighboring instants in the renewal failure regression test.
+
+Refs: THE-113
