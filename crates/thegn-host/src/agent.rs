@@ -3247,10 +3247,14 @@ fn native_exec_for(
     use thegn_core::config::ProviderExecMode;
     // Config-only fast path: `resolve_env` only yields `Placement::Provider`
     // from an `[env.*]` with `placement = "provider"`, so without one this
-    // resolves to `Unavailable` and no database is opened (the pane spawn path).
+    // resolves to `Unavailable` and no database is opened.
     if !provider_envs_configured(cfg) {
         return PaneNativeExec::Unavailable;
     }
+    // Everything below blocks: the env resolution, account exports, consent
+    // and sandbox binding read the state database, and the provider token may
+    // wait on the keyring. Pane opens reach this through the spec worker
+    // (`crate::provider_route`), never from the compositor loop.
     let Some(environment) = resolve_provider_env(cfg, worktree, "native exec") else {
         return PaneNativeExec::Unavailable;
     };
