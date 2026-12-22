@@ -38,6 +38,13 @@ SHALL omit only the invalid occupant and warn.
 - **THEN** strict validation reports the invalid path and normal loading omits
   that tool from the eligible drawer registry with a warning
 
+#### Scenario: A symlinked worktree drawer path cannot leave the worktree
+
+- **WHEN** a worktree-scoped tool's `drawer_cwd` names a directory in the
+  checkout that is a symlink resolving outside the worktree
+- **THEN** the launch is refused with a warning and the tool does not start
+  outside the worktree
+
 ### Requirement: One visible occupant uses one runtime boundary
 
 The drawer SHALL show one occupant at a time. `files-drawer`, `drawer-cycle`,

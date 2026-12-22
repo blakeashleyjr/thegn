@@ -824,6 +824,9 @@ fn resolve_tool_launch(
     if !cwd.is_dir() {
         return Err(format!("drawer cwd {} is not a directory", cwd.display()));
     }
+    if scope == DrawerScope::Worktree && occupant.drawer_cwd.is_some() {
+        ensure_cwd_within_worktree(&cwd, worktree)?;
+    }
     let argv = crate::panes::tool_drawer_argv(&occupant.command);
     if argv.is_empty() {
         return Err(format!("{} has an empty drawer command", occupant.name));
@@ -838,6 +841,26 @@ fn resolve_tool_launch(
         cwd,
         env,
     })
+}
+
+/// A worktree-relative `drawer_cwd` is checked lexically at config time (no
+/// absolute path, no `..`), but the checkout's contents are repository data: a
+/// committed symlink such as `docs -> /` would still carry the tool outside the
+/// worktree. Resolve both sides and require the cwd to stay beneath the
+/// worktree. Runs in the off-loop resolve, never on the event loop.
+fn ensure_cwd_within_worktree(cwd: &Path, worktree: &Path) -> Result<(), String> {
+    let root = std::fs::canonicalize(worktree)
+        .map_err(|error| format!("worktree {}: {error}", worktree.display()))?;
+    let real = std::fs::canonicalize(cwd)
+        .map_err(|error| format!("drawer cwd {}: {error}", cwd.display()))?;
+    if real.starts_with(&root) {
+        Ok(())
+    } else {
+        Err(format!(
+            "drawer cwd {} resolves outside the worktree; refusing to launch",
+            cwd.display()
+        ))
+    }
 }
 
 /// The loop half: openpty+exec a resolved launch — cheap and sanctioned on the
@@ -942,12 +965,25 @@ struct LastOccupant {
 impl DrawerRuntime {
     /// Decode drawer pane `id`'s output chunk for a control command, carrying
     /// an unterminated `OSC` tail across PTY reads.
+    ///
+    /// Only the visible built-in files occupant speaks the control channel.
+    /// A configured `[[tools]]` occupant is an arbitrary program whose output
+    /// may carry untrusted text (logs, remote shells), so its bytes are never
+    /// scanned: otherwise it could forge `OSC 5379` and make the host open an
+    /// editor on any path or close the drawer.
     pub(crate) fn decode_control(
         &mut self,
         id: u32,
         cfg: &thegn_core::config::Config,
         bytes: &[u8],
     ) -> Vec<thegn_core::file_manager::DrawerCmd> {
+        let files_visible = self.visible.as_ref().is_some_and(|visible| {
+            visible.pane_id == id && visible.key.occupant_id == FILES_OCCUPANT_ID
+        });
+        if !files_visible {
+            self.control = None;
+            return Vec::new();
+        }
         if self.control.as_ref().map(|(pane, _)| *pane) != Some(id) {
             self.control = Some((id, Default::default()));
         }
@@ -2181,6 +2217,82 @@ mod tests {
             Some(73)
         );
         assert!(runtime.decode_control(73, &cfg, b"se\x07").is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worktree_drawer_cwd_symlink_cannot_escape_the_worktree() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let worktree = temp.path().join("checkout");
+        let outside = temp.path().join("outside");
+        std::fs::create_dir_all(worktree.join("docs")).expect("create docs");
+        std::fs::create_dir_all(&outside).expect("create outside");
+        // A committed symlink inside the checkout points out of it.
+        std::os::unix::fs::symlink(&outside, worktree.join("escape")).expect("symlink");
+        let cfg = thegn_core::config::Config::default();
+        let occupant = |cwd: &str| DrawerOccupant {
+            id: "tool:logs".into(),
+            name: "logs".into(),
+            scope: Some(DrawerScope::Worktree),
+            command: "tool-command".into(),
+            drawer_cwd: Some(cwd.into()),
+            env: Default::default(),
+        };
+
+        let escaped =
+            resolve_tool_launch(&occupant("escape"), DrawerScope::Worktree, &worktree, &cfg);
+        assert!(
+            escaped
+                .as_ref()
+                .err()
+                .is_some_and(|error| error.contains("outside the worktree")),
+            "a symlinked drawer_cwd must not launch outside the worktree"
+        );
+
+        let inside = resolve_tool_launch(&occupant("docs"), DrawerScope::Worktree, &worktree, &cfg)
+            .expect("a real subdirectory launches");
+        assert!(
+            matches!(inside, DrawerLaunch::Tool { ref cwd, .. } if cwd == &worktree.join("docs"))
+        );
+    }
+
+    #[test]
+    fn only_the_visible_files_occupant_can_send_drawer_control_commands() {
+        let (_panes, mut runtime) = forget_fixture();
+        let cfg = thegn_core::config::Config::default();
+        let dir = Path::new("/tmp/drawer-control-occupant");
+        let close = b"\x1b]5379;close\x07";
+
+        // A configured tool occupant prints a forged control frame (e.g. a
+        // log line it is tailing): the host must not act on it.
+        runtime.visible = Some(VisibleDrawer {
+            key: DrawerPoolKey::worktree(dir, "tool:logs"),
+            scope: DrawerScope::Worktree,
+            worktree: dir.to_path_buf(),
+            pane_id: 81,
+        });
+        assert!(runtime.decode_control(81, &cfg, close).is_empty());
+        // A split frame is not carried into a later files occupant either.
+        assert!(
+            runtime
+                .decode_control(81, &cfg, b"\x1b]5379;clo")
+                .is_empty()
+        );
+
+        runtime.visible = Some(VisibleDrawer {
+            key: DrawerPoolKey::worktree(dir, FILES_OCCUPANT_ID),
+            scope: DrawerScope::Worktree,
+            worktree: dir.to_path_buf(),
+            pane_id: 82,
+        });
+        assert!(runtime.decode_control(82, &cfg, b"se\x07").is_empty());
+        // A pane that is not the visible drawer is never scanned.
+        assert!(runtime.decode_control(81, &cfg, close).is_empty());
+        // The files occupant keeps its control channel.
+        assert_eq!(
+            runtime.decode_control(82, &cfg, close),
+            vec![thegn_core::file_manager::DrawerCmd::Close]
+        );
     }
 
     #[test]

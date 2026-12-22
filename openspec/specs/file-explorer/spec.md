@@ -210,6 +210,14 @@ providers without the corresponding caps.
 - **THEN** the host does not scan or dispatch it, and the drawer stays open
   until a host keybind closes it
 
+#### Scenario: Control bytes from a configured tool occupant are ignored
+
+- **WHEN** the visible drawer occupant is a configured `[[tools]]` entry, not
+  the built-in files occupant, and its output contains an `OSC 5379;close` or
+  `OSC 5379;editor;v1;…` sequence
+- **THEN** the host does not scan or dispatch it, whatever `[drawer] kind` is,
+  so a tool printing untrusted text cannot open an editor or close the drawer
+
 #### Scenario: Yazi keeps its full integration
 
 - **WHEN** the default yazi kind opens the drawer

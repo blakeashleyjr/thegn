@@ -62,7 +62,8 @@ The drawer registry extends `[[tools]]`: set `drawer_scope = "worktree"` for
 a tool with one pane per worktree, or `drawer_scope = "global"` for one pane
 pooled across worktree switches during this thegn process. `drawer_cwd` is
 optional; it is relative to the worktree for worktree tools and must be an
-absolute or `~`-prefixed path for global tools. The existing `name`, `command`,
+absolute or `~`-prefixed path for global tools. A worktree `drawer_cwd` that
+resolves outside the worktree through a symlink is refused at launch. The existing `name`, `command`,
 and `env` fields remain the launch configuration. Invalid entries are omitted
 without hiding the built-in files occupant.
 
