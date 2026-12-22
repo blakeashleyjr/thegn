@@ -836,38 +836,37 @@ impl FlyProvider {
         let app = app_name(name);
         let ip = graphql::parse_app_ipv4(&self.graphql(&graphql::app_ips_query(&app)).await?)?
             .ok_or_else(|| anyhow!("fly: sandbox {name} has no dedicated IPv4 yet"))?;
-        let cache_note_name = name.to_owned();
-        let cache_ip = ip.clone();
-        let cache_key_for_write = key.clone();
-        let snapshot = record;
-        let cache_committed = match off_runtime("resolve cache write", move || {
-            note_ledger_io(&cache_note_name, "resolve_cache_write");
-            let directory = registry::dir();
-            let Some(expected) = snapshot else {
-                return Ok(false);
+        // Without a scoped ledger row there is nothing to update, so skip the
+        // blocking worker and in-memory cache publication.
+        if let Some(expected) = record {
+            let cache_note_name = name.to_owned();
+            let cache_ip = ip.clone();
+            let cache_key_for_write = key.clone();
+            let cache_committed = match off_runtime("resolve cache write", move || {
+                note_ledger_io(&cache_note_name, "resolve_cache_write");
+                if expected.record.state != "ready" {
+                    return Ok(false);
+                }
+                let mut replacement = expected.clone();
+                replacement.record.ip = cache_ip;
+                Ok(registry::compare_update_scoped_at(
+                    &registry::dir(),
+                    &cache_key_for_write,
+                    &expected,
+                    &replacement,
+                )?)
+            })
+            .await
+            {
+                Ok(committed) => committed,
+                Err(error) => {
+                    tracing::debug!(target: "thegn::fly", %error, name, "registry cache write failed");
+                    false
+                }
             };
-            if expected.record.state != "ready" {
-                return Ok(false);
+            if cache_committed {
+                self.ips.lock().unwrap().insert(cache_key, ip.clone());
             }
-            let mut replacement = expected.clone();
-            replacement.record.ip = cache_ip;
-            Ok(registry::compare_update_scoped_at(
-                &directory,
-                &cache_key_for_write,
-                &expected,
-                &replacement,
-            )?)
-        })
-        .await
-        {
-            Ok(committed) => committed,
-            Err(error) => {
-                tracing::debug!(target: "thegn::fly", %error, name, "registry cache write failed");
-                false
-            }
-        };
-        if cache_committed {
-            self.ips.lock().unwrap().insert(cache_key, ip.clone());
         }
         Ok(ip)
     }
@@ -2108,6 +2107,12 @@ mod tests {
         assert_eq!(
             provider.resolve_ip("unproven-cache").await.unwrap(),
             "203.0.113.18"
+        );
+        let ops = ledger_io_ops("unproven-cache");
+        assert!(ops.contains(&"read_scoped"), "{ops:?}");
+        assert!(
+            !ops.contains(&"resolve_cache_write"),
+            "no snapshot to persist, but a cache write ran: {ops:?}"
         );
         let key = provider.scoped_key("unproven-cache").await.unwrap();
         assert!(

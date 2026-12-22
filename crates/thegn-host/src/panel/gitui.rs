@@ -1986,12 +1986,11 @@ pub fn git_key(key: &KeyCode, mods: Modifiers, ui: &crate::panel::PanelUi) -> Op
     let hit = table.iter().find(|ck| chord_matches(ck.chord, key, mods))?;
     let msg = hit.msg.clone();
     if matches!(&msg, GitMsg::SearchNext | GitMsg::SearchPrev)
-        && !ui
+        && ui
             .git
             .staging
             .as_ref()
-            .and_then(|staging| staging.search.as_ref())
-            .is_some_and(|search| !search.editing)
+            .and_then(|staging| staging.search.as_ref()).is_none_or(|search| search.editing)
     {
         return None;
     }

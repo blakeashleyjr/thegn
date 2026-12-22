@@ -818,6 +818,35 @@ fn whole_document_history_outside_the_window_is_not_admitted() {
 }
 
 #[test]
+fn out_of_window_history_still_reserves_its_revision_scratch() {
+    let mut doc = String::from("BEGIN:VCALENDAR\r\n");
+    for i in 0..128 {
+        doc.push_str(&vevent(
+            &format!("old{i}"),
+            "DTSTART:20200105T090000Z\r\nDTEND:20200105T100000Z\r\n",
+        ));
+    }
+    doc.push_str("END:VCALENDAR\r\n");
+    let pool = AdmissionPool::new(1_000, 8_192);
+    let mut meter = AdmissionMeter::new(AdmissionBudget::new(1).unwrap(), pool.clone());
+    let mut out = Vec::new();
+    let r = parse_ics_window(
+        &doc,
+        "UTC",
+        Some((d(2026, 8, 1), d(2026, 8, 31))),
+        &mut meter,
+        &mut out,
+    );
+    assert_eq!(
+        r.unwrap_err().limit,
+        AdmissionLimit::GlobalBytes,
+        "out-of-window revisions must stay inside the shared pool"
+    );
+    assert!(out.is_empty());
+    assert_eq!(pool.in_use(), (0, 0), "scratch is released on refusal");
+}
+
+#[test]
 fn anything_that_can_reach_the_window_is_admitted() {
     let doc = [
         // An open-ended weekly series from years ago.
