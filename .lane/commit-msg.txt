@@ -1,5 +1,5 @@
-fix(mem-watch): retain replacement targets after stale samples
+fix(mem-watch): clear stale badge on dead PID replacement
 
-Guard sampler cleanup with the PID from the sampled target, so a late result for a dead process cannot remove a newer PID published for the same pane. Add a regression test and replace private intra-doc links in the reviewed modules with code text.
+Clear the cached memory badge when a sampled PID is gone, even if the same pane leaf now points to a replacement PID. Preserve the replacement target and cover both replacement and ordinary cleanup cases.
 
-Refs: THE-109
+Refs: HUNT2-bug-host-109

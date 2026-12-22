@@ -289,8 +289,13 @@ fn earliest_oom_at(previous: Option<Instant>, observed: Instant) -> Instant {
     previous.unwrap_or(observed)
 }
 
-fn remove_gone_targets(targets: &mut HashMap<u32, Target>, gone: &[(u32, u32)]) {
+fn remove_gone_targets(
+    targets: &mut HashMap<u32, Target>,
+    badges: &mut HashMap<u32, u64>,
+    gone: &[(u32, u32)],
+) {
     for (id, pid) in gone {
+        badges.remove(id);
         if targets.get(id).is_some_and(|target| target.pid == *pid) {
             targets.remove(id);
         }
@@ -442,7 +447,7 @@ fn tick(watches: &mut HashMap<u32, Watch>) -> bool {
     }
     let now = now_ms();
     let mut guard = lock();
-    remove_gone_targets(&mut guard.targets, &gone);
+    remove_gone_targets(&mut guard.targets, &mut guard.badge, &gone);
     for (id, agent) in agents {
         match agent {
             Some(agent) => {
@@ -724,10 +729,32 @@ mod tests {
                 worktree: String::new(),
             },
         )]);
+        let mut badges = HashMap::from([(9_000_012, 91)]);
 
-        remove_gone_targets(&mut targets, &[(9_000_012, 123)]);
+        remove_gone_targets(&mut targets, &mut badges, &[(9_000_012, 123)]);
 
         assert_eq!(targets.get(&9_000_012).map(|target| target.pid), Some(456));
+        assert!(badges.get(&9_000_012).is_none());
+        assert!(!Watch::new(456).badged);
+    }
+
+    #[test]
+    fn gone_target_cleanup_removes_matching_pid_and_ignores_absent_id() {
+        let mut targets = HashMap::from([(
+            9_000_013,
+            Target {
+                pid: 789,
+                program: "shell".into(),
+                worktree: String::new(),
+            },
+        )]);
+        let mut badges = HashMap::from([(9_000_013, 91)]);
+
+        remove_gone_targets(&mut targets, &mut badges, &[(9_000_013, 789), (9_000_014, 123)]);
+
+        assert!(!targets.contains_key(&9_000_013));
+        assert!(!badges.contains_key(&9_000_013));
+        assert!(targets.is_empty());
     }
 
     #[test]
