@@ -419,7 +419,7 @@ pub(crate) fn apply_landed(
     if let Some(text) = hold_notice(&notes) {
         tracing::info!(
             target: "thegn::git_audit",
-            worktree = %worktree,
+            worktree = ?worktree,
             commit = %commit,
             class = "hold",
             "landed cleanup hold recorded"
@@ -791,7 +791,7 @@ fn audit_cleanup_outcome(worktree: &str, landed: Option<&str>, outcome: &Cleanup
     };
     tracing::info!(
         target: "thegn::git_audit",
-        worktree = %worktree,
+        worktree = ?worktree,
         commit = %landed.unwrap_or(""),
         class,
         "landed cleanup attempt"
@@ -957,7 +957,7 @@ fn retire_row_of_gone_checkout(
     };
     tracing::info!(
         target: "thegn::git_audit",
-        worktree = %worktree,
+        worktree = ?worktree,
         commit = %landed.unwrap_or(""),
         class = "already_gone",
         queue_removed,
