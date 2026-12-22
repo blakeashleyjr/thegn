@@ -30,6 +30,12 @@ fn redacted_text(text: &str, max: usize) -> String {
     clean(&scrubbed, max)
 }
 
+/// A state-database read that failed: never shown as unset or not measured,
+/// which would claim a fact the read could not establish.
+fn state_db_unknown(key: &str, label: &str, error: &anyhow::Error) -> Field {
+    Field::unknown(key, label, format!("state db read failed: {error}")).warned()
+}
+
 fn contains_path(root: &Path, path: &Path) -> bool {
     if same_path(root, path) || path.starts_with(root) {
         return true;
@@ -801,65 +807,78 @@ pub fn worktree_fields(
             .warned(),
         ),
     }
-    if let Ok(dispatches) = db.list_dispatches() {
-        let active = dispatches
-            .into_iter()
-            .filter(|dispatch| dispatch.worktree_path == wt && dispatch.status.is_active())
-            .map(|dispatch| {
-                format!(
-                    "{} {} {} {}",
-                    dispatch.issue_id,
-                    dispatch.stage.unwrap_or_default(),
-                    dispatch.agent_name,
-                    dispatch.status.as_str()
+    match db.list_dispatches() {
+        Ok(dispatches) => {
+            let active = dispatches
+                .into_iter()
+                .filter(|dispatch| dispatch.worktree_path == wt && dispatch.status.is_active())
+                .map(|dispatch| {
+                    format!(
+                        "{} {} {} {}",
+                        dispatch.issue_id,
+                        dispatch.stage.unwrap_or_default(),
+                        dispatch.agent_name,
+                        dispatch.status.as_str()
+                    )
+                })
+                .collect::<Vec<_>>();
+            fields.push(if active.is_empty() {
+                Field::unset(keys::WORKTREE_DISPATCH, "Dispatch", Source::Database)
+            } else {
+                Field::value(
+                    keys::WORKTREE_DISPATCH,
+                    "Dispatch",
+                    active.join("; "),
+                    Source::Database,
                 )
-            })
-            .collect::<Vec<_>>();
-        fields.push(if active.is_empty() {
-            Field::unset(keys::WORKTREE_DISPATCH, "Dispatch", Source::Database)
-        } else {
-            Field::value(
-                keys::WORKTREE_DISPATCH,
-                "Dispatch",
-                active.join("; "),
-                Source::Database,
-            )
-        });
+            });
+        }
+        Err(error) => fields.push(state_db_unknown(
+            keys::WORKTREE_DISPATCH,
+            "Dispatch",
+            &error,
+        )),
     }
     fields.push(live.pipeline_stage.as_ref().map_or_else(
         || Field::not_measured(keys::WORKTREE_STAGE, "Stage"),
         |value| Field::value(keys::WORKTREE_STAGE, "Stage", value, Source::Sidebar),
     ));
-    if let Ok(Some(queue)) = db
+    match db
         .list_merge_queue()
         .map(|rows| rows.into_iter().find(|queue| queue.worktree == wt))
     {
-        let has_error = queue.error_detail.is_some();
-        let value = match queue.error_detail.as_deref() {
-            Some(error) => format!(
-                "{} → {}: {}",
-                queue.status,
-                queue.target_branch,
-                redacted_text(error, 120)
-            ),
-            None => format!("{} → {}", queue.status, queue.target_branch),
-        };
-        let mut field = Field::value(
-            keys::WORKTREE_MERGE_QUEUE,
-            "Merge queue",
-            value,
-            Source::Database,
-        );
-        if has_error {
-            field = field.warned();
+        Ok(Some(queue)) => {
+            let has_error = queue.error_detail.is_some();
+            let value = match queue.error_detail.as_deref() {
+                Some(error) => format!(
+                    "{} → {}: {}",
+                    queue.status,
+                    queue.target_branch,
+                    redacted_text(error, 120)
+                ),
+                None => format!("{} → {}", queue.status, queue.target_branch),
+            };
+            let mut field = Field::value(
+                keys::WORKTREE_MERGE_QUEUE,
+                "Merge queue",
+                value,
+                Source::Database,
+            );
+            if has_error {
+                field = field.warned();
+            }
+            fields.push(field);
         }
-        fields.push(field);
-    } else {
-        fields.push(Field::unset(
+        Ok(None) => fields.push(Field::unset(
             keys::WORKTREE_MERGE_QUEUE,
             "Merge queue",
             Source::Database,
-        ));
+        )),
+        Err(error) => fields.push(state_db_unknown(
+            keys::WORKTREE_MERGE_QUEUE,
+            "Merge queue",
+            &error,
+        )),
     }
     match db.get_worktree_disk(&wt) {
         Ok(Some((size, _, fetched_at))) => fields.push(Field::value(
@@ -1024,15 +1043,17 @@ pub fn overrides(
             Source::Repo(candidate.path.display().to_string()),
         ));
     }
-    if let Some(path) = wt
-        && let Ok(Some(zone)) = db.zone_of_worktree(&path)
-    {
-        fields.push(Field::value(
-            keys::OVERRIDE_ZONE,
-            "Zone",
-            zone.name.clone(),
-            Source::Zone(zone.name),
-        ));
+    if let Some(path) = wt {
+        match db.zone_of_worktree(&path) {
+            Ok(Some(zone)) => fields.push(Field::value(
+                keys::OVERRIDE_ZONE,
+                "Zone",
+                zone.name.clone(),
+                Source::Zone(zone.name),
+            )),
+            Ok(None) => {}
+            Err(error) => fields.push(state_db_unknown(keys::OVERRIDE_ZONE, "Zone", &error)),
+        }
     }
     fields
 }
@@ -1629,6 +1650,54 @@ mod tests {
         assert_unknown_warned(
             &overrides(&Config::default(), &db, Path::new("/repo"), None),
             keys::OVERRIDE_WORKSPACE_ENV,
+        );
+    }
+
+    #[test]
+    fn queue_dispatch_and_zone_read_errors_are_unknown() {
+        let assert_unknown_warned = |fields: &[Field], key: &str| {
+            let field = fields
+                .iter()
+                .find(|field| field.key == key)
+                .unwrap_or_else(|| panic!("{key}: field missing"));
+            assert!(
+                matches!(field.shown, crate::info_model::Shown::Unknown(ref why) if why.starts_with("state db read failed: ")),
+                "{key}: expected unknown state db read failure, got {:?}",
+                field.shown
+            );
+            assert!(field.warn, "{key}: should be warned");
+        };
+
+        let db = crate::db::Db::open_memory().unwrap();
+        db.put_worktree("repo/a", "/repo", "/repo/a", "a", None, None)
+            .unwrap();
+        db.conn()
+            .execute_batch("DROP TABLE agent_dispatches; DROP TABLE merge_queue;")
+            .unwrap();
+        let fields = worktree_fields(
+            &db,
+            Path::new("/repo"),
+            Path::new("/repo/a"),
+            &LiveFacts::default(),
+            0,
+        );
+        for key in [keys::WORKTREE_DISPATCH, keys::WORKTREE_MERGE_QUEUE] {
+            assert_unknown_warned(&fields, key);
+        }
+
+        let db = crate::db::Db::open_memory().unwrap();
+        db.put_workspace("/repo", "Repo", "repo").unwrap();
+        db.put_worktree("repo/a", "/repo", "/repo/a", "a", None, None)
+            .unwrap();
+        db.conn().execute_batch("DROP TABLE zones").unwrap();
+        assert_unknown_warned(
+            &overrides(
+                &Config::default(),
+                &db,
+                Path::new("/repo"),
+                Some(Path::new("/repo/a")),
+            ),
+            keys::OVERRIDE_ZONE,
         );
     }
 
