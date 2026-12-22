@@ -20,7 +20,7 @@ pub(super) struct State {
     pub active: bool,
     pub closing: Option<(CloseReason, Instant)>,
     pub hooks: Vec<CloseHook>,
-    pub response: Option<Arc<dyn Fn(RpcResponse) -> bool + Send + Sync>>,
+    pub response: Option<Arc<dyn Fn(RpcResponse) -> Option<RpcResponse> + Send + Sync>>,
 }
 
 pub(super) struct QueuedFrame {
@@ -124,14 +124,21 @@ impl Shared {
         }
     }
 
-    pub fn route_response(&self, response: &RpcResponse) -> bool {
+    /// Hand a response to the bound provider route without copying its payload.
+    /// Returns `None` when the route claims the response, or `Some(response)`
+    /// unchanged when no route is bound or the route does not claim its id, so
+    /// the host callback still sees app responses and junk.
+    pub fn route_response(&self, response: RpcResponse) -> Option<RpcResponse> {
         let route = self
             .state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .response
             .clone();
-        route.is_some_and(|route| route(response.clone()))
+        match route {
+            Some(route) => route(response),
+            None => Some(response),
+        }
     }
 
     pub fn pop(&self) -> Option<Vec<u8>> {
@@ -254,7 +261,7 @@ impl SessionWriter {
     pub(crate) fn bind_provider(
         &self,
         hook: CloseHook,
-        response: Arc<dyn Fn(RpcResponse) -> bool + Send + Sync>,
+        response: Arc<dyn Fn(RpcResponse) -> Option<RpcResponse> + Send + Sync>,
     ) -> Result<(), SessionFailure> {
         let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.closing.is_some() {
@@ -536,6 +543,65 @@ mod tests {
         assert!(frame.write_all(b"x").is_err());
         assert!(frame.0.capacity() <= MAX_LINE_BYTES);
     }
+
+    #[test]
+    fn routed_response_moves_its_payload_without_cloning() {
+        let shared = Shared::new();
+        let seen: Arc<Mutex<Option<usize>>> = Arc::new(Mutex::new(None));
+        let waiters = seen.clone();
+        SessionWriter(shared.clone())
+            .bind_provider(
+                Box::new(|_| {}),
+                Arc::new(move |response: RpcResponse| -> Option<RpcResponse> {
+                    *waiters.lock().unwrap() = response
+                        .result
+                        .as_ref()
+                        .and_then(|value| value.get("blob"))
+                        .and_then(serde_json::Value::as_str)
+                        .map(|text| text.as_ptr() as usize);
+                    None
+                }),
+            )
+            .unwrap();
+        let response = RpcResponse::ok(7, serde_json::json!({"blob": "x".repeat(4096)}));
+        let original = response
+            .result
+            .as_ref()
+            .and_then(|value| value.get("blob"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap()
+            .as_ptr() as usize;
+        assert!(shared.route_response(response).is_none());
+        assert_eq!(
+            *seen.lock().unwrap(),
+            Some(original),
+            "routing must move the response payload, not clone it"
+        );
+    }
+
+    #[test]
+    fn unrouted_response_returns_to_the_caller_unchanged() {
+        let shared = Shared::new();
+        let response = RpcResponse::ok(9, serde_json::json!({"blob": "kept"}));
+        let returned = shared.route_response(response).unwrap();
+        assert_eq!(returned.id, 9);
+        assert_eq!(returned.result, Some(serde_json::json!({"blob": "kept"})));
+    }
+
+    #[test]
+    fn route_refusal_returns_the_response_for_the_host_callback() {
+        let shared = Shared::new();
+        SessionWriter(shared.clone())
+            .bind_provider(
+                Box::new(|_| {}),
+                Arc::new(Some::<RpcResponse>),
+            )
+            .unwrap();
+        let response = RpcResponse::ok(10, serde_json::json!({"kept": true}));
+        let returned = shared.route_response(response).unwrap();
+        assert_eq!(returned.id, 10);
+        assert_eq!(returned.result, Some(serde_json::json!({"kept": true})));
+    }
 }
 
 #[cfg(test)]
@@ -554,7 +620,7 @@ mod lifecycle_tests {
                 Box::new(move |_| {
                     observed.fetch_add(1, Ordering::Relaxed);
                 }),
-                Arc::new(|_| false),
+                Arc::new(Some::<RpcResponse>),
             )
             .unwrap();
         let deadline = Instant::now() + super::super::CLOSE_BUDGET;

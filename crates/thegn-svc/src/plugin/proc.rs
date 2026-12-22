@@ -34,6 +34,7 @@ pub const MAX_STDERR: usize = 8 << 10;
 enum TestRunFault {
     ObserveExit,
     PipeReceive,
+    LeaderExitInterrupted,
 }
 
 #[cfg(all(test, unix))]
@@ -61,7 +62,12 @@ fn consume_test_run_fault(expected: TestRunFault) -> bool {
 /// Maximum UTF-8 bytes in a plugin RPC method name.
 const MAX_METHOD_BYTES: usize = 128;
 /// Maximum nesting depth of an entire plugin RPC frame, including its envelope.
-pub(crate) const MAX_FRAME_DEPTH: usize = 32;
+///
+/// Must equal the plugin SDK's frame limit (`thegn-plugin-sdk`, `canonical::decode`),
+/// so every frame the SDK writes is one the host reads. The deepest valid `AppView`
+/// (twelve nested weighted splits) needs 40 levels inside an `update` frame. It stays
+/// well under serde_json's recursion budget of 128.
+pub(crate) const MAX_FRAME_DEPTH: usize = 64;
 /// Maximum time to wait for a killed leader and its pipe readers to finish.
 const READER_GRACE: Duration = Duration::from_millis(500);
 /// Let the caller receive the result after the reader reaches its cutoff.
@@ -647,12 +653,7 @@ fn spawn_ndjson_stream_inner<S: NdjsonSink>(
     // Inherited git state would make a plugin that shells out to git operate on
     // whatever repo thegn happened to be looking at — the same scrub
     // `agent_run` does.
-    for var in [
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-        "GIT_OBJECT_DIRECTORY",
-    ] {
+    for var in thegn_core::util::GIT_ENV_VARS {
         cmd.env_remove(var);
     }
     set_process_group(&mut cmd);
@@ -1134,6 +1135,11 @@ fn spawn_with_background_reaper(command: &mut Command) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Whether `line` would be ignored as blank by `deliver_line`.
+fn line_is_blank(line: &[u8]) -> bool {
+    std::str::from_utf8(line).is_ok_and(|text| text.trim().is_empty())
+}
+
 fn deliver_line<S: NdjsonSink>(sink: &mut S, line: &[u8], accepting: &mut bool, lines: &mut usize) {
     if !*accepting || *lines >= MAX_LINES {
         return;
@@ -1454,7 +1460,9 @@ impl<S: NdjsonSink> OutputFramer<S> {
             self.oversized = false;
             self.line.clear();
         } else if self.lines >= MAX_LINES {
-            self.truncated = true;
+            if !line_is_blank(&self.line) {
+                self.truncated = true;
+            }
             self.line.clear();
         } else {
             deliver_line(
@@ -1486,7 +1494,9 @@ impl<S: NdjsonSink> OutputFramer<S> {
                 &mut self.lines,
             );
             self.truncated |= !self.accepting;
-        } else if eof && (!self.line.is_empty() || self.oversized) {
+        } else if eof
+            && (self.oversized || (!self.line.is_empty() && !line_is_blank(&self.line)))
+        {
             self.truncated = true;
         }
         (self.sink, self.truncated)
@@ -1544,7 +1554,12 @@ pub(crate) fn process_group_has_live_members(pgid: u32) -> std::io::Result<bool>
     }
     #[cfg(test)]
     GROUP_PROC_SCANS.with(|scans| scans.set(scans.get().saturating_add(1)));
-    let entries = std::fs::read_dir("/proc")?;
+    process_group_has_live_members_in(Path::new("/proc"), pgid)
+}
+
+#[cfg(target_os = "linux")]
+fn process_group_has_live_members_in(proc_root: &Path, pgid: u32) -> std::io::Result<bool> {
+    let entries = std::fs::read_dir(proc_root)?;
     for entry in entries {
         let entry = entry?;
         let Some(_pid) = entry
@@ -1554,23 +1569,30 @@ pub(crate) fn process_group_has_live_members(pgid: u32) -> std::io::Result<bool>
         else {
             continue;
         };
-        let stat = match std::fs::read_to_string(entry.path().join("stat")) {
+        // Read bytes: a process name in `/proc/<pid>/stat` need not be UTF-8.
+        let stat = match std::fs::read(entry.path().join("stat")) {
             Ok(stat) => stat,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error),
         };
-        let Some((_, fields)) = stat.rsplit_once(')') else {
+        let Some(close) = stat.iter().rposition(|byte| *byte == b')') else {
             continue;
         };
-        let mut fields = fields.split_whitespace();
-        let Some(state) = fields.next() else {
+        let mut fields = stat[close + 1..]
+            .split(|byte| byte.is_ascii_whitespace())
+            .filter(|field| !field.is_empty());
+        let Some(state) = fields.next().and_then(|field| field.first()).copied() else {
             continue;
         };
         let _parent = fields.next();
-        let Some(group) = fields.next().and_then(|value| value.parse::<u32>().ok()) else {
+        let Some(group) = fields
+            .next()
+            .and_then(|field| std::str::from_utf8(field).ok())
+            .and_then(|field| field.parse::<u32>().ok())
+        else {
             continue;
         };
-        if group == pgid && !matches!(state, "Z" | "X") {
+        if group == pgid && state != b'Z' && state != b'X' {
             return Ok(true);
         }
     }
@@ -1585,11 +1607,12 @@ pub(crate) fn process_group_has_live_members(_pgid: u32) -> std::io::Result<bool
     ))
 }
 
-/// Whether the (direct, still-unreaped) child `pid` has exited, observed with
-/// `WNOWAIT` so it stays waitable: its zombie pins the pid/pgid, so a group
-/// kill issued before the reap can never hit a recycled, unrelated group.
 #[cfg(unix)]
-pub(crate) fn leader_exited_nowait(pid: u32) -> std::io::Result<bool> {
+fn leader_exit_nowait_once(pid: u32) -> std::io::Result<bool> {
+    #[cfg(test)]
+    if consume_test_run_fault(TestRunFault::LeaderExitInterrupted) {
+        return Err(std::io::Error::from_raw_os_error(libc::EINTR));
+    }
     let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
     // SAFETY: waitid initializes siginfo on success; WNOWAIT leaves the child
     // waitable.
@@ -1606,6 +1629,21 @@ pub(crate) fn leader_exited_nowait(pid: u32) -> std::io::Result<bool> {
     }
     // SAFETY: successful waitid initialized the siginfo structure.
     Ok(unsafe { info.assume_init().si_pid() } != 0)
+}
+
+/// Whether the (direct, still-unreaped) child `pid` has exited, observed with
+/// `WNOWAIT` so it stays waitable: its zombie pins the pid/pgid, so a group
+/// kill issued before the reap can never hit a recycled, unrelated group.
+/// Retries an interrupted observation (`EINTR`).
+#[cfg(unix)]
+pub(crate) fn leader_exited_nowait(pid: u32) -> std::io::Result<bool> {
+    loop {
+        match leader_exit_nowait_once(pid) {
+            Ok(exited) => return Ok(exited),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 #[cfg(not(unix))]

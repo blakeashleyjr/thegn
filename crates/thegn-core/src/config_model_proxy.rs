@@ -307,6 +307,12 @@ fn base_url_is_https(base_url: &str) -> bool {
         .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"))
 }
 
+/// Whether the proxy daemon can resolve this ref: it reads only `env:` and
+/// `file:` refs (with a non-empty operand); it has no keyring access.
+fn daemon_resolvable(secret: &SecretRef) -> bool {
+    matches!(secret, SecretRef::Env { .. } | SecretRef::File { .. }) && secret.is_configured()
+}
+
 impl ModelProxyConfig {
     /// Whether `listen` binds a loopback (or unspecified-but-local) address.
     pub fn listen_is_loopback(&self) -> bool {
@@ -354,6 +360,13 @@ impl ModelProxyConfig {
             ));
         }
         for p in &self.providers {
+            if p.name.contains('#') {
+                errs.push(format!(
+                    "[[model_proxy.providers]] name = {:?}: provider names must not contain '#' \
+                     (it delimits keyed-lane identities and would break cost attribution)",
+                    p.name
+                ));
+            }
             if p.kind == ModelProviderKind::AzureOpenai {
                 if p.api_version.trim().is_empty() {
                     errs.push(format!(
@@ -369,7 +382,7 @@ impl ModelProxyConfig {
                 }
                 if !std::iter::once(&p.api_key)
                     .chain(p.api_keys.iter())
-                    .any(|key| SecretRef::parse(key.trim(), BareAs::Literal).is_configured())
+                    .any(|key| daemon_resolvable(&SecretRef::parse(key.trim(), BareAs::Literal)))
                 {
                     errs.push(format!(
                         "[[model_proxy.providers]] name = {:?}: azure-openai requires an API key SecretRef",
@@ -457,6 +470,14 @@ impl ModelProxyConfig {
                     errs.push(format!(
                         "[[model_proxy.providers]] name = {:?}: api_key secret reference {raw:?} \
                          names no variable or file path (use env:VAR or file:PATH)",
+                        p.name
+                    ));
+                } else if !daemon_resolvable(&parsed) {
+                    // The proxy daemon resolves only env:/file: refs; a keyring
+                    // ref would resolve to no key and run the provider keyless.
+                    errs.push(format!(
+                        "[[model_proxy.providers]] name = {:?}: api_key secret reference {raw:?} \
+                         cannot be resolved by the proxy daemon (use env:VAR or file:PATH)",
                         p.name
                     ));
                 }
@@ -694,6 +715,26 @@ mod tests {
     }
 
     #[test]
+    fn provider_names_must_not_contain_hash() {
+        let validate = |name: &str| {
+            let mut c = ModelProxyConfig {
+                enabled: true,
+                ..Default::default()
+            };
+            c.providers.push(provider(name, "env:K"));
+            c.validate()
+        };
+        assert!(validate("gw").is_empty());
+        for name in ["gw#1", "gw#abc"] {
+            let errs = validate(name);
+            assert!(
+                errs.iter().any(|e| e.contains(name) && e.contains("'#'")),
+                "{name}: {errs:?}"
+            );
+        }
+    }
+
+    #[test]
     fn raw_literal_key_is_rejected() {
         let mut c = ModelProxyConfig {
             enabled: true,
@@ -737,6 +778,46 @@ mod tests {
                 "api_keys {raw:?}: {errs:?}"
             );
         }
+    }
+
+    #[test]
+    fn keyring_key_refs_are_rejected_because_the_daemon_cannot_resolve_them() {
+        // Regression: `keyring:` parsed as a configured, non-literal ref and
+        // passed validation, but the daemon resolves only env:/file:, so the
+        // provider silently ran with no key at all.
+        let mut c = ModelProxyConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        c.providers.push(provider("single", "keyring:work-key"));
+        let mut multi = provider("multi", "env:FIRST_KEY");
+        multi.api_keys = vec![" keyring:second-key ".into()];
+        c.providers.push(multi);
+        let errs = c.validate();
+        for name in ["single", "multi"] {
+            assert!(
+                errs.iter()
+                    .any(|e| e.contains(name) && e.contains("cannot be resolved by the proxy")),
+                "{name}: {errs:?}"
+            );
+        }
+        assert_eq!(errs.len(), 2, "{errs:?}");
+
+        // A keyring ref does not satisfy Azure's required-key check either.
+        let mut c = ModelProxyConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        c.providers.push(ProviderEntry {
+            name: "azure".into(),
+            kind: ModelProviderKind::AzureOpenai,
+            base_url: "https://resource.openai.azure.com".into(),
+            api_version: "2024-10-21".into(),
+            api_key: "keyring:azure-key".into(),
+            ..Default::default()
+        });
+        let errors = c.validate().join(" ");
+        assert!(errors.contains("requires an API key SecretRef"), "{errors}");
     }
 
     #[test]
