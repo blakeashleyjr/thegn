@@ -248,6 +248,11 @@
       "path": "/v1/bindings"
     },
     {
+      "cap": "connections.act",
+      "method": "POST",
+      "path": "/v1/connections/act"
+    },
+    {
       "cap": "pool.target_adjust",
       "method": "POST",
       "path": "/v1/pool/target"
@@ -972,6 +977,9 @@
     },
     "BindingSetReq": {
       "$ref": "#/definitions/BindingSetReq"
+    },
+    "ConnectionActionReq": {
+      "$ref": "#/definitions/ConnectionActionReq"
     },
     "WorkspaceInfo": {
       "$ref": "#/definitions/WorkspaceInfo"
@@ -4615,6 +4623,13 @@
             }
           ],
           "description": "Present only when this request explicitly asked the owner to verify a\nconfigured issue-tracker account."
+        },
+        "connections": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ConnectionRow"
+          },
+          "description": "The account and agent access controls this worktree's owners expose\n(`connections.act` takes one row back). Empty from an older daemon."
         }
       },
       "required": [
@@ -4739,6 +4754,120 @@
         }
       ]
     },
+    "ConnectionRow": {
+      "type": "object",
+      "properties": {
+        "provider": {
+          "type": "string"
+        },
+        "account": {
+          "type": "string"
+        },
+        "client": {
+          "type": "string",
+          "description": "The client that uses the account (`claude`, `linear`, `agents`)."
+        },
+        "owner_kind": {
+          "$ref": "#/definitions/ConnectionOwnerKind"
+        },
+        "owner": {
+          "type": "string",
+          "description": "Stable id of the owner that applies this row's actions."
+        },
+        "scope": {
+          "type": "string",
+          "description": "What the row's permission covers (`workspace thegn`, `issue tracker`)."
+        },
+        "capabilities": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "The capabilities inside that scope.",
+          "default": []
+        },
+        "actions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ConnectionActionState"
+          },
+          "description": "Every action, supported or explained.",
+          "default": []
+        }
+      },
+      "required": [
+        "provider",
+        "account",
+        "client",
+        "owner_kind",
+        "owner",
+        "scope"
+      ],
+      "description": "One account or agent-access target and its owner. It never carries a\ncredential value, a URL or a credential path."
+    },
+    "ConnectionOwnerKind": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "provider",
+          "description": "The configured provider that holds the account."
+        },
+        {
+          "type": "string",
+          "const": "policy",
+          "description": "The policy owner that decides which agents may use it."
+        },
+        {
+          "type": "string",
+          "const": "unknown",
+          "description": "An owner kind this build cannot name; its actions are refused."
+        }
+      ],
+      "description": "Who applies a Connections action."
+    },
+    "ConnectionActionState": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "$ref": "#/definitions/ConnectionAction"
+        },
+        "supported": {
+          "type": "boolean"
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Why the owner cannot do this here. Present when `supported` is false."
+        }
+      },
+      "required": [
+        "action",
+        "supported"
+      ],
+      "description": "Whether one action can be taken on a row, and why not when it cannot."
+    },
+    "ConnectionAction": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "reconnect",
+            "replace_credential",
+            "disconnect",
+            "grant",
+            "revoke"
+          ]
+        },
+        {
+          "type": "string",
+          "const": "unknown",
+          "description": "What an older peer reads for an action a newer one adds. Never\ndispatched: `connections.act` refuses it."
+        }
+      ],
+      "description": "An access control a Connections row can name."
+    },
     "BindingSetReq": {
       "type": "object",
       "additionalProperties": false,
@@ -4772,6 +4901,55 @@
         "kind"
       ],
       "description": "`bindings.set`: pin (`name`) or clear (no `name`) a binding. The scope is\nthe worktree's workspace, as in the TUI's pickers."
+    },
+    "ConnectionActionReq": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "worktree": {
+          "type": "string",
+          "description": "Absolute path of a registered worktree."
+        },
+        "provider": {
+          "type": "string"
+        },
+        "account": {
+          "type": "string"
+        },
+        "client": {
+          "type": "string"
+        },
+        "owner_kind": {
+          "$ref": "#/definitions/ConnectionOwnerKind"
+        },
+        "owner": {
+          "type": "string"
+        },
+        "scope": {
+          "type": "string"
+        },
+        "capabilities": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "action": {
+          "$ref": "#/definitions/ConnectionAction"
+        }
+      },
+      "required": [
+        "worktree",
+        "provider",
+        "account",
+        "client",
+        "owner_kind",
+        "owner",
+        "scope",
+        "action"
+      ],
+      "description": "`connections.act`: apply one confirmed action to exactly the row the\nconfirmation showed. The daemon rebuilds its inventory and refuses when the\nidentity, owner or scope no longer match. There is no credential field:\nthe owner reads its own store."
     },
     "WorkspaceInfo": {
       "type": "object",

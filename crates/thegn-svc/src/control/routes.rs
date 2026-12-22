@@ -163,6 +163,9 @@ pub static ROUTES: &[Route] = &[
     route("/v1/bindings", &["bindings.list", "bindings.set"], || {
         get(http::bindings_list).post(http::bindings_set)
     }),
+    route("/v1/connections/act", &["connections.act"], || {
+        post(http::connections_act)
+    }),
     route("/v1/pool/target", &["pool.target_adjust"], || {
         post(http::pool_target_adjust)
     }),
@@ -454,6 +457,7 @@ pub static API_CALLS: &[(&str, &str, &str)] = &[
     ("workspaces.remove", "POST", "/v1/workspaces/remove"),
     ("bindings.list", "GET", "/v1/bindings"),
     ("bindings.set", "POST", "/v1/bindings"),
+    ("connections.act", "POST", "/v1/connections/act"),
     ("pool.target_adjust", "POST", "/v1/pool/target"),
     ("notify.mark_read", "POST", "/v1/notify/read"),
     ("notify.mark_all_read", "POST", "/v1/notify/read-all"),
@@ -556,32 +560,26 @@ pub(super) struct RouteRow {
     pub idempotent_by_key: bool,
 }
 
-pub(super) fn route_row_for_request(method: &str, path: &str) -> Option<RouteRow> {
+/// Resolve the capability for a route Axum actually matched.
+///
+/// `template` is the router's `MatchedPath` (for example
+/// `/v1/sessions/{s}/split`), not the raw request path. Resolving by the
+/// router's own template classifies exactly the handler Axum selected: an
+/// empty interior parameter (`POST /v1/sessions//split`, which matchit accepts
+/// as an empty `{s}`) still takes the by-key path, while a path Axum did not
+/// route (a trailing slash or a doubled literal segment) has no matched
+/// template and never claims a key.
+pub(super) fn route_row_for_template(method: &str, template: &str) -> Option<RouteRow> {
     API_CALLS
         .iter()
-        .find_map(|&(capability, route_method, template)| {
-            (route_method == method && path_matches(template, path)).then(|| RouteRow {
+        .find_map(|&(capability, route_method, template_path)| {
+            (route_method == method && template_path == template).then(|| RouteRow {
                 capability,
                 method: route_method,
-                path: template,
+                path: template_path,
                 idempotent_by_key: idempotent_by_key(capability),
             })
         })
-}
-
-fn path_matches(template: &str, path: &str) -> bool {
-    let template = template.split('/').filter(|s| !s.is_empty());
-    let path = path.split('/').filter(|s| !s.is_empty());
-    let mut template = template.peekable();
-    let mut path = path.peekable();
-    loop {
-        match (template.next(), path.next()) {
-            (None, None) => return true,
-            (Some(part), Some(_)) if part.starts_with('{') && part.ends_with('}') => continue,
-            (Some(part), Some(value)) if part == value => continue,
-            _ => return false,
-        }
-    }
 }
 
 /// The idempotency policy is intentionally read from the reviewed verb TSV;
@@ -1206,8 +1204,6 @@ mod tests {
                 row.0
             );
         }
-        assert!(path_matches("/v1/sessions/{s}", "/v1/sessions/s-1"));
-        assert!(!path_matches("/v1/sessions/{s}", "/v1/sessions/s-1/input"));
     }
 
     #[test]
@@ -1224,33 +1220,50 @@ mod tests {
 
     #[test]
     fn every_route_resolves_to_its_own_capability_for_the_idempotency_adapter() {
-        // The adapter finds a request's capability by `(method, path)` against
-        // the route table with `{param}` wildcards. A literal route that a
-        // wildcard route listed earlier would shadow (`/v1/x/open` vs
-        // `/v1/x/{id}`) would be classified as the wrong capability, and a
-        // by-key verb could slip past the adapter or a read be claimed. Every
-        // template, with each placeholder filled by a plausible id, must
-        // resolve to exactly itself.
+        // The adapter resolves a request by the router's `MatchedPath`
+        // template. Every published template must resolve to exactly itself.
         for (capability, method, template) in API_CALLS {
-            let path = template
-                .split('/')
-                .map(|part| {
-                    if part.starts_with('{') && part.ends_with('}') {
-                        "id-1"
-                    } else {
-                        part
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join("/");
-            let resolved = route_row_for_request(method, &path)
-                .unwrap_or_else(|| panic!("{method} {path} resolves to no capability"));
+            let resolved = route_row_for_template(method, template)
+                .unwrap_or_else(|| panic!("{method} {template} resolves to no capability"));
             assert_eq!(
                 (resolved.capability, resolved.path),
                 (*capability, *template),
-                "{method} {path} was claimed by another route"
+                "{method} {template} was claimed by another route"
             );
         }
+    }
+
+    #[test]
+    fn idempotency_adapter_resolves_only_registered_templates() {
+        // The adapter looks up the router's `MatchedPath` template, never a
+        // raw request path. A concrete path (including one with an empty
+        // interior parameter that the router accepts) is not a template, and
+        // an unserved path has no matched template at all.
+        for (method, value) in [
+            ("POST", "/v1/worktrees/"),
+            ("POST", "//v1/worktrees"),
+            ("POST", "/v1//worktrees"),
+            ("POST", "v1/worktrees"),
+            ("POST", "/v1/sessions/s-1/split"),
+            ("POST", "/v1/sessions//split"),
+            ("POST", "/v1/issues//comment"),
+        ] {
+            assert_eq!(
+                route_row_for_template(method, value),
+                None,
+                "{method} {value} is not a registered template"
+            );
+        }
+        let row = route_row_for_template("POST", "/v1/worktrees").unwrap();
+        assert_eq!(row.capability, "worktrees.create");
+        let row = route_row_for_template("POST", "/v1/sessions/{s}/split").unwrap();
+        assert_eq!(row.capability, "sessions.split");
+        let row = route_row_for_template("POST", "/v1/issues/{id}/comment").unwrap();
+        assert_eq!(row.capability, "issues.comment");
+        assert_eq!(
+            route_row_for_template("GET", "/v1/sessions/{s}/split"),
+            None
+        );
     }
 
     #[test]

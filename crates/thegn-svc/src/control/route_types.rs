@@ -7,7 +7,11 @@
 /// wire snapshot does not pin), or `—` (none). For query-string routes the
 /// request cell names the query type.
 pub static ROUTE_TYPES: &[(&str, &str, &str)] = &[
-    ("me", "—", "{pairing_id, label, scopes, expires_at?, hard_expires_at?}"),
+    (
+        "me",
+        "—",
+        "{pairing_id, label, scopes, expires_at?, hard_expires_at?, device?}",
+    ),
     ("fleet.list", "—", "{generated_ms, view, cost, agents}"),
     (
         "env.status",
@@ -77,6 +81,7 @@ pub static ROUTE_TYPES: &[(&str, &str, &str)] = &[
     ),
     ("bindings.list", "BindingsQuery", "BindingsReply"),
     ("bindings.set", "BindingSetReq", "BindingsReply"),
+    ("connections.act", "ConnectionActionReq", "BindingsReply"),
     ("pool.target_adjust", "PoolTargetReq", "PoolTargetReply"),
     ("notify.mark_read", "NotifyMarkReadReq", "{ok}"),
     ("notify.mark_all_read", "NotifyMarkAllReadReq", "{ok}"),

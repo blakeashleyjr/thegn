@@ -1190,6 +1190,136 @@ pub struct BindingsReply {
     /// configured issue-tracker account.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verification: Option<AccountVerification>,
+    /// The account and agent access controls this worktree's owners expose
+    /// (`connections.act` takes one row back). Empty from an older daemon.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub connections: Vec<ConnectionRow>,
+}
+
+/// An access control a Connections row can name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionAction {
+    Reconnect,
+    ReplaceCredential,
+    Disconnect,
+    Grant,
+    Revoke,
+    /// What an older peer reads for an action a newer one adds. Never
+    /// dispatched: `connections.act` refuses it.
+    #[serde(other)]
+    Unknown,
+}
+
+impl ConnectionAction {
+    /// The lower-case phrase shown to a person.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Reconnect => "reconnect",
+            Self::ReplaceCredential => "replace credential",
+            Self::Disconnect => "disconnect",
+            Self::Grant => "grant",
+            Self::Revoke => "revoke",
+            Self::Unknown => "unknown action",
+        }
+    }
+}
+
+/// Who applies a Connections action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionOwnerKind {
+    /// The configured provider that holds the account.
+    Provider,
+    /// The policy owner that decides which agents may use it.
+    Policy,
+    /// An owner kind this build cannot name; its actions are refused.
+    #[serde(other)]
+    Unknown,
+}
+
+/// Whether one action can be taken on a row, and why not when it cannot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ConnectionActionState {
+    pub action: ConnectionAction,
+    pub supported: bool,
+    /// Why the owner cannot do this here. Present when `supported` is false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// One account or agent-access target and its owner. It never carries a
+/// credential value, a URL or a credential path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ConnectionRow {
+    pub provider: String,
+    pub account: String,
+    /// The client that uses the account (`claude`, `linear`, `agents`).
+    pub client: String,
+    pub owner_kind: ConnectionOwnerKind,
+    /// Stable id of the owner that applies this row's actions.
+    pub owner: String,
+    /// What the row's permission covers (`workspace thegn`, `issue tracker`).
+    pub scope: String,
+    /// The capabilities inside that scope.
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    /// Every action, supported or explained.
+    #[serde(default)]
+    pub actions: Vec<ConnectionActionState>,
+}
+
+/// `connections.act`: apply one confirmed action to exactly the row the
+/// confirmation showed. The daemon rebuilds its inventory and refuses when the
+/// identity, owner or scope no longer match. There is no credential field:
+/// the owner reads its own store.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectionActionReq {
+    /// Absolute path of a registered worktree.
+    pub worktree: String,
+    pub provider: String,
+    pub account: String,
+    pub client: String,
+    pub owner_kind: ConnectionOwnerKind,
+    pub owner: String,
+    pub scope: String,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    pub action: ConnectionAction,
+}
+
+impl ConnectionActionReq {
+    /// The confirmation for `action` on `row`, as the row was shown.
+    pub fn for_row(worktree: &str, row: &ConnectionRow, action: ConnectionAction) -> Self {
+        Self {
+            worktree: worktree.to_owned(),
+            provider: row.provider.clone(),
+            account: row.account.clone(),
+            client: row.client.clone(),
+            owner_kind: row.owner_kind,
+            owner: row.owner.clone(),
+            scope: row.scope.clone(),
+            capabilities: row.capabilities.clone(),
+            action,
+        }
+    }
+
+    /// The selected identity and permission scope, for the confirmation step.
+    pub fn summary(&self) -> String {
+        let scope = if self.capabilities.is_empty() {
+            self.scope.clone()
+        } else {
+            format!("{} [{}]", self.scope, self.capabilities.join(", "))
+        };
+        format!(
+            "{} {} / {} via {} · {scope}",
+            self.action.label(),
+            self.provider,
+            self.account,
+            self.client
+        )
+    }
 }
 
 /// Result of a bounded owner-side check against one configured provider account.

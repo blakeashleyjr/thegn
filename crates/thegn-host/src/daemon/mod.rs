@@ -30,6 +30,7 @@ pub(crate) mod info_rows;
 pub(crate) mod launch_catalog;
 pub(crate) mod lead_caps;
 pub(crate) mod native_actions;
+pub(crate) mod native_connections;
 pub(crate) mod native_rows;
 pub(crate) mod pipeline_reaper;
 pub(crate) mod pipeline_retry;
@@ -37,6 +38,7 @@ pub(crate) mod plugins_status;
 pub(crate) mod pr_queue_rows;
 pub(crate) mod producers;
 pub(crate) mod pty_diagnostics;
+pub(crate) mod queue_workers;
 pub(crate) mod record;
 pub(crate) mod seatbelt_log;
 pub(crate) mod search_rows;
@@ -1684,14 +1686,18 @@ fn direct_control_secret() -> Result<[u8; 32]> {
 /// owns the socket.
 pub(crate) fn run_blocking(cfg: &Config, socket_override: Option<PathBuf>) -> Result<()> {
     let rt = daemon_runtime()?;
-    rt.block_on(run(cfg, socket_override, None))
+    let result = rt.block_on(run(cfg, socket_override, None));
+    rt.shutdown_timeout(std::time::Duration::from_secs(1));
+    result
 }
 
 /// Entry point for `thegn serve` (foreground): the daemon runtime + a TCP
 /// listener (HTTP/WS + gRPC, bearer-token auth) + a printed pairing URL.
 pub(crate) fn serve_blocking(cfg: &Config, opts: ServeOpts) -> Result<()> {
     let rt = daemon_runtime()?;
-    rt.block_on(run(cfg, None, Some(opts)))
+    let result = rt.block_on(run(cfg, None, Some(opts)));
+    rt.shutdown_timeout(std::time::Duration::from_secs(1));
+    result
 }
 
 fn validate_startup_socket_path(
@@ -2121,7 +2127,11 @@ async fn run(
         if let Some(window) = idle_exit_window(cfg.daemon.idle_exit_secs, serve.is_some()) {
             tokio::spawn(idle_exit_loop(svc.clone(), shutdown.clone(), window));
         }
-        tokio::spawn(server_maintenance(cfg.clone(), shutdown.clone()));
+        tokio::spawn(server_maintenance(
+            cfg.clone(),
+            shutdown.clone(),
+            queue_workers::WorkerCtx::of(&svc),
+        ));
         if serve.is_some() {
             tokio::spawn(server_calendar_reminders(cfg.clone(), shutdown.clone()));
         }
@@ -2161,8 +2171,9 @@ async fn run(
         // the supervisor off or no `[[pipeline.stages]]` (idle invariant).
         crate::daemon::stage_executor::install(svc.clone(), Arc::new(cfg.clone()));
         // Headless producers (THE-2208): `install` returns at once unless
-        // `[daemon] headless_producers` is on AND a rule or queue needs one.
-        crate::daemon::producers::install(svc.clone(), Arc::new(cfg.clone()));
+        // `[daemon] headless_producers` is on AND a rule or queue needs one. A
+        // server also drives an enabled PR queue (THE-3713): it has no UI to.
+        crate::daemon::producers::install(svc.clone(), Arc::new(cfg.clone()), serve.is_some());
         // Answered approvals fire their effects through this handle (b155).
         approval_effects::install(&svc);
         // Lead tool surface (THE-2172): hand the event sender to the opt-in Notice
@@ -2472,6 +2483,22 @@ async fn with_daemon_teardown(
     // coordinator call ensures they share the same actor/process teardown as
     // the shutdown RPC before registry/lease state is retired.
     svc.shutdown_sessions().await;
+    // The service's merge-queue workers (THE-3713) saw the cancel through
+    // their probe; give a running gate or fold a bounded time to stop.
+    match tokio::task::spawn_blocking(|| {
+        queue_workers::wait_idle(std::time::Duration::from_secs(10))
+    })
+    .await
+    {
+        Ok(true) => {}
+        Ok(false) => tracing::warn!(
+            target: "thegn::daemon",
+            "a merge-queue worker was still running at shutdown; its queue row keeps the transient status"
+        ),
+        Err(error) => {
+            tracing::debug!(target: "thegn::daemon", %error, "merge-queue worker wait failed")
+        }
+    }
     // Give back the headless producer leases (THE-2208) so a UI resumes
     // polling at once instead of after the TTL. A no-op when not installed.
     let _ = tokio::task::spawn_blocking(crate::daemon::producers::release_all).await; // best-effort: lease: an unreleased lease lapses after its TTL
@@ -2699,12 +2726,19 @@ fn effective_lease_grace_secs(configured_secs: u64, serve_mode: bool) -> u64 {
 
 /// Provider maintenance normally starts from UI hydration. A server has no UI,
 /// so it owns the same self-throttled passes while its listener is running.
+///
+/// The merged-worktree sweep rides the same tick (THE-3713): with no UI there
+/// is no launch to trigger it, so the daemon collects landed worktrees whose
+/// grace period is up. It skips the tick that fires at startup, which a UI
+/// launching alongside covers with its own launch sweep.
 async fn server_maintenance(
     cfg: Config,
     shutdown: tokio_util::sync::CancellationToken,
+    queue_workers: queue_workers::WorkerCtx,
 ) {
     let mut tick = tokio::time::interval(std::time::Duration::from_secs(300));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut startup_tick = true;
     let mut disk_tick = tokio::time::interval(std::time::Duration::from_secs(
         cfg.disk.scan_interval_secs.max(1),
     ));
@@ -2718,12 +2752,16 @@ async fn server_maintenance(
             _ = shutdown.cancelled() => return,
             _ = tick.tick() => {
                 let pass_cfg = cfg.clone();
+                let sweep = (!std::mem::take(&mut startup_tick)).then(|| queue_workers.clone());
                 let pass = tokio::task::spawn_blocking(move || {
                     crate::vps_reaper::tick(&pass_cfg);
                     crate::fly_reaper::tick(&pass_cfg);
                     crate::vercel_reaper::tick(&pass_cfg);
                     crate::sprites_reaper::tick(&pass_cfg);
                     crate::worker_reaper::tick(&pass_cfg);
+                    if let Some(ctx) = sweep {
+                        queue_workers::sweep_due(&ctx);
+                    }
                 }).await;
                 if let Err(error) = pass {
                     tracing::warn!(target: "thegn::daemon", %error, "provider maintenance worker failed");

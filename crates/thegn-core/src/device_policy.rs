@@ -172,6 +172,7 @@ fn rule(verb: Verb) -> DeviceRule {
         | Verb::GitStageLines
         | Verb::BindingsList
         | Verb::BindingsSet
+        | Verb::ConnectionsAct
         | Verb::WorkspacesList
         | Verb::WorkspacesAdd
         | Verb::WorkspacesRemove

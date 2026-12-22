@@ -148,6 +148,7 @@ fn wire_schema() -> serde_json::Value {
         AccountChoice,
         NamedBindings,
         BindingSetReq,
+        ConnectionActionReq,
         WorkspaceInfo,
         WorkspaceAddReq,
         WorkspaceRemoveReq,

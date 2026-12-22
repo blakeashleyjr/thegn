@@ -217,11 +217,10 @@ pub(crate) fn adopt(
     })
 }
 
-/// A terminal-safe cell: control characters (API text is untrusted) become
-/// `?`, capped at 64 characters.
+/// A terminal-safe cell, capped at 64 characters.
 fn cell(s: &str) -> String {
-    s.chars()
-        .map(|c| if c.is_control() { '?' } else { c })
+    thegn_core::terminal_text::display_text(s)
+        .chars()
         .take(64)
         .collect()
 }
@@ -403,6 +402,13 @@ mod tests {
         let (result, _, _) = run_with(&unscoped, &args(true), 0, None);
         assert!(format!("{:#}", result.unwrap_err()).contains("no ownership scope"));
         assert_eq!(records(), 0);
+    }
+
+    #[test]
+    fn cell_neutralizes_bidi_and_invisible_controls() {
+        let text = cell("sx-\u{202e}name\x1b[2J");
+        assert_eq!(text, "sx-\u{fffd}name\u{fffd}[2J");
+        assert_eq!(cell(&"a".repeat(80)).chars().count(), 64);
     }
 
     #[test]
