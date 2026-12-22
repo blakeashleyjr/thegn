@@ -754,7 +754,7 @@ check-features:
     cargo check -p thegn-host --features profiling
     cargo check -p thegn-host --features iroh
     cargo clippy -p thegn-svc -p thegn-host --features thegn-host/iroh --all-targets -- -D warnings
-    cargo nextest run -p thegn-svc --features iroh -E 'test(iroh_reach::) | test(/^control::tests::.*(iroh|relay_policy|control_address)/)'
+    cargo nextest run -p thegn-svc --features iroh -E 'test(iroh_reach::) | test(/^control::tests::.*(iroh|relay|relay_policy|control_address)/)'
     cargo nextest run -p thegn-host --features iroh --test serve_iroh_relay_process
     cargo check -p tg-kit --features standalone
 
