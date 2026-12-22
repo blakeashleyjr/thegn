@@ -173,7 +173,7 @@ mod tests {
             // Local-use NAT64 (RFC 8215): /96 and /64 embeddings of 10.0.0.1,
             // and a public-looking one, all refused.
             "64:ff9b:1::10.0.0.1",
-            "64:ff9b:1:a00:1::",
+            "64:ff9b:1:0:a:0:100:0",
             "64:ff9b:1::8.8.8.8",
             // Teredo, whose client half is an obfuscated arbitrary IPv4.
             "2001:0:4136:e378:8000:63bf:f5ff:fffe",
