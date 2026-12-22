@@ -2026,7 +2026,9 @@ fn attest_runtime(
         if compose_hardening_required(spec) {
             anyhow::bail!("unrecognized Compose engine variant; refusing hardened launch");
         }
-        report.compose_unverified = Some("unrecognized Compose engine variant".into());
+        report
+            .compose_unverified
+            .get_or_insert_with(|| "unrecognized Compose engine variant".into());
         return Ok(report);
     };
     if !capabilities.inspect_container_ids || !capabilities.attest_runtime_policy {
@@ -2035,9 +2037,11 @@ fn attest_runtime(
                 "{variant:?} Compose runtime inspection is unsupported; refusing hardened launch"
             );
         }
-        report.compose_unverified = Some(format!(
-            "{variant:?} Compose runtime inspection is unsupported"
-        ));
+        // Keep an earlier, more specific reason (for example a failed config
+        // inspection, which means protected binds were never checked).
+        report.compose_unverified.get_or_insert_with(|| {
+            format!("{variant:?} Compose runtime inspection is unsupported")
+        });
         return Ok(report);
     }
     let inspection = inspect_project(target, compose, project);
@@ -2293,13 +2297,20 @@ fn resolve_docker_target_with(
         return Ok(());
     }
     let hardening_required = compose_hardening_required(spec);
+    // Match the Docker CLI: a non-empty `DOCKER_HOST` selects the default
+    // context and wins over `DOCKER_CONTEXT`, and an empty variable is unset.
+    // Otherwise Compose would reach a different daemon than plain `docker`
+    // commands (teardown, legacy adoption probes) use.
     let no_explicit_host = match host.as_deref() {
         Some(host) => host.trim().is_empty(),
         None => true,
     };
-    let context_name = if let Some(context) = context {
+    let context = context.filter(|context| !context.trim().is_empty());
+    let context_name = if !no_explicit_host {
+        None
+    } else if let Some(context) = context {
         Some(context)
-    } else if no_explicit_host {
+    } else {
         let show = run(&["docker".into(), "context".into(), "show".into()]);
         let Some((true, selected)) = show else {
             if hardening_required {
@@ -2315,8 +2326,6 @@ fn resolve_docker_target_with(
             return Ok(());
         }
         Some(discovered.to_owned())
-    } else {
-        None
     };
     let endpoint = if let Some(selected) = context_name.as_deref() {
         let argv = vec![
@@ -2669,6 +2678,17 @@ fn up_attested(
     })
 }
 
+/// Mark an open-profile launch as unverified without discarding a config
+/// inspection failure: that reason says protected binds were never checked.
+fn lower_trust_report(report: EnsureReport) -> EnsureReport {
+    EnsureReport {
+        compose_unverified: Some(report.compose_unverified.unwrap_or_else(|| {
+            "open Compose profile uses user supplied policy at lower trust".into()
+        })),
+        compose_container_id: None,
+    }
+}
+
 fn inspection_failure(outcome: &crate::sandbox::proc::ProcOutcome) -> String {
     use crate::sandbox::proc::ProcOutcome;
 
@@ -2849,12 +2869,7 @@ pub(crate) fn up_and_verify(
     let report = if hardening_required {
         report
     } else {
-        EnsureReport {
-            compose_unverified: Some(
-                "open Compose profile uses user supplied policy at lower trust".into(),
-            ),
-            compose_container_id: None,
-        }
+        lower_trust_report(report)
     };
     attest_runtime(&target, &labelled, &project, guard, spec, report)
 }
@@ -3151,6 +3166,133 @@ mod tests {
             refusal
                 .to_string()
                 .contains("verifiable local Docker endpoint")
+        );
+    }
+
+    #[test]
+    fn explicit_docker_host_wins_over_docker_context_like_the_docker_cli() {
+        let spec = SandboxSpec {
+            backend: Backend::Docker,
+            network: crate::config::Network::Nat,
+            ..SandboxSpec::default()
+        };
+        let mut target = ComposeTarget {
+            engine: vec!["docker".into(), "compose".into()],
+            placement: Placement::Local,
+            profiles: Vec::new(),
+        };
+        resolve_docker_target_with(
+            &mut target,
+            &spec,
+            Some("unix:///run/user/1000/docker.sock".into()),
+            Some("other-daemon".into()),
+            |argv| panic!("DOCKER_HOST selects the daemon; no context lookup: {argv:?}"),
+        )
+        .expect("explicit local DOCKER_HOST resolves");
+        assert_eq!(
+            target.engine,
+            vec![
+                "docker",
+                "-H",
+                "unix:///run/user/1000/docker.sock",
+                "compose"
+            ],
+            "Compose must reach the same daemon as plain docker commands"
+        );
+    }
+
+    #[test]
+    fn empty_docker_context_is_treated_as_unset() {
+        let spec = SandboxSpec {
+            backend: Backend::Docker,
+            network: crate::config::Network::Nat,
+            ..SandboxSpec::default()
+        };
+        let mut target = ComposeTarget {
+            engine: vec!["docker".into(), "compose".into()],
+            placement: Placement::Local,
+            profiles: Vec::new(),
+        };
+        resolve_docker_target_with(
+            &mut target,
+            &spec,
+            None,
+            Some(String::new()),
+            |argv| match argv.get(2).map(String::as_str) {
+                Some("show") => Some((true, "workbox\n".into())),
+                Some("inspect") => {
+                    assert_eq!(argv.last().map(String::as_str), Some("workbox"));
+                    Some((true, "unix:///run/docker.sock".into()))
+                }
+                _ => None,
+            },
+        )
+        .expect("empty DOCKER_CONTEXT falls back to the active context");
+        assert_eq!(
+            target.engine,
+            vec!["docker", "--context", "workbox", "compose"]
+        );
+    }
+
+    #[test]
+    fn unsupported_runtime_inspection_keeps_an_earlier_unverified_reason() {
+        let spec = SandboxSpec {
+            backend: Backend::Docker,
+            network: crate::config::Network::Nat,
+            compose: Some("compose.yml".into()),
+            ..SandboxSpec::default()
+        };
+        assert!(!compose_hardening_required(&spec));
+        let target = ComposeTarget {
+            engine: vec!["docker".into(), "compose".into()],
+            placement: Placement::Local,
+            profiles: Vec::new(),
+        };
+        let compose = ComposeSpec::decode("compose.yml");
+        let reason = "Compose config exited with status Some(1) (exited with status Some(1))";
+        let report = attest_runtime(
+            &target,
+            &compose,
+            "proj",
+            &ComposeGuard::default(),
+            &spec,
+            EnsureReport {
+                compose_unverified: Some(reason.into()),
+                compose_container_id: None,
+            },
+        )
+        .expect("open profile launch is reported, not refused");
+        assert_eq!(report.compose_unverified.as_deref(), Some(reason));
+
+        let fresh = attest_runtime(
+            &target,
+            &compose,
+            "proj",
+            &ComposeGuard::default(),
+            &spec,
+            EnsureReport::default(),
+        )
+        .expect("open profile launch is reported, not refused");
+        assert_eq!(
+            fresh.compose_unverified.as_deref(),
+            Some("Docker Compose runtime inspection is unsupported")
+        );
+    }
+
+    #[test]
+    fn lower_trust_report_keeps_a_config_inspection_failure() {
+        let reason = "Compose config inspection failed: timed out";
+        let report = lower_trust_report(EnsureReport {
+            compose_unverified: Some(reason.into()),
+            compose_container_id: Some("abc".into()),
+        });
+        assert_eq!(report.compose_unverified.as_deref(), Some(reason));
+        assert_eq!(report.compose_container_id, None);
+        assert_eq!(
+            lower_trust_report(EnsureReport::default())
+                .compose_unverified
+                .as_deref(),
+            Some("open Compose profile uses user supplied policy at lower trust")
         );
     }
 
