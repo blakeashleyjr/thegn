@@ -2368,7 +2368,18 @@ environment only when its resulting sandbox does not weaken the clamped base;
 otherwise the selector is denied and the configured default is used.
 For resource limits, a `cpu`, `memory`, `cpu_total` or `memory_total` of `0`
 disables the cap, so a selected environment carrying `0` under a nonzero
-trusted cap weakens the base. Byte-size limits accept the `k/m/g/t` suffixes
+trusted cap weakens the base. An unset or `auto` trusted `cpu_total` is a
+host-derived ceiling of at least one core, so a repo `cpu_total` above one core
+cannot be compared with it and is denied. A positive trusted `cpu_total` below
+millicore precision (such as `0.0005`) is a real ceiling, not a disabled cap;
+an unprovable comparison retains it and denies the repo request, and a grant
+outside the cap builder's representable range is denied. A selected
+environment whose `network_allow` is empty under a non-empty trusted list
+allows every host and therefore weakens the base. A repo `network_allow` entry
+is granted only when a trusted pattern covers it as a pattern: an exact `=host`
+ceiling covers only that exact entry, never the bare `host` that also reaches
+its subdomains.
+Byte-size limits accept the `k/m/g/t` suffixes
 and their `kb/mb/gb/tb` spellings; a `%` size cannot be compared with an
 absolute trusted ceiling and is denied with a reason saying so. For
 `memory_high`, `%` is relative to the pane's `memory` limit, but repo clamp
@@ -2400,6 +2411,26 @@ the clamped repo base.
 - **THEN** the effective allow-list is `["api.github.com"]` and the uncovered
   entry is denied
 
+#### Scenario: A repo cannot widen an exact host ceiling to its subdomains
+
+- **WHEN** the trusted `network_allow` is `["=pages.example"]` and a repo
+  overlay requests `["pages.example"]`
+- **THEN** the entry is denied, because the bare name also reaches every
+  subdomain of `pages.example`
+
+#### Scenario: A repo cannot lift the default aggregate CPU cap
+
+- **WHEN** the trusted `cpu_total` is unset or `auto` and a repo overlay
+  requests `cpu_total = "64"`
+- **THEN** the request is denied and the host-derived aggregate cap stays in
+  force, while a request for `1` core or less is granted
+
+#### Scenario: A repo-selected environment cannot empty the trusted allow-list
+
+- **WHEN** the trusted `network_allow` is `["crates.io"]` and the repo's `env`
+  selector names an environment that sets `network_allow = []`
+- **THEN** the selector is denied and the configured default environment is used
+
 #### Scenario: An empty repo allow-list denies all egress
 
 - **WHEN** a repo overlay sets `network_allow = []`
@@ -2407,8 +2438,9 @@ the clamped repo base.
 
 #### Scenario: An uncomparable trusted resource ceiling is retained
 
-- **WHEN** the trusted CPU ceiling is `2e0` and the repo requests `8`, or the
-  trusted memory ceiling is `4gb` and the repo requests `8g`
+- **WHEN** the trusted CPU ceiling is `2e0` or a positive sub-millicore value
+  such as `0.0005` and the repo requests `8`, or the trusted memory ceiling is
+  `4gb` and the repo requests `8g`
 - **THEN** the trusted value remains effective and each repo request is denied
 
 #### Scenario: A granted resource limit reaches systemd
@@ -2417,6 +2449,14 @@ the clamped repo base.
   CPU `500m` and memory `32b`
 - **THEN** the granted limits are normalized to `0.5` cores and `32` bytes,
   and the systemd backend emits `CPUQuota=50%` and `MemoryMax=32`
+
+#### Scenario: A granted aggregate limit stays parseable downstream
+
+- **WHEN** the trusted limits are `cpu_total = "4"` and `memory_total = "8g"`,
+  and the repo requests `cpu_total = "500m"` and `memory_total = "1024b"`
+- **THEN** the resolved config carries `0.5` cores and `1024` bytes, and the
+  aggregate limit parsers resolve them to a real quota (`50%` and `1024`)
+  rather than dropping an unreadable spelling
 
 ### Requirement: The sandbox shell override is a literal program behind a containing boundary
 
