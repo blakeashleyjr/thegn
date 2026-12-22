@@ -1,1 +1,4 @@
-Use the current RootedDir::read_regular API for both anchored builder image digests, preserving the held-parent security behavior covered by the swap regression test.
+fix(monitor): avoid linking private pipeline helper in docs
+
+Use plain code text for crate-private pipeline symbols in doc comments so the documentation check does not resolve private intra-doc links.
+Refs: THE-126
