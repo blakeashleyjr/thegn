@@ -527,13 +527,13 @@ fn refill_allowed(tui_active: bool) -> bool {
     tui_active
 }
 
-/// The out-of-TUI refill hint. The suggested command is meant to be pasted
-/// into a shell, so the worktree path is shell-quoted: a path with spaces or
-/// shell metacharacters (`$(…)`, `;`, backticks) must stay one inert argument.
+/// The out-of-TUI refill hint. Keep the command path-free so it is safe to
+/// paste into any interactive shell; the CLI defaults to the current worktree.
 fn pool_fill_hint(worktree: &str) -> String {
+    let display_worktree = thegn_core::terminal_text::display_text(worktree);
+    let worktree = crate::provision_recover::sanitize_detail(&display_worktree);
     format!(
-        "warm pool for {worktree} is one spare short; the thegn TUI refills it, or run: thegn env pool-fill --worktree {}",
-        thegn_core::util::sh_quote(worktree)
+        "warm pool for {worktree} is one spare short; the thegn TUI refills it, or run: thegn env pool-fill from this worktree"
     )
 }
 
@@ -1280,25 +1280,28 @@ mod tests {
     }
 
     #[test]
-    fn pool_fill_hint_shell_quotes_the_worktree_path() {
-        // A plain path stays readable.
-        assert!(
-            pool_fill_hint("/work/repo-wt")
-                .ends_with("thegn env pool-fill --worktree /work/repo-wt")
-        );
-        // Spaces and shell metacharacters must not split or execute when the
-        // suggested command is pasted into a shell.
-        let hostile = "/work/my repo/$(touch pwned);x`id`";
-        let hint = pool_fill_hint(hostile);
-        assert!(
-            hint.ends_with("thegn env pool-fill --worktree '/work/my repo/$(touch pwned);x`id`'"),
-            "worktree must be one single-quoted argument: {hint}"
-        );
-        let quote = pool_fill_hint("/work/it's");
-        assert!(
-            quote.ends_with(r"--worktree '/work/it'\''s'"),
-            "embedded single quote is escaped: {quote}"
-        );
+    fn pool_fill_hint_uses_path_free_command_for_shell_dialects() {
+        for hostile in [
+            "/work/evil\\';whoami;#",
+            r"C:\work\repo&whoami&rem x",
+            "/work/my repo/$(touch pwned);x`id`",
+        ] {
+            let hint = pool_fill_hint(hostile);
+            assert!(
+                hint.ends_with("run: thegn env pool-fill from this worktree"),
+                "command must not interpolate a shell-specific path: {hint}"
+            );
+        }
+    }
+
+    #[test]
+    fn pool_fill_hint_sanitizes_path_as_one_bounded_line() {
+        let hostile = format!("/work/repo\nrun: whoami\n{}\u{202e}", "x".repeat(300));
+        let hint = pool_fill_hint(&hostile);
+        assert!(!hint.contains('\n'));
+        assert!(!hint.contains('\u{202e}'));
+        assert!(hint.contains('\u{fffd}'));
+        assert!(hint.ends_with("run: thegn env pool-fill from this worktree"));
     }
 
     #[test]
