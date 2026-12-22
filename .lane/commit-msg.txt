@@ -1,8 +1,8 @@
-perf(notifications): batch attention and read writes in one transaction
+test(core): make the attention batch tests detect per-row commits
 
-ack_attention_many and mutate_notifications_many issued up to three
-autocommit statements per target. Add Db::ack_attention_many and
-Db::mark_notifications_read_many, which run the whole batch inside one
-transaction, and call each once per action.
+Seed live session hands for every worktree and assert only the targeted ones
+are cleared. Install a commit hook and assert one commit per batch. The
+notification batch test now dismisses two of three rows and checks the
+remaining unread id.
 
 Refs: THE-3816

@@ -1,18 +1,8 @@
 Verdict: implementation-ready
 
-## Changes
-- `crates/thegn-core/src/db_notification.rs`: new inherent `impl Db` block with `mark_notifications_read_many(&[i64])` and `ack_attention_many(&[(String, String, Option<i64>, Episode)])`. Both use `Db::transaction`, which joins an existing transaction.
-- `crates/thegn-host/src/actions.rs`: `mutate_notifications_many` and `ack_attention_many` call the batch methods once, results still ignored (best-effort cache writes).
-- `crates/thegn-core/src/db_tests.rs`: two tests.
+Fix pass, test-only change in `crates/thegn-core/src/db_tests.rs`:
+- Added helper `count_commits` (commit_hook counter, same pattern as `resolve_orphan_attention_prepares_one_update`).
+- `ack_attention_many_acks_and_retires_every_target_in_one_commit`: seeds a notification and a live session hand for three worktrees, acks two, asserts exactly one commit, two acks, one unread (`/wt/c`) and only hand `sc` left.
+- `mark_notifications_read_many_marks_only_the_given_ids_in_one_commit`: seeds three rows, dismisses two, asserts one commit and that the remaining unread id is the third.
 
-## Tests
-- `ack_attention_many_acks_and_retires_every_target_in_one_call`: two acks stored, the targeted worktrees' rows read, the third left unread.
-- `mark_notifications_read_many_marks_only_the_given_ids`: only the given id is marked read.
-
-## Uncertain
-- Behaviour change: a failing statement now rolls back the whole batch, where before each statement failed alone. Acceptable for a cache.
-- db_tests.rs: assumes `db()` and `put_notification(kind, issue, msg, path)` as used by the neighbouring test; `Episode` is `u64`, so `1u64` is right.
-- Not compiled. The lint ratchet command was blocked by the sandbox's permission check, so it was NOT run; the primary should run it.
-
-## Not done
-- No new trait methods on `NotificationStore`; inherent methods avoid touching other implementors.
+Unsure points: `conn_mut` is `pub(crate)` and db_tests is in-crate; the `hand(session, path, body, since)` helper signature was read at db_tests.rs:6942. Not compiled or run, per lane rules. The ratchet script was not run.
