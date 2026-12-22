@@ -278,6 +278,13 @@ host.
   `[lsp].require_containment = true`
 - **THEN** the server is not started and the request reports why
 
+#### Scenario: Requiring containment cancels starts in flight
+
+- **WHEN** a config reload sets `[lsp].require_containment = true` while a
+  local server start that passed the best-effort gate is still in flight
+- **THEN** that start is retired and its server is torn down rather than
+  installed as a live, uncontained server
+
 ### Requirement: Local server launches isolate credentials and attest executables
 
 thegn SHALL start local language servers from an empty inherited environment,
