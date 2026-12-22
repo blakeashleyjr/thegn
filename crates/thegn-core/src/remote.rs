@@ -331,21 +331,62 @@ pub fn remote_home(ssh: &SshTarget) -> Option<String> {
 /// Resolve the remote `$HOME` over ssh, preserving command diagnostics on failure.
 pub fn remote_home_diagnostic(ssh: &SshTarget) -> Result<String, String> {
     let mut argv = ssh.ssh_base(true);
+    // `--` ends option parsing: a recorded host spelled `-oProxyCommand=…`
+    // must stay a destination, never become a local ssh option.
+    argv.push("--".into());
     argv.push(ssh.host.clone());
     argv.push(ssh_remote_command("printf %s \"$HOME\""));
-    let out = Command::new(&argv[0])
-        .args(&argv[1..])
-        .output()
-        .map_err(|error| format!("could not start ssh: {error}"))?;
-    if !out.status.success() {
-        return Err(remote_home_failure(
-            out.status.code(),
-            &String::from_utf8_lossy(&out.stderr),
-        ));
+    let mut command = Command::new(&argv[0]);
+    command.args(&argv[1..]);
+    remote_home_from_command(command, GITLOC_READ_DEADLINE)
+}
+
+/// Most bytes accepted for a remote `$HOME` answer: far above any real path,
+/// small enough that a hostile remote cannot stream into host memory.
+const REMOTE_HOME_STDOUT_CAP: usize = 16 * 1024;
+
+/// Run the `$HOME` probe bounded in time and output: the remote side can
+/// accept the session and then never exit, or print without end.
+fn remote_home_from_command(mut command: Command, deadline: Duration) -> Result<String, String> {
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let policy = crate::git_run::GitPolicy {
+        deadline,
+        stdout_cap: REMOTE_HOME_STDOUT_CAP,
+        stderr_tail: 4096,
+        empty_ok: true,
+    };
+    match crate::git_run::run_command(&mut command, &policy, &cancel) {
+        crate::git_run::GitOutcome::Ok(bytes) => remote_home_from_stdout(&bytes),
+        crate::git_run::GitOutcome::EmptyOk | crate::git_run::GitOutcome::EmptyRefused => {
+            Err("ssh returned an empty $HOME".to_string())
+        }
+        crate::git_run::GitOutcome::Exit { code, stderr_tail } => {
+            Err(remote_home_failure(code, &stderr_tail))
+        }
+        crate::git_run::GitOutcome::Spawn(error) => Err(format!("could not start ssh: {error}")),
+        crate::git_run::GitOutcome::Timeout => Err(format!(
+            "ssh did not report $HOME within {}s",
+            deadline.as_secs_f32()
+        )),
+        crate::git_run::GitOutcome::OutputLimit(_) => Err(format!(
+            "ssh returned more than {REMOTE_HOME_STDOUT_CAP} bytes for $HOME"
+        )),
+        other => Err(format!("ssh $HOME probe failed: {other}")),
     }
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+}
+
+/// Accept the remote's `$HOME` answer only when it is an absolute path with no
+/// control bytes: the remote host is untrusted, and its answer becomes stored
+/// remote paths and user-visible text.
+fn remote_home_from_stdout(stdout: &[u8]) -> Result<String, String> {
+    let s = String::from_utf8_lossy(stdout).trim().to_string();
     if s.is_empty() {
         Err("ssh returned an empty $HOME".to_string())
+    } else if !s.starts_with('/') || s.chars().any(char::is_control) {
+        Err(
+            "ssh returned an unusable $HOME (not an absolute path, or it holds control characters)"
+                .to_string(),
+        )
     } else {
         Ok(s)
     }
@@ -393,6 +434,12 @@ fn base64_encode(bytes: &[u8]) -> String {
 }
 
 fn remote_home_failure(status: Option<i32>, stderr: &str) -> String {
+    // The remote writes this stderr: drop control bytes (terminal escapes)
+    // before it reaches an error the UI shows, keeping line structure.
+    let stderr: String = stderr
+        .chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+        .collect();
     let stderr = stderr.trim();
     let tail = if stderr.len() > 4096 {
         let mut start = stderr.len() - 4096;
@@ -935,6 +982,9 @@ impl GitLoc {
 
     fn ssh_command(&self, ssh: &SshTarget, remote_cmd: String) -> Command {
         let mut argv = ssh.ssh_base(true);
+        // `--` ends option parsing: a recorded host spelled
+        // `-oProxyCommand=…` must stay a destination, not a local ssh option.
+        argv.push("--".into());
         argv.push(ssh.host.clone());
         argv.push(ssh_remote_command(&remote_cmd));
         let mut c = Command::new(&argv[0]);
@@ -1924,6 +1974,94 @@ mod tests {
             error.contains("proxyjump failed: connection refused"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn remote_home_failure_strips_remote_control_bytes() {
+        let error = remote_home_failure(Some(1), "bad\u{1b}]0;owned\u{7} host\nnext line");
+        assert!(!error.contains('\u{1b}'), "{error:?}");
+        assert!(!error.contains('\u{7}'), "{error:?}");
+        assert!(error.contains("next line"), "{error:?}");
+    }
+
+    #[test]
+    fn remote_home_refuses_relative_or_control_byte_answers() {
+        assert_eq!(
+            remote_home_from_stdout(b"/home/dev\n"),
+            Ok("/home/dev".into())
+        );
+        assert!(remote_home_from_stdout(b"  \n").is_err());
+        for hostile in [
+            &b"relative/home"[..],
+            &b"."[..],
+            &b"/home/\x1b[2Jdev"[..],
+            &b"/home/dev\nWarning: injected"[..],
+        ] {
+            assert!(
+                remote_home_from_stdout(hostile).is_err(),
+                "{:?} must be refused",
+                String::from_utf8_lossy(hostile)
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_home_probe_is_bounded_in_output_and_time() {
+        let mut endless = Command::new("sh");
+        endless.args(["-c", "while :; do printf /home/dev; done"]);
+        let error = remote_home_from_command(endless, Duration::from_secs(20))
+            .expect_err("an endless $HOME answer must be cut off");
+        assert!(error.contains("more than"), "{error}");
+
+        let mut hung = Command::new("sh");
+        hung.args(["-c", "sleep 30"]);
+        let started = std::time::Instant::now();
+        let error = remote_home_from_command(hung, Duration::from_millis(200))
+            .expect_err("a remote that never answers must time out");
+        assert!(error.contains("did not report"), "{error}");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+
+        let mut ok = Command::new("sh");
+        ok.args(["-c", "printf /home/dev"]);
+        assert_eq!(
+            remote_home_from_command(ok, Duration::from_secs(20)),
+            Ok("/home/dev".to_string())
+        );
+
+        let mut failed = Command::new("sh");
+        failed.args(["-c", "echo denied >&2; exit 255"]);
+        let error = remote_home_from_command(failed, Duration::from_secs(20)).unwrap_err();
+        assert!(
+            error.contains("status 255") && error.contains("denied"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn control_plane_ssh_ends_options_before_a_hostile_recorded_host() {
+        let hostile = "-oProxyCommand=touch /tmp/thegn-pwned";
+        let location = GitLoc::remote_db_string(hostile, 22, false, "/r/wt");
+        let loc = GitLoc::from_db("/r/wt", Some(&location));
+        for cmd in [
+            loc.git_command(&["status"]),
+            loc.gh_command(&["pr", "view"]),
+            loc.sh_command("true"),
+        ] {
+            let args: Vec<String> = cmd
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            let host_at = args.iter().position(|a| a == hostile).unwrap();
+            assert!(
+                host_at > 0 && args[host_at - 1] == "--",
+                "host must follow `--`: {args:?}"
+            );
+        }
     }
 
     #[test]
