@@ -1444,7 +1444,8 @@ mod tests {
     #[test]
     fn measured_git_facts_reuse_the_failed_default_branch_probe() {
         // A failed default-branch probe is not memoized, so probing it again
-        // for the measured git facts spawned git a second time.
+        // for the measured git facts spawned git a second time. Count only
+        // this thread's Git commands so parallel tests cannot disturb it.
         let root = tempfile::tempdir().unwrap();
         let wt = tempfile::tempdir().unwrap();
         committed_repo(wt.path());
@@ -1454,7 +1455,7 @@ mod tests {
         db.put_worktree(&wt_path, &root_path, &wt_path, "main", None, None)
             .unwrap();
         let spawns = |read_git: bool| {
-            let before = crate::util::core_git_spawn_count();
+            let before = crate::util::thread_git_spawn_count();
             let fields = worktree_fields(
                 &db,
                 root.path(),
@@ -1465,9 +1466,13 @@ mod tests {
                 },
                 0,
             );
-            (crate::util::core_git_spawn_count() - before, fields)
+            (crate::util::thread_git_spawn_count() - before, fields)
         };
         let (without_git, fields) = spawns(false);
+        assert_eq!(
+            without_git, 1,
+            "a failed default-branch probe runs exactly one git command"
+        );
         let base = fields
             .iter()
             .find(|field| field.key == keys::WORKTREE_BASE)
@@ -1478,14 +1483,21 @@ mod tests {
             base.shown
         );
         let (with_git, _) = spawns(true);
-        let before = crate::util::core_git_spawn_count();
+        let before = crate::util::thread_git_spawn_count();
         drop(git_facts(Err("no base".to_string()), wt.path()));
-        let measured = crate::util::core_git_spawn_count() - before;
-        // `<=` rather than `==`: a test running in parallel can only add spawns.
-        assert!(
-            with_git - without_git <= measured,
-            "reading git added {} spawns; the measured facts alone take {measured}",
-            with_git - without_git
+        let measured = crate::util::thread_git_spawn_count() - before;
+        assert_eq!(
+            measured, 2,
+            "measured facts run the status and upstream probes"
+        );
+        assert_eq!(
+            with_git,
+            without_git + measured,
+            "reading git ran {with_git} commands; expected one probe plus the facts"
+        );
+        assert_eq!(
+            with_git, 3,
+            "one failed base probe plus two measured git facts"
         );
     }
 

@@ -358,26 +358,21 @@ mod tests {
     }
 
     #[test]
-    fn a_large_burst_of_small_frames_drains_in_linear_time() {
-        // 4 MiB of 5-byte frames: with a per-frame shift this is ~1.7 TB of
-        // memmove; linear decoding takes well under a second.
+    fn a_large_burst_of_small_frames_drains_every_frame() {
+        // Structural coverage of a 4 MiB burst; linear behavior comes from the
+        // offset mechanism asserted by consuming_a_frame_does_not_shift_the_unread_bytes.
         let frame = encode(&Wire::Close).unwrap();
         let count = (4 << 20) / frame.len();
         let bytes = frame.repeat(count);
         let mut d = WireDecoder::new();
         d.push(&bytes);
-        let started = std::time::Instant::now();
         let mut seen = 0usize;
         while let Some(w) = d.next_frame().unwrap() {
             assert_eq!(w, Wire::Close);
             seen += 1;
         }
         assert_eq!(seen, count);
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(20),
-            "draining {count} frames took {:?}",
-            started.elapsed()
-        );
+        assert!(d.buf.is_empty() && d.start == 0);
     }
 
     #[test]
