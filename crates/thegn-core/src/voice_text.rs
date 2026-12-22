@@ -499,10 +499,16 @@ mod tests {
         // event loop. Each candidate used to be checked against every accepted
         // match, which is quadratic in the match count and stalls the loop.
         let text = "um ".repeat(300_000);
+        let started = std::time::Instant::now();
         assert_eq!(run(&[rule("um", "")], &text), "");
         let text = "a b ".repeat(200_000);
         let expected = "x y ".repeat(200_000);
         assert_eq!(run(&[rule("a", "x"), rule("b", "y")], &text), expected);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "took {:?}",
+            started.elapsed()
+        );
     }
 }
 
@@ -604,9 +610,15 @@ mod strip_tests {
         // The credit walk used to rescan the whole trailing run from every
         // index, which is quadratic on a 1 MiB provider transcript.
         let text = format!("Ship it{}", ".".repeat(1 << 20));
+        let started = std::time::Instant::now();
         assert_eq!(en(&text), text);
         let text = format!("Ship it. Thanks for watching{}", "!".repeat(1 << 20));
         assert_eq!(en(&text), "Ship it.");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "took {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]
@@ -614,9 +626,15 @@ mod strip_tests {
         // Each unclosed opener used to search the rest of the text for its
         // closer, which is quadratic on a long run of openers.
         let text = "[(".repeat(1 << 19);
+        let started = std::time::Instant::now();
         assert_eq!(en(&text), text);
         let text = format!("{}[music] done", "(".repeat(1 << 20));
         assert_eq!(en(&text), format!("{} done", "(".repeat(1 << 20)));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "took {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]
