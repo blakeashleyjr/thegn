@@ -69,13 +69,15 @@ impl std::error::Error for ParseError {}
 /// keys thegn does not know yet). A line whose first non-whitespace character
 /// is `#` is a comment and does not end a block list. A trailing comment is
 /// supported after a closed inline list, such as `files: [src/a.rs] # core`;
-/// `#` remains literal in block items and scalar values. A file with no opening
-/// `---` parses as an
+/// `#` remains literal in block items and scalar values. Bracket and hash
+/// characters inside inline-list items are literal when the outer `]` is
+/// unambiguous. A file with no opening `---` parses as an
 /// all-empty [`ChunkScope`] — never an error, because the gate is opt-in.
 ///
 /// Errors (each naming the line):
 /// - the opening `---` is never closed;
-/// - an inline `[` list is not closed on its own line;
+/// - an inline `[` list is not closed on its own line, or has ambiguous text
+///   after its closing `]` that is not a comment;
 /// - a known key appears twice (a silent overwrite would quietly re-scope a
 ///   gate — refuse instead).
 pub fn parse_frontmatter(md: &str) -> Result<ChunkScope, ParseError> {
@@ -151,7 +153,6 @@ pub fn parse_frontmatter(md: &str) -> Result<ChunkScope, ParseError> {
             continue;
         };
         let key = key.trim();
-        let value = strip_inline_list_comment(value);
         current = match key {
             "files" => Some(Key::Files),
             "overlaps" => Some(Key::Overlaps),
@@ -160,6 +161,15 @@ pub fn parse_frontmatter(md: &str) -> Result<ChunkScope, ParseError> {
                 // Unknown key: ignored, including its items.
                 current = None;
                 continue;
+            }
+        };
+        let value = match strip_inline_list_comment(value) {
+            Ok(value) => value,
+            Err(message) => {
+                return Err(ParseError {
+                    line: lineno,
+                    message: message.to_string(),
+                });
             }
         };
         // Key presence is tracked apart from the accumulated values: an empty
@@ -242,21 +252,34 @@ pub fn parse_frontmatter(md: &str) -> Result<ChunkScope, ParseError> {
 /// Elsewhere `#` remains literal because valid path and scalar values can
 /// contain it, including after whitespace.
 ///
-/// The comment starts at the first `#` that directly follows a `]` (modulo
-/// whitespace), so a comment that itself contains `]` (`# see [THE-12]`)
-/// cannot pull its text into the list's last item.
-fn strip_inline_list_comment(value: &str) -> &str {
+/// The outer closing `]` is found by balancing brackets, so items may contain
+/// literal brackets and hashes (for example `docs/Release [2026] #1.md`). A
+/// comment may follow that delimiter, but any other trailing text, or an
+/// unbalanced bracket that makes the delimiter ambiguous, is refused rather
+/// than silently truncating the list and losing path declarations.
+fn strip_inline_list_comment(value: &str) -> Result<&str, &'static str> {
     let value = value.trim();
     if !value.starts_with('[') {
-        return value;
+        return Ok(value);
     }
-    for (hash, _) in value.match_indices('#') {
-        let before = value[..hash].trim_end();
-        if before.ends_with(']') {
-            return before;
+    let mut depth = 0usize;
+    for (index, ch) in value.char_indices() {
+        match ch {
+            '[' => depth += 1,
+            ']' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    let rest = value[index + 1..].trim();
+                    if rest.is_empty() || rest.starts_with('#') {
+                        return Ok(&value[..=index]);
+                    }
+                    return Err("inline list has ambiguous text after its closing `]`");
+                }
+            }
+            _ => {}
         }
     }
-    value
+    Ok(value)
 }
 
 const MAX_PATTERNS: usize = 64;
@@ -908,6 +931,28 @@ mod tests {
                 .after,
             s(&["x] # y"])
         );
+    }
+
+    #[test]
+    fn literal_brackets_and_hash_paths_stay_in_an_inline_list() {
+        let scope = parse_frontmatter(
+            "---\nfiles: [docs/Release [2026] #1.md, src/b.rs]\n---\n",
+        )
+        .unwrap();
+        assert_eq!(scope.files, s(&["docs/Release [2026] #1.md", "src/b.rs"]));
+        assert!(matches!(
+            verdict(&scope, &[active(1, "chunk-9", &["src/b.rs"])], &done(&[])),
+            ScopeVerdict::Conflict { .. }
+        ));
+        // A trailing comment after the outer bracket still stays out.
+        let scope = parse_frontmatter(
+            "---\nfiles: [docs/Release [2026] #1.md, src/b.rs] # see [THE-12]\n---\n",
+        )
+        .unwrap();
+        assert_eq!(scope.files, s(&["docs/Release [2026] #1.md", "src/b.rs"]));
+        // Ambiguous delimiters are refused instead of dropping a path.
+        assert!(parse_frontmatter("---\nfiles: [docs/a]b.md, src/b.rs]\n---\n").is_err());
+        assert!(parse_frontmatter("---\nfiles: [src/a.rs] trailing\n---\n").is_err());
     }
 
     #[test]
