@@ -10,6 +10,8 @@ The invariants that keep thegn portable and plugin-friendly — platform code in
 
 Every architectural invariant the project documents SHALL have a named gate that runs in `just lint` or `just test`. A ratchet gate MUST hold a committed allowlist of the files currently violating the invariant, MUST fail when a file not in the allowlist violates it, MUST fail when an allowlisted file no longer violates it (stale entry), and MUST offer a single regeneration switch. Allowlists only shrink.
 
+Every `unsafe { ... }` block and `unsafe impl` in the scanned Rust source trees SHALL have a nearby `// SAFETY:` comment explaining its soundness, or its file SHALL be pinned in the corresponding `test/safety-comment-<crate>-ratchet.txt` allowlist. The gate scans code with comments stripped, recognizes the comment within six lines above the unsafe site (or on its line), and regenerates through `just ratchet-update`.
+
 #### Scenario: New violation fails
 
 - **WHEN** a `#[cfg(unix)]` is added to a file outside `platform/` that is not in `test/platform-cfg-ratchet.txt`
@@ -24,6 +26,11 @@ Every architectural invariant the project documents SHALL have a named gate that
 
 - **WHEN** the ratchet runs with its update switch set
 - **THEN** the allowlist is rewritten to the current violating set, preserving its header comment
+
+#### Scenario: Undocumented unsafe code fails unless already pinned
+
+- **WHEN** an `unsafe { ... }` block or `unsafe impl` without a nearby `// SAFETY:` comment is added to a scanned source file
+- **THEN** the safety-comment ratchet fails and names the file and allowlist
 
 ### Requirement: Crate dependency boundaries are enforced
 

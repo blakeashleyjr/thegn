@@ -1,0 +1,7 @@
+window "thegn"
+  dialog "Pipeline board" [modal]
+    button "Close" (actionable)
+    text "Unknown: Pipeline data freshness is not reported by this daemon"
+  status "Notifications"
+    status "Warning notification: pipeline: This data could not be read (newer daemon?)" [live] (actionable)
+    button "Dismiss notification: pipeline: This data could not be read (newer daemon?)" (actionable)

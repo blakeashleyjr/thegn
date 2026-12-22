@@ -6,6 +6,18 @@ use std::{path::Path, sync::Arc, time::SystemTime};
 
 const MAX_CLAIMS: usize = 64;
 
+const SWEEP_EXPIRED_OUTBOX_SQL: &str = "INSERT INTO command_outbox(run_id,kind,payload)
+             SELECT run_id,'expired','{}' FROM command_attempt
+             WHERE state='leased' AND expires_ms<=?1";
+const SWEEP_EXPIRED_ATTEMPTS_SQL: &str = "UPDATE command_attempt SET state='expired', failure='lease expired'
+             WHERE state='leased' AND expires_ms<=?1";
+const SWEEP_TIMED_OUT_OUTBOX_SQL: &str = "INSERT INTO command_outbox(run_id,kind,payload)
+             SELECT run_id,'timed_out','{}' FROM command_queue INDEXED BY command_queue_queued_deadline
+             WHERE state='queued' AND deadline_ms<=?1";
+const SWEEP_TIMED_OUT_QUEUE_SQL: &str = "UPDATE command_queue INDEXED BY command_queue_queued_deadline SET state='timed_out'
+             WHERE state='queued' AND deadline_ms<=?1";
+const CLAIM_CANDIDATES_SQL: &str = "SELECT run_id,epoch,deadline_ms FROM command_queue WHERE state='queued' AND deadline_ms>?1 ORDER BY run_id LIMIT ?2";
+
 #[derive(Debug)]
 pub enum QueueError {
     Sql(rusqlite::Error),
@@ -81,7 +93,9 @@ impl CommandQueue {
               id INTEGER PRIMARY KEY, run_id TEXT NOT NULL, kind TEXT NOT NULL,
               payload TEXT NOT NULL, delivered INTEGER NOT NULL DEFAULT 0);
             CREATE INDEX IF NOT EXISTS command_ready ON command_queue(state, run_id);
-            CREATE INDEX IF NOT EXISTS command_outbox_ready ON command_outbox(delivered, id);",
+            CREATE INDEX IF NOT EXISTS command_outbox_ready ON command_outbox(delivered, id);
+            CREATE INDEX IF NOT EXISTS command_attempt_expired ON command_attempt(expires_ms) WHERE state='leased';
+            CREATE INDEX IF NOT EXISTS command_queue_queued_deadline ON command_queue(deadline_ms) WHERE state='queued';",
         )?;
         Ok(Self {
             conn,
@@ -103,6 +117,24 @@ impl CommandQueue {
             .any(|s| s.is_empty())
         {
             return Err(QueueError::Invalid);
+        }
+        // An identical retry only needs a snapshot of the immutable
+        // submit-key mapping; avoid taking the writer lock that claims and
+        // transitions wait behind.
+        let existing: Option<(String, String)> = self
+            .conn
+            .query_row(
+                "SELECT run_id, request_digest FROM command_queue WHERE submit_key=?1",
+                [submit_key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((id, digest)) = existing {
+            return if digest == request_digest {
+                Ok(id)
+            } else {
+                Err(QueueError::Conflict)
+            };
         }
         let tx = self
             .conn
@@ -157,7 +189,7 @@ impl CommandQueue {
         let now_sql = sqlite_integer(now)?;
         Self::sweep_expired(&tx, now_sql)?;
         let ids = {
-            let mut stmt = tx.prepare("SELECT run_id,epoch,deadline_ms FROM command_queue WHERE state='queued' AND deadline_ms>?1 ORDER BY run_id LIMIT ?2")?;
+            let mut stmt = tx.prepare(CLAIM_CANDIDATES_SQL)?;
             stmt.query_map(params![now_sql, limit as i64], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
@@ -168,35 +200,34 @@ impl CommandQueue {
             .collect::<Result<Vec<_>, _>>()?
         };
         let mut claimed = Vec::with_capacity(ids.len());
-        for (run, prior, deadline) in ids {
-            let epoch = prior.checked_add(1).ok_or(QueueError::Invalid)?;
-            let expiry = now.saturating_add(ttl_ms as u64).min(deadline as u64);
-            let expiry_sql = sqlite_integer(expiry)?;
-            tx.execute("UPDATE command_queue SET state='leased',epoch=?2 WHERE run_id=?1 AND state='queued'", params![run, epoch])?;
-            tx.execute("INSERT INTO command_attempt(run_id,epoch,worker_id,state,expires_ms) VALUES(?1,?2,?3,'leased',?4)", params![run, epoch, worker_id, expiry_sql])?;
-            claimed.push(QueuedAttempt {
-                run_id: run,
-                worker_id: worker_id.to_owned(),
-                epoch: epoch as u64,
-                expires_at_ms: expiry,
-            });
+        {
+            let mut update = tx.prepare(
+                "UPDATE command_queue SET state='leased',epoch=?2 WHERE run_id=?1 AND state='queued'",
+            )?;
+            let mut insert = tx.prepare(
+                "INSERT INTO command_attempt(run_id,epoch,worker_id,state,expires_ms) VALUES(?1,?2,?3,'leased',?4)",
+            )?;
+            for (run, prior, deadline) in ids {
+                let epoch = prior.checked_add(1).ok_or(QueueError::Invalid)?;
+                let expiry = now.saturating_add(ttl_ms as u64).min(deadline as u64);
+                let expiry_sql = sqlite_integer(expiry)?;
+                update.execute(params![run, epoch])?;
+                insert.execute(params![run, epoch, worker_id, expiry_sql])?;
+                claimed.push(QueuedAttempt {
+                    run_id: run,
+                    worker_id: worker_id.to_owned(),
+                    epoch: epoch as u64,
+                    expires_at_ms: expiry,
+                });
+            }
         }
         tx.commit()?;
         Ok(claimed)
     }
 
     fn sweep_expired(tx: &rusqlite::Transaction<'_>, now_ms: i64) -> Result<usize, QueueError> {
-        tx.execute(
-            "INSERT INTO command_outbox(run_id,kind,payload)
-             SELECT run_id,'expired','{}' FROM command_attempt
-             WHERE state='leased' AND expires_ms<=?1",
-            [now_ms],
-        )?;
-        let expired = tx.execute(
-            "UPDATE command_attempt SET state='expired', failure='lease expired'
-             WHERE state='leased' AND expires_ms<=?1",
-            [now_ms],
-        )?;
+        tx.execute(SWEEP_EXPIRED_OUTBOX_SQL, [now_ms])?;
+        let expired = tx.execute(SWEEP_EXPIRED_ATTEMPTS_SQL, [now_ms])?;
         tx.execute(
             "UPDATE command_queue SET state='queued' WHERE state='leased'
              AND NOT EXISTS (SELECT 1 FROM command_attempt a
@@ -205,17 +236,8 @@ impl CommandQueue {
         )?;
         // A queued command past its deadline can never be claimed again, so
         // close it here; otherwise it would sit in 'queued' with no event.
-        tx.execute(
-            "INSERT INTO command_outbox(run_id,kind,payload)
-             SELECT run_id,'timed_out','{}' FROM command_queue
-             WHERE state='queued' AND deadline_ms<=?1",
-            [now_ms],
-        )?;
-        tx.execute(
-            "UPDATE command_queue SET state='timed_out'
-             WHERE state='queued' AND deadline_ms<=?1",
-            [now_ms],
-        )?;
+        tx.execute(SWEEP_TIMED_OUT_OUTBOX_SQL, [now_ms])?;
+        tx.execute(SWEEP_TIMED_OUT_QUEUE_SQL, [now_ms])?;
         Ok(expired)
     }
 
@@ -450,6 +472,7 @@ impl CommandQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
     use std::{
         sync::{
             Arc,
@@ -1142,6 +1165,54 @@ mod tests {
     }
 
     #[test]
+    fn sqlite_claim_prepares_attempt_statements_once_per_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queue.db");
+        let now = Arc::new(AtomicU64::new(1));
+        let mut store = queue(&path, now);
+        for i in 0..MAX_CLAIMS {
+            store
+                .admit(
+                    &format!("run-{i:02}"),
+                    &format!("key-{i:02}"),
+                    "digest",
+                    1_000,
+                )
+                .unwrap();
+        }
+        let updates = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let inserts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (update_count, insert_count) = (updates.clone(), inserts.clone());
+        store
+            .conn
+            .authorizer(Some(move |ctx: AuthContext<'_>| {
+                match ctx.action {
+                    AuthAction::Update {
+                        table_name: "command_queue",
+                        column_name: "epoch",
+                    } => update_count.fetch_add(1, Ordering::SeqCst),
+                    AuthAction::Insert {
+                        table_name: "command_attempt",
+                    } => insert_count.fetch_add(1, Ordering::SeqCst),
+                    _ => 0,
+                };
+                Authorization::Allow
+            }))
+            .unwrap();
+
+        let claimed = store.claim("worker", MAX_CLAIMS, 10).unwrap();
+
+        assert_eq!(claimed.len(), MAX_CLAIMS);
+        for (i, attempt) in claimed.iter().enumerate() {
+            assert_eq!(attempt.run_id, format!("run-{i:02}"));
+            assert_eq!(attempt.epoch, 1);
+            assert_eq!(attempt.expires_at_ms, 11);
+        }
+        assert_eq!(updates.load(Ordering::SeqCst), 1);
+        assert_eq!(inserts.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
     fn admit_reused_run_id_with_new_submit_key_conflicts() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = queue(&dir.path().join("queue.db"), Arc::new(AtomicU64::new(1)));
@@ -1150,5 +1221,85 @@ mod tests {
             store.admit("run", "key-b", "body", 100),
             Err(QueueError::Conflict)
         ));
+    }
+
+    #[test]
+    fn expiry_sweeps_use_partial_indexes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = queue(&dir.path().join("queue.db"), Arc::new(AtomicU64::new(1)));
+        fn plan(store: &CommandQueue, sql: &str, bindings: impl rusqlite::Params) -> String {
+            let mut stmt = store
+                .conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap();
+            let rows: Vec<String> = stmt
+                .query_map(bindings, |row| row.get(3))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            rows.join("\n")
+        }
+
+        let expired_outbox = plan(&store, SWEEP_EXPIRED_OUTBOX_SQL, [10i64]);
+        assert!(
+            expired_outbox.contains("command_attempt_expired"),
+            "{expired_outbox}"
+        );
+        assert!(
+            !expired_outbox.contains("SCAN command_attempt"),
+            "{expired_outbox}"
+        );
+
+        let expired_attempts = plan(&store, SWEEP_EXPIRED_ATTEMPTS_SQL, [10i64]);
+        assert!(
+            expired_attempts.contains("command_attempt_expired"),
+            "{expired_attempts}"
+        );
+        assert!(
+            !expired_attempts.contains("SCAN command_attempt"),
+            "{expired_attempts}"
+        );
+
+        let timed_out_outbox = plan(&store, SWEEP_TIMED_OUT_OUTBOX_SQL, [10i64]);
+        assert!(
+            timed_out_outbox.contains("command_queue_queued_deadline"),
+            "{timed_out_outbox}"
+        );
+
+        let timed_out = plan(&store, SWEEP_TIMED_OUT_QUEUE_SQL, [10i64]);
+        assert!(
+            timed_out.contains("command_queue_queued_deadline"),
+            "{timed_out}"
+        );
+
+        let claimed = plan(&store, CLAIM_CANDIDATES_SQL, [10i64, 10i64]);
+        assert!(claimed.contains("USING INDEX command_ready"), "{claimed}");
+        assert!(!claimed.contains("TEMP B-TREE"), "{claimed}");
+    }
+
+    #[test]
+    fn idempotent_admit_retry_does_not_wait_for_writer_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queue.db");
+        let now = Arc::new(AtomicU64::new(10));
+        let mut seed = queue(&path, now.clone());
+        seed.admit("run", "submit", "digest", 100).unwrap();
+        drop(seed);
+
+        let mut store = queue(&path, now);
+        store.conn.busy_handler(Some(|_| false)).unwrap();
+        let blocker = Connection::open(&path).unwrap();
+        blocker.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+        assert_eq!(
+            store.admit("other", "submit", "digest", 100).unwrap(),
+            "run"
+        );
+        assert!(matches!(
+            store.admit("other", "submit", "other-digest", 100),
+            Err(QueueError::Conflict)
+        ));
+        blocker.execute_batch("COMMIT;").unwrap();
+        assert_eq!(store.admit("new", "new-key", "body", 100).unwrap(), "new");
     }
 }

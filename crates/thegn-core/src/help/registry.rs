@@ -96,6 +96,8 @@ impl fmt::Display for ValidationError {
     }
 }
 
+impl std::error::Error for ValidationError {}
+
 /// The immutable page index the help UI reads from.
 #[derive(Debug, Clone, Default)]
 pub struct HelpRegistry {
