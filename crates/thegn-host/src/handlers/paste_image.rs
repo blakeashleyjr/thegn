@@ -368,9 +368,21 @@ fn remote_drop(
         };
         return Err(detail.to_string());
     }
-    let path = outcome.stdout.trim();
-    if path.is_empty() {
+    remote_path_from_stdout(&outcome.stdout)
+}
+
+/// The dropped file's remote path from the drop script's stdout. The script
+/// prints the absolute path as its final line, but a remote shell's startup
+/// files (a `.bashrc` that echoes a banner on a non-interactive ssh command)
+/// can print before it. Only the last non-empty line is the path, and it must
+/// be absolute: pasting the whole stdout would type the banner, newlines
+/// included, into the focused pane.
+fn remote_path_from_stdout(stdout: &str) -> Result<String, String> {
+    let Some(path) = stdout.lines().map(str::trim).rfind(|line| !line.is_empty()) else {
         return Err("remote drop produced no path".to_string());
+    };
+    if !path.starts_with('/') {
+        return Err("remote drop printed no absolute path".to_string());
     }
     Ok(path.to_string())
 }
@@ -520,6 +532,24 @@ mod tests {
         assert!(!outcome.success);
         assert!(!outcome.timed_out);
         assert_eq!(outcome.stderr.trim(), "boom");
+    }
+
+    #[test]
+    fn remote_path_ignores_shell_startup_output_before_the_path() {
+        // A remote `.bashrc` that echoes on a non-interactive ssh command
+        // prints ahead of the drop script; only the script's final line is
+        // the path to paste.
+        assert_eq!(
+            remote_path_from_stdout("Welcome to build-host-1\n\n/home/u/paste/img-1-aa.png\n"),
+            Ok("/home/u/paste/img-1-aa.png".to_string())
+        );
+        assert_eq!(
+            remote_path_from_stdout("/home/u/paste/img-1-aa.png\r\n"),
+            Ok("/home/u/paste/img-1-aa.png".to_string())
+        );
+        assert!(remote_path_from_stdout("").is_err());
+        assert!(remote_path_from_stdout(" \n\n").is_err());
+        assert!(remote_path_from_stdout("motd only\n").is_err());
     }
 
     #[test]
