@@ -477,18 +477,44 @@ pub struct GateEvidence {
 /// A prose match would have read that as gate evidence and blessed the very
 /// report that admits it has none. So the worker states it explicitly or it
 /// does not count.
+///
+/// The first meaningful `gate:` line is returned, but any `gate:` line whose
+/// result records an explicit failure vetoes the report: a later scoped
+/// success cannot erase a failed gate the same report admits to.
 pub fn gate_evidence(report: &str) -> Option<GateEvidence> {
-    report.lines().find_map(|l| {
+    let mut evidence = None;
+    for l in report.lines() {
         let t = l.trim();
-        let rest = t
+        let Some(rest) = t
             .strip_prefix("gate:")
             .or_else(|| t.strip_prefix("Gate:"))
-            .or_else(|| t.strip_prefix("GATE:"))?;
+            .or_else(|| t.strip_prefix("GATE:"))
+        else {
+            continue;
+        };
         let cited = rest.trim();
-        meaningful_gate_citation(cited).then(|| GateEvidence {
-            cited: cited.to_string(),
-        })
-    })
+        if gate_citation_records_failure(cited) {
+            return None;
+        }
+        if evidence.is_none() && meaningful_gate_citation(cited) {
+            evidence = Some(GateEvidence {
+                cited: cited.to_string(),
+            });
+        }
+    }
+    evidence
+}
+
+/// Whether a citation records an explicit failure after its first
+/// command/result separator. Text before the first separator is the command,
+/// whose words (`cargo test failure_modes`) are not a result.
+fn gate_citation_records_failure(cited: &str) -> bool {
+    let lower = cited.to_ascii_lowercase();
+    [" -- ", " — "]
+        .iter()
+        .filter_map(|sep| lower.find(sep).map(|at| at + sep.len()))
+        .min()
+        .is_some_and(|start| is_explicit_gate_failure(&lower[start..]))
 }
 
 /// A gate citation must record a successful result, not merely occupy the
@@ -1235,6 +1261,25 @@ mod tests {
         assert!(pass_without_gate_evidence(
             "PASS\ngate: just ci -- exit 1 (gate failed) — 12 passed\n"
         ));
+    }
+
+    #[test]
+    fn an_explicitly_failed_gate_line_is_not_erased_by_a_later_passing_one() {
+        // Regression: `gate_evidence` returned the first meaningful line and
+        // skipped the failed one, so a report admitting a red full gate was
+        // blessed by a later scoped run.
+        let report = "PASS\ngate: just ci -- failed\ngate: cargo test -p thegn-core -- 3 passed\n";
+        assert_eq!(gate_evidence(report), None);
+        assert!(pass_without_gate_evidence(report));
+        let report = "PASS\ngate: cargo test -p thegn-core -- 3 passed\ngate: just ci — not run\n";
+        assert_eq!(gate_evidence(report), None);
+        // A failure-shaped word in the command alone is not a failure, and
+        // a malformed extra line without a recorded failure does not veto.
+        let report = "PASS\ngate: cargo test failure_modes — 12 passed\ngate: see artifact\n";
+        assert_eq!(
+            gate_evidence(report).map(|g| g.cited),
+            Some("cargo test failure_modes — 12 passed".to_string())
+        );
     }
 
     #[test]
