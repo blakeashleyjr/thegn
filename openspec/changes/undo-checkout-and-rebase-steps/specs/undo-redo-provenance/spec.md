@@ -34,6 +34,15 @@ mark or whose start lies outside the reflog window read.
 - **THEN** the branch is reset to its pre-rebase commit, and redo restores the
   rebased result
 
+#### Scenario: Undo after an aborted rebase
+
+- **GIVEN** a commit followed by a rebase that stopped part-way and was then
+  aborted with `git rebase --abort`
+- **WHEN** the user undoes once
+- **THEN** the planner treats the aborted span, `rebase … (abort)` down to its
+  `rebase … (start)`, as transparent and undoes the commit, rather than
+  resetting the branch to a half-rebased pick
+
 ### Requirement: Rebase todo shas resolve unambiguously
 
 Todo mutators that act on one row SHALL refuse a sha that matches more than

@@ -66,6 +66,9 @@
 //! incomplete and kept out of the user-action walk. If only the pre-rebase row
 //! is outside the window, undo safely has no target while redo can still use
 //! the finish sha.
+//!
+//! An aborted rebase (`rebase … (abort)` down to its `start`) returns HEAD to
+//! the pre-rebase state, so the whole span is transparent noise.
 
 /// What a reflog entry did, parsed from its `%gs` subject.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -392,9 +395,16 @@ fn classify_steps(entries: &[ReflogEntry], marks: &OurMarks) -> Steps {
     let mut pre: Vec<usize> = (1..=entries.len()).collect();
     let mut i = 0;
     while i < entries.len() {
-        if steps[i] == Step::User && rebase_phase(&entries[i].raw) == Some("finish") {
+        let phase = rebase_phase(&entries[i].raw);
+        if steps[i] == Step::User && matches!(phase, Some("finish" | "abort")) {
             if let Some(start) = rebase_start_for(entries, &steps, i) {
-                if start + 1 < entries.len() {
+                if phase == Some("abort") {
+                    // `--abort` returns HEAD to the pre-rebase state: the
+                    // whole span is a net no-op with nothing to undo or redo.
+                    for step in &mut steps[i..=start] {
+                        *step = Step::Noise;
+                    }
+                } else if start + 1 < entries.len() {
                     for step in &mut steps[i + 1..=start] {
                         *step = Step::Noise;
                     }
@@ -445,11 +455,12 @@ fn rebase_phase(raw: &str) -> Option<&str> {
     phase.strip_suffix(')')
 }
 
-/// When `entries[finish]` is a `rebase … (finish)` user entry, the index of
-/// its matching `rebase … (start)` — provided every entry in between is a
-/// user action or noise (none of our marks, no other finished rebase).
+/// When `entries[finish]` is a `rebase … (finish)` or `rebase … (abort)` user
+/// entry, the index of its matching `rebase … (start)` — provided every entry
+/// in between is a user action or noise (none of our marks, no other closed
+/// rebase).
 fn rebase_start_for(entries: &[ReflogEntry], steps: &[Step], finish: usize) -> Option<usize> {
-    if rebase_phase(&entries[finish].raw) != Some("finish") {
+    if !matches!(rebase_phase(&entries[finish].raw), Some("finish" | "abort")) {
         return None;
     }
     for k in finish + 1..entries.len() {
@@ -458,7 +469,7 @@ fn rebase_start_for(entries: &[ReflogEntry], steps: &[Step], finish: usize) -> O
         }
         match rebase_phase(&entries[k].raw) {
             Some("start") => return Some(k),
-            Some("finish") => return None,
+            Some("finish" | "abort") => return None,
             _ => {}
         }
     }
@@ -1117,6 +1128,32 @@ mod tests {
         m = marks(&["bbb2", "rrr2"]);
 
         assert_eq!(plan_undo(&entries, &m), UndoPlan::Nothing);
+    }
+
+    #[test]
+    fn aborted_rebase_is_transparent_to_undo_and_redo() {
+        // `git rebase --abort` returns HEAD to bbb2; undo must not reset the
+        // branch onto the half-rebased pick (rrr1) the abort left behind.
+        let abort = "rebase -i (abort): returning to refs/heads/main";
+        let mut entries = rebased();
+        entries[0] = entry("bbb2", abort);
+        entries.remove(1); // stopped after the first pick
+        assert_eq!(
+            plan_undo(&entries, &OurMarks::default()),
+            hard_reset("aaa1", "commit: two")
+        );
+        assert_eq!(plan_redo(&entries, &OurMarks::default()), UndoPlan::Nothing);
+        // Aborted straight after start (conflict on the first pick).
+        let entries = vec![
+            entry("bbb2", abort),
+            entry("ppp0", "rebase -i (start): checkout HEAD~2"),
+            entry("bbb2", "commit: two"),
+            entry("aaa1", "commit: one"),
+        ];
+        assert_eq!(
+            plan_undo(&entries, &OurMarks::default()),
+            hard_reset("aaa1", "commit: two")
+        );
     }
 
     #[test]
