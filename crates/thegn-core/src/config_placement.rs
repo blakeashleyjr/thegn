@@ -766,6 +766,86 @@ mod tests {
     }
 
     #[test]
+    fn spend_cap_and_price_rates_must_be_finite_and_non_negative() {
+        assert!(PlacementConfig::default().spend_errors().is_empty());
+        // `max_monthly_spend > 0.0` is the "capped" test, so each of these
+        // used to validate clean and mean "uncapped".
+        for bad in [-1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let pl = PlacementConfig {
+                max_monthly_spend: bad,
+                ..PlacementConfig::default()
+            };
+            let errs = pl.spend_errors();
+            assert_eq!(errs.len(), 1, "{bad}: {errs:?}");
+            assert!(errs[0].contains("placement.max_monthly_spend"), "{errs:?}");
+        }
+        // A negative rate is clamped to zero by the ledger, so the host runs
+        // unpriced and its spend never reaches the cap.
+        let cfg = cfg_from(
+            r#"
+            [placement]
+            max_monthly_spend = 20.0
+            [placement.price]
+            "hetzner:cx32" = -0.5
+            hetzner = 0.02
+            "#,
+        );
+        let errs = cfg.placement.spend_errors();
+        assert_eq!(errs.len(), 1, "{errs:?}");
+        assert!(
+            errs[0].starts_with("placement.price.\"hetzner:cx32\": "),
+            "{errs:?}"
+        );
+    }
+
+    #[test]
+    fn config_validate_names_spend_cap_and_price_rate_by_key() {
+        let errors =
+            crate::config_validate::validate_str("[placement]\nmax_monthly_spend = -1.0\n");
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            errors[0].starts_with("placement.max_monthly_spend: "),
+            "{errors:?}"
+        );
+        assert!(errors[0].contains("finite non-negative"), "{errors:?}");
+        assert!(errors[0].contains("(line 2,"), "{errors:?}");
+
+        let errors = crate::config_validate::validate_str(
+            "[placement.price]\n\"hetzner:cx32\" = -0.5\n",
+        );
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            errors[0].starts_with("placement.price.\"hetzner:cx32\": "),
+            "{errors:?}"
+        );
+        assert!(errors[0].contains("finite non-negative"), "{errors:?}");
+        assert!(errors[0].contains("(line 2,"), "{errors:?}");
+
+        // Finite positive and explicit zero values are valid.
+        assert!(
+            crate::config_validate::validate_str(
+                "[placement]\nmax_monthly_spend = 0.0\n\
+                 [placement.price]\n\"hetzner:cx32\" = 0.0\nhetzner = 12.5\n"
+            )
+            .is_empty()
+        );
+
+        for body in [
+            "[placement]\nmax_monthly_spend = nan\n",
+            "[placement]\nmax_monthly_spend = inf\n",
+            "[placement]\nmax_monthly_spend = -inf\n",
+            "[placement.price]\n\"hetzner:cx32\" = nan\n",
+            "[placement.price]\nhetzner = inf\n",
+        ] {
+            let errors = crate::config_validate::validate_str(body);
+            assert!(
+                errors.iter().any(|error| error.contains("placement.")),
+                "{body:?}: {errors:?}"
+            );
+        }
+    }
+
+    #[test]
     fn unknown_mode_floor_fails_closed_to_dedicated() {
         // THE-3352: a typo in a constraint floor used to resolve to the enum
         // default `auto` ("no floor"), silently allowing packed placement.

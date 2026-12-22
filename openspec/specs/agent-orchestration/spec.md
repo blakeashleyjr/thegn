@@ -769,6 +769,14 @@ If a chart reaches the supervisor without explicit config validation, a
 the parent stage and report the missing task entries as a configuration error,
 regardless of `validate_on_exit`.
 
+If a chart reaches the supervisor without explicit config validation, an
+unrecognised entry in a stage's `requires` or in
+`pipeline.supervisor.land_requires` SHALL refuse the transition with a
+configuration error naming the gate and the unknown entry, rather than
+dropping the entry (making an unreadable gate no gate) or widening it to every
+known requirement (authorizing a fact that was never established). An
+explicitly empty gate remains an ungated transition.
+
 #### Scenario: A runtime empty validation list is reported as configuration
 
 - **WHEN** a stage requires `validation:green` but its parent stage has no
@@ -776,6 +784,15 @@ regardless of `validate_on_exit`.
 - **THEN** the supervisor names the parent stage and empty `validate` list
   instead of describing an incomplete handoff or suggesting that validation
   be enabled without any tasks to run
+
+#### Scenario: An unknown requirement at runtime refuses the transition
+
+- **WHEN** a chart loaded without explicit config validation names an entry
+  outside the closed requirement vocabulary in `requires` or `land_requires`,
+  even if every known requirement is satisfied
+- **THEN** the supervisor escalates with a configuration diagnostic naming the
+  gate and the unknown entry and does not advance or enqueue the lane; an
+  explicitly empty gate still authorizes an ungated transition
 
 #### Scenario: A misspelled requirement is refused with the known values
 

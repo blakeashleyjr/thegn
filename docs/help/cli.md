@@ -865,9 +865,12 @@ instead of reporting an empty pinned host.
 Placement budget caps declared in config are reconciled by background
 placement syncs and by `placement budget`. A positive `[placement]
 max_monthly_spend` or zone `budget.limit_compute_cost` sets its ledger cap;
-non-positive or removed caps are cleared. `placement budget --set-limit` can
-override a global or zone cap temporarily, until the next config sync restores
-the configured cap. Provider and worktree caps are unaffected by config sync.
+an explicit zero or a removed cap clears it. A negative or non-finite global
+cap, zone cap or `[placement.price]` rate is refused at config validation and
+admission instead of silently becoming uncapped or zero-metered.
+`placement budget --set-limit` can override a global or zone cap temporarily,
+until the next config sync restores the configured cap. Provider and worktree
+caps are unaffected by config sync.
 
 When `[placement]` autoscale creates a host, the worktree
 is reserved there. If the host definition cannot be read or it has no free

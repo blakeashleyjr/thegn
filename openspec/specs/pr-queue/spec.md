@@ -331,6 +331,15 @@ Machine-readable `overview.get`, `notifications.list`, and
 code SHALL come from trusted hold state, not from forge-supplied check names or
 job names in display text.
 
+Where config names `[pr_queue] agent_isolation_floor` or
+`agent_on_floor_miss`, production admission SHALL reject unknown values. A
+tolerant load that skips admission SHALL warn and fail closed: an unknown floor
+becomes `guest-kernel`, the strictest class, and an unknown miss policy becomes
+`fail`. In a per-repo PR-queue overlay, an absent key or an explicit `null`
+inherits the base policy, while a present unknown string fails closed the same
+way. Known spellings, including an explicit `off` floor or `degrade` miss
+policy, remain honoured.
+
 #### Scenario: Unsupported PR dispatch is held before queue accounting
 
 - **WHEN** a PR conflict or failed-CI dispatch needs a headless agent on an
@@ -351,6 +360,20 @@ job names in display text.
 - **WHEN** a queued pull request is blocked on CI, an agent is configured, and the
   agent pushes a fix
 - **THEN** the next refresh sees green checks and the entry leaves the blocked state
+
+#### Scenario: Unknown PR-agent floor and miss policy fail closed
+
+- **WHEN** a tolerant load sets `agent_isolation_floor` to an unknown value
+  such as `"shared_kernel"`, or `agent_on_floor_miss` to an unknown value such
+  as `"warn"`, in the global block or a per-repo overlay
+- **THEN** it warns and uses `guest-kernel` for the floor and `fail` for the
+  miss policy, never the enum defaults `off` and `degrade`
+
+#### Scenario: A null or absent overlay floor inherits the base policy
+
+- **WHEN** a per-repo `[project.<slug>.pr_queue]` overlay omits the floor or
+  miss policy, or sets it to `null`
+- **THEN** the base `[pr_queue]` floor and miss policy remain in force
 
 #### Scenario: An entry with no worktree cannot be fixed by an agent
 
