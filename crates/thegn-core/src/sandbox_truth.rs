@@ -189,7 +189,11 @@ fn is_shell_command(command: &str) -> bool {
 
 fn shell_command_body(args: &[String]) -> Option<&str> {
     for (index, arg) in args.iter().enumerate() {
-        if arg == "--command" || (arg.starts_with('-') && arg[1..].contains('c')) {
+        // `-c` may sit in a short-option cluster (`-lc`); a long option that
+        // merely contains a `c` (`--rcfile`, `--norc`) is not it.
+        if arg == "--command"
+            || (arg.starts_with('-') && !arg.starts_with("--") && arg[1..].contains('c'))
+        {
             return args.get(index + 1).map(String::as_str);
         }
     }

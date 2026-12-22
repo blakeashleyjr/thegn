@@ -277,6 +277,9 @@ pub(crate) fn oci_mask_args(masks: &[EscapeMask]) -> Vec<String> {
 /// `~/.claude-profiles` writable. `mounts` pairs a config path label with the raw
 /// spec. Unparseable specs are skipped (the parser warning already covers them).
 /// With no runtime dir, any `/run/user/<n>` covered by the mount counts.
+/// Mount sources, the runtime dir and home are resolved through symlinks (as
+/// `config validate` and the sandbox masks do), so a `/var/run` alias of
+/// `/run` is still recognised as an exposure.
 pub fn exposure_warnings(
     mounts: &[(String, String)],
     runtime_dir: Option<&Path>,
@@ -288,12 +291,14 @@ pub fn exposure_warnings(
             crate::sandbox_mounts::parse_mount_checked(spec)
                 .ok()
                 .map(|mount| {
-                    let host = PathBuf::from(&mount.host);
+                    let host = canonical_or_normalized(Path::new(&mount.host));
                     (label.as_str(), spec.as_str(), mount, host)
                 })
         })
         .collect();
-    exposure_warnings_for_parsed(&parsed, runtime_dir, home)
+    let runtime_dir = runtime_dir.map(canonical_or_normalized);
+    let home = canonical_or_normalized(home);
+    exposure_warnings_for_parsed(&parsed, runtime_dir.as_deref(), &home)
 }
 
 pub(crate) fn exposure_warnings_for_parsed(
@@ -673,6 +678,39 @@ mod tests {
         assert_eq!(warn("/h:rw", None).len(), 1);
         assert!(warn("/h/.claude-profiles/x:rw", None).is_empty());
         assert!(warn("/h/.claude-profiles:ro", None).is_empty());
+    }
+
+    #[test]
+    fn symlinked_mount_source_and_home_are_resolved_like_config_validate() {
+        // Regression: `exposure_warnings` (behind `thegn env show`) compared the
+        // raw mount source, so a symlinked alias of the runtime dir's parent
+        // (`/var/run` -> `/run`) or of home went unwarned while `config
+        // validate`, which canonicalizes, warned on the same mount.
+        let fixture = crate::testenv::symlinked_tempdir();
+        let runtime = fixture.real_path().join("user/1000");
+        std::fs::create_dir_all(&runtime).unwrap();
+        let alias = fixture.path().display().to_string();
+        let warnings = exposure_warnings(
+            &[("sandbox.mounts[0]".to_string(), alias)],
+            Some(&runtime),
+            Path::new("/nonexistent-home"),
+        );
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("exposes $XDG_RUNTIME_DIR"));
+
+        let home = fixture.real_path().join("home");
+        std::fs::create_dir_all(home.join(".claude-profiles")).unwrap();
+        let profiles_alias = fixture.path().join("home/.claude-profiles:rw");
+        let warnings = exposure_warnings(
+            &[(
+                "sandbox.mounts[0]".to_string(),
+                profiles_alias.display().to_string(),
+            )],
+            Some(Path::new("/nonexistent-runtime")),
+            &home,
+        );
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("~/.claude-profiles"));
     }
 
     #[test]
