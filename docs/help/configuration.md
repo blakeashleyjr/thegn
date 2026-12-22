@@ -1093,6 +1093,9 @@ and refuses `api_key_env`. OpenAI Agents accepts `api_key_env` as a SecretRef,
 requires the explicit `allow_unrestricted_egress = true` opt-in. Domain entries
 must be exact hostnames without wildcards. `allowed_domains` may be omitted;
 when specified, it must contain 1–100 entries.
+A provider `api_base` must use `https`: config
+validation refuses plain `http` except for a loopback host, since the endpoint
+receives the provider API token.
 
 The complete key-by-key documentation is the generated
 [[config-reference]] — schema/example coverage and generated-key coverage keep
