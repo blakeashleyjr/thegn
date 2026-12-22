@@ -37,8 +37,12 @@ fn numeric_date(v: &serde_json::Value) -> Option<i64> {
         return Some(n);
     }
     let f = v.as_f64()?.floor();
-    // `i64::MAX as f64` rounds up to 2^63, which is itself out of range.
-    (f.is_finite() && f >= i64::MIN as f64 && f < i64::MAX as f64).then_some(f as i64)
+    // `i64::MAX as f64` rounds up to 2^63, which is itself out of range. The
+    // lower bound is exclusive for the same reason: serde_json parses an
+    // integer below `i64::MIN` as an `f64` that rounds to exactly -2^63, so a
+    // float equal to it is ambiguous and read as unknown. The exact integer
+    // `i64::MIN` already returned through `as_i64` above.
+    (f.is_finite() && f > i64::MIN as f64 && f < i64::MAX as f64).then_some(f as i64)
 }
 
 /// base64url (no padding required; trailing `=` tolerated). `None` on any
@@ -174,6 +178,24 @@ mod tests {
             classify(&jwt(r#"{"exp":1e300}"#)),
             TokenKind::Oidc { exp_s: None }
         );
+    }
+
+    /// Regression: an integer just below `i64::MIN` parses as an `f64` that
+    /// rounds to -2^63; it must stay unknown, while the exact minimum is kept.
+    #[test]
+    fn lower_bound_out_of_range_is_unknown() {
+        assert_eq!(
+            classify(&jwt(r#"{"exp":-9223372036854775809}"#)),
+            TokenKind::Oidc { exp_s: None }
+        );
+        let k = classify(&jwt(r#"{"exp":-9223372036854775808}"#));
+        assert_eq!(
+            k,
+            TokenKind::Oidc {
+                exp_s: Some(i64::MIN)
+            }
+        );
+        assert!(oidc_refusal(k, 0).is_some());
     }
 
     #[test]

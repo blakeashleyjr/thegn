@@ -66,21 +66,47 @@ fn check_path(path: &str) -> Result<(), UstarError> {
 /// Build a ustar archive. Rejects absolute paths, `..`, NUL, and names longer
 /// than 100 bytes that cannot be split into a ustar prefix.
 ///
-/// The output buffer is allocated once at its exact final size, so building
-/// it never reallocates: callers that wrap the result in a zeroizing buffer
-/// (the login upload) would otherwise leave freed, un-zeroized copies of the
-/// file data behind in the heap after each growth step.
+/// Every entry is validated before anything is allocated, then the output
+/// buffer is reserved once at its exact final size, so building it never
+/// reallocates: callers that wrap the result in a zeroizing buffer (the login
+/// upload) would otherwise leave freed, un-zeroized copies of the file data
+/// behind in the heap after each growth step.
 pub fn ustar(entries: &[TarEntry<'_>]) -> Result<Vec<u8>, UstarError> {
-    let total = entries
-        .iter()
-        .try_fold(2 * BLOCK, |acc, e| {
-            acc.checked_add(BLOCK)?
-                .checked_add(e.data.len().checked_next_multiple_of(BLOCK)?)
-        })
-        .ok_or(UstarError("vercel: tar archive too large"))?;
-    let mut out = Vec::with_capacity(total);
+    ustar_with(entries, |total| {
+        let mut out = Vec::new();
+        out.try_reserve_exact(total)
+            .map_err(|_| UstarError("vercel: tar archive too large"))?;
+        Ok(out)
+    })
+}
+
+/// Validate every entry and return the exact archive size.
+fn preflight(entries: &[TarEntry<'_>]) -> Result<usize, UstarError> {
+    let mut total = 2 * BLOCK;
     for e in entries {
         check_path(e.path)?;
+        split_path(e.path)?;
+        // The size field is 11 octal digits.
+        if e.data.len() as u64 >= 1 << 33 {
+            return Err(UstarError("vercel: tar field overflow"));
+        }
+        total = e
+            .data
+            .len()
+            .checked_next_multiple_of(BLOCK)
+            .and_then(|d| total.checked_add(BLOCK)?.checked_add(d))
+            .ok_or(UstarError("vercel: tar archive too large"))?;
+    }
+    Ok(total)
+}
+
+fn ustar_with(
+    entries: &[TarEntry<'_>],
+    reserve: impl FnOnce(usize) -> Result<Vec<u8>, UstarError>,
+) -> Result<Vec<u8>, UstarError> {
+    let total = preflight(entries)?;
+    let mut out = reserve(total)?;
+    for e in entries {
         let (prefix, name) = split_path(e.path)?;
         let mut h = [0u8; BLOCK];
         h[..name.len()].copy_from_slice(name.as_bytes());
@@ -266,6 +292,37 @@ mod tests {
         assert_eq!(tar.len(), 11 * 512);
         assert_eq!(tar.capacity(), tar.len());
         assert_eq!(ustar(&[]).unwrap().capacity(), 1024);
+    }
+
+    /// Regression: an invalid entry must be refused before the archive buffer
+    /// is reserved (a huge upload with a bad path used to allocate first).
+    #[test]
+    fn invalid_entry_refused_before_allocation() {
+        let ok = TarEntry {
+            path: "a",
+            data: b"x",
+            mode: 0o600,
+        };
+        let bad_path = "n".repeat(101);
+        let bad = TarEntry {
+            path: &bad_path,
+            data: b"y",
+            mode: 0o600,
+        };
+        let mut reserved = false;
+        let r = ustar_with(&[ok, bad], |_| {
+            reserved = true;
+            Ok(Vec::new())
+        });
+        assert!(r.is_err());
+        assert!(!reserved);
+        let mut asked = 0;
+        ustar_with(&[ok], |n| {
+            asked = n;
+            Ok(Vec::with_capacity(n))
+        })
+        .unwrap();
+        assert_eq!(asked, 4 * 512);
     }
 
     #[test]
