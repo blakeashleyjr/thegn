@@ -531,6 +531,8 @@ struct ReaderCompletion {
 struct DrainOutcome {
     limit: Option<Which>,
     drained: bool,
+    /// The bounded batch was full and another pass may be needed immediately.
+    busy: bool,
 }
 
 /// Read `pipe` into `tx` until EOF. Once the run is over (receiver gone), a reader whose run
@@ -643,6 +645,46 @@ fn append(capture: &mut Capture, stream: Stream, bytes: &[u8]) -> bool {
     }
 }
 
+/// Messages one `drain` call handles at most; also the reader channel's capacity, so a call that
+/// returns with `busy == false` has emptied everything that was queued when it started.
+const DRAIN_BATCH: usize = 16;
+
+/// Apply one reader message to the run, returning the stream that overflowed, if any.
+fn handle(
+    message: Message,
+    run: &mut Run,
+    completion: &mut ReaderCompletion,
+    limits: &Limits,
+    consume: &mut dyn FnMut(Which, &[u8]),
+) -> Option<Which> {
+    match message {
+        Message::Bytes(which, bytes) => {
+            let (capture, stream) = match which {
+                Which::Stdout => (&mut run.stdout, limits.stdout),
+                Which::Stderr => (&mut run.stderr, limits.stderr),
+            };
+            if matches!(stream, Stream::Consume) {
+                consume(which, &bytes);
+            }
+            append(capture, stream, &bytes).then_some(which)
+        }
+        Message::Eof(which) => {
+            match which {
+                Which::Stdout => run.stdout.eof = true,
+                Which::Stderr => run.stderr.eof = true,
+            }
+            None
+        }
+        Message::ReadError(which) => {
+            match which {
+                Which::Stdout => completion.stdout_failed = true,
+                Which::Stderr => completion.stderr_failed = true,
+            }
+            None
+        }
+    }
+}
+
 fn drain(
     rx: &Receiver<Message>,
     run: &mut Run,
@@ -650,51 +692,106 @@ fn drain(
     limits: &Limits,
     consume: &mut dyn FnMut(Which, &[u8]),
 ) -> DrainOutcome {
-    // Return to supervision after a bounded batch so a slow consumer cannot starve deadlines.
+    let mut limit = None;
     let mut drained = false;
-    for _ in 0..16 {
+    // Process a complete bounded batch even after overflow, then let supervision check deadlines.
+    for _ in 0..DRAIN_BATCH {
         match rx.try_recv() {
-            Ok(Message::Bytes(which, bytes)) => {
+            Ok(message) => {
                 drained = true;
-                let (capture, stream) = match which {
-                    Which::Stdout => (&mut run.stdout, limits.stdout),
-                    Which::Stderr => (&mut run.stderr, limits.stderr),
-                };
-                if matches!(stream, Stream::Consume) {
-                    consume(which, &bytes);
-                }
-                if append(capture, stream, &bytes) {
-                    return DrainOutcome {
-                        limit: Some(which),
-                        drained,
-                    };
-                }
-            }
-            Ok(Message::Eof(which)) => {
-                drained = true;
-                match which {
-                    Which::Stdout => run.stdout.eof = true,
-                    Which::Stderr => run.stderr.eof = true,
-                }
-            }
-            Ok(Message::ReadError(which)) => {
-                drained = true;
-                match which {
-                    Which::Stdout => completion.stdout_failed = true,
-                    Which::Stderr => completion.stderr_failed = true,
+                if let Some(which) = handle(message, run, completion, limits, consume) {
+                    if limit.is_none() {
+                        limit = Some(which);
+                    }
                 }
             }
             Err(mpsc::TryRecvError::Empty | mpsc::TryRecvError::Disconnected) => {
                 return DrainOutcome {
-                    limit: None,
+                    limit,
                     drained,
+                    busy: false,
                 };
             }
         }
     }
     DrainOutcome {
-        limit: None,
+        limit,
         drained,
+        busy: true,
+    }
+}
+
+/// How long the final drain may keep waiting on still-open pipes. Pipes held open by known
+/// survivors only get `reader_grace`; with nothing left alive the remaining output is finite
+/// (pipe buffers plus the channel), so it also gets up to `kill_settle` to reach EOF even when
+/// `reader_grace` is zero.
+fn final_wait_budget(survivors: bool, limits: &Limits) -> Duration {
+    if survivors {
+        limits.reader_grace
+    } else {
+        limits.reader_grace.max(limits.kill_settle)
+    }
+}
+
+/// Drain the reader channel after supervision ended. Every processed batch is fully consumed,
+/// including after a `HeadOrFail` overflow. The wait on an empty channel is bounded by
+/// `wait_budget`; finite output is drained to EOF when no process can still hold a pipe.
+fn final_drain(
+    rx: &Receiver<Message>,
+    run: &mut Run,
+    completion: &mut ReaderCompletion,
+    limits: &Limits,
+    consume: &mut dyn FnMut(Which, &[u8]),
+    wait_budget: Duration,
+    survivors: bool,
+) {
+    let started = Instant::now();
+    let mut cutoff_batch_done = false;
+    loop {
+        let outcome = drain(rx, run, completion, limits, consume);
+        if let Some(which) = outcome.limit {
+            run.end = End::OutputLimit(which);
+        }
+        if outcome.busy {
+            if survivors && started.elapsed() >= wait_budget {
+                cutoff_batch_done = true;
+                break;
+            }
+            continue;
+        }
+        if streams_done(run, completion, limits) {
+            return;
+        }
+        let remaining = wait_budget.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            if !survivors {
+                match rx.recv() {
+                    Ok(message) => {
+                        if let Some(which) = handle(message, run, completion, limits, consume) {
+                            run.end = End::OutputLimit(which);
+                        }
+                        continue;
+                    }
+                    Err(_) => return,
+                }
+            }
+            break;
+        }
+        match rx.recv_timeout(remaining.min(POLL_INTERVAL)) {
+            Ok(message) => {
+                if let Some(which) = handle(message, run, completion, limits, consume) {
+                    run.end = End::OutputLimit(which);
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+        }
+    }
+    if !cutoff_batch_done {
+        let outcome = drain(rx, run, completion, limits, consume);
+        if let Some(which) = outcome.limit {
+            run.end = End::OutputLimit(which);
+        }
     }
 }
 
@@ -920,7 +1017,7 @@ fn run_inner(
     } else {
         None
     };
-    let (tx, rx) = mpsc::sync_channel(16);
+    let (tx, rx) = mpsc::sync_channel(DRAIN_BATCH);
     let sink = Arc::new(AtomicBool::new(false));
     let mut child = Some(child);
     start_reader(
@@ -1064,6 +1161,12 @@ fn run_inner(
         let settle = Instant::now();
         let mut leader_reaped = false;
         loop {
+            // Keep reading while the tree dies so readers are not blocked on a full channel and
+            // an overflow that lands during the settle is still reported.
+            let drained = drain(&rx, &mut run, &mut completion, limits, consume);
+            if let Some(which) = drained.limit {
+                run.end = End::OutputLimit(which);
+            }
             match child
                 .as_mut()
                 .expect("child retained until reap")
@@ -1089,7 +1192,11 @@ fn run_inner(
                 run.group = GroupState::Survivors;
                 break;
             }
-            thread::sleep(POLL_INTERVAL.min(limits.kill_settle.saturating_sub(settle.elapsed())));
+            if !drained.busy {
+                thread::sleep(
+                    POLL_INTERVAL.min(limits.kill_settle.saturating_sub(settle.elapsed())),
+                );
+            }
         }
     }
     if let Some(exit) = status {
@@ -1120,17 +1227,21 @@ fn run_inner(
             GroupState::Terminated
         };
     }
-    let grace = Instant::now();
-    while !streams_done(&run, &completion, limits) && grace.elapsed() < limits.reader_grace {
-        let outcome = drain(&rx, &mut run, &mut completion, limits, consume);
-        if let Some(which) = outcome.limit {
-            run.end = End::OutputLimit(which);
-        }
-        wait_after_drain(outcome, thread::sleep);
-    }
-    if let Some(which) = drain(&rx, &mut run, &mut completion, limits, consume).limit {
-        run.end = End::OutputLimit(which);
-    }
+    let survivors = !group.is_empty()
+        || matches!(
+            run.group,
+            GroupState::Unknown | GroupState::Survivors | GroupState::Detached
+        );
+    let wait_budget = final_wait_budget(survivors, limits);
+    final_drain(
+        &rx,
+        &mut run,
+        &mut completion,
+        limits,
+        consume,
+        wait_budget,
+        survivors,
+    );
     if let Some(worker) = feed_worker {
         // A surviving descendant can keep the pipe open forever. Cancel the worker's pending
         // synchronous write and join it before releasing the borrowed payload or returning.
@@ -1890,12 +2001,308 @@ mod tests {
             &mut |_which, _bytes| consumed += 1,
         );
         assert_eq!(outcome.limit, None);
+        assert!(outcome.busy);
         assert!(outcome.drained);
-        assert_eq!(consumed, 16);
+        assert_eq!(consumed, DRAIN_BATCH);
         assert!(matches!(
             rx.try_recv(),
             Ok(Message::Bytes(Which::Stdout, _))
         ));
+        let outcome = drain(
+            &rx,
+            &mut run,
+            &mut ReaderCompletion::default(),
+            &limits,
+            &mut |_which, _bytes| consumed += 1,
+        );
+        assert_eq!(
+            outcome,
+            DrainOutcome {
+                limit: None,
+                drained: true,
+                busy: false,
+            }
+        );
+    }
+
+    #[test]
+    fn drain_reports_overflow_without_losing_batch_progress() {
+        let (tx, rx) = mpsc::sync_channel(DRAIN_BATCH);
+        for _ in 0..DRAIN_BATCH {
+            tx.send(Message::Bytes(Which::Stdout, vec![b'x'])).unwrap();
+        }
+        let mut run = empty_run();
+        let limits = Limits {
+            stdout: Stream::HeadOrFail { cap: 0 },
+            stderr: Stream::Null,
+            ..Limits::silent(Duration::from_secs(1))
+        };
+        let drained = drain(
+            &rx,
+            &mut run,
+            &mut ReaderCompletion::default(),
+            &limits,
+            &mut |_which, _bytes| {},
+        );
+        assert_eq!(
+            drained,
+            DrainOutcome {
+                drained: true,
+                limit: Some(Which::Stdout),
+                busy: true,
+            }
+        );
+        assert_eq!(run.stdout.total, DRAIN_BATCH as u64);
+    }
+
+    fn empty_run() -> Run {
+        Run {
+            end: End::LeaderExited,
+            group: GroupState::Drained,
+            leader: Leader::NotSpawned,
+            leader_exited_first: false,
+            stdout: Capture::default(),
+            stderr: Capture::default(),
+            containment: Containment::DirectChildOnly,
+            idle_expired: false,
+        }
+    }
+
+    /// Feed `chunks` chunks of `chunk` bytes then EOF through a channel of the runner's capacity,
+    /// the way a reader thread backed up behind a full channel does.
+    fn backed_up_reader(
+        chunks: usize,
+        chunk: usize,
+    ) -> (Receiver<Message>, thread::JoinHandle<()>) {
+        let (tx, rx) = mpsc::sync_channel(DRAIN_BATCH);
+        let producer = thread::spawn(move || {
+            for _ in 0..chunks {
+                if tx
+                    .send(Message::Bytes(Which::Stdout, vec![b'x'; chunk]))
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            drop(tx.send(Message::Eof(Which::Stdout)));
+        });
+        // Let the channel fill so the producer blocks on it, as after a quiesce break.
+        thread::sleep(Duration::from_millis(20));
+        (rx, producer)
+    }
+
+    #[test]
+    fn final_wait_budget_waits_for_eof_without_survivors_even_with_zero_reader_grace() {
+        let limits = Limits::silent(Duration::from_secs(1));
+        assert_eq!(limits.reader_grace, Duration::ZERO);
+        assert_eq!(final_wait_budget(false, &limits), limits.kill_settle);
+        assert_eq!(final_wait_budget(true, &limits), Duration::ZERO);
+        let graceful = Limits {
+            reader_grace: Duration::from_secs(2),
+            ..limits
+        };
+        assert_eq!(final_wait_budget(false, &graceful), Duration::from_secs(2));
+        assert_eq!(final_wait_budget(true, &graceful), Duration::from_secs(2));
+    }
+
+    #[test]
+    fn final_drain_reads_past_one_batch_to_eof_with_zero_reader_grace() {
+        // 64 chunks of 8 KiB = 512 KiB, more than the old single 16-message final pass took.
+        let (rx, producer) = backed_up_reader(64, 8192);
+        let mut run = empty_run();
+        let mut completion = ReaderCompletion::default();
+        let limits = Limits {
+            stdout: Stream::Tail { cap: 1 << 20 },
+            stderr: Stream::Null,
+            ..Limits::silent(Duration::from_secs(1))
+        };
+        final_drain(
+            &rx,
+            &mut run,
+            &mut completion,
+            &limits,
+            &mut |_which, _bytes| {},
+            Duration::ZERO,
+            false,
+        );
+        // Unblock a producer left behind by a short drain so a regression fails, not hangs.
+        drop(rx);
+        producer.join().unwrap();
+        assert_eq!(run.stdout.total, 64 * 8192, "no output may be dropped");
+        assert_eq!(run.stdout.bytes.len(), 64 * 8192);
+        assert!(run.stdout.eof, "EOF queued behind the data must be seen");
+        assert!(matches!(run.end, End::LeaderExited));
+    }
+
+    #[test]
+    fn final_drain_reports_a_head_or_fail_overflow_beyond_the_first_batch() {
+        let (rx, producer) = backed_up_reader(40, 1024);
+        let mut run = empty_run();
+        let mut completion = ReaderCompletion::default();
+        let limits = Limits {
+            stdout: Stream::HeadOrFail { cap: 30 * 1024 },
+            stderr: Stream::Null,
+            ..Limits::silent(Duration::from_secs(1))
+        };
+        final_drain(
+            &rx,
+            &mut run,
+            &mut completion,
+            &limits,
+            &mut |_which, _bytes| {},
+            final_wait_budget(false, &limits),
+            false,
+        );
+        // Unblock a producer left behind by a short drain so a regression fails, not hangs.
+        drop(rx);
+        producer.join().unwrap();
+        assert!(matches!(run.end, End::OutputLimit(Which::Stdout)));
+        assert_eq!(run.stdout.total, 40 * 1024);
+        assert!(run.stdout.eof);
+    }
+
+    #[test]
+    fn final_drain_bounds_the_wait_for_a_pipe_that_stays_open() {
+        let (tx, rx) = mpsc::sync_channel(DRAIN_BATCH);
+        tx.send(Message::Bytes(Which::Stdout, vec![b'x'; 4]))
+            .unwrap();
+        let mut run = empty_run();
+        let limits = Limits {
+            stdout: Stream::Tail { cap: 64 },
+            stderr: Stream::Null,
+            ..Limits::silent(Duration::from_secs(1))
+        };
+        let started = Instant::now();
+        final_drain(
+            &rx,
+            &mut run,
+            &mut ReaderCompletion::default(),
+            &limits,
+            &mut |_which, _bytes| {},
+            Duration::from_millis(50),
+            true,
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(run.stdout.total, 4);
+        assert!(!run.stdout.eof, "the sender is still alive");
+        drop(tx);
+    }
+
+    #[test]
+    fn final_drain_stops_at_its_budget_under_a_producer_that_never_pauses() {
+        let (tx, rx) = mpsc::sync_channel(DRAIN_BATCH);
+        let stop = Arc::new(AtomicBool::new(false));
+        let producer_stop = Arc::clone(&stop);
+        let watchdog_stop = Arc::clone(&stop);
+        let (watchdog_tx, watchdog_rx) = mpsc::channel();
+        let watchdog = thread::spawn(move || {
+            if watchdog_rx.recv_timeout(Duration::from_secs(1)).is_err() {
+                watchdog_stop.store(true, Ordering::Release);
+            }
+        });
+        let producer = thread::spawn(move || {
+            while !producer_stop.load(Ordering::Acquire) {
+                if tx.send(Message::Bytes(Which::Stdout, vec![b'x'])).is_err() {
+                    return;
+                }
+            }
+        });
+        let mut run = empty_run();
+        let limits = Limits {
+            stdout: Stream::HeadOrFail { cap: 1 },
+            stderr: Stream::Null,
+            ..Limits::silent(Duration::from_secs(1))
+        };
+        let started = Instant::now();
+        final_drain(
+            &rx,
+            &mut run,
+            &mut ReaderCompletion::default(),
+            &limits,
+            &mut |_which, _bytes| {},
+            Duration::from_millis(50),
+            true,
+        );
+        let elapsed = started.elapsed();
+        watchdog_tx.send(()).unwrap();
+        watchdog.join().unwrap();
+        assert!(elapsed < Duration::from_millis(750));
+        stop.store(true, Ordering::Release);
+        drop(rx);
+        producer.join().unwrap();
+        assert!(matches!(run.end, End::OutputLimit(Which::Stdout)));
+    }
+
+    #[test]
+    fn final_drain_consumes_overflow_batch_and_queued_eof_at_cutoff() {
+        let (tx, rx) = mpsc::sync_channel(DRAIN_BATCH);
+        for _ in 0..DRAIN_BATCH - 1 {
+            tx.send(Message::Bytes(Which::Stdout, vec![b'x'])).unwrap();
+        }
+        tx.send(Message::Eof(Which::Stdout)).unwrap();
+        let mut run = empty_run();
+        let limits = Limits {
+            stdout: Stream::HeadOrFail { cap: 0 },
+            stderr: Stream::Null,
+            ..Limits::silent(Duration::from_secs(1))
+        };
+        final_drain(
+            &rx,
+            &mut run,
+            &mut ReaderCompletion::default(),
+            &limits,
+            &mut |_which, _bytes| {},
+            Duration::ZERO,
+            true,
+        );
+        assert_eq!(run.stdout.total, (DRAIN_BATCH - 1) as u64);
+        assert!(
+            run.stdout.eof,
+            "EOF after an overflow in the cutoff batch must be read"
+        );
+        assert!(matches!(run.end, End::OutputLimit(Which::Stdout)));
+    }
+
+    #[test]
+    fn final_drain_accepts_maximum_wait_budget_when_streams_are_done() {
+        let (tx, rx) = mpsc::sync_channel(DRAIN_BATCH);
+        tx.send(Message::Eof(Which::Stdout)).unwrap();
+        tx.send(Message::Eof(Which::Stderr)).unwrap();
+        let mut run = empty_run();
+        let limits = Limits::silent(Duration::from_secs(1));
+        final_drain(
+            &rx,
+            &mut run,
+            &mut ReaderCompletion::default(),
+            &limits,
+            &mut |_which, _bytes| {},
+            Duration::MAX,
+            false,
+        );
+        assert!(run.stdout.eof && run.stderr.eof);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn quiesce_zero_run_captures_large_output_to_eof() {
+        // 512 KiB then exit: with quiesce Some(ZERO) the runner used to stop after a batch or two.
+        let mut cmd = Command::new("powershell.exe");
+        cmd.args([
+            "-NoProfile",
+            "-Command",
+            "[Console]::Out.Write('x' * 524288); [Console]::Out.Flush()",
+        ]);
+        let limits = Limits {
+            quiesce_after_leader: Some(Duration::ZERO),
+            stdout: Stream::Tail { cap: 1 << 20 },
+            stderr: Stream::Tail { cap: 4096 },
+            ..Limits::silent(Duration::from_secs(30))
+        };
+        let result = run(&mut cmd, &limits, &AtomicBool::new(false));
+        assert!(matches!(result.end, End::LeaderExited));
+        assert!(result.stdout.eof, "stdout EOF must be observed");
+        assert_eq!(result.stdout.total, 524_288);
+        assert_eq!(result.stdout.bytes.len(), 524_288);
     }
 
     #[test]
