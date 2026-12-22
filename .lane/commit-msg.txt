@@ -1,10 +1,10 @@
-fix(core): harden brand migration and union edge cases
+fix(core): gate brand-migration sidecars on the DB rename
 
-Fix bug-hunt findings in thegn-core: treat a single-newline file as one
-blank line in append-only text union instead of an empty file, ignore an
-empty THEGN_DIR when deciding whether to migrate the default app home,
-recognize dangling symlinks at the new migration root, carry SQLite's
-rollback journal with the renamed DB, and reject duplicate Prometheus
-label names.
+Move SQLite sidecars only with a successful superzej.db rename and refuse
+destination sidecar collisions before moving the base, so an orphaned
+rollback journal cannot attach to an unrelated thegn.db. Cover the DB and
+journal move with direct fixtures instead of assuming a stale journal
+survives SQLite's busy probe, and run the empty-THEGN_DIR regression inside
+the cross-platform isolated test environment.
 
 Refs: HUNT2-bug-core-68
