@@ -634,6 +634,75 @@ fn panel_diff_files_take_status_from_porcelain_not_the_path() {
 }
 
 #[test]
+fn panel_diff_files_index_status_once_for_a_wide_diff() {
+    // A wide change set (a mass rename or format) used to rescan the whole
+    // porcelain list for every diff entry: entries × status row visits.
+    const N: usize = 2_000;
+    let entries: Vec<thegn_svc::git::DiffEntry> = (0..N)
+        .map(|i| thegn_svc::git::DiffEntry {
+            path: format!("src/file_{i:05}.rs"),
+            added: 1,
+            deleted: 0,
+            binary: false,
+        })
+        .collect();
+    // Reverse order so a linear search walks most of the list per entry, plus
+    // a duplicate path whose FIRST row must keep winning.
+    let mut status: Vec<thegn_svc::git::FileStatus> = (0..N)
+        .rev()
+        .map(|i| thegn_svc::git::FileStatus {
+            path: format!("src/file_{i:05}.rs"),
+            staged: if i % 2 == 0 { 'A' } else { ' ' },
+            unstaged: if i % 2 == 0 { ' ' } else { 'M' },
+        })
+        .collect();
+    status.push(thegn_svc::git::FileStatus {
+        path: "src/file_00000.rs".into(),
+        staged: 'D',
+        unstaged: ' ',
+    });
+
+    super::PANEL_DIFF_STATUS_ROWS_VISITED.with(|visited| visited.set(0));
+    let files = panel_diff_files(&entries, &status);
+    let visited = super::PANEL_DIFF_STATUS_ROWS_VISITED.with(std::cell::Cell::get);
+
+    assert_eq!(files.len(), N);
+    assert_eq!(files[0].status, 'A', "first status row for a path wins");
+    assert_eq!(files[1].status, 'M');
+    assert_eq!(files[N - 1].status, 'M');
+    assert_eq!(
+        visited,
+        status.len(),
+        "each status row is visited once, not once per diff entry"
+    );
+}
+
+#[test]
+fn active_container_views_read_the_event_table_once() {
+    let db = thegn_core::db::Db::open_memory().unwrap();
+    for ts in 0..25 {
+        db.insert_container_event("/wt/feat", 1_000 + ts / 2, "exec", Some("step"), None)
+            .unwrap();
+    }
+    db.insert_container_event("/wt/other", 9_999, "die", None, Some(1))
+        .unwrap();
+
+    let mut reads = 0;
+    let (events, timeline) = super::active_container_views(|limit| {
+        reads += 1;
+        db.container_events("/wt/feat", limit).unwrap()
+    });
+
+    assert_eq!(reads, 1, "one container_events query per model build");
+    // Same rows the two separate queries used to return.
+    assert_eq!(events, db.container_events("/wt/feat", 10).unwrap());
+    assert_eq!(
+        timeline,
+        thegn_core::models::merge_timeline(&db.container_events("/wt/feat", 20).unwrap(), 20)
+    );
+}
+
+#[test]
 fn stash_error_still_caches_watched_status_and_diff_snapshot() {
     let cwd = tempfile::tempdir().unwrap();
     let key = (crate::diff_watch::WatchPrint::for_test(41, 9), 3);
@@ -3184,6 +3253,56 @@ fn pr_linked_diff_emits_once_for_new_prs_only() {
 
     // Unmatched branches emit nothing.
     assert!(pr_linked_notifications(&old, &[pr(5, "stranger")], &worktrees, &hints).is_empty());
+}
+
+#[test]
+fn pr_linked_inputs_load_only_when_a_pr_head_is_new() {
+    use std::collections::HashSet;
+    use thegn_core::forge::model::PrHeader;
+    let pr = |n: u64, head: &str| PrHeader {
+        number: n,
+        head_ref: head.into(),
+        state: "OPEN".into(),
+        url: format!("https://x/pull/{n}"),
+        is_draft: false,
+    };
+    let old: HashSet<String> = ["feat/x".to_string(), "old-branch".to_string()].into();
+    let linked = || {
+        (
+            vec![(
+                "/wt/feat".to_string(),
+                "feat/x".to_string(),
+                vec!["linear:ABC-1".to_string()],
+            )],
+            vec![(
+                "ABC-2".to_string(),
+                "abc-2-fix".to_string(),
+                "/wt/feat".to_string(),
+            )],
+        )
+    };
+
+    // Steady-state poll: every head was already open, so the per-worktree
+    // linked-issue reads and issue-cache parses must not run at all.
+    let mut loads = 0;
+    let got = pr_linked_notifications_lazy(&old, &[pr(1, "feat/x"), pr(2, "old-branch")], || {
+        loads += 1;
+        linked()
+    });
+    assert!(got.is_empty());
+    assert_eq!(loads, 0, "no new PR head, so the inputs are never loaded");
+
+    // A new head loads once and joins exactly like the eager diff.
+    let prs = [pr(1, "feat/x"), pr(3, "abc-2-fix")];
+    let got = pr_linked_notifications_lazy(&old, &prs, || {
+        loads += 1;
+        linked()
+    });
+    assert_eq!(loads, 1);
+    let (worktrees, hints) = linked();
+    assert_eq!(got, pr_linked_notifications(&old, &prs, &worktrees, &hints));
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].0, "pr:3");
 }
 
 #[test]

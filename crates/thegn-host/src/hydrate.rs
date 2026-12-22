@@ -3680,6 +3680,11 @@ pub(crate) fn build_model(
         "model hydrated"
     );
     let (worktree, tabs, active_tab) = tab_strip(session);
+    let container_key = thegn_core::remote::GitLoc::worktree_cache_key(&cwd);
+    let (container_events, timeline) = active_container_views(|limit| {
+        db.container_events(&container_key, limit)
+            .unwrap_or_default()
+    });
     FrameModel {
         worktree,
         tabs,
@@ -3728,16 +3733,10 @@ pub(crate) fn build_model(
         // (run.rs) rather than inline here, to avoid blocking model hydration
         // on `podman ps` subprocess calls.
         containers: vec![],
-        container_events: db
-            .container_events(&thegn_core::remote::GitLoc::worktree_cache_key(&cwd), 10)
-            .unwrap_or_default(),
+        container_events,
         // Unified timeline: sandbox audit events, newest-first. A small
         // off-loop read on the hydration thread (never the event loop).
-        timeline: thegn_core::models::merge_timeline(
-            &db.container_events(&thegn_core::remote::GitLoc::worktree_cache_key(&cwd), 20)
-                .unwrap_or_default(),
-            20,
-        ),
+        timeline,
         panel,
         panel_focused: false,
         // `thegn open` mailbox: claim-and-delete on this hydration pass;
@@ -3759,6 +3758,27 @@ pub(crate) fn build_model(
         connectivity: thegn_core::connectivity::current(),
         ..Default::default()
     }
+}
+
+/// Container events the panel lists for the active worktree.
+const ACTIVE_CONTAINER_EVENT_ROWS: usize = 10;
+/// Sandbox audit events folded into the active worktree's timeline.
+const ACTIVE_TIMELINE_ROWS: usize = 20;
+
+/// The active worktree's recent container events and its timeline, from ONE
+/// newest-first read. `container_events` orders by `(ts, id)` descending, so
+/// the shorter list is a prefix of the longer read; querying the table twice
+/// per model build fetched the same rows again.
+fn active_container_views(
+    read: impl FnOnce(usize) -> Vec<thegn_core::models::ContainerEvent>,
+) -> (
+    Vec<thegn_core::models::ContainerEvent>,
+    Vec<thegn_core::models::TimelineEvent>,
+) {
+    let mut events = read(ACTIVE_TIMELINE_ROWS.max(ACTIVE_CONTAINER_EVENT_ROWS));
+    let timeline = thegn_core::models::merge_timeline(&events, ACTIVE_TIMELINE_ROWS);
+    events.truncate(ACTIVE_CONTAINER_EVENT_ROWS);
+    (events, timeline)
 }
 
 fn cache_panel_git_snapshot(
@@ -3816,17 +3836,36 @@ fn reused_stash_count(stash_count: Option<usize>) -> anyhow::Result<usize> {
     stash_count.ok_or_else(|| anyhow::anyhow!("stash count unavailable in reused panel snapshot"))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Status rows `panel_diff_files` examined on this thread; pins the join
+    /// to one pass over the porcelain list instead of one pass per diff entry.
+    static PANEL_DIFF_STATUS_ROWS_VISITED: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
 /// Build diff files using the porcelain letter, `B` for binary, and `M` as the fallback.
+///
+/// The status list is indexed by path once (the first row for a path wins, as
+/// the old linear `find` did), so a worktree with thousands of changed files
+/// costs O(entries + status) per panel build instead of O(entries × status).
 fn panel_diff_files(
     entries: &[thegn_svc::git::DiffEntry],
     status: &[thegn_svc::git::FileStatus],
 ) -> Vec<crate::panel::DiffFile> {
+    let mut by_path: std::collections::HashMap<&str, &thegn_svc::git::FileStatus> =
+        std::collections::HashMap::with_capacity(status.len());
+    for file in status {
+        #[cfg(test)]
+        PANEL_DIFF_STATUS_ROWS_VISITED.with(|visited| visited.set(visited.get() + 1));
+        by_path.entry(file.path.as_str()).or_insert(file);
+    }
     entries
         .iter()
         .map(|entry| {
             let status = if entry.binary {
                 'B'
-            } else if let Some(file) = status.iter().find(|file| file.path == entry.path) {
+            } else if let Some(file) = by_path.get(entry.path.as_str()) {
                 if file.staged != ' ' && file.staged != '?' {
                     file.staged
                 } else if file.unstaged != ' ' {
@@ -6410,42 +6449,44 @@ fn spawn_pr_branch_feed(
                         .collect()
                 });
             if let Some(old_open) = old_open {
-                use thegn_core::store::WorkspaceStore;
-                let wts: Vec<(String, String, Vec<String>)> = db
-                    .worktrees()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|w| w.repo_root == repo_root)
-                    .map(|w| {
-                        let linked = db.linked_issues(&w.worktree).unwrap_or_default();
-                        (w.worktree, w.branch, linked)
-                    })
-                    .collect();
-                let mut hints: Vec<(String, String, String)> = Vec::new();
-                for (path, _branch, linked) in &wts {
-                    if linked.is_empty() {
-                        continue;
-                    }
-                    if let Ok(cached) = db.get_all_issue_cache(path) {
-                        for (_provider, cache_json) in cached {
-                            let Some(issues) =
-                                thegn_core::issue::IssueCacheEntry::parse(&cache_json)
-                                    .map(|entry| entry.issues)
-                            else {
-                                continue;
-                            };
-                            for i in issues {
-                                if let Some(h) = i.branch_hint
-                                    && linked.contains(&i.id)
-                                {
-                                    hints.push((i.number, h, path.clone()));
+                let rows = pr_linked_notifications_lazy(&old_open, &prs, || {
+                    use thegn_core::store::WorkspaceStore;
+                    let wts: Vec<(String, String, Vec<String>)> = db
+                        .worktrees()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|w| w.repo_root == repo_root)
+                        .map(|w| {
+                            let linked = db.linked_issues(&w.worktree).unwrap_or_default();
+                            (w.worktree, w.branch, linked)
+                        })
+                        .collect();
+                    let mut hints: Vec<(String, String, String)> = Vec::new();
+                    for (path, _branch, linked) in &wts {
+                        if linked.is_empty() {
+                            continue;
+                        }
+                        if let Ok(cached) = db.get_all_issue_cache(path) {
+                            for (_provider, cache_json) in cached {
+                                let Some(issues) =
+                                    thegn_core::issue::IssueCacheEntry::parse(&cache_json)
+                                        .map(|entry| entry.issues)
+                                else {
+                                    continue;
+                                };
+                                for i in issues {
+                                    if let Some(h) = i.branch_hint
+                                        && linked.contains(&i.id)
+                                    {
+                                        hints.push((i.number, h, path.clone()));
+                                    }
                                 }
                             }
                         }
                     }
-                }
-                for (source_ref, msg, wt) in pr_linked_notifications(&old_open, &prs, &wts, &hints)
-                {
+                    (wts, hints)
+                });
+                for (source_ref, msg, wt) in rows {
                     let _ =
                         crate::automation_events::emit(&db, "pr_linked", &source_ref, &msg, &wt); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
                 }
@@ -6710,6 +6751,29 @@ pub(crate) fn pr_linked_notifications(
         }
     }
     out
+}
+
+/// The linked-worktree and branch-hint inputs `pr_linked_notifications`
+/// joins against.
+type PrLinkedInputs = (
+    Vec<(String, String, Vec<String>)>,
+    Vec<(String, String, String)>,
+);
+
+/// `pr_linked_notifications`, loading its inputs only when some PR head is
+/// new to the open set. Gathering them costs a `linked_issues` read per repo
+/// worktree plus a parse of every linked worktree's issue cache, and on a
+/// steady-state feed poll every PR was already open, so nothing can emit.
+pub(crate) fn pr_linked_notifications_lazy(
+    old_open: &std::collections::HashSet<String>,
+    prs: &[thegn_core::forge::model::PrHeader],
+    load: impl FnOnce() -> PrLinkedInputs,
+) -> Vec<(String, String, String)> {
+    if prs.iter().all(|pr| old_open.contains(&pr.head_ref)) {
+        return Vec::new();
+    }
+    let (worktrees, hints) = load();
+    pr_linked_notifications(old_open, prs, &worktrees, &hints)
 }
 
 type OpenPrMaps = (
