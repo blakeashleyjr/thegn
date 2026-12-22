@@ -497,16 +497,16 @@ fn sessions_json(sessions: &[thegn_svc::control::SessionInfo]) -> Result<serde_j
 }
 
 /// Serde's pretty output uses raw newlines only for structural line breaks;
-/// string contents are escaped. Escaping each line keeps the layout and parsed
-/// value intact while keeping terminal control and format characters out of
-/// the terminal (THE-507).
+/// string contents are escaped. Sanitizing the complete JSON document keeps
+/// that structural whitespace and the parsed value intact while keeping
+/// terminal control and format characters out of the terminal (THE-507).
 fn terminal_safe_pretty_json<T: serde::Serialize>(value: &T) -> serde_json::Result<String> {
     let pretty = serde_json::to_string_pretty(value)?;
-    Ok(pretty
-        .lines()
-        .map(json_terminal_safe)
-        .collect::<Vec<_>>()
-        .join("\n"))
+    let safe = json_terminal_safe(&pretty);
+    if let std::borrow::Cow::Owned(escaped) = safe {
+        return Ok(escaped);
+    }
+    Ok(pretty)
 }
 
 /// Parse a `--until`/`condition` string into a `WaitCondition` JSON value.
@@ -706,6 +706,30 @@ fn search_scope_worktree(
     Ok(resolved.to_string_lossy().into_owned())
 }
 
+/// Resolve a plain open's prompt and scrub it when the brief hook is active.
+/// An inactive hook cannot change the prompt and skips worktree resolution
+/// (which may run a git probe). An active hook stays on the scrubbing path
+/// even for an empty prompt, preserving its privacy-policy validation.
+fn resolve_open_prompt(
+    cfg: &Config,
+    prompt: &str,
+    brief_file: Option<&str>,
+    vars: &[String],
+    resolve_worktree: impl FnOnce() -> std::path::PathBuf,
+) -> Result<String> {
+    let rendered = crate::cmd::session_brief::resolve_brief(prompt, brief_file, vars)?;
+    if !cfg
+        .privacy
+        .hooks
+        .iter()
+        .any(|configured| configured == "brief")
+    {
+        return Ok(rendered);
+    }
+    let worktree = resolve_worktree();
+    crate::cmd::scrub::scrub_outgoing(cfg, &worktree, "brief", &rendered)
+}
+
 async fn run_async(cfg: &Config, action: SessionAction) -> Result<()> {
     let json_mode = matches!(
         &action,
@@ -731,14 +755,13 @@ async fn run_async(cfg: &Config, action: SessionAction) -> Result<()> {
             brief_file,
             vars,
             ..
-        } => {
-            let rendered =
-                crate::cmd::session_brief::resolve_brief(prompt, brief_file.as_deref(), vars)?;
-            let worktree = crate::cmd::resolve_worktree(None);
-            Some(crate::cmd::scrub::scrub_outgoing(
-                cfg, &worktree, "brief", &rendered,
-            )?)
-        }
+        } => Some(resolve_open_prompt(
+            cfg,
+            prompt,
+            brief_file.as_deref(),
+            vars,
+            || crate::cmd::resolve_worktree(None),
+        )?),
         _ => None,
     };
     match &action {
@@ -1664,11 +1687,12 @@ fn resolve_lookup(
     match res {
         Ok(issue) => {
             let snap = want_snapshot.then(|| thegn_core::issue_snapshot::render(&issue));
+            let thegn_core::issue::Issue { title, body, url, .. } = issue;
             let facts = IssueFacts {
                 number,
-                title: issue.title.clone(),
-                body: issue.body.clone().unwrap_or_default(),
-                url: issue.url.clone(),
+                title,
+                body: body.unwrap_or_default(),
+                url,
             };
             Ok((facts, snap))
         }
@@ -4801,6 +4825,27 @@ mod terminal_safe_output_tests {
             serde_json::to_string_pretty(&value).unwrap()
         );
     }
+
+    #[test]
+    fn pretty_json_clean_path_allocates_no_more_than_serde_pretty() {
+        let value = serde_json::json!({
+            "id": "abc123",
+            "program": "sh",
+            "nested": { "rows": ["one", "two"], "ok": true },
+        });
+        let warmup = serde_json::to_string_pretty(&value).unwrap();
+        assert!(warmup.lines().count() > 1, "fixture must exercise pretty layout");
+        let (baseline, base) = crate::proc_workload_alloc::measure(|| {
+            serde_json::to_string_pretty(&value).unwrap()
+        });
+        let (rendered, counts) = crate::proc_workload_alloc::measure(|| {
+            terminal_safe_pretty_json(&value).unwrap()
+        });
+        assert_eq!(rendered, baseline);
+        assert_eq!(counts.allocation_calls, base.allocation_calls);
+        assert_eq!(counts.realloc_calls, base.realloc_calls);
+        assert_eq!(counts.requested_bytes, base.requested_bytes);
+    }
 }
 
 #[cfg(test)]
@@ -4936,9 +4981,23 @@ mod issue_snapshot_tests {
     fn lookup_success_renders_issue() {
         let (facts, snap) = resolve_lookup("linear:THE-1", false, true, Ok(issue("hi"))).unwrap();
         assert_eq!(facts.title, "hi");
+        assert_eq!(facts.body, "b");
+        assert_eq!(facts.url, "u");
         assert!(snap.unwrap().contains("\"title\": \"hi\""));
         let (_, none) = resolve_lookup("linear:THE-1", false, false, Ok(issue("hi"))).unwrap();
         assert!(none.is_none());
+    }
+
+    #[test]
+    fn lookup_success_moves_issue_fields_without_cloning() {
+        let owned = issue("hi");
+        let title_ptr = owned.title.as_ptr();
+        let body_ptr = owned.body.as_deref().expect("fixture body").as_ptr();
+        let url_ptr = owned.url.as_ptr();
+        let (facts, _) = resolve_lookup("linear:THE-1", false, false, Ok(owned)).unwrap();
+        assert_eq!(facts.title.as_ptr(), title_ptr);
+        assert_eq!(facts.body.as_ptr(), body_ptr);
+        assert_eq!(facts.url.as_ptr(), url_ptr);
     }
 }
 
@@ -5416,5 +5475,68 @@ mod hunt_host_36_tests {
         assert_eq!(snap["id"], "linear:THE-9");
         assert_eq!(snap["fetched"], false);
         assert_eq!(facts.number, "THE-9");
+    }
+}
+
+#[cfg(test)]
+mod perf_host_36_tests {
+    use super::resolve_open_prompt;
+    use thegn_core::config::Config;
+
+    #[test]
+    fn disabled_brief_hook_skips_worktree_resolution() {
+        let mut cfg = Config::default();
+        cfg.privacy.hooks.clear();
+        let mut resolved = false;
+        let prompt = resolve_open_prompt(&cfg, "hello", None, &[], || {
+            resolved = true;
+            std::path::PathBuf::from("/wt/never")
+        })
+        .unwrap();
+        assert_eq!(prompt, "hello");
+        assert!(!resolved);
+    }
+
+    #[test]
+    fn empty_prompt_with_active_hook_still_refuses_invalid_effective_policy() {
+        let _state = crate::testenv::IsolatedState::with_env(&[("USER", "fixture-user")]);
+        let mut cfg = Config::default();
+        cfg.privacy.hooks = vec!["brief".into()];
+        cfg.worktrees_dir = "/private/worktrees".into();
+        cfg.privacy.replacements = vec![thegn_core::privacy_scrub::Replacement {
+            from: "secret".into(),
+            to: "/private/worktrees".into(),
+        }];
+        let mut resolved = false;
+        let err = resolve_open_prompt(&cfg, "", None, &[], || {
+            resolved = true;
+            std::path::PathBuf::from("/wt/never")
+        })
+        .expect_err("effective privacy rules must be validated even for an empty prompt");
+        assert!(resolved);
+        assert!(
+            err.to_string()
+                .contains("privacy replacement output contains a configured private pattern"),
+            "unexpected refusal: {err}"
+        );
+    }
+
+    #[test]
+    fn active_brief_hook_resolves_worktree_and_scrubs() {
+        let _state = crate::testenv::IsolatedState::with_env(&[("USER", "fixture-user")]);
+        let mut cfg = Config::default();
+        cfg.privacy.hooks = vec!["brief".into()];
+        cfg.privacy.replacements = vec![thegn_core::privacy_scrub::Replacement {
+            from: "secret".into(),
+            to: "public".into(),
+        }];
+        let mut resolved = false;
+        let prompt = resolve_open_prompt(&cfg, "say secret", None, &[], || {
+            resolved = true;
+            std::path::PathBuf::from("/wt/never")
+        })
+        .unwrap();
+        assert!(resolved);
+        assert_eq!(prompt, "say public");
     }
 }

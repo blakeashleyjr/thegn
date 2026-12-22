@@ -864,6 +864,15 @@ fn dns_label(label: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
 }
 
+/// Whether a VPS `size` string is admitted: an empty string or `"auto"`
+/// selects the vendor default, and any other value must be a lowercase slug.
+pub(crate) fn vps_size_is_admitted(size: &str) -> bool {
+    match size {
+        "" | "auto" => true,
+        raw => check_slug("size", raw, MAX_PROVIDER_FIELD_BYTES, false).is_ok(),
+    }
+}
+
 /// Lowercase vendor slug: `[a-z0-9]` start/end with inner `-` (and `.` when
 /// `allow_dot`), bounded.
 fn check_slug(

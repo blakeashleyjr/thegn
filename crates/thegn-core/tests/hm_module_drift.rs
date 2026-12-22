@@ -37,6 +37,8 @@ const OMITTED: &[(&str, &str)] = &[
     ("accounts", "coding-agent accounts are not exposed"),
     ("pins", "workspace pin state is not exposed"),
     ("tasks", "task definitions are not exposed"),
+    ("workflow", "workflow selection and pause policy are run policy, not exposed"),
+    ("workflows", "workflow charts are not exposed in Home Manager"),
     ("worktree_templates", "worktree templates are not exposed"),
     ("presets", "launch presets are not exposed"),
     ("git_commands", "custom git commands are not exposed"),
