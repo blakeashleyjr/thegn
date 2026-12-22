@@ -135,12 +135,40 @@ pub(crate) fn spawn_fold(fold_tx: &FoldTx, waker: &TerminalWaker, cfg: Config, a
     let waker = waker.clone();
     tokio::task::spawn_blocking(move || {
         crate::fold_cancel::run_app_worker(|| {
-            let r = integrate::fold_active_repo(&cfg, &any_path);
+            let r = fold_blocking(&cfg, &any_path);
             if tx.send(r).is_ok() {
                 let _ = waker.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
             }
         });
     });
+}
+
+/// Why the repo containing `root` refuses queue work that gates, folds, lands
+/// or enqueues: a refused (ambiguous) trusted overlay, or a
+/// `[workspace.<slug>] merge_queue` block that turned the queue off. The
+/// in-app dispatches are armed on the GLOBAL `enabled` flag only, so every
+/// such entry point resolves the repo layer here, matching the CLI verbs.
+fn repo_queue_refusal(cfg: &Config, root: &Path) -> Option<String> {
+    if let Some(refusal) = cfg.workspace_overlay_refusal(root) {
+        return Some(format!("{}: {refusal}", root.display()));
+    }
+    (!cfg.repo_merge_queue(root).enabled).then(|| {
+        format!(
+            "Merge queue disabled for {} by its [project.*.merge_queue] block",
+            root.display()
+        )
+    })
+}
+
+/// The blocking body of [`spawn_fold`]: refuse a repo whose own queue policy
+/// is off (CLI parity with `thegn integrate`), then run the shared fold.
+fn fold_blocking(cfg: &Config, any_path: &Path) -> anyhow::Result<FoldReport> {
+    if let Some(root) = integrate::main_checkout(any_path)
+        && let Some(refusal) = repo_queue_refusal(cfg, &root)
+    {
+        anyhow::bail!("{refusal}");
+    }
+    integrate::fold_active_repo(cfg, any_path)
 }
 
 /// Kick the agent-driven queue drain (`merge drain`) off the loop: collect the
@@ -1446,6 +1474,12 @@ fn add_worktree(cfg: &Config, wt: &Path) -> String {
     // Resolved HERE, off the event loop: the per-repo layer needs the repo root,
     // and deriving the workspace slug shells out to git.
     let mq = &cfg.repo_merge_queue(&root);
+    if !mq.enabled {
+        return format!(
+            "Add refused: merge queue disabled for {} by its [project.*.merge_queue] block",
+            root.display()
+        );
+    }
     let target = integrate::resolve_target(mq, &root);
     let branch = match crate::merge_ops::branch_of(wt) {
         Ok(Some(branch)) => branch,
@@ -1479,6 +1513,12 @@ fn add_all(cfg: &Config, any_path: &Path) -> String {
         return format!("Add refused: {refusal}");
     }
     let mq = &cfg.repo_merge_queue(&root);
+    if !mq.enabled {
+        return format!(
+            "Add refused: merge queue disabled for {} by its [project.*.merge_queue] block",
+            root.display()
+        );
+    }
     let target = integrate::resolve_target(mq, &root);
     let cands = match integrate::candidate_branches(mq, &root, &target) {
         Ok(c) => c,
@@ -1589,6 +1629,14 @@ fn conflict_row_status(driver_refusal: Option<&str>) -> MqStatus {
 /// fold/gate/CAS core as `thegn merge land`, recording the outcome on the queue
 /// row. Returns the terminal `DriveMsg` (a `Done` clears the inflight flag).
 fn land_ready(cfg: &thegn_core::config::Config, wt: &str) -> DriveMsg {
+    // CLI parity with `thegn merge land`: a repo whose own queue policy is off
+    // (or whose overlay is refused) never runs its gate or advances its target
+    // from the panel/sidebar, even though the keypress is armed globally.
+    if let Some(root) = integrate::main_checkout(Path::new(wt))
+        && let Some(refusal) = repo_queue_refusal(cfg, &root)
+    {
+        return DriveMsg::Failed(format!("land: {refusal}"));
+    }
     let db = Db::open().map_err(|error| error.to_string());
     let db_ref = match &db {
         Ok(db) => db,
@@ -2293,6 +2341,42 @@ mod tests {
         let sent = sent.into_inner();
         assert_eq!(sent.len(), 1);
         assert!(matches!(&sent[0], DriveMsg::Failed(m) if m.contains("disabled")));
+    }
+
+    /// The panel/sidebar land, add, add-all and integrate are armed on the
+    /// GLOBAL flag; each must still refuse a repo whose own
+    /// `[workspace.<slug>] merge_queue.enabled = false` turned the queue off,
+    /// as the CLI verbs and the drain do, before any gate or ref write.
+    #[test]
+    fn panel_land_add_and_integrate_honour_the_repo_resolved_enabled_flag() {
+        let (_state, repo) = refused_acme();
+        let mut cfg = Config::default();
+        cfg.merge_queue.enabled = true;
+        let mut ws = thegn_core::config::WorkspaceConfig {
+            repo_path: Some(repo.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        ws.merge_queue.enabled = Some(false);
+        cfg.workspace.insert("acme".into(), ws);
+        assert!(!cfg.repo_merge_queue(&repo).enabled);
+
+        let wt = repo.to_string_lossy().into_owned();
+        assert!(
+            matches!(land_ready(&cfg, &wt), DriveMsg::Failed(m) if m.contains("disabled")),
+            "land must refuse a repo-disabled queue"
+        );
+        let added = add_worktree(&cfg, &repo);
+        assert!(
+            added.starts_with("Add refused") && added.contains("disabled"),
+            "{added}"
+        );
+        let added_all = add_all(&cfg, &repo);
+        assert!(
+            added_all.starts_with("Add refused") && added_all.contains("disabled"),
+            "{added_all}"
+        );
+        let folded = fold_blocking(&cfg, &repo).expect_err("integrate must refuse");
+        assert!(folded.to_string().contains("disabled"), "{folded:#}");
     }
 
     #[test]
