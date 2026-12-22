@@ -4,12 +4,16 @@
 //! that kind's lease (`producer_leases`, holder `daemon`, TTL three cadences,
 //! at least 60 s), runs the kind's blocking `tick` in `spawn_blocking`, and
 //! sleeps the cadence. A kind is armed by `thegn_core::producer_arm::armed`:
-//! `[daemon] enabled` and `headless_producers` on AND something needs it.
+//! `[daemon] enabled` and `headless_producers` on AND something needs it. A
+//! serving daemon (`thegn serve`) also arms the PR queue producer on
+//! `[pr_queue] enabled` alone (`producer_arm::serve_armed`, THE-3713): no UI
+//! process exists there to drive the queue.
 //!
-//! Inert by default: with `headless_producers = false` `install` returns at
-//! once and stores nothing, so `rearm` stays a no-op (no task, no timer, no
-//! lease write, no blocking job). With it on and nothing that needs a producer,
-//! `install` does one off-loop rule read and starts nothing.
+//! Inert by default: with `headless_producers = false` (and no serving daemon
+//! with the PR queue on) `install` returns at once and stores nothing, so
+//! `rearm` stays a no-op (no task, no timer, no lease write, no blocking job).
+//! With it on and nothing that needs a producer, `install` does one off-loop
+//! rule read and starts nothing.
 //!
 //! Lifecycle invariants:
 //! - A task owns its kind's lease. `rearm` disarms a kind by cancelling the
@@ -31,7 +35,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use thegn_core::config::Config;
-use thegn_core::producer_arm::{ArmInputs, armed_kinds, cadence_secs};
+use thegn_core::producer_arm::{ArmInputs, armed_kinds, cadence_secs, serve_armed};
 use thegn_core::producer_lease::{DAEMON_HOLDER, LeaseRow, ProducerKind, plausible, ttl_ms};
 use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
@@ -66,6 +70,8 @@ struct Installed {
     svc: Arc<DaemonService>,
     cfg: Arc<Config>,
     handle: Handle,
+    /// This daemon is a server (`thegn serve`).
+    serve: bool,
 }
 
 /// One armed kind's task.
@@ -92,22 +98,40 @@ fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Whether `install` does anything for this config.
-fn install_gate(cfg: &Config) -> bool {
-    cfg.daemon.headless_producers
+/// Whether `install` does anything for this config: the opt-in, or a serving
+/// daemon with a kind it arms on its own (`serve_armed`).
+fn install_gate(cfg: &Config, serve: bool) -> bool {
+    cfg.daemon.headless_producers || !serve_kinds(cfg, serve).is_empty()
+}
+
+/// The kinds a serving daemon arms whatever `headless_producers` says.
+fn serve_kinds(cfg: &Config, serve: bool) -> BTreeSet<ProducerKind> {
+    ProducerKind::ALL
+        .into_iter()
+        .filter(|kind| serve && serve_armed(*kind, cfg.pr_queue.enabled))
+        .collect()
 }
 
 /// Store the handles and arm every needed kind. Returns at once (storing
-/// nothing) unless `[daemon] headless_producers` is on.
-pub(crate) fn install(svc: Arc<DaemonService>, cfg: Arc<Config>) {
-    if !install_gate(&cfg) {
+/// nothing) unless `[daemon] headless_producers` is on, or this is a serving
+/// daemon (`serve`) with the PR queue enabled.
+pub(crate) fn install(svc: Arc<DaemonService>, cfg: Arc<Config>, serve: bool) {
+    if !install_gate(&cfg, serve) {
         return;
     }
     let Ok(handle) = Handle::try_current() else {
         tracing::warn!(target: "thegn::producers", "producers not installed: no tokio runtime");
         return;
     };
-    if INSTALLED.set(Installed { svc, cfg, handle }).is_err() {
+    if INSTALLED
+        .set(Installed {
+            svc,
+            cfg,
+            handle,
+            serve,
+        })
+        .is_err()
+    {
         return;
     }
     INSTALLS.fetch_add(1, Ordering::SeqCst);
@@ -127,7 +151,8 @@ pub(crate) fn rearm() {
 async fn rearm_now(inst: &'static Installed) {
     let _serial = REARM.lock().await;
     let cfg = inst.cfg.clone();
-    let wanted: BTreeSet<ProducerKind> = tokio::task::spawn_blocking(move || wanted_kinds(&cfg))
+    let serve = inst.serve;
+    let wanted: BTreeSet<ProducerKind> = tokio::task::spawn_blocking(move || wanted_kinds(&cfg, serve))
         .await
         .unwrap_or_else(|error| {
             tracing::warn!(target: "thegn::producers", %error, "arming read failed; keeping the current producers");
@@ -179,8 +204,9 @@ fn current_kinds() -> BTreeSet<ProducerKind> {
     lock(&TASKS).keys().copied().collect()
 }
 
-/// Blocking: read the rules and repos and decide which kinds are needed.
-fn wanted_kinds(cfg: &Config) -> BTreeSet<ProducerKind> {
+/// Blocking: read the rules and repos and decide which kinds are needed, plus
+/// the kinds a serving daemon (`serve`) arms on its own.
+fn wanted_kinds(cfg: &Config, serve: bool) -> BTreeSet<ProducerKind> {
     let db = match thegn_core::db::Db::open() {
         Ok(db) => Some(db),
         Err(error) => {
@@ -188,7 +214,9 @@ fn wanted_kinds(cfg: &Config) -> BTreeSet<ProducerKind> {
             None
         }
     };
-    armed_kinds_for(cfg, db.as_ref())
+    let mut wanted = armed_kinds_for(cfg, db.as_ref());
+    wanted.extend(serve_kinds(cfg, serve));
+    wanted
 }
 
 /// Blocking: the kinds the daemon arms for `cfg` and the state `db`. The one
@@ -665,7 +693,11 @@ mod tests {
     fn a_disabled_headless_producers_installs_nothing() {
         let cfg = Config::default();
         assert!(!cfg.daemon.headless_producers, "opt-in");
-        assert!(!install_gate(&cfg));
+        assert!(!install_gate(&cfg, false));
+        assert!(
+            !install_gate(&cfg, true),
+            "a server with no PR queue installs nothing"
+        );
         rearm();
         assert_eq!(INSTALLS.load(Ordering::SeqCst), 0);
         assert!(INSTALLED.get().is_none());
@@ -673,7 +705,7 @@ mod tests {
         assert!(!armed_any());
         let mut on = Config::default();
         on.daemon.headless_producers = true;
-        assert!(install_gate(&on));
+        assert!(install_gate(&on, false));
     }
 
     #[test]
@@ -802,11 +834,14 @@ mod tests {
             name: "work".into(),
             ..Default::default()
         });
-        assert!(wanted_kinds(&cfg).is_empty(), "[inbox] enabled = false");
+        assert!(
+            wanted_kinds(&cfg, false).is_empty(),
+            "[inbox] enabled = false"
+        );
         cfg.inbox.enabled = true;
-        assert_eq!(wanted_kinds(&cfg), set(&[ProducerKind::Inbox]));
+        assert_eq!(wanted_kinds(&cfg, false), set(&[ProducerKind::Inbox]));
         cfg.inbox.accounts[0].kind = thegn_core::config::InboxKind::Slack;
-        assert!(wanted_kinds(&cfg).is_empty(), "reserved kinds only");
+        assert!(wanted_kinds(&cfg, false).is_empty(), "reserved kinds only");
     }
 
     #[test]
@@ -835,9 +870,43 @@ mod tests {
         let mut cfg = Config::default();
         cfg.pr_queue.enabled = true;
         cfg.daemon.enabled = true;
-        assert!(wanted_kinds(&cfg).is_empty());
+        assert!(wanted_kinds(&cfg, false).is_empty());
         cfg.daemon.headless_producers = true;
-        assert_eq!(wanted_kinds(&cfg), set(&[ProducerKind::PrQueue]));
+        assert_eq!(wanted_kinds(&cfg, false), set(&[ProducerKind::PrQueue]));
+    }
+
+    /// THE-3713: a serving daemon has no UI to drive the PR queue, so it arms
+    /// that producer on `[pr_queue] enabled` alone; nothing else rides along.
+    #[test]
+    fn a_serving_daemon_drives_the_pr_queue_without_the_opt_in() {
+        let _state = crate::testenv::IsolatedState::new();
+        let mut cfg = Config::default();
+        cfg.daemon.enabled = true;
+        cfg.inbox.enabled = true;
+        cfg.inbox.accounts.push(thegn_core::config::InboxAccount {
+            name: "work".into(),
+            ..Default::default()
+        });
+        assert!(!cfg.daemon.headless_producers);
+        assert!(!install_gate(&cfg, true), "[pr_queue] off: still inert");
+        assert!(wanted_kinds(&cfg, true).is_empty());
+        cfg.pr_queue.enabled = true;
+        assert!(
+            !install_gate(&cfg, false),
+            "a local pane daemon keeps the opt-in"
+        );
+        assert!(wanted_kinds(&cfg, false).is_empty());
+        assert!(install_gate(&cfg, true));
+        assert_eq!(
+            wanted_kinds(&cfg, true),
+            set(&[ProducerKind::PrQueue]),
+            "the inbox stays behind headless_producers"
+        );
+        cfg.daemon.headless_producers = true;
+        assert_eq!(
+            wanted_kinds(&cfg, true),
+            set(&[ProducerKind::PrQueue, ProducerKind::Inbox])
+        );
     }
 
     #[test]

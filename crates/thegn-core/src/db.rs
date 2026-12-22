@@ -282,7 +282,9 @@ mod db_open_memo;
 /// v144: value-free credential inventory, leases and audit history (THE-3718).
 /// v145: pairings.allow_topics, the user-level view topics a pairing may read (default none).
 /// v146: control_idempotency, durable exactly-once claims and replay responses for control API mutations.
-pub const SCHEMA_VERSION: i64 = 146;
+/// v147: index remote_events.at_ms so the global age trim is an indexed range delete
+/// instead of a full journal scan on every append (HUNT2-perf-core-38).
+pub const SCHEMA_VERSION: i64 = 147;
 
 /// Escape hatch for [`schema_refusal`] — set to `1`/`true` to run a build older
 /// than the on-disk schema anyway (read-only, as before). Deliberately awkward:
@@ -1233,6 +1235,24 @@ fn spawn_semantic_sweep(path: PathBuf) -> std::io::Result<std::thread::JoinHandl
     })
 }
 
+/// Keep a decoded notification row, or log and return its decode error. A
+/// legacy or hand-edited row with an unexpected NULL or type must not vanish
+/// from the inbox, unread feed or badge counts without a trace.
+fn log_undecodable_notification_row<T>(row: rusqlite::Result<T>, query: &str) -> Result<T> {
+    match row {
+        Ok(row) => Ok(row),
+        Err(error) => {
+            tracing::warn!(
+                target: "thegn::db",
+                query,
+                %error,
+                "notification row failed to decode"
+            );
+            Err(error.into())
+        }
+    }
+}
+
 impl Db {
     fn read_only_file_exists(path: &std::path::Path) -> Result<bool> {
         let link = match std::fs::symlink_metadata(path) {
@@ -1284,11 +1304,7 @@ impl Db {
             peer.memory_uri = Some(uri.clone());
             Ok(peer)
         } else {
-            let path = self
-                .conn
-                .path()
-                .filter(|path| !path.is_empty())
-                .map(PathBuf::from)
+            let path = connection_file(&self.conn)
                 .ok_or_else(|| anyhow::anyhow!("database connection has no backing path"))?;
             if self.conn.is_readonly("main")? {
                 let peer = if self.immutable_read_only {
@@ -1309,7 +1325,9 @@ impl Db {
     /// shared maintenance lease before using the returned handle.
     pub fn open_existing_write_at(path: &std::path::Path) -> Result<Option<Db>> {
         refuse_real_state_write(path);
-        if !path.is_file() {
+        // Only a missing file is absence. A directory, a dangling link or a
+        // path that cannot be inspected is an error, not an empty store.
+        if !Self::read_only_file_exists(path)? {
             return Ok(None);
         }
         restrict_database_files_to_owner(path);
@@ -1438,6 +1456,31 @@ impl Db {
     pub(crate) fn conn_mut(&mut self) -> &mut Connection {
         &mut self.conn
     }
+}
+
+/// The main database file behind `conn`, or `None` for an in-memory or
+/// temporary database.
+///
+/// SQLite's narrow filename API returns the original native path bytes even
+/// when the path is not UTF-8 or the database uses a UTF-16 schema encoding;
+/// reading them directly also cannot be redirected by a shadowing table.
+fn connection_file(conn: &Connection) -> Option<PathBuf> {
+    // SAFETY: `conn` keeps the SQLite handle alive for this call, `c"main"` is
+    // a valid NUL-terminated database name, and `sqlite3_db_filename` returns
+    // either NULL or a connection-owned NUL-terminated filename that stays
+    // valid until the connection closes. Copy it into an owned buffer before
+    // releasing the connection borrow.
+    let bytes = unsafe {
+        let filename = rusqlite::ffi::sqlite3_db_filename(conn.handle(), c"main".as_ptr());
+        if filename.is_null() {
+            return None;
+        }
+        std::ffi::CStr::from_ptr(filename).to_bytes().to_vec()
+    };
+    if bytes.is_empty() {
+        return None;
+    }
+    util::path_from_native_bytes(&bytes)
 }
 
 fn checkout_folder_absent(worktree: &str) -> bool {
@@ -2027,10 +2070,7 @@ impl Db {
 
     /// File path used by the merge drain's lease heartbeat to open its own connection.
     pub fn file_path(&self) -> Option<PathBuf> {
-        self.conn()
-            .path()
-            .filter(|path| !path.is_empty())
-            .map(PathBuf::from)
+        connection_file(self.conn())
     }
 
     /// Open the canonical state DB for one explicitly cataloged operation,
@@ -2053,7 +2093,8 @@ impl Db {
         if operation.access() == SchemaRequirementAccess::ReadWrite {
             refuse_real_state_write(path);
         }
-        if !path.is_file() {
+        // `None` is reserved for a missing file: callers bootstrap on it.
+        if !Self::read_only_file_exists(path)? {
             return Ok(None);
         }
 
@@ -2357,8 +2398,17 @@ impl Db {
         // Schema verification can be memoized, but `quick_check` must run on
         // every open: another process can corrupt a data page in place while
         // leaving the schema stamp readable.
-        let verification_key = shared_path
-            .and_then(|path| db_open_memo::VerificationKey::for_path(path, SCHEMA_VERSION));
+        let verification_key = if open_mode(ver, SCHEMA_VERSION) == OpenMode::Fast
+            && ver == SCHEMA_VERSION
+            && shared_path.is_some()
+        {
+            let schema_cookie: i64 = conn.query_row("PRAGMA schema_version", [], |row| row.get(0))?;
+            shared_path.and_then(|path| {
+                db_open_memo::VerificationKey::for_path(path, SCHEMA_VERSION, schema_cookie)
+            })
+        } else {
+            None
+        };
         let schema_verified = open_mode(ver, SCHEMA_VERSION) == OpenMode::Fast
             && ver == SCHEMA_VERSION
             && verification_key
@@ -2541,6 +2591,7 @@ impl Db {
                     crate::db_migrate::verify_v144_schema(&conn)?;
                     crate::db_control::verify_pairing_allow_topics_schema(&conn)?;
                     crate::db_control::verify_control_idempotency_schema(&conn)?;
+                    crate::db_migrate::verify_v147_schema(&conn)?;
                     Ok(())
                 };
                 if let Some(key) = verification_key {
@@ -3320,6 +3371,7 @@ impl Db {
         }
         crate::db_control::migrate_pairing_allow_topics(&conn)?;
         crate::db_control::migrate_control_idempotency(&conn)?;
+        crate::db_migrate::migrate_v147(&conn)?;
         if ver < SCHEMA_VERSION {
             crate::db_migrate::verify_v62_schema(&conn)?;
             crate::db_migrate::verify_v63_schema(&conn)?;
@@ -3459,6 +3511,7 @@ impl Db {
             crate::db_migrate::verify_v144_schema(&conn)?;
             crate::db_control::verify_pairing_allow_topics_schema(&conn)?;
             crate::db_control::verify_control_idempotency_schema(&conn)?;
+            crate::db_migrate::verify_v147_schema(&conn)?;
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         if let Some(guard) = migration_guard.take() {
@@ -3612,16 +3665,12 @@ impl Db {
             ))
         })?;
         let mut out = Vec::new();
-        // Propagate decode/step errors: silently skipping a bad row would
-        // return a short inbox with no indication anything was lost.
         for row in rows {
-            let row = row?;
+            let row = log_undecodable_notification_row(row, "list")?;
             if out.len() >= limit {
                 break;
             }
-            let kind: crate::notification::NotificationKind =
-                serde_json::from_str(&format!("\"{}\"", row.1))
-                    .unwrap_or(crate::notification::NotificationKind::StatusChanged);
+            let kind = crate::db_notification::decode_notification_kind(&row.1);
             out.push(crate::notification::Notification {
                 id: row.0,
                 kind,
@@ -3659,9 +3708,8 @@ impl Db {
         let rows = stmt.query_map(rusqlite::params_from_iter(kinds.iter()), |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
         })?;
-        // Propagate decode/step errors rather than under-counting the badge.
         for row in rows {
-            let row = row?;
+            let row = log_undecodable_notification_row(row, "unread_counts")?;
             counts.insert(row.0, row.1 as usize);
         }
         Ok(counts)

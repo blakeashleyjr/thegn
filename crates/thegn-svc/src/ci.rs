@@ -913,7 +913,7 @@ impl LogCollector {
             }
             self.line.push(byte);
             if byte == b'\n' {
-                push_log_line(
+                let processed = push_log_line(
                     &mut self.lines,
                     &mut self.kept_bytes,
                     &self.line,
@@ -924,8 +924,12 @@ impl LogCollector {
                     &mut self.unmatched_end_redacted,
                 );
                 self.line.clear();
-                self.discard_line_last_marker = None;
-                self.marker_tail.clear();
+                if processed {
+                    self.discard_line_last_marker = None;
+                    self.marker_tail.clear();
+                } else {
+                    self.finish_discarded_line();
+                }
             }
         }
     }
@@ -934,8 +938,8 @@ impl LogCollector {
         if self.discard_line {
             self.finish_discarded_line();
         }
-        if !self.line.is_empty() && !self.discard_line {
-            push_log_line(
+        if !self.line.is_empty() && !self.discard_line
+            && !push_log_line(
                 &mut self.lines,
                 &mut self.kept_bytes,
                 &self.line,
@@ -944,7 +948,9 @@ impl LogCollector {
                 &mut self.quoted_secret,
                 &mut self.seen_begin,
                 &mut self.unmatched_end_redacted,
-            );
+            )
+        {
+            self.finish_discarded_line();
         }
         (self.lines.into_iter().collect(), self.truncated)
     }
@@ -966,6 +972,8 @@ fn collect_log<R: Read>(mut reader: R) -> Result<(String, bool), CiError> {
     }
 }
 
+/// Returns `false` only when the line was dropped as invalid UTF-8; the caller
+/// then applies the discarded-line PEM framing policy to its last marker.
 #[allow(clippy::too_many_arguments)]
 fn push_log_line(
     lines: &mut VecDeque<String>,
@@ -976,10 +984,10 @@ fn push_log_line(
     quoted_secret: &mut Option<char>,
     seen_begin: &mut bool,
     unmatched_end_redacted: &mut bool,
-) {
+) -> bool {
     let Ok(line) = std::str::from_utf8(line) else {
         *truncated = true;
-        return;
+        return false;
     };
     let (line, marker) = thegn_core::ci_log::redact_stream_line_tracked(line.as_bytes(), in_pem);
     let line = thegn_core::ci_log::redact_stream_line_with_quote_state(
@@ -999,7 +1007,7 @@ fn push_log_line(
     let len = line.len();
     if len > PROVIDER_LOG_MAX_BYTES {
         *truncated = true;
-        return;
+        return true;
     }
     lines.push_back(line);
     *kept_bytes += len;
@@ -1009,6 +1017,7 @@ fn push_log_line(
             *truncated = true;
         }
     }
+    true
 }
 
 fn nonempty(s: &serde_json::Value, key: &str) -> Option<String> {
@@ -1778,27 +1787,28 @@ impl CiProvider for GithubCi {
         let argv: Vec<_> = args.iter().map(String::as_str).collect();
         let json = run_cli(self.command(loc, &argv)?, &self.cancel, self.deadline)?;
         let value: serde_json::Value = decode_provider_json(&json, "provider run")?;
-        let observed = value
-            .get("databaseId")
-            .cloned()
-            .unwrap_or(serde_json::Value::Null);
-        let run = gh_run_from_value(&value)
-            .ok_or_else(|| CiError::Other(format!("invalid provider run identifier {observed}")))?;
-        let jobs = value
+        let (run, discarded_jobs) = gh_run_and_jobs_from_value(&value)
+            .ok_or_else(|| {
+                CiError::Malformed(
+                    "malformed GitHub run response: missing or invalid run identifier".into(),
+                )
+            })?;
+        if value
             .get("jobs")
             .and_then(serde_json::Value::as_array)
-            .ok_or_else(|| {
-                CiError::Other(format!("malformed GitHub job rows in run {}", run.id))
-            })?;
-        let (parsed_jobs, discarded_jobs) = parse_provider_row(jobs, gh_job_from_value);
+            .is_none()
+        {
+            return Err(CiError::Other(format!(
+                "malformed GitHub job rows in run {}",
+                run.id
+            )));
+        }
         if discarded_jobs > 0 {
             return Err(CiError::Other(format!(
                 "malformed GitHub job/step rows in run {} ({discarded_jobs} row(s))",
                 run.id
             )));
         }
-        let mut run = run;
-        run.jobs = parsed_jobs;
         validate_ci_id(&run.id)?;
         if run.id != run_id {
             return Err(CiError::Other(format!(
@@ -1892,25 +1902,26 @@ pub fn parse_gh_run_detail(json: &str) -> Result<Option<CiRun>, CiError> {
     if !v.is_object() {
         return Ok(None);
     }
-    let Some(run) = gh_run_from_value(&v) else {
+    let Some((run, discarded_jobs)) = gh_run_and_jobs_from_value(&v) else {
         return Ok(None);
     };
-    let Some(jobs) = v.get("jobs").and_then(serde_json::Value::as_array) else {
-        return Ok(None);
-    };
-    if jobs.iter().any(|job| gh_job_from_value(job).is_none()) {
+    if v.get("jobs").and_then(serde_json::Value::as_array).is_none() || discarded_jobs > 0 {
         return Ok(None);
     }
     Ok(Some(run))
 }
 
 fn gh_run_from_value(v: &serde_json::Value) -> Option<CiRun> {
+    gh_run_and_jobs_from_value(v).map(|(run, _)| run)
+}
+
+fn gh_run_and_jobs_from_value(v: &serde_json::Value) -> Option<(CiRun, usize)> {
     let id = json_id(v, "databaseId")?;
     let status = nonempty(v, "status")?;
     let conclusion = nonempty(v, "conclusion");
     warn_unknown_github_state("run", &status, conclusion.as_deref());
     let completed = status.eq_ignore_ascii_case("completed");
-    Some(CiRun {
+    let mut run = CiRun {
         id,
         name: nonempty(v, "workflowName").or_else(|| nonempty(v, "name"))?,
         title: nonempty(v, "displayTitle").unwrap_or_default(),
@@ -1928,8 +1939,11 @@ fn gh_run_from_value(v: &serde_json::Value) -> Option<CiRun> {
             .filter(|n| *n > 0),
         started_at: nonempty(v, "createdAt"),
         finished_at: completed.then(|| nonempty(v, "updatedAt")).flatten(),
-        jobs: gh_jobs_with_discarded(v.get("jobs")).0,
-    })
+        jobs: Vec::new(),
+    };
+    let (jobs, discarded_jobs) = gh_jobs_with_discarded(v.get("jobs"));
+    run.jobs = jobs;
+    Some((run, discarded_jobs))
 }
 
 fn gh_jobs_with_discarded(value: Option<&serde_json::Value>) -> (Vec<CiJob>, usize) {
@@ -2252,6 +2266,15 @@ impl GitlabCi {
                 "GitLab remote host does not match configured host".into(),
             ));
         }
+        if !loc.is_remote()
+            && self.host.is_none()
+            && matches!(&self.credential, GitlabCredential::Configured { .. })
+            && remote.host != "gitlab.com"
+        {
+            return Err(CiError::Other(
+                "configured GitLab token authority does not match the remote host".into(),
+            ));
+        }
         Ok(remote)
     }
 
@@ -2316,11 +2339,13 @@ impl CiProvider for GitlabCi {
             self.deadline,
         )?;
         let value: serde_json::Value = decode_provider_json(&pipe_json, "provider pipeline")?;
-        let observed = value.get("id").cloned().unwrap_or(serde_json::Value::Null);
         let mut run = gitlab_pipeline_from_value(&value)
             .filter(|_| nonempty(&value, "status").is_some())
             .ok_or_else(|| {
-                CiError::Other(format!("invalid provider pipeline identifier {observed}"))
+                CiError::Malformed(
+                    "malformed GitLab pipeline response: missing or invalid pipeline identifier"
+                        .into(),
+                )
             })?;
         validate_ci_id(&run.id)?;
         if run.id != run_id {
@@ -3736,6 +3761,29 @@ mod tests {
         assert!(!text.contains("SYNTHETIC_INVALID_PREFIX_SECRET"));
         assert!(!text.contains('\u{fffd}'));
         assert!(text.ends_with("after\n"));
+    }
+
+    #[test]
+    fn collector_invalid_utf8_line_with_unmatched_end_redacts_retained_key_body() {
+        let marker = thegn_core::ci_log::REDACTION_MARKER;
+        let input = b"SYNTHETIC_KEY_BODY\n\xff-----END PRIVATE KEY-----\nafter\n";
+
+        let (text, truncated) = collect_log(input.as_slice()).unwrap();
+        assert_eq!(text, format!("{marker}\nafter\n"));
+        assert!(truncated);
+        assert!(!text.contains("SYNTHETIC_KEY_BODY"));
+        assert!(!text.contains('\u{fffd}'));
+    }
+
+    #[test]
+    fn collector_invalid_utf8_final_line_with_unmatched_end_redacts_retained_key_body() {
+        let marker = thegn_core::ci_log::REDACTION_MARKER;
+        let input = b"SYNTHETIC_KEY_BODY\n\xff-----END PRIVATE KEY-----";
+
+        let (text, truncated) = collect_log(input.as_slice()).unwrap();
+        assert_eq!(text, format!("{marker}\n"));
+        assert!(truncated);
+        assert!(!text.contains("SYNTHETIC_KEY_BODY"));
     }
 
     #[test]
@@ -5620,6 +5668,93 @@ esac
     }
 
     #[test]
+    fn github_run_detail_malformed_identifier_is_value_free() {
+        let temp = tempfile::tempdir().unwrap();
+        let bin = temp.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let gh = bin.join("gh");
+        std::fs::write(
+            &gh,
+            r#"#!/bin/sh
+printf '%s\n' '{"databaseId":"ghp_fakefixturetoken1234567890"}'
+"#,
+        )
+        .unwrap();
+        if thegn_core::fsperm::make_executable_for_test(&gh).is_err() {
+            return;
+        }
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let _env = thegn_core::testenv::EnvGuard::mutate_pairs(&[("PATH", Some(&path))]);
+        let loc = GitLoc::Local(temp.path().to_path_buf());
+        let client = GithubCi {
+            remote: Some(GithubRemote {
+                host: "github.com".into(),
+                repository: "owner/repo".into(),
+            }),
+            cancel: Arc::new(AtomicBool::new(false)),
+            deadline: None,
+        };
+        let error = client.run_detail(&loc, "123").unwrap_err();
+        assert!(matches!(&error, CiError::Malformed(_)), "{error:?}");
+        let rendered = error.to_string();
+        assert!(
+            rendered.contains("malformed GitHub run response"),
+            "{rendered}"
+        );
+        assert!(
+            !rendered.contains("ghp_fakefixturetoken1234567890"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn gitlab_run_detail_malformed_identifier_is_value_free() {
+        let temp = tempfile::tempdir().unwrap();
+        let bin = temp.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let glab = bin.join("glab");
+        std::fs::write(
+            &glab,
+            r#"#!/bin/sh
+printf '%s\n' '{"id":"fixture-secret-token"}'
+"#,
+        )
+        .unwrap();
+        if thegn_core::fsperm::make_executable_for_test(&glab).is_err() {
+            return;
+        }
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let _env = thegn_core::testenv::EnvGuard::mutate_pairs(&[("PATH", Some(&path))]);
+        let loc = GitLoc::Local(temp.path().to_path_buf());
+        let client = GitlabCi {
+            credential: GitlabCredential::CliManaged,
+            host: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            binding: GitlabBinding::Bound(GitlabRemote {
+                host: "gitlab.example.test".into(),
+                project: "group/repo".into(),
+            }),
+            deadline: None,
+        };
+        let error = client.run_detail(&loc, "123").unwrap_err();
+        assert!(matches!(&error, CiError::Malformed(_)), "{error:?}");
+        let rendered = error.to_string();
+        assert!(
+            rendered.contains("malformed GitLab pipeline response"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("fixture-secret-token"), "{rendered}");
+    }
+
+    #[test]
     fn gitlab_config_token_is_in_child_environment_never_argv() {
         let mut cfg = CiConfig::default();
         cfg.gitlab.token = "fixture-secret-token".into();
@@ -6168,6 +6303,83 @@ esac
     }
 
     #[test]
+    fn github_run_detail_malformed_identifier_does_not_echo_provider_value() {
+        let token = concat!("gl", "pat-", "abcdefghijklmnopqrst");
+        let temp = tempfile::tempdir().unwrap();
+        let bin = temp.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let gh = bin.join("gh");
+        std::fs::write(
+            &gh,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' '{{\"databaseId\":\"{token}\",\"status\":\"failed\"}}'\n"
+            ),
+        )
+        .unwrap();
+        if thegn_core::fsperm::make_executable_for_test(&gh).is_err() {
+            return;
+        }
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let _env = thegn_core::testenv::EnvGuard::mutate_pairs(&[("PATH", Some(&path))]);
+        let remote = parse_github_remote("https://github.com/owner/repo.git").unwrap();
+        let client = GithubCi {
+            remote: Some(remote),
+            cancel: Arc::new(AtomicBool::new(false)),
+            deadline: None,
+        };
+        let loc = GitLoc::Local(temp.path().to_path_buf());
+        let error = client.run_detail(&loc, "123").unwrap_err().to_string();
+        assert_eq!(
+            error,
+            "malformed GitHub run response: missing or invalid run identifier"
+        );
+        assert!(!error.contains(token));
+    }
+
+    #[test]
+    fn gitlab_run_detail_malformed_identifier_does_not_echo_provider_value() {
+        let token = concat!("gl", "pat-", "abcdefghijklmnopqrst");
+        let temp = tempfile::tempdir().unwrap();
+        let bin = temp.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let glab = bin.join("glab");
+        std::fs::write(
+            &glab,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' '{{\"id\":\"{token}\",\"status\":\"failed\"}}'\n"
+            ),
+        )
+        .unwrap();
+        if thegn_core::fsperm::make_executable_for_test(&glab).is_err() {
+            return;
+        }
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let _env = thegn_core::testenv::EnvGuard::mutate_pairs(&[("PATH", Some(&path))]);
+        let remote = parse_gitlab_remote("https://gitlab.com/group/repo.git").unwrap();
+        let client = GitlabCi {
+            credential: GitlabCredential::CliManaged,
+            host: None,
+            binding: GitlabBinding::Bound(remote),
+            ..GitlabCi::default()
+        };
+        let loc = GitLoc::Local(temp.path().to_path_buf());
+        let error = client.run_detail(&loc, "123").unwrap_err().to_string();
+        assert_eq!(
+            error,
+            "malformed GitLab pipeline response: missing or invalid pipeline identifier"
+        );
+        assert!(!error.contains(token));
+    }
+
+    #[test]
     fn parse_gh_run_list() {
         let json = r#"[
           {"databaseId":123,"name":"CI","workflowName":"CI","displayTitle":"fix: thing",
@@ -6228,6 +6440,93 @@ esac
         assert!(parse_gh_run_detail(r#"{"databaseId":1,"status":"completed","jobs":[{"databaseId":2,"status":"completed","steps":[{}]}]}"#)
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn github_detail_parses_jobs_once() {
+        use std::io::Write;
+        use std::sync::Mutex;
+
+        #[derive(Clone, Default)]
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+
+        impl Write for Capture {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
+            type Writer = Self;
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        impl Capture {
+            fn install(&self) -> (tracing::Dispatch, tracing::subscriber::DefaultGuard) {
+                let keep_multi =
+                    tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+                let subscriber = tracing_subscriber::fmt()
+                    .with_max_level(tracing::Level::DEBUG)
+                    .without_time()
+                    .with_ansi(false)
+                    .with_writer(self.clone())
+                    .finish();
+                let guard = tracing::subscriber::set_default(subscriber);
+                tracing::callsite::rebuild_interest_cache();
+                (keep_multi, guard)
+            }
+
+            fn warnings(&self) -> usize {
+                let text = String::from_utf8(self.0.lock().unwrap().clone()).unwrap();
+                text.matches("unknown GitHub CI state").count()
+            }
+        }
+
+        let capture = Capture::default();
+        let _guard = capture.install();
+        let run = parse_gh_run_detail(
+            r#"{"databaseId":123,"workflowName":"CI","status":"completed","jobs":[{"databaseId":1,"name":"build","status":"future_state","steps":[]}]}"#,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(run.jobs.len(), 1);
+        assert_eq!(capture.warnings(), 1);
+
+        let temp = tempfile::tempdir().unwrap();
+        let bin = temp.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let gh = bin.join("gh");
+        std::fs::write(
+            &gh,
+            r##"#!/bin/sh
+printf '%s\n' '{"databaseId":123,"workflowName":"CI","status":"completed","jobs":[{"databaseId":456,"name":"build","status":"future_state","steps":[]}]}'
+"##,
+        )
+        .unwrap();
+        if thegn_core::fsperm::make_executable_for_test(&gh).is_err() {
+            return;
+        }
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let _env = thegn_core::testenv::EnvGuard::mutate_pairs(&[("PATH", Some(&path))]);
+        let loc = GitLoc::Local(temp.path().to_path_buf());
+        let client = GithubCi {
+            remote: Some(parse_github_remote("https://github.com/owner/repo.git").unwrap()),
+            cancel: Arc::new(AtomicBool::new(false)),
+            deadline: None,
+        };
+        let detail = client.run_detail(&loc, "123").unwrap();
+        assert_eq!(detail.run.jobs.len(), 1);
+        assert_eq!(capture.warnings(), 2);
     }
 
     #[test]
@@ -6845,6 +7144,78 @@ esac
     }
 
     #[test]
+    fn gitlab_resolved_default_token_refuses_hostile_auto_selected_origin() {
+        let Some((repo, fake, loc)) =
+            gitlab_bound_fixture(Some("https://evil.example/group/repo.git"))
+        else {
+            return;
+        };
+        std::fs::write(repo.path().join(".gitlab-ci.yml"), "stages: [test]\n").unwrap();
+        let path = format!(
+            "{}:{}",
+            fake.path().join("bin").display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let _env = thegn_core::testenv::EnvGuard::mutate_pairs(&[
+            ("PATH", Some(&path)),
+            ("GITLAB_TOKEN", Some("fixture-hostile-token")),
+        ]);
+        let cfg = CiConfig {
+            provider: CiProviderKind::Auto,
+            ..CiConfig::default()
+        };
+        assert_eq!(resolve_system(&loc, &cfg), Some(CiSystem::GitlabCi));
+        let (client, context) = provider_and_context_for(&loc, &cfg).unwrap();
+        assert!(context.is_none());
+        let error = client.runs(&loc, None, 10).unwrap_err().to_string();
+        assert_eq!(
+            error,
+            "configured GitLab token authority does not match the remote host"
+        );
+        assert!(!error.contains("fixture-hostile-token"));
+        assert!(!fake.path().join("calls.log").exists());
+    }
+
+    #[test]
+    fn gitlab_resolved_token_uses_the_configured_authority() {
+        let Some((_repo, fake, loc)) =
+            gitlab_bound_fixture(Some("https://gitlab.example.test/group/repo.git"))
+        else {
+            return;
+        };
+        let path = format!(
+            "{}:{}",
+            fake.path().join("bin").display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let _env = thegn_core::testenv::EnvGuard::mutate_pairs(&[
+            ("PATH", Some(&path)),
+            ("GITLAB_TOKEN", Some("fixture-configured-token")),
+        ]);
+        let mut cfg = CiConfig {
+            provider: CiProviderKind::Gitlab,
+            ..CiConfig::default()
+        };
+        cfg.gitlab.host = "gitlab.example.test".into();
+        let (client, context) = provider_and_context_for(&loc, &cfg).unwrap();
+        assert!(context.as_deref().is_some_and(|context| {
+            context.starts_with(
+                "gitlab:gitlab.example.test/group/repo#account:41#credential:",
+            )
+        }));
+        client.runs(&loc, None, 10).unwrap();
+        let calls = std::fs::read_to_string(fake.path().join("calls.log")).unwrap();
+        assert!(calls.contains("gitlab.example.test|fixture-configured-token|"));
+        assert!(calls.lines().all(|line| {
+            !line
+                .split('|')
+                .nth(2)
+                .unwrap_or_default()
+                .contains("fixture-configured-token")
+        }));
+    }
+
+    #[test]
     fn gitlab_bound_client_keeps_its_credential_across_a_config_reload() {
         let Some((_repo, fake, loc)) =
             gitlab_bound_fixture(Some("https://gitlab.example.test/group/repo.git"))
@@ -6856,6 +7227,7 @@ esac
             provider: CiProviderKind::Gitlab,
             ..CiConfig::default()
         };
+        cfg_a.gitlab.host = "gitlab.example.test".into();
         cfg_a.gitlab.token = "fixture-token-a".into();
         let (client_a, _) = provider_and_context_for(&loc, &cfg_a).unwrap();
         let mut cfg_b = cfg_a.clone();

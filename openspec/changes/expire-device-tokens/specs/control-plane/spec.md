@@ -27,6 +27,12 @@ their existing shape.
 - **WHEN** at least half of the idle window remains
 - **THEN** its expiry is unchanged
 
+#### Scenario: A mismatched transport peer does not slide a device token
+
+- **WHEN** a bound device token is presented from a peer other than its bound
+  Iroh endpoint with less than half its idle window remaining
+- **THEN** the request receives HTTP 401 and the token's expiry is unchanged
+
 #### Scenario: A device token never slides past its hard cap
 
 - **WHEN** sliding would move a device token beyond `created_at + max`

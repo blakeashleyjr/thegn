@@ -221,13 +221,16 @@ pub(crate) fn usage_from_readings(
 fn ai_spend_now(now_ms: i64) -> thegn_core::proxy::stats::AiSpend {
     use thegn_core::store::ModelProxyStore;
     let month = fleet_cost::utc_month_start_ms(now_ms);
-    let rows = thegn_core::db::Db::open_read_only_current()
-        .and_then(|db| match db {
-            Some(db) => db.model_proxy_requests_since(month, 200_000),
-            None => Ok(Vec::new()),
-        })
-        .unwrap_or_default();
-    thegn_core::proxy::stats::ai_spend(&rows, now_ms, fleet_cost::utc_day_start_ms(now_ms), month)
+    let day = fleet_cost::utc_day_start_ms(now_ms);
+    let db = match thegn_core::db::Db::open_read_only_current() {
+        Ok(Some(db)) => db,
+        Ok(None) | Err(_) => return thegn_core::proxy::stats::AiSpend::default(),
+    };
+    let mut builder = thegn_core::proxy::stats::AiSpendBuilder::new(now_ms, day, month);
+    match db.for_each_model_proxy_request_since(month, &mut |r| builder.push(r)) {
+        Ok(()) => builder.finish(),
+        Err(_) => thegn_core::proxy::stats::AiSpend::default(),
+    }
 }
 
 /// Today's cloud-worker spend from the worker ledger. Zero when the database
@@ -1040,5 +1043,53 @@ mod tests {
             !seen.insert(right_key),
             "aliases to one token are one account"
         );
+    }
+
+    #[test]
+    fn fleet_ai_spend_reads_beyond_two_hundred_thousand_rows() {
+        let _state = crate::testenv::IsolatedState::new();
+        let now_ms = fleet_cost::utc_month_start_ms(thegn_core::util::now_ms())
+            + 15 * 86_400_000
+            + 12 * 3_600_000;
+        let path = thegn_core::db::state_db_path();
+        let db = thegn_core::db::Db::open_at(&path).unwrap();
+        db.conn_for_test()
+            .execute(
+                "WITH RECURSIVE seq(i) AS (
+                     SELECT 0
+                     UNION ALL
+                     SELECT i + 1 FROM seq WHERE i < 200000
+                 )
+                 INSERT INTO model_proxy_requests
+                   (ts_ms, route, backend, backend_model, outcome, output_tokens,
+                    cost_usd, cost_source, duration_ms)
+                 SELECT ?1 - 1000 - i, 'standard', 'openrouter', 'model', 'ok', 2,
+                        0.5, 'header', 10
+                 FROM seq",
+                rusqlite::params![now_ms],
+            )
+            .unwrap();
+        db.conn_for_test()
+            .execute(
+                "INSERT INTO model_proxy_requests
+                   (ts_ms, route, backend, backend_model, outcome, cost_usd, cost_source)
+                 VALUES (?1, 'standard', 'openrouter', 'model', 'ok', 999.0, 'subscription')",
+                rusqlite::params![now_ms - 1],
+            )
+            .unwrap();
+        drop(db);
+
+        let spend = ai_spend_now(now_ms);
+
+        assert_eq!(spend.by_model.len(), 1);
+        assert_eq!(spend.by_model[0].name, "openrouter/model");
+        assert!((spend.mtd - 100_000.5).abs() < 1e-6, "{}", spend.mtd);
+        assert!((spend.today - 100_000.5).abs() < 1e-6, "{}", spend.today);
+        assert!(
+            (spend.burn_hourly - 100_000.5).abs() < 1e-6,
+            "{}",
+            spend.burn_hourly
+        );
+        assert!((spend.by_model[0].mtd - 100_000.5).abs() < 1e-6);
     }
 }

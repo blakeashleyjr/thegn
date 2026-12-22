@@ -45,8 +45,11 @@ pub fn normalize(body: &str) -> Result<NormalizedToml, String> {
 
 pub fn normalize_admission(body: &str) -> Result<NormalizedToml, NormalizeError> {
     crate::config_budget::scan(body.as_bytes()).map_err(NormalizeError::Budget)?;
-    let mut value: toml::Value =
-        toml::from_str(body).map_err(|error| NormalizeError::Parse(format!("{error}")))?;
+    // Never format the decoder's own error: its `Display` echoes the source
+    // line, which would disclose the value after an unterminated quote.
+    let mut value: toml::Value = toml::from_str(body).map_err(|error| {
+        NormalizeError::Parse(crate::config_validate::syntax_diagnostic(body, &error))
+    })?;
     crate::config_budget::check_toml_value(&value).map_err(NormalizeError::Budget)?;
     let mut diagnostics = Vec::new();
     let root = value
@@ -322,6 +325,74 @@ mod tests {
             assert!(serialized.len() <= bound, "source={source:?} bound={bound}");
             assert!(normalize_admission(source).is_ok());
         }
+    }
+
+    #[test]
+    fn unterminated_string_is_a_parse_error_not_a_budget_refusal() {
+        for source in ["a = \"abc\nb = 1\n", "a = 'abc", "a = \"\"\"abc\n"] {
+            assert!(
+                matches!(normalize_admission(source), Err(NormalizeError::Parse(_))),
+                "{source:?}: {:?}",
+                normalize_admission(source)
+            );
+            let message = normalize(source).unwrap_err();
+            assert!(!message.contains("byte limit"), "{source:?}: {message}");
+            assert!(message.starts_with("TOML syntax error"), "{source:?}: {message}");
+        }
+    }
+
+    #[test]
+    fn unterminated_string_diagnostic_locates_without_disclosing_the_value() {
+        let sentinel = "private-account-sentinel";
+        let source = format!("[[calendar.accounts]]\nusername = \"{sentinel}");
+        let error = normalize_admission(&source).unwrap_err();
+        let NormalizeError::Parse(message) = &error else {
+            panic!("expected a parse error, got {error:?}");
+        };
+        assert!(
+            message.contains("TOML syntax error at line 2, column 37"),
+            "{message}"
+        );
+        assert!(!message.contains(sentinel), "{message}");
+        assert!(!message.contains("username"), "{message}");
+
+        // The tolerant loader returns and warns with the same located message.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, &source).unwrap();
+        let (result, _, _) = crate::config_diagnostics::capture_quiet(|| {
+            crate::config::Config::try_load_layered(
+                &crate::config::MapEnv::default(),
+                &[],
+                Some(path.clone()),
+            )
+        });
+        let Err(returned) = result else {
+            panic!("unterminated string must be refused");
+        };
+        assert!(returned.contains("line 2, column 37"), "{returned}");
+        assert!(!returned.contains(sentinel), "{returned}");
+        assert!(!returned.contains("username"), "{returned}");
+
+        let (_, warnings, _) = crate::config_diagnostics::capture_quiet(|| {
+            crate::config::Config::load_layered(
+                &crate::config::MapEnv::default(),
+                &[],
+                Some(path),
+            )
+        });
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("line 2, column 37")),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings
+                .iter()
+                .all(|warning| !warning.contains(sentinel) && !warning.contains("username")),
+            "{warnings:?}"
+        );
     }
 
     #[test]
