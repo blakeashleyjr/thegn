@@ -408,8 +408,27 @@ impl MenuOverlay {
 
         let action_rows = self.items.len().min(inner.rows);
         let body_capacity = inner.rows.saturating_sub(action_rows);
+        // A short layer may have room for only one body row. Preserve both
+        // the warning and its target details there when the complete text
+        // fits, instead of letting the warning consume the row by itself.
+        let combined_body = if body_capacity == 1
+            && (usize::from(self.body.is_some()) + self.body_lines.len()) > 1
+        {
+            let mut combined = self.body.clone().unwrap_or_default();
+            for line in &self.body_lines {
+                if !combined.is_empty() {
+                    combined.push_str(" · ");
+                }
+                combined.push_str(line);
+            }
+            (thegn_core::ui_text::text_cells(&crate::chrome_text::chrome_safe_text(&combined))
+                <= inner.cols)
+                .then_some(combined)
+        } else {
+            None
+        };
         let mut rendered_body_rows = 0usize;
-        if let Some(body) = &self.body
+        if let Some(body) = combined_body.as_ref().or(self.body.as_ref())
             && rendered_body_rows < body_capacity
         {
             seg::draw_line(
@@ -423,11 +442,13 @@ impl MenuOverlay {
             rendered_body_rows += 1;
         }
 
-        for body in self
-            .body_lines
-            .iter()
-            .take(body_capacity.saturating_sub(rendered_body_rows))
-        {
+        for body in self.body_lines.iter().take(
+            if combined_body.is_some() {
+                0
+            } else {
+                body_capacity.saturating_sub(rendered_body_rows)
+            },
+        ) {
             seg::draw_line(
                 surface,
                 inner.x,
@@ -2645,6 +2666,35 @@ mod tests {
         let pulled = close_or_delete_remote_menu(2, names, placement, false, true);
         assert!(!pulled.body().unwrap_or_default().contains("WARNING"));
         assert!(pulled.body_lines().is_empty());
+    }
+
+    #[test]
+    fn remote_delete_short_terminal_keeps_warning_and_target_details_visible() {
+        let menus = [
+            delete_remote_worktree_menu(1, "app/x", "Vercel sandbox sb-1", true, true),
+            delete_remote_worktree_menu_dirty(1, "app/x", "Vercel sandbox sb-1", true, true),
+            close_or_delete_remote_menu(1, "app/x", "Vercel sandbox sb-1", true, true),
+            close_or_delete_remote_menu_dirty(1, "app/x", "Vercel sandbox sb-1", true, true),
+        ];
+        for menu in menus {
+            let mut surface = Surface::new(160, 8);
+            menu.render(
+                &mut surface,
+                Rect {
+                    x: 0,
+                    y: 0,
+                    cols: 160,
+                    rows: 8,
+                },
+            );
+            let rendered = surface.screen_chars_to_string();
+            assert!(rendered.contains(UNPULLED_WARNING), "{rendered:?}");
+            assert!(rendered.contains("app/x"), "{rendered:?}");
+            assert!(rendered.contains("Vercel sandbox sb-1"), "{rendered:?}");
+            if menu.title.contains("UNCOMMITTED") {
+                assert!(rendered.contains("uncommitted work will be LOST"), "{rendered:?}");
+            }
+        }
     }
 
     /// Bidi/format controls measure zero cells raw but paint as one
