@@ -1491,12 +1491,11 @@ fn save_refresh(path: &Path, snap: &Snapshot) -> bool {
         .map_err(std::io::Error::other)
         .and_then(|json| {
             let (tmp, tag) = write_synced_tmp_bytes(path, &json)?;
-            if !backup_is_current(path, snap) {
-                if let Err(error) = publish_backup_bytes(path, &tag, &json) {
+            if !backup_is_current(path, snap)
+                && let Err(error) = publish_backup_bytes(path, &tag, &json) {
                     let _ = std::fs::remove_file(&tmp); // best-effort: stray tmp cleanup
                     return Err(error);
                 }
-            }
             crate::fsperm::rename_replace(&tmp, path).inspect_err(|_| {
                 let _ = std::fs::remove_file(&tmp); // best-effort: stray tmp cleanup
             })

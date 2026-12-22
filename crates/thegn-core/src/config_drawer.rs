@@ -573,6 +573,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::join_absolute_paths)]
     fn unix_home_cwd_treats_backslashes_as_filename_characters() {
         if !crate::testenv::require_or_skip("Unix path semantics", !cfg!(windows)) {
             return;
@@ -587,7 +588,6 @@ mod tests {
             )
             .unwrap()
         };
-        #[allow(clippy::join_absolute_paths)]
         assert_eq!(resolve(r"~/\tools"), home.join(r"\tools"));
         assert_eq!(resolve(r"~/a\b"), home.join(r"a\b"));
         assert_eq!(resolve(r"~//a\b"), home.join(r"a\b"));

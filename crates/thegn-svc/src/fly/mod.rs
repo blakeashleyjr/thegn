@@ -849,12 +849,12 @@ impl FlyProvider {
                 }
                 let mut replacement = expected.clone();
                 replacement.record.ip = cache_ip;
-                Ok(registry::compare_update_scoped_at(
+                registry::compare_update_scoped_at(
                     &registry::dir(),
                     &cache_key_for_write,
                     &expected,
                     &replacement,
-                )?)
+                )
             })
             .await
             {

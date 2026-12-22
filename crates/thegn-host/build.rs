@@ -39,7 +39,7 @@ impl Git {
         // Preserve significant whitespace (a Git directory may end in a space).
         Some(
             stdout
-                .trim_end_matches(|c| c == '\r' || c == '\n')
+                .trim_end_matches(['\r', '\n'])
                 .to_owned(),
         )
     }

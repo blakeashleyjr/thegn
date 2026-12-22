@@ -86,7 +86,7 @@ fn failure_line_scan_does_not_allocate_per_line() {
     let mut hits = 0;
     for _ in 0..1_000 {
         for line in &lines {
-            if line_is_failure(*line) {
+            if line_is_failure(line) {
                 hits += 1;
             }
         }

@@ -348,7 +348,7 @@ fn workspace_identity_failure_scope(
     cfg.workspace
         .values()
         .any(|overlay| overlay.mcp_serve.scopes.is_some())
-        .then(|| thegn_core::control::ScopeSet::empty())
+        .then(thegn_core::control::ScopeSet::empty)
 }
 
 fn workspace_block_has_scope_ceiling(cfg: &Config, key: &str) -> bool {

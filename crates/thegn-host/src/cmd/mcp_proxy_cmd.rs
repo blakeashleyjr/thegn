@@ -756,7 +756,7 @@ fn unwired_detected_in_with(
     ADAPTERS
         .iter()
         .filter(|a| hook_capable(a.kind))
-        .filter(|a| is_detected(*a))
+        .filter(|a| is_detected(a))
         .filter(|a| !is_wired(a, home, env, command))
         .map(|a| a.kind.to_string())
         .collect()

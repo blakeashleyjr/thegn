@@ -495,7 +495,7 @@ fn spawn_open_url_with(
 pub(crate) fn spawn_help_url(url: String) {
     spawn_help_url_with(
         url,
-        |url| open_url_detached(url),
+        open_url_detached,
         |url| crate::clipboard::copy(url).map_err(|error| error.to_string()),
     );
 }

@@ -647,7 +647,7 @@ fn verify_managed_home_cached(
         if let Ok(current) = crate::fsperm::ensure_private_dir_beneath(&anchor, &rel)
             && current
                 .identity_handle()
-                .is_ok_and(|id| &id == &cached.home_identity)
+                .is_ok_and(|id| id == cached.home_identity)
             && current
                 .open_regular_nofollow(OWNER_MANIFEST)
                 .and_then(|file| file.metadata())
@@ -685,7 +685,7 @@ fn verify_managed_home_cached(
         .is_ok_and(|current| {
             current
                 .identity_handle()
-                .is_ok_and(|id| &id == &home_identity)
+                .is_ok_and(|id| id == home_identity)
                 && current
                     .open_regular_nofollow(OWNER_MANIFEST)
                     .and_then(|file| file.metadata())

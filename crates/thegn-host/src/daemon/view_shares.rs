@@ -42,7 +42,7 @@ fn items(
     service_shares: &[crate::share::ShareView],
     service_forwards: &[crate::forward::ForwardView],
 ) -> (Vec<ShareViewItem>, bool) {
-    let owned = super::share_service::owned_ports(service_shares);
+    let _owned = super::share_service::owned_ports(service_shares);
     let recorded: std::collections::BTreeSet<(String, u16)> = shares
         .iter()
         .map(|row| (row.worktree.clone(), row.local_port))

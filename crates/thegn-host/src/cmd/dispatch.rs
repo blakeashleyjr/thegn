@@ -3198,6 +3198,7 @@ fn reap(cfg: &Config, apply: bool, json: bool) -> Result<()> {
 }
 
 #[cfg(test)]
+#[cfg(test)]
 pub(crate) fn apply_reap_plan(
     db: &Db,
     plan: &[pipeline_reap::Reap],
@@ -3775,6 +3776,7 @@ fn read_status(
 /// Load the bounded notes and full matching counts for one status page. Row
 /// mode gets the newest 20 notes for its one row; roster forms get only the
 /// latest note per row (the count comes from its own query).
+#[allow(clippy::type_complexity)]
 fn load_status_notes(
     db: &Db,
     rows: &[AgentDispatch],

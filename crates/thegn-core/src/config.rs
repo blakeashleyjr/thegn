@@ -1665,7 +1665,7 @@ fn resolve_recording_dir(dir: &str, home: Option<&Path>) -> Option<PathBuf> {
         return Some(PathBuf::from(dir));
     };
     let home = recording_home(home)?;
-    let rest = rest.trim_start_matches(|c: char| c == '/' || c == std::path::MAIN_SEPARATOR);
+    let rest = rest.trim_start_matches(['/', std::path::MAIN_SEPARATOR]);
     let mut path = home.to_path_buf();
     if !rest.is_empty() {
         path.push(rest);

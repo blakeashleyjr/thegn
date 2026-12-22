@@ -672,9 +672,8 @@ fn owner_group_scan(proc_root: &Path, pid: libc::pid_t) -> Option<bool> {
     for entry in entries {
         let entry = entry.ok()?;
         let name = entry.file_name();
-        if !name
-            .to_str()
-            .is_some_and(|name| name.parse::<libc::pid_t>().is_ok())
+        if name
+            .to_str().is_none_or(|name| name.parse::<libc::pid_t>().is_err())
         {
             continue;
         }

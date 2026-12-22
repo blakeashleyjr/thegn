@@ -10,7 +10,9 @@ use thegn_core::ci_log::CiLogEntry;
 use thegn_core::config::{CiAutofixMode, Config};
 use thegn_core::forge::{FetchedPr, Forge, PrRef};
 use thegn_core::pr_queue::{AgentAdmissionRefusal, Blocker, PrQueueFacts, PrqStatus};
-use thegn_core::store::{CacheStore, NotificationStore, WorkspaceStore, WorktreeAuxStore};
+use thegn_core::store::{CacheStore, NotificationStore, WorktreeAuxStore};
+#[cfg(test)]
+use thegn_core::store::WorkspaceStore;
 
 /// Consider one newly cached failed-job log.  Missing or stale context is
 /// surfaced as a deduplicated notification; it is never treated as permission

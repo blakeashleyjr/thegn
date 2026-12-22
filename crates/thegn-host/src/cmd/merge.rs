@@ -3086,7 +3086,6 @@ mod legacy_queue_tests {
     use super::{
         DrainEnqueueContext, enqueue_drain_candidates, legacy_row_checks, reset_legacy_row_checks,
     };
-    use anyhow::Result;
     use std::path::Path;
     use thegn_core::config::Config;
     use thegn_core::db::Db;

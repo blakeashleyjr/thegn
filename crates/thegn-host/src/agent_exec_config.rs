@@ -10,6 +10,7 @@ pub(crate) struct Preparation {
     pub(crate) notices: Vec<String>,
     pub(crate) failed: Vec<PathBuf>,
     pub(crate) pinned: Vec<PathBuf>,
+    #[allow(dead_code)]
     pub(crate) unpinnable: Vec<PathBuf>,
 }
 

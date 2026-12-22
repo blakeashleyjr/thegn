@@ -1044,7 +1044,7 @@ fn walk_agent_config_files_with_roots(
         }
         // Cycle guard for followed symlinked dirs: skip a dir we've already walked
         // (by resolved identity), and never walk a directory outside the roots.
-        let Some(canon) = resolved_within_roots(&cur, &roots) else {
+        let Some(canon) = resolved_within_roots(&cur, roots) else {
             continue;
         };
         if !seen.insert(canon) {
@@ -1071,7 +1071,7 @@ fn walk_agent_config_files_with_roots(
                 {
                     continue;
                 }
-                if resolved_within_roots(&path, &roots).is_some() {
+                if resolved_within_roots(&path, roots).is_some() {
                     stack.push(path);
                 }
             } else if md.is_file() {

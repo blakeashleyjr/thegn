@@ -3303,7 +3303,7 @@ fn stale_worktree_rows_with(
         let mut owned = path.starts_with(&owned_root);
         if !repo_registered && !owned {
             // Revalidate negative ownership against the current worktrees dir.
-            owned = path.starts_with(&identity(&config.worktrees_dir));
+            owned = path.starts_with(identity(&config.worktrees_dir));
         }
         if !repo_registered && !owned {
             stale.push(row);
@@ -9839,11 +9839,15 @@ mod mcp_binary_status_tests {
     #[test]
     fn mcp_doctor_sanitizes_binary_status_rows() {
         let mut cfg = Config::default();
-        let mut hostile = thegn_core::mcp::config::McpServerConfig::default();
-        hostile.command = vec!["missing\u{1b}[2J\rspoof".to_string()];
+        let hostile = thegn_core::mcp::config::McpServerConfig {
+            command: vec!["missing\u{1b}[2J\rspoof".to_string()],
+            ..Default::default()
+        };
         cfg.mcp_servers.insert("hostile".into(), hostile);
-        let mut secret = thegn_core::mcp::config::McpServerConfig::default();
-        secret.command = vec!["TOKEN=sentinel-status-credential".to_string()];
+        let secret = thegn_core::mcp::config::McpServerConfig {
+            command: vec!["TOKEN=sentinel-status-credential".to_string()],
+            ..Default::default()
+        };
         cfg.mcp_servers.insert("secret".into(), secret);
 
         let json = super::mcp_servers_json(&cfg);

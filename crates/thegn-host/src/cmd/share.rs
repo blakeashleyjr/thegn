@@ -783,7 +783,7 @@ fn list_lines_with_port(
         std::collections::BTreeSet::new();
     for row in rows {
         if row.provider == "tailscale"
-            && let Some(port) = row.public_url.as_deref().and_then(|url| port_of(url))
+            && let Some(port) = row.public_url.as_deref().and_then(&port_of)
         {
             recorded_tailscale.insert((row.worktree.as_str(), port));
         }

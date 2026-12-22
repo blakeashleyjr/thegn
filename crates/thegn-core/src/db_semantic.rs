@@ -106,7 +106,7 @@ impl SemanticStore for Db {
                 if let Some(new) = new_by_name.get(&key) {
                     for ((old_id, _), entity) in old.iter().zip(new.iter()) {
                         if old_id != &entity.id {
-                            remap_semantic_edges(&tx, old_id, &entity.id)?;
+                            remap_semantic_edges(tx, old_id, &entity.id)?;
                         }
                     }
                 }
@@ -164,7 +164,7 @@ impl SemanticStore for Db {
                 rows.collect::<rusqlite::Result<Vec<_>>>()?
             };
             if let [old_id] = old_ids.as_slice() {
-                remap_semantic_edges(&tx, old_id, &e.id)?;
+                remap_semantic_edges(tx, old_id, &e.id)?;
                 tx.execute("DELETE FROM sem_entity WHERE id=?1", params![old_id])?;
             }
             tx.execute(
@@ -1682,7 +1682,7 @@ mod tests {
         use crate::store::WorkspaceStore;
         use std::fs;
 
-        let mut db = Db::open_memory().unwrap();
+        let db = Db::open_memory().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let root_s = root.to_string_lossy().into_owned();

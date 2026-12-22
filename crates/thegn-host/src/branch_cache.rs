@@ -451,7 +451,7 @@ mod tests {
         // must drop a different key on every run.
         let first = cache.keys().next().cloned().expect("cache is full");
         let oldest = (0..CACHE_CAPACITY)
-            .map(|i| key(i))
+            .map(key)
             .find(|candidate| candidate != &first)
             .expect("a key other than the first iterated one");
         cache.get_mut(&oldest).expect("oldest key present").1 = base;
