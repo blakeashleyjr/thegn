@@ -2802,6 +2802,29 @@ where
             }
             // The server's attach-failure envelope (a JSON text frame).
             Some(Ok(Message::Text(text))) => return Err(attach_refusal(&text)),
+            // A refusal can also arrive as a Close frame (for example the
+            // daemon's connection cap); keep its code and reason.
+            Some(Ok(Message::Close(Some(frame)))) => {
+                // Reading the peer's Close only queues tungstenite's Close
+                // reply. Flush it under a bounded deadline so the daemon sees
+                // the closing handshake complete instead of a reset; a failed
+                // or timed-out flush must not replace the refusal diagnostic.
+                match tokio::time::timeout(HELLO_TIMEOUT, ws.flush()).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => tracing::debug!(
+                        target: "thegn::control",
+                        "attach close reply failed: {error}"
+                    ),
+                    Err(_) => tracing::debug!(
+                        target: "thegn::control",
+                        "attach close reply timed out"
+                    ),
+                }
+                return Err(anyhow!(
+                    "attach refused: {}",
+                    close_frame_description(&frame)
+                ));
+            }
             Some(Ok(_)) => continue, // ping/pong
             Some(Err(e)) => return Err(anyhow!("attach websocket error: {e}")),
             None => return Err(anyhow!("attach stream closed before the daemon's greeting")),
@@ -2827,6 +2850,42 @@ where
     })
     .await;
     Ok(())
+}
+
+/// Map a daemon Close frame to a stream outcome. Only a close without a status,
+/// a normal (1000) close or a going-away (1001) close is clean. The daemon
+/// closes with the policy code for revocation, layout revision gaps and its
+/// connection cap; those must not read as a successful end of the stream.
+fn close_frame_end(
+    frame: Option<&tokio_tungstenite::tungstenite::protocol::CloseFrame>,
+) -> StreamEnd {
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+    match frame {
+        None => StreamEnd::CleanClose,
+        Some(frame) if matches!(frame.code, CloseCode::Normal | CloseCode::Away) => {
+            StreamEnd::CleanClose
+        }
+        Some(frame) => StreamEnd::Protocol(close_frame_description(frame)),
+    }
+}
+
+/// A fixed-shape description of a peer Close frame. The reason is peer text:
+/// control characters are dropped and the length stays within the WebSocket
+/// close-reason limit.
+fn close_frame_description(frame: &tokio_tungstenite::tungstenite::protocol::CloseFrame) -> String {
+    let code = u16::from(frame.code);
+    let reason: String = frame
+        .reason
+        .as_str()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(123)
+        .collect();
+    if reason.is_empty() {
+        format!("daemon closed the stream (close code {code})")
+    } else {
+        format!("daemon closed the stream (close code {code}): {reason}")
+    }
 }
 
 /// Put the validated greeting into the stream before allowing the socket pump
@@ -2893,7 +2952,7 @@ where
                         }
                     }
                 }
-                Some(Ok(Message::Close(_))) => return StreamEnd::CleanClose,
+                Some(Ok(Message::Close(frame))) => return close_frame_end(frame.as_ref()),
                 None => return StreamEnd::TransportLost("websocket ended without a close frame".into()),
                 Some(Ok(Message::Text(_))) => return StreamEnd::Protocol("text message on control stream".into()),
                 Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => {
@@ -3117,23 +3176,25 @@ async fn send_origin_request(
             anyhow::Error::new(error).context("control HTTP request")
         }
     })?;
+    let status = response.status().as_u16();
+    if (300..400).contains(&status) {
+        // Do not parse or size-check a redirect body. The caller turns this
+        // into a fixed error, and dropping the response is sufficient to
+        // release it. This matches the unix/TCP transport, which classifies
+        // a redirect before it looks at the body.
+        return Ok((status, Value::Null));
+    }
     if response
         .content_length()
         .is_some_and(|len| len > max_body as u64)
     {
         return Err(ControlBoundError::ResponseTooLarge.into());
     }
-    let status = response.status().as_u16();
     let content_type = response
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
-    if (300..400).contains(&status) {
-        // Do not parse a redirect body. The caller turns this into a fixed
-        // error, and dropping the response is sufficient to release it.
-        return Ok((status, Value::Null));
-    }
     let mut response = response;
     let mut bytes: Vec<u8> = Vec::new();
     while let Some(chunk) = response
@@ -3520,6 +3581,150 @@ mod tests {
         assert!(
             server.await.unwrap(),
             "the attach pump must close its socket"
+        );
+    }
+
+    /// Serve one WebSocket that sends `close` as its first message. The
+    /// server task reports whether the client answered with a Close frame
+    /// before the socket ended.
+    async fn close_first_server(
+        close: Option<tokio_tungstenite::tungstenite::protocol::CloseFrame>,
+    ) -> (
+        Ws<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+        tokio::task::JoinHandle<bool>,
+    ) {
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            ws.send(Message::Close(close)).await.unwrap();
+            // A close reply is the only success: EOF or a protocol error
+            // means the client dropped the socket with the reply queued.
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                loop {
+                    match ws.next().await {
+                        Some(Ok(Message::Close(_))) => break true,
+                        Some(Ok(_)) => continue,
+                        Some(Err(_)) | None => break false,
+                    }
+                }
+            })
+            .await
+            .unwrap_or(false)
+        });
+        let (ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}"))
+            .await
+            .unwrap();
+        (ws, server)
+    }
+
+    fn policy_close(reason: &str) -> tokio_tungstenite::tungstenite::protocol::CloseFrame {
+        tokio_tungstenite::tungstenite::protocol::CloseFrame {
+            code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Policy,
+            reason: reason.into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn pump_reports_policy_close_as_failure_not_clean_close() {
+        // The daemon closes revoked, gapped and over-cap streams with the
+        // policy code. That must not end the stream as a success.
+        let (ws, server) =
+            close_first_server(Some(policy_close("pairing revoked or expired"))).await;
+        let (frames, _rx) = tokio_mpsc::channel(4);
+        let (_ctrl_tx, ctrl_rx) = tokio_mpsc::channel(1);
+        let end = pump_attach_inner(
+            ws,
+            &frames,
+            ctrl_rx,
+            StreamMode::Layout {
+                session: "s1".into(),
+            },
+            None,
+        )
+        .await;
+        match &end {
+            StreamEnd::Protocol(message) => {
+                assert!(message.contains("1008"), "{message}");
+                assert!(message.contains("pairing revoked or expired"), "{message}");
+            }
+            other => panic!("policy close must not be clean: {other:?}"),
+        }
+        assert!(!end.reconnects());
+        let _close_reply = server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pump_keeps_normal_and_statusless_close_clean() {
+        for close in [
+            None,
+            Some(tokio_tungstenite::tungstenite::protocol::CloseFrame {
+                code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Normal,
+                reason: "".into(),
+            }),
+            Some(tokio_tungstenite::tungstenite::protocol::CloseFrame {
+                code:
+                    tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Away,
+                reason: "".into(),
+            }),
+        ] {
+            let (ws, server) = close_first_server(close).await;
+            let (frames, _rx) = tokio_mpsc::channel(4);
+            let (_ctrl_tx, ctrl_rx) = tokio_mpsc::channel(1);
+            let end = pump_attach_inner(
+                ws,
+                &frames,
+                ctrl_rx,
+                StreamMode::Events {
+                    filter: FeedFilter::default(),
+                },
+                None,
+            )
+            .await;
+            assert_eq!(end, StreamEnd::CleanClose);
+            let _close_reply = server.await.unwrap();
+        }
+    }
+
+    #[test]
+    fn close_frame_description_strips_control_characters() {
+        let text = close_frame_description(&policy_close("bad\x1b[2Jreason\r\n"));
+        assert_eq!(
+            text,
+            "daemon closed the stream (close code 1008): bad[2Jreason"
+        );
+    }
+
+    #[tokio::test]
+    async fn start_attach_reports_close_before_hello_with_its_reason() {
+        let (ws, server) =
+            close_first_server(Some(policy_close("event stream connection limit reached"))).await;
+        let (frames, _rx) = tokio_mpsc::channel(4);
+        let (_ctrl_tx, ctrl_rx) = tokio_mpsc::channel(1);
+        let (end_tx, _end_rx) = tokio::sync::oneshot::channel();
+        let error = start_attach(
+            ws,
+            frames,
+            ctrl_rx,
+            StreamMode::Events {
+                filter: FeedFilter::default(),
+            },
+            None,
+            end_tx,
+        )
+        .await
+        .expect_err("a close before Hello is a refusal");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("event stream connection limit reached"),
+            "{message}"
+        );
+        assert!(
+            server.await.unwrap(),
+            "the client must answer the refusal Close with its own Close frame"
         );
     }
 
@@ -5370,6 +5575,54 @@ mod tests {
         assert_eq!(reply["authorization"], "Bearer route-token");
         assert_eq!(reply["worktree"], "/registered/remote");
         server.abort();
+    }
+
+    /// A redirect whose declared body exceeds the response cap is still
+    /// reported as a refused redirect on the HTTP-origin transport, as it is
+    /// on the unix/TCP transport, not as an oversized response.
+    #[tokio::test]
+    async fn http_origin_reports_oversized_redirect_as_redirect() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                let mut chunk = [0; 1024];
+                let n = stream.read(&mut chunk).await.unwrap();
+                assert!(n > 0, "client closed before request headers");
+                request.extend_from_slice(&chunk[..n]);
+            }
+            let body = "x".repeat(4096);
+            let response = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://build-host-1/elsewhere\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            // best-effort: the redirect client may drop the body right after
+            // reading the headers, closing the socket mid-write.
+            let _ = stream.write_all(response.as_bytes()).await;
+        });
+        let client = ControlClient::new(ControlAddr::HttpOrigin {
+            origin: format!("http://{addr}"),
+            token: "route-token".into(),
+        })
+        .with_limits(ControlLimits {
+            max_response_bytes: 64,
+            ..ControlLimits::default()
+        });
+        let error = client.health().await.expect_err("redirects are refused");
+        assert!(
+            error.downcast_ref::<ControlBoundError>().is_none(),
+            "an oversized redirect must not read as a size-limit failure: {error:#}"
+        );
+        let request = error
+            .downcast_ref::<ControlRequestError>()
+            .expect("a redirect is a refused control request");
+        assert_eq!(request.status(), 302);
+        assert_eq!(request.message(), "control endpoint redirect refused");
+        server.await.unwrap();
     }
 
     /// A redirect is an endpoint-contract error for both client transports.
