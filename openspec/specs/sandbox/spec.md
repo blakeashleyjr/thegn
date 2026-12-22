@@ -2033,6 +2033,23 @@ retryable). Retrying a failed host resumes from the failed step.
 - **THEN** the error surfaced in the panel/modal names the host, the step, and
   how to grant consent
 
+#### Scenario: Probed host data is terminal-safe
+
+- **WHEN** a host probe or a previously persisted capability record contains
+  terminal control characters in its OS or runtime version
+- **THEN** those characters are stripped before the values are stored or read
+  back, so `thegn host status`, `thegn host list`, the panel, and the Hosts
+  modal never print them
+
+#### Scenario: Only safe runtime socket paths are used
+
+- **WHEN** a probe reports a runtime socket path that is relative, contains
+  `?` or `#`, or carries whitespace or control characters, including from a
+  capability record persisted before this check
+- **THEN** the socket is discarded rather than appended to the `ssh://` daemon
+  URL, while an absolute URL-safe path such as
+  `/run/user/alice@example.com/podman/podman.sock` is retained
+
 #### Scenario: CLI provisions headlessly
 
 - **WHEN** `thegn host provision <name>` runs in a terminal
@@ -2081,6 +2098,30 @@ of the same name.
   bracketed literal takes the port after `]:`; bracketed spelling is retained
   for the SSH destination and file-transfer operands use brackets before
   appending `:path`
+
+#### Scenario: Unsafe host targets are rejected before persistence or use
+
+- **WHEN** the user adds or binds an SSH target or Iroh description whose
+  user, host, or ticket starts with `-`, contains whitespace or control
+  characters, or whose Iroh user contains `@`
+- **THEN** the add or bind fails before the target is persisted or passed to
+  ssh or dumbpipe, including for declarative `[host.*]` and previously
+  persisted definitions
+
+#### Scenario: Iroh ticket references resolve and validate at bind time
+
+- **WHEN** the user supplies `dumbpipe:env:VAR` or `dumbpipe:file:PATH`
+  (including a `file:` path containing spaces) or a declarative Iroh host uses
+  such a secret reference
+- **THEN** the reference is expanded at binding time and the resolved ticket
+  is validated like a literal ticket, and the path spelling is never passed to
+  dumbpipe
+
+#### Scenario: Iroh target errors never leak the ticket
+
+- **WHEN** add-host parsing or host binding rejects an Iroh user or ticket
+- **THEN** the reported error names the failing component and does not include
+  the ticket value or resolved ticket
 
 #### Scenario: Empty dumbpipe ticket is rejected before persistence
 
