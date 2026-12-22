@@ -221,10 +221,24 @@ impl JobSpec {
 
     /// Return the unmet feature names for this particular offering. The caller
     /// can include these directly in a rejection or placement trace.
+    ///
+    /// This rebuilds [`JobSpec::required_features`] on every call. A broker
+    /// comparing one spec against many offerings should compute that set once
+    /// and use [`JobSpec::unmet_features`] per offering instead.
     pub fn missing_features(&self, offered: &BTreeSet<String>) -> Vec<&'static str> {
-        self.required_features()
-            .into_iter()
-            .map(Feature::wire_name)
+        Self::unmet_features(&self.required_features(), offered)
+    }
+
+    /// Return the feature names in a precomputed `required` set (from
+    /// [`JobSpec::required_features`]) that `offered` does not provide, in the
+    /// same order as [`JobSpec::missing_features`].
+    pub fn unmet_features(
+        required: &BTreeSet<Feature>,
+        offered: &BTreeSet<String>,
+    ) -> Vec<&'static str> {
+        required
+            .iter()
+            .map(|feature| feature.wire_name())
             .filter(|name| !offered.contains(*name))
             .collect()
     }
@@ -259,6 +273,11 @@ impl JobSpec {
 }
 
 // Only hash(snapshot-relative-file) is defined for v0 key interpolation.
+//
+// The grammar is exactly `${hash(` FILE `)}` where FILE holds none of
+// `$ { } ( )`. Keeping the expression delimiters out of FILE gives every
+// parser the same reading whether it scans to the first `}`, matches braces
+// or recurses into `${` (THE-3878).
 fn check_cache_key(mut key: &str) -> Result<()> {
     while let Some((_, rest)) = key.split_once("${") {
         let (expression, remaining) = rest
@@ -268,6 +287,10 @@ fn check_cache_key(mut key: &str) -> Result<()> {
             .strip_prefix("hash(")
             .and_then(|s| s.strip_suffix(')'))
             .context("expected hash(file) in cache key")?;
+        ensure!(
+            !file.contains(['$', '{', '}', '(', ')']),
+            "cache key hash(file) must not contain `$`, `{{`, `}}`, `(` or `)`"
+        );
         ensure!(
             !file.ends_with('/'),
             "cache key hash expects a snapshot-relative file"
@@ -319,7 +342,7 @@ const MAX_GUEST_PATH_BYTES: usize = 1024;
 const MAX_GUEST_COMPONENT_BYTES: usize = 255;
 
 // Lexical check only. The executor separately confines symlink resolution.
-fn check_path(path: &str, guest_home: bool) -> Result<()> {
+pub(crate) fn check_path(path: &str, guest_home: bool) -> Result<()> {
     let relative = if guest_home {
         path.strip_prefix("~/").unwrap_or(path)
     } else {

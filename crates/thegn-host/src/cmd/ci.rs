@@ -149,6 +149,8 @@ fn cancellable_client(
     }
 }
 
+/// How often the waiting thread re-checks the interrupt flag. A signal handler
+/// can only set an atomic, so that half stays a poll; completion does not.
 const INTERRUPT_POLL: Duration = Duration::from_millis(25);
 
 fn run_interruptible<T: Send + 'static>(
@@ -156,17 +158,45 @@ fn run_interruptible<T: Send + 'static>(
     fired: impl Fn() -> bool,
     op: impl FnOnce() -> T + Send + 'static,
 ) -> (T, bool) {
+    run_interruptible_every(INTERRUPT_POLL, cancel, fired, op)
+}
+
+/// `run_interruptible` with the interrupt re-check interval supplied. The
+/// worker wakes the waiter the moment it returns (or unwinds), so `poll` bounds
+/// only how late an interrupt is noticed, never how late completion is.
+fn run_interruptible_every<T: Send + 'static>(
+    poll: Duration,
+    cancel: &Arc<AtomicBool>,
+    fired: impl Fn() -> bool,
+    op: impl FnOnce() -> T + Send + 'static,
+) -> (T, bool) {
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
     let handle = thegn_core::thread_name::spawn_named("thegn-ci-mutate", move || {
         crate::platform::qos::set_self(crate::platform::qos::Qos::Interactive);
+        // Dropped when `op` returns or panics: that disconnect is the wake-up.
+        let _done = done_tx;
         op()
     });
     let mut interrupted = false;
-    while !handle.is_finished() {
+    // Check before blocking: an interrupt recorded before the wait still wins
+    // even if the worker completes before the first poll.
+    if fired() {
+        cancel.store(true, Ordering::SeqCst);
+        interrupted = true;
+    }
+    while matches!(
+        done_rx.recv_timeout(poll),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+    ) {
         if !interrupted && fired() {
             cancel.store(true, Ordering::SeqCst);
             interrupted = true;
         }
-        std::thread::sleep(INTERRUPT_POLL);
+    }
+    // Completion can race with an interrupt during the final wait.
+    if !interrupted && fired() {
+        cancel.store(true, Ordering::SeqCst);
+        interrupted = true;
     }
     match handle.join() {
         Ok(value) => (value, interrupted),
@@ -213,6 +243,43 @@ fn shared_cache_branch<'a>(requested: Option<&'a str>, current: Option<&str>) ->
 const NO_CI_PROVIDER_MESSAGE: &str =
     "no CI provider for this worktree (set [ci] provider, or check the remote)";
 
+/// The `ci_runs_cache` envelope for the rows just fetched, with the rows handed
+/// back for printing. The envelope owns its rows, so it takes the list by
+/// value and returns it instead of cloning up to `MAX_CI_RUNS` runs.
+fn run_cache_json(
+    runs: Vec<CiRun>,
+    discarded_rows: usize,
+    context: Option<&str>,
+) -> (String, Vec<CiRun>) {
+    let cache = thegn_core::ci::CiRunCache {
+        runs,
+        discarded_rows,
+        context: context.unwrap_or_default().to_string(),
+    };
+    let json = serde_json::to_string(&cache).unwrap_or_default();
+    (json, cache.runs)
+}
+
+/// Warm the cache the native panel reads from the same fetch; best-effort.
+fn warm_shared_cache(
+    wt: &std::path::Path,
+    cache_branch: &str,
+    runs: Vec<CiRun>,
+    discarded_rows: usize,
+    context: Option<&str>,
+) -> Vec<CiRun> {
+    let Ok(db) = Db::open() else {
+        return runs;
+    };
+    let (json, runs) = run_cache_json(runs, discarded_rows, context);
+    if let Err(error) =
+        crate::ci_refresh::put_ci_cache_write_through(&db, wt, cache_branch, &json, context)
+    {
+        tracing::debug!(target: "thegn::ci", %error, "could not update cached CI runs");
+    }
+    runs
+}
+
 fn no_provider_json() -> serde_json::Value {
     serde_json::json!({
         "error": NO_CI_PROVIDER_MESSAGE,
@@ -258,7 +325,7 @@ fn runs(
     let cache_branch = shared_cache_branch(branch_q, current_branch.as_deref());
     match client.runs(&loc, branch_q, limit) {
         Ok(result) => {
-            let runs = result.runs;
+            let mut runs = result.runs;
             if result.discarded_rows > 0 {
                 msg::warn(&format!(
                     "CI provider omitted {} malformed run row(s)",
@@ -273,51 +340,33 @@ fn runs(
                     }));
                 }
                 // Still warm the cache the native panel reads — same fetch.
-                if let Some(cache_branch) = cache_branch
-                    && let Ok(db) = Db::open()
-                {
-                    let json = serde_json::to_string(&thegn_core::ci::CiRunCache {
-                        runs: runs.clone(),
-                        discarded_rows: result.discarded_rows,
-                        context: context.clone().unwrap_or_default(),
-                    })
-                    .unwrap_or_default();
-                    if let Err(error) = crate::ci_refresh::put_ci_cache_write_through(
-                        &db,
+                if let Some(cache_branch) = cache_branch {
+                    runs = warm_shared_cache(
                         &wt,
                         cache_branch,
-                        &json,
+                        runs,
+                        result.discarded_rows,
                         context.as_deref(),
-                    ) {
-                        tracing::debug!(target: "thegn::ci", %error, "could not update cached CI runs");
-                    }
+                    );
                 }
                 return super::emit_json(&runs);
+            }
+            // Warm the cache the native panel reads, including an empty
+            // complete fetch so a stale row is replaced.
+            if result.discarded_rows == 0
+                && let Some(cache_branch) = cache_branch
+            {
+                runs = warm_shared_cache(
+                    &wt,
+                    cache_branch,
+                    runs,
+                    result.discarded_rows,
+                    context.as_deref(),
+                );
             }
             if runs.is_empty() {
                 outln!("no CI runs found");
                 return Ok(());
-            }
-            // Warm the cache the native panel reads.
-            if result.discarded_rows == 0
-                && let Some(cache_branch) = cache_branch
-                && let Ok(db) = Db::open()
-            {
-                let json = serde_json::to_string(&thegn_core::ci::CiRunCache {
-                    runs: runs.clone(),
-                    discarded_rows: result.discarded_rows,
-                    context: context.clone().unwrap_or_default(),
-                })
-                .unwrap_or_default();
-                if let Err(error) = crate::ci_refresh::put_ci_cache_write_through(
-                    &db,
-                    &wt,
-                    cache_branch,
-                    &json,
-                    context.as_deref(),
-                ) {
-                    tracing::debug!(target: "thegn::ci", %error, "could not update cached CI runs");
-                }
             }
             for r in &runs {
                 outln!("{}", format_run_row(r));
@@ -356,7 +405,7 @@ fn log_json(
         "worktree": entry.worktree,
         "run_id": entry.run_id,
         "job_id": entry.job_id,
-        "logs": [entry.clone()],
+        "logs": [entry],
         "source": source,
         "fetched_at": entry.fetched_at,
         "truncated": entry.truncated,
@@ -708,7 +757,7 @@ fn detect_lines(detected: &[ci::CiConfig]) -> Vec<String> {
 
 fn render_log_output(text: &str, truncated: bool, tail_lines: usize) -> String {
     let sanitized = inert_controls(text);
-    let mut output = String::new();
+    let mut output = String::with_capacity(sanitized.len() + 128);
     if truncated {
         if thegn_core::ci_log::is_failure_window(text) {
             writeln!(
@@ -721,11 +770,9 @@ fn render_log_output(text: &str, truncated: bool, tail_lines: usize) -> String {
                 .expect("writing to String cannot fail");
         }
     }
-    let log = thegn_core::ci::CiLog {
-        text: text.to_string(),
-        truncated,
-    };
-    if let Some(line) = log.first_failure_line() {
+    // Scan the borrowed text: building a `CiLog` to ask this copied the whole
+    // log (up to `HARD_MAX_LOG_BYTES`) for one line number.
+    if let Some(line) = text.lines().position(ci::line_is_failure) {
         writeln!(output, ">> first failure at line {}", line + 1)
             .expect("writing to String cannot fail");
     }
@@ -1008,6 +1055,207 @@ mod tests {
     }
 
     #[test]
+    fn finished_mutation_does_not_wait_out_the_interrupt_poll() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let started = std::time::Instant::now();
+        let result = run_interruptible_every(
+            Duration::from_secs(5),
+            &cancel,
+            || false,
+            || {
+                // Long enough that the waiter is already blocked.
+                std::thread::sleep(Duration::from_millis(50));
+                7
+            },
+        );
+
+        assert_eq!(result, (7, false));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "completion must wake the waiter, not the next poll: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn interrupt_recorded_before_the_wait_is_reported_with_a_fast_worker() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let result = run_interruptible(&cancel, || true, || 7);
+
+        assert_eq!(result, (7, true));
+        assert!(cancel.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn interrupt_arriving_during_the_final_wait_is_reported() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let checks = AtomicUsize::new(0);
+        let result = run_interruptible_every(
+            Duration::from_secs(5),
+            &cancel,
+            || checks.fetch_add(1, Ordering::SeqCst) > 0,
+            || {
+                std::thread::sleep(Duration::from_millis(20));
+                7
+            },
+        );
+
+        assert_eq!(result, (7, true));
+        assert!(cancel.load(Ordering::SeqCst));
+        assert_eq!(checks.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    #[should_panic(expected = "ci mutation boom")]
+    fn panicking_mutation_wakes_the_waiter_and_propagates() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let _: ((), bool) = run_interruptible_every(
+            Duration::from_secs(5),
+            &cancel,
+            || false,
+            || panic!("ci mutation boom"),
+        );
+    }
+
+    #[test]
+    fn run_cache_json_hands_back_the_rows_it_serialized() {
+        let runs = vec![
+            CiRun {
+                id: "11".into(),
+                name: "build".into(),
+                ..Default::default()
+            },
+            CiRun {
+                id: "12".into(),
+                name: "test".into(),
+                ..Default::default()
+            },
+        ];
+        let (json, returned) = run_cache_json(runs.clone(), 0, Some("github:example.test/o/r"));
+        assert_eq!(returned, runs);
+        let cache = ci::decode_run_cache(&json).expect("cache envelope decodes");
+        assert_eq!(cache.runs, runs);
+        assert_eq!(cache.discarded_rows, 0);
+        assert_eq!(cache.context, "github:example.test/o/r");
+
+        let (json, _) = run_cache_json(Vec::new(), 0, None);
+        assert_eq!(ci::decode_run_cache(&json).unwrap().context, "");
+
+        let payload = "x".repeat(8 * 1024);
+        let large_runs = || {
+            (0..8)
+                .map(|index| CiRun {
+                    id: format!("{index}-{payload}"),
+                    name: payload.clone(),
+                    title: payload.clone(),
+                    event: payload.clone(),
+                    branch: payload.clone(),
+                    sha: payload.clone(),
+                    status_raw: payload.clone(),
+                    url: payload.clone(),
+                    started_at: Some(payload.clone()),
+                    finished_at: Some(payload.clone()),
+                    ..Default::default()
+                })
+                .collect::<Vec<_>>()
+        };
+        let context = "github:example.test/o/r";
+        let baseline_cache = thegn_core::ci::CiRunCache {
+            runs: large_runs(),
+            discarded_rows: 0,
+            context: context.to_string(),
+        };
+        let (baseline_json, baseline) = crate::proc_workload_alloc::measure(|| {
+            serde_json::to_string(&baseline_cache).expect("baseline cache serializes")
+        });
+        drop(baseline_cache);
+        let ((json, returned), actual) =
+            crate::proc_workload_alloc::measure(|| run_cache_json(large_runs(), 0, Some(context)));
+        assert_eq!(returned, large_runs());
+        assert_eq!(json, baseline_json);
+        assert!(
+            actual.requested_bytes < baseline.requested_bytes + 16 * 1024,
+            "run_cache_json must not deep-clone the run list: baseline={} actual={}",
+            baseline.requested_bytes,
+            actual.requested_bytes
+        );
+    }
+
+    #[test]
+    fn human_log_output_marks_the_first_failure_line() {
+        let text = "setup ok\nstill ok\nerror: boom\nerror: later\n";
+        let rendered = render_log_output(text, false, 20);
+        assert!(
+            rendered.starts_with(">> first failure at line 3\n"),
+            "{rendered:?}"
+        );
+        let expected = ci::CiLog {
+            text: text.to_string(),
+            truncated: false,
+        }
+        .first_failure_line();
+        assert_eq!(expected, Some(2));
+        assert!(rendered.ends_with(text));
+        assert!(!render_log_output("all good\n", false, 20).contains("first failure"));
+
+        let mut large = String::from("##[error] boom\n");
+        while large.len() < 256 * 1024 {
+            large.push_str("ordinary log output without markers\n");
+        }
+        let (rendered, counts) =
+            crate::proc_workload_alloc::measure(|| render_log_output(&large, false, 20));
+        assert!(rendered.starts_with(">> first failure at line 1\n"));
+        assert!(rendered.ends_with(&large));
+        // The sanitizer allocates one buffer of text.len() and the returned
+        // output allocates text.len() + 128; a restored throwaway CiLog would
+        // add another text.len().
+        let budget = (large.len() * 2 + 1024) as u64;
+        assert!(
+            counts.requested_bytes <= budget,
+            "render_log_output must not copy the log text: {} bytes > {budget} ({counts:?})",
+            counts.requested_bytes
+        );
+    }
+
+    #[test]
+    fn log_json_embeds_the_entry_once_with_its_text() {
+        let entry = thegn_core::ci_log::CiLogEntry {
+            run_id: "1".into(),
+            job_id: "2".into(),
+            text: "line one\nline two\n".into(),
+            truncated: true,
+            ..Default::default()
+        };
+        let value = log_json(&entry, "cache", &[]);
+        assert_eq!(value["logs"].as_array().map(Vec::len), Some(1));
+        assert_eq!(value["logs"][0], serde_json::to_value(&entry).unwrap());
+        assert_eq!(value["truncated"], true);
+
+        let large_entry = thegn_core::ci_log::CiLogEntry {
+            run_id: "1".into(),
+            job_id: "2".into(),
+            text: "line one\n".repeat(32 * 1024),
+            truncated: true,
+            ..Default::default()
+        };
+        let (value, counts) =
+            crate::proc_workload_alloc::measure(|| log_json(&large_entry, "cache", &[]));
+        assert_eq!(
+            value["logs"][0]["text"].as_str(),
+            Some(large_entry.text.as_str())
+        );
+        assert_eq!(value["truncated"], true);
+        // The serialized Value owns one copy of the text; a restored
+        // `entry.clone()` would allocate a second full copy.
+        let budget = (large_entry.text.len() + 32 * 1024) as u64;
+        assert!(
+            counts.requested_bytes <= budget,
+            "log_json must not clone the entry text: {} bytes > {budget} ({counts:?})",
+            counts.requested_bytes
+        );
+    }
+
+    #[test]
     fn interrupted_message_does_not_claim_success() {
         let message = interrupted_message("cancel");
 
@@ -1043,6 +1291,66 @@ mod tests {
             log_json(&entry, "cache", &[])["warnings"],
             serde_json::json!([])
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test-only: runs git init/remote in a temp repo, never on the event loop"
+    )]
+    fn runs_human_empty_result_refreshes_current_branch_cache() {
+        let gh_bin = tempfile::tempdir().unwrap();
+        let gh = gh_bin.path().join("gh");
+        std::fs::write(&gh, "#!/bin/sh\nexit 1\n").unwrap();
+        thegn_core::fsperm::make_executable_for_test(&gh).unwrap();
+        let path = format!(
+            "{}:{}",
+            gh_bin.path().display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let _state = thegn_core::testenv::IsolatedState::with_env(&[("PATH", &path)]);
+
+        let worktree = tempfile::tempdir().unwrap();
+        for args in [
+            &["init", "-q", "-b", "feature"][..],
+            &["remote", "add", "origin", "https://github.com/o/b.git"][..],
+        ] {
+            let status = thegn_core::util::git_cmd(worktree.path())
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+        let script = r#"#!/bin/sh
+case " $* " in
+  *" api user "*) printf '41\n' ;;
+  *) printf '[]\n' ;;
+esac
+"#;
+        std::fs::write(&gh, script).unwrap();
+        thegn_core::fsperm::make_executable_for_test(&gh).unwrap();
+
+        runs(
+            &Config::default(),
+            Some(worktree.path().display().to_string()),
+            Some("feature".into()),
+            None,
+            false,
+        )
+        .unwrap();
+
+        let key = GitLoc::worktree_cache_key(worktree.path());
+        let db = Db::open().unwrap();
+        use thegn_core::store::CacheStore;
+        let (json, branch, _) = db
+            .get_ci_cache_entry(&key)
+            .unwrap()
+            .expect("empty run list refreshes the cache");
+        assert_eq!(branch, "feature");
+        let cache: thegn_core::ci::CiRunCache = serde_json::from_str(&json).unwrap();
+        assert!(cache.runs.is_empty());
     }
 
     #[cfg(unix)]

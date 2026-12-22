@@ -1,7 +1,7 @@
 //! Durable, credential-free provenance for cloned workspace destinations.
 
 use anyhow::{Result, bail};
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 
 use crate::db::Db;
 
@@ -164,7 +164,10 @@ impl Db {
         owner_alive: &dyn Fn(u32) -> bool,
     ) -> Result<bool> {
         validate_new_clone_provenance(new)?;
-        let tx = self.conn().unchecked_transaction()?;
+        // Immediate: the row check and the takeover write are one read-then-write
+        // unit; a deferred transaction can fail the upgrade with
+        // SQLITE_BUSY_SNAPSHOT instead of waiting out the busy timeout.
+        let tx = Transaction::new_unchecked(self.conn(), TransactionBehavior::Immediate)?;
         let existing: Option<(String, Option<i64>)> = tx
             .query_row(
                 "SELECT state, clone_pid FROM workspace_clone_provenance WHERE dest=?1",
@@ -302,7 +305,10 @@ impl Db {
         own_pid: u32,
         owner_alive: &dyn Fn(u32) -> bool,
     ) -> Result<usize> {
-        let tx = self.conn().unchecked_transaction()?;
+        // Immediate: this reads the cloning rows and then updates them; a
+        // deferred transaction cannot upgrade a stale snapshot under WAL
+        // contention and fails instead of waiting out the busy timeout.
+        let tx = Transaction::new_unchecked(self.conn(), TransactionBehavior::Immediate)?;
         let rows = {
             let mut statement = tx.prepare(
                 "SELECT dest, clone_pid FROM workspace_clone_provenance
@@ -907,6 +913,79 @@ mod tests {
                 .validated_at
                 .is_some()
         );
+    }
+
+    #[test]
+    fn begin_holds_the_write_lock_across_its_read_and_takeover() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("clone-provenance.sqlite");
+        let dest = dir.path().join("r").to_string_lossy().into_owned();
+        let db = Db::open_at(&path).unwrap();
+        assert!(
+            db.begin_clone_provenance(&new(&dest, 11), &|_| false)
+                .unwrap()
+        );
+        let other = rusqlite::Connection::open(&path).unwrap();
+        other.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let took_over = db
+            .begin_clone_provenance(&new(&dest, 22), &|pid| {
+                assert_eq!(pid, 11);
+                let other_write = other.execute(
+                    "UPDATE workspace_clone_provenance SET label='moved' WHERE dest=?1",
+                    [dest.as_str()],
+                );
+                let busy = matches!(
+                    &other_write,
+                    Err(rusqlite::Error::SqliteFailure(code, _))
+                        if code.code == rusqlite::ErrorCode::DatabaseBusy
+                );
+                assert!(
+                    busy,
+                    "the row check and takeover must already hold the write lock: {other_write:?}"
+                );
+                false
+            })
+            .unwrap();
+        assert!(took_over);
+        let row = db.clone_provenance(&dest).unwrap().unwrap();
+        assert_eq!(row.clone_pid, Some(22));
+        assert_eq!(row.label, "r");
+    }
+
+    #[test]
+    fn abandon_dead_holds_the_write_lock_across_its_read_and_updates() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("clone-provenance.sqlite");
+        let dest = dir.path().join("dead").to_string_lossy().into_owned();
+        let db = Db::open_at(&path).unwrap();
+        assert!(
+            db.begin_clone_provenance(&new(&dest, 11), &|_| false)
+                .unwrap()
+        );
+        let other = rusqlite::Connection::open(&path).unwrap();
+        other.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let changed = db
+            .abandon_dead_clone_provenance(999, &|pid| {
+                assert_eq!(pid, 11);
+                let other_write = other.execute(
+                    "UPDATE workspace_clone_provenance SET label='moved' WHERE dest=?1",
+                    [dest.as_str()],
+                );
+                let busy = matches!(
+                    &other_write,
+                    Err(rusqlite::Error::SqliteFailure(code, _))
+                        if code.code == rusqlite::ErrorCode::DatabaseBusy
+                );
+                assert!(
+                    busy,
+                    "reconciliation must already hold the write lock: {other_write:?}"
+                );
+                false
+            })
+            .unwrap();
+        assert_eq!(changed, 1);
+        let row = db.clone_provenance(&dest).unwrap().unwrap();
+        assert_eq!(row.state, CloneProvenanceState::Abandoned);
     }
 
     #[test]
