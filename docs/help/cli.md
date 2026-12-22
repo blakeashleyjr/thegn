@@ -465,6 +465,9 @@ it. A QR wider than the terminal is refused and nothing is stored. On the
 receiving peer,
 `thegn pair direct redeem <name> --invitation-file <path>` saves the token via
 the OS keyring or protected secret-file fallback without printing it. The
+client rejects malformed, wrong-kind, or mismatched pairing tokens and scopes
+outside the protocol vocabulary, and redacts credential-shaped tokens echoed in
+peer metadata from both human and JSON output. The
 saved profile can reconnect with `thegn pair direct me <name>`; server-side
 `thegn pair revoke <pairing-id>` continues to revoke the token.
 On the same LAN, use an address reachable by the receiving machine. Across

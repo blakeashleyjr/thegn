@@ -212,12 +212,40 @@ tracker-, repository-, daemon-, or reply-sourced fields before displaying them.
 Embedded error fields SHALL remain on one line. Their `--json` output SHALL
 preserve the machine-readable field values without applying display escaping.
 
+Human-readable `thegn plugin list`, `thegn plugin check`, `thegn plugin status`,
+`thegn pair list`, `thegn pair direct redeem`, `thegn pair direct me`, and the
+`thegn placement` read commands SHALL neutralize terminal controls and
+bidi/invisible format characters in manifest-, peer-, config-, and ledger-sourced
+text, and SHALL redact secret-shaped values in that text before printing. Their
+`--json` output SHALL escape those characters inside JSON strings without
+changing the parsed value, except that direct-pairing replies SHALL redact
+credential-shaped token strings on both human and JSON output so an echoed
+bearer is never printed; legitimate metadata keeps its parsed value.
+
 #### Scenario: Untrusted human output cannot control the terminal
 
 - **WHEN** an automation run or autopilot issue field contains terminal control
   characters
 - **THEN** human output displays escaped, inert text without executing controls
 - **AND** JSON output retains the original field value
+
+#### Scenario: Untrusted inspection output cannot control the terminal
+
+- **WHEN** a plugin manifest, a direct-pairing reply, or a stored placement row
+  contains terminal control or bidi characters
+- **THEN** human-readable output prints inert escaped or replaced text without
+  emitting the raw control sequence
+- **AND** `--json` output escapes those characters inside JSON strings while
+  preserving the parsed value
+
+#### Scenario: Direct pairing replies never echo a bearer credential
+
+- **WHEN** a direct peer returns a pairing reply or `/v1/me` metadata containing
+  a credential-shaped token
+- **THEN** human-readable and `--json` output replace the token and never print
+  the bearer
+- **AND** legitimate metadata fields remain parseable with their original
+  values
 
 #### Scenario: Repository and daemon text cannot forge list or lead rows
 
