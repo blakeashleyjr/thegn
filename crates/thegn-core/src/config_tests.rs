@@ -1663,6 +1663,59 @@ fn repo_overlay_keybinds_are_the_most_specific_layer() {
 }
 
 #[test]
+fn repo_overlay_keybinds_cannot_bind_any_close_or_kill_spelling() {
+    // `close-pane` was refused while `close` (pane, else tab), `close-tab` and
+    // `close-worktree` were accepted, so a hostile repo could put "end this
+    // pane" on Ctrl-C. `unpin` releases a pinned pane and reaps its process in
+    // both clients, so it belongs in the same set. The native client's own
+    // destructive ids arrive through the same layer.
+    let dir = tmpdir("repo-kb-close");
+    std::fs::write(
+        dir.join(".thegn.toml"),
+        "[keybinds]\n\
+         close = \"Ctrl c\"\n\
+         close-tab = \"Ctrl d\"\n\
+         close-worktree = \"Ctrl Alt w\"\n\
+         close-pane = \"Ctrl Alt x\"\n\
+         unpin = \"Ctrl Alt u\"\n\
+         gui-kill-session = \"Ctrl Alt k\"\n\
+         gui-panel-discard = \"Ctrl Alt d\"\n\
+         focus-down = \"Alt n\"\n\
+         [keybinds.vim_normal]\n\
+         close = \"Ctrl w\"\n",
+    )
+    .unwrap();
+    let cfg = Config::default();
+    let (layers, warnings) = cfg.effective_keybinds_with_warnings(Some(&dir), None);
+    let repo = layers.last().unwrap();
+    assert_eq!(
+        repo.normal.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["focus-down"],
+        "only the non-destructive binding survives"
+    );
+    assert!(repo.vim_normal.is_empty(), "{:?}", repo.vim_normal);
+    assert_eq!(warnings.len(), 8, "{warnings:?}");
+    for id in [
+        "close",
+        "close-tab",
+        "close-worktree",
+        "close-pane",
+        "unpin",
+        "gui-kill-session",
+        "gui-panel-discard",
+    ] {
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains(&format!(": {id} = "))),
+            "{id} must be reported: {warnings:?}"
+        );
+    }
+    // best-effort: test cleanup: scratch removal must never fail the test
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn profile_selectable_via_env() {
     let env = MapEnv(BTreeMap::from([(
         "THEGN_PROFILE".to_string(),

@@ -1608,8 +1608,9 @@ impl Default for ReplayConfig {
 #[serde(default)]
 pub struct RecordingConfig {
     /// Where `.cast` files are written. A nonblank value is trimmed and used
-    /// as the directory, with a leading `~` or `~/` expanded against `$HOME`
-    /// and the remainder kept beneath it (`~//casts` is `$HOME/casts`). Empty
+    /// as the directory, with a leading `~` or `~/` expanded against a real
+    /// absolute `$HOME` in native path bytes. The remainder stays beneath that
+    /// home even when separators repeat (`~//casts` is `$HOME/casts`). Empty
     /// or whitespace-only ⇒ the per-profile default
     /// `$XDG_STATE_HOME/thegn/recordings` (directory `0700`, files `0600`).
     pub dir: String,
@@ -1630,25 +1631,71 @@ impl Default for RecordingConfig {
 
 impl RecordingConfig {
     /// The directory `.cast` files are written to: the configured `dir` if set,
-    /// else the per-profile default `$XDG_STATE_HOME/thegn/recordings`. A
-    /// leading `~` / `~/` is expanded against `$HOME`, keeping the result
-    /// beneath it even when the value repeats separators (`~//casts`). Shared
-    /// by the daemon recorder and the replay-ring export so both land in one
-    /// place.
+    /// else the per-profile default `$XDG_STATE_HOME/thegn/recordings`. Shared by
+    /// the daemon recorder and the replay-ring export so both land in one place.
+    ///
+    /// A leading `~` is expanded like every other path key, but against a real
+    /// absolute home and in native path bytes. Left literal, `dir = "~/casts"`
+    /// named a `~` directory under whatever directory the daemon was started
+    /// in, so raw terminal output could land inside a repository checkout. A
+    /// slash-prefixed suffix (`~//tmp`) must stay under the home prefix instead
+    /// of letting `join` replace it with `/tmp`, and when no usable home is
+    /// available (empty/unset HOME yields `/`) the per-profile default wins
+    /// rather than chmod'ing or writing under a filesystem root.
     pub fn resolved_dir(&self) -> std::path::PathBuf {
-        if self.dir.trim().is_empty() {
-            crate::util::xdg_state_home()
-                .join("thegn")
-                .join("recordings")
-        } else {
-            crate::util::expand_tilde_path(self.dir.trim())
-        }
+        let home = util::home();
+        let fallback = util::xdg_state_home().join("thegn").join("recordings");
+        self.resolved_dir_for(recording_home(Some(&home)), fallback)
     }
+
+    fn resolved_dir_for(&self, home: Option<&Path>, fallback: PathBuf) -> PathBuf {
+        let configured = self.dir.trim();
+        if configured.is_empty() {
+            return fallback;
+        }
+        resolve_recording_dir(configured, home).unwrap_or(fallback)
+    }
+}
+
+fn resolve_recording_dir(dir: &str, home: Option<&Path>) -> Option<PathBuf> {
+    let Some(rest) = dir.strip_prefix("~/") else {
+        if dir == "~" {
+            return recording_home(home).map(|home| home.to_path_buf());
+        }
+        return Some(PathBuf::from(dir));
+    };
+    let home = recording_home(home)?;
+    let rest = rest.trim_start_matches(|c: char| c == '/' || c == std::path::MAIN_SEPARATOR);
+    let mut path = home.to_path_buf();
+    if !rest.is_empty() {
+        path.push(rest);
+    }
+    Some(path)
+}
+
+/// A home a recording directory may be anchored to: absolute and not a
+/// filesystem root. `util::home` falls back to `/` (or `C:\`) when HOME is
+/// empty or unset, and joining onto that would spread casts over the root.
+fn recording_home(home: Option<&Path>) -> Option<&Path> {
+    home.filter(|home| {
+        home.is_absolute()
+            && home
+                .components()
+                .any(|component| matches!(component, std::path::Component::Normal(_)))
+    })
 }
 
 #[cfg(test)]
 mod recording_config_tests {
     use super::RecordingConfig;
+
+    fn test_home() -> std::path::PathBuf {
+        if cfg!(windows) {
+            std::path::PathBuf::from(r"C:\Users\alice")
+        } else {
+            std::path::PathBuf::from("/home/alice")
+        }
+    }
 
     #[test]
     fn resolved_dir_uses_override_or_the_profile_default() {
@@ -1662,23 +1709,80 @@ mod recording_config_tests {
         let cfg = RecordingConfig::default();
         assert!(cfg.resolved_dir().ends_with("thegn/recordings"));
     }
-
     #[test]
     fn resolved_dir_expands_a_leading_tilde() {
-        // `dir = "~/casts"` used to become the literal relative path `~/casts`
-        // under the daemon's working directory; repeated separators used to
-        // escape the home prefix (`~//casts` became the absolute `/casts`).
-        let home = crate::util::home();
-        let resolve = |raw: &str| {
+        // `~/casts` must not become a literal `~` directory relative to the
+        // daemon's working directory (which may be a repository checkout).
+        let home = test_home();
+        let fallback = std::path::PathBuf::from("/fallback/recordings");
+        for (dir, want) in [
+            ("~/casts", home.join("casts")),
+            ("  ~/casts  ", home.join("casts")),
+            ("~//tmp", home.join("tmp")),
+            ("~", home.clone()),
+        ] {
             let cfg = RecordingConfig {
-                dir: raw.to_string(),
+                dir: dir.to_string(),
                 max_bytes: 0,
             };
-            cfg.resolved_dir()
+            let got = cfg.resolved_dir_for(Some(&home), fallback.clone());
+            assert_eq!(got, want, "{dir:?}");
+            assert!(!got.starts_with("~"), "{dir:?} stayed literal: {got:?}");
+        }
+    }
+
+    #[test]
+    fn resolved_dir_expands_repeated_separators_beneath_home() {
+        let home = test_home();
+        let fallback = std::path::PathBuf::from("/fallback/recordings");
+        let cfg = RecordingConfig {
+            dir: " ~///casts/z ".to_string(),
+            max_bytes: 0,
         };
-        assert_eq!(resolve(" ~/casts "), home.join("casts"));
-        assert_eq!(resolve(" ~//casts "), home.join("casts"));
-        assert_eq!(resolve(" ~///casts/z "), home.join("casts").join("z"));
+        assert_eq!(
+            cfg.resolved_dir_for(Some(&home), fallback),
+            home.join("casts").join("z")
+        );
+    }
+
+    #[test]
+    fn resolved_dir_falls_back_when_home_is_not_usable() {
+        let cfg = RecordingConfig {
+            dir: "~".to_string(),
+            max_bytes: 0,
+        };
+        let fallback = std::path::PathBuf::from("/fallback/recordings");
+        for home in [
+            None,
+            Some(std::path::Path::new("/")),
+            Some(std::path::Path::new("relative")),
+        ] {
+            assert_eq!(
+                cfg.resolved_dir_for(home, fallback.clone()),
+                fallback,
+                "{home:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolved_dir_preserves_non_utf8_home_bytes() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let home = std::path::PathBuf::from(std::ffi::OsStr::from_bytes(b"/home/alice-\xff"));
+        let fallback = std::path::PathBuf::from("/fallback/recordings");
+        for (dir, want) in [("~", home.clone()), ("~/casts", home.join("casts"))] {
+            let cfg = RecordingConfig {
+                dir: dir.to_string(),
+                max_bytes: 0,
+            };
+            assert_eq!(
+                cfg.resolved_dir_for(Some(&home), fallback.clone()),
+                want,
+                "{dir:?}"
+            );
+        }
     }
 }
 
@@ -7832,7 +7936,18 @@ impl Config {
                             | "rollback"
                             | "discard-window"
                             | "share-worktree-port"
+                            // Every spelling that ends a pane, tab, worktree
+                            // or session: `close` and `close-tab` reach at
+                            // least what `close-pane` does, and the native
+                            // client resolves its own `gui-*` ids from this
+                            // same layer.
                             | "close-pane"
+                            | "close"
+                            | "close-tab"
+                            | "close-worktree"
+                            | "unpin"
+                            | "gui-kill-session"
+                            | "gui-panel-discard"
                     );
                 let tokens: Vec<_> = chord
                     .split(|c: char| c.is_whitespace() || c == '-')
