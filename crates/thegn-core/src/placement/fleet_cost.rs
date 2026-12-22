@@ -347,6 +347,13 @@ pub fn mark_unrecorded(view: &mut FleetView, ours: impl Fn(&FleetRow) -> Option<
     view.unrecorded = view.rows.iter().filter(|row| row.unrecorded).count();
 }
 
+/// Direct [`FleetRow`] accesses made by [`join`] while binding records
+/// (test-only): a linear scan would count one visit per candidate row.
+#[cfg(test)]
+thread_local! {
+    static BIND_ROW_ACCESSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Reconcile inventories with recorded bindings. Two envs sharing one account
 /// may list the same sandbox: the first listing wins. A recorded id binds by
 /// `(provider, id)` regardless of env; it is *missing* only when its own env's
@@ -393,7 +400,11 @@ pub fn join(inventory: Vec<EnvInventory>, recorded: Vec<RecordedSandbox>) -> Fle
     for rec in recorded {
         match index
             .get(&(rec.provider.clone(), rec.id.clone()))
-            .and_then(|&i| view.rows.get_mut(i))
+            .and_then(|&i| {
+                #[cfg(test)]
+                BIND_ROW_ACCESSES.with(|accesses| accesses.set(accesses.get() + 1));
+                view.rows.get_mut(i)
+            })
         {
             Some(row) => {
                 if row.worktree.is_none() {
@@ -1131,7 +1142,9 @@ mod tests {
     /// index instead of scanning every row per record. Pins the semantics
     /// the index must keep on a large fleet: binding by provider *and* id
     /// (the same id under another provider is a different sandbox), first
-    /// record wins, listing order kept, and unbound rows stay orphans.
+    /// record wins, listing order kept, and unbound rows stay orphans. Also
+    /// pins the work bound: each binding takes at most one direct row access
+    /// (a scan over 4,000 rows would visit millions of candidates).
     #[test]
     fn join_indexes_records_by_provider_and_id_on_a_large_fleet() {
         const N: usize = 4_000;
@@ -1151,16 +1164,23 @@ mod tests {
         // record for row 0 and one for a sandbox nobody listed.
         let mut records: Vec<RecordedSandbox> = (0..N)
             .rev()
-            .filter(|i| i % 2 == 0)
+            .filter(|i| i.is_multiple_of(2))
             .map(|i| recorded(&format!("/wt/{i}"), "a", &format!("m{i}")))
             .collect();
         records.push(recorded("/wt/late", "a", "m0"));
         records.push(recorded("/wt/gone", "a", "absent"));
+        BIND_ROW_ACCESSES.with(|accesses| accesses.set(0));
         let view = join(inventory, records);
+        let row_accesses = BIND_ROW_ACCESSES.with(|accesses| accesses.get());
+        assert_eq!(
+            row_accesses,
+            N / 2 + 1,
+            "each binding takes one direct row access instead of scanning candidates"
+        );
         assert_eq!(view.rows.len(), N + 1);
         for (i, row) in view.rows.iter().take(N).enumerate() {
             assert_eq!(row.id, format!("m{i}"), "listing order kept");
-            let want = (i % 2 == 0).then(|| format!("/wt/{i}"));
+            let want = i.is_multiple_of(2).then(|| format!("/wt/{i}"));
             assert_eq!(row.worktree, want, "row {i}");
         }
         let other = &view.rows[N];
