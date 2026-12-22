@@ -72,7 +72,7 @@ const SPRITES_RECENT_BACK_SECS: i64 = 2 * 3600;
 /// `[placement.fleet_budget]` breaches, so a Sprites budget sees the usage
 /// burn. Account-wide, so sprites another host created on the same account
 /// are billed here too. An account whose read fails adds nothing (logged at
-/// debug). Blocking; off-loop only.
+/// debug) and marks the spend partial. Blocking; off-loop only.
 pub(crate) fn priced_with_sprites(cfg: &Config, view: &FleetView, now_ms: i64) -> FleetCost {
     let (usage, _failed) = sprites_account_usage(cfg, now_ms / 1000);
     priced_with_usage(cfg, view, now_ms, &usage)
@@ -134,7 +134,7 @@ fn sprites_account_usage(
                     error = %format!("{error:#}"),
                     "sprites daily reporting usage read failed"
                 );
-                Default::default()
+                unread_usage()
             }
         };
         let month_usage = match read(month_start_utc(now_secs)) {
@@ -146,7 +146,7 @@ fn sprites_account_usage(
                     error = %format!("{error:#}"),
                     "sprites monthly reporting usage read failed"
                 );
-                Default::default()
+                unread_usage()
             }
         };
         let recent = read(recent_start);
@@ -168,13 +168,22 @@ fn sprites_account_usage(
                 out.push(usage_from_readings(
                     &day_usage,
                     &month_usage,
-                    &Default::default(),
+                    &unread_usage(),
                     0.0,
                 ));
             }
         }
     }
     (out, failed)
+}
+
+/// The stand-in for a usage reading that failed: zero, but marked `partial`
+/// so the priced spend is shown as a lower bound rather than a complete $0.
+fn unread_usage() -> thegn_svc::sprites::usage::SpriteUsage {
+    thegn_svc::sprites::usage::SpriteUsage {
+        partial: true,
+        ..Default::default()
+    }
 }
 
 /// Identify usage by resolved token and API authority, not its secret-ref
@@ -622,6 +631,28 @@ mod tests {
             (&partial, &complete, &complete),
             (&complete, &partial, &complete),
             (&complete, &complete, &partial),
+        ] {
+            let usage = usage_from_readings(day, month, recent, 2.0);
+            assert!(usage.partial);
+            let view = FleetView::default();
+            let mut cost =
+                fleet_cost::fleet_cost(&view, fleet_cost::BUNDLED_PRICES, &BTreeMap::new(), 0);
+            fleet_cost::apply_sprites_usage(&mut cost, &view, &[usage]);
+            assert!(cost.sprites.is_some_and(|spend| spend.partial));
+        }
+    }
+
+    /// Regression: a failed day, month or recent Sprites read was folded in
+    /// as a complete zero reading, so the widget showed $0 with no lower-bound
+    /// mark. A failed read must make the spend partial.
+    #[test]
+    fn failed_sprites_usage_read_marks_the_spend_partial() {
+        let complete = thegn_svc::sprites::usage::SpriteUsage::default();
+        let unread = unread_usage();
+        for (day, month, recent) in [
+            (&unread, &complete, &complete),
+            (&complete, &unread, &complete),
+            (&complete, &complete, &unread),
         ] {
             let usage = usage_from_readings(day, month, recent, 2.0);
             assert!(usage.partial);
