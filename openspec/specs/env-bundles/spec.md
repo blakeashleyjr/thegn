@@ -97,6 +97,13 @@ everywhere.
 - **THEN** the bundle is skipped, the denial is recorded, and its env is not
   applied
 
+#### Scenario: An ambiguous foreign managed HOME does not block launch
+
+- **WHEN** a foreign worktree composes a globally bound zone-owned bundle whose
+  `home = "managed"` has an ambiguous legacy slug HOME
+- **THEN** the bundle is skipped and denied without an admission failure, a
+  permitted bundle still folds, and the legacy HOME is preserved
+
 #### Scenario: A member composes its own zone's bundle
 
 - **WHEN** a worktree in zone `clientA` composes a bundle owned by `clientA`

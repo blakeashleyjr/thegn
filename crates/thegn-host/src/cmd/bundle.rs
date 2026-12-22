@@ -293,23 +293,27 @@ fn redacted_tail(path: &std::path::Path, n: usize) -> String {
         // The first line was cut mid-way by the byte window.
         lines.remove(0);
     }
-    // The window may begin inside a PEM body: a closing marker before any
-    // opening one means it did. Decide this over the whole bounded window,
-    // before the line limit can drop a BEGIN marker whose body is still
-    // selected. Match the shared redactor's whitespace handling.
+    // Redact the bounded window with its PEM context before selecting the
+    // final `n` lines: a BEGIN marker just outside the line limit must still
+    // redact the key body it opens. The window may itself begin inside a PEM
+    // body (byte truncation): a closing marker before any opening one means it
+    // did, so redact through that first closing marker conservatively. Check
+    // the whole byte window before selecting lines, and use the same whitespace
+    // handling as the shared redactor.
+    let window = lines.join("\n");
     let starts_inside_private_key = start > 0
-        && lines
-            .iter()
-            .map(|line| line.trim())
+        && window
+            .lines()
+            .map(str::trim)
             .find(|line| {
                 (line.starts_with("-----BEGIN ") || line.starts_with("-----END "))
                     && line.ends_with(" PRIVATE KEY-----")
             })
             .is_some_and(|marker| marker.starts_with("-----END "));
-    let window = lines.join("\n");
     let redacted = if starts_inside_private_key {
         let guarded = format!("-----BEGIN PRIVATE KEY-----\n{window}");
-        thegn_core::log_redact::redact_text(&guarded)
+        let redacted = thegn_core::log_redact::redact_text(&guarded);
+        redacted
             .split_once('\n')
             .map(|(_, remainder)| remainder.to_string())
             .unwrap_or_default()
@@ -658,6 +662,52 @@ mod tests {
         let tail = redacted_tail(&path, 500);
         assert!(!tail.contains("indented-key-body-sentinel-5d92"), "{tail:?}");
         assert!(tail.contains("indented-after-safe"), "{tail:?}");
+    }
+
+    #[test]
+    fn log_tail_redacts_indented_pem_when_the_byte_window_starts_inside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("indented-pem.log");
+        let mut body = b"  -----BEGIN PRIVATE KEY-----\n".to_vec();
+        body.resize(MAX_TAIL_READ_BYTES as usize + 20, b'K');
+        body.extend_from_slice(
+            b"\n  key-body-sentinel-4b8e\n  -----END PRIVATE KEY-----\n  after-block-safe\n",
+        );
+        std::fs::write(&path, body).unwrap();
+        let tail = redacted_tail(&path, 500);
+        assert!(!tail.contains("key-body-sentinel-4b8e"), "{tail:?}");
+        assert!(tail.contains("after-block-safe"), "{tail:?}");
+    }
+
+    #[test]
+    fn log_tail_redacts_pem_when_the_line_limit_starts_inside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pem-lines.log");
+        let mut body = String::from(
+            "-----BEGIN PRIVATE KEY-----\nkey-body-sentinel-9c4d\n-----END PRIVATE KEY-----\n",
+        );
+        for index in 0..498 {
+            body.push_str(&format!("ordinary line {index}\n"));
+        }
+        std::fs::write(&path, body).unwrap();
+        let tail = redacted_tail(&path, 500);
+        assert!(!tail.contains("key-body-sentinel-9c4d"), "{tail:?}");
+        assert!(!tail.contains("PRIVATE KEY"), "{tail:?}");
+        assert!(tail.contains("ordinary line 0"), "{tail:?}");
+        assert!(tail.contains("ordinary line 497"), "{tail:?}");
+    }
+
+    #[test]
+    fn log_tail_does_not_follow_a_symlink_sink() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("outside.log");
+        let link = dir.path().join("thegn.log");
+        std::fs::write(&target, b"outside-sentinel-2e7a\n").unwrap();
+        if crate::platform::symlink_file(&target, &link).is_err() {
+            return;
+        }
+        let tail = redacted_tail(&link, 500);
+        assert!(!tail.contains("outside-sentinel-2e7a"), "{tail:?}");
     }
 
     #[test]

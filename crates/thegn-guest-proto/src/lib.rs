@@ -3,6 +3,7 @@
 use hmac::{Hmac, KeyInit, Mac};
 use prost::Message;
 use sha2::Sha256;
+use std::collections::HashSet;
 use std::io::{self, Read, Write};
 
 include!(concat!(env!("OUT_DIR"), "/thegn.guest.v0.rs"));
@@ -33,12 +34,15 @@ impl Hello {
     /// Select the newest shared protocol and report every incompatible field.
     pub fn negotiate(&self, local: &Hello) -> Result<Negotiated, Vec<CapabilityMismatch>> {
         let mut mismatches = Vec::new();
-        let protocol_version = self
-            .protocol_versions
+        // Walk the fixed supported set so peer-controlled lists are each
+        // scanned a constant number of times, never once per peer entry.
+        let protocol_version = SUPPORTED_PROTOCOLS
             .iter()
-            .filter(|version| local.protocol_versions.contains(version))
             .copied()
-            .filter(|version| SUPPORTED_PROTOCOLS.contains(version))
+            .filter(|version| {
+                self.protocol_versions.contains(version)
+                    && local.protocol_versions.contains(version)
+            })
             .max();
         if protocol_version.is_none() {
             mismatches.push(CapabilityMismatch {
@@ -49,11 +53,8 @@ impl Hello {
                 ),
             });
         }
-        let spec_version = self
-            .spec_versions
-            .iter()
-            .find(|version| local.spec_versions.contains(version) && *version == SPEC_V0)
-            .cloned();
+        let offers_spec = |hello: &Hello| hello.spec_versions.iter().any(|v| v == SPEC_V0);
+        let spec_version = (offers_spec(self) && offers_spec(local)).then(|| SPEC_V0.to_owned());
         if spec_version.is_none() {
             mismatches.push(CapabilityMismatch {
                 field: "spec_versions".into(),
@@ -63,12 +64,7 @@ impl Hello {
                 ),
             });
         }
-        let missing: Vec<_> = local
-            .capabilities
-            .iter()
-            .filter(|capability| !self.capabilities.contains(capability))
-            .cloned()
-            .collect();
+        let missing = missing_capabilities(&local.capabilities, &self.capabilities);
         if !missing.is_empty() {
             mismatches.push(CapabilityMismatch {
                 field: "capabilities".into(),
@@ -121,6 +117,29 @@ impl Hello {
         }
         Ok(limit)
     }
+}
+
+/// Above this many pairwise comparisons, index the peer list in a hash set.
+const LINEAR_CAPABILITY_SCAN_LIMIT: usize = 64;
+
+/// Local capabilities the peer did not advertise, in local order.
+///
+/// The peer list is attacker-sized (up to a full frame of entries), so large
+/// inputs are matched through a set to keep the work linear in both lengths.
+fn missing_capabilities(local: &[String], peer: &[String]) -> Vec<String> {
+    if local.len().saturating_mul(peer.len()) <= LINEAR_CAPABILITY_SCAN_LIMIT {
+        return local
+            .iter()
+            .filter(|capability| !peer.contains(capability))
+            .cloned()
+            .collect();
+    }
+    let peer: HashSet<&str> = peer.iter().map(String::as_str).collect();
+    local
+        .iter()
+        .filter(|capability| !peer.contains(capability.as_str()))
+        .cloned()
+        .collect()
 }
 
 /// Sign the assignment's canonical prost encoding with HMAC-SHA256.
@@ -232,4 +251,50 @@ pub fn read_frame(reader: &mut impl Read, limit: u32) -> io::Result<Envelope> {
         ));
     }
     Ok(message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn caps(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    #[test]
+    fn missing_capabilities_agrees_across_linear_and_set_paths() {
+        let local = caps(&["services", "pty", "logs", "pty"]);
+        let small_peer = caps(&["logs", "services"]);
+        assert_eq!(
+            missing_capabilities(&local, &small_peer),
+            caps(&["pty", "pty"])
+        );
+        let mut large_peer: Vec<String> = (0..1_000).map(|i| format!("x{i}")).collect();
+        large_peer.extend(small_peer);
+        assert!(local.len() * large_peer.len() > LINEAR_CAPABILITY_SCAN_LIMIT);
+        assert_eq!(
+            missing_capabilities(&local, &large_peer),
+            caps(&["pty", "pty"])
+        );
+        assert!(missing_capabilities(&[], &large_peer).is_empty());
+    }
+
+    #[test]
+    fn negotiate_picks_newest_protocol_shared_with_supported_set() {
+        let hello = |protocols: Vec<u32>| Hello {
+            agent_version: "a".into(),
+            protocol_versions: protocols,
+            spec_versions: vec![SPEC_V0.into()],
+            capabilities: Vec::new(),
+            max_frame_bytes: 1024,
+        };
+        let local = hello(vec![PROTOCOL_PREVIOUS, PROTOCOL_CURRENT, 42]);
+        let peer = hello(vec![42, PROTOCOL_CURRENT, PROTOCOL_PREVIOUS]);
+        assert_eq!(
+            peer.negotiate(&local).unwrap().protocol_version,
+            PROTOCOL_CURRENT
+        );
+        let peer = hello(vec![42]);
+        assert!(peer.negotiate(&local).is_err());
+    }
 }
