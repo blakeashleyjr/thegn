@@ -525,6 +525,21 @@ feature is disabled.
 - **THEN** the command refuses with guidance, no polling occurs, and the panel
   section, badge, and palette actions are hidden
 
+#### Scenario: Adding from the UI honours the repository's queue policy
+
+- **WHEN** a user queues the current worktree's pull request from the UI in a
+  repository whose resolved `[pr_queue]` turns the queue off, or whose trusted
+  workspace overlay is refused
+- **THEN** the UI reports the refusal and queues nothing, as `pr queue add` and
+  the daemon's `pr_queue.add` do
+
+#### Scenario: A refresh pass that dies still ends
+
+- **WHEN** a UI refresh pass's worker ends without reporting a result (for
+  example, it panics)
+- **THEN** the UI receives a failed result and clears its refresh latch, so the
+  ticker and a manual refresh can start the next pass
+
 #### Scenario: A failed mutation does not end an active refresh
 
 - **WHEN** a one-shot queue mutation is refused while a refresh pass is in flight

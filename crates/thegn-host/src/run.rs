@@ -31549,6 +31549,7 @@ async fn event_loop<T: Terminal>(
                                 crate::handlers::pr_queue::spawn_add(
                                     &prq_tx,
                                     &waker,
+                                    current_config.clone(),
                                     active_tab_path(&session),
                                 );
                             }
