@@ -347,25 +347,146 @@ pub fn build_argv(tag: &str, b: &SandboxBuild) -> Vec<String> {
 
 /// Longest stderr line [`build_image`] keeps for a failed build's message.
 const BUILD_ERROR_LINE_MAX: usize = 4096;
+/// Suffix added when a kept diagnostic line was truncated.
+const TRUNCATION_MARKER: &str = "…";
+
+/// One input line's bounded diagnostic bytes and complete-line metadata.
+#[derive(Default)]
+struct DiagnosticLine {
+    retained: Vec<u8>,
+    truncated: bool,
+    last_byte: Option<u8>,
+    nonblank: bool,
+    pending: [u8; 4],
+    pending_len: usize,
+}
+
+impl DiagnosticLine {
+    fn clear(&mut self) {
+        self.retained.clear();
+        self.truncated = false;
+        self.last_byte = None;
+        self.nonblank = false;
+        self.pending_len = 0;
+    }
+
+    fn feed(&mut self, body: &[u8], max: usize) {
+        if let Some(&byte) = body.last() {
+            self.last_byte = Some(byte);
+        }
+        let room = max.saturating_sub(self.retained.len());
+        let keep = body.len().min(room);
+        self.retained.extend_from_slice(&body[..keep]);
+        if keep < body.len() {
+            self.truncated = true;
+        }
+        self.note_blankness(body);
+    }
+
+    /// Track whether the complete line, decoded like `from_utf8_lossy`, holds
+    /// any non-whitespace character. Pending bytes are an incomplete UTF-8
+    /// sequence carried across read and line-piece boundaries.
+    fn note_blankness(&mut self, body: &[u8]) {
+        if self.nonblank {
+            return;
+        }
+        for &byte in body {
+            if byte < 0x80 {
+                if self.pending_len > 0 || !char::from(byte).is_whitespace() {
+                    self.nonblank = true;
+                    return;
+                }
+                continue;
+            }
+            if self.pending_len == self.pending.len() {
+                self.nonblank = true;
+                return;
+            }
+            self.pending[self.pending_len] = byte;
+            self.pending_len += 1;
+            match std::str::from_utf8(&self.pending[..self.pending_len]) {
+                Ok(text) => {
+                    if !text.chars().all(char::is_whitespace) {
+                        self.nonblank = true;
+                        return;
+                    }
+                    self.pending_len = 0;
+                }
+                Err(error) if error.error_len().is_none() => {}
+                Err(_) => {
+                    self.nonblank = true;
+                    return;
+                }
+            }
+        }
+    }
+
+    fn is_blank(&mut self) -> bool {
+        let incomplete = self.pending_len > 0;
+        self.pending_len = 0;
+        !self.nonblank && !incomplete
+    }
+
+    fn finish(&mut self, last: &mut Option<Vec<u8>>, last_truncated: &mut bool, ended: bool) {
+        if ended && !self.truncated && self.last_byte == Some(b'\r') {
+            self.retained.pop();
+        }
+        if self.is_blank() {
+            self.clear();
+            return;
+        }
+        let mut recycled = last.take().unwrap_or_default();
+        recycled.clear();
+        let retained = std::mem::replace(&mut self.retained, recycled);
+        *last = Some(retained);
+        *last_truncated = self.truncated;
+        self.clear();
+    }
+}
+
+/// Convert a finished diagnostic line to text. A truncated line ends at a valid
+/// UTF-8 boundary and carries the truncation marker.
+fn diagnostic_line_text(bytes: &[u8], truncated: bool) -> String {
+    if !truncated {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    let mut text = String::new();
+    let mut remaining = bytes;
+    loop {
+        match std::str::from_utf8(remaining) {
+            Ok(valid) => {
+                text.push_str(valid);
+                break;
+            }
+            Err(error) => {
+                let valid = &remaining[..error.valid_up_to()];
+                if let Ok(valid) = std::str::from_utf8(valid) {
+                    text.push_str(valid);
+                }
+                let Some(error_len) = error.error_len() else {
+                    break;
+                };
+                text.push('\u{fffd}');
+                remaining = &remaining[error.valid_up_to() + error_len..];
+            }
+        }
+    }
+    text.push_str(TRUNCATION_MARKER);
+    text
+}
 
 /// The last non-blank line of `reader`, read to the end. Only the line being
 /// read and the last non-blank one are retained, each capped at `max` bytes, so
-/// memory stays bounded however much a build writes. Lines split on `\n` with
-/// one trailing `\r` removed, matching `str::lines`.
+/// memory stays bounded however much a build writes. Blankness and the line
+/// terminator are judged on the complete input line; a line longer than `max`
+/// bytes keeps its first `max` bytes at a UTF-8 boundary and ends with the
+/// truncation marker. Lines split on `\n` with one trailing `\r` removed,
+/// matching `str::lines`.
 fn last_nonblank_line(mut reader: impl Read, max: usize) -> io::Result<Option<String>> {
-    fn finish(current: &mut Vec<u8>, last: &mut Option<Vec<u8>>, ended: bool) {
-        if ended && current.last() == Some(&b'\r') {
-            current.pop();
-        }
-        if String::from_utf8_lossy(current).trim().is_empty() {
-            current.clear();
-        } else {
-            *last = Some(std::mem::take(current));
-        }
-    }
     let mut buffer = [0u8; 8192];
-    let mut current = Vec::new();
+    let mut line = DiagnosticLine::default();
     let mut last = None;
+    let mut last_truncated = false;
     loop {
         let read = match reader.read(&mut buffer) {
             Ok(0) => break,
@@ -378,15 +499,14 @@ fn last_nonblank_line(mut reader: impl Read, max: usize) -> io::Result<Option<St
                 Some((b'\n', body)) => (body, true),
                 _ => (piece, false),
             };
-            let room = max.saturating_sub(current.len());
-            current.extend_from_slice(&body[..body.len().min(room)]);
+            line.feed(body, max);
             if ended {
-                finish(&mut current, &mut last, true);
+                line.finish(&mut last, &mut last_truncated, true);
             }
         }
     }
-    finish(&mut current, &mut last, false);
-    Ok(last.map(|line| String::from_utf8_lossy(&line).into_owned()))
+    line.finish(&mut last, &mut last_truncated, false);
+    Ok(last.map(|bytes| diagnostic_line_text(&bytes, last_truncated)))
 }
 
 /// Build `spec`'s image synchronously (no-op when `spec.build` is `None` or the
@@ -420,10 +540,11 @@ pub fn build_image(spec: &SandboxSpec) -> anyhow::Result<()> {
         tag: tag.to_string(),
     });
     // Stdout is discarded and stderr is drained to the end while keeping only its
-    // last non-blank line, so a verbose build neither deadlocks a fixed-size pipe
-    // nor holds its whole log in memory (which is why we don't reuse the
+    // last non-blank line (capped at BUILD_ERROR_LINE_MAX and marked when
+    // truncated), so a verbose build neither deadlocks a fixed-size pipe nor
+    // holds its whole log in memory (which is why we don't reuse the
     // timeout-based `run_control_owned` here). Builds are legitimately slow; no
-    // artificial cap.
+    // artificial timeout.
     let fail = |err: String| {
         crate::progress::emit(crate::progress::SandboxPhase::PhaseFailed { err: err.clone() });
         anyhow::anyhow!(err)
@@ -435,18 +556,22 @@ pub fn build_image(spec: &SandboxSpec) -> anyhow::Result<()> {
         .stderr(std::process::Stdio::piped())
         .spawn()
         .map_err(|e| fail(format!("{rt} build spawn failed: {e}")))?;
-    // A read error leaves the generic message below; the child is still waited.
+    // A stderr read error is reported with the failure; the child is still waited.
     let last_stderr = child
         .stderr
         .take()
-        .and_then(|stderr| last_nonblank_line(stderr, BUILD_ERROR_LINE_MAX).unwrap_or(None));
+        .map(|stderr| last_nonblank_line(stderr, BUILD_ERROR_LINE_MAX));
     let status = child
         .wait()
         .map_err(|e| fail(format!("{rt} build wait failed: {e}")))?;
     if !status.success() {
-        let last = last_stderr.as_deref().unwrap_or("build failed");
+        let last = match last_stderr {
+            Some(Ok(Some(line))) => line,
+            Some(Ok(None)) | None => "build failed".to_string(),
+            Some(Err(error)) => format!("build failed (stderr read failed: {error})"),
+        };
         crate::progress::emit(crate::progress::SandboxPhase::PhaseFailed {
-            err: last.to_string(),
+            err: last.clone(),
         });
         anyhow::bail!("{rt} build of {tag} failed: {last}");
     }
@@ -503,6 +628,25 @@ mod tests {
         ));
     }
 
+    /// A reader that yields at most `chunk` bytes per `read`, to exercise
+    /// boundaries inside a line, the cap, and a CRLF terminator.
+    struct ChunkedReader<'a> {
+        bytes: &'a [u8],
+        chunk: usize,
+    }
+
+    impl std::io::Read for ChunkedReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.bytes.is_empty() || buf.is_empty() {
+                return Ok(0);
+            }
+            let take = self.chunk.min(buf.len()).min(self.bytes.len());
+            buf[..take].copy_from_slice(&self.bytes[..take]);
+            self.bytes = &self.bytes[take..];
+            Ok(take)
+        }
+    }
+
     #[test]
     fn last_nonblank_line_matches_str_lines_and_stays_bounded() {
         let last = |input: &[u8], max: usize| last_nonblank_line(input, max).unwrap();
@@ -512,11 +656,74 @@ mod tests {
         assert_eq!(last(b"one\ntail", 64).as_deref(), Some("tail"));
         // A bare `\r` that ends the stream is not a line ending (`str::lines`).
         assert_eq!(last(b"one\ntail\r", 64).as_deref(), Some("tail\r"));
-        // A line longer than the cap keeps only its first `max` bytes.
+        // A line longer than the cap keeps its first `max` bytes and marks the
+        // truncation.
         let long = format!("{}\n", "x".repeat(10_000));
         assert_eq!(
-            last(long.as_bytes(), 16).as_deref(),
-            Some("x".repeat(16).as_str())
+            last(long.as_bytes(), 16),
+            Some(format!("{}{TRUNCATION_MARKER}", "x".repeat(16)))
+        );
+
+        // The last non-blank line is chosen from the complete line, not from
+        // its retained prefix.
+        let spaces_then_cause = format!(
+            "previous error\n{}{}\n",
+            " ".repeat(BUILD_ERROR_LINE_MAX),
+            "real cause"
+        );
+        let long_nonblank = last(spaces_then_cause.as_bytes(), BUILD_ERROR_LINE_MAX)
+            .expect("the final line is non-blank");
+        assert_ne!(long_nonblank, "previous error");
+        assert!(long_nonblank.starts_with(&" ".repeat(BUILD_ERROR_LINE_MAX)));
+        assert!(long_nonblank.ends_with(TRUNCATION_MARKER));
+
+        // A whitespace-only line cut inside a multi-byte whitespace character
+        // stays blank and does not displace the earlier error.
+        let mut blank_after_error = String::from("previous error\n");
+        blank_after_error.push_str(&" ".repeat(BUILD_ERROR_LINE_MAX - 1));
+        blank_after_error.push('\u{00A0}');
+        blank_after_error.push('\n');
+        assert_eq!(
+            last(blank_after_error.as_bytes(), BUILD_ERROR_LINE_MAX).as_deref(),
+            Some("previous error")
+        );
+
+        // A retained `\r` inside a longer line is data, not the CR of a CRLF
+        // terminator.
+        let mut long_with_cr = String::from("previous error\n");
+        long_with_cr.push_str(&"x".repeat(BUILD_ERROR_LINE_MAX - 1));
+        long_with_cr.push('\r');
+        long_with_cr.push_str("still on the same line\r\n");
+        assert_eq!(
+            last(long_with_cr.as_bytes(), BUILD_ERROR_LINE_MAX),
+            Some(format!(
+                "{}\r{TRUNCATION_MARKER}",
+                "x".repeat(BUILD_ERROR_LINE_MAX - 1)
+            ))
+        );
+
+        // Deliberately split reads at the cap and CRLF boundary.
+        assert_eq!(
+            last_nonblank_line(
+                ChunkedReader {
+                    bytes: b"previous\n1234567\r\n",
+                    chunk: 1,
+                },
+                8,
+            )
+            .unwrap(),
+            Some("1234567".to_string())
+        );
+        assert_eq!(
+            last_nonblank_line(
+                ChunkedReader {
+                    bytes: b"1234567\rTRAIL\n",
+                    chunk: 1,
+                },
+                8,
+            )
+            .unwrap(),
+            Some(format!("1234567\r{TRUNCATION_MARKER}"))
         );
 
         // Megabytes of log, read in 8 KiB chunks, retain at most the cap: the
@@ -578,6 +785,54 @@ mod tests {
             error.to_string().ends_with("failed: error: the real cause"),
             "{error}"
         );
+    }
+
+    /// An oversized stderr line on the build path is reported as the truncated
+    /// final non-blank line, not dropped or retained whole.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn build_failure_bounds_oversized_stderr_line() {
+        use crate::placement::{Placement, ProviderPlacement};
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let shim = dir.path().join("runtime-shim");
+        let long_line = format!("error: {}", "x".repeat(BUILD_ERROR_LINE_MAX * 2));
+        std::fs::write(
+            &shim,
+            format!(
+                "#!/bin/sh\n\
+                 echo 'previous error' >&2\n\
+                 printf '%s\\n' '{long_line}' >&2\n\
+                 exit 1\n"
+            ),
+        )
+        .unwrap();
+        let mut permissions = std::fs::metadata(&shim).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&shim, permissions).unwrap();
+        let shim = shim.to_string_lossy().into_owned();
+        let spec = SandboxSpec {
+            backend: crate::sandbox::Backend::Podman,
+            placement: Placement::Provider(ProviderPlacement {
+                provider: "test".into(),
+                id: "sandbox".into(),
+                interactive_prefix: vec![shim.clone()],
+                control_prefix: vec![shim],
+                up_command: Vec::new(),
+                down_command: Vec::new(),
+            }),
+            image: Some("test:latest".into()),
+            build: Some(build()),
+            ..SandboxSpec::default()
+        };
+
+        let error = build_image(&spec).expect_err("the shim build fails");
+        let expected = format!(
+            "failed: error: {}{TRUNCATION_MARKER}",
+            "x".repeat(BUILD_ERROR_LINE_MAX - "error: ".len())
+        );
+        assert!(error.to_string().ends_with(&expected), "{error}");
     }
 
     fn build() -> SandboxBuild {

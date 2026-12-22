@@ -279,7 +279,10 @@ additive. A non-OCI backend MUST NOT claim to honor an image/build/compose
 source, and its backend honorability MUST be visible. Docker build-argument keys
 that are empty or contain `=` MUST be skipped with a warning. The image-build
 progress phase MUST close with a failure event when the runtime command cannot
-spawn or exits unsuccessfully.
+spawn or exits unsuccessfully. On an unsuccessful build it SHALL report the
+last non-blank line of stderr, retaining at most a fixed byte bound and marking
+a truncated line, or a generic failure message when no non-blank line is
+available.
 
 #### Scenario: A trusted user image wins
 
@@ -305,6 +308,13 @@ spawn or exits unsuccessfully.
 
 - **WHEN** the image build phase opens but the runtime command cannot spawn
 - **THEN** the progress stream emits a failure event before returning the error
+
+#### Scenario: Build failure reports a bounded last non-blank stderr line
+
+- **WHEN** the image build command exits unsuccessfully and writes stderr
+- **THEN** the progress failure event and returned error name its last non-blank
+  line, truncated with a marker when the line exceeds the fixed byte bound, or
+  a generic failure message when stderr has no non-blank line
 
 ### Requirement: Lifecycle frequency uses existing one-time and per-pane hooks
 
