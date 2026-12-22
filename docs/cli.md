@@ -735,6 +735,16 @@ thegn pair direct new --endpoint-id <peer-id> --address 192.0.2.7:12345 \
   --scope read --out invite.json
 ```
 
+To pair a phone by scanning, add `--qr`. The command prints a one-line
+warning and then the invitation as a terminal QR code; `--out` becomes
+optional. The QR holds the one-time code, so do not screenshot or share it. If
+the code is wider than the terminal (long labels, addresses or relay URLs grow
+it), the command says so and stores nothing:
+
+```sh
+thegn pair direct new --endpoint-id <peer-id> --address 192.0.2.7:12345 --qr
+```
+
 On the receiving peer, redeem the invitation from a file (or pipe it to stdin)
 and verify the saved profile with an authenticated read request:
 
