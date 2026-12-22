@@ -92,7 +92,7 @@ failures rather than swallowing them.
 
 #### Scenario: A bare paused state is shown as paused
 
-- **WHEN** podman or Apple `container` reports a status of `paused` (any case)
+- **WHEN** podman reports a container status of `paused` (any case)
 - **THEN** the Containers tab labels it `paused`, not `stopped`, and prune
   leaves it in place
 
