@@ -358,10 +358,63 @@ struct RawPeer {
     #[serde(rename = "Capabilities")]
     capabilities: Option<Vec<String>>,
     /// Newer clients: a capability map keyed by cap name. Only the keys are
-    /// read, so each value is syntax-checked and skipped (`IgnoredAny`) rather
+    /// read, so each value is fully validated and discarded (`Discard`) rather
     /// than built into a `serde_json::Value` tree per peer.
     #[serde(rename = "CapMap")]
-    cap_map: Option<std::collections::BTreeMap<String, serde::de::IgnoredAny>>,
+    cap_map: Option<std::collections::BTreeMap<String, Discard>>,
+}
+
+/// Validates a value exactly like `serde_json::Value` would (strings decoded,
+/// recursion limit enforced) but keeps nothing. Unlike `IgnoredAny`, which
+/// takes serde_json's unchecked skip path, this walks the normal `deserialize_any`.
+struct Discard;
+
+impl<'de> Deserialize<'de> for Discard {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = Discard;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Discard, E> {
+                Ok(Discard)
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Discard, E> {
+                Ok(Discard)
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Discard, E> {
+                Ok(Discard)
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Discard, E> {
+                Ok(Discard)
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Discard, E> {
+                Ok(Discard)
+            }
+            fn visit_none<E>(self) -> Result<Discard, E> {
+                Ok(Discard)
+            }
+            fn visit_unit<E>(self) -> Result<Discard, E> {
+                Ok(Discard)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Discard, A::Error> {
+                while seq.next_element::<Discard>()?.is_some() {}
+                Ok(Discard)
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Discard, A::Error> {
+                while map.next_entry::<Discard, Discard>()?.is_some() {}
+                Ok(Discard)
+            }
+        }
+        de.deserialize_any(V)
+    }
 }
 
 /// Does any capability name look like the Tailscale-SSH capability? The cap has
@@ -915,7 +968,7 @@ mod tests {
     fn cap_map_values_are_skipped_not_materialized() {
         // Only CapMap keys decide the SSH advert; values are syntax-checked and
         // dropped while parsing instead of becoming a `serde_json::Value` tree.
-        fn keys_only(_: Option<&std::collections::BTreeMap<String, serde::de::IgnoredAny>>) {}
+        fn keys_only(_: Option<&std::collections::BTreeMap<String, Discard>>) {}
         let raw: RawPeer = serde_json::from_str(
             r#"{ "CapMap": { "https://tailscale.com/cap/ssh": [{"a": [1, 2, {"b": null}]}],
                  "funnel": {"nested": ["x", "y"]} } }"#,
@@ -926,6 +979,25 @@ mod tests {
         assert_eq!(raw.ssh_advert(), SshAdvert::Advertised);
         // A malformed value is still a parse error, not silently accepted.
         assert!(serde_json::from_str::<RawPeer>(r#"{ "CapMap": { "k": [1, } }"#).is_err());
+    }
+
+    #[test]
+    fn cap_map_values_keep_full_validation() {
+        let wrap = |v: &str| {
+            format!(
+                r#"{{"BackendState":"Running","Peer":{{"p":{{"HostName":"p","CapMap":{{"https://tailscale.com/cap/ssh":{v}}}}}}}}}"#
+            )
+        };
+        // An unpaired surrogate escape is rejected, as it was with `Value`.
+        assert!(matches!(
+            parse_status_json(&wrap(r#""\uD800""#)),
+            Err(TailnetParseError::Json(_))
+        ));
+        // Excessive nesting hits the recursion limit, as it did with `Value`.
+        let deep = format!("{}{}", "[".repeat(150), "]".repeat(150));
+        assert!(matches!(parse_status_json(&wrap(&deep)), Err(TailnetParseError::Json(_))));
+        // A well-formed value still parses.
+        assert!(parse_status_json(&wrap(r#"[{"a":[1,"x",null,true,1.5]}]"#)).is_ok());
     }
 
     #[test]
