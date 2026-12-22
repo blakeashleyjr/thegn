@@ -344,7 +344,10 @@ changes. Recovery is per key scope: a scope with an interrupted rotation is
 only settled (rolled back or finished forward), while other selected scopes
 rotate normally. A retry processes the full original selection again. Keep the
 same `--account` filter when one was supplied; an unfiltered retry after a mixed
-run rotates the scopes that already succeeded again.
+run rotates the scopes that already succeeded again. A key whose custody record
+matches more than one configured account of its provider (typical of
+`managed_key_scope = "shared"` with several accounts) is refused before any
+change, because thegn cannot tell which account's credentials own it.
 The custody ledger refuses symlinked rows, rows with more than one hard link,
 rows larger than 64 KiB, inventories with more than 1024 rows, and custody
 directories that are not owner-only; the refusal names the problem.
