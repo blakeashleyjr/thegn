@@ -121,29 +121,50 @@ impl Drop for Registration {
     }
 }
 
-static WATCHDOG: OnceLock<Option<Arc<Watchdog>>> = OnceLock::new();
+static WATCHDOG: OnceLock<Mutex<Option<Arc<Watchdog>>>> = OnceLock::new();
 
-fn watchdog() -> Option<&'static Arc<Watchdog>> {
-    WATCHDOG
-        .get_or_init(|| {
-            let watchdog = Arc::new(Watchdog::new());
-            let worker_watchdog = Arc::clone(&watchdog);
-            match thegn_core::thread_name::try_spawn_named("thegn-git-dl", move || {
-                run_watchdog(worker_watchdog)
-            }) {
-                Ok(thread) => {
-                    #[cfg(test)]
-                    WATCHDOG_SPAWN_COUNT.fetch_add(1, Ordering::SeqCst);
-                    drop(thread);
-                    Some(watchdog)
-                }
-                Err(error) => {
-                    tracing::warn!(target: "thegn::git", %error, "could not start git read deadline watchdog");
-                    None
-                }
-            }
-        })
-        .as_ref()
+fn watchdog_slot() -> &'static Mutex<Option<Arc<Watchdog>>> {
+    WATCHDOG.get_or_init(|| Mutex::new(None))
+}
+
+fn spawn_watchdog(watchdog: Arc<Watchdog>) -> std::io::Result<std::thread::JoinHandle<()>> {
+    #[cfg(test)]
+    {
+        if WATCHDOG_SPAWN_FAILURES
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+                remaining.checked_sub(1)
+            })
+            .is_ok()
+        {
+            return Err(std::io::Error::other("injected watchdog spawn failure"));
+        }
+    }
+    thegn_core::thread_name::try_spawn_named("thegn-git-dl", move || {
+        run_watchdog(watchdog)
+    })
+}
+
+fn watchdog() -> Option<Arc<Watchdog>> {
+    let mut guard = watchdog_slot()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if let Some(watchdog) = guard.as_ref() {
+        return Some(Arc::clone(watchdog));
+    }
+    let watchdog = Arc::new(Watchdog::new());
+    match spawn_watchdog(Arc::clone(&watchdog)) {
+        Ok(thread) => {
+            #[cfg(test)]
+            WATCHDOG_SPAWN_COUNT.fetch_add(1, Ordering::SeqCst);
+            drop(thread);
+            *guard = Some(Arc::clone(&watchdog));
+            Some(watchdog)
+        }
+        Err(error) => {
+            tracing::warn!(target: "thegn::git", %error, "could not start git read deadline watchdog");
+            None
+        }
+    }
 }
 
 fn run_watchdog(watchdog: Arc<Watchdog>) {
@@ -183,15 +204,19 @@ fn run_watchdog(watchdog: Arc<Watchdog>) {
 
 pub(super) fn with_read_deadline<T>(
     timeout: Option<Duration>,
-    f: impl FnOnce(&Arc<AtomicBool>) -> T,
-) -> T {
+    f: impl FnOnce(&Arc<AtomicBool>) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
     let flag = Arc::new(AtomicBool::new(false));
     let Some(timeout) = timeout else {
         return f(&flag);
     };
-    let registration = Instant::now().checked_add(timeout).and_then(|deadline| {
-        watchdog().map(|watchdog| watchdog.register(deadline, Arc::clone(&flag)))
-    });
+    let deadline = Instant::now().checked_add(timeout).ok_or_else(|| {
+        anyhow::anyhow!("git read deadline exceeds the supported instant range")
+    })?;
+    let watchdog = watchdog().ok_or_else(|| {
+        anyhow::anyhow!("git read deadline watchdog is unavailable; refusing an unbounded read")
+    })?;
+    let registration = watchdog.register(deadline, Arc::clone(&flag));
     let out = f(&flag);
     drop(registration);
     out
@@ -199,6 +224,17 @@ pub(super) fn with_read_deadline<T>(
 
 #[cfg(test)]
 static WATCHDOG_SPAWN_COUNT: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+static WATCHDOG_SPAWN_FAILURES: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+fn reset_watchdog() {
+    let mut guard = watchdog_slot()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    drop(guard.take());
+}
 
 #[cfg(test)]
 fn registration_count() -> usize {
@@ -216,8 +252,9 @@ fn registration_count() -> usize {
 #[cfg(test)]
 mod tests {
     use super::{
-        ReadPriority, WATCHDOG_SPAWN_COUNT, current_read_priority, registration_count,
-        status_thread_limit, with_read_deadline, with_read_priority,
+        ReadPriority, WATCHDOG_SPAWN_COUNT, WATCHDOG_SPAWN_FAILURES, current_read_priority,
+        registration_count, reset_watchdog, status_thread_limit, with_read_deadline,
+        with_read_priority,
     };
     use std::sync::atomic::Ordering;
     use std::sync::{Arc, Barrier, Mutex};
@@ -263,7 +300,9 @@ mod tests {
         for _ in 0..50 {
             with_read_deadline(Some(Duration::from_secs(30)), |flag| {
                 assert!(!flag.load(Ordering::SeqCst));
-            });
+                Ok(())
+            })
+            .unwrap();
         }
         let barrier = Arc::new(Barrier::new(9));
         let workers: Vec<_> = (0..8)
@@ -273,7 +312,9 @@ mod tests {
                     barrier.wait();
                     with_read_deadline(Some(Duration::from_secs(30)), |flag| {
                         assert!(!flag.load(Ordering::SeqCst));
-                    });
+                        Ok(())
+                    })
+                    .unwrap();
                 })
             })
             .collect();
@@ -300,8 +341,9 @@ mod tests {
                 let short_expired = short_expired_rx
                     .recv_timeout(Duration::from_secs(5))
                     .unwrap();
-                (short_expired, !flag.load(Ordering::SeqCst))
+                Ok((short_expired, !flag.load(Ordering::SeqCst)))
             })
+            .unwrap()
         });
         long_ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         let short = std::thread::spawn(move || {
@@ -310,8 +352,9 @@ mod tests {
                 while !flag.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(5) {
                     std::thread::sleep(Duration::from_millis(2));
                 }
-                flag.load(Ordering::SeqCst)
-            });
+                Ok(flag.load(Ordering::SeqCst))
+            })
+            .unwrap();
             short_expired_tx.send(raised).unwrap();
             raised
         });
@@ -332,8 +375,9 @@ mod tests {
             while !flag.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(5) {
                 std::thread::sleep(Duration::from_millis(5));
             }
-            flag.load(Ordering::SeqCst)
-        });
+            Ok(flag.load(Ordering::SeqCst))
+        })
+        .unwrap();
         assert!(raised, "deadline must interrupt a read that never finishes");
         // This process-wide registry is also used by GixGit tests in mod.rs;
         // the zero-count assertion relies on nextest's one-process-per-test isolation.
@@ -346,13 +390,40 @@ mod tests {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         let fast = with_read_deadline(Some(Duration::from_secs(30)), |flag| {
-            flag.load(Ordering::SeqCst)
-        });
+            Ok(flag.load(Ordering::SeqCst))
+        })
+        .unwrap();
         assert!(!fast);
-        let off = with_read_deadline(None, |flag| flag.load(Ordering::SeqCst));
+        let off = with_read_deadline(None, |flag| Ok(flag.load(Ordering::SeqCst))).unwrap();
         assert!(!off);
         // This process-wide registry is also used by GixGit tests in mod.rs;
         // the zero-count assertion relies on nextest's one-process-per-test isolation.
+        assert_eq!(registration_count(), 0);
+    }
+
+    #[test]
+    fn watchdog_spawn_failure_is_retryable() {
+        let _lock = DEADLINE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        reset_watchdog();
+        WATCHDOG_SPAWN_FAILURES.store(1, Ordering::SeqCst);
+        let initial = WATCHDOG_SPAWN_COUNT.load(Ordering::SeqCst);
+
+        let unavailable = with_read_deadline(Some(Duration::from_secs(30)), |flag| {
+            Ok(flag.load(Ordering::SeqCst))
+        });
+        assert!(
+            unavailable.is_err(),
+            "an unavailable watchdog must fail the read instead of running unbounded"
+        );
+
+        let recovered = with_read_deadline(Some(Duration::from_secs(30)), |flag| {
+            Ok(flag.load(Ordering::SeqCst))
+        })
+        .unwrap();
+        assert!(!recovered);
+        assert_eq!(WATCHDOG_SPAWN_COUNT.load(Ordering::SeqCst) - initial, 1);
         assert_eq!(registration_count(), 0);
     }
 

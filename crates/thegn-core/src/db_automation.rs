@@ -390,7 +390,8 @@ impl AutomationStore for Db {
             .unwrap_or(MAX_RETENTION_PER_RULE as i64);
         // Never prune a row the budget still counts (6e): a spawn row inside
         // the rolling 24 h window, or a run still in flight. Pruning one would
-        // free a budget slot that was really spent.
+        // free a budget slot that was really spent. Skipped/dropped rows and a
+        // `pipeline.start` at `propose` are not spawns, so they stay bounded.
         let deleted = self.conn().execute(
             &format!(
                 "DELETE FROM automation_runs AS old \
@@ -400,6 +401,9 @@ impl AutomationStore for Db {
                                OR (newer.started_at = old.started_at AND newer.id > old.id))) >= ?1 \
                    AND old.outcome <> 'started' \
                    AND NOT (old.action_cap IN ({}) \
+                            AND old.outcome IN ('started','succeeded','failed','timed_out') \
+                            AND NOT (old.action_cap = 'pipeline.start' \
+                                     AND COALESCE(old.autonomy,'') = 'propose') \
                             AND old.started_at >= CAST(strftime('%s','now') AS INTEGER) - ?2)",
                 sql_list(&SPAWN_CAPS)
             ),
@@ -1258,6 +1262,41 @@ mod tests {
             .collect();
         assert_eq!(left.len(), 4, "{left:?}");
         assert!(!left.iter().any(|e| e == "old"), "{left:?}");
+    }
+
+    #[test]
+    fn prune_drops_non_spawn_rows_from_the_budget_window() {
+        let db = Db::open_memory().unwrap();
+        let now = crate::util::now();
+        let mut skipped = run("r", "skipped", now - 120);
+        skipped.action_cap = "pipeline.start".into();
+        let id = db.start_automation_run(&skipped).unwrap();
+        db.finish_automation_run(id, "skipped", Some("debounced"), None, now - 120)
+            .unwrap();
+        let mut proposed = run("r", "proposed", now - 110);
+        proposed.action_cap = "pipeline.start".into();
+        proposed.autonomy = Some("propose".into());
+        let id = db.start_automation_run(&proposed).unwrap();
+        db.finish_automation_run(id, "succeeded", None, None, now - 110)
+            .unwrap();
+        let mut spawned = run("r", "spawned", now - 100);
+        spawned.action_cap = "pipeline.start".into();
+        spawned.autonomy = Some("review".into());
+        let id = db.start_automation_run(&spawned).unwrap();
+        db.finish_automation_run(id, "succeeded", None, None, now - 100)
+            .unwrap();
+        let newest = db.start_automation_run(&run("r", "newest", now - 10)).unwrap();
+        db.finish_automation_run(newest, "succeeded", None, None, now - 10)
+            .unwrap();
+
+        assert_eq!(db.prune_automation_runs(1).unwrap(), 2);
+        let left: Vec<String> = db
+            .automation_runs(Some("r"), 99)
+            .unwrap()
+            .into_iter()
+            .map(|row| row.event_id)
+            .collect();
+        assert_eq!(left, ["newest", "spawned"]);
     }
 
     fn run(rule: &str, event: &str, at: i64) -> NewAutomationRun {

@@ -29,6 +29,7 @@ BindingsSet	yes	none:no view topic carries bindings	none:last write wins; offlin
 CiCancel	yes	panel:git	none:run id on the provider	naturally	no	yes
 CiRerun	yes	panel:git	none:run id only; a retry reruns again (R8 P1: needs a key)	by-key	no	yes
 CiTrigger	yes	panel:git	none:workflow selector and inputs are validated per request; a retry triggers another run	no	no	yes
+ConnectionsAct	yes	none:no view topic carries bindings	expected identity, owner and permission scope (rechecked against the fresh inventory)	by-precondition	no	yes
 ContainersControl	yes	none:no view carries containers	none:owned container name; restart repeats	by-key	no	no
 ContainersPrune	yes	none:no view carries containers	none:estate-wide and destructive	naturally	no	yes
 Detach	yes	sessions	none:client id	naturally	no	no

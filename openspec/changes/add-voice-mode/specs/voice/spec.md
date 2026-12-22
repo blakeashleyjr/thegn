@@ -92,6 +92,14 @@ instead of replacing it with the embedded Whisper recommendation. Setup SHALL va
 including one inherited from configuration, before saving it. Whenever setup
 receives `--endpoint`, it SHALL validate the URL before saving it, regardless of
 the selected provider kind.
+HTTP setup SHALL reject an empty or whitespace-only model and an inherited
+credential reference whose parsed operand is empty, before writing
+configuration, while preserving non-empty broker credential references.
+Explicit `--credential` input SHALL still require an `env:`, `file:`, or
+`keyring:` prefix. Command, Hex, and embedded setup with `--model-path` SHALL
+keep accepting their configured model value. HTTP readiness SHALL report an
+invalid endpoint, a rejected credential transport, an empty model, or an
+inherited credential reference that parses as unconfigured.
 Setup SHALL disclose repeated audio billing for live requests and offer final-only.
 Existing argv WAV-in/text-out command adapters SHALL remain final-only and accept
 external or native capture.
@@ -99,6 +107,15 @@ The Hex preset SHALL invoke `hex transcribe <temporary WAV>` through the bounded
 command adapter, remove the temporary recording after transcription, and report
 when the `hex` executable is unavailable with installation guidance. Whisper
 SHALL remain the default provider.
+
+#### Scenario: HTTP setup and readiness validation
+
+- **WHEN** HTTP setup receives an empty or whitespace-only model, or inherits a
+  credential reference with an empty operand
+- **THEN** refuse before writing configuration while preserving valid inherited
+  broker references, and report the same gaps in HTTP readiness
+- **AND** command, Hex, and embedded setup with `--model-path` keep accepting
+  their configured model value
 
 #### Scenario: HTTP live and final-only
 
