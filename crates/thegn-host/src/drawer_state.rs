@@ -248,11 +248,11 @@ impl FlagCache {
                 }
                 if let Some(s) = read_capped(&path, STATE_FILE_MAX_BYTES) {
                     let value = match s.trim() {
-                        "true" => Some(FILES_OCCUPANT_ID.to_string()),
-                        "false" | "" => None,
-                        id => Some(id.to_string()),
+                        "true" => FILES_OCCUPANT_ID.to_string(),
+                        "false" | "" => continue,
+                        id => id.to_string(),
                     };
-                    map.insert(key, value);
+                    map.insert(key, Some(value));
                 }
             }
         }
@@ -2138,12 +2138,18 @@ mod tests {
         std::fs::create_dir_all(&store).unwrap();
         std::fs::write(store.join("legacy-open"), "true").unwrap();
         std::fs::write(store.join("legacy-closed"), "false").unwrap();
+        std::fs::write(store.join("legacy-empty"), "").unwrap();
         std::fs::write(store.join("tool"), "tool:db\n").unwrap();
 
         let cache = FlagCache::load_from(&store);
         assert_eq!(cache.occupant_for_key("legacy-open"), Some("files".into()));
         assert_eq!(cache.occupant_for_key("legacy-closed"), None);
+        assert_eq!(cache.occupant_for_key("legacy-empty"), None);
         assert_eq!(cache.occupant_for_key("tool"), Some("tool:db".into()));
+        assert!(!cache.map.contains_key("legacy-closed"));
+        assert!(!cache.map.contains_key("legacy-empty"));
+        assert!(cache.map.contains_key("legacy-open"));
+        assert!(cache.map.contains_key("tool"));
         let _ = std::fs::remove_dir_all(&store); // best-effort: test scratch cleanup
     }
 

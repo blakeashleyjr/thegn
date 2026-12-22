@@ -72,10 +72,12 @@ Worktree occupants SHALL use one pane and state slot per worktree. Global
 occupants SHALL use one process-local local PTY and the fixed global state slot
 across in-process worktree switches. Global panes SHALL not be daemon-owned or
 restored after restart. Legacy `true` state SHALL decode as `files`, and
-`false` SHALL decode as closed. Closing a worktree slot, including the close
-that removing its worktree performs, SHALL remove that slot's state file rather
-than write `false`, so the state directory holds only open slots and startup
-warm-up does not read one file per worktree ever closed. Startup warm-up SHALL
+`false` SHALL decode as closed. New closes of a worktree slot, including the
+close that removing its worktree performs, SHALL remove that slot's state file
+rather than write `false`, so new closes leave only open slots on disk and
+startup warm-up no longer accumulates one file per worktree ever closed.
+Pre-existing `false` or empty state files SHALL remain readable as closed until
+a cleanup removes them. Startup warm-up SHALL
 skip any persisted state file larger than 4096 bytes instead of reading it
 whole; this budget SHALL accommodate valid configured tool IDs with long names. Toggling a closed drawer
 SHALL reopen the most recently closed occupant when it remains available under
