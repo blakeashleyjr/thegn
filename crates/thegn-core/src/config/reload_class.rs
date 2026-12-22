@@ -23,6 +23,7 @@ use super::Config;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use unicode_width::UnicodeWidthStr;
 
 /// How a changed key reaches a running instance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -546,6 +547,16 @@ pub fn plan(old: &Config, new: &Config) -> ReloadPlan {
 /// The status line width [`summary`] stays within.
 pub const SUMMARY_COLS: usize = 120;
 
+/// The columns a section takes when none of its items fits
+/// (` · label: N keys`); 0 for an empty section.
+fn collapsed_cols(label: &str, items: &[String]) -> usize {
+    if items.is_empty() {
+        return 0;
+    }
+    let collapsed = format!(" · {label}: {} keys", items.len());
+    UnicodeWidthStr::width(collapsed.as_str())
+}
+
 /// Append `label: a, b +N more` to `out` while it fits in `budget` columns.
 fn push_section(out: &mut String, label: &str, items: &[String], budget: usize) {
     if items.is_empty() {
@@ -557,15 +568,15 @@ fn push_section(out: &mut String, label: &str, items: &[String], budget: usize) 
         let sep = if shown == 0 { "" } else { ", " };
         let rest = items.len() - shown - 1;
         let tail = if rest == 0 {
-            0
+            String::new()
         } else {
-            format!(" +{rest} more").chars().count()
+            format!(" +{rest} more")
         };
-        let need = out.chars().count()
-            + section.chars().count()
-            + sep.chars().count()
-            + item.chars().count()
-            + tail;
+        let need = UnicodeWidthStr::width(out.as_str())
+            + UnicodeWidthStr::width(section.as_str())
+            + UnicodeWidthStr::width(sep)
+            + UnicodeWidthStr::width(item.as_str())
+            + UnicodeWidthStr::width(tail.as_str());
         if need > budget {
             break;
         }
@@ -594,9 +605,26 @@ pub fn summary(plan: &ReloadPlan) -> Option<String> {
     let mut out = String::from("Config reloaded");
     let mut live: Vec<String> = plan.live.keys().map(|h| h.label().to_string()).collect();
     live.sort();
-    push_section(&mut out, "live", &live, SUMMARY_COLS);
-    push_section(&mut out, "restart required", &plan.restart, SUMMARY_COLS);
-    push_section(&mut out, "next use", &plan.next_use, SUMMARY_COLS);
+    let sections: [(&str, &[String]); 3] = [
+        ("live", &live),
+        ("restart required", &plan.restart),
+        ("next use", &plan.next_use),
+    ];
+    for (index, (label, items)) in sections.iter().enumerate() {
+        // Hold back room for the count-only form of every later section, so
+        // an earlier section cannot fill the line and push a later one (the
+        // restart notice) past the bound.
+        let reserved: usize = sections[index + 1..]
+            .iter()
+            .map(|(label, items)| collapsed_cols(label, items))
+            .sum();
+        push_section(
+            &mut out,
+            label,
+            items,
+            SUMMARY_COLS.saturating_sub(reserved),
+        );
+    }
     Some(out)
 }
 
@@ -966,5 +994,58 @@ mod tests {
         };
         let text = summary(&plan).unwrap();
         assert!(text.ends_with("next use: 2 keys"), "{text}");
+    }
+
+    #[test]
+    fn summary_stays_bounded_when_an_earlier_section_fills_the_line() {
+        // Many live hooks used to fill the line, and the later sections were
+        // then appended past the bound in their count-only form.
+        let mut keys: Vec<String> = [
+            "weather.location",
+            "ui.sidebar_width",
+            "theme.accent",
+            "bars.top_left",
+            "calendar.week_start",
+            "keymap_preset",
+            "panel.width",
+            "voice.enabled",
+            "lsp.enabled",
+            "preview.ports",
+            "automations.rules",
+            "apps.tab_order",
+            "ui.fullscreen_keep_masthead",
+            "ci.poll_interval_secs",
+            "notifications.active_mode",
+            "plugins",
+            "media.show_art",
+            "metrics.targets",
+            "monitor.default_style",
+        ]
+        .iter()
+        .map(|key| key.to_string())
+        .collect();
+        keys.extend((0..40).map(|i| format!("daemon.key_{i:02}")));
+        keys.extend((0..40).map(|i| format!("sandbox.key_{i:02}")));
+        let text = summary(&plan_keys(keys)).unwrap();
+        assert!(text.chars().count() <= SUMMARY_COLS, "{text}");
+        // Every section is still named, the later ones at least by count.
+        assert!(text.contains(" · live: "), "{text}");
+        assert!(text.contains(" · restart required: "), "{text}");
+        assert!(text.contains(" · next use: "), "{text}");
+    }
+
+    #[test]
+    fn summary_stays_bounded_in_display_columns_with_wide_map_keys() {
+        // A CJK map key occupies two columns per scalar value. Counting
+        // characters let it through as if it were half as wide.
+        let wide_key = format!("env.{}.data", "界".repeat(40));
+        let text = summary(&plan_keys(vec!["daemon.enabled".into(), wide_key]))
+            .expect("something changed");
+        assert!(
+            unicode_width::UnicodeWidthStr::width(text.as_str()) <= SUMMARY_COLS,
+            "{text}"
+        );
+        assert!(text.contains("restart required: daemon.enabled"), "{text}");
+        assert!(text.contains("next use: 1 keys"), "{text}");
     }
 }

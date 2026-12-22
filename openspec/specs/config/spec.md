@@ -105,7 +105,9 @@ semantics, so diagnostics name the override that leaves the final candidate
 invalid rather than an earlier override that only creates a temporary invalid
 state. Rejection details SHALL compose the base and selected profile layers
 when attributing overrides and SHALL report environment budget refusals without
-echoing values. A transient profile read failure SHALL remain retryable and
+echoing values. A `--set` override with an empty key SHALL be refused as an
+invalid CLI override rather than an oversized one, with a value-free
+diagnostic. A transient profile read failure SHALL remain retryable and
 MUST NOT be classified as an invalid profile.
 
 The physical-line budget SHALL be inclusive: exactly 65,536 lines are
@@ -345,6 +347,10 @@ rejected.
   `stats.refresh_rates` to a non-finite float
 - **THEN** admission retains the effective value and reports a warning for
   that display setting
+- **AND** a valid `--set` override of an unrelated or sibling key is admitted
+  while the retained value stays in place
+- **AND** a `--set` override that assigns that display key explicitly replaces
+  the retained value
 - **AND** a non-finite duration remains an admission error
 
 #### Scenario: Literal null is invalid for required numeric fields

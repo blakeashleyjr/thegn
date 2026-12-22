@@ -1960,6 +1960,92 @@ fn cli_overrides_admit_float_and_numeric_looking_string_values() {
 }
 
 #[test]
+fn cli_override_is_admitted_beside_a_kept_non_finite_display_float() {
+    // `cpu_percent = nan` loads with a warning. `--set` round-trips the
+    // candidate through JSON, which has no NaN, so an unrelated override used
+    // to be refused as `CliInvalid`.
+    let env = TestEnv::default();
+    let paths = path_context();
+    let base = b"[activity]\ncpu_percent = nan\n[stats]\nrefresh_rates = [1.0, inf]\n";
+    let admit = |overrides: &[String]| {
+        super::admit_layers(super::LayerInputs {
+            defaults: Config::default(),
+            base: super::SourceInput::bytes("base", false, base),
+            profile: None,
+            env: &env,
+            overrides,
+            paths: &paths,
+        })
+    };
+    let admitted = admit(&["branch_prefix=x/".to_string()]).expect("unrelated --set is admitted");
+    assert_eq!(admitted.config().branch_prefix, "x/");
+    assert!(admitted.config().activity.cpu_percent.is_nan());
+    assert_eq!(admitted.config().stats.refresh_rates[0], 1.0);
+    assert!(admitted.config().stats.refresh_rates[1].is_infinite());
+
+    // A sibling key in the same section leaves the kept value alone.
+    let admitted = admit(&["activity.enabled=false".to_string()]).expect("sibling --set");
+    assert!(!admitted.config().activity.enabled);
+    assert!(admitted.config().activity.cpu_percent.is_nan());
+
+    // An override OF the non-finite key wins over the file value.
+    let admitted = admit(&[
+        "activity.cpu_percent=5".to_string(),
+        "stats.refresh_rates=[2.0]".to_string(),
+    ])
+    .expect("--set replaces the non-finite values");
+    assert_eq!(admitted.config().activity.cpu_percent, 5.0);
+    assert_eq!(admitted.config().stats.refresh_rates, [2.0]);
+
+    // A whole-section assignment replaces the section, kept value included.
+    let admitted = admit(&["activity={enabled=false}".to_string()]).expect("whole-section --set");
+    assert!(!admitted.config().activity.enabled);
+    assert_eq!(admitted.config().activity.cpu_percent, 3.0);
+
+    // A genuinely invalid override beside the kept NaN is still the one named.
+    let overrides = vec![
+        "branch_prefix=x/".to_string(),
+        "picker=nonsense".to_string(),
+    ];
+    assert_eq!(
+        admit(&overrides).map(|_| ()),
+        Err(super::ConfigAdmissionError::CliInvalid)
+    );
+    let detail = super::rejection_detail(&super::LayerInputs {
+        defaults: Config::default(),
+        base: super::SourceInput::bytes("base", false, base),
+        profile: None,
+        env: &env,
+        overrides: &overrides,
+        paths: &paths,
+    })
+    .expect("a detail names the refusal");
+    assert!(detail.contains("picker"), "{detail}");
+    assert!(!detail.contains("branch_prefix"), "{detail}");
+}
+
+#[test]
+fn cli_override_with_an_empty_key_is_cli_invalid_not_oversized() {
+    let env = TestEnv::default();
+    let paths = path_context();
+    let overrides = vec!["=5".to_string()];
+    let inputs = || super::LayerInputs {
+        defaults: Config::default(),
+        base: super::SourceInput::absent("base", false),
+        profile: None,
+        env: &env,
+        overrides: &overrides,
+        paths: &paths,
+    };
+    assert_eq!(
+        super::admit_layers(inputs()).map(|_| ()),
+        Err(super::ConfigAdmissionError::CliInvalid)
+    );
+    let detail = super::rejection_detail(&inputs()).expect("a detail names the refusal");
+    assert!(detail.starts_with("--set"), "{detail}");
+}
+
+#[test]
 fn admission_accepts_workflow_next_string_and_conditional_rules() {
     let env = TestEnv::default();
     let source = br#"
