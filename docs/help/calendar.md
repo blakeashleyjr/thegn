@@ -298,11 +298,15 @@ recoverable transaction.
 account, not a display limit. It counts the events plus deletions that fall in
 the sync horizon (`horizon_past_days` to `horizon_future_days`). For `.ics`
 files and subscribed links, which often carry years of history, events that
-cannot occur in the horizon are skipped: they are neither counted nor cached,
-so paging the popup to a month outside the horizon shows nothing for those
-accounts — the same as for CalDAV, which asks its server for the horizon
-only. Widen `horizon_past_days` / `horizon_future_days` to see further back or
-ahead. Recurring series that can still reach the horizon are kept in full,
+cannot occur in the horizon are skipped: they are neither counted nor cached.
+One exception is a recurrence override whose original occurrence is in or near
+the horizon: it is kept, and counted, even if it moves outside the horizon,
+because it is what suppresses the original slot; if you page to its destination
+date it is shown there. Apart from that exception, paging the popup to a month
+outside the horizon shows nothing for those accounts — the same as for CalDAV,
+which asks its server for the horizon only. Widen `horizon_past_days` /
+`horizon_future_days` to see further back or ahead. Recurring series that can
+still reach the horizon are kept in full,
 and a series that repeats by `COUNT` rather than `UNTIL` cannot be ruled out
 without expanding it, so such a feed still counts every one of them. The
 account's byte budget grows with `max_events` (above about 4000, where it

@@ -3037,3 +3037,56 @@ fn gap_resolution_uses_real_transitions_in_every_hemisphere() {
         }
     }
 }
+
+#[test]
+fn an_instant_at_the_edge_of_the_range_is_skipped_not_a_panic() {
+    // Valid for the shared validator (which checks in UTC), but its local
+    // time in a zone east of UTC is past the last representable date. The
+    // plugin wire can deliver one; it must cost that row, never the process.
+    let at = chrono::Utc.from_utc_datetime(&NaiveDate::MAX.and_hms_opt(23, 0, 0).unwrap());
+    let late = EventTime::Instant { at };
+    let tokyo: chrono_tz::Tz = "Asia/Tokyo".parse().unwrap();
+    assert_eq!(late.date_in(tokyo), None);
+    assert_eq!(late.date_in(chrono_tz::UTC), Some(NaiveDate::MAX));
+
+    let at = chrono::Utc.from_utc_datetime(&NaiveDate::MIN.and_hms_opt(1, 0, 0).unwrap());
+    let early = EventTime::Instant { at };
+    let la: chrono_tz::Tz = "America/Los_Angeles".parse().unwrap();
+    assert_eq!(early.date_in(la), None);
+
+    let day = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+    let ok = CalEvent::new(
+        "ok",
+        "kept",
+        EventTime::Date { date: day },
+        EventTime::Date { date: day },
+    );
+    let events = [CalEvent::new("edge", "late", late.clone(), late), ok];
+    let expanded = expand_calendar(&events, day, day, tokyo).unwrap();
+    assert_eq!(expanded.skipped, 1);
+    assert_eq!(expanded.occurrences.len(), 1);
+    assert_eq!(expanded.occurrences[0].uid, "ok");
+}
+
+#[test]
+fn the_last_representable_month_has_a_length() {
+    // December of the final year has no "next month" to measure against.
+    let year = NaiveDate::MAX.year();
+    assert_eq!(grid::days_in_month(year, 12), Some(31));
+    assert_eq!(
+        grid::month_bounds(year, 12).map(|b| b.1),
+        Some(NaiveDate::MAX)
+    );
+    assert_eq!(grid::days_in_month(NaiveDate::MIN.year(), 1), Some(31));
+    assert_eq!(grid::days_in_month(2026, 13), None);
+    assert_eq!(grid::days_in_month(2026, 0), None);
+
+    // The cursor relied on a 28-day fallback there.
+    let mut c = CalCursor::new(d(year, 12, 1));
+    assert!(c.apply(CalNav::LastOfMonth, d(2026, 1, 1)));
+    assert_eq!(c.selected(), NaiveDate::MAX);
+    let mut c = CalCursor::new(d(year, 10, 31));
+    c.apply(CalNav::NextMonth, d(2026, 1, 1));
+    c.apply(CalNav::NextMonth, d(2026, 1, 1));
+    assert_eq!(c.selected(), NaiveDate::MAX);
+}

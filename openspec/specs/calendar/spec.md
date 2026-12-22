@@ -269,9 +269,15 @@ The budget MUST be enforced while a source is parsed or decoded — before the
 next event is built — and it MUST cover events, deletions, and retained bytes.
 The byte budget MUST scale with `max_events`. For whole-document sources
 (local and subscribed iCalendar), only events that can occur within the sync
-horizon MUST count toward the budget; events outside it are neither admitted
-nor cached, so a month outside `horizon_past_days`/`horizon_future_days` shows
-no events for those accounts, as it already does for server-windowed sources.
+horizon and detached recurrence overrides needed to suppress an in-horizon
+occurrence MUST count toward the budget; other events outside it are neither
+admitted nor cached, so a month outside
+`horizon_past_days`/`horizon_future_days` shows no events for those accounts,
+as it already does for server-windowed sources. An override whose original
+occurrence (its `RECURRENCE-ID`, extended by the series' duration) can
+intersect the horizon MUST be admitted and cached even when it moves outside
+it; it counts against the budget like any other admitted event and MAY appear
+when its destination date is viewed.
 It MUST also enforce per-event size and child-count ceilings, a
 content-line ceiling, and a source-document ceiling. A process-wide budget
 MUST bound admitted records and reserved bytes across every concurrent fetch.
@@ -308,8 +314,17 @@ the account.
 
 - **WHEN** a subscribed iCalendar feed holds more past events than
   `max_events`, but few of them fall within the sync horizon
-- **THEN** only the events that can occur in the horizon are counted and
-  cached, and the feed is admitted
+- **THEN** only the events that can occur in the horizon and the overrides
+  needed to suppress in-horizon occurrences are counted and cached, and the
+  feed is admitted
+
+#### Scenario: An override moved outside the horizon
+
+- **WHEN** an iCalendar feed overrides an in-horizon occurrence and moves it to
+  a date outside the horizon
+- **THEN** the override is admitted and cached, counts toward the budget and
+  keeps the original in-horizon slot empty, and appears when its destination
+  date is viewed
 
 #### Scenario: A long-history feed still bounds its parser scratch
 
