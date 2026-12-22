@@ -52,6 +52,24 @@ fn take_spawn_failure(point: SpawnFailurePoint) -> bool {
     })
 }
 
+/// Test seam run by the supervision loop right after it first observes the leader's exit, before
+/// the next drain; tests use it to queue output that the next drain must handle.
+#[cfg(test)]
+type LeaderExitHook = fn(&SyncSender<Message>);
+
+#[cfg(test)]
+thread_local! {
+    static AFTER_LEADER_EXIT: std::cell::Cell<Option<LeaderExitHook>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn after_leader_exit_observed(tx: &SyncSender<Message>) {
+    if let Some(hook) = AFTER_LEADER_EXIT.with(std::cell::Cell::take) {
+        hook(tx);
+    }
+}
+
 #[cfg(windows)]
 use windows_sys::Win32::{
     Foundation::CloseHandle,
@@ -1009,7 +1027,12 @@ fn run_inner(
             {
                 Ok(Some(exit)) => {
                     status = Some(exit);
+                    // Set here, not only in the quiesce branch: the drain at the top of the next
+                    // iteration can still end the run with OutputLimit before that branch runs.
+                    run.leader_exited_first = true;
                     leader_exit_at = Some(Instant::now());
+                    #[cfg(test)]
+                    after_leader_exit_observed(&tx);
                     continue;
                 }
                 Ok(None) => {}
@@ -2020,6 +2043,34 @@ mod tests {
         assert!(result.stdout.eof);
         assert!(result.stderr.eof);
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn output_limit_drained_right_after_leader_exit_keeps_leader_exited_first() {
+        // THE-3790: the cap trips in the first drain after try_wait observed the exit, before the
+        // quiesce branch runs. The hook queues the overflowing chunk at exactly that point.
+        fn overflow(tx: &SyncSender<Message>) {
+            tx.send(Message::Bytes(Which::Stdout, vec![b'x'; 64]))
+                .unwrap();
+        }
+        AFTER_LEADER_EXIT.with(|slot| slot.set(Some(overflow)));
+        let mut cmd = Command::new("cmd.exe");
+        cmd.args(["/C", "exit 0"]);
+        let limits = Limits {
+            stdout: Stream::HeadOrFail { cap: 16 },
+            stderr: Stream::Tail { cap: 64 },
+            quiesce_after_leader: Some(Duration::from_secs(10)),
+            ..Limits::silent(Duration::from_secs(20))
+        };
+        let result = run(&mut cmd, &limits, &AtomicBool::new(false));
+        AFTER_LEADER_EXIT.with(|slot| slot.set(None));
+        assert!(
+            matches!(&result.end, End::OutputLimit(Which::Stdout)),
+            "{:?}",
+            result.end
+        );
+        assert!(result.leader_exited_first);
+        assert!(matches!(result.leader, Leader::Reaped(status) if status.success()));
     }
 
     #[test]
