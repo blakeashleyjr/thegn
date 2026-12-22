@@ -2002,6 +2002,12 @@ fn truncate_result(value: &mut Value) -> String {
     if let Value::Object(map) = value {
         map.insert("truncated".into(), Value::Bool(true));
     }
+    let first_seq = value
+        .get("events")
+        .and_then(Value::as_array)
+        .and_then(|events| events.first())
+        .and_then(|event| event.get("seq"))
+        .and_then(Value::as_i64);
     loop {
         let text = super::docs::pretty(value);
         if text.len() <= MAX_STATE_RESULT_BYTES {
@@ -2010,11 +2016,15 @@ fn truncate_result(value: &mut Value) -> String {
         if !shrink_result(value) {
             return super::docs::pretty(&json!({ "truncated": true, "data": null }));
         }
-        sync_transcript_cursor(value);
+        sync_transcript_cursor(value, first_seq);
     }
 }
 
-fn sync_transcript_cursor(value: &mut Value) {
+/// Keep a transcript page's `next_after_seq` cursor at the last event that is
+/// still delivered. When every event was dropped, rewind it to just before the
+/// page's first event (`first_seq`), so the next page re-reads the dropped
+/// events instead of skipping them.
+fn sync_transcript_cursor(value: &mut Value, first_seq: Option<i64>) {
     let Some(object) = value.as_object_mut() else {
         return;
     };
@@ -2023,6 +2033,10 @@ fn sync_transcript_cursor(value: &mut Value) {
     };
     if let Some(seq) = events.last().and_then(|event| event.get("seq")).cloned() {
         object.insert("next_after_seq".into(), seq);
+    } else if let Some(first) = first_seq
+        && object.contains_key("next_after_seq")
+    {
+        object.insert("next_after_seq".into(), json!(first.saturating_sub(1)));
     }
 }
 
@@ -2314,7 +2328,7 @@ fn text_digest(text: &str) -> String {
 /// Redact a mutating tool call's arguments for the audit log: any value that
 /// can carry a secret (terminal input bytes, launch environment variables,
 /// calendar event payloads) becomes a non-reversible size descriptor, and free
-/// text (an issue comment body, a dispatch task) becomes a length-and-digest
+/// text (an issue comment or new-issue body, a dispatch task) becomes a length-and-digest
 /// marker, rather than being omitted — the log still shows *that* a value was
 /// present and roughly how large it was, never its content. Every other field
 /// survives unredacted:
@@ -2336,7 +2350,7 @@ pub fn redact_for_audit(cap: &str, args: &Value) -> Value {
                 out.insert("keys".to_string(), json!(format!("<{} keys>", v.len())));
             }
         }
-        "issues.comment" => {
+        "issues.comment" | "issues.create" => {
             if let Some(v) = out.get("body").and_then(Value::as_str) {
                 let digest = text_digest(v);
                 out.insert("body".to_string(), json!(digest));
@@ -3595,6 +3609,51 @@ mod tests {
         assert_eq!(reply["next_after_seq"], last);
         assert_ne!(reply["next_after_seq"], 80);
         assert!(encoded.len() <= MAX_STATE_RESULT_BYTES);
+    }
+
+    #[test]
+    fn worker_transcript_truncation_rewinds_cursor_when_every_event_is_dropped() {
+        // One event whose encoded form alone exceeds the cap (control bytes
+        // expand six-fold as `\u001b`): the page is emptied, and the cursor
+        // must not claim the dropped event was delivered.
+        let mut reply = json!({
+            "id": "wk-example",
+            "next_after_seq": 7,
+            "events": [{ "seq": 7, "kind": "output", "n": 1 }],
+        });
+        reply["events"][0]["blob"] = json!([json!("\u{1b}".repeat(MAX_STATE_RESULT_BYTES))]);
+        let encoded = truncate_result(&mut reply);
+        assert!(encoded.len() <= MAX_STATE_RESULT_BYTES);
+        let page: Value = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(page["truncated"], true);
+        assert_eq!(page["events"], json!([]));
+        assert_eq!(page["next_after_seq"], 6);
+
+        // Several events halved to one and then dropped: rewind to before the
+        // first event of the page, not to the last survivor of the halving.
+        let mut reply = json!({
+            "id": "wk-example",
+            "next_after_seq": 12,
+            "events": (10..=12).map(|seq| json!({
+                "seq": seq,
+                "blob": [json!("\u{1b}".repeat(MAX_STATE_RESULT_BYTES))],
+            })).collect::<Vec<_>>(),
+        });
+        let encoded = truncate_result(&mut reply);
+        let page: Value = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(page["events"], json!([]));
+        assert_eq!(page["next_after_seq"], 9);
+    }
+
+    #[test]
+    fn redact_for_audit_hides_the_issue_create_body() {
+        let secret = "token sk-live-12345 in a new issue";
+        let args = json!({ "title": "Follow-up", "body": secret, "labels": ["bug"] });
+        let red = redact_for_audit("issues.create", &args);
+        assert_eq!(red["title"], "Follow-up");
+        assert_eq!(red["labels"], json!(["bug"]));
+        assert_eq!(red["body"], json!(text_digest(secret)));
+        assert!(!red.to_string().contains("sk-live"));
     }
 
     #[test]
