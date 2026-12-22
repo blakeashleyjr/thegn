@@ -52,6 +52,24 @@ fn take_spawn_failure(point: SpawnFailurePoint) -> bool {
     })
 }
 
+/// Test seam run by the supervision loop right after it first observes the leader's exit, before
+/// the next drain; tests use it to queue output that the next drain must handle.
+#[cfg(test)]
+type LeaderExitHook = fn(&SyncSender<Message>);
+
+#[cfg(test)]
+thread_local! {
+    static AFTER_LEADER_EXIT: std::cell::Cell<Option<LeaderExitHook>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn after_leader_exit_observed(tx: &SyncSender<Message>) {
+    if let Some(hook) = AFTER_LEADER_EXIT.with(std::cell::Cell::take) {
+        hook(tx);
+    }
+}
+
 #[cfg(windows)]
 use windows_sys::Win32::{
     Foundation::CloseHandle,
@@ -864,12 +882,21 @@ fn run_inner(
     }
     thread::scope(|scope| {
     let mut feed_error = None;
+    let mut completed_empty_feed = None;
     let mut feed_worker = None;
     let feed_rx = if let Some(input) = input {
         let stdin = child.stdin.take();
         let (feed_tx, feed_rx) = mpsc::sync_channel(1);
         let written = Arc::new(AtomicU64::new(0));
         match stdin {
+            Some(stdin) if input.is_empty() => {
+                drop(stdin);
+                completed_empty_feed = Some(InputFeed {
+                    written: 0,
+                    complete: true,
+                    error: None,
+                });
+            }
             Some(mut stdin) => {
                 let worker_written = Arc::clone(&written);
                 let spawned = thread::Builder::new()
@@ -982,16 +1009,6 @@ fn run_inner(
         } else if cancel.load(Ordering::Acquire) {
             run.end = End::Cancelled;
             break;
-        } else if start.elapsed() >= limits.timeout {
-            run.end = End::TimedOut;
-            break;
-        } else if limits
-            .idle_output
-            .is_some_and(|idle| last_output.elapsed() >= idle)
-        {
-            run.end = End::TimedOut;
-            run.idle_expired = true;
-            break;
         } else {
             match child
                 .as_mut()
@@ -1000,7 +1017,12 @@ fn run_inner(
             {
                 Ok(Some(exit)) => {
                     status = Some(exit);
+                    // Set here, not only in the quiesce branch: the drain at the top of the next
+                    // iteration can still end the run with OutputLimit before that branch runs.
+                    run.leader_exited_first = true;
                     leader_exit_at = Some(Instant::now());
+                    #[cfg(test)]
+                    after_leader_exit_observed(&tx);
                     continue;
                 }
                 Ok(None) => {}
@@ -1009,6 +1031,18 @@ fn run_inner(
                     run.group = GroupState::Unknown;
                     break;
                 }
+            }
+            if start.elapsed() >= limits.timeout {
+                run.end = End::TimedOut;
+                break;
+            }
+            if limits
+                .idle_output
+                .is_some_and(|idle| last_output.elapsed() >= idle)
+            {
+                run.end = End::TimedOut;
+                run.idle_expired = true;
+                break;
             }
         }
         wait_after_drain(outcome, thread::sleep);
@@ -1125,7 +1159,9 @@ fn run_inner(
         limits.stderr,
         limits.aggregate_tail_cap,
     );
-    let feed = if let Some(kind) = feed_error {
+    let feed = if let Some(feed) = completed_empty_feed {
+        feed
+    } else if let Some(kind) = feed_error {
         InputFeed {
             written: 0,
             complete: false,
@@ -1640,6 +1676,29 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn run_with_empty_input_reports_synchronous_eof_delivery() {
+        let mut cmd = Command::new("powershell.exe");
+        cmd.args([
+            "-NoProfile",
+            "-Command",
+            "$b = New-Object byte[] 1; [Console]::OpenStandardInput().Read($b, 0, 1) | Out-Null",
+        ]);
+        let limits = Limits {
+            stdout: Stream::Null,
+            stderr: Stream::Null,
+            ..Limits::silent(Duration::from_secs(5))
+        };
+        let (run, feed) = run_with_input(&mut cmd, &limits, &[], &AtomicBool::new(false));
+        assert!(matches!(run.end, End::LeaderExited));
+        assert_eq!(feed, InputFeed {
+            written: 0,
+            complete: true,
+            error: None,
+        });
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn run_with_input_reports_progress_when_child_reads_a_prefix_then_closes_stdin() {
         let mut cmd = Command::new("powershell.exe");
         cmd.args([
@@ -1986,6 +2045,85 @@ mod tests {
         assert!(result.stdout.eof);
         assert!(result.stderr.eof);
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    fn natural_exit_after_elapsed_deadline(idle_output: Option<Duration>) -> Run {
+        let mut cmd = Command::new("cmd.exe");
+        cmd.args(["/C", "exit /b 0"]);
+        let limits = Limits {
+            idle_output,
+            ..Limits::silent(if idle_output.is_some() {
+                Duration::from_secs(10)
+            } else {
+                Duration::from_millis(100)
+            })
+        };
+        let mut on_stdin = |stdin: std::process::ChildStdin| {
+            // Hold the supervision loop after spawn until the trivial child has
+            // exited and the configured deadline has elapsed.
+            thread::sleep(Duration::from_millis(1200));
+            drop(stdin);
+        };
+        let mut consume = |_which: Which, _bytes: &[u8]| {};
+        crate::run_consuming_streams_with_stdin(
+            &mut cmd,
+            &limits,
+            &AtomicBool::new(false),
+            &mut on_stdin,
+            &mut consume,
+        )
+    }
+
+    #[test]
+    fn natural_exit_after_elapsed_timeout_reports_leader_exited() {
+        let result = natural_exit_after_elapsed_deadline(None);
+        assert!(matches!(result.end, End::LeaderExited), "{:?}", result.end);
+        assert!(matches!(
+            &result.leader,
+            Leader::Reaped(status) if status.success()
+        ));
+        assert!(result.leader_exited_first);
+        assert!(!result.idle_expired);
+    }
+
+    #[test]
+    fn natural_exit_after_elapsed_idle_reports_leader_exited() {
+        let result = natural_exit_after_elapsed_deadline(Some(Duration::from_millis(100)));
+        assert!(matches!(result.end, End::LeaderExited), "{:?}", result.end);
+        assert!(matches!(
+            &result.leader,
+            Leader::Reaped(status) if status.success()
+        ));
+        assert!(result.leader_exited_first);
+        assert!(!result.idle_expired);
+    }
+
+    #[test]
+    fn output_limit_drained_right_after_leader_exit_keeps_leader_exited_first() {
+        // THE-3790: the cap trips in the first drain after try_wait observed the exit, before the
+        // quiesce branch runs. The hook queues the overflowing chunk at exactly that point.
+        fn overflow(tx: &SyncSender<Message>) {
+            tx.send(Message::Bytes(Which::Stdout, vec![b'x'; 64]))
+                .unwrap();
+        }
+        AFTER_LEADER_EXIT.with(|slot| slot.set(Some(overflow)));
+        let mut cmd = Command::new("cmd.exe");
+        cmd.args(["/C", "exit 0"]);
+        let limits = Limits {
+            stdout: Stream::HeadOrFail { cap: 16 },
+            stderr: Stream::Tail { cap: 64 },
+            quiesce_after_leader: Some(Duration::from_secs(10)),
+            ..Limits::silent(Duration::from_secs(20))
+        };
+        let result = run(&mut cmd, &limits, &AtomicBool::new(false));
+        AFTER_LEADER_EXIT.with(|slot| slot.set(None));
+        assert!(
+            matches!(&result.end, End::OutputLimit(Which::Stdout)),
+            "{:?}",
+            result.end
+        );
+        assert!(result.leader_exited_first);
+        assert!(matches!(result.leader, Leader::Reaped(status) if status.success()));
     }
 
     #[test]
