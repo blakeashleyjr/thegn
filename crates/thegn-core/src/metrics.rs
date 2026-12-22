@@ -184,6 +184,12 @@ pub fn filter_samples(
             .iter()
             .all(|(key, expected)| s.labels.get(key) == Some(expected))
     });
+    // `retain` keeps the input vector's allocation. A scrape can parse tens of
+    // thousands of rows and retain a handful; release the excess so the last-good
+    // samples kept in daemon memory do not pin that capacity until the next scrape.
+    if samples.len().saturating_mul(2) < samples.capacity() {
+        samples.shrink_to_fit();
+    }
     samples
 }
 
@@ -252,6 +258,37 @@ go_goroutines 42
         assert_eq!(filtered[1].name.as_ptr(), name_ptrs[2]);
         assert_eq!(filtered[0].labels["env"].as_ptr(), label_ptrs[0]);
         assert_eq!(filtered[1].labels["env"].as_ptr(), label_ptrs[2]);
+    }
+
+    #[test]
+    fn filter_samples_releases_capacity_of_rejected_rows() {
+        // Regression: `retain` left the input vector's capacity allocated, so a
+        // scrape that admitted one row out of tens of thousands pinned capacity
+        // for every parsed row in the daemon's last-good samples.
+        let input = (0..10_000)
+            .map(|index| format!("unwanted_{index} 1\n"))
+            .collect::<String>()
+            + "wanted 2\n";
+
+        let allowlist = vec!["wanted".to_string()];
+        let filtered = filter_samples(parse_metrics(&input), &allowlist, &BTreeMap::new());
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].value, 2.0);
+        assert!(
+            filtered.capacity() <= 16,
+            "capacity {} retained for one admitted sample",
+            filtered.capacity()
+        );
+
+        // Zero admitted rows must not keep the parsed vector either.
+        let allowlist = vec!["missing".to_string()];
+        let filtered = filter_samples(parse_metrics(&input), &allowlist, &BTreeMap::new());
+        assert!(filtered.is_empty());
+        assert!(
+            filtered.capacity() <= 16,
+            "capacity {} retained for zero admitted samples",
+            filtered.capacity()
+        );
     }
 
     #[test]

@@ -367,11 +367,10 @@ fn merge_arrays(
         for entry in values {
             let identity = identity_for(entry, identity_key)?;
             let id = canonical_value(&identity);
-            if target.contains_key(&id) {
+            order.push(id.clone());
+            if target.insert(id, entry).is_some() {
                 return Err("JSON array has duplicate configured identities".to_string());
             }
-            order.push(id.clone());
-            target.insert(id, entry);
         }
     }
     for entry in base {
