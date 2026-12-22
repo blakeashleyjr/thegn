@@ -786,6 +786,7 @@ impl DevcontainerProvider for CliProvider {
         // Later provider operations pass these paths through UTF-8 argv, so
         // reject unrepresentable paths before the `up` command can start.
         cli_path_string(&executable)?;
+        cli_path_string(&endpoint.executable)?;
         cli_path_string(workspace_folder)?;
         cli_path_string(&provider_config_path)?;
         let mut version_command = Command::new(&executable);
@@ -869,7 +870,7 @@ impl DevcontainerProvider for CliProvider {
             cli_path_string(&handle.executable)?,
             "exec".into(),
             "--docker-path".into(),
-            handle.endpoint.executable.display().to_string(),
+            cli_path_string(&handle.endpoint.executable)?,
             "--workspace-folder".into(),
             cli_path_string(&handle.workspace_folder)?,
             "--config".into(),
@@ -1200,15 +1201,25 @@ fn probe_command(executable: &Path, command: Command, timeout: Duration) -> Prob
                 reason: None,
             }
         }
-        Ok(output) => ProbeReport {
-            state: ProbeState::Degraded,
-            executable: Some(executable.display().to_string()),
-            version: first_line(&output.stdout).or_else(|| first_line(&output.stderr)),
-            reason: Some(format!(
-                "`{CLI_NAME} --version` exited with {}",
-                output.status
-            )),
-        },
+        Ok(output) => {
+            let version = first_line(&output.stdout).or_else(|| first_line(&output.stderr));
+            // A clean exit with the wrong version is an unsupported CLI, not a
+            // failed probe: name the mismatch instead of "exited with 0".
+            let reason = if output.status.success() {
+                format!(
+                    "unsupported `{CLI_NAME}` version {}; expected {SUPPORTED_CLI_VERSION}",
+                    version.as_deref().unwrap_or("(none reported)")
+                )
+            } else {
+                format!("`{CLI_NAME} --version` exited with {}", output.status)
+            };
+            ProbeReport {
+                state: ProbeState::Degraded,
+                executable: Some(executable.display().to_string()),
+                version,
+                reason: Some(reason),
+            }
+        }
         Err(error) => ProbeReport {
             state: ProbeState::Degraded,
             executable: Some(executable.display().to_string()),
@@ -1360,6 +1371,50 @@ mod tests {
         let report = probe_command(&script, command, PROBE_TIMEOUT);
         assert_eq!(report.state, ProbeState::Degraded);
         assert_eq!(report.version.as_deref(), Some("0.71.0"));
+        // The CLI exited 0: the reason must name the version mismatch, not
+        // claim the probe "exited with exit status: 0".
+        let reason = report.reason.as_deref().unwrap();
+        assert!(
+            reason.contains("unsupported") && reason.contains("0.71.0"),
+            "{reason}"
+        );
+        assert!(
+            reason.contains(SUPPORTED_CLI_VERSION) && !reason.contains("exited with"),
+            "{reason}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_exec_argv_refuses_a_non_utf8_engine_path() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("devcontainer.json");
+        let content = b"{\"image\":\"repo\"}";
+        std::fs::write(&config_path, content).unwrap();
+        let digest = config_digest(&config_path).unwrap();
+        let snapshot = snapshot_config(&config_path, &digest, content).unwrap();
+        let provider = CliProvider::with_executable("/bin/devcontainer");
+        let handle = DevcontainerHandle {
+            executable: "/bin/devcontainer".into(),
+            endpoint: OciEndpoint {
+                executable: PathBuf::from(std::ffi::OsStr::from_bytes(b"/fixtures/dock\xffer")),
+                context: OciEndpointContext::Local,
+            },
+            workspace_folder: dir.path().into(),
+            config_path: config_path.clone(),
+            config_identity: identity(dir.path(), &config_path),
+            config_digest: digest,
+            config_snapshot: snapshot,
+            env: Vec::new(),
+        };
+        // A lossy `--docker-path` would point exec at a different engine
+        // than the one `up` used; refuse like every other provider path.
+        let error = provider
+            .exec_argv(&handle, "true")
+            .expect_err("non-UTF-8 engine path must be refused, not mangled");
+        assert!(error.to_string().contains("not valid UTF-8"), "{error}");
     }
 
     #[test]
