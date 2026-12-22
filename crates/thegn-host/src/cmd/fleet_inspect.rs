@@ -382,12 +382,18 @@ pub(crate) fn health_lines(health: &HealthReport) -> Vec<String> {
             .map(|p| format!("  pressure {p:.1}%"))
             .unwrap_or_default();
         let disk = match (s.disk_used_kib, s.disk_total_kib) {
-            (Some(used), Some(total)) => format!(
-                "{} / {} ({}%)",
-                remote_health::gb(used.saturating_mul(1024)),
-                remote_health::gb(total.saturating_mul(1024)),
-                s.disk_percent().unwrap_or(0)
-            ),
+            (Some(used), Some(total)) => {
+                let available = s
+                    .disk_avail_kib
+                    .map(|kib| remote_health::gb(kib.saturating_mul(1024)))
+                    .unwrap_or_else(|| "unknown".to_owned());
+                format!(
+                    "{} / {} ({}% used, {available} free)",
+                    remote_health::gb(used.saturating_mul(1024)),
+                    remote_health::gb(total.saturating_mul(1024)),
+                    s.disk_percent().unwrap_or(0),
+                )
+            }
             _ => dash(),
         };
         lines.push(format!(
@@ -706,7 +712,7 @@ mod tests {
 
     #[test]
     fn health_report_from_a_probe_and_its_failures() {
-        let probe = "thegn-health v1\nboot_id b1\nuptime 120\ncg_mem_max 4000000000\ncg_mem_current 3800000000\noom Killed process 9 (rustc) anon-rss:3612672kB\n";
+        let probe = "thegn-health v1\nboot_id b1\nuptime 120\ncg_mem_max 4000000000\ncg_mem_current 3800000000\ndf /dev/root 102400 51200 51200 50% /\noom Killed process 9 (rustc) anon-rss:3612672kB\n";
         let report = health_report(Ok((0, probe.to_string())), Some(1200), "sprite");
         assert_eq!(report.level, remote_health::HealthLevel::Warn);
         assert_eq!(
@@ -719,6 +725,15 @@ mod tests {
         let lines = health_lines(&report);
         assert_eq!(lines[0], "health warn  uptime 2m  boot b1");
         assert_eq!(lines[2], "memory 3.8 GB / 4.0 GB (95%)");
+        assert!(lines[3].contains("0.1 GB free)"), "{lines:?}");
+
+        let unknown_disk = health_report(
+            Ok((0, probe.replace("51200 50% /", "- 50% /"))),
+            None,
+            "sprite",
+        );
+        let unknown_lines = health_lines(&unknown_disk);
+        assert!(unknown_lines[3].contains("unknown free)"), "{unknown_lines:?}");
         assert!(
             lines.contains(&"lifetime left 20m".to_string()),
             "{lines:?}"

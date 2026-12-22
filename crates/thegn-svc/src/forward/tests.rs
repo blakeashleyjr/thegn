@@ -159,20 +159,57 @@ fn run_bridge_with(socat_exit: Option<i32>, missing_interpreter: bool) -> String
         write_tool("socat", exit);
     }
     write_tool("nc", 0);
-    // Only the fakes are on PATH, so a socat installed on the test host cannot
-    // stand in for the "missing" case; the fakes use shell builtins only.
+    run_bridge_script_in(dir.path())
+}
+
+/// Run the bridge script in `dir` with only `dir/tools` on PATH, so a socat
+/// installed on the test host cannot stand in for a fake; returns the log the
+/// fakes (shell builtins only) append to.
+#[cfg(unix)]
+fn run_bridge_script_in(dir: &std::path::Path) -> String {
     let script = exec_bridge_argv(&["podman".into()], "c", 3000)
         .pop()
         .unwrap();
     std::process::Command::new("/bin/sh")
         .args(["-c", &script])
-        .current_dir(dir.path())
+        .current_dir(dir)
         .env("PATH", "./tools")
         .stdin(std::process::Stdio::null())
         .status()
         .unwrap();
-    std::fs::read_to_string(dir.path().join("calls.log"))
-        .expect("fake bridge tools must write calls.log")
+    std::fs::read_to_string(dir.join("calls.log")).expect("fake bridge tools must write calls.log")
+}
+
+/// socat before 1.8 accepts only `-d`, `-dd`, ... as debug options: any other
+/// `-d<x>` prints the usage text and exits 1 without opening an address.
+#[cfg(unix)]
+#[test]
+fn bridge_passes_socat_only_options_that_releases_before_1_8_accept() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let tools = dir.path().join("tools");
+    std::fs::create_dir(&tools).unwrap();
+    let socat = tools.join("socat");
+    std::fs::write(
+        &socat,
+        concat!(
+            "#!/bin/sh\n",
+            "for arg in \"$@\"; do\n",
+            "  case \"$arg\" in\n",
+            "    -d|-dd|-ddd|-dddd) ;;\n",
+            "    -d*) echo \"usage $arg\" >> calls.log; exit 1 ;;\n",
+            "  esac\n",
+            "done\n",
+            "echo \"socat $*\" >> calls.log\n",
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&socat, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert_eq!(
+        run_bridge_script_in(dir.path()),
+        "socat STDIO TCP:127.0.0.1:3000\n"
+    );
 }
 
 #[cfg(unix)]

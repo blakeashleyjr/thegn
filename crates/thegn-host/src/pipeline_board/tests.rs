@@ -72,8 +72,10 @@ fn d(id: i64, st: Option<&str>, parent: Option<i64>) -> AgentDispatch {
 }
 
 fn roster(rows: Vec<AgentDispatch>) -> DispatchRoster {
+    let lanes = crate::sidebar_pipeline::lanes(&rows);
     DispatchRoster {
         rows,
+        lanes,
         truncated: false,
         stage_order: stages().iter().map(|s| s.name.clone()).collect(),
         stale: None,

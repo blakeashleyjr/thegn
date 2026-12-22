@@ -87,3 +87,10 @@ pairing code. The redemption store does not bind a code to an endpoint ID.
 - **THEN** connection fails with a direct-connect error; the client does not
   query an address lookup service or fall back to a relay, and this mode has
   no Tailscale dependency
+
+#### Scenario: Peers have incompatible NAT or firewall rules
+
+- **WHEN** the explicit UDP address cannot be reached directly because both
+  peers are behind incompatible NAT or firewall rules
+- **THEN** direct pairing fails with a connection diagnostic and does not use
+  a relay or hosted service to bridge the networks

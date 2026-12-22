@@ -10,6 +10,72 @@ use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextPar
 
 pub struct Engine {
     context: WhisperContext,
+    threads: WorkerThreads,
+}
+
+struct WorkerThreads {
+    threads: i32,
+}
+
+impl WorkerThreads {
+    fn load() -> Self {
+        Self::from_provider(|| {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .ok()
+        })
+    }
+
+    fn from_provider(available: impl FnOnce() -> Option<usize>) -> Self {
+        Self {
+            threads: available().map_or(2, |n| n.min(8)) as i32,
+        }
+    }
+
+    #[cfg(test)]
+    fn threads(&self) -> i32 {
+        self.threads
+    }
+
+    fn params<'a>(
+        &self,
+        samples_len: usize,
+        language: &'a str,
+        pass: Pass,
+        prompt: Option<&str>,
+    ) -> FullParams<'a, 'a> {
+        let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
+        params.set_n_threads(self.threads);
+        params.set_language(if language == "auto" || language.is_empty() {
+            None
+        } else {
+            Some(language)
+        });
+        if let Some(prompt) = prompt {
+            params.set_initial_prompt(prompt);
+        }
+        params.set_translate(false);
+        params.set_no_context(true);
+        params.set_print_progress(false);
+        params.set_print_realtime(false);
+        params.set_print_special(false);
+        params.set_print_timestamps(false);
+        params.set_suppress_nst(true);
+        params.set_suppress_blank(true);
+        if pass == Pass::Preview {
+            params.set_temperature_inc(0.0);
+            params.set_single_segment(true);
+            params.set_no_timestamps(true);
+            params.set_audio_ctx(audio_ctx_for(samples_len));
+        }
+        params
+    }
+}
+
+impl std::fmt::Debug for Engine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Engine").finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -21,6 +87,16 @@ pub enum Pass {
 /// Return a Whisper encoder context sized to an audio window, plus a small margin.
 pub fn audio_ctx_for(n: usize) -> i32 {
     (n.saturating_add(319) / 320).saturating_add(64).min(1500) as i32
+}
+
+fn analysis_span(samples: &[f32], pass: Pass) -> Option<std::ops::Range<usize>> {
+    if pass == Pass::Final {
+        crate::level::speech_span(samples)
+    } else if crate::level::has_speech(samples) {
+        Some(0..samples.len())
+    } else {
+        None
+    }
 }
 
 struct Abort {
@@ -71,7 +147,10 @@ impl Engine {
                 }
             })
             .context("load Whisper model (Metal with CPU fallback on macOS; CPU on Linux)")?;
-        Ok(Self { context })
+        Ok(Self {
+            context,
+            threads: WorkerThreads::load(),
+        })
     }
     /// `prompt` is the Whisper initial prompt (final pass only); the caller
     /// drops a transcript that merely echoes it.
@@ -91,13 +170,8 @@ impl Engine {
             return Ok(String::new());
         }
         Self::validate_language(language)?;
-        if !crate::level::has_speech(samples) {
+        let Some(span) = analysis_span(samples, pass) else {
             return Ok(String::new());
-        }
-        let span = if pass == Pass::Final {
-            crate::level::speech_span(samples).unwrap_or(0..samples.len())
-        } else {
-            0..samples.len()
         };
         // Declare the callback context before `state`: ggml stores this
         // pointer in the state backend, so the context must outlive the state.
@@ -106,32 +180,7 @@ impl Engine {
             deadline: Instant::now() + timeout,
         };
         let mut state = self.context.create_state()?;
-        let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
-        params.set_n_threads(
-            std::thread::available_parallelism().map_or(2, |n| n.get().min(8)) as i32,
-        );
-        params.set_language(if language == "auto" || language.is_empty() {
-            None
-        } else {
-            Some(language)
-        });
-        if let Some(prompt) = prompt {
-            params.set_initial_prompt(prompt);
-        }
-        params.set_translate(false);
-        params.set_no_context(true);
-        params.set_print_progress(false);
-        params.set_print_realtime(false);
-        params.set_print_special(false);
-        params.set_print_timestamps(false);
-        params.set_suppress_nst(true);
-        params.set_suppress_blank(true);
-        if pass == Pass::Preview {
-            params.set_temperature_inc(0.0);
-            params.set_single_segment(true);
-            params.set_no_timestamps(true);
-            params.set_audio_ctx(audio_ctx_for(samples.len()));
-        }
+        let mut params = self.threads.params(samples.len(), language, pass, prompt);
         // whisper-rs 0.16.0's safe helper double-boxes a trait object, then
         // casts that allocation to the original closure type in its trampoline.
         // Use a concrete, owned callback context instead (and avoid its leak).
@@ -185,6 +234,52 @@ mod tests {
             Err(error) => assert!(format!("{error:#}").contains("load Whisper model")),
             Ok(_) => panic!("a missing model unexpectedly loaded"),
         }
+    }
+
+    #[test]
+    fn analysis_span_skips_silence_and_keeps_full_preview_offsets() {
+        let silence = vec![0.0; 16_000];
+        assert_eq!(analysis_span(&silence, Pass::Preview), None);
+        assert_eq!(analysis_span(&silence, Pass::Final), None);
+
+        let mut clip = vec![0.0; 16_000];
+        clip[8_000..8_200].fill(0.25);
+        let preview = analysis_span(&clip, Pass::Preview).expect("loud click is speech");
+        assert_eq!(preview, 0..clip.len());
+        let final_span = analysis_span(&clip, Pass::Final).expect("loud click is speech");
+        assert!(final_span.start <= 8_000 && final_span.end >= 8_200);
+    }
+
+    #[test]
+    fn worker_threads_is_bounded() {
+        assert!((1..=8).contains(&WorkerThreads::load().threads()));
+    }
+
+    #[test]
+    fn pass_params_reuse_worker_thread_count() {
+        use std::cell::Cell;
+
+        let queries = Cell::new(0);
+        let worker = WorkerThreads::from_provider(|| {
+            queries.set(queries.get() + 1);
+            Some(16)
+        });
+        assert_eq!(queries.get(), 1);
+        assert_eq!(worker.threads(), 8);
+        let _preview = worker.params(16_000, "en", Pass::Preview, None);
+        let _final_pass = worker.params(16_000, "en", Pass::Final, Some("prompt"));
+        assert_eq!(queries.get(), 1);
+    }
+
+    #[test]
+    fn final_pass_analysis_performs_one_level_pass() {
+        let mut clip = vec![0.0; 16_000];
+        clip[8_000..8_200].fill(0.25);
+        let before = crate::level::LEVEL_PASSES.with(|count| count.get());
+        let span = analysis_span(&clip, Pass::Final).expect("loud click is speech");
+        let after = crate::level::LEVEL_PASSES.with(|count| count.get());
+        assert_eq!(after - before, 1);
+        assert!(span.start <= 8_000 && span.end >= 8_200);
     }
 
     #[test]

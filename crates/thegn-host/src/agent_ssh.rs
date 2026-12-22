@@ -19,9 +19,9 @@ pub const SPRITE_SSHD_PORT: u16 = 2222;
 /// The thegn-managed ssh keypair for the sprite SSH-over-WSS transport, under
 /// `$XDG_STATE/thegn/ssh/`. Generated (ed25519, no passphrase) on first use.
 /// Returns `(private key path, public key line)`.
-// off-loop: ssh-keygen runs once, on the provisioning path (spawn_blocking /
-// pool thread / CLI); loop-side callers (sprite_ssh_connect) find the key
-// already cached and skip the subprocess.
+// off-loop: ssh-keygen runs on the provisioning path or the pane spec worker
+// (spawn_blocking / pool thread / CLI). `sprite_ssh_connect` can reach it for
+// a key that is not generated yet, so that is never called from the loop.
 pub fn sprite_ssh_keypair() -> anyhow::Result<(PathBuf, String)> {
     managed_ssh_keypair(ManagedKeyScope::Shared, "sprites", "shared")
 }
@@ -156,6 +156,12 @@ pub fn sprite_sshd_start_script() -> String {
 /// When `worktree`'s resolved provider env has `connect = "ssh"`, the inputs to
 /// spawn the interactive pane as a local `ssh` client tunneled over the provider
 /// proxy: `(private key path, ssh user, in-sandbox workdir)`. `None` otherwise.
+///
+/// Blocking: with a provider env configured this opens the state database
+/// (location, env selection, sandbox binding, custody record) and may generate
+/// a managed key. Pane opens reach it through the spec worker
+/// (`crate::provider_route`), never from the compositor loop.
+// off-loop: state DB reads and ssh-keygen.
 pub fn sprite_ssh_connect(cfg: &Config, worktree: &str) -> Option<(PathBuf, String, String)> {
     use thegn_core::config::ProviderConnect;
     // Config-only fast path: without a provider env no placement can be a

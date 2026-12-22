@@ -1,0 +1,11 @@
+window "thegn"
+  dialog "Global search" [modal]
+    button "Close" (actionable)
+    textfield "Search file contents" (actionable) -- "Regex off; case-sensitive off; whole-word off; scope selected worktree; include /etc/*; exclude none" = "main"
+    textfield "Include globs" [focused] (actionable) -- "include glob `/etc/*` must be relative to the worktree" = "/etc/*"
+    textfield "Exclude globs" (actionable) = ""
+    button "Regex" [unchecked] (actionable)
+    button "Case" [unchecked] (actionable)
+    button "Whole word" [unchecked] (actionable)
+    button "This worktree" [unchecked] (actionable)
+    text "include glob `/etc/*` must be relative to the worktree"

@@ -22,15 +22,20 @@ project, worktree, and pane position.
    minutes. `Esc` skips it; reopen it from the palette with **Welcome tour…**.
 3. Run `thegn doctor` and review the detected capabilities, channel, and
    sandbox backend.
-4. If `Alt` chords do nothing, check your terminal setup; on macOS, configure
+4. If you want the optional workspace Lead, follow [[lead]]'s first-run steps
+   to configure it and log in. The setup flow checks the platform prerequisite:
+   bubblewrap on Linux or macOS's built-in Seatbelt. Run `THEGN_CHANNEL=dev
+thegn lead login --help` for the login syntax; login requires an operator
+   terminal and refuses calls from a Lead, worker, or pipeline stage.
+5. If `Alt` chords do nothing, check your terminal setup; on macOS, configure
    Option as Alt. See [[terminal-compatibility]].
-5. Press `Alt-W` to open or clone a repository, then `Alt-w` to create a
+6. Press `Alt-W` to open or clone a repository, then `Alt-w` to create a
    worktree and choose what to run. The program list shows only the coding
    agents found on your `PATH` (or with a config directory in `$HOME`), tools,
    and a shell. If none is found it shows an install hint; install one such as
    `claude` or `codex`, run it once to log in, and reopen `Alt-w`.
-6. Press `Ctrl-Space` to open the [[command-palette]], or `F1` for help.
-7. Run `thegn config edit` when you want to change a default.
+7. Press `Ctrl-Space` to open the [[command-palette]], or `F1` for help.
+8. Run `thegn config edit` when you want to change a default.
 
 ## The mental model
 
@@ -78,14 +83,15 @@ location, `thegn config edit` to create or change it, and `thegn config validate
 to check it. Every key is listed in [[config-reference]]; [[configuration]]
 explains how settings are layered.
 
-| What             | Where                                                                           |
-| ---------------- | ------------------------------------------------------------------------------- |
-| Config file      | `$XDG_CONFIG_HOME/thegn/config.toml` (default: `~/.config/thegn/config.toml`)   |
-| Per-repo overlay | `.thegn.toml` in the repository root                                            |
-| State database   | `$XDG_STATE_HOME/thegn/thegn.db` (default: `~/.local/state/thegn/thegn.db`)     |
-| Crash reports    | `$XDG_STATE_HOME/thegn/crash` (default: `~/.local/state/thegn/crash`)           |
-| Log file         | `$XDG_STATE_HOME/thegn/logs/thegn.log` (`[log] file = true` or `THEGN_LOG` set) |
-| New worktrees    | `~/.thegn/worktrees/<repo>/<label>--<digest>` by default                        |
+| What               | Where                                                                                         |
+| ------------------ | --------------------------------------------------------------------------------------------- |
+| Config file        | `$XDG_CONFIG_HOME/thegn/config.toml` (default: `~/.config/thegn/config.toml`)                 |
+| Per-repo overlay   | `.thegn.toml` in the repository root                                                          |
+| State database     | `$XDG_STATE_HOME/thegn/thegn.db` (default: `~/.local/state/thegn/thegn.db`)                   |
+| Client preferences | `$XDG_STATE_HOME/thegn/client-prefs.json` (default: `~/.local/state/thegn/client-prefs.json`) |
+| Crash reports      | `$XDG_STATE_HOME/thegn/crash` (default: `~/.local/state/thegn/crash`)                         |
+| Log file           | `$XDG_STATE_HOME/thegn/logs/thegn.log` (`[log] file = true` or `THEGN_LOG` set)               |
+| New worktrees      | `~/.thegn/worktrees/<repo>/<label>--<digest>` by default                                      |
 
 On Unix, an empty or relative `XDG_CONFIG_HOME` or `XDG_STATE_HOME` is ignored
 and the corresponding default under `$HOME` is used.

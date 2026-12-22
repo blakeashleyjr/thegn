@@ -1,0 +1,34 @@
+window "thegn"
+  dialog "Help" [modal]
+    button "Close" (actionable)
+    textfield "Search the help" (actionable) = ""
+    listbox "Help pages"
+      listboxoption "Welcome" (actionable)
+      listboxoption "Keybindings" (actionable)
+      listboxoption "Getting started" (actionable)
+      listboxoption "The welcome tour" (actionable)
+      listboxoption "Projects & worktrees" (actionable)
+      listboxoption "Programs (multi-repo groups)" (actionable)
+      listboxoption "Sidebar" (actionable)
+      listboxoption "Terminal & panes" [focused, selected] (actionable)
+      listboxoption "Copy & select" (actionable)
+      listboxoption "Right panel" (actionable)
+      listboxoption "Drawer & corner pin" (actionable)
+      listboxoption "Masthead & status bar" (actionable)
+      listboxoption "AI account usage" (actionable)
+      listboxoption "Calendar & clocks" (actionable)
+      listboxoption "Command palette" (actionable)
+      listboxoption "System monitor" (actionable)
+      listboxoption "Search" (actionable)
+    group "Terminal & panes"
+      text "Terminal & panes"
+      text "The center is a real terminal multiplexer: each worktree tab holds a tree of PTY panes."
+      text "Below 20 columns or 5 rows, the workspace pauses its normal frame and shows a Terminal too small message until the terminal is resized."
+      text "Tabs"
+      text "When a tab still has its default number, its chip shows the focused pane's terminal title when available. Leading spinner glyphs and titles that are only folder paths are ignored. A custom tab name takes precedence. Set [ui] tab_title_from_terminal = false to keep numeric tab labels. When the center strip is crowded, longer tab titles use a middle ellipsis and the strip keeps the active tab visible with counts for tabs hidden on either side. Chip widths follow terminal cells, including for CJK titles and emoji. Click an overflow count to reveal the adjacent hidden tab, or use the mouse wheel over the tab chips to move through tabs. Hover an abbreviated chip to show its full title in the status line."
+      text "Alt-t — new tab on the same worktree; Alt-T — a standalone terminal tab (no worktree)."
+      text "Alt+1..9 selects a top-level app tab; Alt+Shift+] / Alt+Shift+[ cycle them forward / backward."
+      text "Alt-←/→ — move to the pane on the left / right (see Splits); at the pane edge, with no pane left in that direction, it switches to the previous / next tab. It never focuses the sidebar / panel — that is Ctrl-←/→."
+      ... 63 more text lines
+    link "sidebar" (actionable)
+    link "panel" (actionable)
