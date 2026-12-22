@@ -133,16 +133,29 @@ pub(crate) fn on_heal_tick(
 ) -> bool {
     let now = unix_now();
     let recovered = st.reconcile(rt, now);
+    // `due_hosts` marks a due host as an attempt before we know whether a
+    // drive can actually be spawned. Keep the prior backoff so a binding
+    // rejection can restore it: an unavailable ticket must not burn attempts.
+    let attempts_before = st.attempts.clone();
     let mut due = st.due_hosts(&model.panel.hosts, now);
     // A host whose `[host.*]` config no longer yields a binding gets no drive:
-    // drop its inflight mark and keep it out of the "retrying" status rather
-    // than reporting a bring-up that never started.
+    // drop its inflight mark, restore its previous attempt count and keep it
+    // out of the "retrying" status rather than reporting a bring-up that
+    // never started.
     due.retain(|name| {
         if spawn_heal(name, cfg, host_ui) {
             return true;
         }
         if let Some(h) = model.panel.hosts.iter().find(|h| &h.name == name) {
             st.inflight.remove(&h.id);
+            match attempts_before.get(&h.id) {
+                Some(prev) => {
+                    st.attempts.insert(h.id.clone(), *prev);
+                }
+                None => {
+                    st.attempts.remove(&h.id);
+                }
+            }
         }
         false
     });
@@ -442,8 +455,9 @@ mod tests {
         let mut st = test_state();
         let mut model = crate::chrome::FrameModel::default();
         model.panel.hosts = vec![failed_snap("gone", true)];
-        // Attempt 0 stamped long ago: due on this tick.
-        st.attempts.insert("host:gone".into(), (0, 0));
+        // Attempt 0 stamped 20s ago: past the first 15s step, due on this tick.
+        let failed_at = unix_now() - 20;
+        st.attempts.insert("host:gone".into(), (0, failed_at));
         let cfg = thegn_core::config::Config::default();
         let (waker, _fixture) = crate::platform::sound_process::test_support::test_waker();
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
@@ -454,6 +468,21 @@ mod tests {
         assert!(!dirty, "nothing spawned, nothing recovered");
         assert!(model.status.is_empty(), "status: {:?}", model.status);
         assert!(!st.inflight.contains_key("host:gone"));
+        assert_eq!(
+            st.attempts["host:gone"],
+            (0, failed_at),
+            "a rejected binding records no attempt"
+        );
+        // The next eligible check still uses attempt 0's original 15s step.
+        assert!(
+            st.due_hosts(&model.panel.hosts, failed_at + 14).is_empty(),
+            "not due before the original step"
+        );
+        assert_eq!(
+            st.due_hosts(&model.panel.hosts, failed_at + 15).len(),
+            1,
+            "due on the original first step"
+        );
     }
 
     #[test]
