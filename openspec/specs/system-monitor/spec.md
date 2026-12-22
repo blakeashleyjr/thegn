@@ -93,6 +93,12 @@ list SHALL remain capped. Clicking a visible workspace, worktree, or pane row
 SHALL perform its existing worktree focus action using the row's position in
 the scrolled table.
 
+#### Scenario: Folded worktrees without per-pane totals
+
+- **WHEN** the popup has no per-pane totals and folds worktrees that have no
+  reading
+- **THEN** the summary row SHALL call them unsampled, not idle
+
 #### Scenario: Portable process-tree totals include hidden descendants
 
 - **WHEN** a pane-owned process has descendants outside the displayed process

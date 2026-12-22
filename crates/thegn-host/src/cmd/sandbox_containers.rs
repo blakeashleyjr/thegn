@@ -117,12 +117,14 @@ fn ctl_with(
 ) -> Result<()> {
     if !yes {
         require_confirmation_tty(has_tty)?;
-        if !confirm(&format!("{} {}?", op.core().label(), name)) {
-            thegn_core::outln!("aborted");
-            return Ok(());
-        }
     }
+    // Claim ownership and build the argv before asking: a foreign name is a
+    // hard error, never a prompt the user can decline into a silent no-op.
     let plans = plan()?;
+    if !yes && !confirm(&format!("{} {}?", op.core().label(), name)) {
+        thegn_core::outln!("aborted");
+        return Ok(());
+    }
     execute_plans(
         plans,
         &format!("could not {} {name}", op.core().label()),
@@ -423,6 +425,21 @@ mod tests {
         let error = require_confirmation_tty(false).unwrap_err().to_string();
         assert!(error.contains("pass --yes"), "{error}");
         assert!(require_confirmation_tty(true).is_ok());
+    }
+
+    #[test]
+    fn ctl_claims_ownership_before_prompting() {
+        let error = ctl_with(
+            Control::Stop,
+            "postgres",
+            false,
+            true,
+            || control_plan(Control::Stop, "postgres"),
+            |_| -> bool { panic!("foreign name must fail before prompting") },
+            |_| -> CommandResult { panic!("foreign name must not invoke a runtime") },
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("foreign container"), "{error}");
     }
 
     #[test]
