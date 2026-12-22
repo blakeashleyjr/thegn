@@ -453,15 +453,17 @@ pub(crate) fn maybe_materialize(
         };
         // The spawn's per-worktree state reads ride back with the specs, so the
         // compositor loop never opens SQLite to spawn a pane: its placement
-        // (the `loading_remote` watchdog window) and the remembered agent the
-        // provider native-exec/ssh restore relaunches.
+        // (the `loading_remote` watchdog window) and each leaf's provider
+        // launch decision (ssh / native exec / neither).
         let remote = launch_db.as_ref().map_or_else(
             || crate::handlers::provision::worktree_is_remote(&wt),
             |db| crate::handlers::provision::worktree_is_remote_in(db, &wt),
         );
-        let remembered_agent = launch_db.as_ref().map_or_else(
-            || crate::handlers::provision::remembered_agent_row(&cfg, &wt),
-            |db| crate::handlers::provision::remembered_agent_row_in(&cfg, &wt, db),
+        let provider_routes = crate::provider_route::ProviderPaneRoutes::resolve_for_specs(
+            &cfg,
+            &wt,
+            &specs,
+            launch_db.as_ref(),
         );
         if request_ids.is_empty() {
             crate::perf_timing::pane_request_phase(request_id, "spec_worker_complete", None);
@@ -486,7 +488,7 @@ pub(crate) fn maybe_materialize(
                 relaunch,
                 attach,
                 remote,
-                remembered_agent,
+                provider_routes,
             })
             .is_ok()
             && wk.wake().is_err()

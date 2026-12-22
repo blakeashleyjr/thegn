@@ -266,9 +266,12 @@ fn resolve(io: &dyn SysRead, card: &mut Card) {
             .map(|name| directory.join(name));
     }
     card.resolve_attempts = card.resolve_attempts.saturating_add(1);
+    // Without a `uma` directory, a small VRAM carve-out is only classified as
+    // an APU once `gtt_total` is known, so keep retrying until it appears.
+    let maybe_apu = card.apu || card.vram_total.is_some_and(|value| value <= 2048);
     let complete = has_monitor
         && card.vram_total.is_some()
-        && (!card.apu || card.gtt_total.is_some())
+        && (!maybe_apu || card.gtt_total.is_some())
         && card.temp.is_some()
         && card.power.is_some();
     card.resolved = complete || card.resolve_attempts >= RESOLVE_ATTEMPTS;
@@ -545,6 +548,25 @@ mod tests {
         let early = gpu.sample(true);
         assert!(!early.mem_shared);
         assert_eq!(early.mem_mib, None);
+        put(dir.path(), "card0/device/mem_info_gtt_total", &gtt_total);
+        let late = gpu.sample(true);
+        assert!(late.mem_shared);
+        assert_eq!(late.mem_mib, Some((1124, 48440)));
+    }
+
+    /// An APU without a `uma` directory is recognised by its small VRAM and
+    /// large GTT. If `gtt_total` is published after the first lookup, the
+    /// card must not be frozen as a discrete GPU.
+    #[test]
+    fn late_gtt_total_still_classifies_apu_without_uma_directory() {
+        let dir = fixture();
+        let device = dir.path().join("card0/device");
+        std::fs::remove_dir(device.join("uma")).unwrap();
+        let gtt_total = std::fs::read_to_string(device.join("mem_info_gtt_total")).unwrap();
+        std::fs::remove_file(device.join("mem_info_gtt_total")).unwrap();
+        let gpu = GpuSysfs::new(dir.path());
+        let early = gpu.sample(true);
+        assert!(!early.mem_shared);
         put(dir.path(), "card0/device/mem_info_gtt_total", &gtt_total);
         let late = gpu.sample(true);
         assert!(late.mem_shared);

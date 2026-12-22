@@ -1,0 +1,7 @@
+window "thegn"
+  menu "Context menu" [modal]
+    menuitem "New worktree…" [selected] (actionable) -- "shortcut N"
+    menuitem "New worktree from template…" [disabled] -- "unavailable: needs templates"
+    menuitem "Fold" (actionable) -- "shortcut Enter"
+    menuitem "Rename project…" [disabled] -- "unavailable: needs worktrees.rename"
+    menuitem "Remove project…" [disabled] -- "unavailable: needs workspaces.remove"

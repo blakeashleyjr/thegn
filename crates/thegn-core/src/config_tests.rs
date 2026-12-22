@@ -1040,6 +1040,21 @@ fn sandbox_profile_defaults_and_env_overlay() {
 }
 
 #[test]
+fn sidebar_inactive_workspaces_env_overlay_applies_to_config() {
+    let overlay = env_overlay(&map_env(&[("THEGN_SIDEBAR_INACTIVE_WORKSPACES", "main")]));
+    assert_eq!(
+        overlay.sidebar_inactive_workspaces,
+        Some(crate::config::InactiveWorkspaces::Main)
+    );
+    let mut config = Config::default();
+    overlay.apply(&mut config);
+    assert_eq!(
+        config.sidebar.inactive_workspaces,
+        crate::config::InactiveWorkspaces::Main
+    );
+}
+
+#[test]
 fn sandbox_profile_standard_is_canonical_and_old_names_alias() {
     assert_eq!(SandboxProfile::Hardened.as_str(), "standard");
     assert_eq!(SandboxProfile::default().to_string(), "standard");
@@ -2150,6 +2165,7 @@ fn env_overlay_covers_every_knob() {
         ("THEGN_WORKTREE_AUTO_SUSPEND_SECS", "420"),
         ("THEGN_REPO_SCAN_DEPTH", "9"),
         ("THEGN_PROFILE", "vim"),
+        ("THEGN_SIDEBAR_INACTIVE_WORKSPACES", "main"),
         ("THEGN_PALETTE_ATUIN_HISTORY", "yes"),
         ("THEGN_THEME_ACCENT", "#abcdef"),
         ("THEGN_PR_TTL", "11"),
@@ -2247,6 +2263,10 @@ fn env_overlay_covers_every_knob() {
     assert_eq!(c.worktree.auto_suspend_secs, 420);
     assert_eq!(c.repo_scan_depth, 9);
     assert_eq!(c.profile, "vim");
+    assert_eq!(
+        c.sidebar.inactive_workspaces,
+        crate::config::InactiveWorkspaces::Main
+    );
     assert!(c.palette.atuin_history);
     assert_eq!(c.theme.accent, "#abcdef");
     assert_eq!(c.pr.ttl_secs, 11);
@@ -2512,6 +2532,94 @@ fn accent_and_log_dir_helpers() {
     c.log.dir = "~/x".into();
     assert!(!c.log.dir_path().to_string_lossy().contains('~'));
     assert!(!c.sandbox.remote.is_remote());
+}
+
+#[test]
+fn accent_hex_is_always_six_lowercase_digits() {
+    // `accent_hex` promises `#rrggbb` (it is pasted into the generated yazi
+    // theme), but echoed the raw spelling: the `#rgb` shorthand and padded
+    // values came back unexpanded / untrimmed.
+    let mut c = Config::default();
+    c.theme.accent = "#FaB".into();
+    assert_eq!(c.accent_hex(), "#ffaabb");
+    c.theme.accent = "  #0A1b2C ".into();
+    assert_eq!(c.accent_hex(), "#0a1b2c");
+}
+
+#[test]
+fn log_dir_path_keeps_a_nonblank_path_literal() {
+    // The default applies only to a whitespace-only value; a real path keeps
+    // its bytes, trailing whitespace included, so an existing destination does
+    // not change meaning after an upgrade.
+    let mut c = Config::default();
+    c.log.dir = "/tmp/my logs ".into();
+    assert_eq!(
+        c.log.dir_path(),
+        PathBuf::from("/tmp/my logs "),
+        "significant trailing whitespace is part of the directory name"
+    );
+    c.log.dir = "   ".into();
+    assert_eq!(
+        c.log.dir_path(),
+        crate::util::xdg_state_home().join("thegn/logs")
+    );
+    c.log.dir = "~/x".into();
+    assert_eq!(c.log.dir_path(), crate::util::home().join("x"));
+}
+
+#[test]
+fn post_process_caps_an_over_range_metrics_interval() {
+    // The legacy loader retains an over-range cadence; the scrape timer feeds
+    // it to `Duration::from_secs_f64`, which panics past `Duration::MAX`.
+    let paths = PathExpansionContext::from_home(PathBuf::from("/home/u"));
+    let cap = crate::time_policy::MAX_CADENCE_SECS as f64;
+    for raw in [1e300, f64::INFINITY] {
+        let mut c = Config::default();
+        c.metrics.interval_secs = raw;
+        c.post_process_pure(&paths);
+        assert_eq!(c.metrics.interval_secs, cap, "{raw}");
+        assert!(std::time::Duration::try_from_secs_f64(c.metrics.interval_secs).is_ok());
+    }
+    let mut c = Config::default();
+    c.metrics.interval_secs = f64::NAN;
+    c.post_process_pure(&paths);
+    assert_eq!(c.metrics.interval_secs, 1.0);
+}
+
+#[test]
+fn env_overlay_rejects_counts_that_overflow_u32() {
+    // `n as u32` wrapped 2^32 to 0 — for `idle_clean_days` that silently
+    // turned the rule off — and 2^32 + 1 to a 1-day idle clean.
+    let keys = [
+        "THEGN_DISK_IDLE_CLEAN_DAYS",
+        "THEGN_DISK_GENERATION_MIN_AGE_DAYS",
+        "THEGN_DISK_MAX_SCAN_PER_ROUND",
+        "THEGN_LOC_MAX_SCAN_PER_ROUND",
+    ];
+    let mut env = MapEnv::default();
+    for key in keys {
+        env.0.insert(key.into(), "4294967297".into());
+    }
+    let (o, warnings, _) = crate::config_diagnostics::capture_quiet(|| env_overlay(&env));
+    assert_eq!(o.disk_idle_clean_days, None);
+    assert_eq!(o.disk_generation_min_age_days, None);
+    assert_eq!(o.disk_max_scan_per_round, None);
+    assert_eq!(o.loc_max_scan_per_round, None);
+    for key in keys {
+        assert!(
+            warnings.iter().any(|w| w.contains(key)),
+            "{key}: {warnings:?}"
+        );
+    }
+
+    for key in keys {
+        env.0.insert(key.into(), "4294967295".into());
+    }
+    let o = env_overlay(&env);
+    assert_eq!(o.disk_idle_clean_days, Some(u32::MAX));
+    assert_eq!(o.disk_generation_min_age_days, Some(u32::MAX));
+    assert_eq!(o.disk_max_scan_per_round, Some(u32::MAX));
+    assert_eq!(o.loc_max_scan_per_round, Some(u32::MAX));
 }
 
 #[test]
@@ -3621,6 +3729,36 @@ sound = "off"
     assert_eq!(effective.rules.len(), 2);
     assert!(effective.rules[0].sound.is_none());
     assert_eq!(effective.rules[1].sound.as_deref(), Some("off"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn repo_notification_overlay_invalid_rule_priority_is_inert() {
+    let dir = tmpdir("notification-rule-priority");
+    std::fs::write(
+        dir.join(".thegn.toml"),
+        r#"[[notifications.rules]]
+min_priority = "allert"
+drop = true
+"#,
+    )
+    .unwrap();
+
+    let effective = Config::default().effective_notifications(Some(&dir));
+    assert_eq!(effective.rules.len(), 1);
+    let decision = crate::notification_route::decide(
+        crate::notification::NotificationKind::AgentDone,
+        "",
+        "",
+        "",
+        &effective,
+        &crate::notification_route::RouteCtx::default(),
+    );
+    assert!(
+        decision.record,
+        "an unparseable min_priority must not widen the repo rule"
+    );
+    assert!(decision.desktop);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

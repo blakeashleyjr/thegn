@@ -766,7 +766,7 @@ pub(crate) fn persist_account_binding(worktree: String, provider: String, name: 
     });
 }
 
-fn set_account_binding(
+pub(crate) fn set_account_binding(
     db: &thegn_core::db::Db,
     worktree: &str,
     provider: &str,
@@ -789,7 +789,10 @@ pub(crate) fn persist_bundle_binding(worktree: String, name: Option<String>) {
     });
 }
 
-fn set_bundle_binding(
+/// Pin (`Some`) or clear (`None`) the env bundle for `worktree` at the scope
+/// its workspace gives it. The DB half of [`persist_bundle_binding`], shared
+/// with the control API's `bindings.set`.
+pub(crate) fn set_bundle_binding(
     db: &thegn_core::db::Db,
     worktree: &str,
     name: Option<&str>,
@@ -814,7 +817,9 @@ pub(crate) fn persist_identity_binding(worktree: String, name: Option<String>) {
     });
 }
 
-fn set_identity_binding(
+/// Pin (`Some`) or clear (`None`) the identity for `worktree`; the DB half of
+/// [`persist_identity_binding`], shared with the control API's `bindings.set`.
+pub(crate) fn set_identity_binding(
     db: &thegn_core::db::Db,
     worktree: &str,
     name: Option<&str>,

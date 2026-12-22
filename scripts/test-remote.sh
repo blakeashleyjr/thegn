@@ -47,6 +47,7 @@
 #   THEGN_REMOTE_FETCH_DIR    local destination for the fetched basename.
 #                            Default: $repo/target/remote-fetch.
 #   THEGN_REMOTE_CLEAN=1     also delete <remote-dir> (incl. target/) afterwards.
+#   THEGN_REMOTE_MIN_FREE_GIB minimum free space before a gate starts (default: 40).
 #
 # No credentials live here: authentication is whatever your ssh config says.
 set -euo pipefail
@@ -64,7 +65,9 @@ shift
 host=${host#host=}
 [ -n "$host" ] || usage
 case "$host" in
--*) echo "test-remote: host must be an SSH destination, not an option: '$host'" >&2; exit 2 ;;
+-*)
+  echo "test-remote: host must be an SSH destination, not an option: '$host'" >&2; exit 2
+  ;;
 esac
 
 repo=$(git rev-parse --show-toplevel)
@@ -166,6 +169,18 @@ else
 fi
 remote_dir=${remote_dir#\~/}
 check_remote_path THEGN_REMOTE_DIR "$remote_dir"
+min_free_gib=${THEGN_REMOTE_MIN_FREE_GIB:-40}
+case "$min_free_gib" in
+'' | *[!0-9]*) echo "test-remote: THEGN_REMOTE_MIN_FREE_GIB must be a non-negative integer" >&2; exit 2 ;;
+esac
+# Strip leading zeroes before any arithmetic: Bash otherwise treats a leading
+# zero as octal, while the setting is documented as decimal.
+min_free_gib=$(printf '%s' "$min_free_gib" | sed 's/^0*//')
+min_free_gib=${min_free_gib:-0}
+[ "${#min_free_gib}" -le 6 ] && [ "$min_free_gib" -le 100000 ] || {
+  echo "test-remote: THEGN_REMOTE_MIN_FREE_GIB must not exceed 100000" >&2
+  exit 2
+}
 
 # --- 1. pack ----------------------------------------------------------------
 # `ls-files --cached` still lists a tracked file deleted in the working tree;
@@ -177,9 +192,12 @@ git ls-files -z --cached --others --exclude-standard |
 count=$(tr -cd '\0' <"$tmp/files" | wc -c | tr -d ' ')
 # COPYFILE_DISABLE: a macOS host's bsdtar would otherwise add ._ resource forks.
 COPYFILE_DISABLE=1 tar -czf "$tmp/src.tgz" --null -T "$tmp/files"
-head_sha=$(git rev-parse --short HEAD)
+source_commit=$(git rev-parse HEAD)
+source_modified=false
+if [ -n "$(git status --porcelain --untracked-files=all)" ]; then source_modified=true; fi
+head_sha=${source_commit:0:7}
 dirty=""
-git diff --quiet HEAD -- 2>/dev/null || dirty="+dirty"
+[ "$source_modified" = false ] || dirty="+dirty"
 echo "test-remote: $count files ($(du -k "$tmp/src.tgz" | cut -f1) KiB) of $head_sha$dirty -> $host:$remote_dir ($remote_os)" >&2
 
 # --- 2-4. ship, run, clean ----------------------------------------------------
@@ -213,7 +231,18 @@ if ! command -v nix >/dev/null 2>&1 && [ -r /nix/var/nix/profiles/default/etc/pr
   . /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh
 fi
 cd '$remote_dir/src'
+min_free_kib=\$(( $min_free_gib * 1024 * 1024 ))
+disk_free_kib=\$(df -Pk . | awk 'NR==2 {print \$4}')
+case "\$disk_free_kib" in
+'' | *[!0-9]*) echo 'test-remote: cannot read free space on remote build host' >&2; exit 1 ;;
+esac
+echo "test-remote: remote build host has \$((disk_free_kib / 1048576)) GiB free (minimum ${min_free_gib} GiB)" >&2
+if [ "\$disk_free_kib" -lt "\$min_free_kib" ]; then
+  echo 'test-remote: refusing heavy run: less than configured floor free on remote build host' >&2
+  exit 1
+fi
 export CARGO_TARGET_DIR="\$(cd .. && pwd)/target"
+export THEGN_SOURCE_COMMIT='$source_commit' THEGN_SOURCE_MODIFIED='$source_modified'
 if command -v git >/dev/null 2>&1; then
   git init -q && git add -A &&
     git -c user.name=thegn-remote -c user.email=thegn-remote@localhost -c commit.gpgsign=false \\
@@ -265,6 +294,16 @@ else
 \$ErrorActionPreference = 'Stop'
 \$env:Path = "\$env:USERPROFILE\\.cargo\\bin;\$env:Path"
 Set-Location -LiteralPath '$winpath\\src'
+\$minFreeBytes = [UInt64]$min_free_gib * 1GB
+\$drive = [System.IO.Path]::GetPathRoot((Get-Location).Path)
+\$driveId = \$drive.Substring(0, 1)
+\$disk = Get-PSDrive -Name \$driveId
+if (-not \$disk) { [Console]::Error.WriteLine('test-remote: cannot read free space on remote build host'); exit 1 }
+[Console]::Error.WriteLine("test-remote: remote build host has {0:N0} GiB free (minimum $min_free_gib GiB)" -f [Math]::Floor(\$disk.Free / 1GB))
+if ([UInt64]\$disk.Free -lt \$minFreeBytes) {
+  [Console]::Error.WriteLine('test-remote: refusing heavy run: less than configured floor free on remote build host')
+  exit 1
+}
 \$env:CARGO_TARGET_DIR = (Join-Path (Resolve-Path ..).Path 'target')
 if (Get-Command git -ErrorAction SilentlyContinue) {
   git init -q; git -c core.autocrlf=false add -A
@@ -293,7 +332,7 @@ if [ "$rc" -eq 0 ] && [ -n "$fetch" ]; then
   if mkdir -p "$fetch_dir" && [ ! -d "$dest" ]; then
     part=$(mktemp "$fetch_dir/.${base}.part.XXXXXX") || part=""
   fi
-  if [ -n "$base" ] && [ -n "$part" ] && rssh "root=\$(cd '$remote_dir' && pwd -P) && parent=\$(cd '$remote_dir/$fetch_parent' && pwd -P) && case \"\$parent/\" in \"\$root/\"*) ;; *) exit 1 ;; esac && file=\$parent/'$base' && if [ -L \"\$file\" ]; then echo 'test-remote: fetch path is a symlink' >&2; exit 1; fi && if [ ! -f \"\$file\" ]; then echo 'test-remote: fetch path is not a regular file' >&2; exit 1; fi && cat \"\$file\"" </dev/null >"$part" && \
+  if [ -n "$base" ] && [ -n "$part" ] && rssh "root=\$(cd '$remote_dir' && pwd -P) && parent=\$(cd '$remote_dir/$fetch_parent' && pwd -P) && case \"\$parent/\" in \"\$root/\"*) ;; *) exit 1 ;; esac && file=\$parent/'$base' && if [ -L \"\$file\" ]; then echo 'test-remote: fetch path is a symlink' >&2; exit 1; fi && if [ ! -f \"\$file\" ]; then echo 'test-remote: fetch path is not a regular file' >&2; exit 1; fi && cat \"\$file\"" </dev/null >"$part" &&
     [ ! -d "$dest" ] && mv -f "$part" "$dest"; then
     echo "test-remote: fetched $fetch -> $fetch_dir/$base" >&2
   else

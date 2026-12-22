@@ -62,7 +62,8 @@ impl SeatbeltLogSupervisor {
         Self::with_factory(Arc::new(LogChildFactory))
     }
 
-    #[cfg(test)]
+    /// A supervisor with no log child: registrations are dropped. Tests and the
+    /// in-process host, which spawns nothing at construction, use it.
     pub(crate) fn inactive() -> Self {
         let (tx, rx) = mpsc::channel(CHILD_EVENT_CAPACITY);
         drop(rx);

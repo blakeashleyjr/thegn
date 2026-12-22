@@ -156,9 +156,14 @@ download command runs.
 
 Homebrew/AUR publication SHALL run only through the protected publication
 environment after validating public-repository and narrowly scoped deploy-key
-configuration. Homebrew publication SHALL follow the verified release
-publication operation; AUR publication MAY remain a separate manual dispatch.
-It SHALL publish the exact rendered metadata, regenerate AUR
+configuration. Homebrew publication SHALL run automatically after the verified
+release publication operation succeeds, and MAY also be rerun through the
+protected external-publication operation. The automatic `publish-release` path
+SHALL durably approve and verify its Homebrew intent and outcome without
+requiring an AUR intent. The paired `publish-external` operation SHALL approve
+both target intents before either target is updated. AUR publication MAY remain
+a separate manual dispatch. Publication SHALL publish the exact rendered
+metadata, regenerate AUR
 `.SRCINFO`, avoid exposing credentials through argv/logs/artifacts, and push
 only when content differs. SSH endpoints SHALL match committed, reviewed
 `known_hosts` keys. Failure MUST NOT alter/retract release assets and a same-tag
@@ -198,6 +203,27 @@ source commit recorded by the attestation. A mismatch MUST refuse publication.
 
 - **WHEN** published metadata already equals the rendered release output
 - **THEN** the job performs no new commit and succeeds without changing assets
+
+#### Scenario: Homebrew follows a verified release automatically
+
+- **WHEN** the protected `publish-release` operation confirms a release is
+  published
+- **THEN** the protected Homebrew publisher verifies that release and updates
+  the tap in the same workflow run without a second external-publication dispatch
+
+#### Scenario: Automatic Homebrew publication records a standalone intent
+
+- **WHEN** the protected Homebrew publisher runs as part of `publish-release`
+- **THEN** it records and verifies its Homebrew intent and outcome without
+  waiting for an AUR intent, while keeping the manifest identity and candidate
+  bundle recoverable in the durable ledger
+
+#### Scenario: A paired publication follows standalone Homebrew publication
+
+- **WHEN** `publish-external` is dispatched after standalone Homebrew
+  publication for the same verified release
+- **THEN** it preserves the approved Homebrew intent, records the AUR intent,
+  and requires both intents before either paired publisher updates a target
 
 ### Requirement: External publication outcomes are recorded as one resumable saga
 

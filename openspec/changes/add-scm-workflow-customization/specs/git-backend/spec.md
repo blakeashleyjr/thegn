@@ -55,15 +55,16 @@ claim is released through the normal failure path.
 
 ### Requirement: Git workflow keys resolve per workspace
 
-thegn SHALL support a `[workspace.<slug>.git]` overlay in the trusted user
-configuration, resolved by a single `Config::repo_git(root)` accessor that
+thegn SHALL support a `[project.<slug>.git]` overlay in the trusted user
+configuration (`workspace` is a serde alias), resolved by a single
+`Config::repo_git(root)` accessor that
 every repo-scoped `[git]` consumer uses (mirroring `repo_merge_queue`), so
 signing, fetch, and diff-view policy can differ per repository. The untrusted
 repo-root `.thegn.*` overlay MUST NOT be able to set `[git]` keys.
 
 #### Scenario: One repo overrides its git policy
 
-- **WHEN** the user config carries `[workspace.acme.git] structural_diff = "difft"`
+- **WHEN** the user config carries `[project.acme.git] structural_diff = "difft"`
 - **THEN** the acme workspace resolves that value while other workspaces keep
   the global one
 

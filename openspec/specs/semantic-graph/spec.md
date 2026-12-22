@@ -159,10 +159,11 @@ thegn SHALL expose the blast-radius as a `semantic.blast_radius`
 capability-catalog row projected as a read-scope tool on thegn's MCP server
 (`thegn mcp serve`), taking a worktree argument, returning the changed
 entities with their callers, the untested set, and the risk band in a
-serializable form any external consumer can use. The row MUST be gated by
-`required_scope` and hidden when the serving scopes exclude reads. When no
-graph is available for the worktree the tool MUST return a "graph
-unavailable" result, per the degradation requirement.
+serializable form any external consumer can use. Each caller entity MUST be
+reported once even when multiple edge kinds connect it to the same callee. The
+row MUST be gated by `required_scope` and hidden when the serving scopes
+exclude reads. When no graph is available for the worktree the tool MUST
+return a "graph unavailable" result, per the degradation requirement.
 The tool MUST read caller data through the read-only state opener and MUST NOT
 create state database sidecars or write index rows in the mounted state
 directory.
@@ -244,6 +245,14 @@ tree-sitter, and edges remain LSP-sourced and optional.
 - **THEN** a background crawl parses its git-listed files and writes entity
   rows for all of them, without blocking the event loop
 
+#### Scenario: Git file-list paths are parsed without lossy decoding
+
+- **WHEN** `git ls-files -z` returns a bounded, complete listing with paths
+  containing line delimiters
+- **THEN** the crawl treats each NUL-delimited path as one file identity
+- **AND** a malformed listing or a path that the UTF-8 semantic index cannot
+  represent makes the listing unavailable without pruning cached entities
+
 #### Scenario: An oversized worktree degrades to a partial index
 
 - **WHEN** a worktree's file count exceeds `index_max_files`
@@ -269,14 +278,19 @@ tree-sitter, and edges remain LSP-sourced and optional.
   I/O error rather than "not found")
 - **THEN** the file's rows are kept; only a positively absent file is pruned,
   and the unreadable worktree remains protected
+- **AND** the global missing-file sweep resolves canonical worktree roots and
+  preserves files whose stored lexical spelling is owned by an unavailable
+  nested registration
 
 #### Scenario: Equivalent worktree roots share semantic index ownership
 
-- **WHEN** a semantic crawl uses a symlinked or trailing-slash spelling of a
-  registered worktree root
+- **WHEN** a semantic crawl or the global missing-file sweep uses a symlinked
+  or trailing-slash spelling of a registered worktree root
 - **THEN** indexed rows under its canonical spelling are selected and stale
-  rows owned by that worktree are pruned
-- **AND** stale rows owned by a nested registered worktree are preserved
+  rows owned by that live worktree are pruned
+- **AND** stale rows owned by a nested registered worktree are preserved,
+  including an unavailable nested owner whose lexically stored path resolves
+  through a symlink into the live outer root
 
 ### Requirement: The repo map is rendered by pure ranked logic
 
@@ -316,6 +330,18 @@ the shared machine-readable emitter. When the index is empty and no
 compositor owns the worktree, the verb MUST build a capped index inline;
 when the worktree has no tree-sitter-served files it MUST say so clearly
 rather than printing an empty map.
+
+The map reader SHALL distinguish an unavailable or unsupported tracked-file
+listing from a valid empty listing. CLI JSON and MCP consumers MUST receive an
+explicit diagnostic, and a failed listing MUST NOT prune previously indexed
+rows.
+
+#### Scenario: A native filename cannot be represented by the index
+
+- **WHEN** the tracked-file listing contains a path the UTF-8 semantic index
+  cannot represent or the listing is malformed
+- **THEN** map consumers receive an unavailable result with the reason and
+  previously cached rows remain available without being pruned
 
 #### Scenario: A ranked map for the current worktree
 

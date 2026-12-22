@@ -169,6 +169,7 @@ action-open-info = Info screen
 action-placement-plan = Placement plan for selected worktree
 action-placement-explain = Last placement decision for selected worktree
 action-mark-unread = Mark worktree unread
+action-explain-config = Explain configuration key…
 action-open-monitor = System monitor
 action-open-pipeline-board = Pipeline board
 action-open-calendar = Calendar & world clocks

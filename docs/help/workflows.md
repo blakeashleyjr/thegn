@@ -62,7 +62,10 @@ host pushes a new branch and opens the PR.
 
 `thegn autopilot status [--repo PATH] [--json]` is a read-only, bounded audit
 view. Human output makes terminal controls in tracker-sourced text inert;
-`--json` preserves the machine-readable values. Once opened, the existing PR
+`--json` preserves the machine-readable values and includes a typed capability
+hold when the configured headless runner is unavailable, even before any run
+exists. A held pickup leaves claims, attempts, and automation admission state
+unchanged. Once opened, the existing PR
 queue owns review, CI, conflict, approval, and merge policy. Only an observed
 queue transition to `merged` closes the
 autopilot run; optional Done synchronization uses the configured tracker seam.
