@@ -64,13 +64,22 @@ pub fn take_selector(
     let mut late_selector = false;
     while index < args.len() {
         let Some(text) = args[index].to_str() else {
+            // A non-UTF-8 token is still an option when its ASCII prefix starts
+            // with `-` (for example `--config=<native path>`); only operands
+            // mark the command as seen. The original OsString is forwarded.
+            if !args[index].to_string_lossy().starts_with('-') {
+                command_seen = true;
+            }
             index += 1;
             continue;
         };
         if text == "--" {
             break;
         }
-        if matches!(text, "--config" | "--log-level" | "--profile" | "--set") {
+        if matches!(
+            text,
+            "--config" | "--log-level" | "--profile" | "--set" | "--connect"
+        ) {
             index = (index + 2).min(args.len());
             continue;
         }
@@ -519,6 +528,69 @@ mod tests {
         );
         let args = ["thegn", "api", "call", "--", "--instance=stable"].map(OsString::from);
         assert!(take_selector(args).unwrap().is_none());
+        let args = [
+            "thegn",
+            "--connect",
+            "https://daemon.example.invalid",
+            "--instance",
+            "dev",
+            "api",
+            "call",
+        ]
+        .map(OsString::from);
+        let (instance, forwarded) = take_selector(args).unwrap().unwrap();
+        assert_eq!(instance, Instance::Dev);
+        assert_eq!(
+            forwarded,
+            [
+                "--connect",
+                "https://daemon.example.invalid",
+                "api",
+                "call"
+            ]
+            .map(OsString::from)
+        );
+    }
+
+    #[test]
+    fn non_utf8_operand_before_the_selector_counts_as_the_command() {
+        let Some(non_utf8) = crate::platform::test_non_utf8_file_name() else {
+            return;
+        };
+        let args = vec![
+            OsString::from("thegn"),
+            non_utf8,
+            OsString::from("--instance"),
+            OsString::from("dev"),
+        ];
+        let error = take_selector(args).unwrap_err().to_string();
+        assert!(
+            error.contains("--instance must appear before the command"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn non_utf8_attached_global_option_before_the_selector_is_forwarded() {
+        let Some(non_utf8) = crate::platform::test_non_utf8_file_name() else {
+            return;
+        };
+        let mut config_arg = OsString::from("--config=/tmp/");
+        config_arg.push(&non_utf8);
+        let args = vec![
+            OsString::from("thegn"),
+            config_arg.clone(),
+            OsString::from("--instance"),
+            OsString::from("dev"),
+            OsString::from("info"),
+        ];
+        let (instance, forwarded) = take_selector(args).unwrap().unwrap();
+        assert_eq!(instance, Instance::Dev);
+        assert_eq!(
+            forwarded,
+            [config_arg, OsString::from("info")],
+            "the original argument must be forwarded unchanged"
+        );
     }
 
     #[test]

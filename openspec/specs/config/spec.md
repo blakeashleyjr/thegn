@@ -109,7 +109,10 @@ echoing values. A transient profile read failure SHALL remain retryable and
 MUST NOT be classified as an invalid profile.
 
 The physical-line budget SHALL be inclusive: exactly 65,536 lines are
-accepted, including when the final line is unterminated. Whitespace-only
+accepted, including when the final line is unterminated. A string with no
+closing quote SHALL pass the pre-parse budget scan when all applicable
+admission budgets are satisfied, so that it is refused as a located TOML
+syntax error, not as a size limit. Whitespace-only
 `autopilot.trigger_label` values SHALL be rejected in both global and profile
 configuration. Calendar account capability grants SHALL be validated using the
 calendar plugin capability parser; malformed grants SHALL be rejected with an
@@ -192,12 +195,21 @@ the typed supplied-value signal rather than detected from warning prose. A
 selected repo overlay that fails to parse SHALL be warned about with its path,
 the line and column when the parser provides them, and a fixed error class
 (syntax or schema); the parser's message and rendered source snippet MUST NOT
-appear in the warning.
+appear in the warning. Repo-overlay validation diagnostics and the public
+repo-overlay parse-error result SHALL likewise carry only a fixed error class
+and optional line/column, never parser messages or source snippets.
 
 #### Scenario: Malformed repo overlay holds a token
 
 - **WHEN** a repository's `.thegn.toml` contains a malformed line holding an unquoted token
 - **THEN** the runtime warning names the file, line and column and does not contain the token
+
+#### Scenario: Validation and parse-error results omit a malformed token
+
+- **WHEN** `validate_repo_overlay` or `repo_overlay_parse_error` inspects a
+  malformed `.thegn.toml` holding an unquoted token
+- **THEN** the diagnostic carries the line and column and does not contain the
+  token
 
 #### Scenario: Invalid environment value
 
@@ -626,6 +638,18 @@ Epoch timestamps MUST NOT be interpreted as durations.
 - **THEN** the runtime retains the parsed security settings and diagnoses the duration
 - **AND** safe consumer conversion or destructive-policy quarantine handles that value without whole-file default fallback
 
+### Requirement: Zero SSH ControlPersist does not disable expiry
+
+A `remote.control_persist_secs` value of `0` SHALL resolve to an SSH
+`ControlPersist` lifetime of one second rather than indefinite persistence.
+Nonzero values SHALL pass through unchanged. The user-facing field description
+and `config/config.toml.example` SHALL document the clamp.
+
+#### Scenario: Zero idle ControlMaster lifetime is clamped
+
+- **WHEN** `remote.control_persist_secs` is `0`
+- **THEN** the resolved SSH tuning uses a one-second `ControlPersist` lifetime
+
 ### Requirement: Shared refresh cadence conversion cannot corrupt unrelated schedules
 
 Every enabled periodic cadence SHALL resolve through a checked, nonzero slot
@@ -962,3 +986,22 @@ for canonical/legacy collisions during the compatibility window.
 - **WHEN** an accepted compatibility spelling appears beside a real schema,
   syntax, type or semantic error
 - **THEN** validation counts the warning separately and fails on the error
+
+### Requirement: SSH destinations cannot be read as ssh options
+
+Validation SHALL refuse a configuration whose `sandbox.remote.host`,
+`env.<name>.ssh.host`, `env.<name>.sandbox.remote.host` or
+`profiles.<name>.sandbox.remote.host` starts with `-` after trimming, or
+contains inner whitespace or a control character. An empty value means unset.
+`host.<name>.ssh.host` keeps its stricter `[user@]host` grammar.
+
+#### Scenario: Option-shaped remote host
+
+- **WHEN** `[sandbox.remote] host = "-oProxyCommand=id"` is validated
+- **THEN** validation fails naming `sandbox.remote.host`, and no ssh command
+  is built from the value
+
+#### Scenario: IPv6 destination outside a host table
+
+- **WHEN** `[env.build.ssh] host = "user@2001:db8::1"` is validated
+- **THEN** the destination rule reports no error

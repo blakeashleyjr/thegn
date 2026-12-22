@@ -306,6 +306,16 @@ pub fn anthropic_to_openai_completion(
     now_unix: i64,
 ) -> Result<Value, serde_json::Error> {
     let msg: Value = serde_json::from_slice(raw)?;
+    Ok(anthropic_to_openai_completion_from_value(&msg, model, now_unix))
+}
+
+/// Translates an already-parsed Anthropic `messages` response into an OpenAI
+/// chat completion. `now_unix` populates the `created` field.
+pub fn anthropic_to_openai_completion_from_value(
+    msg: &Value,
+    model: &str,
+    now_unix: i64,
+) -> Value {
     let mut texts = Vec::new();
     let mut calls = Vec::new();
     if let Some(content) = msg.get("content").and_then(Value::as_array) {
@@ -356,7 +366,7 @@ pub fn anthropic_to_openai_completion(
         .unwrap_or(0);
     let stop = msg.get("stop_reason").and_then(Value::as_str).unwrap_or("");
 
-    Ok(json!({
+    json!({
         "id": msg.get("id").and_then(Value::as_str).unwrap_or(""),
         "object": "chat.completion",
         "created": now_unix,
@@ -371,7 +381,7 @@ pub fn anthropic_to_openai_completion(
             "completion_tokens": output,
             "total_tokens": prompt.saturating_add(output),
         },
-    }))
+    })
 }
 
 /// Anthropic prompt tokens = `input + cache_creation + cache_read`. Mirrors
@@ -1014,6 +1024,24 @@ mod tests {
         assert_eq!(out["usage"]["prompt_tokens"], json!(15));
         assert_eq!(out["usage"]["completion_tokens"], json!(7));
         assert_eq!(out["usage"]["total_tokens"], json!(22));
+    }
+
+    #[test]
+    fn anthropic_completion_from_value_matches_bytes() {
+        let raw = br#"{
+            "id": "msg_1",
+            "stop_reason": "tool_use",
+            "content": [{"type": "text", "text": "hello"}],
+            "usage": {"input_tokens": 10, "cache_read_input_tokens": 5, "output_tokens": 7}
+        }"#;
+        let msg: Value = serde_json::from_slice(raw).unwrap();
+        let from_bytes = anthropic_to_openai_completion(raw, "claude-x", 1234).unwrap();
+        let from_value = anthropic_to_openai_completion_from_value(&msg, "claude-x", 1234);
+        assert_eq!(from_value, from_bytes);
+        // prompt = 10 + 0 + 5 = 15; total = 15 + 7.
+        assert_eq!(from_value["usage"]["prompt_tokens"], json!(15));
+        assert_eq!(from_value["usage"]["total_tokens"], json!(22));
+        assert!(anthropic_to_openai_completion(b"{", "claude-x", 1234).is_err());
     }
 
     #[test]

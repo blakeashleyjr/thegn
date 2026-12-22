@@ -323,7 +323,7 @@ under `objects/`, or a `commondir` outside the common dir) is judged at launch:
 `sealed` and `sealed-tunnel` refuse with "use a private copy", and other
 profiles warn and launch.
 
-Sandboxed and remote agents get no GitHub token by default: credentials stay
+Sandboxed and remote agents get no forge token by default: credentials stay
 with thegn. With the default `credential = "none"`, `GH_TOKEN` and
 `GITHUB_TOKEN` are not passed into sandboxes or provider provisioning even
 though the default `[sandbox] env_passthrough` lists them (nor are
