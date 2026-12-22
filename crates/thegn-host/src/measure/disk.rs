@@ -29,6 +29,7 @@ static LAST_WALK: OnceLock<Mutex<std::collections::HashMap<std::path::PathBuf, i
 #[cfg(test)]
 thread_local! {
     static GENERATION_INVENTORY_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static ARTIFACT_MATCH_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn fingerprint_mtime(profile_dir: &std::path::Path) -> Option<u128> {
@@ -1250,6 +1251,7 @@ fn generation_prune_rows(
 /// Any unreadable or symlinked path rejects the whole profile/candidate rather
 /// than guessing.
 fn generation_inventory(profile: &std::path::Path) -> std::io::Result<Vec<GenerationFootprint>> {
+    use std::collections::HashMap;
     use std::fs;
 
     #[cfg(test)]
@@ -1292,6 +1294,35 @@ fn generation_inventory(profile: &std::path::Path) -> std::io::Result<Vec<Genera
     } else {
         Vec::new()
     };
+    // A generation id carries no `-` (it is what follows the fingerprint
+    // directory's last `-`), and every artifact name that can match it ends in
+    // `-<id>`. Index both artifact lists by that trailing segment once, so each
+    // fingerprint inspects only its own candidates instead of rescanning every
+    // `deps/` and `incremental/` entry: O(F + D) rather than O(F × D) on a
+    // profile with thousands of units. Insertion order is preserved per id.
+    let mut deps_by_id: HashMap<String, Vec<(String, usize)>> = HashMap::new();
+    for (index, entry) in deps.iter().enumerate() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let stem = name.split_once('.').map_or(name, |(stem, _)| stem);
+        if let Some((_, id)) = stem.rsplit_once('-') {
+            deps_by_id
+                .entry(id.to_string())
+                .or_default()
+                .push((stem.to_string(), index));
+        }
+    }
+    let mut incremental_by_id: HashMap<&str, Vec<(&str, &std::path::PathBuf)>> = HashMap::new();
+    for path in &incremental {
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if let Some((_, id)) = name.rsplit_once('-') {
+            incremental_by_id.entry(id).or_default().push((name, path));
+        }
+    }
     let mut result = Vec::new();
     for fingerprint in fingerprints {
         let Some(dirname) = fingerprint.file_name().and_then(|name| name.to_str()) else {
@@ -1306,15 +1337,11 @@ fn generation_inventory(profile: &std::path::Path) -> std::io::Result<Vec<Genera
         let marker = format!("-{generation_id}");
         let unit_kind = fingerprint_unit_kind(&fingerprint)?;
         let mut dep_paths = Vec::new();
-        for entry in &deps {
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else {
-                continue;
-            };
-            let stem = name.split_once('.').map_or(name, |(stem, _)| stem);
+        for (stem, index) in deps_by_id.get(generation_id).into_iter().flatten() {
             if !artifact_matches_generation(stem, package_name, &marker) {
                 continue;
             }
+            let entry = &deps[*index];
             let ty = entry.file_type()?;
             if ty.is_symlink() {
                 return Err(std::io::Error::other("symlink in generation deps"));
@@ -1323,14 +1350,12 @@ fn generation_inventory(profile: &std::path::Path) -> std::io::Result<Vec<Genera
                 dep_paths.push(entry.path());
             }
         }
-        let incremental_paths: Vec<_> = incremental
-            .iter()
-            .filter(|path| {
-                path.file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| artifact_matches_generation(name, package_name, &marker))
-            })
-            .cloned()
+        let incremental_paths: Vec<_> = incremental_by_id
+            .get(generation_id)
+            .into_iter()
+            .flatten()
+            .filter(|(name, _)| artifact_matches_generation(name, package_name, &marker))
+            .map(|(_, path)| (*path).clone())
             .collect();
         let paths = std::iter::once(&fingerprint)
             .chain(dep_paths.iter())
@@ -1379,6 +1404,8 @@ fn fingerprint_unit_kind(dir: &std::path::Path) -> std::io::Result<String> {
 /// Match `<package>-<id>` and `<package>-<target>-<id>` Cargo output names,
 /// accepting the `lib` prefix used by Rust library artifacts.
 fn artifact_matches_generation(stem: &str, package_name: &str, marker: &str) -> bool {
+    #[cfg(test)]
+    ARTIFACT_MATCH_CALLS.with(|calls| calls.set(calls.get() + 1));
     let normalized_package = package_name.replace('-', "_");
     let matches_name = |name: &str, package: &str| {
         name.strip_suffix(marker).is_some_and(|base| {
@@ -1830,6 +1857,57 @@ mod generation_tests {
         assert_eq!(reap_generation_footprints(&fresh, 13, now), 0);
         GENERATION_INVENTORY_CALLS.with(|calls| assert_eq!(calls.get(), 2));
         fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Regression (HUNT2-perf-host-107): the inventory matched every `deps/`
+    /// and `incremental/` entry against every fingerprint, so a profile with N
+    /// units cost N² name comparisons (each allocating). Indexed by generation
+    /// id it costs one comparison per real candidate, and still associates each
+    /// footprint with exactly its own artifacts.
+    #[test]
+    fn generation_inventory_matches_artifacts_in_linear_time() {
+        const UNITS: usize = 60;
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().join("target/debug");
+        fs::create_dir_all(profile.join("deps")).unwrap();
+        fs::create_dir_all(profile.join("incremental")).unwrap();
+        for unit in 0..UNITS {
+            let id = format!("{unit:016x}");
+            let dir = profile.join(".fingerprint").join(format!("pkg{unit}-{id}"));
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join(format!("lib-pkg{unit}")), b"fp").unwrap();
+            fs::write(
+                profile.join(format!("deps/libpkg{unit}-{id}.rlib")),
+                b"rlib",
+            )
+            .unwrap();
+            fs::write(profile.join(format!("deps/pkg{unit}-{id}.d")), b"d").unwrap();
+            fs::create_dir_all(profile.join(format!("incremental/pkg{unit}-{id}"))).unwrap();
+        }
+
+        ARTIFACT_MATCH_CALLS.with(|calls| calls.set(0));
+        let footprints = generation_inventory(&profile).unwrap();
+        let calls = ARTIFACT_MATCH_CALLS.with(std::cell::Cell::get);
+
+        assert_eq!(footprints.len(), UNITS);
+        for footprint in &footprints {
+            assert_eq!(footprint.deps.len(), 2, "{footprint:?}");
+            assert_eq!(footprint.incremental.len(), 1, "{footprint:?}");
+            assert!(
+                footprint
+                    .deps
+                    .iter()
+                    .chain(&footprint.incremental)
+                    .all(|path| path
+                        .to_string_lossy()
+                        .contains(&format!("-{}", footprint.generation_id))),
+                "{footprint:?}"
+            );
+        }
+        assert!(
+            calls <= UNITS * 3,
+            "matching must be linear in the artifact count, made {calls} comparisons"
+        );
     }
 
     #[test]
