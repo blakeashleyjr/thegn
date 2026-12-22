@@ -24,13 +24,23 @@ pub(crate) fn compute_entity_summary(
         return None;
     };
     // Same sanitized flags the git backend uses (see svc SANITIZED_DIFF) so the
-    // patch parses cleanly: no color/ext-diff/renames, 3 lines of context.
+    // patch parses cleanly: no color/ext-diff/textconv/renames, 3 lines of
+    // context. The hunks are matched against the working-tree source, so a
+    // textconv driver (which also runs a repo-configured command) must not
+    // rewrite them. `parse_patch` only strips `a/`/`b/` and never unescapes a
+    // quoted path, so mnemonic `c/`/`w/` prefixes and octal-escaped non-ASCII
+    // names are turned off too.
     let diff = match loc.git_text(&[
         "-c",
         "diff.noprefix=false",
+        "-c",
+        "diff.mnemonicPrefix=false",
+        "-c",
+        "core.quotePath=false",
         "diff",
         "--no-color",
         "--no-ext-diff",
+        "--no-textconv",
         "--no-renames",
         "-U3",
         "HEAD",
@@ -174,6 +184,88 @@ mod tests {
             compute_entity_summary(&loc, &entries).is_none(),
             "a remote worktree's entities must not be parsed from host files"
         );
+    }
+
+    /// A committed `file_name` holding `greet`, then edited in the working tree.
+    /// `config` runs as repo-local `git config` pairs before the edit.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test code: fixture setup, never on the event loop"
+    )]
+    fn edited_repo(file_name: &str, config: &[(&str, &str)]) -> tempfile::TempDir {
+        use thegn_core::util::git_cmd;
+        let dir = tempfile::tempdir().unwrap();
+        let run = |args: &[&str]| {
+            assert!(
+                git_cmd(dir.path()).args(args).status().unwrap().success(),
+                "git {args:?}"
+            );
+        };
+        run(&["init", "-q", "-b", "main"]);
+        run(&["config", "user.email", "t@t.t"]);
+        run(&["config", "user.name", "t"]);
+        run(&["config", "commit.gpgsign", "false"]);
+        let file = dir.path().join(file_name);
+        std::fs::write(&file, "fn greet() -> u8 {\n    1\n}\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "init"]);
+        for (key, value) in config {
+            run(&["config", key, value]);
+        }
+        std::fs::write(&file, "fn greet() -> u8 {\n    42\n}\n").unwrap();
+        dir
+    }
+
+    fn one_entry(path: &str) -> Vec<thegn_svc::git::DiffEntry> {
+        vec![thegn_svc::git::DiffEntry {
+            path: path.into(),
+            added: 1,
+            deleted: 1,
+            binary: false,
+        }]
+    }
+
+    /// `diff.mnemonicPrefix=true` makes `git diff HEAD` print `c/`/`w/`
+    /// prefixes, which `parse_patch` does not strip: the source lookup then
+    /// read `w/lib.rs` and the summary silently vanished.
+    #[test]
+    fn compute_entity_summary_ignores_a_mnemonic_prefix_config() {
+        let dir = edited_repo("lib.rs", &[("diff.mnemonicPrefix", "true")]);
+        let loc = thegn_core::remote::GitLoc::for_worktree(dir.path());
+        let summary = compute_entity_summary(&loc, &one_entry("lib.rs")).expect("entity summary");
+        assert_eq!(summary.per_file.len(), 1, "{summary:?}");
+        assert_eq!(summary.per_file[0].0, "lib.rs");
+        assert_eq!(summary.per_file[0].1[0].name, "greet");
+    }
+
+    /// A non-ASCII file name is octal-escaped and quoted by the default
+    /// `core.quotePath`, and `parse_patch` keeps the escapes, so the file was
+    /// never found on disk and dropped from the summary.
+    #[test]
+    fn compute_entity_summary_reads_a_non_ascii_file_name() {
+        let dir = edited_repo("café.rs", &[]);
+        let loc = thegn_core::remote::GitLoc::for_worktree(dir.path());
+        let summary = compute_entity_summary(&loc, &one_entry("café.rs")).expect("entity summary");
+        assert_eq!(summary.per_file.len(), 1, "{summary:?}");
+        assert_eq!(summary.per_file[0].0, "café.rs");
+        assert_eq!(summary.per_file[0].1[0].name, "greet");
+    }
+
+    /// A repo-configured textconv driver must not run on the hydration
+    /// thread: it executes an arbitrary command, and its output (not the
+    /// working-tree source) would define the hunks matched against the file.
+    #[cfg(unix)]
+    #[test]
+    fn compute_entity_summary_never_runs_a_textconv_driver() {
+        let scratch = tempfile::tempdir().unwrap();
+        let marker = scratch.path().join("textconv-ran");
+        let textconv = format!("touch '{}'; cat", marker.display());
+        let dir = edited_repo("lib.rs", &[("diff.mark.textconv", textconv.as_str())]);
+        std::fs::write(dir.path().join(".gitattributes"), "lib.rs diff=mark\n").unwrap();
+        let loc = thegn_core::remote::GitLoc::for_worktree(dir.path());
+        let summary = compute_entity_summary(&loc, &one_entry("lib.rs")).expect("entity summary");
+        assert_eq!(summary.per_file[0].1[0].name, "greet");
+        assert!(!marker.exists(), "the textconv driver ran");
     }
 
     #[test]
