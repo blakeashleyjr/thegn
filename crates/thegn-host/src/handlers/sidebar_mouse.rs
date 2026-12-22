@@ -140,10 +140,10 @@ pub(crate) struct MouseUi {
     last_click: Option<(String, Instant)>,
     /// Row heights as the pressed frame painted them, held for the gesture.
     lock: Option<crate::sidebar_view::SidebarLayoutLock>,
-    /// Screen row of the latest drag sample, so the spot can be re-resolved
-    /// when the rows move under a pointer that is held still (mode 1002 sends
-    /// nothing until the cell changes).
-    last_y: Option<usize>,
+    /// Screen cell `(x, y)` of the latest drag sample, so the spot can be
+    /// re-resolved when the rows move under a pointer that is held still
+    /// (mode 1002 sends nothing until the cell changes).
+    last_pos: Option<(usize, usize)>,
 }
 
 impl MouseUi {
@@ -477,9 +477,10 @@ pub(crate) fn on_drag_move(
     sb: &mut SidebarState,
     model: &mut FrameModel,
     rect: crate::compositor::Rect,
+    mx: usize,
     my: usize,
 ) -> bool {
-    ui.last_y = Some(my);
+    ui.last_pos = Some((mx, my));
     match std::mem::take(&mut ui.drag) {
         DragPhase::Idle => {
             ui.drag = DragPhase::Idle;
@@ -498,7 +499,11 @@ pub(crate) fn on_drag_move(
                     true
                 }
                 Some(_) => {
-                    let spot = spot_at(model, rect, &src, my);
+                    // The press became a drag, not a click: it must not pair
+                    // with the next press as a double-click (which would fold
+                    // a just-dragged header or force focus into the pane).
+                    ui.last_click = None;
+                    let spot = spot_at_cell(model, rect, &src, mx, my);
                     apply_viz(model, rect, &src, &spot);
                     ui.drag = DragPhase::Dragging { src, spot };
                     true
@@ -523,7 +528,7 @@ pub(crate) fn on_drag_move(
             }
             // Resolve the spot AFTER any scroll so it reflects the geometry the
             // next frame paints.
-            let spot = spot_at(model, rect, &src, my);
+            let spot = spot_at_cell(model, rect, &src, mx, my);
             apply_viz(model, rect, &src, &spot);
             ui.drag = DragPhase::Dragging { src, spot };
             true
@@ -544,11 +549,11 @@ pub(crate) fn restamp_drag(
     model: &mut FrameModel,
     rect: crate::compositor::Rect,
 ) -> bool {
-    let (DragPhase::Dragging { src, spot }, Some(my)) = (&mut ui.drag, ui.last_y) else {
+    let (DragPhase::Dragging { src, spot }, Some((mx, my))) = (&mut ui.drag, ui.last_pos) else {
         return false;
     };
     let before = model.sidebar_drag.clone();
-    *spot = spot_at(model, rect, src, my);
+    *spot = spot_at_cell(model, rect, src, mx, my);
     apply_viz(model, rect, src, spot);
     model.sidebar_drag != before
 }
@@ -665,6 +670,23 @@ fn drag_src_for(
             }),
         _ => None,
     }
+}
+
+/// `spot_at` for a full pointer cell: a sample left or right of the
+/// sidebar's rect (a drag that wandered into the center pane or the panel) is
+/// outside the surface the gesture owns, so it resolves to `Spot::Invalid` and
+/// a release there cancels, exactly like a sample above or below the rect.
+fn spot_at_cell(
+    model: &FrameModel,
+    rect: crate::compositor::Rect,
+    src: &DragSrc,
+    mx: usize,
+    my: usize,
+) -> Spot {
+    if mx < rect.x || mx >= rect.x + rect.cols {
+        return Spot::Invalid;
+    }
+    spot_at(model, rect, src, my)
 }
 
 /// Resolve the pointer's drop spot for `src` — the thin geometry adapter over
@@ -1473,6 +1495,58 @@ mod tests {
         );
     }
 
+    /// A drag that leaves the sidebar sideways (into the center pane or the
+    /// panel, on a screen row the list also occupies) is outside the rect, so
+    /// its release cancels instead of dropping on the row level with the
+    /// pointer. Both the live sample and the post-swap restamp honour it.
+    #[test]
+    fn drag_sample_beside_the_sidebar_rect_stays_invalid() {
+        let (mut model, base) = fixture();
+        let rect = crate::compositor::Rect { x: 4, ..base };
+        let mut sb = SidebarState::default();
+        let mut ui = MouseUi {
+            drag: DragPhase::Pressed { src: src_feat() },
+            ..Default::default()
+        };
+        let y = y_of(&model, rect, "app/zeta");
+        assert!(on_drag_move(&mut ui, &mut sb, &mut model, rect, rect.x, y));
+        assert!(
+            matches!(
+                &ui.drag,
+                DragPhase::Dragging {
+                    spot: Spot::Reorder { .. },
+                    ..
+                }
+            ),
+            "inside the rect the row is a live target"
+        );
+        for mx in [rect.x + rect.cols, rect.x + rect.cols + 10, rect.x - 1] {
+            assert!(on_drag_move(&mut ui, &mut sb, &mut model, rect, mx, y));
+            assert!(
+                matches!(
+                    &ui.drag,
+                    DragPhase::Dragging {
+                        spot: Spot::Invalid,
+                        ..
+                    }
+                ),
+                "column {mx} is outside the sidebar"
+            );
+            restamp_drag(&mut ui, &mut model, rect);
+            assert!(matches!(
+                &ui.drag,
+                DragPhase::Dragging {
+                    spot: Spot::Invalid,
+                    ..
+                }
+            ));
+        }
+        match on_release(&mut ui, &mut model) {
+            ReleaseOut::Drop { spot, .. } => assert_eq!(spot, Spot::Invalid),
+            other => panic!("expected a drop, got {other:?}"),
+        }
+    }
+
     #[test]
     fn a_clamped_sample_is_still_validated_by_the_drop_rule() {
         // The tail clamps onto `lib/home`, which is another workspace — the
@@ -1495,12 +1569,12 @@ mod tests {
         };
         let y = y_of(&model, rect, "app/feat");
         // Sample inside the pressed row: still a (potential) click.
-        assert!(on_drag_move(&mut ui, &mut sb, &mut model, rect, y));
+        assert!(on_drag_move(&mut ui, &mut sb, &mut model, rect, rect.x, y));
         assert!(matches!(ui.drag, DragPhase::Pressed { .. }));
         assert!(model.sidebar_drag.is_none());
         // Leaving it starts the drag and mirrors the viz on the model.
         let y2 = y_of(&model, rect, "app/zeta");
-        assert!(on_drag_move(&mut ui, &mut sb, &mut model, rect, y2));
+        assert!(on_drag_move(&mut ui, &mut sb, &mut model, rect, rect.x, y2));
         assert!(matches!(ui.drag, DragPhase::Dragging { .. }));
         assert!(model.sidebar_drag.is_some());
     }
@@ -1549,7 +1623,7 @@ mod tests {
             ..Default::default()
         };
         let y = y_of(&model, rect, "app/zeta");
-        on_drag_move(&mut ui, &mut sb, &mut model, rect, y);
+        on_drag_move(&mut ui, &mut sb, &mut model, rect, rect.x, y);
         assert!(ui.drag_active());
 
         assert!(
@@ -1563,7 +1637,7 @@ mod tests {
         // Cancelling again is a no-op, and a stale gesture must never hijack the
         // next left-drag anywhere in the app.
         assert!(!cancel_drag(&mut ui, &mut model));
-        assert!(!on_drag_move(&mut ui, &mut sb, &mut model, rect, y));
+        assert!(!on_drag_move(&mut ui, &mut sb, &mut model, rect, rect.x, y));
         // …and a late release is inert.
         assert_eq!(on_release(&mut ui, &mut model), ReleaseOut::NotOurs);
     }
@@ -1669,6 +1743,7 @@ mod tests {
             &mut sb,
             &mut model,
             rect,
+            rect.x,
             rect.rows + 5
         ));
         assert!(sb.scroll > 0, "the viewport advanced");
@@ -1728,7 +1803,9 @@ mod tests {
         };
         // Hold the pointer in the top pull band, one loop iteration per sample.
         for _ in 0..6 {
-            assert!(on_drag_move(&mut ui, &mut sb, &mut model, rect, rect.y));
+            assert!(on_drag_move(
+                &mut ui, &mut sb, &mut model, rect, rect.x, rect.y
+            ));
             sb.settle_scroll(&mut model, rect, !ui.drag_active());
         }
         assert!(
@@ -1763,7 +1840,7 @@ mod tests {
             ..Default::default()
         };
         let y = y_of(&model, rect, "app/feat");
-        assert!(on_drag_move(&mut ui, &mut sb, &mut model, rect, y));
+        assert!(on_drag_move(&mut ui, &mut sb, &mut model, rect, rect.x, y));
         assert!(model.sidebar_drag.is_some());
         assert!(
             !restamp_drag(&mut ui, &mut model, rect),
@@ -2322,7 +2399,7 @@ mod tests {
 
         // …and the gesture therefore targets the row the user aimed at.
         let ty = y_of(&model, rect, "app/c");
-        on_drag_move(&mut ui, &mut sb, &mut model, rect, ty);
+        on_drag_move(&mut ui, &mut sb, &mut model, rect, rect.x, ty);
         let DragPhase::Dragging { src, spot } = &ui.drag else {
             panic!("expected a live drag, got {:?}", ui.drag);
         };
@@ -2715,6 +2792,53 @@ mod tests {
         assert!(
             sb.view.collapsed.contains("app/folder:1"),
             "the third click starts a new count and must not unfold"
+        );
+    }
+
+    /// A press that turned into a drag was not a click: a quick press on the
+    /// same header right after the drop must be a single click (select), not
+    /// the second half of a double-click that folds it.
+    #[test]
+    fn a_press_after_a_drag_is_not_a_double_click() {
+        let (model, rect) = fixture();
+        let _state = crate::testenv::IsolatedState::new();
+        let session = crate::session::Session::default();
+        let mut ui = MouseUi::default();
+        let mut sb = SidebarState::default();
+        let y = y_of(&model, rect, "app/folder:1");
+        // Off the caret cell, so only the double-click rule can fold.
+        let mx = rect.cols - 1;
+        let t0 = Instant::now();
+        let mut m = model.clone();
+        on_left_press(&mut ui, &mut sb, &mut m, &session, rect, mx, y, false, t0);
+        assert!(
+            matches!(ui.drag, DragPhase::Pressed { .. }),
+            "a folder header arms a drag"
+        );
+        let away = y_of(&m, rect, "app/feat");
+        assert!(on_drag_move(&mut ui, &mut sb, &mut m, rect, mx, away));
+        assert!(matches!(ui.drag, DragPhase::Dragging { .. }));
+        assert!(matches!(
+            on_release(&mut ui, &mut m),
+            ReleaseOut::Drop { .. }
+        ));
+
+        let mut m = model.clone();
+        let y = y_of(&m, rect, "app/folder:1");
+        on_left_press(
+            &mut ui,
+            &mut sb,
+            &mut m,
+            &session,
+            rect,
+            mx,
+            y,
+            false,
+            t0 + std::time::Duration::from_millis(100),
+        );
+        assert!(
+            !sb.view.collapsed.contains("app/folder:1"),
+            "the press after a drag is a single click and must not fold"
         );
     }
 
