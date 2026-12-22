@@ -109,7 +109,10 @@ echoing values. A transient profile read failure SHALL remain retryable and
 MUST NOT be classified as an invalid profile.
 
 The physical-line budget SHALL be inclusive: exactly 65,536 lines are
-accepted, including when the final line is unterminated. Whitespace-only
+accepted, including when the final line is unterminated. A string with no
+closing quote SHALL pass the pre-parse budget scan when all applicable
+admission budgets are satisfied, so that it is refused as a located TOML
+syntax error, not as a size limit. Whitespace-only
 `autopilot.trigger_label` values SHALL be rejected in both global and profile
 configuration. Calendar account capability grants SHALL be validated using the
 calendar plugin capability parser; malformed grants SHALL be rejected with an
@@ -187,12 +190,21 @@ the typed supplied-value signal rather than detected from warning prose. A
 selected repo overlay that fails to parse SHALL be warned about with its path,
 the line and column when the parser provides them, and a fixed error class
 (syntax or schema); the parser's message and rendered source snippet MUST NOT
-appear in the warning.
+appear in the warning. Repo-overlay validation diagnostics and the public
+repo-overlay parse-error result SHALL likewise carry only a fixed error class
+and optional line/column, never parser messages or source snippets.
 
 #### Scenario: Malformed repo overlay holds a token
 
 - **WHEN** a repository's `.thegn.toml` contains a malformed line holding an unquoted token
 - **THEN** the runtime warning names the file, line and column and does not contain the token
+
+#### Scenario: Validation and parse-error results omit a malformed token
+
+- **WHEN** `validate_repo_overlay` or `repo_overlay_parse_error` inspects a
+  malformed `.thegn.toml` holding an unquoted token
+- **THEN** the diagnostic carries the line and column and does not contain the
+  token
 
 #### Scenario: Invalid environment value
 
@@ -343,12 +355,28 @@ rejected.
 
 ### Requirement: The home-manager module derives from the schema
 
-`nix/hm-module.nix` SHALL render only keys that exist in the `Config` schema and SHALL offer, for every `lib.types.enum` option, only values some `config_enum!` accepts (canonical or alias).
+`nix/hm-module.nix` SHALL render only keys that exist in the `Config` schema. For every family covered by the Home Manager disposition check, each public schema key SHALL be rendered or have a tested omission rationale. Notification rules and named modes SHALL be exposed with nullable defaults so the binary retains default ownership. Rule sound overrides, `notifications.sound.command`, `notifications.sound.per_priority` and push sinks SHALL remain omitted while they can carry executable commands or credentials into the Nix store. Rule routes SHALL accept only local channels (`inbox`, `desktop`, `toast`, `sound`), including an empty list to disable delivery. Home Manager enum values and numeric ranges SHALL match their Rust destination fields. The exposed notification rule and mode containers and their string values SHALL respect the corresponding TOML admission budgets.
 
 #### Scenario: Stale option
 
 - **WHEN** the module renders a key the schema no longer has
 - **THEN** `hm_module_drift` fails naming the key
+
+#### Scenario: Notification rules and modes retain their configured shape
+
+- **WHEN** a Home Manager configuration declares ordered notification rules and named modes
+- **THEN** generated TOML preserves the complete configured rule and mode structures, including order, empty values and modes without labels
+- **AND** `thegn config validate` accepts the generated file
+
+#### Scenario: Unsafe notification values are refused
+
+- **WHEN** a Home Manager rule declares a sound override or a push route
+- **THEN** Home Manager evaluation rejects the declaration
+
+#### Scenario: Notification admission limits
+
+- **WHEN** a Home Manager notification rule list, mode map or exposed string exceeds the Rust admission budget
+- **THEN** Home Manager evaluation rejects the declaration before writing the TOML file
 
 ### Requirement: Config command diagnostics carry source context
 
@@ -604,6 +632,18 @@ Epoch timestamps MUST NOT be interpreted as durations.
 - **WHEN** the base file successfully parses but one duration is outside its supported range
 - **THEN** the runtime retains the parsed security settings and diagnoses the duration
 - **AND** safe consumer conversion or destructive-policy quarantine handles that value without whole-file default fallback
+
+### Requirement: Zero SSH ControlPersist does not disable expiry
+
+A `remote.control_persist_secs` value of `0` SHALL resolve to an SSH
+`ControlPersist` lifetime of one second rather than indefinite persistence.
+Nonzero values SHALL pass through unchanged. The user-facing field description
+and `config/config.toml.example` SHALL document the clamp.
+
+#### Scenario: Zero idle ControlMaster lifetime is clamped
+
+- **WHEN** `remote.control_persist_secs` is `0`
+- **THEN** the resolved SSH tuning uses a one-second `ControlPersist` lifetime
 
 ### Requirement: Shared refresh cadence conversion cannot corrupt unrelated schedules
 
@@ -941,3 +981,22 @@ for canonical/legacy collisions during the compatibility window.
 - **WHEN** an accepted compatibility spelling appears beside a real schema,
   syntax, type or semantic error
 - **THEN** validation counts the warning separately and fails on the error
+
+### Requirement: SSH destinations cannot be read as ssh options
+
+Validation SHALL refuse a configuration whose `sandbox.remote.host`,
+`env.<name>.ssh.host`, `env.<name>.sandbox.remote.host` or
+`profiles.<name>.sandbox.remote.host` starts with `-` after trimming, or
+contains inner whitespace or a control character. An empty value means unset.
+`host.<name>.ssh.host` keeps its stricter `[user@]host` grammar.
+
+#### Scenario: Option-shaped remote host
+
+- **WHEN** `[sandbox.remote] host = "-oProxyCommand=id"` is validated
+- **THEN** validation fails naming `sandbox.remote.host`, and no ssh command
+  is built from the value
+
+#### Scenario: IPv6 destination outside a host table
+
+- **WHEN** `[env.build.ssh] host = "user@2001:db8::1"` is validated
+- **THEN** the destination rule reports no error

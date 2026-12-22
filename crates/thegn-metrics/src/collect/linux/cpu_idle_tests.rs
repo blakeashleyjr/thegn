@@ -26,7 +26,7 @@ fn state_tree(root: &Path) -> PathBuf {
 
 #[test]
 fn held_state_times_produce_residency_and_c0_from_two_samples() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::collect::linux::private_tempdir();
     let cpu = state_tree(root.path());
     let mut collector = CpuIdleCollector::with_root(root.path());
     assert_eq!(collector.discover(&Env::default()), Health::Warming);
@@ -63,7 +63,7 @@ fn held_state_times_produce_residency_and_c0_from_two_samples() {
 
 #[test]
 fn backwards_time_degrades_only_that_attribute_and_missing_cpuidle_is_absent() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::collect::linux::private_tempdir();
     let cpu = state_tree(root.path());
     let mut collector = CpuIdleCollector::with_root(root.path());
     assert_eq!(collector.discover(&Env::default()), Health::Warming);
@@ -96,7 +96,7 @@ fn backwards_time_degrades_only_that_attribute_and_missing_cpuidle_is_absent() {
             .is_some()
     );
 
-    let missing = tempfile::tempdir().unwrap();
+    let missing = crate::collect::linux::private_tempdir();
     let missing_cpu = missing.path().join("devices/system/cpu");
     std::fs::create_dir_all(&missing_cpu).unwrap();
     std::fs::write(missing_cpu.join("online"), "0\n").unwrap();
@@ -109,7 +109,7 @@ fn backwards_time_degrades_only_that_attribute_and_missing_cpuidle_is_absent() {
 
 #[test]
 fn disable_flag_is_reread_after_discovery() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::collect::linux::private_tempdir();
     let cpu = state_tree(root.path());
     let mut collector = CpuIdleCollector::with_root(root.path());
     assert_eq!(collector.discover(&Env::default()), Health::Warming);

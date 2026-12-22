@@ -139,7 +139,9 @@ impl Db {
         // use CiLogEntry::new: public text is redacted and hard-capped before it
         // reaches SQLite.
         let redacted = crate::ci_log::redact(&entry.text);
-        let changed = if redacted != entry.text {
+        let changed = if redacted != entry.text
+            || entry.text.contains(crate::ci_log::REDACTION_MARKER)
+        {
             Some(true)
         } else {
             entry.redaction_changed
@@ -332,6 +334,16 @@ mod tests {
             assert!(row.text.contains(REDACTION_MARKER));
             assert!(row.redacted);
         }
+    }
+
+    #[test]
+    fn store_marks_an_already_redacted_raw_row_as_redaction_changed() {
+        let db = Db::open_memory().unwrap();
+        let mut entry = raw_entry(format!("ordinary\n{REDACTION_MARKER}\n"));
+        entry.redaction_changed = Some(false);
+        db.put_ci_log(&entry).unwrap();
+        let stored = db.get_ci_log("/wt/ci", "run", "job").unwrap().unwrap();
+        assert_eq!(stored.redaction_changed, Some(true));
     }
 
     #[test]

@@ -541,6 +541,7 @@ mod pr_row_tests {
             },
         ];
         let rows = content(&SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &crate::panel::PanelUi {
                 open: Section::Pr,
@@ -590,6 +591,7 @@ mod pr_row_tests {
             is_draft: false,
         }];
         let rows = content(&SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &crate::panel::PanelUi {
                 open: Section::Pr,
@@ -674,6 +676,7 @@ mod tests {
         };
         ui.docs.git = Some(docs);
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 75,
@@ -701,6 +704,7 @@ mod tests {
             ..Default::default()
         };
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 75,
@@ -744,6 +748,7 @@ mod tests {
             ..Default::default()
         };
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 75,

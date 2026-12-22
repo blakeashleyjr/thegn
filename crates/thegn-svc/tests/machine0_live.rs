@@ -1,17 +1,47 @@
 //! Live end-to-end test of the machine0 provider against the real MCP endpoint.
 //!
-//! Ignored by default (creates paid infra + needs network); run explicitly:
-//!   MACHINE0_API_KEY=... cargo test -p thegn-svc --test machine0_live -- --ignored --nocapture
+//! Ignored by default (the lifecycle case creates paid infra); run explicitly:
+//!   MACHINE0_API_KEY=... cargo test -p thegn-svc --test machine0_live -- --ignored --nocapture machine0_tools_present
 //!
-//! Drives the ACTUAL provider code path (MCP control plane + ssh data plane):
-//! import key → create VM → resolve dynamic size → ssh run_exec → file
-//! round-trip → destroy. If `MACHINE0_API_KEY` is unset the test no-ops.
+//! The lifecycle case drives the full provider path; `machine0_tools_present`
+//! only lists tools. If `MACHINE0_API_KEY` is unset these tests no-op.
 #![allow(clippy::disallowed_macros)] // diagnostics in an ignored live test (matches sibling *_live.rs)
 
 use std::path::PathBuf;
 
-use thegn_svc::machine0::{Machine0Provider, Machine0Spec, SizeReq};
+use thegn_svc::machine0::{Machine0Provider, Machine0Spec, SizeReq, tool_drift};
 use thegn_svc::provider::{ProviderFiles, RemoteProvider};
+
+#[tokio::test]
+#[ignore = "needs a machine0 account; lists tools only and creates no VM"]
+async fn machine0_tools_present() {
+    let Ok(api_key) = std::env::var("MACHINE0_API_KEY") else {
+        eprintln!("MACHINE0_API_KEY unset — skipping live test");
+        return;
+    };
+    let provider = Machine0Provider::new(Machine0Spec {
+        endpoint: String::new(),
+        api_key,
+        account_identity: "MACHINE0_API_KEY".into(),
+        name: "tool-list-check".into(),
+        image: String::new(),
+        size: String::new(),
+        size_req: SizeReq::default(),
+        region: String::new(),
+        provision_flake: String::new(),
+        ssh_user: String::new(),
+        key_path: PathBuf::new(),
+        pubkey: String::new(),
+        max_instances: 1,
+        max_lifetime_secs: 0,
+        skip_ready_wait: true,
+    });
+
+    let listed = provider.list_tools().await.expect("live tools/list");
+    eprintln!("machine0 tools/list: {listed:?}");
+    let missing = tool_drift(&listed);
+    assert!(missing.is_empty(), "missing machine0 tools: {missing:?}");
+}
 
 fn gen_keypair(dir: &std::path::Path) -> (PathBuf, String) {
     let key = dir.join("id_ed25519");

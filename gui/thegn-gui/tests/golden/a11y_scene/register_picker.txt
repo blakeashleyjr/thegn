@@ -1,0 +1,10 @@
+window "thegn"
+  dialog "Paste from register" [modal] -- "Pastes into the focused pane only, never into synced panes."
+    textfield "Register" [focused] (actionable) = ""
+    listbox "Choices"
+      listboxoption "\"  cargo nextest run -p thegn-gui" [selected] (actionable) -- "2 lines"
+      listboxoption "a  git rebase --onto main feature~3 feature" (actionable) -- "40 chars"
+      listboxoption "b  cargo nextest run -p thegn-gui" (actionable) -- "2 lines"
+      listboxoption "+  System clipboard" (actionable) -- "clipboard"
+    button "Cancel" (actionable)
+    button "Paste" (actionable)

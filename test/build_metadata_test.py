@@ -136,6 +136,70 @@ class MetadataTests(unittest.TestCase):
         self.assertEqual(self.build(separate), self.head(separate))
         self.build(separate, fresh=True)
 
+    @unittest.skipIf(os.name == "nt", "colon in fixture path is not valid on Windows")
+    def test_git_path_with_newline_cannot_inject_cargo_directives(self):
+        fake_bin = self.root / "fake-bin"
+        fake_bin.mkdir()
+        fake_git = fake_bin / "git"
+        fake_git.write_text(
+            "#!/usr/bin/env python3\n"
+            "import os, sys\n"
+            "args = sys.argv[1:]\n"
+            "if args[:1] == ['rev-parse'] and '--git-path' in args:\n"
+            "    name = args[args.index('--git-path') + 1]\n"
+            "    print(os.environ['FAKE_GIT_HEAD'] if name == 'HEAD' else os.environ['FAKE_GIT_PACKED'])\n"
+            "    sys.exit(0)\n"
+            "if args[:2] == ['rev-parse', '--short']:\n"
+            "    print('abc123')\n"
+            "    sys.exit(0)\n"
+            "sys.exit(1)\n"
+        )
+        fake_git.chmod(0o755)
+        weird = self.root / "head\ncargo:warning=INJECTED\nx"
+        weird.write_text("ref: refs/heads/main\n")
+        custom = dict(
+            self.env,
+            PATH=str(fake_bin) + os.pathsep + os.environ.get("PATH", ""),
+            FAKE_GIT_HEAD=str(weird),
+            FAKE_GIT_PACKED=str(self.root / "packed-refs"),
+        )
+        result = self.command(self.repo, "cargo", "build", "--offline", "-v", env=custom)
+        self.assertNotIn("INJECTED", result.stderr, result.stderr)
+        output = self.command(
+            self.repo, str(self.root / "target/debug/identity-fixture")
+        ).stdout.strip()
+        self.assertEqual(output.split("|")[0], "abc123")
+
+    @unittest.skipIf(os.name == "nt", "colon in fixture path is not valid on Windows")
+    def test_git_environment_scrub_is_case_insensitive(self):
+        fake_bin = self.root / "fake-bin"
+        fake_bin.mkdir()
+        fake_git = fake_bin / "git"
+        fake_git.write_text(
+            "#!/usr/bin/env python3\n"
+            "import os, sys\n"
+            "args = sys.argv[1:]\n"
+            "if args[:1] == ['rev-parse'] and '--git-path' in args:\n"
+            "    print('/nonexistent/thegn-fake-git-path')\n"
+            "    sys.exit(0)\n"
+            "if args[:2] == ['rev-parse', '--short']:\n"
+            "    hostile = any(k.lower() == 'git_dir' for k in os.environ)\n"
+            "    print('evil' if hostile else 'abc123')\n"
+            "    sys.exit(0)\n"
+            "sys.exit(1)\n"
+        )
+        fake_git.chmod(0o755)
+        custom = dict(
+            self.env,
+            PATH=str(fake_bin) + os.pathsep + os.environ.get("PATH", ""),
+            git_dir="/outer/repo",
+        )
+        self.command(self.repo, "cargo", "build", "--offline", "-v", env=custom)
+        output = self.command(
+            self.repo, str(self.root / "target/debug/identity-fixture")
+        ).stdout.strip()
+        self.assertEqual(output.split("|")[0], "abc123")
+
     def test_archive_stays_fresh_without_git_metadata(self):
         archive = self.root / "archive"
         self.package(archive)

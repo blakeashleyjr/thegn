@@ -13,7 +13,13 @@ impl Git {
     fn new() -> Self {
         let scrubbed = std::env::vars_os()
             .map(|(key, _)| key)
-            .filter(|key| key.to_string_lossy().starts_with("GIT_"))
+            // Windows environment names are case-insensitive, so scrub every case
+            // spelling of a Git selector rather than only the uppercase form.
+            .filter(|key| {
+                key.to_string_lossy()
+                    .get(..4)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("GIT_"))
+            })
             .collect();
         Self { scrubbed }
     }
@@ -41,9 +47,16 @@ impl Git {
 
 #[allow(clippy::disallowed_macros)]
 fn watch(path: &Path) {
+    // Cargo build-script directives are line-oriented. A repository path
+    // containing a line break could otherwise inject arbitrary directives on
+    // the `cargo:rerun-if-changed` line.
+    let display = path.to_string_lossy();
+    if display.contains(['\n', '\r']) {
+        return;
+    }
     // Cargo treats a permanently missing watch as dirty on every invocation.
     if path.exists() {
-        println!("cargo:rerun-if-changed={}", path.display());
+        println!("cargo:rerun-if-changed={display}");
     }
 }
 
