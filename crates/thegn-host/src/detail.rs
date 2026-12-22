@@ -752,6 +752,14 @@ impl DetailOverlay {
         Some(above + header + self.sel)
     }
 
+    /// Whether the Sections cursor row lies inside the painted window. A wheel
+    /// or trailing-section scroll can park the stack past the table; row
+    /// actions must not fire on a row nobody can see.
+    fn sections_sel_visible(&self) -> bool {
+        self.sections_sel_offset()
+            .is_none_or(|off| off >= self.scroll && off < self.scroll + self.rows.max(1))
+    }
+
     /// Replace a Sections popup's content, keeping the cursor on the row with
     /// the same [`RowActs::id`] (or clamping it when that row is gone), then
     /// keep the scroll inside range and the cursor row in view. The caller
@@ -832,6 +840,9 @@ impl DetailOverlay {
     /// The action bound to `key` on the selected row (if any).
     fn action_for(&self, key: char) -> Option<DetailAction> {
         if let Some(c) = self.sections_cursor() {
+            if !self.sections_sel_visible() {
+                return None;
+            }
             return c.rows.get(self.sel).and_then(|r| {
                 r.keys
                     .iter()
@@ -871,7 +882,15 @@ impl DetailOverlay {
         if self.screen_cap.is_some() {
             self.screen_cap = Some((screen.cols.saturating_sub(6), screen.rows.saturating_sub(3)));
         }
-        self.handle_key_with_viewport(key, mods, self.inner_rect(screen).map(|r| r.rows))
+        // An absent layer (screen too small) paints nothing: a calendar then
+        // has a zero-row viewport, never an unbounded one.
+        let viewport = self.inner_rect(screen).map(|r| r.rows);
+        let viewport = if matches!(self.content, DetailContent::Calendar(_)) {
+            Some(viewport.unwrap_or(0))
+        } else {
+            viewport
+        };
+        self.handle_key_with_viewport(key, mods, viewport)
     }
 
     fn handle_key_with_viewport(
@@ -1042,6 +1061,9 @@ impl DetailOverlay {
     /// The Enter action for the selected row (if any).
     fn selected_enter(&self) -> Option<DetailAction> {
         if let Some(c) = self.sections_cursor() {
+            if !self.sections_sel_visible() {
+                return None;
+            }
             return c.rows.get(self.sel).and_then(|r| r.enter.clone());
         }
         let DetailContent::List(l) = &self.content else {

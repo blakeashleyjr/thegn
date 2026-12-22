@@ -1786,6 +1786,40 @@ fn wheel_scroll_keeps_sections_cursor_on_the_painted_row() {
 }
 
 #[test]
+fn wheel_past_the_cursor_table_suppresses_row_actions_until_it_is_back() {
+    let mut detail = cursor_stack();
+    detail.sections.push(Section::KeyVal(
+        (0..10)
+            .map(|i| (format!("t{i}"), format!("v{i}"), Tok::Slot(S::Text)))
+            .collect(),
+    ));
+    let short = Rect::full(80, 13);
+    let mut ov = sections_detail("Rows", 30, detail, Placement::Center, short);
+    for _ in 0..200 {
+        ov.handle_wheel(1, short);
+    }
+    assert_eq!(ov.scroll, ov.scroll_max());
+    assert!(cursor_row_offset(ov.sel) < ov.scroll, "table is off screen");
+    assert_eq!(
+        ov.handle_key(&KeyCode::Char('x'), Modifiers::NONE),
+        DetailOutcome::Pending,
+        "a row action fired on a row nobody can see"
+    );
+    assert_eq!(
+        ov.handle_key(&KeyCode::Enter, Modifiers::NONE),
+        DetailOutcome::Pending
+    );
+    // 52 - 30 = 22: the window starts on the table's first row again.
+    for _ in 0..30 {
+        ov.handle_wheel(-1, short);
+    }
+    assert!(matches!(
+        ov.handle_key(&KeyCode::Char('x'), Modifiers::NONE),
+        DetailOutcome::Act(DetailAction::CopyLine(_))
+    ));
+}
+
+#[test]
 fn wheel_scroll_never_parks_list_cursor_on_a_group_header() {
     let mut rows = Vec::new();
     for g in 0..4 {

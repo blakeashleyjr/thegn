@@ -581,6 +581,49 @@ mod request_tests {
         assert_eq!(c.st.pane, CalPane::Grid);
     }
 
+    #[test]
+    fn enter_stays_pending_when_the_layer_is_absent() {
+        use termwiz::input::{KeyCode, Modifiers};
+        use thegn_core::calendar::{CalEvent, EventTime};
+
+        let month = (2026, 8);
+        let date = NaiveDate::from_ymd_opt(month.0, month.1, 1).unwrap();
+        let mut ov = overlay(month);
+        let super::super::DetailContent::Calendar(c) = &mut ov.content else {
+            unreachable!()
+        };
+        c.st.ui.has_sources = true;
+        c.st.ui.show_agenda = true;
+        c.st.pane = CalPane::Agenda;
+        let mut event = CalEvent::new(
+            "absent-layer",
+            "Linked event",
+            EventTime::Date { date },
+            EventTime::Date {
+                date: date.succ_opt().unwrap(),
+            },
+        );
+        event.url = "https://example.invalid/event".into();
+        c.st.events.insert(date, vec![Arc::new(event)]);
+
+        let gone = Rect::full(7, 3);
+        ov.note_screen(gone);
+        assert_eq!(ov.inner_rect(gone), None, "no layer on a tiny screen");
+        assert_eq!(
+            ov.handle_key_on_screen(&KeyCode::Enter, Modifiers::NONE, gone),
+            super::super::DetailOutcome::Pending,
+            "Enter opened a URL from a popup that cannot be drawn"
+        );
+        let tall = Rect::full(60, 40);
+        ov.note_screen(tall);
+        assert_eq!(
+            ov.handle_key_on_screen(&KeyCode::Enter, Modifiers::NONE, tall),
+            super::super::DetailOutcome::Act(super::super::DetailAction::OpenUrl(
+                "https://example.invalid/event".into()
+            ))
+        );
+    }
+
     fn payload(month: (i32, u32), request: u64) -> CalendarPayload {
         let (from, to) = thegn_core::calendar::month_bounds(month.0, month.1).unwrap();
         let covered = crate::hydrate_calendar::widen(from, to);
