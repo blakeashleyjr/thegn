@@ -107,14 +107,17 @@ Note two deliberate differences from the other overlays: `Space` is pause here
 (use `PgDn` to page), and `g` cycles the graph style rather than jumping to the
 top (use `Home` or `G`).
 
-`j`/`k` and the arrows scroll; `PgUp`/`PgDn` page; `Home` and `G` jump to the
-ends. `Esc` or `q` closes, as does a click outside the box. `Ctrl-C` closes
-even while the filter or a confirmation is open; it never counts as a typed `c`.
+`j`/`k` and the arrows scroll; `PgUp`/`PgDn` page; `Home` jumps to the top, and
+`End` or `G` jumps to the bottom. `Esc` or `q` closes, as does a click outside
+the box. `Ctrl-C` closes even while the filter or a confirmation is open; it
+never counts as a typed `c`. `Ctrl-G` and Alt/Super chords pass through, and
+other Ctrl chords do not count as typed keys or confirm an action.
 
 On the **list** tabs — Processes, Disk and Containers — those same
-keys move a **row cursor** rather than the viewport: the highlighted row moves
+keys move a **row cursor** when rows are present: the highlighted row moves
 and the view follows it, so the row an action key acts on is always a row you
-can see.
+can see. When no rows are present, navigation scrolls the viewport instead;
+`Home` goes to the top, while `End` and `G` go to the bottom.
 
 `?` (or `F1`) opens this page without leaving the monitor. The footer
 advertises only the keys the tab in front of you actually has: the graph
