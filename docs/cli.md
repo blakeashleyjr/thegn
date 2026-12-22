@@ -130,10 +130,13 @@ git status/diff-stat facts carried as bounded, untrusted recovery data (prior
 terminal output is not replayed).
 
 `session open --track <issue>` is the plain-open path for an ad-hoc worker. It
-requires `--worktree`, opens the session first, then records a roster row for
-the supplied issue id (for example, `linear:THE-1976`); the row is visible to
-`dispatch list`, `dispatch wait` and `dispatch verify`. For a lane without an
-issue, `session open --brief-file F [--vars key=value]` reads the prompt from a
+requires `--worktree`, reserves a roster row for the supplied issue id (for
+example, `linear:THE-1976`) before opening the session, then publishes the
+session identity onto it; if publication fails, only the new session is torn
+down and a concurrent verdict or competing binding is preserved, with the
+refusal naming the row, validated session id and teardown outcome. The row is
+visible to `dispatch list`, `dispatch wait` and `dispatch verify`. For a lane
+without an issue, `session open --brief-file F [--vars key=value]` reads the prompt from a
 file; repeatable `--vars` bindings render `{key}` placeholders in that file.
 `--brief-file` and `--vars` are for plain opens and cannot be combined with
 `--prompt`, `--issue` or `--resume-work`; `--vars` requires `--brief-file`.

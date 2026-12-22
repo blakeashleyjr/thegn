@@ -1,1 +1,1 @@
-Use the current RootedDir::read_regular API for both anchored builder image digests, preserving the held-parent security behavior covered by the swap regression test.
+Adapt the session lane to the merged APIs: use RootedDir's pinned child cleanup for staged issue snapshots and convert stage prompt errors into anyhow errors on retry rendering. Added a regression test for cleanup of an abandoned staged snapshot. Build and tests were not run per lane instructions.

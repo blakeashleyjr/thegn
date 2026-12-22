@@ -305,13 +305,17 @@ For an ad-hoc plain worker, add `--track <issue-id>` to `session open`.
 This requires `--worktree` and records a plain, running dispatch row bound to
 the opened session, so `dispatch list`, `dispatch wait`, `dispatch verify`,
 and the sidebar can see it. An issue that already has an active dispatch row
-is refused before the session is opened, so no worker is launched only to be
-killed; the row insert re-runs that gate after the open, and a duplicate
-admitted in that gap still kills the new session. A headless worker that exits
-before the row insert completes can outpace the daemon's bounded exit lookup;
-the row is then left for reconciliation. `--track` cannot be combined with
-`--issue` or `--resume-work`; `--stage` may still layer launch settings onto
-the plain open.
+is refused before the session is opened: the reservation is written first and
+the opened session identity is published onto it. If publication fails because
+the row moved concurrently, no longer accepts a session, or is already bound
+to another session, only the new session is torn down and its own reservation
+is failed; a concurrent verdict or competing session binding is preserved.
+The refusal names the dispatch row, the validated new session id, and whether
+teardown succeeded; if teardown failed, it says the session may still be
+running and which row to inspect. A headless worker that exits before
+publication completes can outpace the daemon's bounded exit lookup; the row is
+then left for reconciliation. `--track` cannot be combined with `--issue` or
+`--resume-work`; `--stage` may still layer launch settings onto the plain open.
 
 A plain `session open` can read its prompt from `--brief-file <path>`; repeat
 `--vars key=value` to render bindings (without bindings, braces in the file
@@ -325,9 +329,12 @@ a stale file. The file is git-ignored only in thegn's own repo; elsewhere it
 is untracked unless you ignore it, and a worker's `git add -A` would commit it. If the tracker is unavailable, offline, or
 provider `none` and the stage prompt does not read issue fields, the file
 holds only the issue reference, `"fetched": false` and an error kind; if the
-prompt does read them, the dispatch is refused. A file that cannot be written
-(including a symlinked `.thegn` or `.thegn/maintenance`) refuses the dispatch
-before any roster row is claimed.
+prompt does read them, the dispatch is refused. A destination that is a
+symlink or not a regular file (including a symlinked `.thegn` or
+`.thegn/maintenance`) refuses the dispatch before any roster row is claimed.
+The final atomic publication can still fail if the path changes concurrently
+after admission; the claimed row is then closed `failed` and the refusal names
+the reservation.
 
 Opening a configured agent through the daemon, control API, MCP or automation
 is refused before launch when its rendered command exceeds 100 KiB. The error

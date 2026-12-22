@@ -535,12 +535,17 @@ include raw provider text in the diagnostic.
   `thegn dispatch set-status <id> abandoned --why 'worker session is gone'`
   recovery command for an operator who has confirmed the session is gone
 
-#### Scenario: A late tracking refusal reports cleanup outcome
+#### Scenario: A tracked publication refusal reports cleanup outcome
 
-- **WHEN** an active row is admitted after the pre-open check but before the
-  newly opened session is tracked
-- **THEN** the command reports the refusal and whether cleanup killed the new
-  session; if cleanup fails, it names the session that may remain untracked
+- **WHEN** a tracked open writes a reservation before opening the session and
+  publishing the new session id fails because the row moved concurrently, no
+  longer accepts a session, or is bound to another session
+- **THEN** the command kills only the session it opened, fails only its own
+  queued or spawning reservation, and preserves any concurrent verdict or
+  competing session binding
+- **AND** the refusal names the dispatch row and the validated new session id,
+  reports whether teardown succeeded or the session may still be running, and
+  keeps raw daemon or database diagnostics out of the public message
 
 #### Scenario: A tracked wait closes its row at the observed exit
 

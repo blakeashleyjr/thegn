@@ -627,9 +627,12 @@ sandbox, credentials, model flag and env overlay an interactive pane gets.
 one of its subdirectories.
 
 `session open --track <issue>` is the ad-hoc worker form: it requires
-`--worktree`, refuses a duplicate issue before the session opens, then records
-a dispatch roster row visible to `dispatch list`, `dispatch wait` and
-`dispatch verify`. For a lane without an issue, use
+`--worktree`, reserves a dispatch roster row and refuses a duplicate issue
+before the session opens, then publishes the session identity onto that row.
+If publication fails, only the new session is torn down and a concurrent
+verdict or competing binding is preserved; the refusal names the row, the
+validated session id and the teardown outcome. The row is visible to
+`dispatch list`, `dispatch wait` and `dispatch verify`. For a lane without an issue, use
 `session open --brief-file F [--vars key=value]`; repeatable
 `--vars` bindings render `{key}` placeholders in the file. These options cannot
 be combined with `--prompt`, `--issue` or `--resume-work`, and `--vars` requires
