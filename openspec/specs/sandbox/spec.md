@@ -1290,10 +1290,14 @@ stdout tails cannot be mistaken for a complete directory.
 
 thegn SHALL write an intent record to the local instance ledger **before**
 the create API call and finalize it (instance id, IP) after; every destroy
-SHALL retry transient vendor errors and clear the record. A provider-list
-reaper SHALL treat labels as candidate locators only. It SHALL destroy a
-resource only when a readable local ledger record exists and its provider kind
-and immutable object id match the listed resource.
+SHALL retry transient vendor errors and clear the record. VPS create HTTP 408
+and 429 responses SHALL retain the reserved `creating` intent. VPS destroy SHALL
+retry transient DELETE transport failures, including a request that fails after
+sending, within a bounded attempt budget, and SHALL retire the ledger record
+only after a complete provider inventory proves the instance absent. A
+provider-list reaper SHALL treat labels as candidate locators only. It SHALL
+destroy a resource only when a readable local ledger record exists and its
+provider kind and immutable object id match the listed resource.
 Missing or unreadable records, and legacy instances carrying only `tg-host`,
 SHALL be quarantined regardless of age. The reaper drops ledger records with
 no live instance only after a complete provider inventory, and enforces the
@@ -1390,6 +1394,20 @@ SHALL use NUL-delimited entries so names containing newlines remain intact.
   `creating` record left by a lost provider response
 - **THEN** a new create with that name is refused until reconciliation or
   destruction settles the existing record
+
+#### Scenario: A VPS create timeout or rate limit retains its intent
+
+- **WHEN** a VPS create POST answers HTTP 408 or 429
+- **THEN** the reserved `creating` ledger record is retained for reconciliation
+  rather than removed as a definite rejection
+
+#### Scenario: A transient DELETE transport failure is retried before retirement
+
+- **WHEN** a VPS destroy DELETE fails with a transient transport error,
+  including a connection dropped after the request was sent
+- **THEN** destroy retries within the bounded attempt budget
+- **AND** it retires the ledger record only after a complete provider inventory
+  proves the instance absent
 
 #### Scenario: Fly lifecycle operations isolate identical names by scope
 

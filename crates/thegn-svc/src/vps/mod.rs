@@ -1670,8 +1670,8 @@ where
 
 /// Whether a failed create POST proves no instance was created: an expired
 /// credential, or a non-transient 4xx. A transport error, a 5xx, a 408 or a
-/// 429 is ambiguous (the same split as the Sprites create), so the intent stays
-/// for the reaper to reconcile.
+/// 429 is ambiguous: the provider may have accepted the create, so the intent
+/// stays for the reaper to reconcile.
 fn create_definitely_refused(error: &anyhow::Error) -> bool {
     crate::provider::is_provider_auth_expired(error)
         || error
@@ -1908,8 +1908,9 @@ impl RemoteProvider for VpsProvider {
                     )
                     .await;
             };
-            // Retry transient statuses: a leaked VPS bills forever (same policy as
-            // the sprites destroy).
+            // Retry transient statuses and transport failures: a leaked VPS bills
+            // forever, and DELETE is idempotent (a repeat answers 404, which the
+            // absence check handles).
             let base = self.spec.validated_api_base()?;
             let authority = crate::provider::authority_key(&base)?;
             let url = self.shaper().server_url(&base, &iid);
@@ -1928,11 +1929,11 @@ impl RemoteProvider for VpsProvider {
                 };
                 let status = match sent {
                     Ok(response) => response.status(),
-                    // A dropped connection or timeout is as transient as a 5xx:
-                    // DELETE is idempotent (a repeat answers 404, which the
-                    // absence check handles), so retry it like the statuses.
+                    // A dropped connection or timeout is as transient as a 5xx.
+                    // A reset after connect surfaces as a request-send error, so
+                    // include that category in this bounded retry budget.
                     Err(error)
-                        if crate::provider::transient_err(&error)
+                        if (crate::provider::transient_err(&error) || error.is_request())
                             && attempt + 1 < DESTROY_ATTEMPTS =>
                     {
                         tracing::debug!(
@@ -3996,30 +3997,45 @@ mod tests {
 
     #[tokio::test]
     async fn destroy_retries_a_transport_error_on_delete() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
         let _state = thegn_core::testenv::IsolatedState::new();
         let name = "tg-vps-destroy-proof";
         write_destroy_test_record(name);
-        // Reserve a port and close it, so the first DELETE is refused at connect.
-        let addr = {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            listener.local_addr().unwrap()
-        };
-        let provider = destroy_test_provider(name, format!("http://{addr}"));
-        // Start serving on that port after the first attempt has been refused
-        // but before the retry (destroy backs off 500ms between attempts).
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let provider = destroy_test_provider(name, base);
+        let delete_requests = std::sync::Arc::new(AtomicUsize::new(0));
+        let server_deletes = std::sync::Arc::clone(&delete_requests);
         let server = tokio::spawn(async move {
-            use tokio::io::{AsyncReadExt, AsyncWriteExt};
-            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-            let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
             loop {
                 let Ok((mut sock, _)) = listener.accept().await else {
                     return;
                 };
+                let deletes = std::sync::Arc::clone(&server_deletes);
                 tokio::spawn(async move {
                     let mut buf = vec![0_u8; 8192];
                     let n = sock.read(&mut buf).await.unwrap_or(0);
                     let request = String::from_utf8_lossy(&buf[..n]);
                     let first = request.lines().next().unwrap_or_default();
+                    if first.starts_with("DELETE ") {
+                        let count = deletes.fetch_add(1, Ordering::SeqCst);
+                        if count == 0 {
+                            // Close the first DELETE without a response. reqwest
+                            // reports a request-send error, not connect or timeout.
+                            return;
+                        }
+                        let body = "{}";
+                        let response = format!(
+                            "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        if let Err(error) = sock.write_all(response.as_bytes()).await {
+                            tracing::debug!(%error, "best-effort test server response write");
+                        }
+                        return;
+                    }
                     let body = if first.starts_with("GET /servers?") {
                         r#"{"servers":[],"meta":{"pagination":{"next_page":null,"total_entries":0}}}"#
                     } else {
@@ -4038,7 +4054,8 @@ mod tests {
 
         let result = provider.destroy(name).await;
         server.abort();
-        result.expect("a refused first DELETE is retried");
+        result.expect("a dropped first DELETE is retried");
+        assert_eq!(delete_requests.load(Ordering::SeqCst), 2);
         assert!(registry::read(name).is_none());
     }
 }
