@@ -929,9 +929,18 @@ impl VpsProvider {
             .map_err(|error| crate::provider::redacted_transport_error("vps", "POST", &error))?;
         let status = resp.status();
         if !status.is_success() {
-            return Err(crate::provider::lifecycle_status_error(
-                "vps", "POST", status,
-            ));
+            if status == reqwest::StatusCode::UNAUTHORIZED {
+                return Err(crate::provider::lifecycle_status_error(
+                    "vps", "POST", status,
+                ));
+            }
+            // Keep the status as data so `create` can tell a definite refusal
+            // from an ambiguous one without parsing the rendered message.
+            return Err(crate::provider::ProviderHttpStatusError::new(
+                "vps: POST failed".to_owned(),
+                status,
+            )
+            .into());
         }
         crate::provider::response_json(resp, "vps", "POST").await
     }
@@ -1659,6 +1668,19 @@ where
         .with_context(|| format!("vps: {what} worker failed"))?
 }
 
+/// Whether a failed create POST proves no instance was created: an expired
+/// credential, or a non-transient 4xx. A transport error, a 5xx, a 408 or a
+/// 429 is ambiguous (the same split as the Sprites create), so the intent stays
+/// for the reaper to reconcile.
+fn create_definitely_refused(error: &anyhow::Error) -> bool {
+    crate::provider::is_provider_auth_expired(error)
+        || error
+            .downcast_ref::<crate::provider::ProviderHttpStatusError>()
+            .is_some_and(|error| {
+                error.status.is_client_error() && !crate::provider::transient_status(error.status)
+            })
+}
+
 fn poll_stopped(parsed_running: Option<bool>) -> bool {
     matches!(parsed_running, Some(false))
 }
@@ -1748,9 +1770,7 @@ impl RemoteProvider for VpsProvider {
                     // A definite API rejection means no instance exists — clear the
                     // intent record. A transport error is ambiguous: keep the record
                     // for the reaper to reconcile.
-                    if crate::provider::is_provider_auth_expired(&e)
-                        || e.to_string().contains("failed (4")
-                    {
+                    if create_definitely_refused(&e) {
                         let expected = intent_guard.record().cloned();
                         if let Err(cleanup) = off_runtime("intent cleanup", move || {
                             if let Some(expected) = expected {
@@ -1895,7 +1915,7 @@ impl RemoteProvider for VpsProvider {
             let url = self.shaper().server_url(&base, &iid);
             let mut last_status = None;
             for attempt in 0..DESTROY_ATTEMPTS {
-                let status = {
+                let sent = {
                     let _permit = crate::provider::CONTROL_GATE
                         .acquire_priority(&authority)
                         .await?;
@@ -1905,10 +1925,30 @@ impl RemoteProvider for VpsProvider {
                         .timeout(crate::provider::CONTROL_TIMEOUT)
                         .send()
                         .await
-                        .map_err(|error| {
-                            crate::provider::redacted_transport_error("vps", "DELETE", &error)
-                        })?
-                        .status()
+                };
+                let status = match sent {
+                    Ok(response) => response.status(),
+                    // A dropped connection or timeout is as transient as a 5xx:
+                    // DELETE is idempotent (a repeat answers 404, which the
+                    // absence check handles), so retry it like the statuses.
+                    Err(error)
+                        if crate::provider::transient_err(&error)
+                            && attempt + 1 < DESTROY_ATTEMPTS =>
+                    {
+                        tracing::debug!(
+                            target: "thegn::vps",
+                            error = %crate::provider::redacted_transport_error("vps", "DELETE", &error),
+                            attempt,
+                            "retrying VPS destroy after a transport error"
+                        );
+                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                        continue;
+                    }
+                    Err(error) => {
+                        return Err(crate::provider::redacted_transport_error(
+                            "vps", "DELETE", &error,
+                        ));
+                    }
                 };
                 if status.is_success() || status == reqwest::StatusCode::NOT_FOUND {
                     self.confirm_absent(
@@ -3863,5 +3903,142 @@ mod tests {
                 .contains("snapshot action 5 not complete after"),
             "{error:#}"
         );
+    }
+
+    /// A Hetzner fixture that already holds the managed key and answers the
+    /// create POST with `create_status`.
+    fn create_route(method: &str, path: &str, create_status: u16) -> (u16, String) {
+        if method == "GET" && path.starts_with("/ssh_keys?") {
+            (
+                200,
+                serde_json::json!({
+                    "ssh_keys": [{"id": 7, "public_key": TEST_PUBKEY}],
+                    "meta": {"pagination": {"page": 1, "next_page": null, "total_entries": 1}}
+                })
+                .to_string(),
+            )
+        } else if method == "POST" && path == "/servers" {
+            (create_status, "{}".to_owned())
+        } else {
+            (500, "{}".to_owned())
+        }
+    }
+
+    fn create_route_429(method: &str, path: &str) -> (u16, String) {
+        create_route(method, path, 429)
+    }
+
+    fn create_route_422(method: &str, path: &str) -> (u16, String) {
+        create_route(method, path, 422)
+    }
+
+    #[test]
+    fn create_refusal_classification_uses_the_status_not_the_message() {
+        let status = |code: u16| -> anyhow::Error {
+            crate::provider::ProviderHttpStatusError::new(
+                "vps: POST failed".to_owned(),
+                reqwest::StatusCode::from_u16(code).unwrap(),
+            )
+            .into()
+        };
+        assert!(create_definitely_refused(&status(422)));
+        assert!(create_definitely_refused(&status(409)));
+        assert!(create_definitely_refused(
+            &crate::provider::lifecycle_status_error(
+                "vps",
+                "POST",
+                reqwest::StatusCode::UNAUTHORIZED,
+            )
+        ));
+        // Ambiguous: the request may have been acted on.
+        assert!(!create_definitely_refused(&status(408)));
+        assert!(!create_definitely_refused(&status(429)));
+        assert!(!create_definitely_refused(&status(503)));
+        assert!(!create_definitely_refused(&anyhow!(
+            "vps: POST provider endpoint timed out"
+        )));
+        // A message that merely reads like a 4xx is not a status.
+        assert!(!create_definitely_refused(&anyhow!(
+            "vps: POST failed (404 Not Found)"
+        )));
+    }
+
+    #[tokio::test]
+    async fn create_keeps_the_intent_after_an_ambiguous_429() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let name = "tg-vps-create-429";
+        let (base, _server) = fake_json_server(create_route_429).await;
+        let provider = destroy_test_provider(name, base);
+
+        let error = match provider.create().await {
+            Ok(handle) => panic!("create must fail on a 429, got {}", handle.id),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("429"), "{error:#}");
+        let row = registry::read(name).expect("an ambiguous create keeps its intent row");
+        assert_eq!(row.state, "creating");
+    }
+
+    #[tokio::test]
+    async fn create_clears_the_intent_after_a_definite_422() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let name = "tg-vps-create-422";
+        let (base, _server) = fake_json_server(create_route_422).await;
+        let provider = destroy_test_provider(name, base);
+
+        let error = match provider.create().await {
+            Ok(handle) => panic!("create must fail on a 422, got {}", handle.id),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("422"), "{error:#}");
+        assert!(registry::read(name).is_none());
+    }
+
+    #[tokio::test]
+    async fn destroy_retries_a_transport_error_on_delete() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let name = "tg-vps-destroy-proof";
+        write_destroy_test_record(name);
+        // Reserve a port and close it, so the first DELETE is refused at connect.
+        let addr = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap()
+        };
+        let provider = destroy_test_provider(name, format!("http://{addr}"));
+        // Start serving on that port after the first attempt has been refused
+        // but before the retry (destroy backs off 500ms between attempts).
+        let server = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0_u8; 8192];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buf[..n]);
+                    let first = request.lines().next().unwrap_or_default();
+                    let body = if first.starts_with("GET /servers?") {
+                        r#"{"servers":[],"meta":{"pagination":{"next_page":null,"total_entries":0}}}"#
+                    } else {
+                        "{}"
+                    };
+                    let response = format!(
+                        "HTTP/1.1 200 X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    if let Err(error) = sock.write_all(response.as_bytes()).await {
+                        tracing::debug!(%error, "best-effort test server response write");
+                    }
+                });
+            }
+        });
+
+        let result = provider.destroy(name).await;
+        server.abort();
+        result.expect("a refused first DELETE is retried");
+        assert!(registry::read(name).is_none());
     }
 }
