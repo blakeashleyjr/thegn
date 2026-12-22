@@ -672,6 +672,31 @@ fn unfile(cfg: &MergeQueueConfig, db: &Db, repo_root: &Path, worktree: &str) -> 
         .into_iter()
         .find(|f| f.folder_id == fid)
         .map(|f| f.name);
+    let name = if name.is_some() {
+        name
+    } else {
+        // Older versions could file into an earlier workspace alias that
+        // canonicalized to the same checkout. Keep that saved membership
+        // resolvable when the preferred exact workspace has no such folder.
+        let canonical = std::fs::canonicalize(&repo_path).ok();
+        let mut equivalent_name = None;
+        if let Some(canonical) = canonical {
+            for workspace in db.workspaces()? {
+                if std::fs::canonicalize(&workspace.repo_path).ok().as_ref() != Some(&canonical) {
+                    continue;
+                }
+                equivalent_name = db
+                    .folders_for_workspace(&workspace.repo_path)?
+                    .into_iter()
+                    .find(|f| f.folder_id == fid)
+                    .map(|f| f.name);
+                if equivalent_name.is_some() {
+                    break;
+                }
+            }
+        }
+        equivalent_name
+    };
     let is_lifecycle_folder = |n: &str| {
         let n = n.trim();
         !n.is_empty()
@@ -2571,7 +2596,9 @@ mod tests {
         let real = dir.path().join("app");
         std::fs::create_dir(&real).unwrap();
         let alias = dir.path().join("app-link");
-        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        if crate::platform::symlink_dir_for_test(&real, &alias).is_err() {
+            return;
+        }
         let (real_s, alias_s) = (
             real.to_string_lossy().to_string(),
             alias.to_string_lossy().to_string(),
@@ -3987,6 +4014,55 @@ mod tests {
         assert_eq!(folder_of(&db, &root_s, &feat_s), None, "un-filed to root");
         let _ = std::fs::remove_dir_all(&root); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
         let _ = std::fs::remove_dir_all(&feat); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
+    }
+
+    #[test]
+    fn dequeue_resolves_saved_folder_from_equivalent_workspace_alias() {
+        let _isolation = TestIsolation::new();
+        for (folder, should_clear) in [("Merging", true), ("My stuff", false)] {
+            let db = Db::open_memory().unwrap();
+            let (root, feat) = repo_with_feat(&db, folder);
+            let root_s = root.to_string_lossy().to_string();
+            let feat_s = feat.to_string_lossy().to_string();
+            let alias = root.with_file_name(format!(
+                "{}-link",
+                root.file_name().unwrap().to_string_lossy()
+            ));
+            if crate::platform::symlink_dir_for_test(&root, &alias).is_err() {
+                let _ = std::fs::remove_file(&alias);
+                let _ = std::fs::remove_dir_all(&root);
+                let _ = std::fs::remove_dir_all(&feat);
+                return;
+            }
+            let alias_s = alias.to_string_lossy().to_string();
+            db.del_workspace(&root_s).unwrap();
+            db.put_workspace(&alias_s, "repo alias", "git").unwrap();
+            db.put_workspace(&root_s, "repo", "git").unwrap();
+            let fid = db
+                .ensure_folder(&alias_s, folder, "repo", "repo")
+                .unwrap();
+            db.set_worktree_folder(&feat_s, Some(fid)).unwrap();
+
+            apply(
+                &cfg(OnLanded::Move),
+                &db,
+                &root,
+                &feat_s,
+                "",
+                LifecycleEvent::Dequeued,
+            );
+
+            let stored_folder_id = db.worktree_record(&feat_s).unwrap().unwrap().folder_id;
+            if should_clear {
+                assert_eq!(stored_folder_id, None, "lifecycle folder cleared");
+            } else {
+                assert_eq!(stored_folder_id, Some(fid), "user folder preserved");
+                assert_eq!(folder_of(&db, &alias_s, &feat_s).as_deref(), Some(folder));
+            }
+            let _ = std::fs::remove_file(&alias);
+            let _ = std::fs::remove_dir_all(&root);
+            let _ = std::fs::remove_dir_all(&feat);
+        }
     }
 
     // Un-filing reads only the worktree's own registry row: an unrelated
