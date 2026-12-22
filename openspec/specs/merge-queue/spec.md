@@ -969,6 +969,13 @@ Admission SHALL NOT alter user refs, configuration or history to obtain proof.
 - **THEN** it reports unsupported infrastructure before contacting that transport
 - **AND** a local repository observation is not substituted for remote authority
 
+#### Scenario: OCI cleanup inspection omits a listed container
+
+- **WHEN** automatic cleanup inspects multiple OCI containers and the runtime
+  returns fewer terminated container records than requested
+- **THEN** cleanup refuses collection because ownership could not be verified
+- **AND** the worktree and queue evidence are retained
+
 ### Requirement: History observation limitations remain explicit
 
 The implementation SHALL retain original admitted identities across callbacks

@@ -1,1 +1,4 @@
-Use the current RootedDir::read_regular API for both anchored builder image digests, preserving the held-parent security behavior covered by the swap regression test.
+fix(merge-cleanup): require complete OCI inspect batches
+
+Reject automatic cleanup when an OCI runtime returns fewer or more terminated container records than the requested IDs, so an omitted container mount cannot be treated as absent.
+Refs: THE-111

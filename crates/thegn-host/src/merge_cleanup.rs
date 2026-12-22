@@ -208,7 +208,7 @@ fn query_oci_runtime(binary: &Path, name: &str, target: &Path) -> Result<(), Str
     if !output.status.success() {
         return Err(oci_command_refusal(name, "inspect", &output));
     }
-    let sources = parse_mount_sources(&output.stdout).map_err(|reason| {
+    let sources = parse_mount_sources(&output.stdout, ids.len()).map_err(|reason| {
         format!("OCI runtime '{name}' could not be queried: malformed inspect output: {reason}")
     })?;
     for source in sources {
@@ -313,7 +313,10 @@ fn parse_container_ids(bytes: &[u8]) -> Result<Vec<String>, &'static str> {
 /// podman's native CLI prints no separator at all. A blank anywhere else is
 /// truncated or mangled output and must refuse, so this cannot become the
 /// fail-open "skip every blank" reading.
-fn parse_mount_sources(bytes: &[u8]) -> Result<Vec<PathBuf>, &'static str> {
+fn parse_mount_sources(
+    bytes: &[u8],
+    expected_containers: usize,
+) -> Result<Vec<PathBuf>, &'static str> {
     if !bytes.ends_with(b"\n") {
         return Err("output did not end with a newline");
     }
@@ -346,8 +349,8 @@ fn parse_mount_sources(bytes: &[u8]) -> Result<Vec<PathBuf>, &'static str> {
         let source = std::str::from_utf8(source).map_err(|_| "mount source was not UTF-8")?;
         sources.push(PathBuf::from(source));
     }
-    if containers == 0 {
-        return Err("missing end marker");
+    if containers != expected_containers {
+        return Err("container count did not match inspect request");
     }
     // Every container's records must be terminated, so the batch ends with one.
     if !after_end {

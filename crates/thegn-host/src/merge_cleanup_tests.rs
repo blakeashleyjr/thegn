@@ -85,17 +85,17 @@ fn oci_output_parsers_reject_truncation_and_garbage() {
     assert!(parse_container_ids(b"garbage\n").is_err());
     assert!(parse_container_ids(b"0123").is_err());
     assert_eq!(
-        parse_mount_sources(b"mount:/tmp/unrelated\nend\n").unwrap(),
+        parse_mount_sources(b"mount:/tmp/unrelated\nend\n", 1).unwrap(),
         vec![PathBuf::from("/tmp/unrelated")]
     );
-    assert!(parse_mount_sources(b"garbage\n").is_err());
-    assert!(parse_mount_sources(b"mount:/tmp/unrelated\n").is_err());
+    assert!(parse_mount_sources(b"garbage\n", 1).is_err());
+    assert!(parse_mount_sources(b"mount:/tmp/unrelated\n", 1).is_err());
 }
 
 #[test]
 fn oci_inspect_parser_accepts_one_record_per_batched_container() {
     assert_eq!(
-        parse_mount_sources(b"mount:/tmp/first\nend\nmount:/tmp/second\nend\n").unwrap(),
+        parse_mount_sources(b"mount:/tmp/first\nend\nmount:/tmp/second\nend\n", 2).unwrap(),
         vec![PathBuf::from("/tmp/first"), PathBuf::from("/tmp/second")]
     );
 }
@@ -116,19 +116,27 @@ fn oci_inspect_parser_accepts_the_docker_compat_blank_separator() {
         PathBuf::from("/b"),
         PathBuf::from("/c"),
     ];
-    assert_eq!(parse_mount_sources(podman).unwrap(), expected);
-    assert_eq!(parse_mount_sources(docker).unwrap(), expected);
+    assert_eq!(parse_mount_sources(podman, 2).unwrap(), expected);
+    assert_eq!(parse_mount_sources(docker, 2).unwrap(), expected);
     // A separator is not a licence to skip blanks anywhere else.
-    assert!(parse_mount_sources(b"mount:/a\n\nend\n").is_err());
-    assert!(parse_mount_sources(b"\nmount:/a\nend\n").is_err());
+    assert!(parse_mount_sources(b"mount:/a\n\nend\n", 1).is_err());
+    assert!(parse_mount_sources(b"\nmount:/a\nend\n", 1).is_err());
+}
+
+#[test]
+fn oci_inspect_parser_rejects_container_count_mismatches() {
+    // One requested container is missing its inspect record in the first case;
+    // the second case has a surplus record. Neither batch is complete evidence.
+    assert!(parse_mount_sources(b"end\n", 2).is_err());
+    assert!(parse_mount_sources(b"end\nend\n", 1).is_err());
 }
 
 #[test]
 fn oci_parsers_reject_blank_records_as_malformed() {
     assert!(parse_container_ids(b"\n").is_err());
     assert!(parse_container_ids(b"0123456789abcdef\n\n").is_err());
-    assert!(parse_mount_sources(b"\nend\n").is_err());
-    assert!(parse_mount_sources(b"mount:/tmp/source\n\nend\n").is_err());
+    assert!(parse_mount_sources(b"\nend\n", 1).is_err());
+    assert!(parse_mount_sources(b"mount:/tmp/source\n\nend\n", 1).is_err());
 }
 
 #[test]
