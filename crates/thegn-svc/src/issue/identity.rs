@@ -169,7 +169,7 @@ fn github_component<'a>(value: &'a str, label: &str) -> Result<&'a str, String> 
 
 pub(crate) fn jira_key(key: &str) -> Result<&str, String> {
     builtin_segment(key, "Jira issue key")?;
-    if key.len() <= 20 && key.bytes().all(|b| b.is_ascii_digit()) && key != "0" {
+    if key.len() <= 20 && key.bytes().all(|b| b.is_ascii_digit()) && !key.starts_with('0') {
         return Ok(key);
     }
     let Some((project, number)) = key.split_once('-') else {
@@ -179,7 +179,7 @@ pub(crate) fn jira_key(key: &str) -> Result<&str, String> {
         || number.is_empty()
         || number.len() > 20
         || !number.bytes().all(|b| b.is_ascii_digit())
-        || number == "0"
+        || number.starts_with('0')
     {
         return Err("Jira issue key must match PROJECT-[1-9][0-9]{0,19}".into());
     }
@@ -266,6 +266,15 @@ mod tests {
         assert!(complete_identity(&"x".repeat(CONTROL_ENVELOPE_MAX + 1)).is_err());
         assert!(complete_identity("plugin:demo:").is_ok());
         assert!(complete_identity("plugin:demo:\0").is_err());
+    }
+
+    #[test]
+    fn jira_keys_reject_leading_zero_numbers() {
+        for bad in ["00", "007", "PROJ-0", "PROJ-00", "PROJ-07"] {
+            assert!(jira_key(bad).is_err(), "{bad}");
+        }
+        assert!(jira_key("PROJ-10").is_ok());
+        assert!(jira_key("10001").is_ok());
     }
 
     #[test]

@@ -407,10 +407,12 @@ unresolved leaf is hidden. Empty lane and `Pipelines` headers are hidden too.
 Every active roster row is retained, along with the newest 2048 finished rows.
 Older finished lanes drop out of the sidebar. A worktree no roster row references
 stays exactly where it was. Finished roster rows (not review tasks) are deleted
-90 days after they finish unless their worktree is still registered, an active
-autopilot run uses them, or a retained child points to them, so a finished lane
-of a removed worktree eventually leaves the sidebar. A pipeline
-folder only ever hangs under a project: a lane whose worktree is not registered
+90 days after they finish unless their status is `keep`, their worktree is still
+registered, an active autopilot run uses them, or a retained child points to
+them, so a finished lane of a removed worktree eventually leaves the sidebar.
+That durable retention is separate from the newest-2048 finished-row display
+limit: a `keep` row past that limit is hidden from the sidebar, not deleted. A
+pipeline folder only ever hangs under a project: a lane whose worktree is not registered
 anywhere is filed by the directory its siblings live in, and one thegn cannot
 tie to any project at all is left out of the tree rather than opening a second,
 top-level pipeline section — the pipeline board (`Alt-b`) is the complete view

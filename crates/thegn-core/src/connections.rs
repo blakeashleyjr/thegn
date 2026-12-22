@@ -274,8 +274,8 @@ impl fmt::Display for ActionError {
 impl std::error::Error for ActionError {}
 
 fn label(value: &str, what: &'static str) -> Result<String, ActionError> {
-    let value = value.trim();
     if value.is_empty()
+        || value.trim() != value
         || value.len() > 256
         || value.chars().any(|ch| ch.is_control())
         || value.contains("://")
@@ -426,6 +426,18 @@ mod tests {
                 },
                 "action": "replace_credential"
             })
+        );
+    }
+
+    #[test]
+    fn identity_rejects_whitespace_and_control_normalization() {
+        assert!(ConnectionIdentity::new("linear", " work ", "linear-owner").is_err());
+        assert!(ConnectionIdentity::new("linear", "work\n", "linear-owner").is_err());
+        assert_eq!(
+            ConnectionIdentity::new("linear", "work", "linear-owner")
+                .unwrap()
+                .account,
+            "work"
         );
     }
 

@@ -53,9 +53,11 @@ impl Drop for Guard {
         if !self.active {
             return;
         }
-        if self.generation_bound && !owner_identity_is_pinned(self) {
+        if self.generation_bound && self.reaped.is_none() && !owner_identity_is_pinned(self) {
             // The owner cannot prove this PID still pins its original PGID.
             // Suppress both the group signal and waitpid when identity is lost.
+            // A reaped leader never pins it; that case takes the confirmed
+            // post-reap path below instead (THE-3793).
             return;
         }
         if self.reaped.is_some() {
@@ -582,7 +584,7 @@ fn proc_stat_state_pgrp(stat: &[u8]) -> Option<(u8, libc::pid_t)> {
 #[cfg(target_os = "linux")]
 fn proc_stat_is_live(stat: &[u8]) -> Option<bool> {
     let (state, _) = proc_stat_state_pgrp(stat)?;
-    Some(state != b'Z' && state != b'X')
+    Some(state != b'Z' && state != b'X' && state != b'x')
 }
 
 #[cfg(target_os = "linux")]
@@ -611,7 +613,7 @@ fn global_group_scan(proc_root: &Path, pid: libc::pid_t) -> bool {
         let Some((state, pgrp)) = proc_stat_state_pgrp(&stat) else {
             return true;
         };
-        let live = state != b'Z' && state != b'X';
+        let live = state != b'Z' && state != b'X' && state != b'x';
         if live && ((member == pid) || pgrp == pid) {
             return true;
         }
@@ -641,7 +643,7 @@ fn owner_group_scan(proc_root: &Path, pid: libc::pid_t) -> Option<bool> {
             Err(_) => return None,
         };
         let (state, pgrp) = proc_stat_state_pgrp(&stat)?;
-        if state != b'Z' && state != b'X' && pgrp == pid {
+        if state != b'Z' && state != b'X' && state != b'x' && pgrp == pid {
             return Some(true);
         }
     }
@@ -755,7 +757,13 @@ fn proc_stat_live_in_session_group(
     let _ppid = fields.next()?;
     let pgrp: libc::pid_t = std::str::from_utf8(fields.next()?).ok()?.parse().ok()?;
     let member_session: libc::pid_t = std::str::from_utf8(fields.next()?).ok()?.parse().ok()?;
-    Some(state != b'Z' && state != b'X' && pgrp == pid && member_session == session)
+    Some(
+        state != b'Z'
+            && state != b'X'
+            && state != b'x'
+            && pgrp == pid
+            && member_session == session,
+    )
 }
 
 /// Fresh (uncached) `/proc` walk for a live process in group `pid` and session
@@ -963,18 +971,22 @@ fn wait_leader(child: &mut Child) -> Leader {
 /// Whether the run's own process group still has a live member.
 ///
 /// - Leader alive: the group is live; no `/proc` read.
-/// - Linux leader exited: reap it now (its status is kept in `guard.reaped` and
-///   returned by `reap_after` unchanged), then probe at once with
-///   `killpg(pgid, 0)`: `ESRCH` proves the group empty, success means members
-///   remain. An unreaped zombie leader would keep that probe succeeding,
-///   which is what forced the old global `/proc` walk.
+/// - Linux leader exited: reap it now (its status, or a reap error, is kept in
+///   `guard.reaped` and returned by `reap_after` unchanged), then probe at once
+///   with `killpg(pgid, 0)`: `ESRCH` proves the group empty and skips the
+///   `/proc` walk. Success proves nothing, because zombie-only members (and a
+///   leader whose reap failed, which stays pinned as a zombie) keep the probe
+///   succeeding, so it falls through to the cached global `/proc` scan, which
+///   ignores zombies. Even after a failed reap this path deliberately skips a
+///   separate leader-stat check, since the leader has already exited.
 /// - Accepted risk: once the group drains, its pgid could in principle be
 ///   recycled before the next probe. A post-reap probe therefore only answers
 ///   "keep waiting?"; destructive signals go through `signal_group`, which
 ///   re-confirms the group first.
-/// - Reaping impossible (`waitid`/`waitpid` fails, i.e. the leader is not our
-///   waitable child): the cached global `/proc` scan answers instead, as it
-///   does for `group_has_live_members`.
+/// - Exit probe impossible (`waitid` fails, i.e. the leader is not our waitable
+///   child): the same `ESRCH`-then-cached-scan answer applies, with a leader
+///   `/proc/<pid>/stat` check first since the leader may still be alive, as for
+///   `group_has_live_members`.
 ///
 /// macOS keeps the leader pinned and uses libproc to ignore zombie-only
 /// membership; other non-Linux Unix targets keep the leader pinned and use
@@ -2247,6 +2259,63 @@ mod tests {
         guard.disarm();
     }
 
+    /// THE-3793: a generation-bound guard whose leader was already reaped must
+    /// still kill confirmed survivors on drop instead of returning early.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn generation_bound_guard_with_reaped_leader_kills_confirmed_survivors_on_drop() {
+        let dir = Scripts::new();
+        let pid_file = dir.path().join("member.pid");
+        let script = dir.write(
+            "survivor.sh",
+            &format!(
+                "sleep 30 >/dev/null 2>&1 &\necho $! > '{}'\nexit 0\n",
+                pid_file.display()
+            ),
+        );
+        let mut cmd = command(&script);
+        cmd.process_group(0);
+        let mut child = cmd.spawn().unwrap();
+        let pid = child.id() as libc::pid_t;
+        let mut guard = Guard {
+            pid,
+            active: true,
+            generation_bound: false,
+            reaped: None,
+        };
+        let mut liveness = LivenessScan::default();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while guard.reaped.is_none() {
+            assert!(
+                own_group_live(&mut guard, &mut child, &mut liveness),
+                "the background member keeps the group live across the reap"
+            );
+            assert!(Instant::now() < deadline, "the leader was never reaped");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            own_group_live(&mut guard, &mut child, &mut liveness),
+            "post-reap probe must still see the background member"
+        );
+        let member = fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse::<u32>()
+            .unwrap();
+        assert!(!proc_state_gone_or_zombie(member).unwrap());
+        guard.generation_bound = true;
+        drop(guard);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while matches!(proc_state_gone_or_zombie(member), Ok(false)) && Instant::now() < deadline {
+            thread::sleep(POLL_INTERVAL);
+        }
+        let killed = proc_state_gone_or_zombie(member).unwrap();
+        if !killed {
+            send_group_signal(pid, Signal::SIGKILL);
+        }
+        assert!(killed, "drop must SIGKILL the confirmed post-reap group");
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn leader_is_reaped_while_its_group_drains_and_keeps_its_exit_code() {
@@ -2369,6 +2438,19 @@ mod tests {
             assert!(Instant::now() < deadline, "the group never drained");
             thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn lowercase_x_state_is_dead_in_all_linux_liveness_scans() {
+        let root = tempfile::tempdir().unwrap();
+        let pid = 400;
+        let stat = fake_proc_stat(pid, 'x', pid);
+        assert_eq!(proc_stat_is_live(stat.as_bytes()), Some(false));
+        fake_proc_process(root.path(), pid, &stat, "");
+        assert!(!global_group_scan(root.path(), pid));
+        assert_eq!(owner_group_scan(root.path(), pid), Some(false));
+        assert!(!group_confirmed_in(root.path(), pid, 0), "dead x member");
     }
 
     #[cfg(target_os = "linux")]

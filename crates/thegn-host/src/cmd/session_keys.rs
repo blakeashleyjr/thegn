@@ -193,6 +193,34 @@ impl StableClock {
     }
 }
 
+/// Last rendered screen keyed by the emulator's actual rendering inputs:
+/// geometry and ANSI bytes. Snapshot `seq` is an output-chunk counter, not a
+/// render version: a resize changes the grid without incrementing it, and ANSI
+/// bytes can change at the same `seq`, so neither alone identifies the render.
+#[derive(Default)]
+struct ScreenCache {
+    key: Option<(u16, u16, Vec<u8>)>,
+    text: String,
+}
+
+impl ScreenCache {
+    fn text(&mut self, rows: u16, cols: u16, ansi: &[u8]) -> &str {
+        let unchanged = self
+            .key
+            .as_ref()
+            .is_some_and(|(cached_rows, cached_cols, cached_ansi)| {
+                *cached_rows == rows
+                    && *cached_cols == cols
+                    && cached_ansi.as_slice() == ansi
+            });
+        if !unchanged {
+            self.text = super::snapshot_text(rows, cols, ansi);
+            self.key = Some((rows, cols, ansi.to_vec()));
+        }
+        &self.text
+    }
+}
+
 /// Poll `client.snapshot` every 100 ms until the condition holds or the timeout passes.
 pub(crate) async fn wait_screen(
     client: &thegn_svc::control::client::ControlClient,
@@ -213,13 +241,14 @@ pub(crate) async fn wait_screen(
         since: started,
     };
     let mut last_seq: Option<u64> = None;
+    let mut screen = ScreenCache::default();
 
     loop {
         let (seq, rows, cols, ansi) = client.snapshot(session).await?;
         let matched = match wait {
             ScreenWait::Matches(regex) => {
-                let text = super::snapshot_text(rows, cols, &ansi);
-                regex.is_match(&text)
+                let text = screen.text(rows, cols, &ansi);
+                regex.is_match(text)
             }
             ScreenWait::Stable(need) => stable.observe(seq, Instant::now(), *need),
         };
@@ -411,6 +440,35 @@ mod tests {
         ));
         assert!(parse_screen_wait("exited").unwrap().is_none());
         assert!(parse_screen_wait("stable:x").is_err());
+    }
+
+    #[test]
+    fn screen_cache_renders_changed_snapshot_inputs_at_same_seq() {
+        let one = b"\x1b[H\x1b[2Jone";
+        let two = b"\x1b[H\x1b[2Jtwo";
+        let mut cache = ScreenCache::default();
+        // Two rows keep the empty second row, and rows join with a newline.
+        assert_eq!(cache.text(2, 20, one), "one\n");
+        // ANSI bytes can change at the same geometry and chunk seq.
+        assert_eq!(cache.text(2, 20, two), "two\n");
+        // A resize changes the grid at the same chunk seq.
+        assert_eq!(cache.text(3, 20, two), "two\n\n");
+        // Returning across an intervening resize renders the current inputs.
+        assert_eq!(cache.text(2, 20, one), "one\n");
+    }
+
+    #[test]
+    fn screen_cache_reuses_an_identical_snapshot() {
+        let ansi = b"\x1b[H\x1b[2Jone";
+        let mut cache = ScreenCache::default();
+        assert_eq!(cache.text(2, 20, ansi), "one\n");
+        let (_, counts) = crate::proc_workload_alloc::measure(|| {
+            assert_eq!(cache.text(2, 20, ansi), "one\n");
+        });
+        assert_eq!(
+            counts.allocation_calls, 0,
+            "an identical snapshot must reuse the cached render"
+        );
     }
 
     #[test]
