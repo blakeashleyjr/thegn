@@ -1,1 +1,7 @@
-Use the current RootedDir::read_regular API for both anchored builder image digests, preserving the held-parent security behavior covered by the swap regression test.
+fix(core): harden fleet cost rate lookup and timestamp/state edge cases
+
+Make bundled rate lookup honor region-specific flat rows when a sandbox reports
+no size, clamp UTC day start from overflowing at i64::MIN, and treat machine0
+paused/suspend/errored states as non-burning. Add regression tests for each.
+
+Refs: HUNT2-bug-core-76
