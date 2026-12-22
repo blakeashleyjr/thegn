@@ -31,8 +31,8 @@ use super::ControlErrorCode;
 #[cfg(feature = "iroh")]
 use super::iroh::RelayPolicy;
 use super::{
-    CiLogsReply, CiRunsReply, DispatchPage, EditorOpenRequest, ForkSpec, OpenSpec, RecordStatus,
-    SessionInfo,
+    CiLogsReply, CiRunsReply, DispatchPage, EditorOpenRequest, ForkSpec, MAX_PTY_COLS,
+    MAX_PTY_ROWS, OpenSpec, RecordStatus, SessionInfo,
 };
 
 /// Heartbeats older than this mark a daemon row stale for discovery.
@@ -1362,8 +1362,8 @@ impl ControlClient {
     /// Returns an error when the request fails: transport failure, a connect or request deadline
     /// ([`ControlBoundError`]), an over-cap response, or a non-2xx status
     /// ([`ControlRequestError`]; redirects are refused); or the reply lacks or mismatches the
-    /// session identity, `seq`, `rows`, `cols` or `ansi_b64`, a dimension exceeds `u16`, or the
-    /// payload is not valid base64.
+    /// session identity, `seq`, `rows`, `cols` or `ansi_b64`, a dimension lies outside
+    /// `1..=MAX_PTY_ROWS` by `1..=MAX_PTY_COLS`, or the payload is not valid base64.
     pub async fn snapshot(&self, session: &str) -> Result<(u64, u16, u16, Vec<u8>)> {
         let v = self
             .request_long("GET", &session_path(session, "/snapshot")?, None)
@@ -1391,6 +1391,10 @@ impl ControlClient {
                 .ok_or_else(|| anyhow!("snapshot response has no valid column count"))?,
         )
         .map_err(|_| anyhow!("snapshot response column count exceeded u16"))?;
+        anyhow::ensure!(
+            (1..=MAX_PTY_ROWS).contains(&rows) && (1..=MAX_PTY_COLS).contains(&cols),
+            "snapshot response geometry {rows}x{cols} is outside 1..={MAX_PTY_ROWS} x 1..={MAX_PTY_COLS}"
+        );
         let ansi_b64 = required_field(&v, "ansi_b64")?
             .as_str()
             .ok_or_else(|| anyhow!("snapshot response has no ANSI payload"))?;
@@ -5273,6 +5277,22 @@ mod tests {
                 ),
                 (
                     br#"{"session":"s1","seq":7,"rows":65536,"cols":80,"ansi_b64":""}"#.as_slice(),
+                    false,
+                ),
+                (
+                    br#"{"session":"s1","seq":7,"rows":1001,"cols":2,"ansi_b64":""}"#.as_slice(),
+                    false,
+                ),
+                (
+                    br#"{"session":"s1","seq":7,"rows":2,"cols":1001,"ansi_b64":""}"#.as_slice(),
+                    false,
+                ),
+                (
+                    br#"{"session":"s1","seq":7,"rows":0,"cols":2,"ansi_b64":""}"#.as_slice(),
+                    false,
+                ),
+                (
+                    br#"{"session":"s1","seq":7,"rows":2,"cols":0,"ansi_b64":""}"#.as_slice(),
                     false,
                 ),
                 (

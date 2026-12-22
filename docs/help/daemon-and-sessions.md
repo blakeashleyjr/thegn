@@ -173,7 +173,11 @@ refused key name is not echoed back.
 
 `--paste` sends the text as a paste: wrapped in the bracketed-paste markers
 when the pane asked for them, plain otherwise. Text containing the end marker
-is refused. `--paste` needs text and cannot be combined with `--key`.
+(in either its ESC or 8-bit CSI spelling) is refused in both modes. In
+bracketed mode the shared paste sanitizer also removes complete `ESC[200~`
+start markers and every escape and other control character except tab, newline
+and carriage return before wrapping; unbracketed paste of other text is left
+raw. `--paste` needs text and cannot be combined with `--key`.
 
 A send waits while you are typing in the pane. When keys you typed have no
 Enter after them, `session send` holds until the pane has been quiet for 3
