@@ -1981,30 +1981,47 @@ fn poll_ready(
     timeout: Duration,
 ) -> Result<()> {
     let deadline = Instant::now() + timeout;
+    // An exec failure is expected while the sidecar starts, so it is retried;
+    // the last one is kept so a timeout reports why the probe never ran
+    // (missing runtime, exited container) instead of only "not ready".
+    let mut last_error = None;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            bail!(
-                "vpn: tunnel '{container}' did not become ready within {}s",
-                timeout.as_secs()
-            );
+            return Err(not_ready_error(container, timeout, last_error));
         }
-        if let Ok((ok, stdout)) = exec_in_with_timeout(rt, container, &probe.argv, remaining) {
-            let ready = match &probe.when {
-                ReadyWhen::ExitZero => ok,
-                ReadyWhen::StdoutContains(s) => stdout.contains(s.as_str()),
-            };
-            if ready && Instant::now() < deadline {
-                return Ok(());
+        match exec_in_with_timeout(rt, container, &probe.argv, remaining) {
+            Ok((ok, stdout)) => {
+                last_error = None;
+                let ready = match &probe.when {
+                    ReadyWhen::ExitZero => ok,
+                    ReadyWhen::StdoutContains(s) => stdout.contains(s.as_str()),
+                };
+                if ready && Instant::now() < deadline {
+                    return Ok(());
+                }
             }
+            Err(error) => last_error = Some(error),
         }
         if Instant::now() >= deadline {
-            bail!(
-                "vpn: tunnel '{container}' did not become ready within {}s",
-                timeout.as_secs()
-            );
+            return Err(not_ready_error(container, timeout, last_error));
         }
         std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+fn not_ready_error(
+    container: &str,
+    timeout: Duration,
+    last_error: Option<anyhow::Error>,
+) -> anyhow::Error {
+    let message = format!(
+        "vpn: tunnel '{container}' did not become ready within {}s",
+        timeout.as_secs()
+    );
+    match last_error {
+        Some(cause) => cause.context(message),
+        None => anyhow!(message),
     }
 }
 

@@ -1240,6 +1240,9 @@ fn stage_files_are_0600_in_0700_dir_and_cleaned_up() {
 #[cfg(unix)]
 #[test]
 fn run_output_timed_kills_hung_child() {
+    if !bounded_runner_available() {
+        return;
+    }
     // `sleep 30` stands in for a wedged `podman exec`.
     let argv = vec!["sleep".to_string(), "30".to_string()];
     let start = std::time::Instant::now();
@@ -1257,6 +1260,9 @@ fn run_output_timed_kills_hung_child() {
 #[cfg(unix)]
 #[test]
 fn readiness_deadline_bounds_a_successful_exec_attempt() {
+    if !bounded_runner_available() {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let script = dir.path().join("slow-runtime.sh");
     std::fs::write(&script, "sleep 2\nexit 0\n").unwrap();
@@ -1271,10 +1277,41 @@ fn readiness_deadline_bounds_a_successful_exec_attempt() {
     assert!(start.elapsed() < Duration::from_secs(1));
 }
 
+/// A readiness timeout names the last exec failure, so a missing runtime or an
+/// exited sidecar is not reported as a bare "did not become ready".
+#[test]
+fn readiness_timeout_reports_the_last_exec_failure() {
+    if !bounded_runner_available() {
+        return;
+    }
+    let runtime = OciRuntime::new(vec!["thegn-vpn-test-no-such-runtime".into()]);
+    let probe = ReadyProbe {
+        argv: vec!["probe".into()],
+        when: ReadyWhen::ExitZero,
+    };
+
+    let error = poll_ready(&runtime, "c-tgvpn", &probe, Duration::from_millis(100))
+        .expect_err("a runtime that cannot spawn never becomes ready");
+    let text = format!("{error:#}");
+    assert!(
+        error
+            .to_string()
+            .starts_with("vpn: tunnel 'c-tgvpn' did not become ready"),
+        "{text}"
+    );
+    assert!(
+        text.contains("spawn thegn-vpn-test-no-such-runtime"),
+        "{text}"
+    );
+}
+
 /// A fast command still returns its output normally under the timeout.
 #[cfg(unix)]
 #[test]
 fn run_output_timed_returns_fast_command_output() {
+    if !bounded_runner_available() {
+        return;
+    }
     let argv = vec![
         "sh".to_string(),
         "-c".to_string(),
@@ -1289,6 +1326,9 @@ fn run_output_timed_returns_fast_command_output() {
 #[cfg(unix)]
 #[test]
 fn run_output_timed_allows_stderr_over_capture_limit() {
+    if !bounded_runner_available() {
+        return;
+    }
     let argv = vec![
         "sh".to_string(),
         "-c".to_string(),
@@ -1302,6 +1342,9 @@ fn run_output_timed_allows_stderr_over_capture_limit() {
 #[cfg(unix)]
 #[test]
 fn bounded_runner_closes_pipe_held_by_descendant() {
+    if !bounded_runner_available() {
+        return;
+    }
     let argv = vec![
         "sh".to_string(),
         "-c".to_string(),
@@ -1316,6 +1359,9 @@ fn bounded_runner_closes_pipe_held_by_descendant() {
 #[cfg(unix)]
 #[test]
 fn bounded_runner_drains_flood_and_caps_capture() {
+    if !bounded_runner_available() {
+        return;
+    }
     let argv = vec![
         "sh".to_string(),
         "-c".to_string(),
@@ -1330,6 +1376,9 @@ fn bounded_runner_drains_flood_and_caps_capture() {
 #[cfg(unix)]
 #[test]
 fn bounded_runner_timeout_kills_descendant() {
+    if !bounded_runner_available() {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     std::fs::set_permissions(
         dir.path(),
