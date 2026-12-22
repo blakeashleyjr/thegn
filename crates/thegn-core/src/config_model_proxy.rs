@@ -307,6 +307,23 @@ fn base_url_is_https(base_url: &str) -> bool {
         .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"))
 }
 
+/// Whether `base_url` is an HTTP URL whose parsed host is loopback.
+fn base_url_is_loopback_http(base_url: &str) -> bool {
+    let Ok(url) = url::Url::parse(base_url.trim()) else {
+        return false;
+    };
+    if url.scheme() != "http" {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|address| address.is_loopback())
+}
+
 /// Whether the proxy daemon can resolve this ref: it reads only `env:` and
 /// `file:` refs (with a non-empty operand); it has no keyring access.
 fn daemon_resolvable(secret: &SecretRef) -> bool {
@@ -365,6 +382,20 @@ impl ModelProxyConfig {
                     "[[model_proxy.providers]] name = {:?}: provider names must not contain '#' \
                      (it delimits keyed-lane identities and would break cost attribution)",
                     p.name
+                ));
+            }
+            let has_key_reference = std::iter::once(&p.api_key)
+                .chain(p.api_keys.iter())
+                .any(|key| SecretRef::parse(key.trim(), BareAs::Literal).is_configured());
+            if matches!(p.kind, ModelProviderKind::Openai | ModelProviderKind::Anthropic)
+                && has_key_reference
+                && !base_url_is_https(&p.base_url)
+                && !base_url_is_loopback_http(&p.base_url)
+            {
+                errs.push(format!(
+                    "[[model_proxy.providers]] name = {:?}: keyed {} base_url must use https unless it is loopback HTTP",
+                    p.name,
+                    p.kind.as_str()
                 ));
             }
             if p.kind == ModelProviderKind::AzureOpenai {
@@ -862,6 +893,79 @@ mod tests {
         assert!(!base_url_is_https("http://res.openai.azure.com"));
         assert!(!base_url_is_https("https:/x"));
         assert!(!base_url_is_https(""));
+    }
+
+    #[test]
+    fn keyed_remote_openai_and_anthropic_providers_require_https() {
+        for kind in [ModelProviderKind::Openai, ModelProviderKind::Anthropic] {
+            let mut c = ModelProxyConfig {
+                enabled: true,
+                ..Default::default()
+            };
+            c.providers.push(ProviderEntry {
+                name: "fixture".into(),
+                kind,
+                base_url: "http://api.example.com/v1".into(),
+                api_key: "env:PROVIDER_KEY".into(),
+                ..Default::default()
+            });
+            let errors = c.validate().join(" ");
+            assert!(errors.contains("keyed") && errors.contains("must use https"), "{errors}");
+
+            let mut c = ModelProxyConfig {
+                enabled: true,
+                ..Default::default()
+            };
+            c.providers.push(ProviderEntry {
+                name: "fixture".into(),
+                kind,
+                base_url: "http://api.example.com/v1".into(),
+                api_key: String::new(),
+                api_keys: vec!["env:PROVIDER_KEY".into()],
+                ..Default::default()
+            });
+            assert!(c.validate().iter().any(|error| error.contains("keyed")));
+        }
+    }
+
+    #[test]
+    fn keyed_provider_tls_compatibility_allows_https_loopback_and_keyless_http() {
+        for kind in [ModelProviderKind::Openai, ModelProviderKind::Anthropic] {
+            for base_url in [
+                "https://api.example.com/v1",
+                "http://127.0.0.1:11434/v1",
+                "http://[::1]:11434/v1",
+                "http://localhost:11434/v1",
+            ] {
+                let mut c = ModelProxyConfig {
+                    enabled: true,
+                    ..Default::default()
+                };
+                c.providers.push(ProviderEntry {
+                    name: "fixture".into(),
+                    kind,
+                    base_url: base_url.into(),
+                    api_key: "env:PROVIDER_KEY".into(),
+                    ..Default::default()
+                });
+                assert!(
+                    c.validate().is_empty(),
+                    "{kind:?} {base_url}: {:?}",
+                    c.validate()
+                );
+            }
+            let mut c = ModelProxyConfig {
+                enabled: true,
+                ..Default::default()
+            };
+            c.providers.push(ProviderEntry {
+                name: "fixture".into(),
+                kind,
+                base_url: "http://api.example.com/v1".into(),
+                ..Default::default()
+            });
+            assert!(c.validate().is_empty(), "{kind:?}: {:?}", c.validate());
+        }
     }
 
     #[test]
