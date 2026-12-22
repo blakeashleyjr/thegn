@@ -142,7 +142,7 @@ remove action keeps the existing close/delete confirmation choices.
 - `p` — pin to top; pinned rows keep the order you pinned them in, including
   after restarting
 - Delete a folder from its row menu; a folder still being created must finish
-  its first save before it can be deleted.
+  its first save before it can be deleted or renamed.
 - `u` — mark unread: turn a hollow (seen) dot back to its filled amber/red
   state until you focus the tab again. Acts on every marked row, else the
   cursor row (on a batch row, every member of the batch); a row with no dot

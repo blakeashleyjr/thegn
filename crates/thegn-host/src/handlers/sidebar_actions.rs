@@ -378,6 +378,9 @@ pub(crate) fn close_terminal(
     cx.sb.optimistic_db_edit_at = Some(std::time::Instant::now());
     cx.sb.rebuild(cx.model, cx.session);
     if let Some(id) = id {
+        if !had_live {
+            crate::run::forget_terminal_group(name);
+        }
         let refresh_tx = refresh_tx.clone();
         let waker = cx.waker.clone();
         tokio::task::spawn_blocking(move || {
@@ -666,6 +669,114 @@ mod folder_name_tests {
         assert_eq!(session.worktrees.len(), 2, "the worktree group survives");
         assert_eq!(session.worktrees[1].name, "ops/shell");
         assert_eq!(model.status, "No terminal named \"ops/shell\"");
+    }
+
+    #[tokio::test]
+    async fn closing_a_terminal_preserves_a_same_named_worktree_durably() {
+        use thegn_core::store::WorkspaceStore;
+
+        if !crate::platform::sound_process::test_support::UNIX {
+            return;
+        }
+        let _state = crate::testenv::IsolatedState::new();
+        let writer = crate::handlers::sidebar_persist::SidebarWriterTestGuard::new();
+        crate::client_prefs::reset_for_test();
+        let session_id = "/repos/ops";
+        let worktree_path = "/repos/ops-shell";
+        let terminal_rows = {
+            let db = thegn_core::db::Db::open().unwrap();
+            db.put_worktree("ops/shell", session_id, worktree_path, "shell", None, None)
+                .unwrap();
+            db.put_terminal("ops/shell", "local", "", None).unwrap();
+            crate::client_prefs::update(|prefs| {
+                prefs.sidebar.set_key("pin:ops/shell", "1");
+                prefs.sidebar.set_key("pin:terminals/ops/shell", "1");
+            });
+            db.terminals().unwrap()
+        };
+        let (waker, _fixture) = crate::platform::sound_process::test_support::test_waker();
+        let (refresh_tx, mut refresh_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut session = crate::session::Session {
+            id: session_id.into(),
+            worktrees: vec![
+                crate::session::WorktreeGroup::new(
+                    "ops/home",
+                    crate::session::GroupKind::Home,
+                    session_id,
+                ),
+                crate::session::WorktreeGroup::new(
+                    "ops/shell",
+                    crate::session::GroupKind::Branch,
+                    worktree_path,
+                ),
+                crate::session::WorktreeGroup::terminal("ops/shell"),
+            ],
+            active: 1,
+        };
+        let (pane_tx, _pane_rx) = tokio::sync::mpsc::channel(1);
+        let mut panes = crate::panes::Panes::new(pane_tx);
+        let mut model = FrameModel {
+            sidebar_db_terminals: terminal_rows,
+            ..FrameModel::default()
+        };
+        let mut sb = SidebarState::default();
+        let mut drawer_runtime = crate::drawer_state::DrawerRuntime::default();
+        let mut active_menu = None;
+        let mut pending = None;
+        let mut need_relayout = false;
+        let cfg = thegn_core::config::Config::default();
+
+        close_terminal(
+            &mut DeleteCtx {
+                session: &mut session,
+                panes: &mut panes,
+                model: &mut model,
+                sb: &mut sb,
+                drawer_runtime: &mut drawer_runtime,
+                active_menu: &mut active_menu,
+                pending: &mut pending,
+                need_relayout: &mut need_relayout,
+                waker: &waker,
+                cfg: &cfg,
+                center: crate::compositor::Rect::full(80, 24),
+                confirm_delete: true,
+                group_indexed_state: crate::handlers::tab_keys::GroupIndexedState {
+                    respawn_crash_count: &mut Default::default(),
+                    shell_watchdog_fired: &mut Default::default(),
+                    shell_watchdog_extended: &mut Default::default(),
+                },
+            },
+            "ops/shell",
+            &refresh_tx,
+        );
+
+        assert_eq!(session.worktrees.len(), 2, "the worktree group survives");
+        assert_eq!(session.worktrees[1].name, "ops/shell");
+        assert_eq!(model.status, "Closed terminal \"ops/shell\"");
+        assert!(model.sidebar_db_terminals.is_empty());
+        writer.flush();
+        drop(writer);
+        assert!(refresh_rx.recv().await.is_some());
+
+        let db = thegn_core::db::Db::open().unwrap();
+        assert!(
+            db.worktree_record(worktree_path).unwrap().is_some(),
+            "closing the terminal must not delete the worktree registry row"
+        );
+        assert!(
+            db.terminals().unwrap().is_empty(),
+            "the closed terminal's registry row is removed"
+        );
+        let pins = crate::client_prefs::snapshot().sidebar.pins;
+        assert!(
+            pins.iter().any(|pin| pin == "ops/shell"),
+            "the worktree pin survives"
+        );
+        assert!(
+            !pins.iter().any(|pin| pin == "terminals/ops/shell"),
+            "the terminal's own pin key is cleared"
+        );
+        crate::client_prefs::reset_for_test();
     }
 
     #[test]
