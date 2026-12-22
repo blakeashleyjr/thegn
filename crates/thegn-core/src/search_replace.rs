@@ -223,19 +223,20 @@ fn literal_scan(
     if needle.is_empty() {
         return out;
     }
+    // Compare windows in place: this runs on every line of every walked file,
+    // so it must not copy (or case-fold into) a fresh buffer per line.
     let hay_bytes = line.as_bytes();
-    let (hay_cmp, needle_cmp): (Vec<u8>, Vec<u8>) = if case_sensitive {
-        (hay_bytes.to_vec(), needle.as_bytes().to_vec())
-    } else {
-        (
-            hay_bytes.iter().map(|b| b.to_ascii_lowercase()).collect(),
-            needle.bytes().map(|b| b.to_ascii_lowercase()).collect(),
-        )
-    };
-    let nlen = needle_cmp.len();
+    let needle_bytes = needle.as_bytes();
+    let nlen = needle_bytes.len();
     let mut i = 0usize;
-    while i + nlen <= hay_cmp.len() {
-        if hay_cmp[i..i + nlen] == needle_cmp[..] {
+    while i + nlen <= hay_bytes.len() {
+        let window = &hay_bytes[i..i + nlen];
+        let hit = if case_sensitive {
+            window == needle_bytes
+        } else {
+            window.eq_ignore_ascii_case(needle_bytes)
+        };
+        if hit {
             let start = i;
             let end = i + nlen;
             // The comparison is byte-wise; a match on a UTF-8 boundary is only
@@ -1109,6 +1110,81 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    /// The fold-both-then-compare scan `literal_scan` used before it compared
+    /// windows in place; kept as the reference the in-place scan must equal.
+    fn folded_reference_scan(line: &str, needle: &str, sensitive: bool, word: bool) -> Vec<usize> {
+        let fold = |s: &str| -> Vec<u8> {
+            if sensitive {
+                s.as_bytes().to_vec()
+            } else {
+                s.bytes().map(|b| b.to_ascii_lowercase()).collect()
+            }
+        };
+        let (hay, pat, raw) = (fold(line), fold(needle), line.as_bytes());
+        let mut out = Vec::new();
+        let mut i = 0;
+        while !pat.is_empty() && i + pat.len() <= hay.len() {
+            let end = i + pat.len();
+            let word_ok = !word
+                || ((i == 0 || !is_word_byte(raw[i - 1]))
+                    && (end >= raw.len() || !is_word_byte(raw[end])));
+            if hay[i..end] == pat[..]
+                && line.is_char_boundary(i)
+                && line.is_char_boundary(end)
+                && word_ok
+            {
+                out.push(i);
+                i = end;
+            } else {
+                i += 1;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn literal_in_place_scan_matches_folded_reference() {
+        let lines = [
+            "Foo foo FOO fOo",
+            "foofoo_foo foo-foo",
+            "café CAFÉ Café cafe",
+            "aaaa",
+            "",
+            "ÉéÉ x é",
+            "tab\tFoo\r",
+        ];
+        let needles = ["foo", "FOO", "caf", "é", "aa", "x", "Foo\r", "café"];
+        for line in lines {
+            for needle in needles {
+                for sensitive in [false, true] {
+                    for word in [false, true] {
+                        let spec = SearchSpec {
+                            query: needle.into(),
+                            mode: SearchMode::Literal,
+                            case_sensitive: sensitive,
+                            whole_word: word,
+                        };
+                        let starts: Vec<usize> = Matcher::build(&spec)
+                            .unwrap()
+                            .scan_line(line)
+                            .iter()
+                            .map(|hit| {
+                                assert_eq!(&line[hit.start..hit.end], hit.captures[0]);
+                                assert_eq!(hit.end - hit.start, needle.len());
+                                hit.start
+                            })
+                            .collect();
+                        assert_eq!(
+                            starts,
+                            folded_reference_scan(line, needle, sensitive, word),
+                            "line {line:?} needle {needle:?} sensitive {sensitive} word {word}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
