@@ -1137,6 +1137,23 @@ fn sweep(cfg: &Config, force: bool, json: bool) -> Result<()> {
         );
         return Ok(());
     }
+    // `merged_ttl_secs = 0` keeps merged worktrees indefinitely (like `move`),
+    // so `--force` has nothing to end either; say so instead of an empty sweep.
+    if mq.merged_ttl_secs == 0 {
+        if json {
+            let mut doc =
+                crate::merge_sweep::sweep_json(&crate::merge_sweep::SweepReport::default());
+            doc["skipped"] = serde_json::json!({
+                "reason": "merged_ttl_secs",
+                "merged_ttl_secs": 0,
+            });
+            return super::emit_json(&doc);
+        }
+        outln!(
+            "Nothing to sweep: [merge_queue] merged_ttl_secs = 0, so merged worktrees are kept indefinitely."
+        );
+        return Ok(());
+    }
     let report = crate::merge_sweep::sweep(cfg, &root, force);
     if json {
         super::emit_json(&crate::merge_sweep::sweep_json(&report))?;

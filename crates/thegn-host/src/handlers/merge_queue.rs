@@ -1207,8 +1207,11 @@ pub(crate) fn section_key(key: char, cursor: usize, ctx: MqKeyCtx) -> bool {
                     note.send("Merge queue: nothing landed to clear in this project".into());
                     return;
                 }
-                let expire = sweep_cfg.repo_merge_queue(&root).on_landed
-                    == thegn_core::config::OnLanded::Expire;
+                // `merged_ttl_secs = 0` keeps worktrees like `move`: there is
+                // no clock to strand, so clear the rows alone.
+                let repo_mq = sweep_cfg.repo_merge_queue(&root);
+                let expire = repo_mq.on_landed == thegn_core::config::OnLanded::Expire
+                    && repo_mq.merged_ttl_secs != 0;
                 let swept = if expire {
                     crate::merge_sweep::sweep(&sweep_cfg, &root, true)
                 } else {
