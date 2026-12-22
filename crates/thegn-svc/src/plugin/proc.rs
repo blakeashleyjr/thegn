@@ -62,7 +62,12 @@ fn consume_test_run_fault(expected: TestRunFault) -> bool {
 /// Maximum UTF-8 bytes in a plugin RPC method name.
 const MAX_METHOD_BYTES: usize = 128;
 /// Maximum nesting depth of an entire plugin RPC frame, including its envelope.
-pub(crate) const MAX_FRAME_DEPTH: usize = 32;
+///
+/// Must equal the plugin SDK's frame limit (`thegn-plugin-sdk`, `canonical::decode`),
+/// so every frame the SDK writes is one the host reads. The deepest valid `AppView`
+/// (twelve nested weighted splits) needs 40 levels inside an `update` frame. It stays
+/// well under serde_json's recursion budget of 128.
+pub(crate) const MAX_FRAME_DEPTH: usize = 64;
 /// Maximum time to wait for a killed leader and its pipe readers to finish.
 const READER_GRACE: Duration = Duration::from_millis(500);
 /// Let the caller receive the result after the reader reaches its cutoff.

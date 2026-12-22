@@ -97,6 +97,65 @@ fn frame_depth_is_bounded_before_json_materialization() {
     assert!(matches!(decode_frame(&over_limit), Err(FrameReject::Depth)));
 }
 
+/// The deepest widget tree `AppView::validate` accepts, as the SDK frames it.
+fn deepest_valid_app_update() -> String {
+    use thegn_core::plugin_app::{AppView, SplitChild, Widget};
+
+    let mut root = Widget::Text {
+        id: "leaf".into(),
+        title: String::new(),
+        text: "valid".into(),
+    };
+    for n in 0..12 {
+        root = Widget::WeightedSplit {
+            id: format!("split-{n}"),
+            vertical: false,
+            children: vec![SplitChild {
+                widget: Box::new(root),
+                weight: 1,
+                min_size: 1,
+            }],
+        };
+    }
+    let view = AppView {
+        state_scope: "test".into(),
+        revision: 1,
+        status: String::new(),
+        root,
+    };
+    view.validate().unwrap();
+    serde_json::json!({"method":"update","params":{"surface":"test.workspace","app":view}})
+        .to_string()
+}
+
+#[test]
+fn deepest_valid_app_view_passes_the_host_frame_decoder() {
+    use thegn_core::plugin_app::AppView;
+
+    let text = deepest_valid_app_update();
+    // Envelope, params, app, then three containers per weighted split, then the leaf.
+    assert!(json_depth_exceeds(&text, 39));
+    assert!(!json_depth_exceeds(&text, 40));
+
+    let Ok(Frame::Message(message)) = decode_frame(&text) else {
+        panic!("host rejected the deepest valid app update");
+    };
+    assert_eq!(message.method, "update");
+    let view: AppView = serde_json::from_value(message.params["app"].clone()).unwrap();
+    view.validate().unwrap();
+}
+
+#[test]
+fn host_frame_depth_matches_the_plugin_sdk() {
+    // The SDK is deliberately not a dependency of any workspace member, so pin
+    // its literal here: a frame it can write must be one the host can read.
+    let sdk = include_str!("../../../thegn-plugin-sdk/src/canonical.rs");
+    assert!(
+        sdk.contains(&format!("json_depth_exceeds(text, {MAX_FRAME_DEPTH})")),
+        "plugin SDK frame depth no longer matches MAX_FRAME_DEPTH"
+    );
+}
+
 #[test]
 fn frame_depth_prescan_stops_early_and_ignores_string_brackets() {
     let excessive = "[".repeat(10_000);
