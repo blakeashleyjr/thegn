@@ -1,1 +1,9 @@
-Use the current RootedDir::read_regular API for both anchored builder image digests, preserving the held-parent security behavior covered by the swap regression test.
+fix(host): report the tail of failed rotation commands in order
+
+Bug hunt over managed_ssh_rotation.rs. The failure message of the provider and
+sprite rotation runners joined the last three output lines newest-first
+(`.rev().take(3)`), so the diagnostic read backwards. Both now share
+`last_lines`, which keeps original order. Other problems found are filed as
+findings in the lane report.
+
+Refs: THE-HUNT2-bug-host-104

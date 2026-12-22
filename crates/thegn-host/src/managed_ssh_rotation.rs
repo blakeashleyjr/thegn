@@ -1294,13 +1294,14 @@ fn run_sprite_checked(
         "{operation} failed for {} (exit {}): {}",
         record.instance,
         output.status.code().unwrap_or(255),
-        combined
-            .lines()
-            .rev()
-            .take(3)
-            .collect::<Vec<_>>()
-            .join(" | ")
+        last_lines(&combined, 3)
     )
+}
+
+/// The last `count` lines of `output` in their original order, joined by ` | `.
+fn last_lines(output: &str, count: usize) -> String {
+    let lines = output.lines().collect::<Vec<_>>();
+    lines[lines.len().saturating_sub(count)..].join(" | ")
 }
 
 fn run_checked(
@@ -1318,7 +1319,7 @@ fn run_checked(
     } else {
         bail!(
             "{operation} failed for {instance} (exit {code}): {}",
-            output.lines().rev().take(3).collect::<Vec<_>>().join(" | ")
+            last_lines(&output, 3)
         )
     }
 }
@@ -1637,6 +1638,13 @@ mod tests {
             retiring_started: false,
             retiring_completed: false,
         }
+    }
+
+    #[test]
+    fn last_lines_keeps_original_order() {
+        assert_eq!(last_lines("a\nb\nc\nd\ne", 3), "c | d | e");
+        assert_eq!(last_lines("a\nb", 3), "a | b");
+        assert_eq!(last_lines("", 3), "");
     }
 
     #[test]
