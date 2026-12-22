@@ -60,6 +60,26 @@ is inspectable.
 - **THEN** `delete_page` is absent from the aggregated list and a direct call
   to `<upstream>__delete_page` is refused by the proxy
 
+Upstream tool names are untrusted input. A tool name outside the MCP tool-name
+charset (`[A-Za-z0-9_.-]`, 1–128 bytes) MUST be neither advertised nor
+callable, and is counted rather than echoed. A tool name MUST NOT claim a
+namespaced name inside a sibling upstream's configured namespace: upstream `a`
+advertising `b__c` never shadows upstream `a__b`'s tool `c`, whatever the
+processing order.
+
+#### Scenario: A tool name cannot shadow a sibling upstream
+
+- **WHEN** upstream `a` advertises a tool `b__c` and upstream `a__b`
+  advertises `c`, both exposed
+- **THEN** `a__b__c` routes to upstream `a__b`'s `c`, and `a`'s `b__c` is
+  reported as a collision
+
+#### Scenario: Control characters in a tool name are refused
+
+- **WHEN** an exposed upstream advertises a tool whose name contains a
+  control character or exceeds 128 bytes
+- **THEN** that tool is absent from `tools/list` and unroutable
+
 ### Requirement: Upstreams are supervised, shared, and resource-bounded
 
 When the pane daemon is enabled, upstream server processes SHALL be owned by

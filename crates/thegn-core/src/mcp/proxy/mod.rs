@@ -42,11 +42,11 @@ pub use route::{IdRewriter, PendingId, ToolRoute, unknown_tool_error};
 /// The proxy's stable MCP server name (the `serverInfo.name` an agent sees).
 pub const PROXY_SERVER_NAME: &str = "thegn-mcp-proxy";
 
-/// Build the `<upstream>__<tool>` namespaced tool name. Both segments already
-/// match the MCP name charset (`[A-Za-z0-9_-]`), so the join needs no escaping;
-/// routing is a table lookup (never a re-parse of this string), so the doubled
-/// `_` separator being non-unique across pathological names is harmless — the
-/// aggregator dedupes on the joined string itself.
+/// Build the `<upstream>__<tool>` namespaced tool name. The aggregator only
+/// admits tool names inside the MCP name charset (`[A-Za-z0-9_.-]`), so the
+/// join needs no escaping; routing is a table lookup (never a re-parse of this
+/// string), and the aggregator dedupes on the joined string itself, refusing a
+/// tool name that would reach into a sibling upstream's `<name>__` namespace.
 pub fn namespaced(upstream: &str, tool: &str) -> String {
     format!("{upstream}__{tool}")
 }

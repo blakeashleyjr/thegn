@@ -8,7 +8,9 @@
 //! for the user to vet before `--write` appends them; thegn never hard-depends
 //! on any preset's software.
 //!
-//! Each preset is a vetted block with a pinned `source`, least-privilege
+//! Each preset is a vetted block with a pinned package (an exact version in
+//! its fetch-on-run launcher spec, so a later or squatted publish never runs
+//! unreviewed), least-privilege
 //! `grants`, a default `proxy` exposure, and a note on external requirements.
 //! At least one memory preset MUST be fully local (no API key, offline at
 //! runtime) — enforced by the `tests::a_local_memory_preset_exists` unit test.
@@ -46,7 +48,7 @@ pub const PRESETS: &[Preset] = &[
         toml: r#"# Local knowledge-graph memory, partitioned per workspace.
 # Fully local: the graph lives in a JSON file under the repo; no API key.
 [mcp_servers.memory-graph]
-command = ["npx", "-y", "@modelcontextprotocol/server-memory"]
+command = ["npx", "-y", "@modelcontextprotocol/server-memory@2.2.4"]
 env = { MEMORY_FILE_PATH = "{repo_root}/.thegn/memory/{workspace}.json" }
 
 [mcp_servers.memory-graph.proxy]
@@ -61,14 +63,17 @@ scope = "@modelcontextprotocol/*"
     Preset {
         name: "memory-mem0",
         category: "memory",
-        description: "mem0 self-hosted memory (embeddings + vector store). Benchmarks well; \
-                      needs an embedding/LLM API key — store it with `thegn mcp secret set`.",
-        requires: &["OPENAI_API_KEY (embeddings/LLM) — or configure mem0 for a local model"],
-        toml: r#"# mem0 memory server. Needs an embedding/LLM API key — keep it in the
-# keyring (`thegn mcp secret set mem0-openai <key>`), NOT in this file.
+        description: "Mem0 long-term memory via the official mem0-mcp-server (Mem0 platform API). \
+                      Needs a Mem0 API key — store it with `thegn mcp secret set`.",
+        requires: &["MEM0_API_KEY (Mem0 platform) — store it in the keyring"],
+        toml: r#"# Mem0 memory server (official `mem0-mcp-server`, pinned). Needs a Mem0
+# API key — keep it in the keyring (`thegn mcp secret set mem0-api <key>`),
+# NOT in this file. Memories are stored by the Mem0 platform, keyed per
+# workspace by the default user id below (a directory name: rename it if two
+# repos share one).
 [mcp_servers.memory-mem0]
-command = ["uvx", "mem0-mcp"]
-env = { OPENAI_API_KEY = "keyring:mem0-openai", MEM0_DIR = "{repo_root}/.thegn/mem0/{workspace}" }
+command = ["uvx", "mem0-mcp-server@0.2.1"]
+env = { MEM0_API_KEY = "keyring:mem0-api", MEM0_DEFAULT_USER_ID = "thegn-{workspace}" }
 
 [mcp_servers.memory-mem0.proxy]
 tools = ["*"]
@@ -89,7 +94,7 @@ scope = "uvx"
 # from a nested directory. Local; no API key.
 # Default-deny keeps writes off unless you list them — start read-only.
 [mcp_servers.filesystem]
-command = ["npx", "-y", "@modelcontextprotocol/server-filesystem", "{worktree_root}"]
+command = ["npx", "-y", "@modelcontextprotocol/server-filesystem@2.5.0", "{worktree_root}"]
 
 [mcp_servers.filesystem.proxy]
 tools = ["read_file", "read_multiple_files", "list_directory", "search_files", "directory_tree"]
@@ -237,6 +242,58 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The package spec a fetch-on-run launcher (`npx`/`uvx`/…) executes: the
+    /// first argument after the launcher that is not a flag.
+    fn launcher_package(argv: &[String]) -> Option<&str> {
+        let bin = argv.first()?.rsplit('/').next()?;
+        if !matches!(bin, "npx" | "uvx" | "bunx" | "pnpx") {
+            return None;
+        }
+        argv[1..]
+            .iter()
+            .map(String::as_str)
+            .find(|a| !a.starts_with('-'))
+    }
+
+    #[test]
+    fn every_fetch_on_run_preset_pins_an_exact_package_version() {
+        // A preset is a *vetted* reference: an unpinned `npx -y pkg` / `uvx pkg`
+        // runs whatever is published next (or whoever claims the name), with
+        // the preset's secrets in its environment.
+        for p in PRESETS {
+            for (name, srv) in parse(p) {
+                let Some(pkg) = launcher_package(&srv.command) else {
+                    continue;
+                };
+                // `@scope/name@1.2.3` / `name@1.2.3`: the version follows the
+                // last `@` that is not the scope's leading one.
+                let version = pkg
+                    .get(1..)
+                    .and_then(|rest| rest.rsplit_once('@'))
+                    .map(|(_, v)| v);
+                assert!(
+                    version.is_some_and(|v| !v.is_empty()
+                        && v.split('.').all(
+                            |part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())
+                        )),
+                    "preset `{}` server `{name}` launches unpinned package `{pkg}`",
+                    p.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mem0_preset_launches_the_registered_official_package() {
+        // `uvx mem0-mcp` named a package that does not exist on PyPI: anyone
+        // registering that name would run with the preset's API key. The
+        // official server is `mem0-mcp-server` (github.com/mem0-ai).
+        let servers = parse(find("memory-mem0").unwrap());
+        let pkg = launcher_package(&servers["memory-mem0"].command).unwrap();
+        let (name, _) = pkg.rsplit_once('@').unwrap();
+        assert_eq!(name, "mem0-mcp-server");
     }
 
     #[test]

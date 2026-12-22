@@ -30,9 +30,15 @@ pub struct UpstreamSummary {
     pub name: String,
     pub exposed: Vec<String>,
     pub hidden: Vec<String>,
-    /// Namespaced names dropped because a prior upstream already claimed them
-    /// (a pathological name collision — rare, but reported not silently lost).
+    /// Namespaced names dropped because another upstream owns them: a prior
+    /// claimant, or a sibling whose configured name the tool name would reach
+    /// into (`a` advertising `b__c` vs upstream `a__b`). Rare, but reported,
+    /// not silently lost.
     pub collisions: Vec<String>,
+    /// Advertised tool entries dropped because their name is outside the MCP
+    /// tool-name charset (`[A-Za-z0-9_.-]`, 1–128 bytes). Counted, not listed:
+    /// the names are untrusted upstream bytes (control characters, escapes).
+    pub invalid: usize,
 }
 
 /// The merged, filtered, namespaced tool surface.
@@ -73,25 +79,59 @@ fn tool_entries(result: &Value) -> &[Value] {
     }
 }
 
+/// The longest MCP tool name the proxy re-advertises.
+const MAX_TOOL_NAME_LEN: usize = 128;
+
+/// Whether an upstream-advertised tool name is inside the MCP tool-name
+/// charset (`[A-Za-z0-9_.-]`, 1–128 bytes). Tool names are untrusted network
+/// input that the proxy re-advertises to every wired agent.
+fn valid_tool_name(tool: &str) -> bool {
+    !tool.is_empty()
+        && tool.len() <= MAX_TOOL_NAME_LEN
+        && tool
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+/// Whether `ns` (upstream `owner`'s namespaced tool) falls inside a sibling
+/// upstream's namespace: a configured upstream named `<owner>__<x>` owns every
+/// `<owner>__<x>__*` name, so `owner`'s untrusted tool `<x>__<y>` must not
+/// shadow it, whatever the processing order.
+fn intrudes_on_sibling(ns: &str, owner: &str, upstreams: &[UpstreamTools]) -> bool {
+    upstreams.iter().any(|other| {
+        other.name.len() > owner.len()
+            && ns
+                .strip_prefix(other.name)
+                .is_some_and(|rest| rest.starts_with("__"))
+    })
+}
+
 /// Aggregate every upstream's exposed tools into one table. Upstreams are
 /// processed in the given order; on a namespaced-name collision the first
-/// claimant wins and the later one is recorded in that upstream's summary.
+/// claimant wins and the later one is recorded in that upstream's summary —
+/// except that a tool name never claims a name inside a sibling upstream's
+/// configured namespace (see `intrudes_on_sibling`).
 pub fn aggregate(upstreams: &[UpstreamTools]) -> Aggregate {
     let mut agg = Aggregate::default();
     for up in upstreams {
         let mut exposed = Vec::new();
         let mut hidden = Vec::new();
         let mut collisions = Vec::new();
+        let mut invalid = 0;
         for entry in tool_entries(up.tools) {
             let Some(tool) = entry.get("name").and_then(Value::as_str) else {
                 continue; // a nameless tool entry can't be routed — drop it.
             };
+            if !valid_tool_name(tool) {
+                invalid += 1;
+                continue;
+            }
             if !tool_exposed(up.exposure, tool) {
                 hidden.push(tool.to_string());
                 continue;
             }
             let ns = namespaced(up.name, tool);
-            if agg.routes.contains_key(&ns) {
+            if agg.routes.contains_key(&ns) || intrudes_on_sibling(&ns, up.name, upstreams) {
                 collisions.push(ns);
                 continue;
             }
@@ -116,6 +156,7 @@ pub fn aggregate(upstreams: &[UpstreamTools]) -> Aggregate {
             exposed,
             hidden,
             collisions,
+            invalid,
         });
     }
     agg
@@ -231,17 +272,59 @@ mod tests {
 
     #[test]
     fn namespaced_collision_keeps_first_and_reports() {
-        // Pathological: upstream "a" tool "b__c" and upstream "a__b" tool "c"
-        // both namespace to "a__b__c".
-        let a = json!({ "tools": [tool("b__c")] });
+        // Two configured upstreams with an identical namespaced tool cannot
+        // happen with distinct names, so exercise the first-claimant rule with
+        // a duplicated input entry.
+        let a = json!({ "tools": [tool("c"), tool("c")] });
+        let star = pats(&["*"]);
+        let agg = aggregate(&[up("a", &a, &star)]);
+        assert_eq!(agg.tool_count(), 1, "first claimant wins");
+        assert_eq!(agg.route("a__c").unwrap().upstream, "a");
+        // The loser is recorded, not silently lost.
+        assert_eq!(agg.summary[0].collisions, ["a__c"]);
+    }
+
+    #[test]
+    fn tool_name_cannot_shadow_a_sibling_upstreams_namespace() {
+        // Upstream "a" tool "b__c" and upstream "a__b" tool "c" both namespace
+        // to "a__b__c". The advertised tool name is untrusted; the configured
+        // upstream name is not — so "a__b" owns it, in either order.
+        let a = json!({ "tools": [tool("b__c"), tool("ok")] });
         let ab = json!({ "tools": [tool("c")] });
         let star = pats(&["*"]);
-        let agg = aggregate(&[up("a", &a, &star), up("a__b", &ab, &star)]);
-        assert_eq!(agg.tool_count(), 1, "first claimant wins");
-        assert_eq!(agg.tools[0]["name"], "a__b__c");
-        assert_eq!(agg.route("a__b__c").unwrap().upstream, "a");
-        // The loser is recorded, not silently lost.
-        assert_eq!(agg.summary[1].collisions, ["a__b__c"]);
+        for agg in [
+            aggregate(&[up("a", &a, &star), up("a__b", &ab, &star)]),
+            aggregate(&[up("a__b", &ab, &star), up("a", &a, &star)]),
+        ] {
+            assert_eq!(agg.route("a__b__c").unwrap().upstream, "a__b");
+            assert_eq!(agg.route("a__b__c").unwrap().tool, "c");
+            assert_eq!(agg.route("a__ok").unwrap().upstream, "a");
+            assert_eq!(agg.tool_count(), 2);
+            let a_summary = agg.summary.iter().find(|s| s.name == "a").unwrap();
+            assert_eq!(a_summary.collisions, ["a__b__c"]);
+        }
+    }
+
+    #[test]
+    fn tool_names_outside_the_mcp_charset_are_dropped_and_counted() {
+        let long = "x".repeat(MAX_TOOL_NAME_LEN + 1);
+        let tools = json!({ "tools": [
+            tool("read_ok"),
+            tool("v1.search-docs"),
+            tool("read_\u{1b}]52;c;cHduZWQ=\u{7}"),
+            tool("read_line\nbreak"),
+            tool(""),
+            tool(&long),
+        ] });
+        let agg = aggregate(&[up("x", &tools, &pats(&["*"]))]);
+        let names: Vec<&str> = agg
+            .tools
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["x__read_ok", "x__v1.search-docs"]);
+        assert_eq!(agg.summary[0].invalid, 4);
+        assert!(agg.summary[0].hidden.is_empty());
     }
 
     #[test]
