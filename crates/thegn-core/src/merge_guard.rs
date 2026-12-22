@@ -354,18 +354,33 @@ pub fn install(hooks_dir: &Path) -> std::io::Result<Plan> {
                 ));
             }
             // Preserve the displaced hook (executable) before we take the path,
-            // so the allow path can delegate to it.
-            std::fs::copy(&target, &chained)?;
-            set_executable(&chained)?;
+            // so the allow path can delegate to it. A symlinked hook (often to
+            // a script tracked in the repo) is moved aside as the link itself:
+            // writing through it would overwrite the user's script with ours.
+            if is_symlink(&target) {
+                std::fs::rename(&target, &chained)?;
+            } else {
+                std::fs::copy(&target, &chained)?;
+                set_executable(&chained)?;
+            }
             write_hook(&target)?;
         }
     }
     Ok(p)
 }
 
+/// Write our script as a regular file at `path`. A symlink there is replaced,
+/// never written through: its target lies outside the hooks dir.
 fn write_hook(path: &Path) -> std::io::Result<()> {
+    if is_symlink(path) {
+        std::fs::remove_file(path)?;
+    }
     std::fs::write(path, HOOK_SCRIPT)?;
     set_executable(path)
+}
+
+fn is_symlink(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
 }
 
 /// What is wrong with the arrangement on disk, worst first.
@@ -894,6 +909,39 @@ exec "$INSTALL_PYTHON" -mpre_commit "${ARGS[@]}"
         );
         // best-effort: test cleanup: scratch removal must never fail the test
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_never_writes_through_a_symlinked_hook() {
+        // Regression: a slot symlinked to a hook script tracked in the repo was
+        // chained by copying its bytes, then `fs::write` followed the link and
+        // replaced the user's tracked script with ours.
+        let dir = tempfile::tempdir().unwrap();
+        let hooks = dir.path().join("hooks");
+        std::fs::create_dir(&hooks).unwrap();
+        let tracked = dir.path().join("tracked-hook.sh");
+        std::fs::write(&tracked, USER_HOOK).unwrap();
+        std::os::unix::fs::symlink(&tracked, hooks.join(HOOK_NAME)).unwrap();
+
+        assert_eq!(install(&hooks).unwrap().action, InstallAction::Chained);
+        assert_eq!(read(&tracked), USER_HOOK, "the link target is untouched");
+        let slot = hooks.join(HOOK_NAME);
+        assert!(!std::fs::symlink_metadata(&slot).unwrap().is_symlink());
+        assert_eq!(read(&slot), HOOK_SCRIPT);
+        // The allow path still reaches the user's hook through the moved link.
+        assert_eq!(read(&hooks.join(CHAINED_NAME)), USER_HOOK);
+
+        // A symlinked stale guard is replaced, not written through.
+        let stale_target = dir.path().join("stale-guard.sh");
+        let stale = format!("#!/bin/sh\n# {MARKER}\nexit 0\n");
+        std::fs::write(&stale_target, &stale).unwrap();
+        std::fs::remove_file(&slot).unwrap();
+        std::os::unix::fs::symlink(&stale_target, &slot).unwrap();
+        assert_eq!(install(&hooks).unwrap().action, InstallAction::Wrote);
+        assert_eq!(read(&stale_target), stale);
+        assert!(!std::fs::symlink_metadata(&slot).unwrap().is_symlink());
+        assert_eq!(read(&slot), HOOK_SCRIPT);
     }
 
     #[test]
