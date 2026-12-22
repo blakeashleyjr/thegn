@@ -148,5 +148,5 @@ sp_have() { command -v "$1" >/dev/null 2>&1; }
 
 # sp_json_str — JSON-escape stdin into a quoted string (no jq dependency).
 sp_json_str() {
-  awk 'BEGIN{ORS=""; printf "\""} {gsub(/\\/,"\\\\"); gsub(/"/,"\\\""); gsub(/\t/,"\\t"); gsub(/\r/,""); if(NR>1)printf "\\n"; printf "%s",$0} END{printf "\""}'
+  python3 -c 'import json,sys; print(json.dumps(sys.stdin.read(), ensure_ascii=True), end="")'
 }

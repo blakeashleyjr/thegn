@@ -52,11 +52,12 @@ within 200 ms of any mouse report SHALL be discarded as possible split SGR
 mouse residue; this SHALL include motion and button reports as well as wheel
 reports. Alt+digit tab selection SHALL remain unguarded.
 
-An incomplete split SGR mouse body SHALL expire on the same short residue
-deadline as its introducer. After expiry, subsequent keys MUST be dispatched as
-ordinary input, even when a key was already ready as the deadline elapsed.
-Coordinate fields SHALL accept zero-padded decimal values of any length that
-the terminal parser accepts.
+Once `<` identifies an incomplete split SGR mouse body, it SHALL remain held
+until it completes or a byte disproves the SGR mouse grammar. A recognized mouse
+body MAY be discarded after a five-second safety cap; its held bytes MUST NOT
+be dispatched as ordinary input. An ambiguous `Alt+[` introducer SHALL retain
+its short disambiguation deadline. Coordinate fields SHALL accept zero-padded
+decimal values of any length that the terminal parser accepts.
 
 #### Scenario: Cycle tabs in the active worktree
 
@@ -80,11 +81,29 @@ the terminal parser accepts.
   motion, button, or wheel report
 - **THEN** the chord is discarded without switching tabs or rotating a split
 
-#### Scenario: An expired split mouse body releases ordinary typing
+#### Scenario: A split mouse body survives a long read gap
 
-- **WHEN** an SGR mouse body is incomplete past its residue deadline and the
-  next key is already ready for dispatch
-- **THEN** the incomplete body is discarded and the ready key is dispatched as
+- **WHEN** an SGR mouse body is split across a gap longer than 40 ms after its
+  `<` marker
+- **THEN** exactly one Mouse event is produced
+- **AND** no Key or Paste event from the report reaches the pane
+
+#### Scenario: A lone escape can begin a split mouse report
+
+- **WHEN** a short terminal read ends with ESC and the following read completes
+  an SGR mouse report
+- **THEN** the report produces exactly one Mouse event without leaked Key or
+  Paste events
+
+#### Scenario: A standalone escape expires after short disambiguation
+
+- **WHEN** no byte follows an ESC before the short disambiguation deadline
+- **THEN** the standalone Escape is delivered
+
+#### Scenario: The mouse body safety cap drops an incomplete report
+
+- **WHEN** an SGR mouse body remains incomplete for five seconds
+- **THEN** its held bytes are discarded and subsequent keys are dispatched as
   ordinary input
 
 ### Requirement: Workspaces and worktrees are openable via a frecency-ranked palette mode

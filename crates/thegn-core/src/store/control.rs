@@ -60,6 +60,8 @@ pub struct PairingRow {
     pub token_hash: String,
     /// [`crate::control::ScopeSet`] in csv form, e.g. `"read,git"`.
     pub scope: String,
+    /// User-level view topics granted to the token minted from this pairing.
+    pub allow_topics: Vec<String>,
     pub label: String,
     pub parent_id: Option<String>,
     pub created_at: i64,
@@ -133,7 +135,12 @@ pub struct RouteCredentialRotation {
 /// Sync like every store seam (`thegn-core` carries no tokio); the daemon
 /// and clients call it off their hot paths. `now_ms` is always injected so the
 /// time-dependent queries stay deterministic under test.
-pub trait ControlStore {
+///
+/// It extends [`super::IdempotencyStore`]: the control API keeps its durable
+/// idempotency rows in the same database as its pairings (a key is scoped to a
+/// pairing and deleted with it), so the one `Arc<Mutex<dyn ControlStore>>` the
+/// HTTP layer holds is all R1b needs.
+pub trait ControlStore: super::IdempotencyStore {
     // --- daemon registry ---
     /// Register (or replace, keyed by `daemon_id`) a running daemon.
     fn put_daemon(&self, row: &DaemonRow) -> Result<()>;
@@ -194,6 +201,10 @@ pub trait ControlStore {
     /// One pairing row (any kind or state) by its public id, read by primary
     /// key so a lookup never materialises the whole pairings table.
     fn pairing_by_id(&self, pairing_id: &str) -> Result<Option<PairingRow>>;
+    /// Parked token lookup by primary key for the pending-approval response.
+    fn pending_pairing(&self, pairing_id: &str, now_ms: i64) -> Result<Option<PairingRow>>;
+    /// Pairing-code lookup by primary key before its atomic single-use redeem.
+    fn pairing_code(&self, pairing_id: &str) -> Result<Option<PairingRow>>;
     /// Live-token lookup by public id for request auth: `kind = "token"`,
     /// approved, unrevoked, unexpired at `now_ms`. The caller compares the
     /// secret hash.
@@ -210,8 +221,8 @@ pub trait ControlStore {
     /// Revoke a pairing. `Ok(false)` when nothing matched (missing id or
     /// already revoked); revocation stays idempotent for callers that ignore it.
     fn revoke_pairing(&self, pairing_id: &str, now_ms: i64) -> Result<bool>;
-    /// Move a live pairing's `expires_at` (the Lead token's sliding refresh,
-    /// b155). Only an unrevoked row moves; `Ok(false)` otherwise.
+    /// Move a live pairing's `expires_at` (the Lead or device token's sliding
+    /// refresh). Only an unrevoked row moves; `Ok(false)` otherwise.
     fn slide_pairing_expiry(&self, pairing_id: &str, expires_at: i64) -> Result<bool>;
 
     // --- route credential publication ---

@@ -308,36 +308,6 @@ fn forget_worker_removes_only_confirmed_local_rows_and_preserves_branches() {
 }
 
 #[test]
-fn focused_project_removal_refusal_cannot_schedule_active_project_removal() {
-    use crate::sidebar::{RowKind, SidebarRow};
-    let model = FrameModel {
-        sidebar_workspaces: vec![(
-            "terminals".into(),
-            "terminals".into(),
-            "repo".into(),
-            "/projects/terminals".into(),
-        )],
-        sidebar_rows: vec![
-            SidebarRow::base(RowKind::Workspace, 0, "terminals", "terminals"),
-            SidebarRow::base(RowKind::SectionHeading, 0, "TERMINALS", "terminals"),
-            SidebarRow::base(RowKind::EmptyHint, 1, "No terminals", "terminals"),
-        ],
-        ..Default::default()
-    };
-    for cursor in [1, 2] {
-        let sb = crate::handlers::sidebar_persist::SidebarState {
-            focused: true,
-            cursor,
-            ..Default::default()
-        };
-        assert!(matches!(
-            focused_sidebar_project_removal(&sb, &model),
-            Some(Err(()))
-        ));
-    }
-}
-
-#[test]
 fn rollback_confirmation_requires_the_bound_visible_worktree() {
     let worktree_a = std::path::Path::new("/worktrees/a");
     let worktree_b = std::path::Path::new("/worktrees/b");
@@ -1030,38 +1000,56 @@ fn test_cache_load_roundtrips_and_rejects_corrupt_json() {
 }
 
 #[test]
-fn loop_startup_prefs_use_one_optional_db_connection() {
-    use thegn_core::store::WorktreeAuxStore as _;
-
-    let root = tempfile::Builder::new()
-        .prefix("thegn-startup-prefs-")
-        .tempdir()
-        .unwrap();
-    let db = thegn_core::db::Db::open_at(&root.path().join("thegn.db")).unwrap();
-    db.put_register('a', "saved register").unwrap();
+fn loop_startup_registers_come_from_the_client_prefs() {
     let mut cfg = thegn_core::config::Config::default();
 
-    // Default: yank retention is off; stale rows are not loaded and are deleted.
-    let (registers, _) = load_loop_startup_prefs(Some(&db), &cfg);
-    assert_eq!(registers.get('a'), None);
-    assert!(db.all_registers().unwrap().is_empty());
+    crate::client_prefs::reset_for_test();
+    crate::client_prefs::update(|prefs| {
+        prefs.registers.set('a', "saved register");
+    });
 
-    db.put_register('a', "saved register").unwrap();
+    // Default: yank retention is off; stale rows are not loaded and are dropped
+    // from the client preferences.
+    let (registers, _) = load_loop_startup_prefs(&cfg);
+    assert_eq!(registers.get('a'), None);
+    assert!(crate::client_prefs::snapshot().registers.pairs().is_empty());
+
+    crate::client_prefs::update(|prefs| {
+        prefs.registers.set('a', "saved register");
+    });
     cfg.clipboard.persist_registers = true;
-    let (registers, prefs) = load_loop_startup_prefs(Some(&db), &cfg);
+    let (registers, prefs) = load_loop_startup_prefs(&cfg);
     assert_eq!(registers.get('a'), Some("saved register"));
     assert_eq!(
         prefs,
         crate::monitor::MonitorPrefs::from_config(&cfg.monitor)
     );
 
-    let (registers, prefs) = load_loop_startup_prefs(None, &cfg);
+    crate::client_prefs::reset_for_test();
+    let (registers, _) = load_loop_startup_prefs(&cfg);
     assert_eq!(registers.get('a'), None);
     assert_eq!(registers.persistent().count(), 0);
-    assert_eq!(
-        prefs,
-        crate::monitor::MonitorPrefs::from_config(&cfg.monitor)
+}
+
+#[test]
+fn a_yank_is_remembered_by_the_client_prefs_but_the_clipboard_register_is_not() {
+    crate::client_prefs::reset_for_test();
+    let mut registers = thegn_core::registers::Registers::new();
+    store_yank(&mut registers, 'b', "named".into(), true);
+    store_yank(
+        &mut registers,
+        thegn_core::registers::CLIPBOARD,
+        "clip".into(),
+        true,
     );
+
+    let saved = crate::client_prefs::snapshot().registers;
+    assert_eq!(saved.get('b'), Some("named"));
+    // A named yank also lands in the default register (vim semantics), the
+    // volatile clipboard register never persists.
+    assert_eq!(saved.get(thegn_core::registers::DEFAULT), Some("clip"));
+    assert_eq!(saved.get(thegn_core::registers::CLIPBOARD), None);
+    crate::client_prefs::reset_for_test();
 }
 
 #[test]
@@ -2693,7 +2681,8 @@ fn sidebar_sync_mirrors_mode_for_the_masthead_hidden_chip() {
 #[test]
 fn sidebar_e_toggles_wide_expand_and_persists() {
     let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    // Persisting the flag opens the global DB; redirect it to a temp dir.
+    // Persisting the flag writes the client preferences; redirect them to a temp dir.
+    crate::client_prefs::reset_for_test();
     let state_home = std::env::temp_dir().join(format!("tg-host-expand-{}", std::process::id()));
     // SAFETY: test is single-threaded; sets/clears an XDG var around calls.
     let _xdg = XdgGuard::set(&state_home);
@@ -2717,17 +2706,12 @@ fn sidebar_e_toggles_wide_expand_and_persists() {
     let _ = press(&mut sb, 'e', &mut model, &session); // best-effort: test: the keypress effect is the point; the assert below checks it
     assert!(!sb.expanded);
 
-    // The flag round-trips through the DB: re-expand, then a fresh state
-    // loaded from the same scope comes back expanded.
+    // The flag round-trips through the client preferences: re-expand, then a
+    // fresh state loaded from them comes back expanded.
     let _ = press(&mut sb, 'e', &mut model, &session); // best-effort: test: the keypress effect is the point; the assert below checks it
-    let rows = crate::handlers::sidebar_persist::read_sidebar_state_from_writer().unwrap();
     let mut reloaded = SidebarState::default();
-    let db = thegn_core::db::Db::open_memory().unwrap();
-    for (key, value) in rows {
-        db.set_ui_state(SIDEBAR_SCOPE, &key, &value).unwrap();
-    }
-    reloaded.load(&db, SIDEBAR_SCOPE);
-    assert!(reloaded.expanded, "expanded state restored from the DB");
+    reloaded.load(&crate::client_prefs::snapshot().sidebar);
+    assert!(reloaded.expanded, "expanded state restored from the prefs");
 
     // A fine `<` nudge drops out of Wide so the change is visible.
     let _ = press(&mut sb, '<', &mut model, &session); // best-effort: test: the keypress effect is the point; the assert below checks it
@@ -2745,6 +2729,7 @@ fn sidebar_e_toggles_wide_expand_and_persists() {
 fn sidebar_i_cycles_row_detail_and_persists() {
     use thegn_core::config::FocusDetail;
     let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    crate::client_prefs::reset_for_test();
     let state_home = std::env::temp_dir().join(format!("tg-host-detail-{}", std::process::id()));
     // SAFETY: test is single-threaded; sets/clears an XDG var around calls.
     let _xdg = XdgGuard::set(&state_home);
@@ -2771,14 +2756,9 @@ fn sidebar_i_cycles_row_detail_and_persists() {
     }
     assert!(!model.status.is_empty(), "the mode change is announced");
 
-    // Round-trips through the DB.
-    let rows = crate::handlers::sidebar_persist::read_sidebar_state_from_writer().unwrap();
+    // Round-trips through the client preferences.
     let mut reloaded = SidebarState::default();
-    let db = thegn_core::db::Db::open_memory().unwrap();
-    for (key, value) in rows {
-        db.set_ui_state(SIDEBAR_SCOPE, &key, &value).unwrap();
-    }
-    reloaded.load(&db, SIDEBAR_SCOPE);
+    reloaded.load(&crate::client_prefs::snapshot().sidebar);
     assert_eq!(reloaded.focus_detail_override, Some(FocusDetail::Cursor));
 
     _writer.flush();
@@ -2800,7 +2780,8 @@ fn workspace_pin_persists_globally_not_per_active_workspace() {
     // workspace's repo path), so a pin made while workspace A was active was
     // stranded under A's scope and never reloaded under any other workspace
     // — the sidebar rendered unpinned. Pins now live in the global
-    // SIDEBAR_SCOPE: they reload regardless of the active workspace.
+    // client preferences: they reload regardless of the active workspace.
+    crate::client_prefs::reset_for_test();
     let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let state_home = std::env::temp_dir().join(format!("tg-host-wspin-{}", std::process::id()));
     // SAFETY: test is single-threaded; sets/clears an XDG var around calls.
@@ -2865,33 +2846,23 @@ fn workspace_pin_persists_globally_not_per_active_workspace() {
         ],
     );
 
-    // The pin is written to the GLOBAL scope, NOT the active workspace's
-    // (`/tmp/app`) scope — the heart of the fix.
-    let global = crate::handlers::sidebar_persist::read_sidebar_state_from_writer().unwrap();
-    assert!(
-        global
-            .iter()
-            .any(|(k, v)| k == "pin:zeta" && v == "order:0"),
-        "pin saved in the global sidebar scope",
-    );
-    let ws_scoped =
-        crate::handlers::sidebar_persist::read_ui_state_from_writer(session.id.clone()).unwrap();
-    assert!(
-        !ws_scoped.iter().any(|(k, _)| k == "pin:zeta"),
-        "pin must NOT be saved under the active workspace's scope",
+    // The pin is stored in the sidebar's one global preference group, which
+    // has no per-workspace key at all — the heart of the fix.
+    let global = crate::client_prefs::snapshot().sidebar;
+    assert_eq!(
+        global.pins,
+        vec!["zeta", "alpha"],
+        "pins saved, in order, in the global sidebar preferences",
     );
 
-    // It reloads the actual writer state in pin order.
+    // It reloads in pin order — independent of which workspace is active at
+    // startup (the cross-workspace failure mode).
     let mut reloaded = SidebarState::default();
-    let db = thegn_core::db::Db::open_memory().unwrap();
-    for (key, value) in global {
-        db.set_ui_state(SIDEBAR_SCOPE, &key, &value).unwrap();
-    }
-    reloaded.load(&db, SIDEBAR_SCOPE);
+    reloaded.load(&global);
     assert_eq!(reloaded.view.pins, vec!["zeta", "alpha"]);
 
-    // Workspace removal queues this deletion while the current in-memory
-    // vector may still contain zeta. A subsequent pin must not recreate it.
+    // Workspace removal clears this pin while the current in-memory vector
+    // may still contain zeta. A subsequent pin must not recreate it.
     sb.unpersist("pin:zeta");
     sb.cursor = model
         .sidebar_rows
@@ -2900,13 +2871,8 @@ fn workspace_pin_persists_globally_not_per_active_workspace() {
         .position(|r| r.kind == crate::sidebar::RowKind::Workspace && r.workspace_slug == "beta")
         .expect("beta workspace row is visible");
     press(&mut sb, 'p', &mut model, &session);
-    let saved = crate::handlers::sidebar_persist::read_sidebar_state_from_writer().unwrap();
-    let db = thegn_core::db::Db::open_memory().unwrap();
-    for (key, value) in saved {
-        db.set_ui_state(SIDEBAR_SCOPE, &key, &value).unwrap();
-    }
     let mut reloaded = SidebarState::default();
-    reloaded.load(&db, SIDEBAR_SCOPE);
+    reloaded.load(&crate::client_prefs::snapshot().sidebar);
     assert_eq!(reloaded.view.pins, vec!["alpha", "beta"]);
 
     // SAFETY: test is single-threaded.
@@ -5626,31 +5592,6 @@ fn cold_request_changes_nothing_until_apply() {
     assert_eq!(session.worktrees, original_worktrees);
     assert!(!need_relayout);
     assert!(!clear_on_next_frame);
-}
-
-/// Removing the last project must leave thegn on the splash, not quit; only
-/// closing the last worktree of a still-present project quits.
-#[test]
-fn removing_the_last_project_does_not_quit() {
-    use crate::workspace_switch_prep::{AfterSwitch, PendingSwitch, SwitchRequestSpec};
-    let idle = PendingSwitch::default();
-    let mut loading = PendingSwitch::default();
-    loading.begin(SwitchRequestSpec {
-        target: "/r/next".into(),
-        group: None,
-        after: AfterSwitch::default(),
-    });
-    // Project removed (id cleared): splash, with or without a landing switch.
-    let removed = crate::session::Session::default();
-    assert!(!super::session_closed_last_worktree(&removed, &idle));
-    assert!(!super::session_closed_last_worktree(&removed, &loading));
-    // Last worktree closed inside a live project: quit.
-    let closed = crate::session::Session {
-        id: "/r/app".into(),
-        ..Default::default()
-    };
-    assert!(super::session_closed_last_worktree(&closed, &idle));
-    assert!(!super::session_closed_last_worktree(&closed, &loading));
 }
 
 #[test]

@@ -47,6 +47,8 @@ impl fmt::Display for ProxyRulesError {
     }
 }
 
+impl std::error::Error for ProxyRulesError {}
+
 impl ProxyOnlyRules {
     pub fn new(proxy: SocketAddrV4, guest_if: GuestInterface) -> Result<Self, ProxyRulesError> {
         if proxy.port() == 0 {

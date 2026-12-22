@@ -156,6 +156,27 @@ fn block_on<T>(fut: impl std::future::Future<Output = T>) -> Result<T, String> {
     Ok(rt.block_on(fut))
 }
 
+/// Read `(status, json-or-null)` from a provider response. The body comes
+/// from the network, so it is read through the shared control-plane cap
+/// rather than buffered whole; an oversized body is an error, while a body
+/// within the cap that is not JSON still reads as null.
+async fn bounded_json(
+    resp: reqwest::Response,
+    operation: &str,
+) -> Result<(u16, serde_json::Value), String> {
+    let status = resp.status().as_u16();
+    let bytes = crate::provider::response_bytes(
+        resp,
+        "cloud",
+        operation,
+        crate::provider::CONTROL_BODY_LIMIT,
+    )
+    .await
+    .map_err(|e| format!("{e:#}"))?;
+    let body = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+    Ok((status, body))
+}
+
 /// Authenticated GET returning `(status, json-or-null)`; `Err` only on
 /// transport failure (callers decide what a non-2xx means).
 fn get_json(url: &str, token: &str, timeout: Duration) -> Result<(u16, serde_json::Value), String> {
@@ -167,9 +188,7 @@ fn get_json(url: &str, token: &str, timeout: Duration) -> Result<(u16, serde_jso
             .send()
             .await
             .map_err(|e| format!("GET {url}: {e}"))?;
-        let status = resp.status().as_u16();
-        let body = resp.json().await.unwrap_or(serde_json::Value::Null);
-        Ok((status, body))
+        bounded_json(resp, "GET").await
     })?
 }
 
@@ -189,9 +208,7 @@ fn post_json(
             .send()
             .await
             .map_err(|e| format!("POST {url}: {e}"))?;
-        let status = resp.status().as_u16();
-        let body = resp.json().await.unwrap_or(serde_json::Value::Null);
-        Ok((status, body))
+        bounded_json(resp, "POST").await
     })?
 }
 
@@ -495,6 +512,21 @@ mod tests {
             }
         });
         Mock { base, requests }
+    }
+
+    /// A hostile or broken endpoint must not be able to make the client
+    /// buffer an arbitrarily large body.
+    #[test]
+    fn oversized_response_bodies_are_refused_not_buffered() {
+        let huge = "x".repeat(crate::provider::CONTROL_BODY_LIMIT + 1);
+        let body = format!("[{{\"name\":\"{huge}\"}}]");
+        let mock = mock_http(&[(200, &body), (200, &body)]);
+        let url = format!("{}/sprites", mock.base);
+        let error = get_json(&url, "tok", Duration::from_secs(10)).unwrap_err();
+        assert!(error.contains("body limit"), "{error}");
+        let error =
+            post_json(&url, "tok", &serde_json::json!({}), Duration::from_secs(10)).unwrap_err();
+        assert!(error.contains("body limit"), "{error}");
     }
 
     // --- connect ------------------------------------------------------------

@@ -51,7 +51,12 @@ fn unsupported_platform_holds_review_before_proof_preparation_or_launch() {
         forbid_prepare,
         forbid_launch,
     );
-    assert!(matches!(result, Err(error) if error.contains("THE-235")));
+    let error = result.unwrap_err();
+    assert!(error.contains("THE-235"));
+    assert_eq!(
+        thegn_core::agent_task::HeadlessCapabilityCode::from_hold_detail(&error),
+        Some(thegn_core::agent_task::HeadlessCapabilityCode::UnsupportedHeadlessPlatform)
+    );
     assert_eq!(forge.proof_calls.load(Ordering::SeqCst), 0);
 }
 

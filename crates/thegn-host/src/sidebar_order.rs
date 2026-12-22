@@ -257,6 +257,24 @@ pub(crate) fn place_at(
     dest: Option<i64>,
     landing: Landing<'_>,
 ) -> Option<Plan> {
+    if !rows.iter().any(|row| {
+        row.visible
+            && row.workspace_slug == slug
+            && row.kind.is_worktree()
+            && row.worktree_path.as_deref() == Some(path)
+    }) {
+        return None;
+    }
+    if let Landing::Slot(anchor) = landing
+        && !rows.iter().any(|row| {
+            row.visible
+                && row.workspace_slug == slug
+                && row.kind.is_worktree()
+                && row.worktree_path.as_deref() == Some(anchor)
+        })
+    {
+        return None;
+    }
     let mut runs = runs(rows, slug);
     let prev = flatten(&runs);
     let (ri, mi) = locate(&runs, path)?;
@@ -367,6 +385,14 @@ pub(crate) fn displace_folder(
     fid: i64,
     anchor: i64,
 ) -> Option<Vec<i64>> {
+    if !rows.iter().any(|row| {
+        row.visible
+            && row.workspace_slug == slug
+            && row.kind == RowKind::Folder
+            && row.folder_id == Some(anchor)
+    }) {
+        return None;
+    }
     let mut order = folder_order(rows, slug);
     let prev = order.clone();
     let i = order.iter().position(|f| *f == fid)?;
@@ -594,13 +620,7 @@ mod tests {
         let mut home_second = tree();
         home_second.swap(1, 2);
         assert_eq!(
-            place_at(
-                &home_second,
-                "r",
-                "/w/b",
-                None,
-                Landing::Slot("/w/home")
-            ),
+            place_at(&home_second, "r", "/w/b", None, Landing::Slot("/w/home")),
             None,
             "home remains fixed when a loose worktree precedes it"
         );

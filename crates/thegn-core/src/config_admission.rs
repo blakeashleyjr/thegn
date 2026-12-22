@@ -743,11 +743,14 @@ pub fn rejection_detail(inputs: &LayerInputs<'_>) -> Option<String> {
     )
     .first()
     {
-        let error_key = error.split_once(':').map(|(key, _)| key.trim());
-        if let Some(key_name) = inputs.overrides.iter().rev().find_map(|override_value| {
-            let (key, _) = override_value.split_once('=')?;
-            let candidate_key = crate::config_compat::canonical_key(key);
-            (Some(candidate_key.as_str()) == error_key).then_some(candidate_key)
+        let error_key = config_validate::split_diagnostic_path(error).map(|(key, _)| key.trim());
+        if let Some(key_name) = error_key.and_then(|error_key| {
+            inputs.overrides.iter().rev().find_map(|override_value| {
+                let (key, _) = override_value.split_once('=')?;
+                let candidate_key = crate::config_compat::canonical_key(key);
+                config_validate::same_diagnostic_path(error_key, &candidate_key)
+                    .then_some(candidate_key)
+            })
         }) {
             return Some(safe_message(&format!(
                 "--set {key_name}: invalid value or key"

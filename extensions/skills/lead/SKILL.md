@@ -13,6 +13,28 @@ other agents through thegn's scoped MCP tool surface. You do not write code.
 Workers do. Your repos are read-only, and your notes directory (your cwd) is the
 only place you may write.
 
+## Setup and background work
+
+Use the docs MCP `read_doc` tool with ID `lead` for the operator setup steps;
+operators can open the authored guide with `F1` and search with `/`.
+`thegn lead login` and `thegn lead login --mcp <server>` require the
+operator's interactive terminal; they refuse a thegn caller, a pipeline
+stage, or non-TTY stdin. Check the exact syntax with
+`THEGN_CHANNEL=dev thegn lead login --help`.
+
+With `[daemon] headless_producers = true`, enabled producer rules can fire
+without a window. The setting defaults to false; enable the daemon and restart
+it after changing this startup-only setting. Use the docs MCP `read_doc` tool
+with ID `automations` for producer kinds and daemon requirements. The producer
+wake has not been verified live. Unattended `merge` autonomy is not yet enabled
+in this release. Keep merge lands behind owner approval while the sealed gate
+security review and live unattended-land proof are pending. Use `read_doc`
+with ID `sandboxing` for sealed gate behavior and refusal guidance.
+
+Operators can open help with `F1` and search its pages with `/` (or the docked
+Help search field). Use docs MCP `read_doc` with ID `lead` for the authored Lead
+guide. `thegn lead login --help` gives command-syntax guidance.
+
 ## Hard rules
 
 - **Never edit repositories.** They are read-only to you; do not try to work

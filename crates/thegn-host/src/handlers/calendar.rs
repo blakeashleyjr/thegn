@@ -136,6 +136,31 @@ pub(crate) fn raise_reminder_on(
     claim
 }
 
+/// Claim and route a reminder from a daemon service with no terminal loop.
+/// The claim ledger remains the shared at-most-once boundary across clients.
+pub(crate) fn raise_reminder_headless_on(db: &Db, r: &DueReminder, now_ms: i64) {
+    raise_reminder_on(db, r, now_ms, |db, source_ref, message| {
+        if let Some(state) = crate::notify::global() {
+            crate::notify::record_headless(
+                db,
+                &state,
+                NotificationKind::CalendarReminder.as_str(),
+                source_ref,
+                message,
+                "",
+            );
+        } else if let Err(error) = crate::automation_events::emit(
+            db,
+            NotificationKind::CalendarReminder.as_str(),
+            source_ref,
+            message,
+            "",
+        ) {
+            tracing::debug!(target: "thegn::calendar", %error, "headless calendar reminder not recorded");
+        }
+    });
+}
+
 /// `standup in 10m — Room 3`
 fn message_for(r: &DueReminder) -> String {
     let when = match r.starts_in_mins {
@@ -256,6 +281,18 @@ mod tests {
         db.delete_notification(id).unwrap();
         assert_eq!(
             claim_reminder(&db, &source_ref, 5_002),
+            ReminderClaim::AlreadyClaimed
+        );
+    }
+
+    #[test]
+    fn headless_delivery_keeps_the_durable_at_most_once_claim() {
+        let db = Db::open_memory().unwrap();
+        let reminder = rem("headless-event", 10, "Room 3", "");
+        let source_ref = reminder.source_ref();
+        raise_reminder_headless_on(&db, &reminder, 5_000);
+        assert_eq!(
+            claim_reminder(&db, &source_ref, 5_001),
             ReminderClaim::AlreadyClaimed
         );
     }

@@ -11,10 +11,9 @@
 //! `thegn-core` coverage gate) and keeps clock/IO at the edges.
 //!
 //! Data sources differ per provider:
-//!   * **Codex** — the svc seam asks the local `codex app-server` for its
-//!     documented `account/rateLimits/read` snapshot. The rollout parser stays
-//!     here for its fixture and legacy format coverage, but is no longer the
-//!     tracker's quota source.
+//!   * **Codex** — the svc seam parses the latest admitted local rollout event
+//!     without consent, and may use the local `codex app-server` for its
+//!     documented `account/rateLimits/read` snapshot when consent is enabled.
 //!   * **Claude** — the svc seam parses Claude Code's documented status-line
 //!     JSON (`rate_limits` windows), with an explicitly consented unsupported
 //!     OAuth fallback when no usable status-line window exists.
@@ -1115,7 +1114,9 @@ pub fn parse_codex_rollup(bytes: &[u8], now: i64) -> Option<AccountUsage> {
     let rl = latest?;
     let mut windows = Vec::new();
     for (label, w) in [("session", &rl.primary), ("weekly", &rl.secondary)] {
-        if let Some(w) = w {
+        if let Some(w) = w
+            && let Some(used_percent) = w.used_percent
+        {
             // A lone primary window spanning a week is the weekly limit.
             let label = if w.window_minutes.is_some_and(|m| m >= 7 * 24 * 60) {
                 "weekly"
@@ -1124,7 +1125,7 @@ pub fn parse_codex_rollup(bytes: &[u8], now: i64) -> Option<AccountUsage> {
             };
             windows.push(UsageWindow::with_len(
                 label,
-                w.used_percent.unwrap_or(0.0) as f32,
+                used_percent as f32,
                 w.reset_at(now),
                 w.window_minutes,
             ));
@@ -2251,6 +2252,18 @@ mod tests {
         let usage = parse_codex_rollup(blob, 1_800_000_000).expect("parsed windows");
         assert_eq!(usage.windows.len(), 1);
         assert_eq!(usage.observed_at, None);
+    }
+
+    #[test]
+    fn codex_rollup_omits_partial_windows_without_a_usage_percentage() {
+        let blob = br#"{"payload":{"type":"token_count","rate_limits":{"primary":{"resets_at":1700000000},"secondary":{"used_percent":23.0}}}}"#;
+        let usage = parse_codex_rollup(blob, 1_800_000_000).expect("secondary window is usable");
+        assert_eq!(usage.windows.len(), 1);
+        assert_eq!(usage.windows[0].label, "weekly");
+        assert_eq!(usage.windows[0].used_percent, 23.0);
+
+        let partial = br#"{"payload":{"type":"token_count","rate_limits":{"primary":{"resets_at":1700000000}}}}"#;
+        assert!(parse_codex_rollup(partial, 1_800_000_000).is_none());
     }
 
     #[test]

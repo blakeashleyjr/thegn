@@ -83,7 +83,23 @@ pub fn ordered_rows(panel: &crate::panel::PanelData) -> Vec<WorkRow> {
 
 pub fn content(ctx: &SectionCtx) -> Vec<PanelRow> {
     let cols = ctx.cols;
-    let rows_data = ordered_rows(&ctx.model.panel);
+    let mut rows_data = ordered_rows(&ctx.model.panel);
+    if let Some(paths) = super::pipeline::selected_worktree_paths(ctx) {
+        rows_data.retain(|row| {
+            row.worktree_path
+                .as_deref()
+                .is_some_and(|path| paths.contains(&crate::sidebar_pipeline::path_identity(path)))
+                || row.issue_id.as_deref().is_some_and(|issue_id| {
+                    ctx.pipeline_lane.as_deref().is_some_and(|key| {
+                        issue_id.eq_ignore_ascii_case(key)
+                            || issue_id
+                                .rsplit(':')
+                                .next()
+                                .is_some_and(|issue_key| issue_key.eq_ignore_ascii_case(key))
+                    })
+                })
+        });
+    }
     let shared = thegn_core::issue::ids_shared_across_accounts(
         rows_data
             .iter()
@@ -324,6 +340,7 @@ mod spec {
             ..Default::default()
         };
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 75,
@@ -369,6 +386,7 @@ mod spec {
         };
         let cols = 40;
         let rows = content(&SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols,
@@ -406,6 +424,7 @@ mod spec {
             ..Default::default()
         };
         let narrow_rows = content(&SectionCtx {
+            pipeline_lane: None,
             model: &narrow_model,
             ui: &ui,
             cols: 20,
@@ -442,6 +461,7 @@ mod spec {
             ..Default::default()
         };
         let tagged_rows = content(&SectionCtx {
+            pipeline_lane: None,
             model: &tagged_model,
             ui: &ui,
             cols: 20,
@@ -487,6 +507,7 @@ mod spec {
             ..Default::default()
         };
         let rows = content(&SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 75,
@@ -513,6 +534,7 @@ mod spec {
             ..Default::default()
         };
         let rows = content(&SectionCtx {
+            pipeline_lane: None,
             model: &single,
             ui: &ui,
             cols: 75,
@@ -552,6 +574,7 @@ mod spec {
                 ..Default::default()
             };
             let rows = content(&SectionCtx {
+                pipeline_lane: None,
                 model: &model,
                 ui: &ui,
                 cols: 75,
@@ -600,6 +623,7 @@ mod spec {
             ..Default::default()
         };
         content(&SectionCtx {
+            pipeline_lane: None,
             model,
             ui: &ui,
             cols,
