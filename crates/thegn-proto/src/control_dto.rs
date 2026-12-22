@@ -1614,6 +1614,98 @@ pub struct PrQueueAddReply {
     pub base_branch: String,
 }
 
+/// `shares.start`: start an ingress share the service supervises.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ShareStartReq {
+    /// Absolute path of a registered worktree.
+    pub worktree: String,
+    /// The worktree-local TCP port to expose.
+    pub port: u16,
+    /// Reach intent: `public`, `team` or `peer`. Omitted uses `[share] provider`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reach: Option<String>,
+}
+
+/// Reply of `shares.start`. The share is still coming up: its URL arrives on
+/// the `shares` topic.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ShareStartReply {
+    pub worktree: String,
+    pub port: u16,
+    /// The provider that was selected (`bore`, `frp`, `tailscale`, `iroh`).
+    pub provider: String,
+    /// Whether the share is reachable from the public internet.
+    pub public: bool,
+}
+
+/// `shares.stop`: stop service-supervised shares on a worktree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ShareStopReq {
+    /// Absolute path of a registered worktree.
+    pub worktree: String,
+    /// One port; omitted stops every share on the worktree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+}
+
+/// Reply of `shares.stop`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ShareStopReply {
+    /// Ports whose share is gone and whose record was removed.
+    #[serde(default)]
+    pub stopped: Vec<u16>,
+    /// Ports whose tunnel is still tearing down; the `shares` topic reports
+    /// the end.
+    #[serde(default)]
+    pub stopping: Vec<u16>,
+    /// Ports whose tunnel could not be stopped; stop again to retry.
+    #[serde(default)]
+    pub failed: Vec<u16>,
+    /// One line for a status bar.
+    #[serde(default)]
+    pub message: String,
+}
+
+/// `forwards.add`: forward a sandbox port to a host port from the service.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ForwardAddReq {
+    /// Absolute path of a registered worktree with a running sandbox.
+    pub worktree: String,
+    /// The port inside the sandbox.
+    pub container_port: u16,
+}
+
+/// Reply of `forwards.add`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ForwardAddReply {
+    pub worktree: String,
+    pub container_port: u16,
+    /// The host port that was bound.
+    pub host_port: u16,
+    pub url: String,
+    /// Whether the host port differs from the container port.
+    pub remapped: bool,
+}
+
+/// `forwards.remove`: remove a service-supervised forward.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ForwardRemoveReq {
+    /// Absolute path of a registered worktree.
+    pub worktree: String,
+    pub container_port: u16,
+}
+
+/// Reply of `forwards.remove`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ForwardRemoveReply {
+    /// Whether a forward was running and was removed.
+    pub removed: bool,
+}
+
 /// `pr_queue.refresh`: start one refresh pass over a repository's queue.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]

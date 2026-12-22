@@ -152,6 +152,10 @@ pub static ROUTE_TYPES: &[(&str, &str, &str)] = &[
         "PrQueueRefreshReq",
         "PrQueueRefreshReply",
     ),
+    ("shares.start", "ShareStartReq", "ShareStartReply"),
+    ("shares.stop", "ShareStopReq", "ShareStopReply"),
+    ("forwards.add", "ForwardAddReq", "ForwardAddReply"),
+    ("forwards.remove", "ForwardRemoveReq", "ForwardRemoveReply"),
     ("info.get", "InfoQuery", "InfoReply"),
     (
         "placement.inspect",

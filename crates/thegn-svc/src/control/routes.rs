@@ -239,6 +239,18 @@ pub static ROUTES: &[Route] = &[
     route("/v1/pr_queue/refresh", &["pr_queue.refresh"], || {
         post(http::pr_queue_refresh)
     }),
+    route("/v1/shares/start", &["shares.start"], || {
+        post(http::shares_start)
+    }),
+    route("/v1/shares/stop", &["shares.stop"], || {
+        post(http::shares_stop)
+    }),
+    route("/v1/forwards/add", &["forwards.add"], || {
+        post(http::forwards_add)
+    }),
+    route("/v1/forwards/remove", &["forwards.remove"], || {
+        post(http::forwards_remove)
+    }),
     route("/v1/info", &["info.get"], || get(http::info_get)),
     route("/v1/ci/runs", &["ci.runs"], || get(http_ci::ci_runs)),
     route("/v1/ci/logs", &["ci.logs"], || get(http_ci::ci_logs)),
@@ -481,6 +493,10 @@ pub static API_CALLS: &[(&str, &str, &str)] = &[
     ("pr_queue.list", "GET", "/v1/pr_queue"),
     ("pr_queue.add", "POST", "/v1/pr_queue/add"),
     ("pr_queue.refresh", "POST", "/v1/pr_queue/refresh"),
+    ("shares.start", "POST", "/v1/shares/start"),
+    ("shares.stop", "POST", "/v1/shares/stop"),
+    ("forwards.add", "POST", "/v1/forwards/add"),
+    ("forwards.remove", "POST", "/v1/forwards/remove"),
     ("info.get", "GET", "/v1/info"),
     ("placement.inspect", "POST", "/v1/placement/inspect"),
     ("ci.runs", "GET", "/v1/ci/runs"),

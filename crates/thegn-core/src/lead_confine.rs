@@ -117,6 +117,8 @@ const NO_OPERATOR_UI: &str = "operator UI state (sidebar order, tray read marks)
 const NO_BINDINGS: &str =
     "account bindings choose which credentials a worktree uses; operator-only";
 const NO_POOL: &str = "resizes the remote pool the operator pays for";
+const NO_EXPOSURE: &str =
+    "changes which worktree ports are reachable from outside; the operator's call";
 const NO_INFO: &str = "the Info report describes the effective sandbox, backend and overrides the Lead is confined by; the Lead reads worktrees.list and me";
 
 /// The confinement table: one explicit row per verb. No wildcard arm, so a new
@@ -282,6 +284,9 @@ pub fn rule(verb: Verb) -> Rule {
             Rule::Refuse(NO_BINDINGS)
         }
         Verb::PoolTargetAdjust => Rule::Refuse(NO_POOL),
+        Verb::SharesStart | Verb::SharesStop | Verb::ForwardsAdd | Verb::ForwardsRemove => {
+            Rule::Refuse(NO_EXPOSURE)
+        }
         Verb::SearchReplace | Verb::SkillsSeed | Verb::ProjectNewFeature => {
             Rule::Refuse(NO_HOST_WRITE)
         }
@@ -911,6 +916,10 @@ mod tests {
         (Verb::InfoGet, Refuse),
         (Verb::PrQueueAdd, Refuse),
         (Verb::PrQueueRefresh, Refuse),
+        (Verb::SharesStart, Refuse),
+        (Verb::SharesStop, Refuse),
+        (Verb::ForwardsAdd, Refuse),
+        (Verb::ForwardsRemove, Refuse),
     ];
 
     fn kind(r: Rule) -> Kind {

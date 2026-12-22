@@ -1272,6 +1272,31 @@ pub const CATALOG: &[HostCapability] = &[
         SurfaceSet::of(&[Surface::Http, Surface::Cli]),
         "Start one refresh pass over a repository's PR queue",
     ),
+    // --- service-owned shares and forwards (THE-3715) -----------------------
+    cap(
+        "shares.start",
+        Verb::SharesStart,
+        SurfaceSet::of(&[Surface::Http, Surface::Cli]),
+        "Start an ingress share the service supervises; it stays up after every client has gone",
+    ),
+    cap(
+        "shares.stop",
+        Verb::SharesStop,
+        SurfaceSet::of(&[Surface::Http, Surface::Cli]),
+        "Stop service-supervised shares on a worktree: one port, or all",
+    ),
+    cap(
+        "forwards.add",
+        Verb::ForwardsAdd,
+        SurfaceSet::of(&[Surface::Http, Surface::Cli]),
+        "Forward a sandbox port to a host port from the service",
+    ),
+    cap(
+        "forwards.remove",
+        Verb::ForwardsRemove,
+        SurfaceSet::of(&[Surface::Http, Surface::Cli]),
+        "Remove a service-supervised port forward",
+    ),
     // --- workspace search & replace (THE-5) ---------------------------------
     // The host reuses the TUI text-search worker and guarded apply path. It is
     // exposed on HTTP and CLI only; other transports have no implementation.

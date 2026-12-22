@@ -185,6 +185,17 @@ fn wire_schema() -> serde_json::Value {
         PipelineView,
         ShareViewItem,
         SharesView,
+        PluginCountersView,
+        PluginSegmentView,
+        PluginsView,
+        ShareStartReq,
+        ShareStartReply,
+        ShareStopReq,
+        ShareStopReply,
+        ForwardAddReq,
+        ForwardAddReply,
+        ForwardRemoveReq,
+        ForwardRemoveReply,
     );
     // HTTP-only request DTOs. These exist solely as axum extractor types in
     // `control::http`, so they never reached the published contract even

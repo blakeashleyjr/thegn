@@ -681,6 +681,17 @@ pub enum Verb {
     /// Start one refresh pass over a repository's PR queue (talks to the forge;
     /// may request an auto-merge).
     PrQueueRefresh,
+    // --- service-owned shares and forwards (THE-3715) -------------------------
+    /// Start an ingress share the service supervises, so it stays up after
+    /// every client has gone. Exposes a worktree port outside the host.
+    SharesStart,
+    /// Stop service-supervised shares on a worktree (one port, or all).
+    SharesStop,
+    /// Bridge a sandbox port to a host port from the service, so the forward
+    /// outlives the client that asked for it.
+    ForwardsAdd,
+    /// Remove a service-supervised port forward.
+    ForwardsRemove,
 }
 
 impl Verb {
@@ -850,6 +861,10 @@ impl Verb {
         Verb::InfoGet,
         Verb::PrQueueAdd,
         Verb::PrQueueRefresh,
+        Verb::SharesStart,
+        Verb::SharesStop,
+        Verb::ForwardsAdd,
+        Verb::ForwardsRemove,
     ];
 
     /// Whether this verb produces a *stream* (pane output on attach, the
@@ -1004,6 +1019,9 @@ pub fn required_scope(verb: Verb) -> Scope {
         | Verb::PoolTargetAdjust
         | Verb::NotifyMarkRead
         | Verb::NotifyMarkAllRead
+        // Stopping a share or a forward only withdraws exposure.
+        | Verb::SharesStop
+        | Verb::ForwardsRemove
         | Verb::ActionsInvoke
         // THE-2878: driving an agent-only cloud worker.
         | Verb::WorkersSpawn
@@ -1074,6 +1092,10 @@ pub fn required_scope(verb: Verb) -> Scope {
         | Verb::ApprovalsResolve
         // THE-2197: restarting automations is the operator's call alone.
         | Verb::AutomationsResume
+        // Publishing a worktree port (a public URL, or a host listener into a
+        // sandbox) is a change of exposure: the operator's call.
+        | Verb::SharesStart
+        | Verb::ForwardsAdd
         // b155 (6f): killing sessions is the operator's kill switch.
         | Verb::AutomationsHalt
         // THE-2596: signing an account out and granting or revoking agent
@@ -1575,6 +1597,8 @@ mod tests {
             NotifyMarkRead,
             NotifyMarkAllRead,
             ActionsInvoke,
+            SharesStop,
+            ForwardsRemove,
         ];
         let git = [
             SearchReplace,
@@ -1629,6 +1653,9 @@ mod tests {
             // Restarting automations is the operator's call (THE-2197).
             AutomationsResume,
             AutomationsHalt,
+            // Publishing a worktree port is the operator's call (THE-3715).
+            SharesStart,
+            ForwardsAdd,
             // Account and agent-access controls are the operator's (THE-2596).
             ConnectionsAct,
         ];

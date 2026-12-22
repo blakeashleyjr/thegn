@@ -820,6 +820,58 @@ impl ControlApi for FakeApi {
             })
         })
     }
+    fn shares_start(
+        &self,
+        req: super::ShareStartReq,
+    ) -> BoxFuture<'_, ControlResult<super::ShareStartReply>> {
+        self.record(&format!(
+            "shares_start:{}:{}:{:?}",
+            req.worktree, req.port, req.reach
+        ));
+        Box::pin(async move {
+            Ok(super::ShareStartReply {
+                worktree: req.worktree,
+                port: req.port,
+                provider: "bore".into(),
+                public: true,
+            })
+        })
+    }
+    fn shares_stop(
+        &self,
+        req: super::ShareStopReq,
+    ) -> BoxFuture<'_, ControlResult<super::ShareStopReply>> {
+        self.record(&format!("shares_stop:{}:{:?}", req.worktree, req.port));
+        Box::pin(async { Ok(super::ShareStopReply::default()) })
+    }
+    fn forwards_add(
+        &self,
+        req: super::ForwardAddReq,
+    ) -> BoxFuture<'_, ControlResult<super::ForwardAddReply>> {
+        self.record(&format!(
+            "forwards_add:{}:{}",
+            req.worktree, req.container_port
+        ));
+        Box::pin(async move {
+            Ok(super::ForwardAddReply {
+                worktree: req.worktree,
+                container_port: req.container_port,
+                host_port: req.container_port,
+                url: "http://127.0.0.1:8080".into(),
+                remapped: false,
+            })
+        })
+    }
+    fn forwards_remove(
+        &self,
+        req: super::ForwardRemoveReq,
+    ) -> BoxFuture<'_, ControlResult<super::ForwardRemoveReply>> {
+        self.record(&format!(
+            "forwards_remove:{}:{}",
+            req.worktree, req.container_port
+        ));
+        Box::pin(async { Ok(super::ForwardRemoveReply { removed: true }) })
+    }
     fn info_get(
         &self,
         query: super::InfoQuery,
@@ -4168,6 +4220,12 @@ fn default_body(path: &str) -> &'static str {
         r#"{"worktree":"/w"}"#
     } else if path.contains("/pr_queue/refresh") {
         r#"{"repo":"/r"}"#
+    } else if path.contains("/shares/start") {
+        r#"{"worktree":"/w","port":3000}"#
+    } else if path.contains("/shares/stop") {
+        r#"{"worktree":"/w"}"#
+    } else if path.contains("/forwards/") {
+        r#"{"worktree":"/w","container_port":8080}"#
     } else if path.contains("/merge/add") || path.contains("/merge/clear") {
         r#"{"worktree":"/w"}"#
     } else if path.ends_with("/v1/notify") {
@@ -5004,6 +5062,39 @@ const NATIVE_ROWS: &[NativeRow] = &[
         refused_with: "write",
         body: r#"{"repo":"/r"}"#,
         recorded: "pr_queue_refresh:/r",
+    },
+    // Exposing a port is an admin decision; taking an exposure down is a write.
+    NativeRow {
+        method: "POST",
+        path: "/v1/shares/start",
+        needs: "admin",
+        refused_with: "write",
+        body: r#"{"worktree":"/w","port":3000,"reach":"team"}"#,
+        recorded: "shares_start:/w:3000:Some(\"team\")",
+    },
+    NativeRow {
+        method: "POST",
+        path: "/v1/shares/stop",
+        needs: "write",
+        refused_with: "read",
+        body: r#"{"worktree":"/w","port":3000}"#,
+        recorded: "shares_stop:/w:Some(3000)",
+    },
+    NativeRow {
+        method: "POST",
+        path: "/v1/forwards/add",
+        needs: "admin",
+        refused_with: "write",
+        body: r#"{"worktree":"/w","container_port":8080}"#,
+        recorded: "forwards_add:/w:8080",
+    },
+    NativeRow {
+        method: "POST",
+        path: "/v1/forwards/remove",
+        needs: "write",
+        refused_with: "read",
+        body: r#"{"worktree":"/w","container_port":8080}"#,
+        recorded: "forwards_remove:/w:8080",
     },
     NativeRow {
         method: "GET",
@@ -11169,6 +11260,20 @@ async fn lead_confined_pr_queue_writes_and_info_are_refused_whatever_the_scopes(
     for (path, body) in [
         ("/v1/pr_queue/add", serde_json::json!({"worktree": "/w"})),
         ("/v1/pr_queue/refresh", serde_json::json!({"repo": "/r"})),
+        // A Lead does not change which worktree ports are reachable.
+        (
+            "/v1/shares/start",
+            serde_json::json!({"worktree": "/w", "port": 3000}),
+        ),
+        ("/v1/shares/stop", serde_json::json!({"worktree": "/w"})),
+        (
+            "/v1/forwards/add",
+            serde_json::json!({"worktree": "/w", "container_port": 8080}),
+        ),
+        (
+            "/v1/forwards/remove",
+            serde_json::json!({"worktree": "/w", "container_port": 8080}),
+        ),
     ] {
         let (status, body) = post_json(&r, path, &lead, body).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {body}");

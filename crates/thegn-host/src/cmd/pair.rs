@@ -239,7 +239,7 @@ pub fn run(cfg: &Config, action: PairAction) -> Result<()> {
             for topic in &allow_topics {
                 if !is_user_view_topic_allowed(topic) {
                     anyhow::bail!(
-                        "unknown user-level view topic {topic:?} (allowed: config, weather, usage, notifications, shares, calendar:<yyyy-mm>)"
+                        "unknown user-level view topic {topic:?} (allowed: config, weather, usage, notifications, shares, plugins, calendar:<yyyy-mm>)"
                     );
                 }
             }
@@ -1206,7 +1206,7 @@ mod tests {
 fn is_user_view_topic_allowed(topic: &str) -> bool {
     matches!(
         topic,
-        "config" | "weather" | "usage" | "notifications" | "shares"
+        "config" | "weather" | "usage" | "notifications" | "shares" | "plugins"
     ) || matches!(
         thegn_core::view::TopicId::parse(topic),
         thegn_core::view::TopicId::Calendar { .. }
@@ -1224,6 +1224,7 @@ mod view_topic_tests {
         assert!(is_user_view_topic_allowed("usage"));
         assert!(is_user_view_topic_allowed("notifications"));
         assert!(is_user_view_topic_allowed("shares"));
+        assert!(is_user_view_topic_allowed("plugins"));
         assert!(is_user_view_topic_allowed("calendar:2026-03"));
         for bad in [
             "calendar:2026-3",

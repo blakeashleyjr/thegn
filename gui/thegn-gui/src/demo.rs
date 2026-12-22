@@ -878,6 +878,7 @@ impl Demo {
                         url: Some("https://demo.example.test/preview".into()),
                         expires_at_ms: None,
                         worktree: format!("{HOME}/thegn/merry-stream"),
+                        ..Default::default()
                     },
                     thegn_proto::view::ShareViewItem {
                         kind: "forward".into(),
@@ -885,6 +886,7 @@ impl Demo {
                         url: None,
                         expires_at_ms: None,
                         worktree: format!("{HOME}/thegn/quiet-river"),
+                        ..Default::default()
                     },
                 ],
                 truncated: false,

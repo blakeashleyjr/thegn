@@ -85,11 +85,15 @@ pub use thegn_core::control_dto::{
     WaitOutcome, WorkspaceAddReq, WorkspaceInfo, WorkspaceRemoveReply, WorkspaceRemoveReq,
     WorktreeInfo, WorktreeRemoveReply, WorktreeRemoveReq, WorktreeRenameReq,
 };
+pub use thegn_core::control_dto::{
+    ForwardAddReply, ForwardAddReq, ForwardRemoveReply, ForwardRemoveReq, ShareStartReply,
+    ShareStartReq, ShareStopReply, ShareStopReq,
+};
 /// Typed calendar-topic bodies are re-exported with the other control wire
 /// DTOs so HTTP, CLI and thin clients share one published schema.
 pub use thegn_core::view::{
     CalendarClockZone, CalendarDayView, CalendarEventWhen, CalendarView, PipelineRowView,
-    PipelineView, ShareViewItem, SharesView,
+    PipelineView, PluginCountersView, PluginSegmentView, PluginsView, ShareViewItem, SharesView,
 };
 
 /// Metadata-only description of one embedded or configured skill. The control
@@ -1717,6 +1721,33 @@ pub trait ControlApi: Send + Sync + 'static {
         Box::pin(async {
             Err(ControlError::Unimplemented(
                 "pr_queue.refresh is not enabled",
+            ))
+        })
+    }
+
+    /// Start an ingress share the service supervises (`shares.start`).
+    fn shares_start(&self, _req: ShareStartReq) -> BoxFuture<'_, ControlResult<ShareStartReply>> {
+        Box::pin(async { Err(ControlError::Unimplemented("shares.start is not enabled")) })
+    }
+
+    /// Stop service-supervised shares on a worktree (`shares.stop`).
+    fn shares_stop(&self, _req: ShareStopReq) -> BoxFuture<'_, ControlResult<ShareStopReply>> {
+        Box::pin(async { Err(ControlError::Unimplemented("shares.stop is not enabled")) })
+    }
+
+    /// Forward a sandbox port to a host port from the service (`forwards.add`).
+    fn forwards_add(&self, _req: ForwardAddReq) -> BoxFuture<'_, ControlResult<ForwardAddReply>> {
+        Box::pin(async { Err(ControlError::Unimplemented("forwards.add is not enabled")) })
+    }
+
+    /// Remove a service-supervised port forward (`forwards.remove`).
+    fn forwards_remove(
+        &self,
+        _req: ForwardRemoveReq,
+    ) -> BoxFuture<'_, ControlResult<ForwardRemoveReply>> {
+        Box::pin(async {
+            Err(ControlError::Unimplemented(
+                "forwards.remove is not enabled",
             ))
         })
     }
