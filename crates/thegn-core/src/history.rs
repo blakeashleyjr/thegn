@@ -175,14 +175,36 @@ impl AnsiStripper {
                 }
             },
             AnsiState::EscIntermediate => match b {
-                0x20..=0x2f => None,
-                byte if !(0x20..0x80).contains(&byte) => {
-                    self.state = AnsiState::Normal;
-                    self.consume_byte(byte)
+                0x1b => {
+                    // ESC abandons the intermediates and starts a new escape.
+                    self.state = AnsiState::Esc;
+                    None
                 }
-                _ => {
+                0x18 | 0x1a => {
+                    // CAN / SUB cancel the escape sequence.
                     self.state = AnsiState::Normal;
                     None
+                }
+                0x20..=0x2f => None,
+                0x30..=0x7e => {
+                    // Final byte: the whole escape sequence is consumed.
+                    self.state = AnsiState::Normal;
+                    None
+                }
+                0x7f => None,
+                b if b < 0x20 => {
+                    // Ordinary C0 controls execute without leaving the escape
+                    // intermediate state, matching the terminal parser.
+                    match b {
+                        b'\n' => Some(AnsiEvent::Newline),
+                        b'\r' => Some(AnsiEvent::CarriageReturn),
+                        b'\t' => Some(AnsiEvent::Byte(b)),
+                        _ => None,
+                    }
+                }
+                byte => {
+                    self.state = AnsiState::Normal;
+                    self.consume_byte(byte)
                 }
             },
             AnsiState::Csi => {
@@ -653,9 +675,13 @@ mod tests {
         assert_eq!(strip("\x1b$(Bplain"), "plain");
         assert_eq!(strip("\x1b$Bplain"), "plain");
         assert_eq!(strip("\x1b Fok"), "ok");
-        // A C0 control or ESC inside the intermediates is reprocessed.
-        assert_eq!(strip("\x1b(\nnext"), "\nnext");
+        // Ordinary C0 controls keep the intermediates and still emit their
+        // event; DEL is ignored; ESC restarts and CAN / SUB cancel.
+        assert_eq!(strip("\x1b(\nBnext"), "\nnext");
+        assert_eq!(strip("\x1b$(\x7fBplain"), "plain");
         assert_eq!(strip("\x1b(\x1b[31mred"), "red");
+        assert_eq!(strip("\x1b(\x18next"), "next");
+        assert_eq!(strip("\x1b(\x1anext"), "next");
     }
 
     /// Regression: CAN / SUB inside an OSC string did not cancel it, so all
