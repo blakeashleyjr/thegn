@@ -59,6 +59,15 @@ static WRITE_LOCK: Mutex<()> = Mutex::new(());
 /// share a pid). See `save`.
 static WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// Count of default-path snapshot reads by the consumer APIs (`read_states`,
+/// `read_entries`), so a test can prove a hydration does not re-read them.
+static SNAPSHOT_LOADS: AtomicU64 = AtomicU64::new(0);
+
+/// How many consumer reads of the default activity snapshot this process made.
+pub fn snapshot_load_count() -> u64 {
+    SNAPSHOT_LOADS.load(Ordering::Relaxed)
+}
+
 /// Polls closer together than this reuse the previous scan.
 const MIN_SCAN_INTERVAL_SECS: f64 = 1.0;
 
@@ -138,6 +147,7 @@ fn state_path() -> PathBuf {
 /// `"waiting"`, `"read"`, `"none"`). Corrupt or missing snapshots recover from
 /// the last-good backup when one is available.
 pub fn read_states() -> BTreeMap<String, String> {
+    SNAPSHOT_LOADS.fetch_add(1, Ordering::Relaxed);
     read_states_at(&state_path())
 }
 
@@ -173,6 +183,7 @@ pub struct ActivityEntry {
 /// Read the latest activity entries as `worktree_path -> entry`. Corrupt or
 /// missing snapshots recover from the last-good backup when one is available.
 pub fn read_entries() -> BTreeMap<String, ActivityEntry> {
+    SNAPSHOT_LOADS.fetch_add(1, Ordering::Relaxed);
     read_entries_at(&state_path())
 }
 

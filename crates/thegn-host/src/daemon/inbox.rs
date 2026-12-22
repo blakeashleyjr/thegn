@@ -351,7 +351,7 @@ mod tests {
         use super::reply_sink;
         use thegn_core::config::PushConfig;
         use thegn_core::config_push::PushSinkConfig;
-        use thegn_svc::push::{PushProvider, provider_for_sink};
+        use thegn_svc::push::provider_for_sink;
 
         let named = PushConfig {
             kind: thegn_core::config::PushKind::Ntfy,

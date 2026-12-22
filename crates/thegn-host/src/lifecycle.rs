@@ -199,12 +199,17 @@ pub fn reconcile(
     app_cfg: &thegn_core::config::Config,
     cfg: &LifecycleConfig,
     locations: &WorktreeLocations,
+    activity: &std::collections::BTreeMap<String, thegn_core::activity::ActivityEntry>,
 ) {
     if !cfg.enabled {
         return;
     }
     let now = Instant::now();
-    let states = thegn_core::activity::read_states();
+    // Tab-keyed busy lookup derived from the hydration's one snapshot read.
+    let states: std::collections::BTreeMap<String, String> = activity
+        .values()
+        .map(|e| (e.tab.clone(), e.state.clone()))
+        .collect();
     let active_path: Option<String> = session.active_group().map(|g| g.path.clone());
 
     let mut reg = lock_recover(last_active());

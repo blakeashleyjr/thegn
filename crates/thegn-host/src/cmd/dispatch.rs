@@ -3172,6 +3172,7 @@ fn reap(cfg: &Config, apply: bool, json: bool) -> Result<()> {
     apply_reap_plan_with_output(&db, &plan, &run_refs, &evidence, !json)
 }
 
+#[cfg(test)]
 pub(crate) fn apply_reap_plan(
     db: &Db,
     plan: &[pipeline_reap::Reap],

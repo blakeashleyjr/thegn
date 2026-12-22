@@ -406,6 +406,40 @@ fn dormant_missing_checkout_membership_is_cached_until_prune_probe_refresh() {
     );
 }
 
+/// THE-3806: one hydration reads the activity snapshot once (after the FSM
+/// poll) and hands the same entries to the lifecycle and attention consumers.
+#[test]
+fn hydration_reads_activity_snapshot_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let _env = thegn_core::testenv::EnvGuard::set(&[(
+        "THEGN_DIR",
+        dir.path().to_str().unwrap(),
+    )]);
+    let db = thegn_core::db::Db::open_memory().unwrap();
+    db.put_worktree("app/home", "/tmp/repo", "/tmp/app", "main", None, None)
+        .unwrap();
+    let session = one_tab_session();
+    let cfg = thegn_core::config::Config::default();
+    let lifecycle = thegn_core::config::LifecycleConfig::default();
+    assert!(lifecycle.enabled);
+
+    let before = thegn_core::activity::snapshot_load_count();
+    let _status = super::collect_sidebar_status(
+        &session,
+        &db,
+        &cfg,
+        &[],
+        &[],
+        &lifecycle,
+        &std::collections::HashMap::new(),
+    );
+    assert_eq!(
+        thegn_core::activity::snapshot_load_count() - before,
+        1,
+        "hydration must read activity.json once and share it with lifecycle and attention"
+    );
+}
+
 #[test]
 fn review_issue_identity_retains_host_and_marks_legacy_rows_ambiguous() {
     assert_eq!(
