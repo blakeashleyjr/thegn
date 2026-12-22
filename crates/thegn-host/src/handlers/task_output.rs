@@ -17,6 +17,11 @@ const TASK_FILENAME_PREFIX_BYTES: usize = MAX_TASK_FILENAME_BYTES - 17;
 /// Sanitize a repo-controlled task name into a single safe filename segment:
 /// keep only `[A-Za-z0-9._-]`, collapse everything else to `_`, cap the length,
 /// and never let the result be empty or a `.`/`..` traversal.
+///
+/// Distinct names map to distinct files: whenever the mapping is lossy (a
+/// character was replaced, or the name was truncated) a hash of the original
+/// name is appended, so `test:unit` and `test/unit` do not overwrite each
+/// other's dump. A name that is already safe and short is kept verbatim.
 pub(crate) fn safe_task_filename(name: &str) -> String {
     let sanitized: String = name
         .chars()
@@ -28,13 +33,15 @@ pub(crate) fn safe_task_filename(name: &str) -> String {
             }
         })
         .collect();
-    let mut out = if sanitized.len() > MAX_TASK_FILENAME_BYTES {
+    let mut out = if sanitized != name || sanitized.len() > MAX_TASK_FILENAME_BYTES {
         use std::hash::{Hash, Hasher};
 
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         name.hash(&mut hasher);
         let suffix = format!("-{:016x}", hasher.finish());
-        format!("{}{}", &sanitized[..TASK_FILENAME_PREFIX_BYTES], suffix)
+        // `sanitized` is pure ASCII, so any byte offset is a char boundary.
+        let keep = sanitized.len().min(TASK_FILENAME_PREFIX_BYTES);
+        format!("{}{}", &sanitized[..keep], suffix)
     } else {
         sanitized
     };
@@ -106,6 +113,35 @@ mod tests {
         assert_eq!(safe_task_filename(""), "task");
         assert_eq!(safe_task_filename("."), "task");
         assert_eq!(safe_task_filename(".."), "task");
+    }
+
+    /// Short names that differ only in characters the sanitizer replaces must
+    /// still get distinct dump files: before the fix `test:unit`, `test/unit`
+    /// and `test unit` all became `test_unit`, so dumping one task's output
+    /// overwrote the other's (and a quick second `o` opened the wrong output).
+    #[test]
+    fn safe_task_filename_keeps_lossy_short_names_distinct() {
+        let names = ["test:unit", "test/unit", "test unit", "test_unit"];
+        let files: std::collections::HashSet<String> =
+            names.iter().map(|n| safe_task_filename(n)).collect();
+        assert_eq!(files.len(), names.len(), "collision among {files:?}");
+        for file in &files {
+            assert!(
+                file.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')),
+                "only safe chars remain: {file}"
+            );
+            assert!(file.len() <= MAX_TASK_FILENAME_BYTES);
+        }
+        // Stable for one name, so re-dumping a task reuses its file.
+        assert_eq!(
+            safe_task_filename("test:unit"),
+            safe_task_filename("test:unit")
+        );
+        // A lossy name that is also long keeps the cap.
+        assert!(
+            safe_task_filename(&format!("{}:", "x".repeat(400))).len() <= MAX_TASK_FILENAME_BYTES
+        );
     }
 
     /// A very long (repo-controlled) task name must still produce a writable
