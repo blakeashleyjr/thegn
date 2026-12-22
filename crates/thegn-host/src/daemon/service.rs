@@ -1970,6 +1970,7 @@ impl DaemonService {
         &self,
         rx: &mut broadcast::Receiver<Arc<EventFrame>>,
         session: &str,
+        exit_result: Option<Arc<std::sync::Mutex<Option<Option<i32>>>>>,
     ) -> WaitOutcome {
         loop {
             match rx.recv().await {
@@ -1988,8 +1989,16 @@ impl DaemonService {
                     }
                 }
                 // A lag may have skipped this session's exit frame, and a
-                // corpse sends no other, so level-check now (THE-3646).
+                // corpse sends no other. Check the retained result first so
+                // an evicted tombstone does not lose the code, then
+                // level-check (THE-3646).
                 Err(broadcast::error::RecvError::Lagged(_)) => {
+                    if let Some(out) = exit_result
+                        .as_deref()
+                        .and_then(Self::retained_exit)
+                    {
+                        return out;
+                    }
                     if let Some(out) = self.exit_level_check(session).await {
                         return out;
                     }
@@ -4920,7 +4929,8 @@ impl ControlApi for DaemonService {
                     if sent.is_err() {
                         // If the tombstone is not visible yet, wait for the
                         // actor's exit frame; publication follows the tombstone.
-                        let feed = self.exited_after_live_feed(&mut rx, session);
+                        let feed =
+                            self.exited_after_live_feed(&mut rx, session, exit_result.clone());
                         return Ok(with_timeout(feed, timeout_ms, "output_matches").await);
                     }
 
@@ -4945,7 +4955,14 @@ impl ControlApi for DaemonService {
                             // exit frame only if it is not visible yet.
                             Err(_) => match self.tombstone(session).await {
                                 Some(t) => Self::exited_outcome(&t),
-                                None => self.exited_after_live_feed(&mut rx, session).await,
+                                None => {
+                                    self.exited_after_live_feed(
+                                        &mut rx,
+                                        session,
+                                        exit_result.clone(),
+                                    )
+                                    .await
+                                }
                             },
                         }
                     };
@@ -13955,13 +13972,62 @@ esac
 
         let out = tokio::time::timeout(
             std::time::Duration::from_secs(2),
-            svc.exited_after_live_feed(&mut rx, "s1"),
+            svc.exited_after_live_feed(&mut rx, "s1", None),
         )
         .await
         .expect("a lagged fallback must not block past the dropped exit frame");
         assert!(out.matched);
         assert_eq!(out.condition, "exited");
         assert_eq!(out.exit_code, Some(5));
+    }
+
+    /// THE-3646: if the exit frame is skipped, the tombstone is later evicted
+    /// from the graveyard, and the closed live entry remains in `sessions`, the
+    /// output-match fallback still resolves with the retained exit code.
+    #[tokio::test]
+    async fn an_output_match_wait_resolves_from_the_retained_exit_when_the_tombstone_is_evicted() {
+        let capacity = 4;
+        let (svc, rx) =
+            service_with_feed_capacity(0, thegn_core::config::Config::default(), capacity);
+        drop(rx);
+        let svc = Arc::new(svc);
+        let (msg_tx, mut msg_rx) = mpsc::channel(4);
+        svc.sessions
+            .lock()
+            .await
+            .insert("s1".into(), fake_live_entry(msg_tx, "s1"));
+        let actor_svc = Arc::clone(&svc);
+        let actor = tokio::spawn(async move {
+            let Some(SessionMsg::WatchOutput { reply, .. }) = msg_rx.recv().await else {
+                panic!("the wait must register a matcher");
+            };
+            die_under_a_flood(&actor_svc, &mut msg_rx, "s1", Some(9), capacity * 4).await;
+            drop(reply);
+        });
+
+        let waiter = park_wait(
+            &svc,
+            "s1",
+            WaitCondition::OutputMatches {
+                regex: "NEVER".into(),
+            },
+        )
+        .await;
+        assert!(!waiter.is_finished(), "the session is still live");
+        actor.await.expect("actor drains the matcher");
+
+        let out = waiter.await.expect("join").expect("wait resolves");
+        assert!(out.matched, "the lagged waiter must not time out");
+        assert_eq!(out.condition, "exited");
+        assert_eq!(out.exit_code, Some(9));
+        assert!(
+            svc.tombstone("s1").await.is_none(),
+            "the graveyard evicted the target"
+        );
+        assert!(
+            svc.sessions.lock().await.contains_key("s1"),
+            "the live entry remains"
+        );
     }
 
     /// THE-3646: the agent-state waits (`idle`/`blocked`/`done`) resolve as
