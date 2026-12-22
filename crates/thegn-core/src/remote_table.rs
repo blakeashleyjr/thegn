@@ -220,13 +220,20 @@ pub fn rows_from_fleet(
         });
     }
     for rec in &view.missing {
+        let keyed = fleet_cost::FleetRow {
+            provider: rec.provider.clone(),
+            env: rec.env.clone(),
+            id: rec.id.clone(),
+            worktree: Some(rec.worktree.clone()),
+            ..Default::default()
+        };
         out.push(RemoteRow {
             key: format!("{}/{}", rec.provider, rec.id),
             name: rec.id.clone(),
             provider: rec.provider.clone(),
             worktree: Some(rec.worktree.clone()),
             state: RowState::Gone,
-            reading: None,
+            reading: key_of(&keyed).and_then(|k| health.reading(&k)),
             burn_per_hour: None,
             today: None,
             mtd: None,
@@ -281,7 +288,10 @@ impl RemoteRow {
     pub fn flagged(&self) -> bool {
         self.over_budget
             || self.reading.as_ref().is_some_and(|r| {
-                r.warning.is_some() || r.sample.as_ref().is_some_and(|s| !s.oom_kills.is_empty())
+                r.warning.is_some()
+                    || r.sample.as_ref().is_some_and(|s| {
+                        !s.oom_kills.is_empty() || s.cgroup_oom_kills.is_some_and(|n| n > 0)
+                    })
             })
     }
 
@@ -1021,6 +1031,36 @@ mod tests {
         assert!(rows[0].live());
         assert_eq!(rows[1].state, RowState::Gone);
         assert!(!rows[1].live());
+    }
+
+    #[test]
+    fn gone_remote_keeps_its_last_health_sample() {
+        use crate::placement::fleet_cost::{FleetRow, RecordedSandbox};
+        let view = FleetView {
+            missing: vec![RecordedSandbox {
+                worktree: "/wt/b".into(),
+                provider: "sprites".into(),
+                env: "e".into(),
+                id: "s2".into(),
+            }],
+            ..Default::default()
+        };
+        let cache = HealthCache::default();
+        cache.record("/wt/b", sample(0.1, 10, 10), NOW, None, Some(3600));
+        let key_of = |r: &FleetRow| r.worktree.clone();
+        let rows = rows_from_fleet(&view, &FleetCost::default(), &cache, &key_of);
+        assert_eq!(rows[0].state, RowState::Gone);
+        assert!(rows[0].reading.is_some(), "a gone remote keeps its last sample");
+        assert!(!rows[0].live());
+    }
+
+    #[test]
+    fn cgroup_oom_counter_flags_a_row_without_kernel_log_lines() {
+        let t = Thresholds::default();
+        let s = HealthSample { cgroup_oom_kills: Some(1), ..Default::default() };
+        let r = row("a", RowState::Run, Some(s));
+        assert!(r.flagged());
+        assert_eq!(r.severity(&t, NOW), Severity::Warn);
     }
 
     #[test]

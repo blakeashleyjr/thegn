@@ -1,1 +1,5 @@
-Use the current RootedDir::read_regular API for both anchored builder image digests, preserving the held-parent security behavior covered by the swap regression test.
+fix(core): resolve separate git dirs and count cgroup OOM evidence
+
+Bug hunt over thegn-core remote_health, remote_table, remote_tune, repo, repo_map and repo_trust. Five small fixes: main_worktree now returns the working tree (not the admin directory) for a repo with a separate git dir or submodule; health level, restart pressure and row flags now treat a positive cgroup oom_kill counter as OOM evidence when dmesg is unreadable; parse_probe rejects interspersed-garbage net lines and negative psi values; cpu_series treats cpus=0 as unknown like load_per_core; and rows_from_fleet keeps the cached sample of recorded-but-gone remotes. Each fix has a regression test. Remaining larger issues (same-boot counter-only OOM events, subdirectory git fallback for separate git dirs, blocking metadata reads, CLI loading gone rows, rate unit boundary, cgroup max without current) are listed in .lane/report.md.
+
+Refs: HUNT2-bug-core-85

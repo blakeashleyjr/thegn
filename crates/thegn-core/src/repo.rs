@@ -247,13 +247,14 @@ fn root_of_common_dir(common: PathBuf) -> PathBuf {
     common
 }
 
-/// What `git rev-parse --path-format=absolute --git-common-dir` would answer
-/// for a worktree root, read from the admin files: `<dir>/.git` as a directory
-/// is the common dir; a `.git` file names the per-worktree git dir, whose
-/// `commondir` file points at the common dir (a submodule's git dir has none
-/// and is its own common dir). The result is canonicalised, as git's absolute
-/// path format is. `None` when `<dir>/.git` is absent or the layout is not one
-/// git would accept (no `HEAD`, no `objects`/`refs` in the common dir), so the
+/// The main worktree root for a worktree root, read from the admin files:
+/// `<dir>/.git` as a directory is the common dir; a `.git` file names the
+/// per-worktree git dir, whose `commondir` file points at the common dir. A
+/// git dir with no `commondir` (a separate git dir or submodule) belongs to
+/// this checkout itself, so the working tree root is returned rather than the
+/// admin directory path. The result is canonicalised, as git's absolute path
+/// format is. `None` when `<dir>/.git` is absent or the layout is not one git
+/// would accept (no `HEAD`, no `objects`/`refs` in the common dir), so the
 /// caller asks git instead of guessing.
 fn main_worktree_from_files(dir: &Path) -> Option<PathBuf> {
     let gitdir = git_memo::git_dir(dir)?;
@@ -276,7 +277,16 @@ fn main_worktree_from_files(dir: &Path) -> Option<PathBuf> {
                     gitdir.join(target)
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => gitdir,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // No `commondir`: this checkout (separate git dir or
+                // submodule) is its own main worktree. Verify its admin dir
+                // and return the working tree, not the admin directory path.
+                let common = std::fs::canonicalize(&gitdir).ok()?;
+                if !(common.join("objects").is_dir() && common.join("refs").is_dir()) {
+                    return None;
+                }
+                return std::fs::canonicalize(dir).ok();
+            }
             Err(_) => return None,
         }
     };
@@ -1253,6 +1263,26 @@ mod tests {
         let fake = base.join("fake");
         std::fs::create_dir_all(fake.join(".git")).unwrap();
         assert_eq!(main_worktree_from_files(&fake), None);
+    }
+
+    #[test]
+    fn main_worktree_of_a_separate_git_dir_is_the_working_tree() {
+        let scratch = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(scratch.path()).unwrap();
+        let worktree = base.join("worktree");
+        let admin = base.join("admin");
+        std::fs::create_dir(&worktree).unwrap();
+        std::fs::create_dir_all(admin.join("objects")).unwrap();
+        std::fs::create_dir_all(admin.join("refs")).unwrap();
+        std::fs::write(admin.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(worktree.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
+
+        assert_eq!(
+            main_worktree_from_files(&worktree),
+            Some(worktree.clone()),
+            "a git dir without commondir must resolve to the working tree"
+        );
+        assert_eq!(main_worktree(&worktree), Some(worktree));
     }
 
     #[test]
