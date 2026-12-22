@@ -340,12 +340,11 @@ pub(crate) fn provision_worktree_on_host(
             &repo_root, worktree, worktree,
         ));
 
-    with_sealed_scrub(
-        &mut plan,
-        sealed,
-        home.as_ref().map(String::as_str).map_err(String::as_str),
-        &host_dotfile_digests(&host_home, &host_dotfiles, &selected_dotfiles),
-    );
+    // The scrub step is planned without digests: the generation hashes a
+    // constant tag for it, so reading and hashing every host dotfile is only
+    // needed once the marker probe says this generation must run.
+    let home_ref = home.as_ref().map(String::as_str).map_err(String::as_str);
+    with_sealed_scrub(&mut plan, sealed, home_ref, &[]);
 
     // The pane-entry hook is derived purely — compute it even when the marker
     // probe refuses an unexpected marker or short-circuits the replay.
@@ -377,6 +376,9 @@ pub(crate) fn provision_worktree_on_host(
     if already {
         return init;
     }
+    complete_sealed_scrub(&mut plan, home_ref, || {
+        host_dotfile_digests(&host_home, &host_dotfiles, &selected_dotfiles)
+    });
     if sealed && (home_cfg.atuin || dropped_dotfiles > 0) {
         thegn_core::msg::warn(&format!(
             "host worktree pipeline: sealed profile: [sandbox.home] atuin ({}) and dotfiles ({dropped_dotfiles}) are not applied (they are credentials/host $HOME)",
@@ -776,6 +778,24 @@ fn with_sealed_scrub(
                 kind: StepKind::Exec(script),
             },
         );
+    }
+}
+
+/// Fill a planned sealed scrub step with the host dotfile digests. Called only
+/// once the marker probe says the plan must run, so an already-provisioned
+/// open never reads or hashes host dotfiles. `dotfiles` runs only when the plan
+/// has a scrub step and the container home is usable; the step id, and so the
+/// provision generation, is unchanged.
+fn complete_sealed_scrub(
+    plan: &mut EnvPlan,
+    home: Result<&str, &str>,
+    dotfiles: impl FnOnce() -> Vec<(String, String)>,
+) {
+    let Ok(home) = home else {
+        return;
+    };
+    if let Some(step) = plan.steps.iter_mut().find(|s| s.id == SEALED_SCRUB_STEP) {
+        step.kind = StepKind::Exec(sealed_scrub_script(home, &dotfiles()));
     }
 }
 
@@ -1612,6 +1632,46 @@ mod tests {
         assert_eq!(
             provision_generation(&with, None),
             provision_generation(&other, None)
+        );
+    }
+
+    #[test]
+    fn sealed_scrub_digests_are_computed_only_when_the_plan_runs() {
+        // Unsealed plans and an unusable home never read host dotfiles.
+        let mut unsealed = personal_plan(vec![], false);
+        let before = unsealed.clone();
+        complete_sealed_scrub(&mut unsealed, Ok("/home/u"), || {
+            panic!("no scrub step planned: host dotfiles must not be hashed")
+        });
+        assert_eq!(
+            provision_generation(&unsealed, None),
+            provision_generation(&before, None)
+        );
+        let mut no_home = personal_plan(vec![], false);
+        with_sealed_scrub(&mut no_home, true, Err("probe failed"), &[]);
+        complete_sealed_scrub(&mut no_home, Err("probe failed"), || {
+            panic!("unusable home: host dotfiles must not be hashed")
+        });
+        assert!(matches!(&no_home.steps[0].kind, StepKind::Exec(s) if s.contains("probe failed")));
+
+        // The marker generation is taken from the digest-free plan, and filling
+        // the digests in afterwards must not move it.
+        let mut plan = personal_plan(vec![], false);
+        with_sealed_scrub(&mut plan, true, Ok("/home/u"), &[]);
+        let generation = provision_generation(&plan, None);
+        let mut calls = 0;
+        complete_sealed_scrub(&mut plan, Ok("/home/u"), || {
+            calls += 1;
+            vec![entry(".zshrc", "z")]
+        });
+        assert_eq!(calls, 1);
+        assert_eq!(provision_generation(&plan, None), generation);
+        let mut eager = personal_plan(vec![], false);
+        with_sealed_scrub(&mut eager, true, Ok("/home/u"), &[entry(".zshrc", "z")]);
+        assert_eq!(
+            format!("{:?}", plan.steps[0].kind),
+            format!("{:?}", eager.steps[0].kind),
+            "the deferred script must equal the eagerly built one"
         );
     }
 
