@@ -242,12 +242,13 @@ fn build_report(
     mut target: InfoTarget,
     facts: LiveFacts,
 ) -> anyhow::Result<InfoReport> {
+    // One connection for both the target lookup and the report.
+    let db = thegn_core::db::Db::open()?;
     if target.repo_root.is_empty() {
         let worktree = target
             .worktree
             .clone()
             .ok_or_else(|| anyhow::anyhow!("Info target has no worktree path"))?;
-        let db = thegn_core::db::Db::open()?;
         target = thegn_core::info_facts::resolve_target(
             &db,
             None,
@@ -255,11 +256,12 @@ fn build_report(
             Path::new(&worktree),
         )?;
     }
-    crate::cmd::info::gather(
+    crate::cmd::info::gather_with_db(
         cfg,
         Some(crate::hydrate::config_source_path().unwrap_or_else(thegn_core::config::Config::path)),
         &target,
         facts,
+        &db,
     )
 }
 
@@ -457,6 +459,32 @@ mod tests {
             overrides: vec![],
             notes: vec![],
         }
+    }
+
+    /// Regression: a sidebar row without a repo root resolved its target on
+    /// one connection, dropped it, and opened another for the report.
+    #[test]
+    fn build_report_resolves_and_gathers_on_one_connection() {
+        let _state = crate::testenv::IsolatedState::new();
+        let (_dir, root) = crate::cmd::info::seed_worktree_fixture();
+
+        let before = thegn_core::db_open_stats::total_opens();
+        let report = build_report(
+            &Config::default(),
+            InfoTarget {
+                repo_root: String::new(),
+                worktree: Some(root.clone()),
+            },
+            LiveFacts::default(),
+        )
+        .unwrap();
+        assert_eq!(report.target.repo_root, root);
+        assert_eq!(
+            thegn_core::db_open_stats::total_opens() - before,
+            1,
+            // This exact count relies on nextest running each test in its own process.
+            "one Info report must open the state database once"
+        );
     }
 
     #[test]

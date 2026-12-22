@@ -32,6 +32,8 @@ thread_local! {
     static PROC_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static PROC_DIR_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static GLOBAL_PROC_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static MERGE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static MERGE_HASH_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static REPARENT_AFTER_CHILDREN_READ: std::cell::RefCell<
         Option<(std::path::PathBuf, std::path::PathBuf, String)>,
     > = const { std::cell::RefCell::new(None) };
@@ -62,7 +64,12 @@ fn proc_read_dir(path: &Path) -> io::Result<std::fs::ReadDir> {
 fn proc_read_to_string(path: &Path) -> io::Result<String> {
     #[cfg(test)]
     PROC_READS.with(|reads| reads.set(reads.get().saturating_add(1)));
-    let contents = std::fs::read_to_string(path)?;
+    let bytes = std::fs::read(path)?;
+    // `/proc/<pid>/stat` embeds the process comm inside parentheses, and the
+    // kernel allows arbitrary non-UTF-8 bytes there (for example a program
+    // name that is not valid UTF-8). Only the ASCII fields after the last
+    // `)` are parsed, so replacement characters in the comm are harmless.
+    let contents = String::from_utf8_lossy(&bytes).into_owned();
     #[cfg(test)]
     REPARENT_AFTER_CHILDREN_READ.with(|reparent| {
         let mut reparent = reparent.borrow_mut();
@@ -78,14 +85,18 @@ fn proc_read_to_string(path: &Path) -> io::Result<String> {
 }
 
 #[cfg(target_os = "linux")]
+fn proc_stat_fields(stat: &str) -> Option<std::str::SplitWhitespace<'_>> {
+    stat.rsplit_once(')')
+        .map(|(_, rest)| rest.split_whitespace())
+}
+
+#[cfg(target_os = "linux")]
 fn proc_stat_ppid_start(stat: &str) -> Option<(libc::pid_t, u64)> {
-    let fields = stat
-        .rsplit_once(')')?
-        .1
-        .split_whitespace()
-        .collect::<Vec<_>>();
-    let ppid = fields.get(1)?.parse().ok()?;
-    let start_time = fields.get(19)?.parse().ok()?;
+    let mut fields = proc_stat_fields(stat)?;
+    let _state = fields.next()?;
+    let ppid = fields.next()?.parse().ok()?;
+    // Consumed index 0 (state) and 1 (ppid); the 19th field follows index 2.
+    let start_time = fields.nth(17)?.parse().ok()?;
     Some((ppid, start_time))
 }
 
@@ -342,28 +353,80 @@ pub(crate) fn global_proc_scans_for_test() -> usize {
 /// only grows during a run, so the cap warning fires once: on the merge that
 /// fills it.
 pub(crate) fn merge_tracked(into: &mut Vec<(libc::pid_t, u64)>, fresh: Vec<(libc::pid_t, u64)>) {
-    if fresh.is_empty() {
+    #[cfg(all(test, target_os = "linux"))]
+    MERGE_CALLS.with(|calls| calls.set(calls.get().saturating_add(1)));
+    if fresh.is_empty() || into.len() >= MAX_TRACKED_DESCENDANTS {
         return;
     }
-    let was_full = into.len() >= MAX_TRACKED_DESCENDANTS;
-    let mut seen = into
-        .iter()
-        .copied()
-        .collect::<std::collections::HashSet<_>>();
+    // Periodic snapshots usually repeat the already-tracked set. A small
+    // snapshot checks membership directly instead of hashing the whole set on
+    // every refresh; large snapshots, or ones that would grow the set a lot,
+    // still get O(n + m) merge accounting.
+    let use_hash = fresh.len().saturating_mul(into.len().saturating_add(fresh.len())) > 16_384;
+    #[cfg(all(test, target_os = "linux"))]
+    if use_hash {
+        MERGE_HASH_CALLS.with(|calls| calls.set(calls.get().saturating_add(1)));
+    }
+    let mut seen = use_hash.then(|| into.iter().copied().collect::<std::collections::HashSet<_>>());
     for entry in fresh {
         if into.len() >= MAX_TRACKED_DESCENDANTS {
             break;
         }
-        if seen.insert(entry) {
+        let is_new = match seen.as_mut() {
+            Some(seen) => seen.insert(entry),
+            None => !into.contains(&entry),
+        };
+        if is_new {
             into.push(entry);
         }
     }
-    if !was_full && into.len() >= MAX_TRACKED_DESCENDANTS {
+    if into.len() >= MAX_TRACKED_DESCENDANTS {
         tracing::warn!(
             target: "thegn::plugin",
             limit = MAX_TRACKED_DESCENDANTS,
             "plugin tracked-descendant set reached its process limit"
         );
+    }
+}
+
+/// Walk each disjoint tracked root and merge the snapshots in bounded batches,
+/// so refreshing many roots does not rehash the growing set after every root.
+#[cfg(target_os = "linux")]
+fn merge_descendant_roots(
+    into: &mut Vec<(libc::pid_t, u64)>,
+    roots: impl IntoIterator<Item = libc::pid_t>,
+    mut walk: impl FnMut(libc::pid_t) -> Vec<(libc::pid_t, u64)>,
+) {
+    let mut fresh = Vec::new();
+    for pid in roots {
+        if into.len() >= MAX_TRACKED_DESCENDANTS {
+            break;
+        }
+        fresh.extend(walk(pid));
+        if fresh.len() >= MAX_TRACKED_DESCENDANTS {
+            merge_tracked(into, std::mem::take(&mut fresh));
+        }
+    }
+    merge_tracked(into, fresh);
+}
+
+#[cfg(target_os = "linux")]
+/// Merge the final shutdown descendant snapshot without the periodic tracking
+/// cap. Fresh shutdown targets must still be signalled and retained for the
+/// descendant wait even when earlier tracking has filled the set, alongside
+/// identities already retained there.
+fn merge_shutdown_tracked(
+    into: &mut Vec<(libc::pid_t, u64)>,
+    fresh: Vec<(libc::pid_t, u64)>,
+) {
+    let mut seen = into
+        .iter()
+        .copied()
+        .collect::<std::collections::HashSet<_>>();
+    for entry in fresh {
+        if seen.insert(entry) {
+            into.push(entry);
+        }
     }
 }
 
@@ -423,14 +486,14 @@ fn tracked_descendant_alive(pids: &[(libc::pid_t, u64)]) -> bool {
         else {
             return false;
         };
-        let Some(rest) = stat.rsplit_once(')').map(|(_, rest)| rest) else {
+        let Some(mut fields) = proc_stat_fields(&stat) else {
             return false;
         };
-        let fields = rest.split_whitespace().collect::<Vec<_>>();
-        fields
-            .first()
-            .is_some_and(|state| !matches!(*state, "Z" | "X"))
-            && fields.get(19).and_then(|f| f.parse::<u64>().ok()) == Some(start_time)
+        if fields.next().is_none_or(|state| matches!(state, "Z" | "X")) {
+            return false;
+        }
+        // Consumed index 0 (state); the 19th field follows index 1.
+        fields.nth(18).and_then(|f| f.parse::<u64>().ok()) == Some(start_time)
     })
 }
 
@@ -457,16 +520,17 @@ fn tracked_live_in_group_in(
         let Ok(stat) = proc_read_to_string(&proc_root.join(pid.to_string()).join("stat")) else {
             return false;
         };
-        let Some(rest) = stat.rsplit_once(')').map(|(_, rest)| rest) else {
+        let Some(mut fields) = proc_stat_fields(&stat) else {
             return false;
         };
-        let fields = rest.split_whitespace().collect::<Vec<_>>();
-        let live = fields
-            .first()
-            .is_some_and(|state| !matches!(*state, "Z" | "X"));
-        let in_group = fields.get(2).and_then(|f| f.parse::<libc::pid_t>().ok()) == Some(pgid);
-        let same_start = fields.get(19).and_then(|f| f.parse::<u64>().ok()) == Some(start_time);
-        live && in_group && same_start
+        if fields.next().is_none_or(|state| matches!(state, "Z" | "X")) {
+            return false;
+        }
+        // Consumed index 0 (state); next is index 1 (ppid), then 2 (pgrp).
+        let in_group = fields.nth(1).and_then(|f| f.parse::<libc::pid_t>().ok()) == Some(pgid);
+        // After index 2, 16 fields later is index 19 (start time).
+        let same_start = fields.nth(16).and_then(|f| f.parse::<u64>().ok()) == Some(start_time);
+        in_group && same_start
     })
 }
 
@@ -924,9 +988,8 @@ impl Leader {
         };
         #[cfg(target_os = "linux")]
         let tracked = {
-            let mut tracked = tracked;
-            merge_tracked(&mut tracked, self.tracked_descendants.clone());
-            tracked
+            merge_shutdown_tracked(&mut self.tracked_descendants, tracked);
+            self.tracked_descendants.clone()
         };
         let group = -leader_pid;
         let mut group_result = self.signal_group(group);
@@ -1006,11 +1069,27 @@ impl Leader {
         self.signal_override = Some(Box::new(signal));
     }
 
+    /// Read a tracked node's stat record, honouring the test-only proc root.
+    #[cfg(target_os = "linux")]
+    fn read_tracked_stat(pid: libc::pid_t) -> io::Result<String> {
+        #[cfg(test)]
+        if let Some(proc_root) = SUBTREE_PROC_ROOT.with(|cell| cell.borrow().clone()) {
+            return proc_read_to_string(&proc_root.join(pid.to_string()).join("stat"));
+        }
+        let path = format!("/proc/{pid}/stat");
+        proc_read_to_string(Path::new(&path))
+    }
+
     /// Remember Linux descendants while the plugin is alive. Rechecking each
     /// retained node also finds descendants after an earlier node exits or is
     /// re-parented. PID plus start time prevents reuse signals.
     #[cfg(target_os = "linux")]
     pub fn refresh_descendants(&mut self) {
+        // The tracked set only grows, so a full set cannot learn anything from
+        // another /proc walk until cleanup drops the run.
+        if self.tracked_descendants.len() >= MAX_TRACKED_DESCENDANTS {
+            return;
+        }
         let mut roots = Vec::new();
         let mut known = std::collections::BTreeSet::new();
         // A leader reaped outside this owner leaves a reusable pid; walking it
@@ -1025,8 +1104,7 @@ impl Leader {
         }
         let mut live = Vec::new();
         for &(pid, start_time) in &self.tracked_descendants {
-            let path = format!("/proc/{pid}/stat");
-            let Ok(stat) = proc_read_to_string(Path::new(&path)) else {
+            let Ok(stat) = Self::read_tracked_stat(pid) else {
                 continue;
             };
             let Some((ppid, current_start)) = proc_stat_ppid_start(&stat) else {
@@ -1044,12 +1122,11 @@ impl Leader {
             live.into_iter()
                 .filter_map(|(pid, ppid)| (!known.contains(&ppid)).then_some(pid)),
         );
-        for pid in roots {
-            merge_tracked(
-                &mut self.tracked_descendants,
-                linux_descendants_subtree_only(pid),
-            );
-        }
+        merge_descendant_roots(
+            &mut self.tracked_descendants,
+            roots,
+            linux_descendants_subtree_only,
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -1326,6 +1403,33 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn linux_descendants_reads_a_non_utf8_process_name() {
+        let root = tempfile::tempdir().unwrap();
+        let leader = 631;
+        let child = 632;
+        fake_proc_process(
+            root.path(),
+            leader,
+            &fake_proc_stat(leader, 1, 60),
+            &child.to_string(),
+        );
+        let mut fields = vec!["0".to_owned(); 20];
+        fields[0] = "S".to_owned();
+        fields[1] = leader.to_string();
+        fields[19] = "61".to_owned();
+        let mut stat = format!("{child} (bad").into_bytes();
+        stat.extend_from_slice(&[0xff, b')', b' ']);
+        stat.extend_from_slice(fields.join(" ").as_bytes());
+        fs::create_dir_all(root.path().join(child.to_string())).unwrap();
+        fs::write(root.path().join(child.to_string()).join("stat"), stat).unwrap();
+        GLOBAL_PROC_SCANS.with(|scans| scans.set(0));
+
+        assert_eq!(linux_descendants_in(root.path(), leader), vec![(child, 61)]);
+        assert_eq!(GLOBAL_PROC_SCANS.with(std::cell::Cell::get), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn tracked_live_in_group_checks_state_group_and_start_without_dir_reads() {
         let root = tempfile::tempdir().unwrap();
         let stat = |pid: libc::pid_t, state: &str, pgrp: libc::pid_t, start: u64| {
@@ -1395,6 +1499,171 @@ mod tests {
         merge_tracked(&mut tracked, vec![(first_new + 3, 1)]);
         assert_eq!(tracked.len(), MAX_TRACKED_DESCENDANTS);
         assert!(!tracked.contains(&(first_new + 3, 1)));
+    }
+
+    #[test]
+    fn merge_tracked_small_snapshot_does_not_rehash_tracked_set() {
+        let mut tracked = (0..(MAX_TRACKED_DESCENDANTS as libc::pid_t - 1))
+            .map(|pid| (pid, 1))
+            .collect::<Vec<_>>();
+        tracked.reserve_exact(1);
+        let fresh = vec![(1, 1), (2, 1)];
+        let ((), counts) =
+            crate::bridge::test_alloc::measure(|| merge_tracked(&mut tracked, fresh));
+        assert_eq!(tracked.len(), MAX_TRACKED_DESCENDANTS - 1);
+        assert!(
+            counts.requested_bytes < 512,
+            "merging two already-tracked descendants allocated {} bytes",
+            counts.requested_bytes
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn merge_tracked_large_new_snapshot_uses_hash_set_and_keeps_dedup_and_cap() {
+        let mut fresh = (0..MAX_TRACKED_DESCENDANTS as libc::pid_t)
+            .map(|pid| (pid, 1))
+            .collect::<Vec<_>>();
+        fresh.insert(100, (0, 1));
+        let mut tracked = Vec::new();
+        MERGE_HASH_CALLS.with(|calls| calls.set(0));
+
+        merge_tracked(&mut tracked, fresh);
+
+        assert_eq!(
+            MERGE_HASH_CALLS.with(std::cell::Cell::get),
+            1,
+            "a large mostly-new snapshot did not use the scalable hash merge"
+        );
+        assert_eq!(tracked.len(), MAX_TRACKED_DESCENDANTS);
+        assert_eq!(
+            tracked.iter().filter(|entry| **entry == (0, 1)).count(),
+            1,
+            "duplicate descendant was retained twice"
+        );
+        let overflow = MAX_TRACKED_DESCENDANTS as libc::pid_t;
+        merge_tracked(&mut tracked, vec![(overflow, 1)]);
+        assert_eq!(tracked.len(), MAX_TRACKED_DESCENDANTS);
+        assert!(!tracked.contains(&(overflow, 1)));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn refresh_descendants_merges_live_disjoint_roots_in_one_batch() {
+        let root = tempfile::tempdir().unwrap();
+        let first_root = 1_000_010;
+        let first_child = 1_000_011;
+        let second_root = 1_000_020;
+        let second_child = 1_000_021;
+        let unrelated_parent = 1_000_099;
+        fake_proc_process(
+            root.path(),
+            first_root,
+            &fake_proc_stat(first_root, unrelated_parent, 1),
+            &first_child.to_string(),
+        );
+        fake_proc_process(
+            root.path(),
+            first_child,
+            &fake_proc_stat(first_child, first_root, 2),
+            "",
+        );
+        fake_proc_process(
+            root.path(),
+            second_root,
+            &fake_proc_stat(second_root, unrelated_parent, 3),
+            &second_child.to_string(),
+        );
+        fake_proc_process(
+            root.path(),
+            second_child,
+            &fake_proc_stat(second_child, second_root, 4),
+            "",
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let entered = runtime.enter();
+        let mut command = Command::new("sleep");
+        command
+            .arg("30")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut process = Prepared::new().unwrap().spawn(command).unwrap();
+        drop(entered);
+        process.leader.tracked_descendants = vec![(first_root, 1), (second_root, 3)];
+        MERGE_CALLS.with(|calls| calls.set(0));
+
+        with_subtree_proc_root_for_test(root.path(), || {
+            process.leader.refresh_descendants();
+        });
+        let merge_calls = MERGE_CALLS.with(|calls| calls.get());
+        let tracked = process.leader.tracked_descendants.clone();
+        process.leader.tracked_descendants.clear();
+        runtime.block_on(async {
+            process.leader.terminate().unwrap();
+            tokio::time::timeout(Duration::from_secs(2), process.leader.wait_ready())
+                .await
+                .unwrap()
+                .unwrap();
+            process.leader.reap().unwrap();
+            assert!(process.settle_pipes(Instant::now()).await);
+        });
+
+        assert_eq!(
+            merge_calls, 1,
+            "refresh merged each root separately instead of one batch"
+        );
+        for entry in [
+            (first_root, 1),
+            (second_root, 3),
+            (first_child, 2),
+            (second_child, 4),
+        ] {
+            assert!(
+                tracked.contains(&entry),
+                "refresh lost tracked descendant {entry:?}: {tracked:?}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn refresh_descendants_skips_proc_work_when_tracked_set_is_full() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let entered = runtime.enter();
+        let mut command = Command::new("sleep");
+        command
+            .arg("30")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut process = Prepared::new().unwrap().spawn(command).unwrap();
+        drop(entered);
+        let first = 1_000_000;
+        let last = first + MAX_TRACKED_DESCENDANTS as libc::pid_t;
+        process.leader.tracked_descendants = (first..last).map(|pid| (pid, 1)).collect();
+        PROC_READS.with(|reads| reads.set(0));
+
+        process.leader.refresh_descendants();
+        let proc_reads = PROC_READS.with(std::cell::Cell::get);
+
+        process.leader.tracked_descendants.clear();
+        runtime.block_on(async {
+            process.leader.terminate().unwrap();
+            tokio::time::timeout(Duration::from_secs(2), process.leader.wait_ready())
+                .await
+                .unwrap()
+                .unwrap();
+            process.leader.reap().unwrap();
+            assert!(process.settle_pipes(Instant::now()).await);
+        });
+        assert_eq!(proc_reads, 0, "a full tracked set still rescanned /proc");
     }
 
     #[cfg(target_os = "linux")]
@@ -1996,6 +2265,25 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn proc_stat_parsing_allocates_nothing() {
+        let stat = fake_proc_stat(42, 1, 98765);
+        let (parsed, counts) = crate::bridge::test_alloc::measure(|| {
+            let mut parsed = None;
+            for _ in 0..1000 {
+                parsed = proc_stat_ppid_start(&stat);
+            }
+            parsed
+        });
+        assert_eq!(parsed, Some((1, 98765)));
+        assert_eq!(
+            counts.requested_bytes, 0,
+            "repeated /proc stat parsing allocated {} bytes",
+            counts.requested_bytes
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn linux_descendants_walks_a_tree_and_skips_the_root() {
         let mut child = Command::new("sleep").arg("30").spawn().unwrap();
         let child_pid = child.id() as libc::pid_t;
@@ -2026,6 +2314,134 @@ mod tests {
             .arg("true")
             .status()
             .is_ok_and(|status| status.success())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn resident_linux_terminate_keeps_fresh_descendants_when_tracked_cache_is_full() {
+        if !setsid_available() {
+            return;
+        }
+        let pid_dir = tempfile::tempdir().unwrap();
+        let pid_file = pid_dir.path().join("grandchild.pid");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let entered = runtime.enter();
+        let mut command = Command::new("sh");
+        command
+            .args([
+                "-c",
+                r#"setsid sh -c 'echo $$ > "$1"; exec sleep 300' _ "$1" & wait"#,
+                "_",
+                pid_file.to_str().unwrap(),
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut process = Prepared::new().unwrap().spawn(command).unwrap();
+        drop(entered);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let grandchild_pid = loop {
+            if let Ok(contents) = fs::read_to_string(&pid_file)
+                && let Ok(pid) = contents.trim().parse::<libc::pid_t>()
+            {
+                break pid;
+            }
+            if std::time::Instant::now() >= deadline {
+                process.leader.terminate().unwrap();
+                runtime.block_on(async {
+                    process.leader.wait_ready().await.unwrap();
+                });
+                process.leader.reap().unwrap();
+                panic!("setsid grandchild did not publish its pid");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let stat_path = format!("/proc/{grandchild_pid}/stat");
+        let start_time = loop {
+            if let Ok(stat) = fs::read_to_string(&stat_path)
+                && let Some((_, start_time)) = proc_stat_ppid_start(&stat)
+            {
+                break start_time;
+            }
+            if std::time::Instant::now() >= deadline {
+                process.leader.terminate().unwrap();
+                runtime.block_on(async {
+                    process.leader.wait_ready().await.unwrap();
+                });
+                process.leader.reap().unwrap();
+                panic!("setsid grandchild {grandchild_pid} vanished before its stat was read");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        // Saturate the periodic tracking cache with historical exited
+        // identities, then hide the child from the periodic subtree walk so
+        // only terminate's final snapshot can discover it.
+        process.leader.tracked_descendants = (0..MAX_TRACKED_DESCENDANTS as libc::pid_t)
+            .map(|offset| (1_000_000 + offset, u64::MAX))
+            .collect();
+        let empty_proc = tempfile::tempdir().unwrap();
+        with_subtree_proc_root_for_test(empty_proc.path(), || {
+            process.leader.terminate().unwrap();
+        });
+
+        let wait_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut stopped = false;
+        while std::time::Instant::now() < wait_deadline {
+            match fs::read_to_string(&stat_path) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    stopped = true;
+                    break;
+                }
+                Ok(stat)
+                    if stat
+                        .rsplit_once(')')
+                        .and_then(|(_, fields)| fields.split_whitespace().next())
+                        == Some("Z") =>
+                {
+                    stopped = true;
+                    break;
+                }
+                _ => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+        if !stopped {
+            kill_tracked(&[(grandchild_pid, start_time)]);
+        }
+        runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(2), process.leader.wait_ready())
+                .await
+                .unwrap()
+                .unwrap();
+        });
+        process.leader.reap().unwrap();
+
+        assert!(
+            process
+                .leader
+                .tracked_descendants
+                .contains(&(grandchild_pid, start_time)),
+            "fresh shutdown target was discarded by the full tracking cache"
+        );
+        assert!(
+            process.leader.tracked_descendants.len() > MAX_TRACKED_DESCENDANTS,
+            "shutdown snapshot must exceed the periodic tracking cap"
+        );
+        assert!(
+            stopped,
+            "setsid descendant {grandchild_pid} survived termination with a full tracking cache"
+        );
+        assert!(
+            runtime.block_on(
+                process
+                    .leader
+                    .wait_descendants_until(Instant::now() + Duration::from_secs(2))
+            ),
+            "fresh shutdown target was not retained for the descendant wait"
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -2133,6 +2549,94 @@ mod tests {
             grandchild_stopped,
             "setsid grandchild {grandchild_pid} survived resident termination"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn resident_linux_terminate_retains_a_fresh_descendant_snapshot() {
+        let pid_dir = tempfile::tempdir().unwrap();
+        let pid_file = pid_dir.path().join("child.pid");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let entered = runtime.enter();
+        let mut command = Command::new("sh");
+        command
+            .args([
+                "-c",
+                r#"sleep 300 & echo $! > "$1"; wait"#,
+                "_",
+                pid_file.to_str().unwrap(),
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut process = Prepared::new().unwrap().spawn(command).unwrap();
+        drop(entered);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let child_pid = loop {
+            if let Ok(contents) = fs::read_to_string(&pid_file)
+                && let Ok(pid) = contents.trim().parse::<libc::pid_t>()
+            {
+                break pid;
+            }
+            if std::time::Instant::now() >= deadline {
+                process.leader.terminate().unwrap();
+                runtime.block_on(async {
+                    process.leader.wait_ready().await.unwrap();
+                });
+                process.leader.reap().unwrap();
+                panic!("fixture child did not publish its pid");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let stat_path = format!("/proc/{child_pid}/stat");
+        let start_time = loop {
+            if let Ok(stat) = fs::read_to_string(&stat_path)
+                && let Some((_, start_time)) = proc_stat_ppid_start(&stat)
+            {
+                break start_time;
+            }
+            if std::time::Instant::now() >= deadline {
+                process.leader.terminate().unwrap();
+                runtime.block_on(async {
+                    process.leader.wait_ready().await.unwrap();
+                });
+                process.leader.reap().unwrap();
+                panic!("fixture child {child_pid} vanished before its stat was read");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        // Make the periodic subtree walk find nothing so only terminate's
+        // final snapshot can discover the child; that snapshot must still be
+        // retained for the descendant wait.
+        let empty_proc = tempfile::tempdir().unwrap();
+        with_subtree_proc_root_for_test(empty_proc.path(), || {
+            process.leader.terminate().unwrap();
+        });
+        assert!(
+            process
+                .leader
+                .tracked_descendants
+                .contains(&(child_pid, start_time)),
+            "final snapshot was not retained for descendant waiting"
+        );
+        assert!(
+            runtime.block_on(
+                process
+                    .leader
+                    .wait_descendants_until(Instant::now() + Duration::from_secs(2))
+            )
+        );
+        runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(2), process.leader.wait_ready())
+                .await
+                .unwrap()
+                .unwrap();
+        });
+        process.leader.reap().unwrap();
     }
 
     #[cfg(target_os = "linux")]
