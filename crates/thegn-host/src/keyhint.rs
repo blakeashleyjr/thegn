@@ -153,9 +153,11 @@ pub(crate) fn context_hints_with_layers(
             .contexts
             .contains(&thegn_core::keymap::Context::Global)
             || action.contexts.contains(&focus_context))
-            && seen.insert(action.hint.clone())
             && !action.hint.is_empty()
             && let Some(chord) = action.chords.first()
+            // Claim the hint only once the action can actually be shown: an
+            // unbound action must not hide a bound one sharing its hint.
+            && seen.insert(action.hint.clone())
         {
             // `to_hint` (hyphenated) — the same rendering the cheatsheet, help
             // page and `thegn keys list` use, so a chord reads the same everywhere.
@@ -407,9 +409,12 @@ pub fn handle_which_key_key(
 ) -> WhichKeyKey {
     // SHIFT is fine (uppercase chars); CTRL/ALT/SUPER means it's a real chord.
     let plain_mods = (k.modifiers & !Modifiers::SHIFT) == Modifiers::NONE;
+    // A bound `/` continuation wins: it must still run as an accelerator, so
+    // plain mode only claims `/` for the filter when no row is bound to it.
+    let slash_bound = rows.iter().any(|r| is_plain_slash(&r.key));
     match filter {
         None => match k.key {
-            KeyCode::Char('/') if plain_mods => {
+            KeyCode::Char('/') if plain_mods && !slash_bound => {
                 *filter = Some(WhichKeyFilter::new(rows));
                 WhichKeyKey::Redraw
             }
@@ -446,6 +451,11 @@ pub fn handle_which_key_key(
             _ => WhichKeyKey::Ignore,
         },
     }
+}
+
+/// Whether a continuation key is a plain `/` (the key that opens the filter).
+fn is_plain_slash(key: &Key) -> bool {
+    key.code == KeyCode::Char('/') && (key.mods & !Modifiers::SHIFT) == Modifiers::NONE
 }
 
 /// The which-key popup's render input: the human prefix, the candidate rows, and
@@ -545,11 +555,11 @@ pub fn render_which_key(surface: &mut Surface, screen: Rect, view: &WhichKeyView
                 format!("{} matches", f.matches.len()),
             )],
         ),
+        // No `↵ run` here: plain mode has no selection, so Enter is not
+        // claimed and would fall through to the focused pane.
         None => Line::segs(vec![
             seg(Tok::Slot(S::Ghost2), "/"),
             seg(Tok::Slot(S::Ghost), " filter  "),
-            seg(Tok::Slot(S::Ghost2), "↵"),
-            seg(Tok::Slot(S::Ghost), " run  "),
             seg(Tok::Slot(S::Ghost2), "esc"),
             seg(Tok::Slot(S::Ghost), " dismiss"),
         ]),
@@ -665,6 +675,30 @@ mod tests {
         }
     }
 
+    /// `pr-open` and `pr-create` share the hint `pr` and ship unbound. Binding
+    /// only `pr-create` must surface it: the unbound `pr-open` (same priority,
+    /// earlier in the registry) used to claim the hint first and hide it.
+    #[test]
+    fn unbound_action_does_not_hide_bound_action_with_same_hint() {
+        use crate::focus::{FocusState, Zone};
+        let cfg: thegn_core::config::Config =
+            toml::from_str("[keybinds]\npr-create = \"Ctrl Alt p\"\n").unwrap();
+        let hints = context_hints(
+            &FocusState {
+                zone: Zone::Center,
+                ..Default::default()
+            },
+            &crate::panel::PanelUi::default(),
+            &cfg,
+        );
+        assert!(
+            hints
+                .iter()
+                .any(|(chord, label)| label == "pr" && chord == "Ctrl-Alt-p"),
+            "bound pr-create hint missing: {hints:?}"
+        );
+    }
+
     #[test]
     fn key_hint_formats_modifiers_and_specials() {
         assert_eq!(key_hint(&Key::ctrl('x')), "Ctrl-x");
@@ -771,6 +805,25 @@ mod tests {
         assert!(filter.is_some());
     }
 
+    /// A sequence bound to `prefix /` must still run: plain mode used to claim
+    /// `/` for the filter unconditionally, making that binding unreachable.
+    #[test]
+    fn plain_mode_lets_a_bound_slash_continuation_through() {
+        let rows = build_rows(
+            &[
+                (Key::char('m'), crate::keymap::Action::MediaPlayPause),
+                (Key::char('/'), crate::keymap::Action::MediaNext),
+            ],
+            &[],
+        );
+        let mut filter = None;
+        assert_eq!(
+            handle_which_key_key(&kev(KeyCode::Char('/')), &rows, &mut filter),
+            WhichKeyKey::Ignore
+        );
+        assert!(filter.is_none(), "bound `/` must not open the filter");
+    }
+
     #[test]
     fn filter_mode_edits_runs_and_exits() {
         let rows = media_rows();
@@ -818,6 +871,12 @@ mod tests {
         assert!(text.contains("media play pause"), "label shown");
         assert!(text.contains("keys"), "badge shown");
         assert!(text.contains("filter"), "footer hint shown");
+        // Plain mode has no selection and does not claim Enter (it falls
+        // through to the pane), so the footer must not advertise `↵ run`.
+        assert!(
+            !text.contains('↵'),
+            "plain footer must not offer ↵: {text:?}"
+        );
     }
 
     #[test]
