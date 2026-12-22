@@ -58,6 +58,16 @@ SHALL read `$THEGN_WORKTREE` as an OS path so non-UTF-8 paths remain protected.
 - **WHEN** `idle_clean_days` is 0
 - **THEN** no worktree is reclaimed on idleness however old it is
 
+#### Scenario: Checkout contents cannot steer a reclaim
+
+- **WHEN** a checkout commits a `.cargo/config.toml` naming a `target-dir`
+  elsewhere or a `rustc-wrapper`, a `rust-toolchain.toml` naming a toolchain
+  `path`, or a `target` symlink pointing outside the checkout
+- **THEN** reclaiming runs no program from the checkout and deletes only the
+  checkout's own `target/` directory: `cargo clean` runs from the filesystem
+  root with `--manifest-path` and `--target-dir <checkout>/target`, and a
+  symlinked `target` is left alone
+
 ### Requirement: Disk pressure evicts least-recently-used build artifacts
 
 When `[disk] reclaim_on_low_disk` is enabled and free space on the worktrees'

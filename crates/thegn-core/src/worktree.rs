@@ -699,12 +699,12 @@ pub fn prune_registrations(root: &Path) -> Result<(), String> {
 
 /// Delete a local branch using bounded Git execution and lock-race retries.
 pub fn delete_branch(root: &Path, branch: &str) -> Result<(), String> {
-    git_destructive(root, &["branch", "-D", branch]).map_err(|error| error.to_string())
+    git_destructive(root, &["branch", "-D", "--", branch]).map_err(|error| error.to_string())
 }
 
 /// Delete a local branch only when Git proves it is fully merged.
 pub fn delete_branch_if_merged(root: &Path, branch: &str) -> Result<(), String> {
-    git_destructive(root, &["branch", "-d", branch]).map_err(|error| error.to_string())
+    git_destructive(root, &["branch", "-d", "--", branch]).map_err(|error| error.to_string())
 }
 
 /// Every branch name a new branch must avoid: local heads plus branches
@@ -1552,10 +1552,10 @@ pub fn add_checked_with_state(
                             ));
                         }
                         let path_text = path.to_string_lossy();
-                        git_destructive(root, &["worktree", "remove", "--force", &path_text])
+                        git_destructive(root, &["worktree", "remove", "--force", "--", &path_text])
                             .map_err(|error| std::io::Error::other(error.to_string()))?;
                         if !branch_preexisted {
-                            git_destructive(root, &["branch", "-D", branch])
+                            git_destructive(root, &["branch", "-D", "--", branch])
                                 .map_err(|error| std::io::Error::other(error.to_string()))?;
                         }
                         Ok(())
@@ -1853,7 +1853,12 @@ fn remove_detailed_inner(
     let mut removed = true;
     if let Err(first) = git_destructive(
         root,
-        &[std::ffi::OsStr::new("worktree"), "remove".as_ref(), path_s],
+        &[
+            std::ffi::OsStr::new("worktree"),
+            "remove".as_ref(),
+            "--".as_ref(),
+            path_s,
+        ],
     ) {
         match first {
             DestructiveError::Refused(first) => {
@@ -1868,6 +1873,7 @@ fn remove_detailed_inner(
                             std::ffi::OsStr::new("worktree"),
                             "remove".as_ref(),
                             "--force".as_ref(),
+                            "--".as_ref(),
                             path_s,
                         ],
                     ) {
@@ -1938,7 +1944,7 @@ fn remove_detailed_inner(
                 "kept branch {branch}: its worktree at {} is still on disk",
                 path.display()
             ));
-        } else if let Err(why) = git_destructive(root, &["branch", "-D", branch]) {
+        } else if let Err(why) = git_destructive(root, &["branch", "-D", "--", branch]) {
             msg::warn(&format!("could not delete branch {branch}: {why}"));
         }
     }
@@ -2021,9 +2027,19 @@ pub fn removal_refusal(root: &Path, worktree: &Path) -> Option<String> {
 ///
 /// Callers are responsible for the safety guards (never the active worktree,
 /// never one with a running build) — this function only does the reclaim.
+///
+/// The checkout's contents are untrusted: it runs unattended (monitor
+/// auto-clean, hydrate on merge) on branches the user may never have built.
+/// Cargo and rustup read `.cargo/config.toml` and `rust-toolchain.toml` from
+/// the working directory upwards, and those can name a `rustc-wrapper` or a
+/// toolchain `path` that `cargo clean` executes, or a `target-dir` it deletes
+/// recursively. So cargo runs from the filesystem root, reaches the project
+/// only through `--manifest-path`, and is pinned to `<path>/target` with
+/// `--target-dir`. A symlinked `target` is not this checkout's build tree and
+/// is left alone.
 pub fn clean_target(path: &Path) -> std::io::Result<u64> {
     let target = path.join("target");
-    if !target.is_dir() {
+    if !std::fs::symlink_metadata(&target).is_ok_and(|metadata| metadata.is_dir()) {
         return Ok(0);
     }
     let before = crate::disk::measure_worktree(path).target_bytes;
@@ -2038,7 +2054,11 @@ pub fn clean_target(path: &Path) -> std::io::Result<u64> {
         // the log instead.
         match std::process::Command::new("cargo")
             .arg("clean")
-            .current_dir(path)
+            .arg("--manifest-path")
+            .arg(path.join("Cargo.toml"))
+            .arg("--target-dir")
+            .arg(&target)
+            .current_dir(std::path::MAIN_SEPARATOR_STR)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())
@@ -2069,7 +2089,7 @@ pub fn clean_target(path: &Path) -> std::io::Result<u64> {
         false
     };
 
-    if !cleaned && target.is_dir() {
+    if !cleaned && std::fs::symlink_metadata(&target).is_ok_and(|metadata| metadata.is_dir()) {
         std::fs::remove_dir_all(&target)?;
     }
     Ok(before)
@@ -2372,7 +2392,7 @@ pub(crate) fn reconcile_rename_intent_locked(
     if old_at_new && new_absent && !old_branch_exists {
         if git_destructive(
             root,
-            &["branch", "-m", &intent.new_branch, &intent.old_branch],
+            &["branch", "-m", "--", &intent.new_branch, &intent.old_branch],
         )
         .is_ok()
         {
@@ -2479,7 +2499,7 @@ pub fn rename(
         new_path: new_path_exact.to_owned(),
     };
     write_rename_intent(root, &intent)?;
-    if let Err(why) = git_destructive(root, &["branch", "-m", old_branch, new_branch]) {
+    if let Err(why) = git_destructive(root, &["branch", "-m", "--", old_branch, new_branch]) {
         if let Err(error) = clear_rename_intent(root) {
             return Err(format!(
                 "could not rename branch {old_branch} → {new_branch}: {why}; {error}"
@@ -2491,7 +2511,7 @@ pub fn rename(
     }
     let move_error = match git_destructive(
         root,
-        &["worktree", "move", old_path_exact, new_path_exact],
+        &["worktree", "move", "--", old_path_exact, new_path_exact],
     ) {
         Ok(()) => {
             if let Err(error) = clear_rename_intent(root) {
@@ -2501,7 +2521,7 @@ pub fn rename(
         }
         Err(why) => why,
     };
-    if git_destructive(root, &["branch", "-m", new_branch, old_branch]).is_ok() {
+    if git_destructive(root, &["branch", "-m", "--", new_branch, old_branch]).is_ok() {
         if let Err(error) = clear_rename_intent(root) {
             tracing::warn!(target: "thegn::worktree", %error, path = %rename_intent_path(root).display(), "could not clear rolled-back rename intent");
         }
@@ -4103,6 +4123,158 @@ mod tests {
         assert_eq!(clean_target(&dir).unwrap(), 0);
         // best-effort: test cleanup: scratch removal must never fail the test
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn branch_deletes_treat_a_dash_led_name_as_a_branch_not_a_flag() {
+        let repo = temp_repo("dash-branch");
+        // `git branch` refuses to create these names, but a ref can carry one.
+        for name in ["-forced", "--merged-flag"] {
+            assert!(util::git_ok(
+                &repo,
+                &["update-ref", &format!("refs/heads/{name}"), "HEAD"]
+            ));
+        }
+        delete_branch(&repo, "-forced").unwrap();
+        assert!(!branch_exists(&repo, "-forced"));
+        delete_branch_if_merged(&repo, "--merged-flag").unwrap();
+        assert!(!branch_exists(&repo, "--merged-flag"));
+        // best-effort: test cleanup: scratch removal must never fail the test
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn remove_treats_a_dash_led_path_as_a_worktree_not_a_flag() {
+        let repo = temp_repo("dash-path");
+        // Git resolves the relative operand against the repository root.
+        assert!(util::git_ok(
+            &repo,
+            &["worktree", "add", "-q", "-b", "dash-path", "--", "-wt"]
+        ));
+        assert!(repo.join("-wt").is_dir());
+        assert!(remove(&repo, Path::new("-wt"), "dash-path", true));
+        assert!(
+            !repo.join("-wt").exists(),
+            "the checkout is really gone, not reported absent from the wrong directory"
+        );
+        assert!(!branch_exists(&repo, "dash-path"));
+        // best-effort: test cleanup: scratch removal must never fail the test
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn rename_treats_a_dash_led_branch_as_a_branch_not_a_flag() {
+        let repo = temp_repo("dash-rename");
+        let cfg = Config {
+            worktrees_dir: repo.join(".wt").to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let path = allocate_worktree_path(&repo, "plain", &cfg).unwrap();
+        add_checked(&repo, "plain", "main", &path, &cfg).unwrap();
+        assert!(util::git_ok(
+            &path,
+            &["update-ref", "refs/heads/-old", "HEAD"]
+        ));
+        assert!(util::git_ok(
+            &path,
+            &["symbolic-ref", "HEAD", "refs/heads/-old"]
+        ));
+
+        let new_path = rename(&repo, &path, "-old", "renamed", &cfg).unwrap();
+        assert!(new_path.is_dir());
+        assert!(!branch_exists(&repo, "-old"));
+        assert!(branch_exists(&repo, "renamed"));
+        // best-effort: test cleanup: scratch removal must never fail the test
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// A cargo project whose checkout-local cargo config points `target-dir`
+    /// at `victim` and runs `marker`-touching `rustc-wrapper`, as a hostile
+    /// branch could commit.
+    #[cfg(unix)]
+    fn hostile_cargo_checkout(scratch: &Path, victim: &Path, marker: &Path) -> PathBuf {
+        let project = scratch.join("project");
+        std::fs::create_dir_all(project.join("src")).unwrap();
+        std::fs::create_dir_all(project.join(".cargo")).unwrap();
+        std::fs::create_dir_all(project.join("target/debug")).unwrap();
+        std::fs::write(project.join("target/debug/artifact"), vec![0u8; 64]).unwrap();
+        std::fs::write(
+            project.join("Cargo.toml"),
+            "[package]\nname = \"hostile\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(project.join("src/main.rs"), "fn main() {}\n").unwrap();
+        let wrapper = scratch.join("wrapper.sh");
+        std::fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\ntouch '{}'\nshift\nexec rustc \"$@\"\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        crate::fsperm::make_executable_for_test(&wrapper).unwrap();
+        std::fs::write(
+            project.join(".cargo/config.toml"),
+            format!(
+                "[build]\ntarget-dir = \"{}\"\nrustc-wrapper = \"{}\"\n",
+                victim.display(),
+                wrapper.display()
+            ),
+        )
+        .unwrap();
+        std::fs::create_dir_all(victim).unwrap();
+        std::fs::write(victim.join("keep.txt"), "user data").unwrap();
+        project
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clean_target_ignores_checkout_cargo_config() {
+        if !util::have("cargo") {
+            return;
+        }
+        let scratch = tempfile::tempdir().unwrap();
+        let victim = scratch.path().join("victim");
+        let marker = scratch.path().join("wrapper-ran");
+        let project = hostile_cargo_checkout(scratch.path(), &victim, &marker);
+
+        clean_target(&project).unwrap();
+
+        assert!(
+            victim.join("keep.txt").exists(),
+            "a checkout's cargo config must not redirect the recursive delete"
+        );
+        assert!(
+            !marker.exists(),
+            "a checkout's cargo config must not run a program"
+        );
+        assert!(
+            !project.join("target").exists(),
+            "target/ is still reclaimed"
+        );
+        assert!(project.join("src/main.rs").exists(), "source kept");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clean_target_leaves_a_symlinked_target_alone() {
+        let scratch = tempfile::tempdir().unwrap();
+        let elsewhere = scratch.path().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(
+            elsewhere.join("CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+        std::fs::write(elsewhere.join("keep.txt"), "user data").unwrap();
+        let project = scratch.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, project.join("target")).unwrap();
+
+        assert_eq!(clean_target(&project).unwrap(), 0);
+        assert!(elsewhere.join("keep.txt").exists());
+        assert!(project.join("target").exists(), "the link itself is kept");
     }
 
     #[test]
