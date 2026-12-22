@@ -426,13 +426,27 @@ impl BackupCandidate {
 }
 
 fn tidy_backup_candidates(state_dir: &Path, now: i64) -> Result<Vec<BackupCandidate>> {
-    tidy_backup_candidates_with(state_dir, now, |_| {})
+    tidy_backup_candidates_with(state_dir, now, directory_size)
 }
 
+/// `measure` sizes one live-backup directory. It runs only for the backups
+/// that survive the age and newest-copy filters: a recursive walk of a copy
+/// that is kept anyway would be wasted on every `thegn db tidy`. A candidate
+/// that vanished before its measurement is discarded, matching the apply
+/// recheck.
 fn tidy_backup_candidates_with(
     state_dir: &Path,
     now: i64,
+    measure: impl FnMut(&Path) -> Result<u64>,
+) -> Result<Vec<BackupCandidate>> {
+    tidy_backup_candidates_with_hooks(state_dir, now, |_| {}, measure)
+}
+
+fn tidy_backup_candidates_with_hooks(
+    state_dir: &Path,
+    now: i64,
     mut after_listed: impl FnMut(&Path),
+    mut measure: impl FnMut(&Path) -> Result<u64>,
 ) -> Result<Vec<BackupCandidate>> {
     let root = match state_dir.canonicalize() {
         Ok(root) => root,
@@ -489,8 +503,9 @@ fn tidy_backup_candidates_with(
                 report: TidyBackup {
                     kind,
                     name,
+                    // A live backup is measured after filtering, below.
                     bytes: if kind == "live-backup" {
-                        directory_size(&path)?
+                        0
                     } else {
                         metadata.len()
                     },
@@ -531,7 +546,19 @@ fn tidy_backup_candidates_with(
             .cmp(b.report.kind)
             .then_with(|| a.file_name.cmp(&b.file_name))
     });
-    Ok(candidates)
+    let mut sized = Vec::with_capacity(candidates.len());
+    for mut candidate in candidates {
+        if candidate.report.kind == "live-backup" {
+            let path = candidate.directory.join(&candidate.file_name);
+            match measure(&path) {
+                Ok(bytes) => candidate.report.bytes = bytes,
+                Err(error) if candidate_gone_after_not_found(&path, &error)? => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        sized.push(candidate);
+    }
+    Ok(sized)
 }
 
 fn directory_size(path: &Path) -> Result<u64> {
@@ -1024,6 +1051,141 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn tidy_measures_only_the_live_backups_it_would_remove() {
+        use std::time::{Duration as StdDuration, SystemTime};
+
+        let temp = tempfile::tempdir().unwrap();
+        let state_dir = temp.path().join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let now: i64 = 1_800_000_000;
+        // One expired copy, one copy younger than the retention window and the
+        // newest copy. Only the first is a removal candidate.
+        for (name, age_secs) in [
+            ("live-backup-expired", 30 * 86_400_u64),
+            ("live-backup-recent", 2 * 86_400),
+            ("live-backup-newest", 86_400),
+        ] {
+            let path = state_dir.join(name);
+            std::fs::create_dir(&path).unwrap();
+            std::fs::write(path.join("copy"), b"db-copy").unwrap();
+            let time = SystemTime::UNIX_EPOCH + StdDuration::from_secs(now as u64 - age_secs);
+            std::fs::File::open(&path)
+                .unwrap()
+                .set_times(std::fs::FileTimes::new().set_modified(time))
+                .unwrap();
+        }
+
+        let mut measured = Vec::new();
+        let candidates = tidy_backup_candidates_with(&state_dir, now, |path| {
+            measured.push(path.file_name().unwrap().to_string_lossy().into_owned());
+            directory_size(path)
+        })
+        .unwrap();
+
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|candidate| (candidate.report.name.as_str(), candidate.report.bytes))
+                .collect::<Vec<_>>(),
+            vec![("live-backup-expired", 7)]
+        );
+        assert_eq!(
+            measured,
+            vec!["live-backup-expired".to_string()],
+            "a kept backup must not be walked for its size"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tidy_skips_a_live_backup_that_vanishes_before_measuring_it() {
+        use std::time::{Duration as StdDuration, SystemTime};
+
+        let temp = tempfile::tempdir().unwrap();
+        let state_dir = temp.path().join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let now: i64 = 1_800_000_000;
+        for (name, age_secs) in [
+            ("live-backup-expired-a", 30 * 86_400_u64),
+            ("live-backup-expired-b", 29 * 86_400),
+            ("live-backup-newest", 86_400),
+        ] {
+            let path = state_dir.join(name);
+            std::fs::create_dir(&path).unwrap();
+            std::fs::write(path.join("copy"), b"db-copy").unwrap();
+            let time = SystemTime::UNIX_EPOCH + StdDuration::from_secs(now as u64 - age_secs);
+            std::fs::File::open(&path)
+                .unwrap()
+                .set_times(std::fs::FileTimes::new().set_modified(time))
+                .unwrap();
+        }
+
+        let candidates = tidy_backup_candidates_with(&state_dir, now, |path| {
+            if path.file_name().and_then(|name| name.to_str()) == Some("live-backup-expired-a") {
+                std::fs::remove_dir_all(path).unwrap();
+            }
+            directory_size(path)
+        })
+        .unwrap();
+
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|candidate| (candidate.report.name.as_str(), candidate.report.bytes))
+                .collect::<Vec<_>>(),
+            vec![("live-backup-expired-b", 7)]
+        );
+        assert!(!state_dir.join("live-backup-expired-a").exists());
+        assert!(state_dir.join("live-backup-newest").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tidy_measures_only_older_expired_live_backups_when_all_are_expired() {
+        use std::time::{Duration as StdDuration, SystemTime};
+
+        let temp = tempfile::tempdir().unwrap();
+        let state_dir = temp.path().join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let now: i64 = 1_800_000_000;
+        for (name, age_secs) in [
+            ("live-backup-older", 40 * 86_400_u64),
+            ("live-backup-newest", 30 * 86_400),
+        ] {
+            let path = state_dir.join(name);
+            std::fs::create_dir(&path).unwrap();
+            std::fs::write(path.join("copy"), b"db-copy").unwrap();
+            let time = SystemTime::UNIX_EPOCH + StdDuration::from_secs(now as u64 - age_secs);
+            std::fs::File::open(&path)
+                .unwrap()
+                .set_times(std::fs::FileTimes::new().set_modified(time))
+                .unwrap();
+        }
+
+        let mut measured = Vec::new();
+        let candidates = tidy_backup_candidates_with(&state_dir, now, |path| {
+            measured.push(path.file_name().unwrap().to_string_lossy().into_owned());
+            directory_size(path)
+        })
+        .unwrap();
+
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|candidate| (candidate.report.name.as_str(), candidate.report.bytes))
+                .collect::<Vec<_>>(),
+            vec![("live-backup-older", 7)]
+        );
+        assert_eq!(
+            measured,
+            vec!["live-backup-older".to_string()],
+            "the newest expired copy is retained without a size walk"
+        );
+        assert!(state_dir.join("live-backup-newest").exists());
+    }
+
     #[test]
     fn tidy_plan_skips_an_entry_that_vanishes_while_the_state_directory_is_listed() {
         use std::time::{Duration as StdDuration, SystemTime};
@@ -1052,12 +1214,17 @@ mod tests {
         std::fs::write(&transient, b"transient").unwrap();
 
         let mut vanished = false;
-        let candidates = tidy_backup_candidates_with(&state_dir, 1_800_000_000, |path| {
-            if path.file_name() == transient.file_name() {
-                std::fs::remove_file(path).unwrap();
-                vanished = true;
-            }
-        })
+        let candidates = tidy_backup_candidates_with_hooks(
+            &state_dir,
+            1_800_000_000,
+            |path| {
+                if path.file_name() == transient.file_name() {
+                    std::fs::remove_file(path).unwrap();
+                    vanished = true;
+                }
+            },
+            |_| Ok(0),
+        )
         .expect("an unrelated entry vanishing must not fail the plan");
         assert!(vanished, "the transient entry was listed");
         assert_eq!(
