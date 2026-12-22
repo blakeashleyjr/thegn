@@ -103,6 +103,16 @@ Windows assigns the child to a kill-on-close Job Object
 and a failed job assignment MUST degrade to direct-child termination rather
 than failing the spawn. Termination on Windows is hard (no SIGTERM window);
 call sites that rely on child-side cleanup are cancel-and-discard paths.
+When the bounded runner's spawn fails, `Run.containment` SHALL report the
+platform's configured containment mode (`Containment::ProcessGroup` on
+Windows); the spawn error and the group and leader state describe the failed
+spawn.
+
+#### Scenario: Bounded runner reports containment on a spawn error
+
+- **WHEN** the bounded runner cannot spawn the command on native Windows
+- **THEN** `Run.containment` is `Containment::ProcessGroup`, while the spawn
+  error and the unknown group and not-spawned leader describe the failed spawn
 
 #### Scenario: Superseded test run is reaped whole
 

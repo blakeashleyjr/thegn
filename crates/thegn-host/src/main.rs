@@ -266,6 +266,7 @@ mod profile;
 mod provider_factory;
 mod provider_git;
 mod provider_identity_marker;
+mod provider_route;
 mod provider_workdir;
 mod provision_bg;
 mod provision_gate;
@@ -273,6 +274,8 @@ mod provision_overlap;
 mod provision_recover;
 mod pty_drain;
 mod push_notify;
+#[cfg(feature = "iroh")]
+mod qr;
 mod queries;
 mod quit_cancel;
 mod rasterize;
@@ -2317,7 +2320,7 @@ fn run_main(error_policy: &mut StartupErrorPolicy) -> anyhow::Result<()> {
         })
     )
     .then(|| {
-        thegn_core::config::Config::load_layered(
+        cmd::mcp::load_scope_config(
             &CliProfileEnv {
                 cli_profile: cli.profile.as_deref(),
             },
@@ -2730,7 +2733,7 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
         }
     )
     .then(|| {
-        thegn_core::config::Config::load_layered(
+        cmd::mcp::load_scope_config(
             &thegn_core::config::ProcessEnv,
             &cli.overrides,
             cli.config.clone(),
@@ -2968,10 +2971,7 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
         Command::Ci { action } => cmd::ci::run(&cfg, action),
         Command::Search(args) => cmd::search::run(&cfg, args),
         Command::Scrub(args) => cmd::scrub::run(&cfg, args),
-        Command::Theme { action } => {
-            let p = thegn_core::config::Config::path();
-            cmd::theme::run(&cfg, action, p)
-        }
+        Command::Theme { action } => cmd::theme::run(&cfg, action, config_path),
         Command::Share { action } => cmd::share::run(&cfg, action),
         Command::Forward { action } => cmd::forward::run(action),
         Command::Release { action } => cmd::release::run(action),
