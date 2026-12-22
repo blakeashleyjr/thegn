@@ -1,4 +1,4 @@
-fix(monitor): saturate worktree reclaimable totals
+test(monitor): cover saturated worktree heading
 
-Use one saturating total for both Disk renderers so large cached target sizes cannot overflow the summary.
+Add a regression through the legacy heading renderer using cache-representable sizes, and record the Disk fill-projection spec mismatch for reconciliation.
 Refs: THE-123
