@@ -2797,15 +2797,38 @@ where
 /// twice (display `stdout` plus byte-exact `stdout_b64`) and JSON escapes control
 /// bytes sixfold, so five full captures can exceed `MAX_FRAME_LEN` and make the
 /// host drop the whole connection. Measure the complete response, including its
-/// envelope, so batches that fit retain their display output. The client rebuilds
-/// `stdout` from `stdout_b64` if the display copy must be shed.
+/// envelope, through a bounded counter that stops once the frame cap is exceeded,
+/// rather than allocating a throwaway copy of the whole reply. Batches that fit
+/// retain their display output; the client rebuilds `stdout` from `stdout_b64` if
+/// the display copy must be shed.
 fn shrink_batch_for_frame(response: &mut TypedResponse<Vec<ExecResult>>) {
-    let exceeds_frame =
-        serde_json::to_string(response).map_or(true, |wire| wire.len() > framing::MAX_FRAME_LEN);
+    let mut counter = FrameSizeCounter { len: 0 };
+    let exceeds_frame = serde_json::to_writer(&mut counter, response).is_err()
+        || counter.len > framing::MAX_FRAME_LEN;
     if exceeds_frame && let Some(results) = response.ok.as_mut() {
         for result in results {
             result.stdout.clear();
         }
+    }
+}
+
+/// Counts serialized frame bytes without retaining them and aborts as soon as
+/// the response exceeds the shared frame limit.
+struct FrameSizeCounter {
+    len: usize,
+}
+
+impl Write for FrameSizeCounter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.len = self.len.saturating_add(bytes.len());
+        if self.len > framing::MAX_FRAME_LEN {
+            return Err(std::io::Error::other("bridge frame exceeds limit"));
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }
 
@@ -5188,6 +5211,38 @@ mod tests {
         for result in results {
             assert_eq!(result.stdout.len(), 1_048_576);
             assert!(result.stdout.chars().all(|byte| byte == '\0'));
+        }
+    }
+
+    #[test]
+    fn shrink_batch_for_frame_measures_oversized_reply_with_bounded_allocations() {
+        use super::test_alloc::measure;
+        let nul = "\0".repeat(MAX_CAPTURE_BYTES);
+        let b64_len = MAX_CAPTURE_BYTES.div_ceil(3) * 4;
+        let b64 = "A".repeat(b64_len);
+        let results = (0..MAX_BATCH_CMDS)
+            .map(|_| ExecResult {
+                stdout: nul.clone(),
+                stdout_b64: Some(b64.clone()),
+                stderr: nul.clone(),
+                exit: 0,
+                stdout_truncated: false,
+                stderr_truncated: false,
+            })
+            .collect::<Vec<_>>();
+        let mut response = typed_resp_ok(1, results);
+        let ((), counts) = measure(|| shrink_batch_for_frame(&mut response));
+        assert!(
+            counts.requested_bytes < 64 * 1024,
+            "shrinking allocated {} bytes for an oversized reply",
+            counts.requested_bytes
+        );
+        let results = response.ok.take().expect("ok results");
+        assert_eq!(results.len(), MAX_BATCH_CMDS);
+        for result in results {
+            assert!(result.stdout.is_empty());
+            assert_eq!(result.stderr.len(), MAX_CAPTURE_BYTES);
+            assert_eq!(result.stdout_b64.as_deref().map(str::len), Some(b64_len));
         }
     }
 
