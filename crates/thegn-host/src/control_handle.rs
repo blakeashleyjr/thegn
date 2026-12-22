@@ -939,6 +939,23 @@ impl ControlHandle {
         }
     }
 
+    /// Apply one confirmed account or agent-access action (`connections.act`).
+    pub(crate) async fn connections_act(
+        &self,
+        req: thegn_svc::control::ConnectionActionReq,
+    ) -> HandleResult<BindingsReply> {
+        match &*self.transport {
+            Transport::Socket(client) => socket_call(client, "connections.act", &req).await,
+            Transport::InProcess(host) => {
+                host.authorize_verb(Verb::ConnectionsAct, &req.worktree)?;
+                host.api()
+                    .connections_act(req)
+                    .await
+                    .map_err(HandleError::from_control)
+            }
+        }
+    }
+
     /// The registered workspaces, in display order (`workspaces.list`).
     pub(crate) async fn workspaces(&self) -> HandleResult<Vec<WorkspaceInfo>> {
         match &*self.transport {

@@ -665,6 +665,15 @@ mod tests {
     }
 
     #[test]
+    fn parses_status_path_with_parentheses_before_description() {
+        let state = parse_submodule_status_line(
+            " aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa vendor/my lib (legacy) (heads/main)",
+        )
+        .unwrap();
+        assert_eq!(state.path, "vendor/my lib (legacy)");
+    }
+
+    #[test]
     fn direction_never_uses_sha_order() {
         assert_eq!(
             direction_from_ancestors(AncestorFacts {

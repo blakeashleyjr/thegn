@@ -254,8 +254,9 @@ alongside `limit`, `project` and `query`. The list follows provider pages up
 to the requested limit; a provider safety cap is reported in `incomplete`.
 When several labels are supplied, an issue matching any one of them is
 included. A configured team pin is a ceiling: a request cannot select a
-different team. Cursor continuation is currently rejected by the daemon;
-the response reports provider and aggregate truncation through `incomplete`.
+different team. A team key is matched without regard to letter case, so
+`the` selects team `THE`. Cursor continuation is currently rejected by the
+daemon; the response reports provider and aggregate truncation through `incomplete`.
 For example, `thegn api call issues.list --params
 '{"team":"THE","state":"backlog,todo","label":"Dogfood","limit":2000}'`
 lists matching issues from the THE team.
@@ -293,13 +294,18 @@ are served only by the running UI. The forge verbs `issue view` and
 
 Jira updates verify title and status against a refreshed issue. If no
 transition matches, a status already in the requested category succeeds; a
-different category is reported as unapplied. Refresh failures retain their
+different category is reported as unapplied. A transition POST rejected
+definitively (HTTP 400, 404, 409, 422, or an authentication or permission
+denial such as HTTP 403) is reported immediately without a refresh; when a
+preceding title update succeeded, title is reported as applied and status as
+unapplied with the rejection as the source. Refresh failures retain their
 error classification, and partial updates identify applied and unverified
 fields. Creating a Jira issue without a priority leaves the project default in
 place. Jira ADF inline text runs are returned without inserted spaces, and
 hard breaks become newlines. Mentions, statuses, emoji and dates use their ADF
-attributes when rendered as plain text. Jira Cloud uses REST API v3 and
-token-based JQL pagination; Jira Server/Data Center can be selected with
+attributes when rendered as plain text. Jira issue and comment timestamps accept
+both RFC 3339 and Jira's compact `+HHMM` offset form. Jira Cloud uses REST API
+v3 and token-based JQL pagination; Jira Server/Data Center can be selected with
 `[issues.jira] api_version = "2"`, which uses REST API v2 and plain-text
 descriptions. `[issues.jira] issue_type` (default `"Task"`) selects the issue
 type sent by create operations; both options can be set per named Jira account.
@@ -313,7 +319,8 @@ Create a Linear tracker issue with `thegn issue tracker create --title TITLE
 --body-file PATH [--account NAME] [--parent linear:KEY] [--label NAME ...]
 [--priority PRIORITY] [--project ID]`. `--children-file PATH` accepts a JSON
 array of issue drafts and can be paired with `--parent linear:KEY`, or with
-`--title` to create a parent first. Batches are limited to 50 children. A dry
+`--title` to create a parent first. `--body-file` is the body of the `--title`
+issue and is refused without it. Batches are limited to 50 children. A dry
 run prints the selected account and prepared payloads without writing; `--json`
 emits machine-readable output. `thegn issue tracker close linear:KEY
 --account NAME [--comment TEXT-or-@FILE]` marks the issue Done, then posts the
@@ -446,7 +453,12 @@ Direct mode requires a reachable IP path and does not use relays, address
 lookup, Tailscale, or the sandbox `ExecReq` protocol. Run
 `thegn pair direct new --endpoint-id <id> [--address <ip:port>]... [--relay-url <https-url>]... --out invite.json`
 to mint a scoped one-time code and write an owner-only invitation file using
-the printed direct address or relay URL. Transfer the file securely. On the receiving peer,
+the printed direct address or relay URL. Transfer the file securely. Add `--qr`
+to print the invitation as a terminal QR code for a phone to scan
+(`thegn pair direct new --endpoint-id <id> --address <ip:port> --qr`); `--out`
+is then optional. The QR holds the one-time code: do not screenshot or share
+it. A QR wider than the terminal is refused and nothing is stored. On the
+receiving peer,
 `thegn pair direct redeem <name> --invitation-file <path>` saves the token via
 the OS keyring or protected secret-file fallback without printing it. The
 saved profile can reconnect with `thegn pair direct me <name>`; server-side
@@ -958,7 +970,9 @@ resubmit while the builder's status files remain available for recovery.
 (the project's `[project.<slug>.jobs] runner`, the global `[jobs] runner`, or
 local when neither is set) without dispatching anything. `--json` prints one
 document with `project`, `destination`, `env`, `source`, `reason`, `status` and
-`automatic` (`auto` or `off`).
+`automatic` (`auto` or `off`). When the project's block is refused as ambiguous,
+`thegn job run` stops with that reason and does not use the global `[jobs]
+runner`; `--runner <env>` names one explicitly.
 Provider tokens stay on this machine and never reach the recipe. `--deadline`
 (default 1800, at most 86400) is clamped to the runner's own limit.
 
@@ -1332,9 +1346,9 @@ request matches; reusing that id with a changed request is refused. This replay
 registry is in memory and does not reconcile launches across daemon restarts.
 
 Finished rows (not review tasks) older than 90 days are pruned during
-background maintenance unless their worktree is still registered, an active
-autopilot run uses them, or a retained child points to them. `thegn db vacuum`
-does not run this prune.
+background maintenance unless their status is `keep`, their worktree is still
+registered, an active autopilot run uses them, or a retained child points to
+them. `thegn db vacuum` does not run this prune.
 
 - `thegn doctor [--strict] [--fix]` — resolved terminal capabilities, release channel,
   environment, sandbox/replay/usage readiness, and configured SSH persistence.

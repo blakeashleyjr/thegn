@@ -19,13 +19,7 @@ use crate::ui::widgets::Control;
 pub(super) fn paint(p: &mut Painter<'_>, g: &Geom, s: &BindingsState, wall_ms: u64) {
     let Some(mode) = s.mode else { return };
     let roles = p.roles();
-    frame(
-        p,
-        g,
-        mode.title(),
-        None,
-        "Type to filter · ↑/↓ move · Enter apply · Esc close",
-    );
+    frame(p, g, mode.title(), None, mode.hint());
     field(p, g, &s.filter, "Filter choices…");
     let search_id = p.id("search");
     p.name(search_id, &format!("Filter, {}", s.filter.text()));
@@ -35,11 +29,49 @@ pub(super) fn paint(p: &mut Painter<'_>, g: &Geom, s: &BindingsState, wall_ms: u
         .data
         .as_ref()
         .is_some_and(|data| data.verification.is_some());
-    let (error_band, list) =
-        geom::bindings_list(g.body, scale, s.error.is_some() || has_verification);
+    let confirmation = s.confirmation_detail();
+    let (error_band, list) = geom::bindings_list(
+        g.body,
+        scale,
+        s.error.is_some() || has_verification || confirmation.is_some(),
+        confirmation.is_some(),
+    );
     let now_ms = i64::try_from(wall_ms).unwrap_or(i64::MAX);
     let verification = s.verification_detail(now_ms);
-    if let Some((detail, tone)) = &verification {
+    if confirmation.is_some() {
+        // The identity and scope about to be acted on outrank everything else
+        // on this line until the choice is confirmed or withdrawn.
+        let ty = p.style(Type::Caption);
+        let req = s.confirm.as_ref();
+        let action = req.map_or("action", |req| req.action.label());
+        let target = req.map_or_else(String::new, |req| {
+            format!("{} / {} · client {}", req.provider, req.account, req.client)
+        });
+        let owner = req.map_or_else(String::new, |req| format!("Owner: {}", req.owner));
+        let scope = req.map_or_else(String::new, |req| {
+            let capabilities = if req.capabilities.is_empty() { String::new() } else {
+                format!(" [{}]", req.capabilities.join(", "))
+            };
+            format!("Permission: {}{capabilities}", req.scope)
+        });
+        let line_h = p.line(Type::Caption);
+        for (index, line) in [
+            format!("Confirm {action}: {target}"),
+            owner,
+            scope,
+            "Press Enter again to authorize · Esc cancels".to_owned(),
+        ].iter().enumerate() {
+            p.text_fit(
+                line,
+                &ty,
+                error_band.x,
+                error_band.y + index as f32 * line_h,
+                line_h,
+                error_band.w,
+                roles.warn.fg,
+            );
+        }
+    } else if let Some((detail, tone)) = &verification {
         let ty = p.style(Type::Caption);
         p.text_fit(
             detail,
@@ -72,6 +104,13 @@ pub(super) fn paint(p: &mut Painter<'_>, g: &Geom, s: &BindingsState, wall_ms: u
                 "Loading choices…",
                 "Asking the daemon for this worktree's bindings.",
             )
+        } else if s.data.as_ref().is_some_and(|data| {
+            s.mode == Some(crate::surfaces::bindings::PickerMode::Connections)
+                && data.connections.is_empty()
+        }) {
+            ("No account access controls", "This daemon has no Connections inventory.")
+        } else if s.filter.text().is_empty() {
+            ("No choices available", "No accounts or access controls are configured.")
         } else {
             (
                 "No matching choices",
