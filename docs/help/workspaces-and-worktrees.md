@@ -330,15 +330,17 @@ the repo's merge target). `--json` emits one JSON object with each worktree's
 class. A bare `wt prune` is refused.
 
 A worktree is kept when it is the primary checkout, holds the target branch,
-has a detached HEAD, has patch-equivalent, unique, or unknown commits without
-`--cherry`, has unique or unknown commits with `--cherry`, has a branch tip
-equal to the target without `--cherry`, has uncommitted or untracked files, or
-has a process running inside it (Linux only), is held by a live session or
-dispatch, or is referenced by a queued or running fleet lane or a merge-queue
-row. Changes under the worktree's
-`.thegn/` metadata directory are treated as disposable; on apply, that directory
-is removed only after its canonical path is confirmed inside the worktree, then
-Git removes the clean worktree without force. Each worktree is re-checked just
+is bound to a provider sandbox, is locked in Git, has a detached HEAD, has
+patch-equivalent, unique, or unknown commits without `--cherry`, has unique or
+unknown commits with `--cherry`, has a branch tip equal to the target without
+`--cherry`, has uncommitted or untracked files, has a process running inside
+it (Linux only), is held by a live session or dispatch, or is referenced by a
+queued or running fleet lane or a merge-queue row. Only with
+`--ignore-thegn-metadata` are untracked files under the worktree's root
+`.thegn/` metadata directory treated as disposable (tracked changes there still
+keep it); on apply, that directory is removed only after its canonical path is
+confirmed inside the worktree, then Git removes the clean worktree without
+force. Each worktree is re-checked just
 before removal and skipped if it changed meanwhile. A removal that fails is
 reported and the rest continue; the exit status is non-zero if any failed.
 Git-registered worktrees whose directories are already gone are skipped with

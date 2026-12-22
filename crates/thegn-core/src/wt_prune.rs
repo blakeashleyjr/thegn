@@ -12,10 +12,12 @@
 //!    taken down explicitly.
 //! 4. [`KeepReason::Locked`] — Git has locked the worktree.
 //! 5. [`KeepReason::DetachedHead`] — no branch to prove merged.
-//! 6. [`KeepReason::NotMerged`] — the branch is neither an ancestor nor an
+//! 6. [`KeepReason::NotMerged`] — the branch is neither an ancestor of the
+//!    target, nor an ancestor of a selected `--merged-into` base, nor an
 //!    enabled patch-equivalent or empty branch (or Git could not say).
-//! 7. [`KeepReason::NoWork`] — the branch tip equals the target tip and the
-//!    cherry-aware mode is disabled.
+//! 7. [`KeepReason::NoWork`] — the branch tip equals the target tip, it is not
+//!    merged into a selected base, and it is not an empty branch with the
+//!    cherry-aware mode enabled.
 //! 8. [`KeepReason::Dirty`] — uncommitted or untracked files other than
 //!    explicitly ignored untracked `.thegn/` metadata.
 //! 9. [`KeepReason::QueuedLane`] — a queued or running fleet lane uses it.
@@ -385,6 +387,25 @@ mod tests {
         facts.ancestor_of_target = false;
         facts.merged_into_any = true;
         assert!(matches!(decide(&facts), PruneDecision::Remove { .. }));
+    }
+
+    #[test]
+    fn no_work_exemptions_match_module_docs() {
+        // Tip equal to the target: kept without cherry, even when the merge
+        // class is empty.
+        let mut f = removable();
+        f.tip_equals_target = true;
+        f.empty = true;
+        assert_eq!(decide(&f), PruneDecision::Keep(KeepReason::NoWork));
+        // Cherry mode exempts only an empty branch.
+        f.cherry_enabled = true;
+        assert!(matches!(decide(&f), PruneDecision::Remove { .. }));
+        f.empty = false;
+        assert_eq!(decide(&f), PruneDecision::Keep(KeepReason::NoWork));
+        // A selected `--merged-into` base exempts it regardless of cherry.
+        f.cherry_enabled = false;
+        f.merged_into_any = true;
+        assert!(matches!(decide(&f), PruneDecision::Remove { .. }));
     }
 
     #[test]
