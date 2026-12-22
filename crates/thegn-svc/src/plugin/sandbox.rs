@@ -394,6 +394,7 @@ fn mount_plan_with_plugin_dir(
     )
 }
 
+#[cfg(test)]
 fn mount_plan_with_plugin_dir_and_config(
     host: &SandboxHost,
     needs: &SandboxNeeds,
@@ -415,6 +416,7 @@ fn mount_plan_with_plugin_dir_and_config(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn mount_plan_with_plugin_dir_and_config_and_checks(
     host: &SandboxHost,
     needs: &SandboxNeeds,

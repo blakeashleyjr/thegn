@@ -587,6 +587,7 @@ mod tests {
             )
             .unwrap()
         };
+        #[allow(clippy::join_absolute_paths)]
         assert_eq!(resolve(r"~/\tools"), home.join(r"\tools"));
         assert_eq!(resolve(r"~/a\b"), home.join(r"a\b"));
         assert_eq!(resolve(r"~//a\b"), home.join(r"a\b"));

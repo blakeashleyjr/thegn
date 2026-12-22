@@ -2713,15 +2713,13 @@ fn status_for_code(code: ControlErrorCode) -> u16 {
 fn sanitize_peer_error(text: &str) -> String {
     const MAX_CHARS: usize = 512;
     let mut out = String::new();
-    let mut kept = 0usize;
     let mut truncated = false;
-    for ch in text.chars().filter(|ch| !ch.is_control()) {
+    for (kept, ch) in text.chars().filter(|ch| !ch.is_control()).enumerate() {
         if kept == MAX_CHARS {
             truncated = true;
             break;
         }
         out.push(ch);
-        kept += 1;
     }
     if truncated {
         out.push_str("...");

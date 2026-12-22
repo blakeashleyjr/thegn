@@ -2002,6 +2002,7 @@ mod tests {
                      ORDER BY tenant_scope, scope_kind, scope_key",
                 )
                 .unwrap();
+            #[allow(clippy::let_and_return)]
             let rows = stmt
                 .query_map([], |row| {
                     Ok(ModelProxyScopeBalance {

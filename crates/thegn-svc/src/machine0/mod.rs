@@ -3231,9 +3231,7 @@ mod tests {
                         "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                             .to_string()
                     };
-                    if stream.write_all(response.as_bytes()).await.is_err() {
-                        return;
-                    }
+                    let _ = stream.write_all(response.as_bytes()).await;
                 });
             }
         });

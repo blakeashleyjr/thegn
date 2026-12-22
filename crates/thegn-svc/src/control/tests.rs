@@ -13692,7 +13692,7 @@ async fn token_backed_ws_ticket_waits_for_store_without_blocking_executor() {
         tokio::time::sleep(std::time::Duration::from_millis(30)).await;
         release_tx.send(()).unwrap();
     });
-    let (mut stream, _) = ws_with_protocols(
+    let (stream, _) = ws_with_protocols(
         &format!("{base}/v1/events"),
         &ticket_protocols(&ticket),
     )

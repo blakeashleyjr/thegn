@@ -871,15 +871,13 @@ fn push_terminal_safe(out: &mut String, ch: char) {
 fn format_projection_path(path: &std::path::Path) -> String {
     let text = path.to_string_lossy();
     let mut out = String::new();
-    let mut chars = 0usize;
     let mut truncated = false;
-    for ch in text.chars() {
+    for (chars, ch) in text.chars().enumerate() {
         if chars >= MAX_PROJECTION_LISTED_CHARS {
             truncated = true;
             break;
         }
         push_terminal_safe(&mut out, ch);
-        chars += 1;
     }
     if truncated {
         out.push_str("...");
