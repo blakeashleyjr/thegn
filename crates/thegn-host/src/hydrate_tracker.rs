@@ -328,7 +328,7 @@ pub(crate) enum RefreshSite {
     Daemon,
 }
 
-/// What one [`refresh_repo`] pass did.
+/// What one `refresh_repo` pass did.
 #[allow(
     dead_code,
     reason = "the daemon tracker tick drives it once the b161 lane 5 owner arms it"
@@ -404,7 +404,7 @@ pub(crate) struct ProviderListResult {
 }
 
 /// Per-tick memo of list results, keyed by account name + provider + a digest
-/// of the account's config entry + the filter (see [`list_memo_key`]). The
+/// of the account's config entry + the filter (see `list_memo_key`). The
 /// daemon tick shares one across every repo it refreshes, so N repos sharing a
 /// tracker account make one list call per tick instead of N. Errors are
 /// memoized too: one failing account is not retried once per repo.
@@ -524,7 +524,7 @@ pub(crate) fn should_fetch(site: RefreshSite, daemon_covers: bool) -> bool {
 /// A `Ui` pass yields while the daemon holds the tracker lease and refreshes
 /// this cache key (the repo's main checkout): it fetches nothing, wakes the
 /// loop so the hydration pass re-reads the cache (`populate_tracker`), and
-/// returns [`RefreshSummary::YIELDED`].
+/// returns `RefreshSummary::YIELDED`.
 #[allow(
     dead_code,
     reason = "the daemon tracker tick drives it once the b161 lane 5 owner arms it"
@@ -538,7 +538,7 @@ pub(crate) fn refresh_repo(
     refresh_repo_inner(cwd, app_cfg, waker, site, None, &ListMemo::default())
 }
 
-/// [`refresh_repo`] sharing a caller-owned [`ListMemo`]: the daemon tick
+/// `refresh_repo` sharing a caller-owned `ListMemo`: the daemon tick
 /// passes one memo for every repo it refreshes, so an account shared by N
 /// repos is listed once per tick. The cache diff and emit stay per repo.
 pub(crate) fn refresh_repo_memo(
@@ -1436,6 +1436,26 @@ mod tests {
                 list_memo_key(&gh, &f("o/a"), Path::new("/repo/a")),
                 list_memo_key(&gh, &f("o/b"), Path::new("/repo/b"))
             );
+        }
+
+        #[test]
+        fn repo_scope_does_not_split_linear_jira_or_kaneo_keys() {
+            let f = |r: &str| IssueFilter {
+                repo: Some(r.into()),
+                ..IssueFilter::default()
+            };
+            for provider in [
+                IssueProviderKind::Linear,
+                IssueProviderKind::Jira,
+                IssueProviderKind::Kaneo,
+            ] {
+                let account = account(provider.as_str(), provider);
+                assert_eq!(
+                    list_memo_key(&account, &f("o/a"), Path::new("/repo/a")),
+                    list_memo_key(&account, &f("o/b"), Path::new("/repo/b")),
+                    "tracker list results are account scoped, not repo scoped"
+                );
+            }
         }
 
         fn keyed(

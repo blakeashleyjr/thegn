@@ -38,6 +38,13 @@ SHALL omit only the invalid occupant and warn.
 - **THEN** strict validation reports the invalid path and normal loading omits
   that tool from the eligible drawer registry with a warning
 
+#### Scenario: Global home-relative drawer paths stay under home
+
+- **WHEN** a global-scoped tool sets `drawer_cwd` to `~//tools` or, on
+  Windows, a mixed-separator spelling such as `~/\tools`
+- **THEN** it resolves under the user's home directory, and a home-relative
+  suffix carrying a root or drive prefix such as `~//D:/tools` is rejected
+
 ### Requirement: One visible occupant uses one runtime boundary
 
 The drawer SHALL show one occupant at a time. `files-drawer`, `drawer-cycle`,

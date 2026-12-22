@@ -258,6 +258,77 @@ impl AppHost {
         self.default_tab = default_id;
     }
 
+    /// True when `descriptors` would leave every slot binding untouched.
+    fn plugins_unchanged(&self, descriptors: &[plugin::AppTabDescriptor]) -> bool {
+        for slot in &self.slots {
+            if slot.id.starts_with("plugin:")
+                && !descriptors.iter().any(|d| d.id == slot.id)
+            {
+                return false;
+            }
+        }
+        for descriptor in descriptors {
+            let Some(slot) = self.slots.iter().find(|slot| slot.id == descriptor.id) else {
+                return false;
+            };
+            if let Some((old, _)) = &slot.plugin_binding
+                && !old.ptr_eq(&std::sync::Arc::downgrade(&descriptor.shared))
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Check `tab_order` against the order `sync_plugins` would build, without
+    /// allocating the expected vector on every loop turn.
+    fn tab_order_matches(&self, cfg: &thegn_core::config::Config) -> bool {
+        let existing = &self.tab_order;
+        let slots = &self.slots;
+        let mut next = 0usize;
+        let mut accept = |target: ActiveApp| -> bool {
+            if existing[..next].contains(&target) {
+                return true;
+            }
+            if existing.get(next) == Some(&target) {
+                next += 1;
+                true
+            } else {
+                false
+            }
+        };
+        for id in cfg
+            .apps
+            .tab_order
+            .iter()
+            .map(String::as_str)
+            .chain(std::iter::once("work"))
+            .chain(slots.iter().map(|slot| slot.id.as_str()))
+        {
+            let target = if id == "work" {
+                Some(ActiveApp::Work)
+            } else {
+                slots
+                    .iter()
+                    .position(|slot| slot.id == id)
+                    .map(ActiveApp::Tile)
+            };
+            if let Some(target) = target
+                && !accept(target)
+            {
+                return false;
+            }
+        }
+        next == existing.len()
+    }
+
+    fn active_is_consistent(&self) -> bool {
+        match self.active {
+            ActiveApp::Work => true,
+            ActiveApp::Tile(index) => index < self.slots.len(),
+        }
+    }
+
     pub(crate) fn sync_plugins(
         &mut self,
         loading: bool,
@@ -282,18 +353,26 @@ impl AppHost {
             }
             return changed;
         }
-        let desired: std::collections::HashSet<String> = descriptors
+        if focus_request.is_none()
+            && !self.plugin_default_pending
+            && self.active_is_consistent()
+            && self.plugins_unchanged(&descriptors)
+            && self.tab_order_matches(cfg)
+        {
+            return false;
+        }
+        let desired: std::collections::HashSet<&str> = descriptors
             .iter()
-            .map(|descriptor| descriptor.id.clone())
+            .map(|descriptor| descriptor.id.as_str())
             .collect();
         let active_id = self.active_id().unwrap_or("work").to_owned();
-        let before_ids: Vec<String> = self.slots.iter().map(|slot| slot.id.clone()).collect();
         let mut changed = false;
         self.slots.retain(|slot| {
-            let keep = !slot.id.starts_with("plugin:") || desired.contains(&slot.id);
+            let keep = !slot.id.starts_with("plugin:") || desired.contains(slot.id.as_str());
             changed |= !keep;
             keep
         });
+        drop(desired);
         for descriptor in descriptors {
             if let Some(slot) = self.slots.iter_mut().find(|slot| slot.id == descriptor.id) {
                 if let Some((old, rebind)) = &mut slot.plugin_binding
@@ -329,7 +408,6 @@ impl AppHost {
                 changed = true;
             }
         }
-        let after_ids: Vec<String> = self.slots.iter().map(|slot| slot.id.clone()).collect();
         let mut order = Vec::new();
         for id in cfg
             .apps
@@ -337,7 +415,7 @@ impl AppHost {
             .iter()
             .map(String::as_str)
             .chain(std::iter::once("work"))
-            .chain(after_ids.iter().map(String::as_str))
+            .chain(self.slots.iter().map(|slot| slot.id.as_str()))
         {
             let target = if id == "work" {
                 Some(ActiveApp::Work)
@@ -384,7 +462,7 @@ impl AppHost {
             self.active = ActiveApp::Tile(index);
             focus_applied = true;
         }
-        changed |= self.active != previous_active || before_ids != after_ids || focus_applied;
+        changed |= self.active != previous_active || focus_applied;
         changed
     }
 
@@ -1885,6 +1963,24 @@ mod tests {
         let descriptor = plugin_descriptor("plugin:demo:surface", "Demo", plugin_shared());
         assert!(host.sync_plugins(false, vec![descriptor.clone()], None, &cfg));
         assert!(!host.sync_plugins(false, vec![descriptor], None, &cfg));
+    }
+
+    #[test]
+    fn unchanged_sync_plugins_does_no_allocation() {
+        let cfg = thegn_core::config::Config::default();
+        let mut host = AppHost::from_config(&cfg);
+        let descriptor = plugin_descriptor("plugin:demo:surface", "Demo", plugin_shared());
+        assert!(host.sync_plugins(false, vec![descriptor.clone()], None, &cfg));
+        let descriptors = vec![descriptor];
+        let (changed, counts) = crate::proc_workload_alloc::measure(|| {
+            host.sync_plugins(false, descriptors, None, &cfg)
+        });
+        assert!(!changed);
+        assert_eq!(
+            counts.allocation_calls, 0,
+            "steady-state sync_plugins allocated {} times",
+            counts.allocation_calls
+        );
     }
 
     #[test]

@@ -20,7 +20,7 @@ use serde_json::Value;
 use thegn_core::control::{RouteToHostTokenBinding, Scope, Verb};
 use thegn_core::lead_confine::RequestShape;
 
-use super::http::{ControlState, RequestAuth, authed_shaped, bad_request};
+use super::http::{ControlState, RequestAuth, authed_shaped, authed_shaped_also, bad_request};
 use super::{ControlError, LeadCaller};
 
 /// The audit target of a worker body: the worker id, else the worktree.
@@ -39,13 +39,20 @@ async fn worker_post(
     body: Value,
 ) -> Response {
     let target = worker_target(&body);
-    let ctx = match authed_shaped(state, headers, verb, &target, &RequestShape::DaemonGated).await {
+    // Granting an approval is the operator's: the catalog write scope and the
+    // device-policy and Lead gates run first, then the admin requirement is
+    // enforced before the `ok` audit, so a refused write token is audited as
+    // `no_scope` and never as an allowed `workers.approve`.
+    let shape = RequestShape::DaemonGated;
+    let authorized = if verb == Verb::WorkersApprove {
+        authed_shaped_also(state, headers, verb, Scope::Admin, &target, &shape).await
+    } else {
+        authed_shaped(state, headers, verb, &target, &shape).await
+    };
+    let ctx = match authorized {
         Ok(ctx) => ctx,
         Err(response) => return response,
     };
-    if verb == Verb::WorkersApprove && !ctx.scopes.allows(Scope::Admin) {
-        return ControlError::NoScope { need: Scope::Admin }.into_response();
-    }
     if RouteToHostTokenBinding::parse_label(&ctx.label).is_some() {
         return ControlError::FailedPrecondition("confined token".into()).into_response();
     }

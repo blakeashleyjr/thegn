@@ -406,6 +406,7 @@
       # inherits the same pinned runtime tools and channel clamp as `.#default`.
       batteries = import ./nix/batteries.nix {
         inherit pkgs thegn;
+        context = "development";
         alacrittyProfile = "${rootSrc}/config/alacritty.toml";
         alacritty = pkgs.alacritty;
         firaCodeNerdFont = pkgs.nerd-fonts.fira-code;
