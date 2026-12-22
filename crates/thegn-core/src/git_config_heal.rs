@@ -174,8 +174,10 @@ fn contains_worktree_token(bytes: &[u8]) -> bool {
         .any(|w| w.eq_ignore_ascii_case(b"worktree"))
 }
 
+/// Git's ASCII whitespace (`isspace` in the C locale), including the vertical
+/// tab and form feed that Rust's `is_ascii_whitespace` omits.
 fn is_ws(b: u8) -> bool {
-    b == b' ' || b == b'\t'
+    matches!(b, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
 }
 
 fn trim_start(l: &[u8]) -> &[u8] {
@@ -339,6 +341,9 @@ mod tests {
     #[test]
     fn same_line_header_assignment_is_refused() {
         assert!(strip_core_worktree_bytes(b"[core] worktree = /x\n").is_err());
+        // A lone CR after the header is whitespace to git, so this line still
+        // assigns core.worktree and must be refused, not left pointing at /old.
+        assert!(strip_core_worktree_bytes(b"[core]\rworktree = /old\nworktree = /new\n").is_err());
         // Ambiguity is only fatal when a core.worktree edit is involved.
         assert!(strip_core_worktree_bytes(b"[core\n").unwrap().is_none());
         assert!(

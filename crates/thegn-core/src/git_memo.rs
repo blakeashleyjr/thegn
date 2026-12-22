@@ -177,6 +177,40 @@ fn read_config(path: &Path) -> Option<String> {
     Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
+/// Read a legacy URL file (`.git/branches/origin`, `.git/remotes/origin`)
+/// without blocking on a FIFO: `Ok(None)` when absent, `Err(())` when present
+/// but unreadable, over the size cap, or not a regular file.
+fn read_legacy_origin_file(path: &Path) -> Result<Option<String>, ()> {
+    use std::io::Read;
+    let f = match crate::fsperm::open_regular_file_following(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(()),
+    };
+    let mut buf = Vec::new();
+    f.take(MAX_CONFIG_BYTES as u64 + 1)
+        .read_to_end(&mut buf)
+        .map_err(|_| ())?;
+    if buf.len() > MAX_CONFIG_BYTES {
+        return Err(());
+    }
+    Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+}
+
+/// Fold a legacy URL file's bounded contents into the fingerprint. Its line is
+/// a URL, never git config, so it never pulls in `include` directives.
+fn push_legacy_origin_file(
+    path: PathBuf,
+    files: &mut Vec<(PathBuf, Option<(usize, u64)>)>,
+) -> Option<()> {
+    if files.iter().any(|(p, _)| *p == path) {
+        return Some(());
+    }
+    let content = read_legacy_origin_file(&path).ok()?;
+    files.push((path, content.as_deref().map(hash_text)));
+    Some(())
+}
+
 /// `path = <value>` lines of `[include]` / `[includeIf "..."]` sections.
 fn include_paths(text: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -814,22 +848,10 @@ pub fn origin_inputs(dir: &Path, env: &dyn Fn(&str) -> Option<String>) -> Option
             &mut conditional,
         )?;
     }
-    push_config(
-        common.join("remotes/origin"),
-        home.as_deref(),
-        0,
-        &mut files,
-        &mut conditional,
-    )?;
+    push_legacy_origin_file(common.join("remotes/origin"), &mut files)?;
     // git also falls back to the even older `branches/origin` file (one URL
     // line) when no config or `remotes/` entry defines the remote.
-    push_config(
-        common.join("branches/origin"),
-        home.as_deref(),
-        0,
-        &mut files,
-        &mut conditional,
-    )?;
+    push_legacy_origin_file(common.join("branches/origin"), &mut files)?;
     let mut envs: Vec<(String, String)> = [
         "HOME",
         "XDG_CONFIG_HOME",
@@ -1521,6 +1543,55 @@ mod tests {
         )
         .unwrap();
         assert_ne!(after, origin_fingerprint(&repo, &env).unwrap());
+
+        // A legacy URL line is not git config: include-looking text must not
+        // pull another file into the print.
+        let extra = repo.join(".git/branches/extra.cfg");
+        std::fs::write(&extra, "x\n").unwrap();
+        std::fs::write(
+            repo.join(".git/branches/origin"),
+            "[include]\n\tpath = extra.cfg\n",
+        )
+        .unwrap();
+        let included = origin_fingerprint(&repo, &env).unwrap();
+        std::fs::write(&extra, "y\n").unwrap();
+        assert_eq!(
+            origin_fingerprint(&repo, &env).unwrap(),
+            included,
+            "branches/origin must not be parsed as config includes"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn legacy_branches_fifo_bypasses_the_origin_memo_without_blocking() {
+        let base = tmp("origin-branches-fifo");
+        let repo = repo_with_config(
+            &base,
+            "[remote \"origin\"]\n\turl = https://example.test/r.git\n",
+        );
+        std::fs::create_dir_all(repo.join(".git/branches")).unwrap();
+        let fifo = repo.join(".git/branches/origin");
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
+        let env = isolated_origin_env(&base);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let repo_for = repo.clone();
+        std::thread::spawn(move || {
+            tx.send(origin_fingerprint(&repo_for, &env)).unwrap();
+        });
+        let found = rx.recv_timeout(std::time::Duration::from_secs(5));
+        if found.is_err() {
+            // Unblock a stuck FIFO reader without blocking if it has already exited.
+            if let Ok(fd) = nix::fcntl::open(
+                &fifo,
+                nix::fcntl::OFlag::O_WRONLY | nix::fcntl::OFlag::O_NONBLOCK,
+                nix::sys::stat::Mode::empty(),
+            ) {
+                drop(fd);
+            }
+        }
+        let result = found.expect("reading branches/origin blocked on a FIFO");
+        assert_eq!(result, None, "a FIFO legacy origin file must bypass the memo");
     }
 
     #[test]
