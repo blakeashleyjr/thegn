@@ -90,6 +90,10 @@ impl NotificationsConfig {
                 errors.push(format!("{key}: over 256 characters"));
             }
         }
+        // Routing skips a priority word it cannot parse. For the
+        // `min_priority` selector that widens the rule to every priority
+        // (a `drop` rule would then discard everything), so refuse it here.
+        errors.extend(validate_rule_priorities(&self.rules, "notifications.rules"));
         errors
     }
 
@@ -168,6 +172,28 @@ pub struct NotificationRule {
     pub sound: Option<String>,
     #[serde(skip_serializing_if = "is_false")]
     pub stop: bool,
+}
+
+/// Validate `min_priority`/`set_priority` selectors on rules, reporting
+/// errors under the qualified rules-array path `field` (for example
+/// `notifications.rules` or `profiles.work.notifications.rules`).
+pub(crate) fn validate_rule_priorities(rules: &[NotificationRule], field: &str) -> Vec<String> {
+    let mut errors = Vec::new();
+    for (index, rule) in rules.iter().enumerate() {
+        for (name, value) in [
+            ("min_priority", &rule.min_priority),
+            ("set_priority", &rule.set_priority),
+        ] {
+            if let Some(word) = value
+                && Priority::parse(word).is_none()
+            {
+                errors.push(format!(
+                    "{field}[{index}].{name} = {word:?} is not one of info, notice, alert"
+                ));
+            }
+        }
+    }
+    errors
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
@@ -278,6 +304,15 @@ impl SoundConfig {
         {
             errors.push(format!("{field}.chime_file: {error}"));
         }
+        // Exact match: command-mode routing looks the priority up verbatim
+        // (`info` / `notice` / `alert`), so any other key never takes effect.
+        for priority in self.per_priority.keys() {
+            if !matches!(priority.as_str(), "info" | "notice" | "alert") {
+                errors.push(format!(
+                    "{field}.per_priority: unknown priority {priority:?} (expected info, notice, or alert)"
+                ));
+            }
+        }
         errors
     }
 }
@@ -380,6 +415,13 @@ impl NotificationsOverlay {
             .unwrap_or_default()
     }
 
+    /// Validate the overlay's rule priority selectors under the qualified
+    /// rules-array path `field` (for example
+    /// `profiles.work.notifications.rules`).
+    pub(crate) fn validate_rules(&self, field: &str) -> Vec<String> {
+        validate_rule_priorities(self.rules.as_deref().unwrap_or(&[]), field)
+    }
+
     pub fn apply(self, base: &mut NotificationsConfig) {
         if let Some(value) = self.desktop {
             base.desktop = value;
@@ -433,5 +475,85 @@ mod tests {
         assert!(errors[0].contains("did you mean agent_done"), "{errors:?}");
         assert!(errors[1].contains("per_kind"), "{errors:?}");
         assert!(SoundConfig::default().validate().is_empty());
+    }
+
+    #[test]
+    fn unknown_per_priority_keys_are_rejected_because_routing_matches_exactly() {
+        // Regression: `per_priority` is looked up by the exact lowercase
+        // priority name, so `Alert` or a typo was accepted and never played.
+        let sound = SoundConfig {
+            per_priority: BTreeMap::from([
+                ("Alert".into(), "alert.sh".into()),
+                ("critical".into(), "crit.sh".into()),
+                ("notice".into(), "notice.sh".into()),
+            ]),
+            ..SoundConfig::default()
+        };
+        let errors = sound.validate_at("profiles.work.notifications.sound");
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert!(
+            errors.iter().all(|error| error
+                .starts_with("profiles.work.notifications.sound.per_priority: unknown priority")),
+            "{errors:?}"
+        );
+        assert!(errors[0].contains("\"Alert\""), "{errors:?}");
+        assert!(errors[1].contains("\"critical\""), "{errors:?}");
+    }
+
+    #[test]
+    fn unparseable_rule_priorities_are_rejected_instead_of_widening_the_rule() {
+        // Regression: routing ignores a `min_priority` it cannot parse, so a
+        // typo turned a narrow rule into one that matches every priority.
+        let typo = NotificationRule {
+            min_priority: Some("allert".into()),
+            drop: true,
+            ..NotificationRule::default()
+        };
+        let cfg = NotificationsConfig {
+            rules: vec![
+                NotificationRule {
+                    min_priority: Some(" Alert ".into()),
+                    set_priority: Some("notice".into()),
+                    ..NotificationRule::default()
+                },
+                typo.clone(),
+                NotificationRule {
+                    set_priority: Some("urgent".into()),
+                    ..NotificationRule::default()
+                },
+            ],
+            ..NotificationsConfig::default()
+        };
+        let errors = cfg.validate();
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert!(
+            errors[0].contains("notifications.rules[1].min_priority = \"allert\""),
+            "{errors:?}"
+        );
+        assert!(
+            errors[1].contains("notifications.rules[2].set_priority = \"urgent\""),
+            "{errors:?}"
+        );
+        // The hazard being refused: the typo'd selector matches below Alert.
+        let below_alert = NotificationKind::ALL
+            .into_iter()
+            .find(|kind| kind.default_priority() != Priority::Alert)
+            .expect("a kind below alert");
+        let decision = crate::notification_route::decide(
+            below_alert,
+            "",
+            "",
+            "",
+            &NotificationsConfig {
+                rules: vec![typo],
+                ..NotificationsConfig::default()
+            },
+            &crate::notification_route::RouteCtx::default(),
+        );
+        assert!(
+            decision.record,
+            "the unparsed selector must be inert, not match every priority"
+        );
+        assert!(decision.desktop);
     }
 }

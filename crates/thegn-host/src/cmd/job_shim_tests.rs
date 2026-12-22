@@ -565,3 +565,23 @@ fn a_substituted_staging_name_is_rejected_without_chmodding_the_victim() {
     assert!(!is_executable(&victim));
     assert!(!target.join("cargo").exists());
 }
+
+#[cfg(unix)]
+#[test]
+fn unchanged_wrappers_are_not_rewritten() {
+    use std::os::unix::fs::PermissionsExt;
+    if !crate::platform::JOB_SHIM_SUPPORTED {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("shim");
+    let first = write_wrappers(&target).unwrap();
+    let cargo = first.join("cargo");
+    std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let second = write_wrappers(&target).unwrap();
+    assert_eq!(first, second);
+    assert_eq!(
+        std::fs::metadata(&cargo).unwrap().permissions().mode() & 0o777,
+        0o555
+    );
+}

@@ -509,6 +509,28 @@ pub(crate) fn write_wrappers(dir: &Path) -> Result<PathBuf> {
     for tool in SHIM_TOOLS {
         let path = dir.join(tool);
         let script = wrapper_script(&exe, &dir, tool);
+        // Read through the pinned directory so an unchanged wrapper can keep
+        // its existing permissions without following a planted symlink.
+        let up_to_date = pinned
+            .read_regular(std::ffi::OsStr::new(tool))
+            .is_ok_and(|(bytes, permissions)| {
+                let executable = {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        permissions.mode() & 0o111 != 0
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        let _ = permissions;
+                        true
+                    }
+                };
+                bytes == script.as_bytes() && executable
+            });
+        if up_to_date {
+            continue;
+        }
         pinned
             .install_executable(std::ffi::OsStr::new(tool), script.as_bytes())
             .with_context(|| format!("cannot write {}", path.display()))?;

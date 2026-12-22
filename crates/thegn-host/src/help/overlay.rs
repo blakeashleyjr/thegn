@@ -284,19 +284,10 @@ impl HelpOverlay {
         };
         match &link.target {
             LinkTarget::Page(id) => self.goto(id.clone(), 0),
-            // Open externally, falling back to the bounded clipboard worker
-            // when the platform opener rejects the URL.
+            // Open externally on the blocking pool, falling back to the
+            // bounded clipboard worker when the platform opener rejects it.
             LinkTarget::Url(url) => {
-                if let Err(error) = crate::actions::open_url_detached(url) {
-                    tracing::debug!(
-                        target: "thegn::help",
-                        error = error.label(),
-                        "opening help URL failed; copying it instead"
-                    );
-                    if let Err(error) = crate::clipboard::copy(url) {
-                        tracing::debug!(target: "thegn::clipboard", %error, "clipboard request rejected");
-                    }
-                }
+                crate::actions::spawn_help_url(url.clone());
             }
         }
     }
