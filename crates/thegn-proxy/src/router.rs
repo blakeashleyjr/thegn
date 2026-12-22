@@ -196,12 +196,7 @@ fn ordered_priority(
         RoutingStrategy::CostAware => {
             // Cheapest backend first (stable, so equal-cost ties keep natural
             // order). Subscription/free lanes price to 0 → tried first.
-            let mut idx: Vec<usize> = (0..slots.len()).collect();
-            idx.sort_by(|&a, &b| {
-                slot_cost(prices, &lanes[slots[a][0]])
-                    .total_cmp(&slot_cost(prices, &lanes[slots[b][0]]))
-            });
-            idx
+            order_by_cost(slots.len(), |s| slot_cost(prices, &lanes[slots[s][0]]))
         }
     };
 
@@ -210,6 +205,16 @@ fn ordered_priority(
         .into_iter()
         .flat_map(|s| slots[s].clone())
         .collect()
+}
+
+/// Indices `0..n` ordered cheapest first (stable: equal costs keep natural
+/// order). `cost` runs exactly once per index, never inside the comparator:
+/// pricing a slot is a price-table lookup that allocates.
+fn order_by_cost(n: usize, cost: impl FnMut(usize) -> f64) -> Vec<usize> {
+    let costs: Vec<f64> = (0..n).map(cost).collect();
+    let mut idx: Vec<usize> = (0..n).collect();
+    idx.sort_by(|&a, &b| costs[a].total_cmp(&costs[b]));
+    idx
 }
 
 /// A representative per-request cost for a lane, ordering `CostAware` slots.
@@ -1761,6 +1766,23 @@ mod tests {
             RoutingStrategy::CostAware,
         );
         assert_eq!(ordered_priority(&route, 0, &prices(), false), vec![1, 0]);
+    }
+
+    #[test]
+    fn cost_order_prices_each_slot_once_and_is_stable() {
+        // THE-3865: the cost must be computed once per slot, not twice per
+        // comparison. Enough slots that a comparator-side lookup would be
+        // called far more than `n` times.
+        let costs = [3.0, 0.0, 2.0, 0.0, 5.0, 1.0, 2.0, 4.0, 0.0, 1.0, 3.0, 2.0];
+        let mut calls = vec![0usize; costs.len()];
+        let order = order_by_cost(costs.len(), |i| {
+            calls[i] += 1;
+            costs[i]
+        });
+        assert_eq!(calls, vec![1; costs.len()]);
+        // Cheapest first; equal costs keep natural order.
+        assert_eq!(order, vec![1, 3, 8, 5, 9, 2, 6, 11, 0, 10, 7, 4]);
+        assert!(order_by_cost(0, |_| unreachable!()).is_empty());
     }
 
     #[test]

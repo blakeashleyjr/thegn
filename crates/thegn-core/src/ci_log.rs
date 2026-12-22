@@ -19,10 +19,11 @@ pub const HARD_MAX_LOG_LINES: usize = 100_000;
 /// Version of the redaction rules applied to an entry's text. 0 = never
 /// redacted (or unknown), 1 = every cached row written before versioning (the
 /// integer `redacted` column held 1), 2 = rules before unterminated quoted
-/// values were masked, 3 = the current `redact` rules. Bump it
+/// values were masked, 3 = rules before URL passwords were masked for schemes
+/// other than `http(s)`, 4 = the current `redact` rules. Bump it
 /// whenever `redact`/`redact_stream_line` learn a new secret shape, so cached
 /// rows are re-redacted on their next read.
-pub const REDACTION_POLICY_VERSION: u32 = 3;
+pub const REDACTION_POLICY_VERSION: u32 = 4;
 
 /// Sanitize CI log text through the shared terminal text policy while
 /// preserving line formatting.
@@ -171,7 +172,11 @@ pub fn bounded_tail(text: &str, max_lines: usize, max_bytes: usize) -> (String, 
 }
 
 static URL_USERINFO: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?i)(https?://)[^\s/@:]+(?::[^\s/@]*)?@").unwrap());
+    Lazy::new(|| Regex::new(r"(?i)(https?://)[^\s/@:?#]+(?::[^\s/@?#]*)?@").unwrap());
+/// `scheme://[user]:password@` for any URL scheme (database, cache and broker
+/// URLs carry credentials the same way), including an empty user name.
+static URL_PASSWORD: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"(?i)(\b[a-z][a-z0-9+.-]*://)[^\s/@:?#]*:[^\s/@?#]+@").unwrap());
 static AUTH_HEADER: Lazy<Regex> = Lazy::new(|| {
     Regex::new(
         r"(?i)(\b(?:authorization|proxy-authorization)[^\S\r\n]*:[^\S\r\n]*)[^\s]+(?:[^\S\r\n]+[^\s]+)?",
@@ -267,6 +272,7 @@ pub fn redact(text: &str) -> String {
     }
 
     let s = URL_USERINFO.replace_all(&pem_safe, format!("$1{REDACTION_MARKER}@"));
+    let s = URL_PASSWORD.replace_all(&s, format!("$1{REDACTION_MARKER}@"));
     let s = AUTH_HEADER.replace_all(&s, format!("$1{REDACTION_MARKER}"));
     let s = BEARER.replace_all(&s, format!("$1{REDACTION_MARKER}"));
     let s = DOUBLE_QUOTED_ASSIGNMENT.replace_all(&s, |caps: &regex::Captures<'_>| {
@@ -324,7 +330,7 @@ pub fn contains_known_credential(text: &str) -> Option<&'static str> {
         .any(|line| line.contains("PRIVATE KEY") && last_pem_marker(line).is_some())
     {
         Some("private key")
-    } else if URL_USERINFO.is_match(text) {
+    } else if URL_USERINFO.is_match(text) || URL_PASSWORD.is_match(text) {
         Some("url credentials")
     } else if JWT.is_match(text) {
         Some("jwt")
@@ -380,32 +386,39 @@ pub fn redact_stream_line_with_quote_state(
 
 fn redact_stream_quoted_body(body: &str, quoted_secret: &mut Option<char>) -> String {
     if let Some(quote) = *quoted_secret {
-        if let Some(end) = body.find(quote) {
-            *quoted_secret = None;
-            return format!(
-                "{REDACTION_MARKER}{}{}",
-                quote,
-                redact(&body[end + quote.len_utf8()..])
-            );
+        let Some(end) = body.find(quote) else {
+            return REDACTION_MARKER.to_owned();
+        };
+        *quoted_secret = None;
+        // The remainder may open another quoted value of its own.
+        return format!(
+            "{REDACTION_MARKER}{quote}{}",
+            redact_stream_quoted_body(&body[end + quote.len_utf8()..], quoted_secret)
+        );
+    }
+    // Walk the quoted assignments left to right: one that closes on this line
+    // is skipped through its closing quote, and the first left open carries
+    // its quote to the next line.
+    let mut search = 0;
+    while let Some(captures) = QUOTED_ASSIGNMENT_OPEN.captures_at(body, search) {
+        let (Some(full), Some(quote_capture)) = (captures.get(0), captures.get(2)) else {
+            break;
+        };
+        let quote = quote_capture.as_str().chars().next().unwrap_or('"');
+        match body[full.end()..].find(quote) {
+            Some(close) => search = full.end() + close + quote.len_utf8(),
+            None => {
+                *quoted_secret = Some(quote);
+                // `full` already ends with the opening quote.
+                return format!(
+                    "{}{}{REDACTION_MARKER}",
+                    redact(&body[..full.start()]),
+                    full.as_str()
+                );
+            }
         }
-        return REDACTION_MARKER.to_owned();
     }
-    let Some(captures) = QUOTED_ASSIGNMENT_OPEN.captures(body) else {
-        return redact(body);
-    };
-    let Some(full) = captures.get(0) else {
-        return redact(body);
-    };
-    let Some(quote_capture) = captures.get(2) else {
-        return redact(body);
-    };
-    let quote = quote_capture.as_str().chars().next().unwrap_or('"');
-    let rest = &body[full.end()..];
-    if rest.contains(quote) {
-        return redact(body);
-    }
-    *quoted_secret = Some(quote);
-    format!("{}{quote}{REDACTION_MARKER}", &body[..full.end()])
+    redact(body)
 }
 
 /// As [`redact_stream_line`], also returning the last PEM marker on the line.
@@ -1529,6 +1542,108 @@ mod tests {
         assert_eq!(out.matches("\r\n").count(), 2);
         assert!(out.ends_with("error: build failed\r\n"));
         assert_eq!(quoted_secret, None);
+    }
+
+    /// The carried quote state must come from the assignment left open at the
+    /// end of the line, not the first assignment on it, and text before the
+    /// open assignment still goes through the ordinary rules.
+    #[test]
+    fn streaming_redaction_carries_a_quote_opened_after_a_closed_assignment() {
+        let stream = |lines: &[&str]| {
+            let mut in_pem = false;
+            let mut quoted_secret = None;
+            let out: String = lines
+                .iter()
+                .map(|line| {
+                    redact_stream_line_with_quote_state(
+                        line.as_bytes(),
+                        &mut in_pem,
+                        &mut quoted_secret,
+                    )
+                })
+                .collect();
+            (out, quoted_secret)
+        };
+
+        let (out, state) = stream(&[
+            "token=\"closed-value\" password=\"open-first\n",
+            "open-second\"\n",
+            "error: build failed\n",
+        ]);
+        for secret in ["closed-value", "open-first", "open-second"] {
+            assert!(
+                !out.contains(secret),
+                "secret survived: {secret} in {out:?}"
+            );
+        }
+        assert!(out.ends_with("error: build failed\n"), "{out:?}");
+        assert_eq!(state, None);
+
+        // A value that closes and is followed by a second open assignment.
+        let (out, state) = stream(&[
+            "secret='one-first\n",
+            "one-second' api_key=\"two-first\n",
+            "two-second\" done\n",
+        ]);
+        for secret in ["one-first", "one-second", "two-first", "two-second"] {
+            assert!(
+                !out.contains(secret),
+                "secret survived: {secret} in {out:?}"
+            );
+        }
+        assert!(out.ends_with(" done\n"), "{out:?}");
+        assert_eq!(state, None);
+
+        // The prefix of a line that opens a quoted value is still redacted,
+        // and the opening quote is emitted once.
+        let (out, state) = stream(&["Authorization: Bearer prefix-credential secret=\"open\n"]);
+        assert!(!out.contains("prefix-credential"), "{out:?}");
+        assert!(
+            out.ends_with(&format!("secret=\"{REDACTION_MARKER}\n")),
+            "{out:?}"
+        );
+        assert_eq!(state, Some('"'));
+    }
+
+    #[test]
+    fn redacts_url_passwords_for_any_scheme() {
+        for (text, secret) in [
+            (
+                "DATABASE_URL=postgres://app:db-pass-1@db.example.test:5432/app\n",
+                "db-pass-1",
+            ),
+            (
+                "connecting to redis://:redis-pass-2@cache.example.test:6379/0\n",
+                "redis-pass-2",
+            ),
+            (
+                "amqps://guest:mq-pass-3@mq.example.test/vhost\n",
+                "mq-pass-3",
+            ),
+            (
+                "clone https://:empty-user-pass@example.test/r.git\n",
+                "empty-user-pass",
+            ),
+        ] {
+            let out = redact(text);
+            assert!(!out.contains(secret), "{text:?} -> {out:?}");
+            assert!(out.contains(REDACTION_MARKER), "{out:?}");
+            assert!(out.contains("example.test"), "{out:?}");
+            assert_eq!(contains_known_credential(text), Some("url credentials"));
+        }
+        // A port, a path `@`, a bare user name, or an `@` in a query or
+        // fragment is not a URL password.
+        for text in [
+            "GET http://localhost:8080/users/a@b\n",
+            "git clone ssh://git@example.test/o/r.git\n",
+            "ratio 3:4 @ 60fps, see std::fmt::Display\n",
+            "wss://socket.example.test:443?user=alice@example.test\n",
+            "https://socket.example.test:443?user=alice@example.test\n",
+            "https://socket.example.test:443#user=alice@example.test\n",
+        ] {
+            assert_eq!(redact(text), text);
+            assert_eq!(contains_known_credential(text), None, "{text:?}");
+        }
     }
 
     #[test]

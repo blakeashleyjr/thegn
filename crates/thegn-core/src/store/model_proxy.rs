@@ -166,7 +166,9 @@ pub struct ModelProxyReceiptAdjustment {
 /// Accounting persistence for the model proxy. Object-safe and synchronous
 /// (thegn-core carries no tokio; the DB is hit off-loop by the caller).
 pub trait ModelProxyStore {
-    /// Inserts a request once. Reusing the key with a different body digest is a conflict.
+    /// Inserts a request once. Replaying the key for the same tenant and body
+    /// digest returns the existing request; reusing it for another tenant or a
+    /// different body digest is a conflict.
     fn submit_model_proxy_request(
         &self,
         request: &ModelProxyLedgerRequest,
@@ -206,6 +208,16 @@ pub trait ModelProxyStore {
         since_ms: i64,
         limit: i64,
     ) -> Result<Vec<ModelProxyRequestRow>>;
+
+    /// Streams every audit row at or after `since_ms` (no cap, no order
+    /// guarantee) into `visit`. Aggregations use this instead of
+    /// [`Self::model_proxy_requests_since`] so a busy window is never silently
+    /// truncated to the newest `limit` rows.
+    fn for_each_model_proxy_request_since(
+        &self,
+        since_ms: i64,
+        visit: &mut dyn FnMut(&ModelProxyRequestRow),
+    ) -> Result<()>;
 
     /// The budget accumulator for `scope`, if any.
     fn model_proxy_budget_state(&self, scope: &str) -> Result<Option<ModelProxyBudgetStateRow>>;
