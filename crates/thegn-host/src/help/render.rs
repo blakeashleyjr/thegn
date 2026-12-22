@@ -39,10 +39,21 @@ struct Atom {
     space: bool,
 }
 
+/// A seg with `base`'s style and new `text`. Copies the style fields one by
+/// one instead of cloning `base`, which would also copy `base.text`: the
+/// hard-split calls this once per row with the whole oversized token as
+/// `base`, so that clone made the split quadratic.
 fn seg_like(base: &Seg, text: &str) -> Seg {
-    let mut s = base.clone();
-    s.text = text.to_string();
-    s
+    Seg {
+        text: text.to_string(),
+        fg: base.fg,
+        bg: base.bg,
+        bold: base.bold,
+        italic: base.italic,
+        strike: base.strike,
+        under: base.under,
+        caret: base.caret,
+    }
 }
 
 /// `seg::take_cols` for the start of a row: never empty for non-empty
@@ -148,6 +159,21 @@ fn atoms(
     }
 }
 
+/// The recorded metadata for page-global link `idx`.
+///
+/// `atoms` numbers links from 0 and pushes each one's metadata as it numbers
+/// it, so slot `idx` holds link `idx`: an O(1) lookup instead of a scan of
+/// every link on the page for each link flowed. The scan stays as a fallback
+/// should that invariant ever break.
+fn link_meta_for(
+    meta: &[(usize, LinkTarget, String)],
+    idx: usize,
+) -> Option<&(usize, LinkTarget, String)> {
+    meta.get(idx)
+        .filter(|(i, _, _)| *i == idx)
+        .or_else(|| meta.iter().find(|(i, _, _)| *i == idx))
+}
+
 struct Flow {
     width: usize,
     lines: Vec<Line>,
@@ -230,10 +256,8 @@ impl Flow {
                 if let Some(idx) = link
                     && flow.links.len() == idx
                 {
-                    let (_, target, label) = &link_meta[link_meta
-                        .iter()
-                        .position(|(i, _, _)| *i == idx)
-                        .expect("link meta recorded at atom build")];
+                    let (_, target, label) =
+                        link_meta_for(link_meta, idx).expect("link meta recorded at atom build");
                     flow.links.push(LinkSpan {
                         line: flow.lines.len(),
                         target: target.clone(),
@@ -256,14 +280,16 @@ impl Flow {
                 atom_idx += 1;
                 continue;
             }
-            // Wider than a whole line: hard-split on display cells.
-            let mut rest = atom.seg.text.as_str().to_string();
+            // Wider than a whole line: hard-split on display cells. `rest`
+            // borrows the atom's text, so each row is a slice advance rather
+            // than a copy of the whole remaining tail.
+            let mut rest = atom.seg.text.as_str();
             while !rest.is_empty() {
                 let room = avail.saturating_sub(cur_w);
                 let chunk = if cur_w == 0 {
-                    take_row_cols(&rest, room)
+                    take_row_cols(rest, room)
                 } else {
-                    crate::seg::take_cols(&rest, room)
+                    crate::seg::take_cols(rest, room)
                 };
                 if chunk.is_empty() {
                     break_line!();
@@ -273,7 +299,7 @@ impl Flow {
                 let chunk_len = chunk.len();
                 cur.push(seg_like(&atom.seg, chunk));
                 cur_w += cur.last().map(|s| s.text.width()).unwrap_or(0);
-                rest = rest[chunk_len..].to_string();
+                rest = &rest[chunk_len..];
                 if !rest.is_empty() {
                     break_line!();
                 }
@@ -300,7 +326,7 @@ impl Flow {
             if self.links.len() != idx {
                 continue;
             }
-            if let Some((_, target, label)) = meta.iter().find(|(i, _, _)| *i == idx) {
+            if let Some((_, target, label)) = link_meta_for(meta, idx) {
                 self.links.push(LinkSpan {
                     line: self.lines.len(),
                     target: target.clone(),
@@ -363,20 +389,47 @@ fn clip_and_pad(segs: Vec<Seg>, cols: usize) -> Vec<Seg> {
 /// Column widths for a table: each column's natural width, shrunk widest-first
 /// until the row fits `avail`. Columns floor at 1 cell; if even that doesn't
 /// fit, the row overflows and `draw_line` truncates it (never a panic).
+///
+/// Same result as taking one cell at a time from the widest column (the last
+/// one on a tie), but computed by water level so the cost scales with the
+/// column count, not with how many cells the table overflows by.
 fn column_widths(natural: &[usize], avail: usize) -> Vec<usize> {
-    let mut w = natural.to_vec();
-    let mut total: usize = w.iter().sum();
-    while total > avail {
-        let Some((i, _)) = w.iter().enumerate().max_by_key(|(_, x)| **x) else {
-            break;
-        };
-        if w[i] <= 1 {
-            break;
-        }
-        w[i] -= 1;
-        total -= 1;
+    let total: usize = natural.iter().sum();
+    if total <= avail {
+        return natural.to_vec();
     }
-    w
+    let capped = |level: usize| -> usize { natural.iter().map(|&n| n.min(level)).sum() };
+    if capped(1) > avail {
+        return natural.iter().map(|&n| n.min(1)).collect();
+    }
+    // Highest level whose capped total fits: the shrink lowers the widest
+    // columns level by level and stops at the first total that fits.
+    // `capped` grows with the level, `capped(1)` fits and
+    // `capped(max) == total` does not, so the level lies in `[1, max)`.
+    let (mut lo, mut hi) = (1usize, natural.iter().copied().max().unwrap_or(1));
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        if capped(mid) <= avail {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let level = lo;
+    // Cells left over at that level go one each to the capped columns,
+    // leftmost first: the one-at-a-time shrink takes the last widest column.
+    let mut spare = avail - capped(level);
+    natural
+        .iter()
+        .map(|&n| {
+            if n > level && spare > 0 {
+                spare -= 1;
+                level + 1
+            } else {
+                n.min(level)
+            }
+        })
+        .collect()
 }
 
 /// A page's blocks plus a "Referenced by" footer listing the pages that link
@@ -1150,6 +1203,149 @@ mod tests {
         assert_eq!(column_widths(&[10, 2], 6), vec![4, 2], "widest shrinks");
         // Narrower than the column count: everything floors, no panic/hang.
         assert_eq!(column_widths(&[5, 5, 5], 1), vec![1, 1, 1]);
+    }
+
+    /// The one-cell-at-a-time shrink `column_widths` replaced; the water-level
+    /// version must agree with it on every input.
+    fn column_widths_reference(natural: &[usize], avail: usize) -> Vec<usize> {
+        let mut w = natural.to_vec();
+        let mut total: usize = w.iter().sum();
+        while total > avail {
+            let Some((i, _)) = w.iter().enumerate().max_by_key(|(_, x)| **x) else {
+                break;
+            };
+            if w[i] <= 1 {
+                break;
+            }
+            w[i] -= 1;
+            total -= 1;
+        }
+        w
+    }
+
+    #[test]
+    fn column_widths_match_the_one_cell_at_a_time_shrink() {
+        let mut cases = vec![Vec::new()];
+        for a in 0..=7 {
+            cases.push(vec![a]);
+            for b in 0..=7 {
+                cases.push(vec![a, b]);
+                for c in 0..=7 {
+                    cases.push(vec![a, b, c]);
+                    for d in [0, 1, 4, 7] {
+                        cases.push(vec![a, b, c, d]);
+                    }
+                }
+            }
+        }
+        for natural in &cases {
+            for avail in 0..=30 {
+                assert_eq!(
+                    column_widths(natural, avail),
+                    column_widths_reference(natural, avail),
+                    "natural {natural:?} avail {avail}"
+                );
+            }
+        }
+    }
+
+    /// The shrink used to take one cell per pass, so its cost grew with how
+    /// far the table overflowed: this case needed ~4.6e18 passes and never
+    /// returned. Now it costs a binary search over the widest column.
+    #[test]
+    fn column_widths_cost_does_not_scale_with_the_overflow() {
+        assert_eq!(column_widths(&[usize::MAX / 4, 3], 80), vec![77, 3]);
+        assert_eq!(
+            column_widths(&[usize::MAX / 4, usize::MAX / 4, 3], 81),
+            vec![39, 39, 3]
+        );
+    }
+
+    /// The hard-split loop used to re-copy the whole remaining tail of an
+    /// oversized token for every row it emitted: O(len² / width) bytes, about
+    /// 250 GB for this 2 MB token at width 8. It now advances a slice.
+    #[test]
+    fn huge_unbroken_token_hard_splits_in_linear_time() {
+        let token = "abcdefghij".repeat(200_000);
+        let mut flow = Flow {
+            width: 8,
+            lines: Vec::new(),
+            links: Vec::new(),
+            headings: Vec::new(),
+        };
+        let mut atoms = Vec::new();
+        split_runs(&token, &seg(Tok::Slot(S::Text), ""), &mut atoms);
+        flow.flow(atoms, &[], &[], &[]);
+        assert_eq!(flow.lines.len(), token.len().div_ceil(8));
+        let mut joined = String::with_capacity(token.len());
+        for line in &flow.lines {
+            let text = line_text(line);
+            assert!(text.width() <= 8, "row wider than the flow: {text:?}");
+            joined.push_str(&text);
+        }
+        assert!(joined == token, "hard split lost or reordered characters");
+    }
+
+    /// Every flowed link used to scan the page's whole link table for its
+    /// metadata, O(links²) per render: ~5e9 comparisons for this page. Slot
+    /// `idx` now holds link `idx`, so the lookup is direct.
+    #[test]
+    fn link_heavy_paragraph_registers_every_link_in_order() {
+        const LINKS: usize = 100_000;
+        let mut spans = Vec::with_capacity(LINKS * 2);
+        for i in 0..LINKS {
+            spans.push(Inline::Link {
+                target: LinkTarget::Page(format!("p{i}")),
+                label: format!("l{i}"),
+            });
+            spans.push(Inline::Text(" ".to_string()));
+        }
+        let mut next_link = 0;
+        let mut meta = Vec::new();
+        let mut atom_list = Vec::new();
+        atoms(
+            &spans,
+            false,
+            &mut next_link,
+            None,
+            &mut meta,
+            &mut atom_list,
+        );
+        let mut flow = Flow {
+            width: 80,
+            lines: Vec::new(),
+            links: Vec::new(),
+            headings: Vec::new(),
+        };
+        flow.flow(atom_list, &[], &[], &meta);
+        assert_eq!(flow.links.len(), LINKS);
+        for (i, link) in flow.links.iter().enumerate() {
+            assert_eq!(link.label, format!("l{i}"));
+            assert!(
+                matches!(&link.target, LinkTarget::Page(p) if *p == format!("p{i}")),
+                "link {i} has the wrong target: {:?}",
+                link.target
+            );
+        }
+        assert!(
+            flow.links.windows(2).all(|w| w[0].line <= w[1].line),
+            "links must be registered on non-decreasing lines"
+        );
+        assert_eq!(
+            flow.links.last().map(|l| l.line),
+            Some(flow.lines.len() - 1)
+        );
+    }
+
+    #[test]
+    fn link_meta_lookup_falls_back_when_slots_are_not_dense() {
+        let meta = vec![
+            (3, LinkTarget::Page("c".into()), "c".to_string()),
+            (7, LinkTarget::Page("g".into()), "g".to_string()),
+        ];
+        assert_eq!(link_meta_for(&meta, 7).map(|m| m.2.as_str()), Some("g"));
+        assert_eq!(link_meta_for(&meta, 3).map(|m| m.2.as_str()), Some("c"));
+        assert!(link_meta_for(&meta, 1).is_none());
     }
 
     #[test]
