@@ -254,10 +254,12 @@ impl std::fmt::Display for SbplError {
             Self::PathOverlap(value) => {
                 write!(f, "Seatbelt path grant overlaps a protected path: {value}")
             }
-            // Both values are untrusted spellings (a plugin manifest's `fs:`
-            // path) and, by construction, may hold terminal control bytes:
-            // quote them so the message cannot drive the terminal or forge
-            // log lines when it reaches the UI.
+            // Plugin admission allowlists the manifest's `fs:` target, but a
+            // valid grant such as `fs:/tmp/grant` can canonicalize to an
+            // attacker-controlled filename holding ESC, newline or non-UTF-8
+            // bytes on filesystems that permit them. Quote both spellings so
+            // the message cannot drive the terminal or forge log lines when
+            // it reaches the UI.
             Self::NotUtf8(path) => {
                 write!(f, "SBPL path is not valid UTF-8: {path:?}")
             }

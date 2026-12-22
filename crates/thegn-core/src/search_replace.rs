@@ -569,15 +569,16 @@ pub struct SpanEdit {
     pub byte_end: usize,
     /// Length of the file snapshot used to validate this structural span.
     pub snapshot_len: usize,
-    /// [`fnv1a_64`] of `original[byte_start..byte_end]` at scan time.
+    /// [`fnv1a_64`] of the provider's matched text at scan time.
     pub content_hash: u64,
     pub replacement: String,
 }
 
 impl SpanEdit {
     /// Build a span edit from a structural match with a computed replacement,
-    /// snapshotting the current span bytes for drift detection. Returns `None`
-    /// when the match carries no replacement or the span is out of range.
+    /// snapshotting the provider's matched text for drift detection. Returns
+    /// `None` when the match carries no replacement, its matched text does not
+    /// cover the reported span, or the span is out of range.
     pub fn from_structural(original: &str, m: &StructuralMatch) -> Option<SpanEdit> {
         let repl = m.replacement.clone()?;
         if m.byte_end > original.len() || m.byte_start > m.byte_end {
@@ -586,11 +587,17 @@ impl SpanEdit {
         if !original.is_char_boundary(m.byte_start) || !original.is_char_boundary(m.byte_end) {
             return None;
         }
+        // Hash the text the provider matched, not the reread bytes: an
+        // intervening same-length edit must not become its own snapshot and
+        // then be overwritten. The matched text must exactly cover the span.
+        if m.text.len() != m.byte_end - m.byte_start {
+            return None;
+        }
         Some(SpanEdit {
             byte_start: m.byte_start,
             byte_end: m.byte_end,
             snapshot_len: original.len(),
-            content_hash: fnv1a_64(&original.as_bytes()[m.byte_start..m.byte_end]),
+            content_hash: fnv1a_64(m.text.as_bytes()),
             replacement: repl,
         })
     }
@@ -990,8 +997,15 @@ pub fn parse_ast_grep_json(bytes: &[u8], limit: usize) -> Result<Vec<StructuralM
             continue;
         }
         // ast-grep reports 0-based lines; present 1-based to match the textual
-        // tier. A missing position defaults to line 1.
-        let line = range.start.map(|p| p.line + 1).unwrap_or(1);
+        // tier. A missing position defaults to line 1; a line that would
+        // overflow one-based numbering is a malformed entry and is skipped.
+        let line = match range.start {
+            Some(pos) => match pos.line.checked_add(1) {
+                Some(line) => line,
+                None => continue,
+            },
+            None => 1,
+        };
         out.push(StructuralMatch {
             path: r.file,
             line,
@@ -1515,6 +1529,26 @@ mod tests {
     }
 
     #[test]
+    fn structural_span_detects_same_length_intervening_edit() {
+        let provider = StructuralMatch {
+            path: "a.rs".into(),
+            line: 1,
+            byte_start: 0,
+            byte_end: 3,
+            text: "foo".into(),
+            replacement: Some("bar".into()),
+        };
+        // The file changed from `foo` to `baz` after the provider scan but
+        // before the CLI reread and apply.
+        let edit = SpanEdit::from_structural("baz", &provider).unwrap();
+        let out = apply_span_edits("baz", &[edit]);
+        assert_eq!(out.content, "baz");
+        assert_eq!(out.applied, 0);
+        assert_eq!(out.skipped_drift, 1);
+        assert_eq!(out.skipped_invalid, 0);
+    }
+
+    #[test]
     fn span_edit_from_structural() {
         let original = "hello world";
         let m = StructuralMatch {
@@ -1534,9 +1568,15 @@ mod tests {
             ..m.clone()
         };
         assert!(SpanEdit::from_structural(original, &m2).is_none());
-        // Out-of-range span ⇒ None.
-        let m3 = StructuralMatch { byte_end: 999, ..m };
+        // Matched text not covering the reported span ⇒ None.
+        let m3 = StructuralMatch {
+            text: "hell".into(),
+            ..m.clone()
+        };
         assert!(SpanEdit::from_structural(original, &m3).is_none());
+        // Out-of-range span ⇒ None.
+        let m4 = StructuralMatch { byte_end: 999, ..m };
+        assert!(SpanEdit::from_structural(original, &m4).is_none());
     }
 
     // ── apply report ────────────────────────────────────────────────────────
@@ -1705,6 +1745,19 @@ mod tests {
         let ms = parse_ast_grep_json(json, 0).unwrap();
         assert_eq!(ms.len(), 1);
         assert_eq!(ms[0].path, "b");
+    }
+
+    #[test]
+    fn parse_sg_json_skips_line_number_overflow() {
+        let json = r#"[
+          {"file":"a.rs","text":"x","range":{"byteOffset":{"start":0,"end":1},"start":{"line":MAX_LINE}}},
+          {"file":"b.rs","text":"y","range":{"byteOffset":{"start":0,"end":1},"start":{"line":0}}}
+        ]"#
+        .replace("MAX_LINE", &usize::MAX.to_string());
+        let ms = parse_ast_grep_json(json.as_bytes(), 0).unwrap();
+        assert_eq!(ms.len(), 1);
+        assert_eq!(ms[0].path, "b.rs");
+        assert_eq!(ms[0].line, 1);
     }
 
     #[test]
