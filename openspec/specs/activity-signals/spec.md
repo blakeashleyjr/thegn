@@ -135,9 +135,18 @@ NOT act as a prefix matching every process working directory.
 ### Requirement: Persisted activity dots recover from a missing or corrupt snapshot
 
 Activity snapshot publication SHALL sync each temporary snapshot file before
-atomic replacement and sync the containing directory after replacement. Before
-replacing a valid snapshot, the writer SHALL publish a separately synced backup
-containing the exact validated previous bytes. Readers SHALL try that backup
+atomic replacement. A write that changes any worktree's dot (its tab, state,
+quiet-since or busy-since mark, or the set of tracked worktrees) SHALL also
+sync the containing directory after replacement and, before replacing a valid
+snapshot, publish a separately synced backup containing the exact validated
+previous bytes. A poll that changes no dot (only the poll time, CPU baselines
+or last-active time) SHALL verify that the backup is readable, matches the
+live dots and carries the current recovery timestamp for every active or
+running worktree (its last-active time, or the poll time when it has none).
+When that backup is missing, unreadable or stale, the poll SHALL publish a
+synced matching backup and sync the containing directory before replacing the
+live snapshot; when it is current, the poll SHALL skip rewriting the backup
+and the live directory sync. Readers SHALL try that backup
 when the live snapshot is missing or unreadable; when both files are absent,
 the reader SHALL treat the state as a first run and return the default snapshot.
 
@@ -151,6 +160,22 @@ the reader SHALL treat the state as a first run and return the default snapshot.
 
 - **WHEN** the live activity snapshot disappears while its backup remains
 - **THEN** the persisted activity state is read from the backup
+
+#### Scenario: A poll that changes no dot does not rewrite a current backup
+
+- **WHEN** an activity poll leaves every worktree's dot unchanged and the
+  backup is readable, matches the live dots and carries the current recovery
+  timestamp for every active or running worktree
+- **THEN** the live snapshot records the new poll time and the backup is left
+  as it was
+
+#### Scenario: A stable poll repairs a stale or missing backup
+
+- **WHEN** an activity poll leaves every worktree's dot unchanged but the
+  backup is missing, unreadable, has different dots or has a stale recovery
+  timestamp for an active or running worktree
+- **THEN** a synced matching backup is published before the refreshed live
+  snapshot
 
 #### Scenario: Both activity snapshots are absent on first run
 
