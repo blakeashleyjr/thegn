@@ -262,8 +262,6 @@ fn probe(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
         .env("GIT_OPTIONAL_LOCKS", "0")
         .args([
             "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
             "gc.auto=0",
             "-c",
             "maintenance.auto=false",
@@ -370,8 +368,9 @@ fn admit_config(bytes: &[u8]) -> Result<()> {
                 "sparse Git configuration is unsupported for gates"
             );
         }
-        // Gate materialization preserves operator-authorized Git filters, like
-        // configured setup/hooks. Cleanup's stricter no-filter policy is separate.
+        // Materialization preserves operator-authorized Git filters and
+        // configured setup/gate commands. Gate-owned Git still suppresses hooks
+        // through gate_git; cleanup's stricter no-filter policy is separate.
     }
     Ok(())
 }
@@ -922,7 +921,7 @@ impl Workspace {
                 ensure!(
                     gate_git_ok(
                         &wt,
-                        &["-c", "core.hooksPath=/dev/null", "clean", "-ffdx", "-q"]
+                        &["clean", "-ffdx", "-q"]
                     ),
                     "gate cleanup of untracked files failed; existing path retained"
                 );

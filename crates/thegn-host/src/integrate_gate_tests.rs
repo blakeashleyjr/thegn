@@ -2433,7 +2433,46 @@ fn gate_checkout_never_runs_repository_hooks() {
         // Reuse: the first run registers the worktree, the second re-checks it out.
         for oid in [&f.first, &f.second] {
             assert!(gate_tip(&f.repo, oid, &config).unwrap().passed());
+            if reuse {
+                let wt = gate_base_for_repo(&f.repo).join("wt");
+                assert!(
+                    wt.is_dir(),
+                    "reusable gate checkout should exist after preparation"
+                );
+                assert_eq!(git(&wt, &["rev-parse", "HEAD"]), oid.as_str());
+            }
         }
     }
+
+    let relative_hooks = f.repo.join("gate-hooks");
+    std::fs::create_dir(&relative_hooks).unwrap();
+    let relative_hook = relative_hooks.join("post-checkout");
+    std::fs::write(
+        &relative_hook,
+        format!(
+            "#!/bin/sh\necho fired >> {}\n",
+            util::sh_quote(marker.to_str().unwrap())
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&relative_hook, std::fs::Permissions::from_mode(0o700)).unwrap();
+    git(&f.repo, &["add", "gate-hooks/post-checkout"]);
+    git(&f.repo, &["commit", "-qm", "candidate repository hook"]);
+    let relative_oid = git(&f.repo, &["rev-parse", "HEAD"]);
+    git(&f.repo, &["config", "core.hooksPath", "gate-hooks"]);
+
+    let mut reusable = f.config.clone();
+    assert!(gate_tip(&f.repo, &f.first, &reusable).unwrap().passed());
+    let wt = gate_base_for_repo(&f.repo).join("wt");
+    assert!(
+        wt.is_dir(),
+        "reusable gate checkout should exist after initial preparation"
+    );
+    assert_eq!(git(&wt, &["rev-parse", "HEAD"]), f.first);
+    assert!(gate_tip(&f.repo, &relative_oid, &reusable).unwrap().passed());
+    assert_eq!(git(&wt, &["rev-parse", "HEAD"]), relative_oid);
+
+    reusable.gate_reuse_worktree = false;
+    assert!(gate_tip(&f.repo, &relative_oid, &reusable).unwrap().passed());
     assert!(!marker.exists(), "gate checkout fired a repository hook");
 }

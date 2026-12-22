@@ -1161,6 +1161,15 @@ editing the user's replacement refs or configuration.
 - **THEN** the gate-owned add writes absolute `.git` and admin `gitdir`
   registrations so strict checkout admission can verify the association.
 
+#### Scenario: Gate-owned Git preparation suppresses repository hooks
+
+- **WHEN** Git has an operator-configured absolute `core.hooksPath` or the
+  candidate commit contains hooks under a relative `core.hooksPath`, and gate
+  preparation adds a fresh checkout or checks out a reused one
+- **THEN** gate-owned Git operations suppress those hooks on the host, including
+  preparation for a sealed gate, while configured filters and setup/gate
+  commands retain their operator-authorized behavior.
+
 #### Scenario: Failed native preparation remains discoverable
 
 - **WHEN** native gate preparation fails after Git has registered its worktree
