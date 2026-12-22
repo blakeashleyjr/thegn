@@ -377,8 +377,8 @@ pub(crate) fn spawn_bind(
     }));
 }
 
-/// Run `thegn env pull <worktree>` as a waited-on child (explicit user key, so
-/// it may resume the sandbox), then toast the outcome and refresh.
+/// Run `thegn env pull --worktree <worktree>` as a waited-on child (explicit
+/// user key, so it may resume the sandbox), then toast the outcome and refresh.
 fn spawn_pull(
     worktree: String,
     refresh_tx: tokio::sync::mpsc::UnboundedSender<crate::hydrate::RefreshKind>,
@@ -1217,8 +1217,14 @@ mod tests {
         assert_eq!(args[2], "--worktree=-odd/wt");
         let cli = crate::Cli::try_parse_from(
             std::iter::once("thegn".to_string()).chain(args.iter().cloned()),
-        );
-        assert!(cli.is_ok(), "{:?}", cli.err());
+        )
+        .unwrap_or_else(|error| panic!("pull argv must parse: {error}"));
+        match cli.command {
+            Some(crate::Command::Env {
+                action: crate::cmd::env::Action::Pull { target },
+            }) => assert_eq!(target.get().as_deref(), Some("-odd/wt")),
+            _ => panic!("expected env pull"),
+        }
     }
 
     #[test]
