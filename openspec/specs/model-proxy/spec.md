@@ -209,10 +209,19 @@ dispatch MUST NOT follow HTTP redirects, and a provider `base_url` with embedded
 credentials, a query string, or a fragment MUST be refused before any request
 is sent.
 
+Provider names MUST NOT contain `#`, because `#` delimits keyed-lane
+identities and cost attribution reduces an identity at the first `#`; config
+validation SHALL reject such a name with a diagnostic naming the provider.
+
 Recognized reserved provider kinds SHALL remain available through config
 admission so the proxy can omit their lanes while routing implemented providers.
 Unknown provider kinds SHALL still fail admission, and strict config validation
 SHALL retain the named reserved-kind diagnostic.
+
+#### Scenario: A provider name containing `#` is rejected
+
+- **WHEN** an enabled config declares a provider named `gw#1`
+- **THEN** validation fails with an error naming that provider
 
 #### Scenario: A reserved kind is diagnosed, not crashed on
 
