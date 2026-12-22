@@ -177,6 +177,42 @@ store. Static CLI help SHALL complete before state startup.
   caller to retry through the allowed host or daemon path
 - **AND** the diagnostic does not expose the database path
 
+### Requirement: Existing-only database opens reject non-file paths
+
+Existing-only writable and compatibility opens SHALL return absence only when
+the database path does not exist. A directory, dangling symlink, or
+uninspectable path at the configured database location SHALL fail with an
+error instead of being reported as an absent store, and SHALL NOT create a
+schema lease or initialize state.
+
+#### Scenario: A non-file path is not absence for existing-only opens
+
+- **WHEN** an existing-only writable or compatibility open targets a
+  directory, dangling symlink, or uninspectable path at the database location
+- **THEN** the open fails with an error and leaves no schema lease behind
+
+#### Scenario: An absent database remains bootstrap-eligible
+
+- **WHEN** the database path does not exist
+- **THEN** an existing-only writable or compatibility open reports absence
+  without creating the database or its schema lease
+
+### Requirement: Peer connections preserve the native backing path
+
+A file-backed database SHALL preserve the original native backing path for
+`file_path` reporting and peer connections, including databases whose path is
+not valid UTF-8 and databases using a UTF-16 schema encoding. Peer connections
+SHALL open the same backing file without lossy conversion or by consulting
+database contents.
+
+#### Scenario: Non-UTF-8 and UTF-16 databases keep the same peer store
+
+- **WHEN** a state database at a non-UTF-8 path, including one encoded as
+  UTF-16, reports its backing path and opens a peer connection
+- **THEN** the reported path is the original backing file and the peer reads
+  and writes that same store rather than another file named by database
+  contents
+
 ### Requirement: DB is a cache, not the source of truth
 
 The database SHALL function as a cache and resurrection layer, and git MUST remain authoritative for worktrees such that the DB never contradicts git's view.
@@ -466,7 +502,7 @@ these values through the typed status model. `landed` MAY follow `running`,
 `done`, `pr_open`, or legacy `merged`; `superseded` and `keep` MAY close an
 active, `done`, `failed`, or `merged` row. These statuses SHALL not be treated
 as active or eligible for redispatch. A `keep` row SHALL hold its worktree from
-pruning and cleanup.
+pruning and cleanup, and dispatch retention SHALL NOT delete a `keep` row.
 
 #### Scenario: A landed lane remains identifiable after restart
 

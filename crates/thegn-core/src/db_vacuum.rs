@@ -224,8 +224,11 @@ impl Db {
 
     /// Prune old terminal dispatch history while preserving rows still used by admission or supervision.
     pub(crate) fn prune_terminal_dispatches(&self, now_ms: i64) -> Result<usize> {
+        // `Keep` pins its worktree against pruning and cleanup, so it never
+        // expires through dispatch retention.
         let statuses = TERMINAL_DISPATCH_STATUSES
             .into_iter()
+            .filter(|status| *status != AgentDispatchStatus::Keep)
             .map(|status| format!("'{}'", status.as_str()))
             .collect::<Vec<_>>()
             .join(",");
@@ -438,7 +441,8 @@ impl Db {
         Ok(usize::try_from(count)?)
     }
 
-    /// Prune expired read notifications first, then perform the selected step.
+    /// Expire old unread failure notifications, prune expired read
+    /// notifications and removed-root rows, then perform the selected step.
     ///
     /// # Errors
     ///
@@ -449,6 +453,9 @@ impl Db {
     /// of `incremental_vacuum` or `convert_to_incremental` when the step fails.
     /// Prunes that already ran are committed and are not rolled back.
     pub fn maintain(&self, now_secs: i64, step: MaintenanceStep) -> Result<MaintenanceReport> {
+        let failure_cutoff = now_secs.saturating_sub(crate::attention::FAILURE_ATTENTION_TTL_SECS);
+        crate::store::NotificationStore::expire_failures(self, failure_cutoff)
+            .map_err(map_busy_any)?;
         let cutoff = now_secs.saturating_sub(NOTIFICATION_READ_RETENTION_SECS);
         let pruned_notifications = self
             .conn()
@@ -1075,6 +1082,47 @@ mod tests {
     }
 
     #[test]
+    fn maintain_expires_unread_failures_before_pruning_read_rows() {
+        let (_dir, db) = temp_db();
+        let now = 2_000_000_000;
+        let old = now - NOTIFICATION_READ_RETENTION_SECS - 1;
+        let recent = now - crate::attention::FAILURE_ATTENTION_TTL_SECS - 1;
+        for (kind, created) in [
+            ("process_failed", old),
+            ("process_failed", recent),
+            ("unread", old),
+        ] {
+            db.conn()
+                .execute(
+                    "INSERT INTO notifications(kind,issue_id,message,created_at_ms,read,worktree_path) \
+                     VALUES(?1,'1','m',?2,0,'')",
+                    params![kind, created],
+                )
+                .unwrap();
+        }
+        assert_eq!(db.expired_read_notification_count(now).unwrap(), 1);
+        let report = db.maintain(now, MaintenanceStep::Nothing).unwrap();
+        assert_eq!(report.pruned_notifications, 1);
+        let remaining: Vec<(String, i64)> = db
+            .conn()
+            .prepare("SELECT kind, read FROM notifications ORDER BY id")
+            .unwrap()
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(
+            remaining,
+            vec![
+                ("process_failed".to_string(), 1),
+                ("unread".to_string(), 0),
+            ]
+        );
+    }
+
+    #[test]
     fn expired_count_includes_unread_failures_the_startup_prune_deletes() {
         let (_dir, db) = temp_db();
         let now = crate::util::now();
@@ -1497,6 +1545,18 @@ mod tests {
         for id in [registered, autopilot, parent, review] {
             assert!(db.get_dispatch(id).unwrap().is_some());
         }
+    }
+
+    #[test]
+    fn dispatch_retention_preserves_keep_rows() {
+        let (_dir, db) = temp_db();
+        let now = 2_000_000_000_000_i64;
+        let old = now - 91 * 24 * 60 * 60 * 1000;
+        let kept = dispatch(&db, "/gone/kept", "keep", old, None, None, None);
+        let done = dispatch(&db, "/gone/done", "done", old, None, None, None);
+        assert_eq!(db.prune_terminal_dispatches(now).unwrap(), 1);
+        assert!(db.get_dispatch(kept).unwrap().is_some());
+        assert!(db.get_dispatch(done).unwrap().is_none());
     }
 
     #[test]
