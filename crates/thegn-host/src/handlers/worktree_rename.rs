@@ -260,12 +260,29 @@ pub(crate) fn registry_failure_status(want: &str, error: &str) -> String {
 /// Dedupe `typed` against the repo's branches (excluding `old_branch`),
 /// refusing when Git cannot provide the inventory that proves the name free.
 fn deduped_name(root: &std::path::Path, old_branch: &str, typed: &str) -> Result<String, String> {
-    let mut taken = thegn_core::worktree::BranchSet::load_checked(root).map_err(|error| {
+    let taken = thegn_core::worktree::BranchSet::load_checked(root).map_err(|error| {
         format!(
             "refusing to rename {old_branch}: could not list existing branches ({error}); nothing was changed"
         )
     })?;
+    dedupe_against(taken, old_branch, typed)
+}
+
+/// Dedupe `typed` against `taken` minus `old_branch`. An existing branch that
+/// is a path ancestor of `typed` (`tg` for `tg/x`) is refused here: Git cannot
+/// store both refs and no suffix clears the clash, so `dedupe` hands the name
+/// back unchanged and the rename would only fail later inside `git branch -m`.
+fn dedupe_against(
+    mut taken: thegn_core::worktree::BranchSet,
+    old_branch: &str,
+    typed: &str,
+) -> Result<String, String> {
     taken.remove(old_branch);
+    if let Some(ancestor) = taken.ancestor_taken(typed) {
+        return Err(format!(
+            "refusing to rename {old_branch}: branch '{typed}' cannot exist because branch '{ancestor}' already exists; nothing was changed"
+        ));
+    }
     Ok(thegn_core::worktree::dedupe(typed, &taken))
 }
 
@@ -841,6 +858,32 @@ mod tests {
                 "never-enqueued"
             )
             .is_none()
+        );
+    }
+
+    #[test]
+    fn dedupe_refuses_a_name_under_an_existing_branch() {
+        let taken =
+            thegn_core::worktree::BranchSet::from_names(["tg".to_string(), "tg/old".to_string()]);
+        let error = dedupe_against(taken, "tg/old", "tg/new").unwrap_err();
+        assert!(error.contains("branch 'tg' already exists"), "{error}");
+        assert!(error.contains("nothing was changed"), "{error}");
+
+        // The branch being renamed never blocks its own descendants, and an
+        // ordinary collision is still suffixed.
+        let taken = || {
+            thegn_core::worktree::BranchSet::from_names([
+                "feature".to_string(),
+                "other".to_string(),
+            ])
+        };
+        assert_eq!(
+            dedupe_against(taken(), "feature", "feature/x").unwrap(),
+            "feature/x"
+        );
+        assert_eq!(
+            dedupe_against(taken(), "feature", "other").unwrap(),
+            "other-1"
         );
     }
 
