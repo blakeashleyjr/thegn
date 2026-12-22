@@ -57,12 +57,14 @@ pub fn validate_submodule_path(path: &str) -> Result<(), String> {
     if path.starts_with('/') || path.starts_with('\\') || path.contains('\\') || has_drive_prefix {
         return Err("submodule path must be relative".into());
     }
-    if path
-        .split('/')
-        .any(|component| component.is_empty() || component == "." || component == "..")
-    {
+    if path.split('/').any(|component| {
+        component.is_empty()
+            || component == "."
+            || component == ".."
+            || component.eq_ignore_ascii_case(".git")
+    }) {
         return Err(format!(
-            "submodule path {path:?} is empty or escapes the repository"
+            "submodule path {path:?} is empty, escapes, or targets .git"
         ));
     }
     Ok(())
@@ -623,6 +625,8 @@ mod tests {
             "[submodule \"x\"]\npath = C:\\\\tmp\\\\x\nurl = x",
             "[submodule \"x\"]\npath = vendor\\\\..\\\\outside\nurl = x",
             "[submodule \"x\"]\npath = ../x\nurl = x",
+            "[submodule \"x\"]\npath = .git/hooks\nurl = x",
+            "[submodule \"x\"]\npath = vendor/.GIT/config\nurl = x",
             "[submodule \"x\"]\npath = lib\npath = other\nurl = x",
             "[submodule \"x\"]\npath = lib",
             "path = lib\nurl = x",
