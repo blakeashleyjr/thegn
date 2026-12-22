@@ -44,10 +44,17 @@ impl SpillKind {
 
 /// Classify a provider create failure. `status` when the caller has a real
 /// HTTP code; otherwise the error text is scanned for the standard
-/// `status <code>` shapes the provider layer embeds.
+/// `status <code>` shapes the provider layer embeds. An explicit `status` is
+/// authoritative: the error text is then never consulted.
 pub fn classify_spill(status: Option<u16>, error: &str) -> SpillKind {
-    let code = status.or_else(|| sniff_status(error));
-    match code {
+    if let Some(code) = status {
+        return match code {
+            402 => SpillKind::Budget,
+            429 => SpillKind::Quota,
+            _ => SpillKind::CreateFailure,
+        };
+    }
+    match sniff_status(error) {
         Some(402) => SpillKind::Budget,
         Some(429) => SpillKind::Quota,
         _ => {
@@ -179,6 +186,25 @@ mod tests {
             classify_spill(None, "status 40"),
             SpillKind::CreateFailure,
             "2-digit junk"
+        );
+    }
+
+    #[test]
+    fn explicit_status_outranks_a_payment_keyword_in_the_error_text() {
+        // A 5xx from a vendor's payment subsystem is a create failure to cool
+        // down, not a budget death that parks the provider until the ledger
+        // clears it.
+        assert_eq!(
+            classify_spill(Some(503), "payment service unavailable"),
+            SpillKind::CreateFailure
+        );
+        assert_eq!(
+            classify_spill(Some(429), "payment plan rate limit"),
+            SpillKind::Quota
+        );
+        assert_eq!(
+            classify_spill(Some(402), "connect timeout"),
+            SpillKind::Budget
         );
     }
 
