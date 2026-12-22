@@ -212,6 +212,29 @@ SHALL return JSON-RPC `-32601`; known tools hidden by policy SHALL return
   worktree
 - **THEN** the request is denied before reading session output
 
+#### Scenario: Workspace overlay clamps the MCP serve scopes
+
+- **WHEN** the global `[mcp.serve]` ceiling grants `read` and `write`, and the
+  startup worktree's trusted `[workspace.<slug>.mcp_serve]` grants only `read`
+- **THEN** `thegn mcp serve` exposes only read-scope state tools, with the
+  workspace overlay as the reported clamp
+
+#### Scenario: Workspace ceiling follows the verified checkout identity
+
+- **WHEN** a trusted workspace binding names a checkout root and the server
+  starts from a linked worktree, a checkout with a separate Git directory, or
+  an alias path to that checkout
+- **THEN** the binding still clamps the effective scopes, and a refused overlay
+  or an unverifiable checkout identity fails closed rather than retaining a
+  wider grant
+
+#### Scenario: Absent workspace scope field keeps the default grant
+
+- **WHEN** a workspace block has no `mcp_serve.scopes` field and no other level
+  configures a ceiling
+- **THEN** the effective grant remains the built-in read-only default rather
+  than being disabled by an unbound legacy block
+
 #### Scenario: State output is redacted and bounded
 
 - **WHEN** a state response contains a value under a sensitive key or exceeds

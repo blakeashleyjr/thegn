@@ -137,6 +137,33 @@ MUST NOT invent a default ceiling.
 - **WHEN** no measured RSS baseline has been recorded
 - **THEN** the RSS gate is unset and the run reports the value without failing on it
 
+### Requirement: The soak gates descriptor and thread growth on macOS
+
+The macOS soak SHALL sample numeric open descriptors and live threads for the
+host, and for the pane daemon in `soak-daemon`, at the settled window boundaries.
+It SHALL sample thread high-water and RSS against the same bounded measurement
+window. A row is valid only when the reported PID matches the requested process
+and at least one numeric descriptor or thread row was read. Header-only,
+pseudo-descriptor-only, and failed reads SHALL fail as harness errors. It SHALL
+enforce the configured descriptor-growth and thread-growth ceilings, and SHALL
+not report unavailable child, zombie, or read-syscall counters as measured zeros.
+These Darwin resource probes SHALL run for `soak` and `soak-daemon`, not the
+short `idle` or `steady-workload` scenarios.
+
+#### Scenario: macOS host resources remain bounded
+
+- **WHEN** a soak window completes on macOS
+- **THEN** JSON reports host descriptor and thread counts at both boundaries and
+  the maximum of the start/end readings and the in-window high-water reading
+- **AND** the run exits with a ceiling failure if descriptor or thread growth
+  exceeds its configured limit
+
+#### Scenario: macOS daemon resources remain bounded
+
+- **WHEN** `soak-daemon` completes on macOS
+- **THEN** JSON reports descriptor and thread counts for the isolated pane daemon
+- **AND** the run exits with a ceiling failure if daemon growth exceeds its limits
+
 ### Requirement: Benchmarks are opt-in and excluded from CI
 
 The idle harness, micro-benchmarks, and flame-graph profiler SHALL be opt-in tools excluded from `just ci` because they are machine-dependent, while the render-decision invariants MUST be enforced in CI as pure unit tests.
@@ -240,11 +267,13 @@ observed marker history.
 
 ### Requirement: Daemon thread growth excludes initial lazy worker startup
 
-For `soak-daemon`, the daemon thread-growth baseline SHALL be taken after its
-live thread count is stable for five one-second samples, with a bounded wait.
-The daemon-only growth ceiling SHALL default to the host's online CPU count,
-allowing for lazy Tokio worker creation, and an explicit ceiling MAY override
-it. The UI host's thread growth SHALL not be used for this daemon scenario.
+For `soak-daemon`, both process thread baselines SHALL be taken after five equal
+one-second readings from the platform's native thread reader, with a bounded
+wait. Growth ceilings SHALL gate daemon threads only; host growth is excluded
+because daemon startup and pane traffic are the target of this scenario. The
+absolute thread high-water ceiling applies to both processes. The daemon growth
+ceiling SHALL default to online CPU count and an explicit ceiling MAY override
+it.
 
 #### Scenario: Tokio workers start lazily on initial pane traffic
 
@@ -252,6 +281,28 @@ it. The UI host's thread growth SHALL not be used for this daemon scenario.
 - **THEN** those startup workers are included in the baseline, not counted as soak growth
 - **AND** any growth during the subsequent measurement window remains gated
 - **AND** the gate counts daemon threads only, against the online-CPU ceiling
+
+### Requirement: Long soak windows exercise repeated daemon resource churn
+
+During every `soak-daemon` measurement window, the harness SHALL run a bounded
+hermetic workload that repeatedly attaches and detaches from a live session,
+produces synthetic pane output, and probes remote-environment health. Each
+operation SHALL be acknowledged before its cycle is counted. The result SHALL
+include completed cycle and per-operation counts. The run SHALL fail if no
+cycle completes or the workload exits before the measurement window ends.
+
+#### Scenario: Churn remains active throughout a soak
+
+- **WHEN** the resource window is sampled
+- **THEN** attach/detach, synthetic output and remote-environment probes run
+  repeatedly during that same window
+- **AND** the result reports completed counts for each operation
+- **AND** an early workload exit or zero completed cycles is a harness error
+
+Thread high-water values SHALL be sampled during the window, in addition to
+the stabilized start and end readings. RSS SHALL include both window boundaries
+and positive in-window samples. Missing or invalid peak samples are harness
+errors even when no RSS ceiling is configured.
 
 ### Requirement: Input and CPU accounting preserve observed work
 

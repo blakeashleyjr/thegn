@@ -456,8 +456,13 @@ unknown. If the cached log a suggested fix names was dropped or replaced (by
 retention, a re-run attempt or a context purge), authorizing it starts nothing
 and records a `needs_human` notification asking you to refresh CI.
 That stale suggestion is retired in place so it no longer offers its fix
-action. The status line also reports the hold, including when the state
-database cannot save its notification.
+action. Only the evidence-ready suggestion offers the action: a held
+candidate never does, whatever its job is named. If the worktree's recorded
+location cannot be read or its remote or provider descriptor is not
+recognised, CI autofix holds instead of assuming a local worktree, both for
+automatic dispatch and when you authorize a suggested fix. The status line
+also reports the hold, including when the state database cannot save its
+notification.
 CI autofix also keys its once-only claim by the provider's run attempt when one
 is reported (GitHub). A re-run attempt of the same job at the same commit is a
 new candidate, while an attempt is never claimed twice. An unknown attempt is
