@@ -1,9 +1,10 @@
-fix(core): harden proxy classification and journal/credential edges
+fix(core): restore anchored journal lookup and structured availability codes
 
-Fix a structured-error availability-keyword false positive in response
-classification, avoid pricing an empty tariff as free usage, stop
-reading the default initial-attempt record from creating or chmodding
-state directories, split key lists on all Unicode whitespace, and
-document Vercel's lowercase provider-id validation.
+Walk the default initial-attempt directory from its state anchor without
+creating components, enforce owner-only leaf permissions on the held handle,
+and exercise that path through IsolatedState plus symlinked-provider
+regressions. Recognize structured availability code/type values without
+relaxing prose keyword boundaries, and keep explicit zero usage priced at
+zero on an empty tariff while absent usage stays unknown.
 
 Refs: HUNT2-bug-core-81

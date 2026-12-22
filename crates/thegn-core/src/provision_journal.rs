@@ -175,6 +175,16 @@ fn open_initial_dir() -> io::Result<crate::fsperm::PrivateDir> {
     crate::fsperm::ensure_private_dir_beneath(&anchor, Path::new(INITIAL_REL))
 }
 
+fn open_existing_initial_dir() -> io::Result<Option<crate::fsperm::PrivateDir>> {
+    let anchor = crate::util::xdg_state_home().join("thegn");
+    let rel = Path::new(INITIAL_REL);
+    let Some(private) = crate::fsperm::open_existing_dir_beneath(&anchor, rel)? else {
+        return Ok(None);
+    };
+    private.restrict_to_owner()?;
+    Ok(Some(private))
+}
+
 fn open_existing(dir: &Path) -> io::Result<Option<crate::fsperm::PrivateDir>> {
     match crate::fsperm::open_private_dir(dir) {
         Ok(private) => Ok(Some(private)),
@@ -517,7 +527,7 @@ pub fn read_initial_result(sandbox: &str) -> io::Result<Option<InitialAttempt>> 
     if !valid_id(sandbox) {
         return Ok(None);
     }
-    let Some(private) = open_existing(&default_initial_dir())? else {
+    let Some(private) = open_existing_initial_dir()? else {
         return Ok(None);
     };
     read_initial_private(&private, sandbox)
@@ -754,14 +764,46 @@ mod tests {
 
     #[test]
     fn reading_default_initial_result_does_not_create_state_directories() {
-        let root = tempfile::tempdir().expect("temporary state home");
-        let root_path = root.path().to_str().expect("utf-8 temporary path");
-        let _env = crate::testenv::EnvGuard::set(&[
-            ("XDG_STATE_HOME", root_path),
-            ("LOCALAPPDATA", root_path),
-        ]);
+        let state = crate::testenv::IsolatedState::new();
         assert_eq!(read_initial_result("sandbox-1").unwrap(), None);
-        assert!(!root.path().join("thegn").exists());
+        assert!(!state.state_home().join("thegn").exists());
+    }
+
+    #[test]
+    fn reading_default_initial_result_rejects_symlinked_provider_component() {
+        let state = crate::testenv::IsolatedState::new();
+        let thegn_dir = state.state_home().join("thegn");
+        crate::fsperm::ensure_private_dir(&thegn_dir).unwrap();
+        let outside = tempfile::tempdir().expect("outside provider state");
+        let initial = outside.path().join("initial");
+        let attempt = InitialAttempt::create_intent(
+            "/workspace",
+            "dev",
+            "sandbox-1",
+            "machine0",
+            "account-1",
+        );
+        write_initial_in(&initial, "sandbox-1", &attempt).unwrap();
+        if crate::fsperm::create_symlink(outside.path(), &thegn_dir.join("provider"), true)
+            .is_err()
+        {
+            return;
+        }
+        let error = read_initial_result("sandbox-1").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn reading_default_initial_result_rejects_dangling_provider_symlink() {
+        let state = crate::testenv::IsolatedState::new();
+        let thegn_dir = state.state_home().join("thegn");
+        crate::fsperm::ensure_private_dir(&thegn_dir).unwrap();
+        let missing = state.state_home().join("missing-provider");
+        if crate::fsperm::create_symlink(&missing, &thegn_dir.join("provider"), true).is_err() {
+            return;
+        }
+        let error = read_initial_result("sandbox-1").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
     }
 
     #[test]

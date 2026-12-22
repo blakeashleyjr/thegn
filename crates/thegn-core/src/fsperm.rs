@@ -1283,10 +1283,7 @@ impl PrivateDir {
         }
         #[cfg(not(unix))]
         {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "cannot establish owner-only directory permissions on this platform",
-            ))
+            restrict_dir_to_owner(&self.path)
         }
     }
 
