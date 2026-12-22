@@ -2397,3 +2397,43 @@ fn windows_host_gate_resolves_shell_commands_and_preserves_spawn_verdicts() {
         GateVerdict::Failed { .. }
     ));
 }
+
+#[cfg(unix)]
+#[test]
+fn gate_checkout_never_runs_repository_hooks() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    if !posix_shell_gate_only() {
+        return;
+    }
+    // A relative `core.hooksPath` (husky-style) resolves inside the candidate
+    // checkout; an absolute one is the operator's. Neither may fire from the
+    // host-automatic gate checkout (THE-225).
+    let hooks = f.root.path().join("gate-hooks");
+    std::fs::create_dir(&hooks).unwrap();
+    let marker = f.root.path().join("gate-hook-fired");
+    let hook = hooks.join("post-checkout");
+    std::fs::write(
+        &hook,
+        format!(
+            "#!/bin/sh\necho fired >> {}\n",
+            util::sh_quote(marker.to_str().unwrap())
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o700)).unwrap();
+    git(
+        &f.repo,
+        &["config", "core.hooksPath", hooks.to_str().unwrap()],
+    );
+
+    for reuse in [true, false] {
+        let mut config = f.config.clone();
+        config.gate_reuse_worktree = reuse;
+        // Reuse: the first run registers the worktree, the second re-checks it out.
+        for oid in [&f.first, &f.second] {
+            assert!(gate_tip(&f.repo, oid, &config).unwrap().passed());
+        }
+    }
+    assert!(!marker.exists(), "gate checkout fired a repository hook");
+}
