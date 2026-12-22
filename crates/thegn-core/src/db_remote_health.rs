@@ -96,9 +96,9 @@ impl Db {
             params![key, at_ms, kind, detail],
         )?;
         tx.execute(
-            "DELETE FROM remote_events WHERE sandbox_key=?1 AND id NOT IN (
-               SELECT id FROM remote_events WHERE sandbox_key=?1 ORDER BY id DESC LIMIT ?2)",
-            params![key, EVENTS_PER_SANDBOX],
+            "DELETE FROM remote_events WHERE sandbox_key=?1 AND (at_ms < ?2 OR id NOT IN (
+               SELECT id FROM remote_events WHERE sandbox_key=?1 ORDER BY id DESC LIMIT ?3))",
+            params![key, cutoff, EVENTS_PER_SANDBOX],
         )?;
         tx.execute(
             "DELETE FROM remote_events WHERE at_ms < ?1",
@@ -222,6 +222,24 @@ mod tests {
             format!("{{\"n\":{}}}", EVENTS_PER_SANDBOX + 4)
         );
         assert_eq!(db.remote_events("e/quiet", now, 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn appending_an_event_prunes_stale_rows_for_quiet_sandboxes_too() {
+        let db = Db::open_memory().unwrap();
+        let now = 10 * EVENT_MAX_AGE_MS;
+        db.add_remote_event("e/quiet", now - EVENT_MAX_AGE_MS - 1, "restart", "{}")
+            .unwrap();
+        db.add_remote_event("e/other", now, "oom_kill", "{}").unwrap();
+        let stored: i64 = db
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM remote_events WHERE sandbox_key=?1",
+                params!["e/quiet"],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, 0, "a quiet key's stale row is physically pruned");
     }
 
     #[test]

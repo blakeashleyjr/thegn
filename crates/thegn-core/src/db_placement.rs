@@ -387,7 +387,9 @@ impl PlacementStore for Db {
                 observed.req.cpu_floor_milli as i64,
                 sql_u64(observed.req.mem_floor_mb),
                 observed.req.cpu_ceiling_milli.map(|v| v as i64),
-                // Stored bit-exact (wrapping cast), like reserve/force write it.
+                // Reserve/force persist optional ceilings bit-exactly through
+                // the signed SQLite column; bind the same two's-complement
+                // representation so a ceiling above i64::MAX matches its row.
                 observed.req.mem_ceiling_mb.map(|v| v as i64),
                 now,
             ],
@@ -884,6 +886,7 @@ mod tests {
             db.tenancy_for("limited").unwrap().unwrap().state,
             TenancyState::Released
         );
+        assert_eq!(db.reserved_totals(&host).unwrap().tenants, 0);
     }
 
     #[test]
@@ -1298,6 +1301,34 @@ mod tests {
         assert!(db.health_clear(&m.key).unwrap());
         assert!(!db.health_clear(&m.key).unwrap());
         assert!(db.health_cooling(0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_negative_stored_cooldown_count_reads_as_zero() {
+        let db = db();
+        let m = HealthMarker {
+            key: "tpl:hetzner/cx32".into(),
+            kind: "create_failure".into(),
+            reason: "api 500".into(),
+            since_ms: 1000,
+            retry_at_ms: 5000,
+            consecutive: 3,
+        };
+        db.health_mark(&m).unwrap();
+        db.conn()
+            .execute(
+                "UPDATE placement_health SET consecutive=-1 WHERE key=?1",
+                params![m.key.as_str()],
+            )
+            .unwrap();
+        assert_eq!(
+            db.health_get(&m.key).unwrap().unwrap().consecutive,
+            0,
+            "a corrupt negative count must not wrap to u32::MAX"
+        );
+        let cooling = db.health_cooling(4000).unwrap();
+        assert_eq!(cooling.len(), 1);
+        assert_eq!(cooling[0].consecutive, 0);
     }
 
     #[test]

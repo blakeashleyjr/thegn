@@ -141,7 +141,7 @@ numeric boundary and is not covered by this in-memory guarantee.
   a normal request whose floor fits, while refusing memory floors that exceed
   the representable range
 
-#### Scenario: Unrepresentable memory request leaves the ledger unchanged
+#### Scenario: Unrepresentable memory floor leaves the ledger unchanged
 
 - **WHEN** a reservation or forced pin requests a memory floor greater than
   `i64::MAX`
