@@ -594,6 +594,14 @@ pub(crate) enum RefreshKind {
         hint: Option<String>,
         result: Result<std::path::PathBuf, String>,
     },
+    /// Canonical repository root resolved for `s` on a blocking worker.
+    IssueStartRootResolved {
+        tail: String,
+        agent: Option<String>,
+        pending: crate::handlers::tracker::PendingIssueStart,
+        status: String,
+        result: Result<std::path::PathBuf, String>,
+    },
 }
 
 /// No periodic container work while no surface consumes the listing.
