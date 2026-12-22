@@ -90,7 +90,6 @@ pub(crate) enum Op {
 
 /// What the router answered.
 pub(crate) enum Outcome {
-    Created(Issue),
     Detail(IssueDetail),
     Updated(Issue),
     Commented(IssueRef),
@@ -242,7 +241,6 @@ pub(crate) fn render_text(outcome: &Outcome) -> Vec<String> {
             }
             lines
         }
-        Outcome::Created(issue) => render_created(issue),
         Outcome::Updated(issue) => vec![format!(
             "Updated {} {} [{}]",
             safe(&issue.number),

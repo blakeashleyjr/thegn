@@ -1975,7 +1975,14 @@ mod tests {
             .ci_states
             .insert("/wt/stale".into(), crate::sidebar::CiBadge::Pass);
 
-        collect_attention_inner(&session, &db, &mut status, None, thegn_core::util::now());
+        collect_attention_inner(
+            &session,
+            &db,
+            &mut status,
+            &thegn_core::activity::read_entries(),
+            None,
+            thegn_core::util::now(),
+        );
 
         assert_eq!(
             status.ci_states.get("/wt/ci-badge-red"),
@@ -2031,7 +2038,14 @@ mod tests {
             .linked_issues
             .insert("/wt/stale".into(), ("OLD-1".into(), 1));
 
-        collect_attention_inner(&session, &db, &mut status, None, thegn_core::util::now());
+        collect_attention_inner(
+            &session,
+            &db,
+            &mut status,
+            &thegn_core::activity::read_entries(),
+            None,
+            thegn_core::util::now(),
+        );
 
         assert_eq!(
             status.linked_issues.get("/wt/issue-two"),
@@ -2056,7 +2070,14 @@ mod tests {
             .linked_issues
             .insert("/wt/stale".into(), ("OLD-1".into(), 1));
 
-        collect_attention_inner(&session, &db, &mut status, None, thegn_core::util::now());
+        collect_attention_inner(
+            &session,
+            &db,
+            &mut status,
+            &thegn_core::activity::read_entries(),
+            None,
+            thegn_core::util::now(),
+        );
 
         assert!(status.linked_issues.is_empty());
     }

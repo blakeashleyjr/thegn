@@ -501,6 +501,7 @@ pub(crate) fn clear_selected_landed(db: &Db, selected: &[MergeQueueRow]) -> anyh
     })
 }
 
+#[cfg(test)]
 fn sweep_with_db(cfg: &Config, repo_root: &Path, force: bool, db: &Db) -> SweepReport {
     sweep_with_db_cancel(cfg, repo_root, force, db, None, &|| false)
 }

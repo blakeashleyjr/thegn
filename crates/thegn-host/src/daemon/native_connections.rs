@@ -497,7 +497,7 @@ impl ActionOwnerAdapter for BindingPolicyOwner<'_> {
                 let current = thegn_core::account::active_source_checked(
                     self.cfg, &db, self.worktree, slug.as_deref(), provider,
                 ).map_err(|_| unavailable())?;
-                if matches!(current, Some((ref name, ActiveSource::Workspace)))
+                if matches!(current, Some((_, ActiveSource::Workspace)))
                     && thegn_core::account::active_source_checked(
                         self.cfg, &db, self.worktree, None, provider,
                     ).map_err(|_| unavailable())?.is_some_and(|(name, _)| name == account)
