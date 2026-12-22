@@ -5,7 +5,8 @@
 //! this module performs no database, forge, process, terminal, or async work.
 
 use crate::agent_task::{
-    TaskKind, TaskVars, TemplateError, default_prompt, render_task_prompt, validate_template,
+    TaskKind, TaskVars, TemplateError, bound_text, default_prompt, render_task_prompt,
+    validate_template,
 };
 use crate::forge::model::{PrComment, PrReview, ReviewThread};
 use crate::issue::{AgentDispatchStatus, ReviewTaskRecord};
@@ -413,8 +414,11 @@ fn build_upsert(
         .set("pr_url", clean(context.pr_url))
         .set("pr_title", clean(context.pr_title))
         .set("threads", derived.feedback);
-    let prompt = clean_bounded(
-        &render_task_prompt(template, &vars)?,
+    // Bound by head and tail, never head only: the template's trailing rules
+    // block (do not resolve, merge, close or approve) must survive however
+    // much remote text was interpolated. A byte bound also bounds chars.
+    let prompt = bound_text(
+        &clean_bounded(&render_task_prompt(template, &vars)?, usize::MAX),
         MAX_REVIEW_TASK_PROMPT_CHARS,
     );
     let status = derived
@@ -1227,6 +1231,38 @@ mod tests {
         ] {
             assert!(!field.chars().any(|ch| ch == '\u{1b}'));
         }
+    }
+
+    #[test]
+    fn oversized_remote_text_cannot_cut_off_the_prompt_rules() {
+        // Remote PR metadata and reviewer text that together exceed the prompt
+        // cap must not truncate away the trailing rules block (do not resolve,
+        // merge, close or approve): the bound keeps the head and the tail.
+        let title = "t".repeat(MAX_REVIEW_EVENT_FIELD_CHARS);
+        let base = "b".repeat(MAX_REVIEW_EVENT_FIELD_CHARS);
+        let mut ctx = context();
+        ctx.pr_title = &title;
+        ctx.base = &base;
+        let mut hostile = snapshot(thread(false, &"x".repeat(MAX_REVIEW_EVENT_FIELD_CHARS)));
+        hostile.branch = "f".repeat(MAX_REVIEW_EVENT_FIELD_CHARS);
+        for index in 2..=4 {
+            hostile.conversation.threads[0].comments.push(PrComment {
+                id: format!("C{index}"),
+                author: "reviewer".into(),
+                body: "y".repeat(MAX_REVIEW_EVENT_FIELD_CHARS),
+                created_at: "2026-08-30T12:00:00Z".into(),
+            });
+        }
+        let plan = reconcile_review_tasks(&hostile, ctx, &[]).unwrap();
+        let prompt = &plan.upserts[0].prompt;
+        assert!(prompt.chars().count() <= MAX_REVIEW_TASK_PROMPT_CHARS);
+        assert!(prompt.starts_with("You are addressing review feedback"));
+        assert!(
+            prompt.contains("Do NOT merge, close, or approve the pull request."),
+            "the rules block survives the bound"
+        );
+        assert!(prompt.ends_with("ensure `git status` is clean (everything committed).\n"));
+        assert_eq!(plan.upserts[0].event.prompt, *prompt);
     }
 
     #[test]
