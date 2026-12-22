@@ -68,6 +68,66 @@ fn vendor_path_tzid_resolution_is_linear_in_hostile_input() {
 }
 
 #[test]
+fn no_iana_zone_name_exceeds_the_vendor_suffix_bound() {
+    use super::MAX_IANA_SEGMENTS;
+
+    for zone in chrono_tz::TZ_VARIANTS {
+        assert!(
+            zone.name().split('/').count() <= MAX_IANA_SEGMENTS,
+            "{} has more segments than the vendor-path probe considers",
+            zone.name()
+        );
+    }
+}
+
+#[test]
+fn vendor_path_probes_stay_bounded_for_long_prefixes() {
+    use super::vendor_path_candidates;
+
+    // A hostile TZID parameter with thousands of segments used to be probed
+    // once per segment, each probe joining the tail and sweeping every zone.
+    let long = format!("/{}America/Argentina/Buenos_Aires", "x/".repeat(4_000));
+    let candidates = vendor_path_candidates(&long);
+    assert_eq!(
+        candidates,
+        ["America/Argentina/Buenos_Aires", "Argentina/Buenos_Aires"]
+    );
+    assert_eq!(
+        resolve_tzid(&long).map(|zone| zone.name()),
+        Some("America/Argentina/Buenos_Aires")
+    );
+    assert_eq!(resolve_tzid(&format!("/{}", "x/".repeat(4_000))), None);
+}
+
+#[test]
+fn vendor_path_candidates_match_the_unbounded_suffix_walk() {
+    use super::{MAX_IANA_SEGMENTS, vendor_path_candidates};
+
+    // The previous implementation, minus suffixes no IANA name can match.
+    fn reference(name: &str) -> Vec<String> {
+        let parts: Vec<&str> = name.trim_start_matches('/').split('/').collect();
+        (0..parts.len().saturating_sub(1))
+            .map(|start| parts[start..].join("/"))
+            .filter(|candidate| candidate.split('/').count() <= MAX_IANA_SEGMENTS)
+            .collect()
+    }
+
+    for name in [
+        "/",
+        "/UTC",
+        "//UTC",
+        "/America/New_York",
+        "///America/New_York",
+        "/mozilla.org/20050126_1/America/New_York",
+        "/a//b/c",
+        "/a/b/",
+        "/citadel.org/20190101_1/America/Argentina/Buenos_Aires",
+    ] {
+        assert_eq!(vendor_path_candidates(name), reference(name), "{name:?}");
+    }
+}
+
+#[test]
 fn same_zone_compares_resolved_zones_and_falls_back_to_exact_strings() {
     use super::TzRef;
 

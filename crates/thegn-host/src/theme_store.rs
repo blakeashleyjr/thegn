@@ -1,6 +1,6 @@
 //! Off-loop provider for user themes.
 
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BTreeSet, BinaryHeap, HashMap};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -582,21 +582,59 @@ fn publish(
     }
 }
 
+/// Structured ambiguity facts from one scan, used for resolution decisions;
+/// the human-readable warnings are diagnostics only.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ThemeScanConflicts {
+    /// Normalized legacy identities claimed by more than one scanned file.
+    pub identities: BTreeSet<String>,
+    /// Versioned IDs claimed by more than one scanned file.
+    pub ids: BTreeSet<String>,
+    /// File names of themes involved in a duplicate-ID conflict.
+    pub id_files: BTreeSet<String>,
+}
+
+struct ScanResult {
+    themes: Vec<UserTheme>,
+    warnings: Vec<String>,
+    hashes: HashMap<String, [u8; 32]>,
+    conflicts: ThemeScanConflicts,
+}
+
 pub(crate) fn scan_dir(dir: &Path, active: Option<&str>) -> (Vec<UserTheme>, Vec<String>) {
-    let (themes, warnings, _) = scan_dir_hashed(dir, active);
-    (themes, warnings)
+    let result = scan_dir_full(dir, active);
+    (result.themes, result.warnings)
+}
+
+pub(crate) fn scan_dir_with_conflicts(
+    dir: &Path,
+    active: Option<&str>,
+) -> (Vec<UserTheme>, Vec<String>, ThemeScanConflicts) {
+    let result = scan_dir_full(dir, active);
+    (result.themes, result.warnings, result.conflicts)
 }
 
 pub(crate) fn scan_dir_hashed(
     dir: &Path,
     active: Option<&str>,
 ) -> (Vec<UserTheme>, Vec<String>, HashMap<String, [u8; 32]>) {
+    let result = scan_dir_full(dir, active);
+    (result.themes, result.warnings, result.hashes)
+}
+
+fn scan_dir_full(dir: &Path, active: Option<&str>) -> ScanResult {
     let mut themes = Vec::new();
     let mut warnings = Vec::new();
     let mut hashes = HashMap::new();
+    let mut conflicts = ThemeScanConflicts::default();
     if let Err(e) = std::fs::create_dir_all(dir) {
         warnings.push(format!("theme directory unavailable: {e}"));
-        return (themes, warnings, hashes);
+        return ScanResult {
+            themes,
+            warnings,
+            hashes,
+            conflicts,
+        };
     }
     let active_id = active.and_then(thegn_core::theme_identity::ThemeId::parse);
     let pinned_id_paths = active_id
@@ -671,6 +709,7 @@ pub(crate) fn scan_dir_hashed(
     }
     for (name, paths) in &exact {
         if paths.len() > 1 {
+            conflicts.identities.insert(identity_slug(name));
             warnings.push(format!(
                 "ambiguous user theme identity `{name}`; duplicate exact name in {}",
                 display_paths(paths)
@@ -679,6 +718,7 @@ pub(crate) fn scan_dir_hashed(
     }
     for (name, paths) in &normalized {
         if paths.len() > 1 {
+            conflicts.identities.insert(name.clone());
             warnings.push(format!(
                 "ambiguous normalized user theme identity `{name}` in {}",
                 display_paths(paths)
@@ -687,6 +727,12 @@ pub(crate) fn scan_dir_hashed(
     }
     for (id, paths) in &ids {
         if paths.len() > 1 {
+            conflicts.ids.insert(id.as_str().to_owned());
+            for path in paths {
+                if let Some(filename) = path.file_name().and_then(|name| name.to_str()) {
+                    conflicts.id_files.insert(filename.to_owned());
+                }
+            }
             warnings.push(format!(
                 "ambiguous user theme ID `{id}` in {}",
                 display_paths(paths)
@@ -708,7 +754,12 @@ pub(crate) fn scan_dir_hashed(
     });
     themes.sort_by(|a, b| a.meta.name.cmp(&b.meta.name));
     warnings.sort();
-    (themes, warnings, hashes)
+    ScanResult {
+        themes,
+        warnings,
+        hashes,
+        conflicts,
+    }
 }
 
 fn find_theme_path_by_id(

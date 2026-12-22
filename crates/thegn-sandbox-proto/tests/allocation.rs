@@ -4,6 +4,7 @@
 //! Its own binary, so the counting allocator affects nothing else.
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::{Mutex, MutexGuard};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use thegn_sandbox_proto::win::{
@@ -32,6 +33,14 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static GLOBAL: Counting = Counting;
 
+/// The counter is process-wide, so the tests in this binary run one at a time:
+/// each holds this for its whole body, setup allocations included.
+static MEASURING: Mutex<()> = Mutex::new(());
+
+fn measure_alone() -> MutexGuard<'static, ()> {
+    MEASURING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn allocated_bytes<T>(f: impl FnOnce() -> T) -> (T, usize) {
     let base = TOTAL.load(Ordering::SeqCst);
     let out = f();
@@ -40,6 +49,7 @@ fn allocated_bytes<T>(f: impl FnOnce() -> T) -> (T, usize) {
 
 #[test]
 fn decoding_request_env_moves_chunks_instead_of_cloning_them() {
+    let _alone = measure_alone();
     let request = WinSandboxRequest {
         version: WIN_PROTO_VERSION,
         mode: WinMode::Job,
@@ -85,5 +95,43 @@ fn decoding_request_env_moves_chunks_instead_of_cloning_them() {
     assert!(
         decode_allocated < 1536 * 1024,
         "decoding regrew the JSON buffer and copied chunks: allocated {decode_allocated} bytes"
+    );
+}
+
+#[test]
+fn decoding_a_hostile_request_env_allocates_nothing_per_overflow_entry() {
+    let _alone = measure_alone();
+    // Thousands of request-prefixed entries with long keys and large values:
+    // far past the chunk count and the per-chunk size a transport may carry.
+    let hostile = |env: &mut Vec<(String, String)>, key: &dyn Fn(usize) -> String| {
+        for index in 0..4096 {
+            env.push((key(index), "x".repeat(16 * 1024)));
+        }
+    };
+    let keep = vec![("KEEP".to_owned(), "value".to_owned())];
+
+    // Copying each 1 KiB key suffix would allocate about 4 MiB, and collecting
+    // every entry before checking the bounds about 200 KiB of tuple storage.
+    let mut env = keep.clone();
+    hostile(&mut env, &|index| {
+        format!("THEGN_WINSB_REQ_{index}{}", "k".repeat(1024))
+    });
+    let (result, allocated) = allocated_bytes(|| decode_request_env(&mut env));
+    assert_eq!(result, Err(ProtoError::RequestTooLarge));
+    assert_eq!(env, keep);
+    assert!(
+        allocated < 16 * 1024,
+        "decoding held or copied overflow entries: allocated {allocated} bytes"
+    );
+
+    // Well-formed keys with oversized values are dropped the same way.
+    let mut env = keep.clone();
+    hostile(&mut env, &|index| format!("THEGN_WINSB_REQ_{index}"));
+    let (result, allocated) = allocated_bytes(|| decode_request_env(&mut env));
+    assert_eq!(result, Err(ProtoError::RequestTooLarge));
+    assert_eq!(env, keep);
+    assert!(
+        allocated < 16 * 1024,
+        "decoding held or copied overflow entries: allocated {allocated} bytes"
     );
 }

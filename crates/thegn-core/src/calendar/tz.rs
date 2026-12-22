@@ -120,19 +120,34 @@ pub fn resolve_tzid(name: &str) -> Option<Tz> {
         return resolve_zone(target);
     }
     if name.starts_with('/') {
-        let parts: Vec<&str> = name.trim_start_matches('/').split('/').collect();
-        // No IANA name is deeper than three segments, so longer suffixes can
-        // never resolve. Bounding the search keeps a hostile slash-dense TZID
-        // linear instead of rebuilding every suffix of it.
-        let first = parts.len().saturating_sub(MAX_IANA_SEGMENTS);
-        for start in first..parts.len().saturating_sub(1) {
-            let candidate = parts[start..].join("/");
-            if let Some(zone) = resolve_zone(&candidate) {
-                return Some(zone);
-            }
-        }
+        return vendor_path_candidates(name)
+            .into_iter()
+            .find_map(resolve_zone);
     }
     None
+}
+
+/// The suffixes of a vendor TZID path (`/mozilla.org/20050126_1/America/New_York`)
+/// worth probing as IANA names, longest first.
+///
+/// Only suffixes of two up to [`MAX_IANA_SEGMENTS`] segments are returned, and
+/// they are found by scanning back from the end, so the cost does not grow with
+/// the length of the vendor prefix. Probing every suffix of an attacker-sized
+/// TZID parameter would cost a join and a full zone-table sweep per segment.
+fn vendor_path_candidates(name: &str) -> Vec<&str> {
+    let path = name.trim_start_matches('/');
+    // The n-th start (from 0) begins the suffix with n + 1 segments; the
+    // trailing 0 is the whole path, which has one more segment than slashes.
+    let mut candidates: Vec<&str> = path
+        .rmatch_indices('/')
+        .map(|(i, _)| i + 1)
+        .chain(std::iter::once(0))
+        .take(MAX_IANA_SEGMENTS)
+        .skip(1)
+        .map(|start| &path[start..])
+        .collect();
+    candidates.reverse();
+    candidates
 }
 
 /// Suggest zone names close to a typo, best first.

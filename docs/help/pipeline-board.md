@@ -307,7 +307,8 @@ files and fails the first attempt, the verb re-stages and retries exactly once;
 a second failure shows the hook output and exits non-zero. It never skips hooks.
 It refuses a row with no worktree, a missing worktree, or a worker that is still
 `spawning` or `running`. With nothing to commit it prints `nothing to commit` and
-exits 0. `--json` prints `{committed, sha, retried}`. This command publishes
+exits 0; a pending merge is still concluded with a merge commit, even when it
+stages no changes. `--json` prints `{committed, sha, retried}`. This command publishes
 before the artifact verifier runs and does not scan or redact handoff contents.
 Review and redact sensitive content before invoking it; a refusal by the later
 completion gate cannot remove a credential from the new commit.

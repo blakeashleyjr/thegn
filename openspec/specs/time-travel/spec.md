@@ -151,11 +151,13 @@ thegn SHALL export the focused pane's retained time-travel recording as an
 asciicast v2 file (header with the pane's geometry at the earliest retained
 event, output events with times rebased to zero), triggered from the replay
 overlay and a palette action, written under the per-profile recordings
-directory with owner-only permissions on Unix. The export MUST be bounded by the
-existing replay budget and MUST be honest about it: the destination path and
-the covered timespan are reported to the user. When replay is disabled or the
-ring is empty the action MUST fail with a clear message rather than writing
-an empty file.
+directory — or under `[recording] dir` when it is nonblank, trimmed with a
+leading `~` or `~/` expanded to `$HOME` and the remainder resolved beneath
+that home even when separators repeat — with owner-only permissions on Unix.
+The export MUST be bounded by the existing replay budget and MUST be honest
+about it: the destination path and the covered timespan are reported to the
+user. When replay is disabled or the ring is empty the action MUST fail with a
+clear message rather than writing an empty file.
 
 #### Scenario: Export from the replay overlay
 

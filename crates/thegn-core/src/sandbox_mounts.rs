@@ -928,27 +928,78 @@ pub fn agent_exec_config_entries(provider_id: &str) -> &'static [AgentExecConfig
         .unwrap_or(&[])
 }
 
+/// Classification of one executable-config entry for pinning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentExecConfigPinStatus {
+    Pinned,
+    Unpinnable,
+}
+
+/// Classify one executable-config entry from metadata already read for it.
+/// Symlinks are unpinnable because rebinding their target would pin the wrong
+/// inode; entries of the wrong type are ignored.
+pub fn agent_exec_config_pin_status(
+    kind: AgentExecConfigKind,
+    metadata: &std::fs::Metadata,
+) -> Option<AgentExecConfigPinStatus> {
+    if metadata.file_type().is_symlink() {
+        return Some(AgentExecConfigPinStatus::Unpinnable);
+    }
+    let matches_kind = match kind {
+        AgentExecConfigKind::File => metadata.is_file(),
+        AgentExecConfigKind::Directory => metadata.is_dir(),
+    };
+    matches_kind.then_some(AgentExecConfigPinStatus::Pinned)
+}
+
+/// Read executable-config entry metadata from the host filesystem.
+pub fn agent_exec_config_symlink_metadata(path: &Path) -> std::io::Result<std::fs::Metadata> {
+    std::fs::symlink_metadata(path)
+}
+
+/// Enumerate one executable-config directory from the host filesystem.
+pub fn agent_exec_config_dir_entries(dir: &Path) -> std::io::Result<std::fs::ReadDir> {
+    std::fs::read_dir(dir)
+}
+
 /// Existing executable-config entries for a provider. Symlinks are reported
 /// and omitted because rebinding their target would pin the wrong inode.
 pub fn agent_exec_config_paths(provider_id: &str, dir: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    agent_exec_config_paths_with(
+        provider_id,
+        dir,
+        &mut |path: &Path| agent_exec_config_symlink_metadata(path),
+        &mut |dir: &Path| agent_exec_config_dir_entries(dir),
+    )
+}
+
+/// Existing executable-config entries for a provider, reading the filesystem
+/// through the supplied probes so callers can share or observe one pass.
+pub fn agent_exec_config_paths_with<M, R>(
+    provider_id: &str,
+    dir: &Path,
+    symlink_metadata: &mut M,
+    read_dir: &mut R,
+) -> (Vec<PathBuf>, Vec<PathBuf>)
+where
+    M: FnMut(&Path) -> std::io::Result<std::fs::Metadata>,
+    R: FnMut(&Path) -> std::io::Result<std::fs::ReadDir>,
+{
     let Some((_, entries)) = AGENT_EXEC_CONFIG.iter().find(|(id, _)| *id == provider_id) else {
         return (Vec::new(), Vec::new());
     };
     let mut pinned = Vec::new();
     let mut unpinnable = Vec::new();
+    let mut inspected = Vec::new();
     for entry in *entries {
         let path = dir.join(entry.path);
-        match std::fs::symlink_metadata(&path) {
-            Ok(metadata) if metadata.file_type().is_symlink() => unpinnable.push(path),
-            Ok(metadata)
-                if match entry.kind {
-                    AgentExecConfigKind::File => metadata.is_file(),
-                    AgentExecConfigKind::Directory => metadata.is_dir(),
-                } =>
-            {
-                pinned.push(path)
-            }
-            Ok(_) => {}
+        inspected.push(path.clone());
+        match symlink_metadata(&path) {
+            Ok(metadata) => match agent_exec_config_pin_status(entry.kind, &metadata) {
+                Some(AgentExecConfigPinStatus::Pinned) => pinned.push(path),
+                Some(AgentExecConfigPinStatus::Unpinnable) => unpinnable.push(path),
+                None => {}
+            },
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => tracing::warn!(
                 target: "thegn::sandbox",
@@ -958,46 +1009,84 @@ pub fn agent_exec_config_paths(provider_id: &str, dir: &Path) -> (Vec<PathBuf>, 
             ),
         }
     }
+    append_claude_extra_exec_config_pins(
+        provider_id,
+        dir,
+        &inspected,
+        &mut pinned,
+        &mut unpinnable,
+        symlink_metadata,
+        read_dir,
+    );
+    (pinned, unpinnable)
+}
+
+/// Append Claude's additional `settings*.json` pins, classifying each extra
+/// path once and skipping paths the caller already inspected.
+pub fn append_claude_extra_exec_config_pins<M, R>(
+    provider_id: &str,
+    dir: &Path,
+    inspected: &[PathBuf],
+    pinned: &mut Vec<PathBuf>,
+    unpinnable: &mut Vec<PathBuf>,
+    symlink_metadata: &mut M,
+    read_dir: &mut R,
+) where
+    M: FnMut(&Path) -> std::io::Result<std::fs::Metadata>,
+    R: FnMut(&Path) -> std::io::Result<std::fs::ReadDir>,
+{
+    if provider_id != "claude" {
+        return;
+    }
     // Claude accepts additional settings*.json files as executable policy.
-    if provider_id == "claude"
-        && let Ok(entries) = std::fs::read_dir(dir)
-    {
-        for item in entries {
-            let Ok(item) = item else {
-                tracing::warn!(
-                    target: "thegn::sandbox",
-                    dir = %dir.display(),
-                    "could not enumerate Claude settings files"
-                );
-                continue;
-            };
-            let path = item.path();
-            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            if name.starts_with("settings") && name.ends_with(".json") && !pinned.contains(&path) {
-                match std::fs::symlink_metadata(&path) {
-                    Ok(metadata) if metadata.file_type().is_symlink() => unpinnable.push(path),
-                    Ok(metadata) if metadata.is_file() => pinned.push(path),
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => tracing::warn!(
-                        target: "thegn::sandbox",
-                        path = %path.display(),
-                        %error,
-                        "could not inspect Claude settings file"
-                    ),
-                    _ => {}
+    let entries = match read_dir(dir) {
+        Ok(entries) => entries,
+        Err(_) => {
+            tracing::warn!(
+                target: "thegn::sandbox",
+                dir = %dir.display(),
+                "could not enumerate Claude settings files"
+            );
+            return;
+        }
+    };
+    for item in entries {
+        let Ok(item) = item else {
+            tracing::warn!(
+                target: "thegn::sandbox",
+                dir = %dir.display(),
+                "could not enumerate Claude settings files"
+            );
+            continue;
+        };
+        let path = item.path();
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if name.starts_with("settings")
+            && name.ends_with(".json")
+            && !pinned.contains(&path)
+            && !unpinnable.contains(&path)
+            && !inspected.contains(&path)
+        {
+            match symlink_metadata(&path) {
+                Ok(metadata) => {
+                    match agent_exec_config_pin_status(AgentExecConfigKind::File, &metadata) {
+                        Some(AgentExecConfigPinStatus::Pinned) => pinned.push(path),
+                        Some(AgentExecConfigPinStatus::Unpinnable) => unpinnable.push(path),
+                        None => {}
+                    }
                 }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => tracing::warn!(
+                    target: "thegn::sandbox",
+                    path = %path.display(),
+                    %error,
+                    "could not inspect Claude settings file"
+                ),
             }
         }
-    } else if provider_id == "claude" {
-        tracing::warn!(
-            target: "thegn::sandbox",
-            dir = %dir.display(),
-            "could not enumerate Claude settings files"
-        );
     }
-    (pinned, unpinnable)
 }
 
 /// Read-only mount pins for the existing executable configuration of one
