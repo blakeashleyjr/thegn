@@ -459,11 +459,12 @@ local window before stepping beyond it and SHALL stop once a DATE or floating
 UNTIL bound is exceeded; only a UTC UNTIL, whose resolved instant can move
 backwards across a DST gap, keeps scanning within the nominal safety margin.
 
-A defect in ONE source row — a malformed span, or a payload/child-entry
-ceiling only that row exceeds — SHALL cost that row alone: it is skipped and
-counted, the rest of the expansion stands, and the view reports itself
-incomplete. Only the shared budget dimensions, an invalid window, or an
-arithmetic failure MAY fail the whole call. (A bad row stays in the cache, so
+A defect in ONE source row — a malformed or unrepresentable span or
+recurrence value, a payload/child-entry ceiling only that row exceeds, or a
+sub-daily rule whose walk exceeds the per-rule step ceiling — SHALL cost that
+row alone: it is skipped and counted, the rest of the expansion stands, and
+the view reports itself incomplete. Only the shared budget dimensions, an
+invalid window, or an arithmetic failure MAY fail the whole call. (A bad row stays in the cache, so
 escalating it would blank the month and silence reminders permanently.)
 
 One expansion budget SHALL cover the whole call — source visits, recurrence
@@ -584,8 +585,10 @@ existing notification routing, priority, quiet-hours and desktop settings apply
 without calendar-specific configuration.
 
 A reminder MUST be raised once and not repeat, including across a restart. A
-cancelled event MUST NOT raise one. A large jump in the system clock MUST NOT
-cause a backlog of reminders to be raised at once.
+cancelled event MUST NOT raise one. Repeated identical lead times on one event
+SHALL be collapsed so one occurrence yields at most one reminder per distinct
+lead. A large jump in the system clock MUST NOT cause a backlog of reminders to
+be raised at once.
 
 The firing identity MUST include the calendar source/account, series and
 recurrence instance, occurrence start, and trigger lead, independent of event

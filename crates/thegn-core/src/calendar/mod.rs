@@ -150,7 +150,8 @@ pub enum ExpansionError {
     InvalidWindow,
     /// The event span or a recurrence value cannot be represented safely.
     InvalidSpan,
-    /// This recurrence form is valid but is not supported by the expander.
+    /// This recurrence form is valid but is not supported by the expander,
+    /// or its walk exceeds a per-rule ceiling (such as the sub-daily step cap).
     UnsupportedRecurrence,
     Arithmetic,
     Budget(ExpansionLimit),
@@ -158,8 +159,9 @@ pub enum ExpansionError {
 
 impl ExpansionError {
     /// Whether this failure is a property of ONE source row rather than of the
-    /// call: a malformed span, or a payload/child-count ceiling that only that
-    /// row exceeded.
+    /// call: a malformed or unrepresentable span/recurrence value, an
+    /// unsupported or over-ceiling recurrence walk, or a payload/child-count
+    /// ceiling that only that row exceeded.
     ///
     /// Row-local failures are skipped and counted (the view reports itself
     /// incomplete) instead of failing the whole expansion: one bad row in a

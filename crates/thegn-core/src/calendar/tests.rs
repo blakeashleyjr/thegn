@@ -2954,6 +2954,59 @@ fn multi_day_buckets_share_one_occurrence_with_one_reminder() {
 }
 
 #[test]
+fn a_sub_daily_rule_over_its_step_cap_costs_only_its_own_row() {
+    // A filter that never matches keeps the walk from materializing anything,
+    // so the per-rule step cap is reached before any shared budget dimension.
+    // That cap is a property of this one row; refusing the whole call would
+    // let one hostile feed event blank every account and stop all reminders.
+    let good = all_day(d(2026, 8, 10), d(2026, 8, 11));
+    let mut hostile = recurring(
+        EventTime::Instant {
+            at: utc(2026, 8, 1, 0, 0),
+        },
+        EventTime::Instant {
+            at: utc(2026, 8, 1, 0, 0),
+        },
+        "FREQ=SECONDLY;BYMONTH=2",
+    );
+    hostile.source = SourceId("ics:other".into());
+    let expanded = expand_calendar(&[good, hostile], d(2026, 8, 1), d(2026, 8, 31), Tz::UTC)
+        .expect("the hostile row is skipped, not fatal");
+    assert_eq!(expanded.skipped, 1);
+    assert_eq!(expanded.occurrences.len(), 1);
+    assert_eq!(expanded.occurrences[0].uid, "span");
+}
+
+#[test]
+fn an_unrepresentable_rdate_costs_only_its_own_row() {
+    // A +14 zone cannot hold the last representable UTC instant as local
+    // wall time. The feed admits both rows; expanding must skip only the
+    // hostile one instead of panicking inside Chrono's naive_local.
+    let input = "BEGIN:VCALENDAR\n\
+BEGIN:VEVENT\n\
+UID:hostile\n\
+SUMMARY:Hostile\n\
+DTSTART;TZID=Etc/GMT-14:20260821T090000\n\
+DTEND;TZID=Etc/GMT-14:20260821T100000\n\
+RDATE:+262142 1231T235959Z\n\
+END:VEVENT\n\
+BEGIN:VEVENT\n\
+UID:good\n\
+SUMMARY:Good\n\
+DTSTART:20260821T090000Z\n\
+DTEND:20260821T100000Z\n\
+END:VEVENT\n\
+END:VCALENDAR\n";
+    let events = parse_ics(input, "UTC");
+    assert_eq!(events.len(), 2, "both rows are admitted");
+    let expanded = expand_calendar(&events, d(2026, 8, 21), d(2026, 8, 21), Tz::UTC)
+        .expect("the unrepresentable row is skipped, not fatal");
+    assert_eq!(expanded.skipped, 1);
+    assert_eq!(expanded.occurrences.len(), 1);
+    assert_eq!(expanded.occurrences[0].uid, "good");
+}
+
+#[test]
 fn expansion_errors_render_fixed_labels() {
     assert_eq!(
         ExpansionError::Budget(ExpansionLimit::BucketEntries).to_string(),

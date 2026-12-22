@@ -2224,6 +2224,33 @@ fn subdaily_bysetpos_scans_are_charged_to_recurrence_work() {
 }
 
 #[test]
+fn subdaily_time_filter_scans_are_charged_to_recurrence_work() {
+    let mut rule = RRule::parse("FREQ=SECONDLY").unwrap();
+    // BYSECOND retains duplicates and is scanned linearly at every stepped
+    // second. 60 never matches an ordinary second, so nothing materializes and
+    // only the shared work budget can stop the walk.
+    rule.by_second = vec![60; 400];
+    let rec = Recurrence {
+        rules: vec![rule],
+        ..Default::default()
+    };
+    let mut budget = ExpansionBudget {
+        max_recurrence_work: 100_000,
+        ..Default::default()
+    };
+    assert_eq!(
+        expand_local_bounded(
+            &rec,
+            dt(2026, 8, 1, 0, 0),
+            d(2026, 8, 1),
+            d(2026, 8, 1),
+            &mut budget,
+        ),
+        Err(ExpansionError::Budget(ExpansionLimit::RecurrenceWork))
+    );
+}
+
+#[test]
 fn yearly_byweekno_numbers_weeks_from_wkst() {
     // 2026-01-01 is a Thursday. ISO week 1 starts Monday 2025-12-29, but with
     // WKST=SU week 1 is the Sunday-start week holding Jan 4: 2026-01-04..10.

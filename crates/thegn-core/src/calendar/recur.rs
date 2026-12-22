@@ -808,11 +808,8 @@ pub(crate) fn expand_local_with_gap(
     }
     // RDATEs are additional occurrences, independent of any rule.
     for r in &rec.rdates {
-        if let Some(dt) = local_of(r, zone)
-            && dt.date() >= from
-            && dt.date() <= to
-            && !out.contains(&dt)
-        {
+        let dt = local_of(r, zone)?;
+        if dt.date() >= from && dt.date() <= to && !out.contains(&dt) {
             budget.expanded_local()?;
             out.insert(dt);
         }
@@ -835,8 +832,8 @@ pub(crate) fn expand_local_with_gap(
             ex_days.insert(*date);
         } else if let EventTime::Instant { at } = t {
             ex_instants.insert(*at);
-        } else if let Some(dt) = local_of(t, zone) {
-            ex.insert(dt);
+        } else {
+            ex.insert(local_of(t, zone)?);
         }
     }
     Ok(out
@@ -852,24 +849,37 @@ pub(crate) fn expand_local_with_gap(
         .collect())
 }
 
+/// Project a UTC instant into `zone`'s wall time without panicking when the
+/// zone offset would push the local datetime past Chrono's representable range.
+fn local_in_zone(at: DateTime<Utc>, zone: chrono_tz::Tz) -> Option<NaiveDateTime> {
+    let zoned = at.with_timezone(&zone);
+    zoned.naive_utc().checked_add_offset(zoned.offset().fix())
+}
+
 /// The wall time in the series zone an `EventTime` denotes, for
 /// EXDATE/RDATE matching. An instant is converted into `zone` (UTC when the
 /// series has none); a zoned time in another known zone goes through its
 /// instant; a zoned time in the series zone (or an unknown one) is itself.
-fn local_of(t: &EventTime, zone: Option<chrono_tz::Tz>) -> Option<NaiveDateTime> {
+///
+/// An admitted value whose projection falls outside the representable local
+/// range is a row-local [`ExpansionError::InvalidSpan`], never a panic.
+fn local_of(t: &EventTime, zone: Option<chrono_tz::Tz>) -> Result<NaiveDateTime, ExpansionError> {
     match t {
-        EventTime::Date { date } => date.and_hms_opt(0, 0, 0),
+        EventTime::Date { date } => date
+            .and_hms_opt(0, 0, 0)
+            .ok_or(ExpansionError::InvalidSpan),
         EventTime::Zoned { local, zone: z } => match (z.resolve(), zone) {
             (Some(from), Some(to)) if from != to => {
-                let at = super::tz::resolve_local(*local, from, super::GapPolicy::ShiftForward)?;
-                Some(at.with_timezone(&to).naive_local())
+                let at = super::tz::resolve_local(*local, from, super::GapPolicy::ShiftForward)
+                    .ok_or(ExpansionError::InvalidSpan)?;
+                local_in_zone(at, to).ok_or(ExpansionError::InvalidSpan)
             }
-            _ => Some(*local),
+            _ => Ok(*local),
         },
-        EventTime::Instant { at } => Some(match zone {
-            Some(z) => at.with_timezone(&z).naive_local(),
-            None => at.naive_utc(),
-        }),
+        EventTime::Instant { at } => match zone {
+            Some(z) => local_in_zone(*at, z).ok_or(ExpansionError::InvalidSpan),
+            None => Ok(at.naive_utc()),
+        },
     }
 }
 
@@ -992,7 +1002,11 @@ impl RuleCost {
         ]
         .into_iter()
         .try_fold(1usize, |n, len| n.checked_add(len))?;
-        let subdaily_filter = filter.checked_add(r.by_set_pos.len())?;
+        let subdaily_filter = filter
+            .checked_add(r.by_set_pos.len())?
+            .checked_add(r.by_hour.len())?
+            .checked_add(r.by_minute.len())?
+            .checked_add(r.by_second.len())?;
         Some(RuleCost {
             period,
             filter,
