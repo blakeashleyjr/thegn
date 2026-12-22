@@ -259,8 +259,10 @@ fn is_supported_key(key: &str) -> bool {
 /// `-` doubles as a modifier separator (`"Ctrl-Alt-x"`, `"Alt-/"`,
 /// `"Ctrl-Alt--"`) exactly as the native host's chord parser reads it: after a
 /// word character or a modifier name, when a non-space character follows. A
-/// `-` that starts a token (`"Ctrl Alt -"`) stays a literal key, so the
-/// [`Chord::to_hint`] form always parses back to the same chord.
+/// `-` that starts a token (`"Ctrl Alt -"`) stays a literal key, so a
+/// single-chord [`Chord::to_hint`] form parses back to the same chord. Multi-key
+/// sequences containing punctuation can still lose a boundary (for example
+/// `"Alt / Ctrl x"` renders as `"Alt-/-Ctrl-x"`).
 fn normalize_dash_separators(s: &str) -> String {
     let chars: Vec<char> = s.chars().collect();
     let mut out = String::with_capacity(s.len());

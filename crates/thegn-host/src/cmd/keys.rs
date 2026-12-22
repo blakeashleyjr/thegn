@@ -225,7 +225,7 @@ fn validate(cfg: &Config, layers: &[thegn_core::config::KeybindConfig]) -> Resul
                 );
             }
             Collision::Reserved { chord, id } => {
-                outln!("✗ {id} is bound to {chord}, which is reserved for the terminal");
+                outln!("✗ {id} is bound to {chord}, which starts with a terminal-reserved key");
             }
         }
     }
