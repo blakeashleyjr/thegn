@@ -118,9 +118,29 @@ pub fn collect_with_layers(
 
     // 1. The core registry: builtins + [keybinds] overrides + [[actions]].
     for a in keymap::effective_with_keybind_layers(cfg, layers) {
+        // A builtin still spelled with a legacy host id (`new-workspace`,
+        // `switch-workspace`) is the same action as the canonical host spec
+        // (`new-project`, …). List it once, under the canonical id, with the
+        // host's chord resolution: it honours a `[keybinds]` rebind under
+        // either spelling, while the registry only sees its own spelling.
+        let canonical = (!a.custom)
+            .then(|| crate::keymap::action_spec(&a.id))
+            .flatten()
+            .filter(|spec| spec.id != a.id);
+        let (id, chords) = match canonical {
+            Some(spec) => (
+                spec.id.to_string(),
+                crate::keymap::chord_hints_for_mode_with_layers(
+                    spec.id,
+                    crate::keymap::Mode::Normal,
+                    layers,
+                ),
+            ),
+            None => (a.id.clone(), a.chords.iter().map(|c| c.to_hint()).collect()),
+        };
         out.push(Binding {
-            chords: a.chords.iter().map(|c| c.to_hint()).collect(),
-            id: a.id.clone(),
+            chords,
+            id,
             label: a.menu_label.clone(),
             zone: a
                 .contexts
@@ -280,6 +300,39 @@ mod tests {
         let b = collect(&cfg);
         let row = b.iter().find(|x| x.id == "toggle-sidebar").unwrap();
         assert_eq!(row.chords, vec!["Ctrl-Alt-d".to_string()]);
+    }
+
+    /// The registry still spells two builtins with the legacy host ids
+    /// (`new-workspace`, `switch-workspace`). They used to be listed twice —
+    /// once under each spelling — and a rebind under the canonical id left
+    /// the registry row advertising the stale default.
+    #[test]
+    fn legacy_registry_ids_fold_into_the_canonical_host_id() {
+        let b = collect(&Config::default());
+        for (legacy, canonical) in [
+            ("new-workspace", "new-project"),
+            ("switch-workspace", "switch-project"),
+        ] {
+            assert!(!b.iter().any(|x| x.id == legacy), "`{legacy}` not listed");
+            assert_eq!(
+                b.iter().filter(|x| x.id == canonical).count(),
+                1,
+                "`{canonical}` listed exactly once"
+            );
+        }
+
+        for spelling in ["new-project", "new-workspace"] {
+            let mut cfg = Config::default();
+            cfg.keybinds.insert(spelling.into(), "Ctrl Alt n".into());
+            let b = collect(&cfg);
+            let rows: Vec<&Binding> = b.iter().filter(|x| x.id == "new-project").collect();
+            assert_eq!(rows.len(), 1, "one row after rebinding `{spelling}`");
+            assert_eq!(rows[0].chords, vec!["Ctrl-Alt-n".to_string()], "{spelling}");
+            assert!(
+                !b.iter().any(|x| x.chords.iter().any(|c| c == "Alt-W")),
+                "stale default no longer advertised after rebinding `{spelling}`"
+            );
+        }
     }
 
     #[test]
