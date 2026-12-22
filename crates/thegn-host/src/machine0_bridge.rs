@@ -413,15 +413,28 @@ fn mosh_argv(shim: &ssh_shim::SshShim, cmd: &[String]) -> Result<Vec<String>> {
 /// Build the plain-ssh interactive/exec argv (the non-mosh branch): `ssh [-tt]
 /// <opts…> user@ip [-- cmd]`. Interactive panes force PTY allocation (`-tt`);
 /// captured control reads stay non-tty. Pure over the shim's argv.
+///
+/// ssh joins its remote-command words with spaces and the remote login shell
+/// re-parses the result, so a multi-word argv (the provider wrap
+/// `/bin/sh -lc <script>`) is sent as one shell-quoted word. A single word is
+/// already one remote command line (the resident-bridge caller pre-quotes it)
+/// and passes through verbatim.
 fn ssh_argv(shim: &ssh_shim::SshShim, cmd: &[String], interactive: bool) -> Result<Vec<String>> {
     let mut argv = shim.base_argv()?;
     if interactive {
         // We own a PTY ⇒ force allocation; captured control reads stay non-tty.
         argv.insert(1, "-tt".into());
     }
-    if !cmd.is_empty() {
-        argv.push("--".into());
-        argv.extend(cmd.iter().cloned());
+    match cmd {
+        [] => {}
+        [line] => {
+            argv.push("--".into());
+            argv.push(line.clone());
+        }
+        words => {
+            argv.push("--".into());
+            argv.push(thegn_core::util::sh_join(words));
+        }
     }
     Ok(argv)
 }
@@ -637,7 +650,7 @@ mod tests {
             !argv.iter().any(|a| a == "-tt"),
             "no -tt when non-tty: {argv:?}"
         );
-        // A command is appended after `--`.
+        // A command is appended after `--`, as one remote command line.
         let argv = ssh_argv(
             &shim,
             &["/bin/sh".into(), "-lc".into(), "echo hi".into()],
@@ -645,7 +658,46 @@ mod tests {
         )
         .unwrap();
         let dd = argv.iter().position(|a| a == "--").expect("-- present");
-        assert_eq!(&argv[dd + 1..], &["/bin/sh", "-lc", "echo hi"]);
+        assert_eq!(&argv[dd + 1..], &["/bin/sh -lc 'echo hi'"]);
+    }
+
+    /// ssh hands `argv[after --].join(" ")` to the remote login shell. The
+    /// provider wrap (`/bin/sh -lc <script>`) must survive that re-parse with
+    /// the script intact, or `cd <dir> && gh …` runs `sh -lc cd` and then `gh`
+    /// in the remote home directory.
+    #[test]
+    #[cfg(unix)]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: run a local sh to model the remote shell's re-parse"
+    )]
+    fn ssh_argv_keeps_a_provider_script_one_word_through_the_remote_shell() {
+        let shim = ssh_shim::SshShim {
+            name: "m0-dev".into(),
+            ip: "203.0.113.9".into(),
+            user: "root".into(),
+            key_path: "/state/ssh/id".into(),
+            scope: None,
+        };
+        let script = "printf '%s|' \"$0\" in-script".to_string();
+        let argv = ssh_argv(&shim, &["/bin/sh".into(), "-c".into(), script], false).unwrap();
+        let dd = argv.iter().position(|a| a == "--").expect("-- present");
+        // What OpenSSH sends as the remote command line.
+        let remote_line = argv[dd + 1..].join(" ");
+        let out = std::process::Command::new("/bin/sh")
+            .args(["-c", &remote_line])
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "/bin/sh|in-script|",
+            "the script must reach the inner sh as one -c argument: {remote_line}"
+        );
+
+        // A single pre-quoted remote command line passes through verbatim.
+        let argv = ssh_argv(&shim, &["'thegn' 'bridge'".into()], false).unwrap();
+        let dd = argv.iter().position(|a| a == "--").expect("-- present");
+        assert_eq!(&argv[dd + 1..], &["'thegn' 'bridge'"]);
     }
 
     #[test]
