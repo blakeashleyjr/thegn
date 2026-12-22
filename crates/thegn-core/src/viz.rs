@@ -148,16 +148,20 @@ pub fn braille_line(vals: &[f32], w: usize, h: usize) -> Vec<String> {
             (0..w)
                 .map(|c| {
                     let mut code = 0u32;
+                    // The dot height of this row's bottom dot line; the row
+                    // covers `base..=base + 3`.
+                    let base = ((h - 1 - r) * 4) as i32;
                     for (col, bits) in BRDOTS.iter().enumerate() {
                         let i = c * 2 + col;
                         let y = ys[i];
                         let prev = ys[i.saturating_sub(1)];
                         let (lo, hi) = (y.min(prev), y.max(prev));
-                        for yy in lo..=hi {
-                            let dr = 3 - (yy - ((h - 1 - r) * 4) as i32);
-                            if (0..4).contains(&dr) {
-                                code |= bits[dr as usize] as u32;
-                            }
+                        // Only the part of the run inside this row: walking
+                        // the whole run on every row made a tall plot
+                        // O(w * h^2) per frame.
+                        for yy in lo.max(base)..=hi.min(base + 3) {
+                            let dr = 3 - (yy - base);
+                            code |= bits[dr as usize] as u32;
                         }
                     }
                     char::from_u32(0x2800 + code).unwrap_or(' ')
@@ -714,6 +718,75 @@ mod tests {
         // fromBottom 4 → row 0 (top), dr = 3 - (4 - 4) = 3 → bits 0x40/0x80.
         assert_eq!(rows[0], "⣀⣀⣀⣀");
         assert_eq!(rows[1], "\u{2800}".repeat(4));
+    }
+
+    /// The pre-clamp renderer: walks the whole vertical run on every row.
+    fn braille_line_reference(vals: &[f32], w: usize, h: usize) -> Vec<String> {
+        let total = (h * 4) as i32;
+        let off = dot_offset(vals.len(), w);
+        let ys: Vec<i32> = (0..w * 2)
+            .map(|i| {
+                let v = clamp01(vals.get(off + i).copied().unwrap_or(0.0));
+                ((v * total as f32).floor() as i32).min(total - 1)
+            })
+            .collect();
+        (0..h)
+            .map(|r| {
+                (0..w)
+                    .map(|c| {
+                        let mut code = 0u32;
+                        for (col, bits) in BRDOTS.iter().enumerate() {
+                            let i = c * 2 + col;
+                            let (y, prev) = (ys[i], ys[i.saturating_sub(1)]);
+                            for yy in y.min(prev)..=y.max(prev) {
+                                let dr = 3 - (yy - ((h - 1 - r) * 4) as i32);
+                                if (0..4).contains(&dr) {
+                                    code |= bits[dr as usize] as u32;
+                                }
+                            }
+                        }
+                        char::from_u32(0x2800 + code).unwrap_or(' ')
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn braille_line_matches_the_full_run_walk() {
+        let series: [&[f32]; 5] = [
+            &[0.0, 1.0, 0.0, 1.0, 0.5, 0.25, 0.75, 0.1],
+            &[0.9, 0.05, 0.6, 0.6, 0.0, 0.33],
+            &[f32::NAN, 1.0, -1.0, 2.0],
+            &[0.5; 9],
+            &[],
+        ];
+        for vals in series {
+            for w in 0..6usize {
+                for h in 0..7usize {
+                    assert_eq!(
+                        braille_line(vals, w, h),
+                        braille_line_reference(vals, w, h),
+                        "vals={vals:?} w={w} h={h}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A full-height jump in a very tall plot. Walking the whole run on every
+    /// row is ~h * 4h steps per column (here ~4e10: minutes in a debug build,
+    /// past nextest's 5-minute `terminate-after`); the per-row clamp is ~4h.
+    #[test]
+    fn braille_line_tall_jump_is_linear_in_height() {
+        let h = 100_000;
+        let rows = braille_line(&[0.0, 1.0], 1, h);
+        assert_eq!(rows.len(), h);
+        // The right column spans every dot; the left only the bottom one.
+        for row in &rows[..h - 1] {
+            assert_eq!(row, "⢸");
+        }
+        assert_eq!(rows[h - 1], "⣸");
     }
 
     #[test]
