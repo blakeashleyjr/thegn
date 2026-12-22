@@ -467,7 +467,9 @@ upstream 5xx) falls through AND cools the lane down, honoring `Retry-After`
 and reset-window hints, with recovery probing after cooldown. Absolute reset
 hints in provider response bodies or HTTP-date `Retry-After` headers in the past
 SHALL be ignored and future hints SHALL be capped to the maximum supported
-duration from the current time. For
+duration from the current time. Relative hints (`Retry-After` seconds,
+`resets_in_seconds`) SHALL be measured from when the failing response arrives,
+not from when the attempt started. For
 streaming requests the proxy SHALL wait a bounded first-byte window before
 falling through to the next lane, cap each buffered SSE line at 1 MiB, and
 enforce the total stream deadline while sending to the client. Anthropic
@@ -486,6 +488,13 @@ distinct.
 - **WHEN** the first lane returns HTTP 529 and the second lane is healthy
 - **THEN** the client receives the second lane's response, and the first lane is
   skipped for subsequent requests until its cooldown lapses
+
+#### Scenario: A slow rate-limit response keeps its full cooldown
+
+- **WHEN** a lane answers HTTP 429 with a relative `Retry-After` only after the
+  attempt has already run longer than that delay
+- **THEN** the lane stays cooled down for the full `Retry-After` delay counted
+  from the response, rather than being usable again at once
 
 #### Scenario: A request-specific error does not poison the lane
 

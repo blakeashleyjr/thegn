@@ -339,6 +339,25 @@ pub async fn route_nonstreaming(
     }
 }
 
+/// Cools `ident`/`model` after an exhausted response. The clock is read here,
+/// when the response has arrived, not at attempt start: a relative
+/// `Retry-After` or `resets_in_seconds` hint counts from the response, so a
+/// slow attempt must not shorten (or erase) the cooldown it asks for.
+fn mark_exhausted_from_response(
+    state: &AppState,
+    ident: &str,
+    model: &str,
+    reason: &str,
+    body: &[u8],
+    headers: &reqwest::header::HeaderMap,
+) {
+    let now = now_ms();
+    let until = parse_reset_from_body(body, now).or_else(|| retry_after_ms(headers, now));
+    state
+        .health
+        .mark_exhausted(ident, model, reason, until, now);
+}
+
 /// One ordered pass over `lanes` for a non-streaming request.
 #[allow(clippy::too_many_arguments)]
 async fn try_chain(
@@ -474,11 +493,14 @@ async fn try_chain(
                 });
             }
             FailKind::Exhausted => {
-                let until = parse_reset_from_body(&resp.body, now)
-                    .or_else(|| retry_after_ms(&resp.headers, now));
-                state
-                    .health
-                    .mark_exhausted(&ident, &backend.model, &reason, until, now);
+                mark_exhausted_from_response(
+                    state,
+                    &ident,
+                    &backend.model,
+                    &reason,
+                    &resp.body,
+                    &resp.headers,
+                );
                 let fallthrough = read_reason.unwrap_or("exhausted");
                 state.metrics.inc_backend_attempt(&ident, fallthrough);
                 state.metrics.inc_fallthrough(&ident, fallthrough);
@@ -689,14 +711,13 @@ async fn try_stream_chain(
                             return Some(Body::from(sse));
                         }
                         FailKind::Exhausted => {
-                            let until = parse_reset_from_body(&resp.body, now)
-                                .or_else(|| retry_after_ms(&resp.headers, now));
-                            state.health.mark_exhausted(
+                            mark_exhausted_from_response(
+                                state,
                                 &ident,
                                 &backend.model,
                                 &reason,
-                                until,
-                                now,
+                                &resp.body,
+                                &resp.headers,
                             );
                             let fallthrough = read_reason.unwrap_or("exhausted");
                             state.metrics.inc_backend_attempt(&ident, fallthrough);
@@ -753,11 +774,14 @@ async fn try_stream_chain(
                 // records exactly one fall-through reason.
                 let (kind, reason) = classify_response(status, &bytes);
                 if kind == FailKind::Exhausted {
-                    let until = parse_reset_from_body(&bytes, now)
-                        .or_else(|| retry_after_ms(&headers, now));
-                    state
-                        .health
-                        .mark_exhausted(&ident, &backend.model, &reason, until, now);
+                    mark_exhausted_from_response(
+                        state,
+                        &ident,
+                        &backend.model,
+                        &reason,
+                        &bytes,
+                        &headers,
+                    );
                 }
                 let fallthrough = match read_error {
                     Some((read_reason, error)) => {
@@ -1637,6 +1661,26 @@ mod tests {
                     break;
                 }
             }
+        });
+        format!("http://{addr}")
+    }
+
+    /// Answers one request with a 429 carrying a relative `Retry-After`, but
+    /// only after `delay`, so the attempt outlasts the hint it returns.
+    async fn slow_rate_limited_server(delay: Duration, retry_after: &'static str) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(delay).await;
+            let body = br#"{"error":{"message":"rate limited","type":"rate_limit_error"}}"#;
+            let response = format!(
+                "HTTP/1.1 429 Too Many Requests\r\ncontent-type: application/json\r\nretry-after: {retry_after}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            socket.write_all(body).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(1)).await;
         });
         format!("http://{addr}")
     }
@@ -2829,6 +2873,87 @@ mod tests {
             .collect();
         assert_eq!(fallthroughs.len(), 1, "{fallthroughs:?}");
         assert!(fallthroughs[0].ends_with(" 1"), "{fallthroughs:?}");
+    }
+
+    // A relative `Retry-After` counts from when the 429 arrives. The upstream
+    // answers after 600ms with `Retry-After: 0.4`; measured from attempt
+    // start the cooldown would already be over when the attempt ends.
+    const SLOW_429_DELAY: Duration = Duration::from_millis(600);
+    const SLOW_429_RETRY_AFTER: &str = "0.4";
+
+    #[tokio::test]
+    async fn slow_buffered_429_cooldown_counts_from_response() {
+        let mut backend = lane("slow-429", "", None);
+        backend.base_url = slow_rate_limited_server(SLOW_429_DELAY, SLOW_429_RETRY_AFTER).await;
+        let ident = backend.identity();
+        let model = backend.model.clone();
+        let route = streaming_route(backend);
+        let state = proxy_state(crate::relay::RelayConfig::default());
+        let result = route_nonstreaming(
+            &state,
+            &Identity::global(),
+            "openai",
+            &route,
+            br#"{"model":"m","messages":[]}"#,
+            false,
+        )
+        .await;
+        assert_eq!(result.status, 503);
+        assert!(
+            state.health.is_exhausted(&ident, &model, now_ms()),
+            "Retry-After must be measured from the response, not attempt start"
+        );
+    }
+
+    #[tokio::test]
+    async fn slow_stream_429_cooldown_counts_from_response() {
+        let mut backend = lane("slow-429-stream", "", None);
+        backend.base_url = slow_rate_limited_server(SLOW_429_DELAY, SLOW_429_RETRY_AFTER).await;
+        let ident = backend.identity();
+        let model = backend.model.clone();
+        let route = streaming_route(backend);
+        let state = proxy_state(crate::relay::RelayConfig::default());
+        let outcome = route_streaming(
+            state.clone(),
+            Identity::global(),
+            Surface::OpenAi,
+            &route,
+            "m",
+            br#"{"model":"m","stream":true}"#,
+            false,
+        )
+        .await;
+        assert!(matches!(outcome, StreamOutcome::Failed));
+        assert!(
+            state.health.is_exhausted(&ident, &model, now_ms()),
+            "Retry-After must be measured from the response, not attempt start"
+        );
+    }
+
+    #[tokio::test]
+    async fn slow_anthropic_stream_429_cooldown_counts_from_response() {
+        let mut backend = lane("slow-429-anthropic", "", None);
+        backend.wire = crate::model::Wire::Anthropic;
+        backend.base_url = slow_rate_limited_server(SLOW_429_DELAY, SLOW_429_RETRY_AFTER).await;
+        let ident = backend.identity();
+        let model = backend.model.clone();
+        let route = streaming_route(backend);
+        let state = proxy_state(crate::relay::RelayConfig::default());
+        let outcome = route_streaming(
+            state.clone(),
+            Identity::global(),
+            Surface::OpenAi,
+            &route,
+            "m",
+            br#"{"model":"m","stream":true}"#,
+            false,
+        )
+        .await;
+        assert!(matches!(outcome, StreamOutcome::Failed));
+        assert!(
+            state.health.is_exhausted(&ident, &model, now_ms()),
+            "Retry-After must be measured from the response, not attempt start"
+        );
     }
 
     #[tokio::test]
