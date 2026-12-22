@@ -31,6 +31,30 @@ fn overlay() -> MonitorOverlay {
 }
 
 #[test]
+fn worktree_reclaimable_total_saturates_on_overflow() {
+    let rows = [
+        crate::monitor::build::DiskWtRow {
+            path: std::path::PathBuf::from("/tmp/worktree-one"),
+            name: "one".into(),
+            total_bytes: u64::MAX,
+            target_bytes: u64::MAX,
+            age_secs: None,
+            measured_at_secs: None,
+        },
+        crate::monitor::build::DiskWtRow {
+            path: std::path::PathBuf::from("/tmp/worktree-two"),
+            name: "two".into(),
+            total_bytes: 1,
+            target_bytes: 1,
+            age_secs: None,
+            measured_at_secs: None,
+        },
+    ];
+
+    assert_eq!(super::worktrees_reclaimable(&rows), u64::MAX);
+}
+
+#[test]
 fn disk_opens_as_board_view_with_the_worktree_panel_and_placed_demand() {
     use crate::monitor::board::TabView;
 

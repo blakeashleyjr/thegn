@@ -1,1 +1,4 @@
-Use the current RootedDir::read_regular API for both anchored builder image digests, preserving the held-parent security behavior covered by the swap regression test.
+fix(monitor): saturate worktree reclaimable totals
+
+Use one saturating total for both Disk renderers so large cached target sizes cannot overflow the summary.
+Refs: THE-123
