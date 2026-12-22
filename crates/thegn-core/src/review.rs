@@ -56,16 +56,18 @@ const MAX_AUTHOR_CHARS: usize = 256;
 /// diff line. Deleted-side, missing, renamed-path, and otherwise stale anchors
 /// are never guessed onto a nearby line.
 pub fn anchor_threads(diff: &PrDiff, threads: &[ReviewThread]) -> AnchoredReview {
-    anchor_threads_counted(diff, threads, &mut 0)
+    anchor_threads_counted(diff, threads, &mut 0, &mut 0)
 }
 
 /// [`anchor_threads`], counting in `probes` how many candidate threads were
-/// examined against a diff line, so a test can pin the work to linear in the
-/// input rather than `diff lines × threads`.
+/// examined against a diff line and in `fallback_probes` how many path-index
+/// probes the outdated-thread pass performed, so a test can pin the work to
+/// linear in the input rather than `diff lines × threads` or `files × threads`.
 fn anchor_threads_counted(
     diff: &PrDiff,
     threads: &[ReviewThread],
     probes: &mut usize,
+    fallback_probes: &mut usize,
 ) -> AnchoredReview {
     let mut result = AnchoredReview {
         files: diff
@@ -119,6 +121,7 @@ fn anchor_threads_counted(
     // First bucket per path, matching a front-to-back search of `files`.
     let mut file_by_path: HashMap<&str, usize> = HashMap::new();
     for (file_index, file) in diff.files.iter().enumerate() {
+        *fallback_probes += 1;
         file_by_path.entry(file.path.as_str()).or_insert(file_index);
     }
     for (index, thread) in threads.iter().enumerate() {
@@ -129,11 +132,13 @@ fn anchor_threads_counted(
             result.general.push(thread.clone());
             continue;
         }
+        *fallback_probes += 1;
         if let Some(&file_index) = file_by_path.get(thread.path.as_str()) {
             result.files[file_index].outdated.push(thread.clone());
         } else {
             // Preserve a renamed/missing path as an explicit feedback bucket;
             // inventing a matching file would make the anchor look current.
+            *fallback_probes += 1;
             file_by_path.insert(thread.path.as_str(), result.files.len());
             result.files.push(AnchoredReviewFile {
                 path: thread.path.clone(),
@@ -182,6 +187,14 @@ pub fn format_review_feedback(
     snapshot: &PrReviewSnapshot,
     selected: Option<&ReviewThread>,
 ) -> String {
+    format_review_feedback_counted(snapshot, selected, &mut 0)
+}
+
+fn format_review_feedback_counted(
+    snapshot: &PrReviewSnapshot,
+    selected: Option<&ReviewThread>,
+    blocks_cleaned: &mut usize,
+) -> String {
     let threads: Vec<&ReviewThread> = match selected {
         Some(thread) => vec![thread],
         None => snapshot
@@ -202,16 +215,28 @@ pub fn format_review_feedback(
     if all_feedback {
         out.line("Top-level feedback:");
         for comment in &snapshot.conversation.comments {
-            push_remote_comment(&mut out, comment);
+            if out.stopped {
+                break;
+            }
+            push_remote_comment(&mut out, comment, blocks_cleaned);
         }
         for review in &snapshot.conversation.reviews {
+            if out.stopped {
+                break;
+            }
             if !review.body.trim().is_empty() {
-                push_remote_review(&mut out, review);
+                push_remote_review(&mut out, review, blocks_cleaned);
             }
         }
     }
     for thread in threads {
+        if out.stopped {
+            break;
+        }
         out.line("Review thread:");
+        if out.stopped {
+            break;
+        }
         let location = match thread.line {
             Some(line) if !thread.path.is_empty() => format!(
                 "{}:{}",
@@ -225,39 +250,67 @@ pub fn format_review_feedback(
             _ => "no diff anchor".to_string(),
         };
         out.line(&format!("Location: {location}"));
+        if out.stopped {
+            break;
+        }
         if !thread.diff_hunk.is_empty() {
             out.line("Diff hunk:");
-            push_remote_block(&mut out, &thread.diff_hunk);
+            if out.stopped {
+                break;
+            }
+            push_remote_block(&mut out, &thread.diff_hunk, blocks_cleaned);
         }
         for comment in &thread.comments {
-            push_remote_comment(&mut out, comment);
+            if out.stopped {
+                break;
+            }
+            push_remote_comment(&mut out, comment, blocks_cleaned);
         }
     }
     out.finish()
 }
 
-fn push_remote_comment(out: &mut Feedback, comment: &PrComment) {
+fn push_remote_comment(out: &mut Feedback, comment: &PrComment, blocks_cleaned: &mut usize) {
     out.line("<review-comment data>");
+    if out.stopped {
+        return;
+    }
     let author = feedback_clean(out, &comment.author, MAX_AUTHOR_CHARS, true);
     out.line(&format!("author: {}", author));
-    push_remote_block(out, &comment.body);
+    if out.stopped {
+        return;
+    }
+    push_remote_block(out, &comment.body, blocks_cleaned);
     out.line("</review-comment data>");
 }
 
-fn push_remote_review(out: &mut Feedback, review: &PrReview) {
+fn push_remote_review(out: &mut Feedback, review: &PrReview, blocks_cleaned: &mut usize) {
     out.line("<submitted-review data>");
+    if out.stopped {
+        return;
+    }
     let author = feedback_clean(out, &review.author, MAX_AUTHOR_CHARS, true);
     let state = feedback_clean(out, &review.state, MAX_AUTHOR_CHARS, true);
     out.line(&format!("author: {} state: {}", author, state));
-    push_remote_block(out, &review.body);
+    if out.stopped {
+        return;
+    }
+    push_remote_block(out, &review.body, blocks_cleaned);
     out.line("</submitted-review data>");
 }
 
-fn push_remote_block(out: &mut Feedback, text: &str) {
+fn push_remote_block(out: &mut Feedback, text: &str, blocks_cleaned: &mut usize) {
     out.line("<remote-body>");
+    if out.stopped {
+        return;
+    }
+    *blocks_cleaned += 1;
     let (cleaned, clipped) = clean_bounded_with_clipping(text, MAX_REMOTE_FIELD_CHARS);
     out.truncated |= clipped;
     for line in cleaned.split('\n') {
+        if out.stopped {
+            break;
+        }
         out.line(line);
     }
     out.line("</remote-body>");
@@ -487,7 +540,13 @@ mod tests {
         threads.push(thread("moved-a", "src/old.rs", Some(1), false));
         threads.push(thread("moved-b", "src/old.rs", Some(2), false));
         let mut probes = 0;
-        let review = anchor_threads_counted(&diff("src/lib.rs", &lines), &threads, &mut probes);
+        let mut fallback_probes = 0;
+        let review = anchor_threads_counted(
+            &diff("src/lib.rs", &lines),
+            &threads,
+            &mut probes,
+            &mut fallback_probes,
+        );
         assert!(
             probes <= threads.len(),
             "{probes} probes for {} threads",
@@ -503,6 +562,69 @@ mod tests {
         assert_eq!(review.files.len(), 2, "one bucket per missing path");
         assert_eq!(review.files[1].path, "src/old.rs");
         assert_eq!(review.files[1].outdated.len(), 2);
+    }
+
+    #[test]
+    fn outdated_path_lookup_is_linear_in_files_and_threads() {
+        // Regression: the outdated pass searched `result.files` for every
+        // unanchored thread, so many distinct files plus stale or missing
+        // paths did `files × threads` path comparisons.
+        const FILES: usize = 1_000;
+        let diff = PrDiff {
+            files: (0..FILES)
+                .map(|i| DiffFile {
+                    path: format!("src/file{i}.rs"),
+                    old_path: None,
+                    is_submodule: false,
+                    hunks: vec![DiffHunk {
+                        header: "@@".into(),
+                        lines: vec![DiffLine {
+                            kind: DiffLineKind::Add,
+                            text: "code".into(),
+                            new_lineno: Some(1),
+                            old_lineno: None,
+                        }],
+                    }],
+                })
+                .collect(),
+        };
+        let mut threads = Vec::with_capacity(FILES * 2);
+        for i in 0..FILES {
+            // Stale line on an existing file: one lookup, no new bucket.
+            threads.push(thread(
+                &format!("stale{i}"),
+                &format!("src/file{i}.rs"),
+                Some(2),
+                false,
+            ));
+            // Missing path: one lookup plus one new bucket.
+            threads.push(thread(
+                &format!("gone{i}"),
+                &format!("src/missing{i}.rs"),
+                Some(1),
+                false,
+            ));
+        }
+        let mut probes = 0;
+        let mut fallback_probes = 0;
+        let review = anchor_threads_counted(&diff, &threads, &mut probes, &mut fallback_probes);
+        assert!(probes <= threads.len(), "{probes} exact probes");
+        // The index build and each thread's fallback lookup stay linear. The
+        // old scan compared every file path per thread (about 2,000,000 here).
+        assert!(
+            fallback_probes >= threads.len(),
+            "{fallback_probes} fallback probes for {} threads",
+            threads.len()
+        );
+        assert!(
+            fallback_probes <= FILES + 2 * threads.len(),
+            "{fallback_probes} fallback probes for {FILES} files and {} threads",
+            threads.len()
+        );
+        assert_eq!(review.files.len(), FILES * 2);
+        assert_eq!(review.files[0].outdated[0].id, "stale0");
+        assert_eq!(review.files[FILES].path, "src/missing0.rs");
+        assert_eq!(review.files[FILES].outdated[0].id, "gone0");
     }
 
     #[test]
@@ -679,6 +801,50 @@ mod tests {
                 out.matches("</review-comment data>").count()
             );
         }
+    }
+
+    #[test]
+    fn feedback_stops_traversing_after_truncation_and_closes_frames() {
+        let mut template = thread("t", "src/lib.rs", Some(1), false);
+        template.diff_hunk = "h".repeat(MAX_REMOTE_FIELD_CHARS);
+        template.comments = (0..4)
+            .map(|_| PrComment {
+                author: "alice".into(),
+                body: "b".repeat(MAX_REMOTE_FIELD_CHARS),
+                ..PrComment::default()
+            })
+            .collect();
+        let snapshot = PrReviewSnapshot {
+            pr_number: 1,
+            conversation: PrConversation {
+                threads: (0..100)
+                    .map(|i| ReviewThread {
+                        id: format!("t{i}"),
+                        ..template.clone()
+                    })
+                    .collect(),
+                ..PrConversation::default()
+            },
+            ..PrReviewSnapshot::default()
+        };
+        let mut blocks_cleaned = 0;
+        let out = format_review_feedback_counted(&snapshot, None, &mut blocks_cleaned);
+        assert!(out.ends_with("…[truncated]"));
+        assert!(out.len() <= MAX_REVIEW_FEEDBACK_CHARS);
+        assert!(
+            blocks_cleaned < 20,
+            "{blocks_cleaned} blocks cleaned after truncation"
+        );
+        assert_eq!(
+            out.matches("<remote-body>").count(),
+            out.matches("</remote-body>").count(),
+            "{out}"
+        );
+        assert_eq!(
+            out.matches("<review-comment data>").count(),
+            out.matches("</review-comment data>").count(),
+            "{out}"
+        );
     }
 
     #[test]
