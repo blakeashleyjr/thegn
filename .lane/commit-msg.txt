@@ -1,5 +1,9 @@
-fix(worktree): stop rename-journal probes creating the state directory
+fix(worktree): keep rename-state dir owner-only during recovery
 
-Bug hunt over worktree.rs, worktree_suppress.rs and wt_batch.rs. `rename_intent_pending` (the startup sweep over every registered repository) and `reconcile_rename_intent_locked` (run under every worktree creation) opened the journal directory with the creating helper, so a read-only probe made `thegn-rename-state-<uid>` inside each repository's git dir and failed outright where that dir is unwritable. Both now open the directory only if it exists; the legacy-journal migration still creates it. The other two files were read closely and found sound; unfixed findings are in the lane report.
+Reconcile now re-opens an existing state directory through the private-dir
+helper so it is tightened to 0700 before the journal is read or migrated,
+while the absent-directory probe stays side-effect free. The malformed-journal
+fixture creates the directory explicitly, and a regression test covers a
+non-private directory for successful and failed recovery.
 
-Refs: THE-HUNT2-bug-core-112
+Refs: THE-3882

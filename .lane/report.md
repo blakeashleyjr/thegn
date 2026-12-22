@@ -2,7 +2,7 @@ Verdict: done
 
 ## Fixed
 
-- `crates/thegn-core/src/worktree.rs` `rename_intent_pending` and `reconcile_rename_intent_locked`: both used `open_rename_intent_dir` (`ensure_private_dir_beneath`), which `mkdir`s `<git-common-dir>/thegn-rename-state-<uid>`. The startup journal sweep (`thegn-host` `worktree_rename.rs`) therefore wrote into every registered repo's git dir, and a read-only or foreign-owned git dir turned a "no journal" probe into an error; worktree creation did the same on every call. They now use `fsperm::open_existing_dir_beneath` (a missing directory means no journal); the legacy-journal migration path still creates the directory. Test: `rename_intent_pending_does_not_create_the_state_directory` (fails before: the directory exists after the probe).
+- `crates/thegn-core/src/worktree.rs` `rename_intent_pending` and `reconcile_rename_intent_locked`: both used `open_rename_intent_dir` (`ensure_private_dir_beneath`), which `mkdir`s `<git-common-dir>/thegn-rename-state-<uid>`. The startup journal sweep (`thegn-host` `worktree_rename.rs`) therefore wrote into every registered repo's git dir, and a read-only or foreign-owned git dir turned a "no journal" probe into an error; worktree creation did the same on every call. They now use `fsperm::open_existing_dir_beneath` (a missing directory means no journal); the legacy-journal migration path still creates the directory. Review fix pass: when the directory exists, reconcile re-opens it via `open_rename_intent_dir`, which fchmods the held directory to 0700 before reading or migrating (keeps the owner-only requirement of `openspec/specs/workspace/spec.md:366-379`) and errors if that fails; the probe stays stat-only. The `create_reconciles_malformed_journal_refuses` fixture now creates the private directory itself via `open_rename_intent_dir`. New test `reconcile_tightens_a_non_private_state_directory_before_reading` covers a 0777 state directory for successful and failed (journal retained) recovery. Test: `rename_intent_pending_does_not_create_the_state_directory` (fails before: the directory exists after the probe).
 
 ## Findings
 
@@ -18,11 +18,11 @@ Verdict: done
 - `git worktree add --no-checkout` and `git rev-parse HEAD^{commit}` use `.output()` with no deadline while `_lock` is held. A hung git (a stuck fs, a hook) blocks every other create/rename/remove on that repo until the 120s lock wait expires for each waiter, and the hung child is never reaped.
 - Fix: run both through `git_run` with `destructive_policy()` like the checkout step.
 
-### `AddError.branch_created` is false when checkout rollback fails
+### `AddError.branch_created` is false after a verified checkout removal when branch deletion fails
 - Severity: low
-- `crates/thegn-core/src/worktree.rs:1571`
-- If `read-tree` fails and the follow-up `worktree remove`/`branch -D` rollback also fails, the branch this attempt created still exists, but `branch_created` is `false`. A caller that relies on the flag to decide branch cleanup will leave the orphan branch.
-- Fix: set `branch_created: !branch_preexisted && cleanup.is_err()`.
+- `crates/thegn-core/src/worktree.rs:1545-1571`
+- Only one case is a confirmed leak: `read-tree` fails, the checkout removal is generation-verified and succeeds, but deleting the branch this attempt created then fails. The branch is left behind while `branch_created` is `false`. `cleanup.is_err()` also covers failing to take the mutation lock and the registration-generation mismatch; in the mismatch case another operation may have removed the worktree and recreated the branch, so reporting `branch_created: true` there would let host rollback (`worktree_lifecycle.rs:2323-2352`, `:2425-2432`) delete a replacement branch. Do not use `!branch_preexisted && cleanup.is_err()`.
+- Fix: return a lock-held, identity-checked rollback outcome that separates a verified residual branch (set `branch_created: true`) from unknown or replaced state (leave it `false` and report the state).
 
 ## Checked
 
