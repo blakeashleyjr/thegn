@@ -357,9 +357,11 @@ struct RawPeer {
     /// Older clients: a flat capability list.
     #[serde(rename = "Capabilities")]
     capabilities: Option<Vec<String>>,
-    /// Newer clients: a capability map keyed by cap name.
+    /// Newer clients: a capability map keyed by cap name. Only the keys are
+    /// read, so each value is syntax-checked and skipped (`IgnoredAny`) rather
+    /// than built into a `serde_json::Value` tree per peer.
     #[serde(rename = "CapMap")]
-    cap_map: Option<std::collections::BTreeMap<String, serde_json::Value>>,
+    cap_map: Option<std::collections::BTreeMap<String, serde::de::IgnoredAny>>,
 }
 
 /// Does any capability name look like the Tailscale-SSH capability? The cap has
@@ -494,7 +496,8 @@ pub fn parse_prefs_control_url(bytes: &str) -> Option<String> {
 /// Filter candidates for display/promotion: drop offline peers when
 /// `online_only`, and keep only those with a tag matching `tag_filter` (a glob
 /// with `*`; empty ⇒ no tag filter). A candidate matches if ANY of its tags
-/// matches. Never mutates its input.
+/// matches. Never mutates its input; a caller that owns the candidates should
+/// use [`retain_candidates`] instead, which keeps them without cloning.
 pub fn filter_candidates(
     candidates: &[HostCandidate],
     online_only: bool,
@@ -503,10 +506,21 @@ pub fn filter_candidates(
     let pat = tag_filter.trim();
     candidates
         .iter()
-        .filter(|c| !online_only || c.online)
-        .filter(|c| pat.is_empty() || c.tags.iter().any(|t| crate::grants::glob_match(pat, t)))
+        .filter(|c| candidate_passes(c, online_only, pat))
         .cloned()
         .collect()
+}
+
+/// In-place [`filter_candidates`]: the same selection and order, applied to an
+/// owned list, so the kept candidates are moved rather than cloned.
+pub fn retain_candidates(candidates: &mut Vec<HostCandidate>, online_only: bool, tag_filter: &str) {
+    let pat = tag_filter.trim();
+    candidates.retain(|c| candidate_passes(c, online_only, pat));
+}
+
+fn candidate_passes(c: &HostCandidate, online_only: bool, pat: &str) -> bool {
+    (!online_only || c.online)
+        && (pat.is_empty() || c.tags.iter().any(|t| crate::grants::glob_match(pat, t)))
 }
 
 /// How much identifying detail the doctor-probe notes carry. `thegn doctor`
@@ -875,6 +889,43 @@ mod tests {
         assert_eq!(any_tag.len(), 1, "only nuc has any tag");
         // Whitespace-only filter is treated as no filter.
         assert_eq!(filter_candidates(&st.peers, false, "   ").len(), 3);
+    }
+
+    #[test]
+    fn retain_candidates_matches_filter_without_cloning() {
+        let st = parse(TAILSCALE_STATUS);
+        for (online_only, tag) in [(true, ""), (false, ""), (false, "tag:server"), (true, "x*")] {
+            let expected = filter_candidates(&st.peers, online_only, tag);
+            let mut owned = st.peers.clone();
+            let buffers: Vec<(String, *const u8)> = owned
+                .iter()
+                .map(|c| (c.fqdn.clone(), c.fqdn.as_ptr()))
+                .collect();
+            retain_candidates(&mut owned, online_only, tag);
+            assert_eq!(owned, expected, "online_only={online_only} tag={tag:?}");
+            // The kept candidates are the original allocations, moved not cloned.
+            for c in &owned {
+                let (_, ptr) = buffers.iter().find(|(f, _)| *f == c.fqdn).unwrap();
+                assert_eq!(c.fqdn.as_ptr(), *ptr, "{} was reallocated", c.fqdn);
+            }
+        }
+    }
+
+    #[test]
+    fn cap_map_values_are_skipped_not_materialized() {
+        // Only CapMap keys decide the SSH advert; values are syntax-checked and
+        // dropped while parsing instead of becoming a `serde_json::Value` tree.
+        fn keys_only(_: Option<&std::collections::BTreeMap<String, serde::de::IgnoredAny>>) {}
+        let raw: RawPeer = serde_json::from_str(
+            r#"{ "CapMap": { "https://tailscale.com/cap/ssh": [{"a": [1, 2, {"b": null}]}],
+                 "funnel": {"nested": ["x", "y"]} } }"#,
+        )
+        .unwrap();
+        keys_only(raw.cap_map.as_ref());
+        assert_eq!(raw.cap_map.as_ref().map(|m| m.len()), Some(2));
+        assert_eq!(raw.ssh_advert(), SshAdvert::Advertised);
+        // A malformed value is still a parse error, not silently accepted.
+        assert!(serde_json::from_str::<RawPeer>(r#"{ "CapMap": { "k": [1, } }"#).is_err());
     }
 
     #[test]
