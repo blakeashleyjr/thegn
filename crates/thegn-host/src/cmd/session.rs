@@ -1895,7 +1895,7 @@ impl PreparedIssueSnapshot {
 impl Drop for PreparedIssueSnapshot {
     fn drop(&mut self) {
         if let Some(name) = self.name.take()
-            && let Err(error) = self.dir.remove_file(&name)
+            && let Err(error) = self.dir.remove_child_tree(&name)
         {
             tracing::debug!(
                 path = %self.path.display(),
@@ -2051,7 +2051,7 @@ fn prepare_issue_snapshot(worktree: &Path, text: &str) -> Result<PreparedIssueSn
     })?;
     drop(file);
     if kept_path.file_name().and_then(|name| name.to_str()) != Some(name.as_str()) {
-        if let Err(error) = dir_pin.remove_file(&name) {
+        if let Err(error) = dir_pin.remove_child_tree(&name) {
             tracing::debug!(
                 path = %path.display(),
                 %error,
@@ -6108,6 +6108,21 @@ mod hunt2_host_36_tests {
 
         prepared.persist().unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "fresh");
+    }
+
+    #[test]
+    fn dropping_prepared_issue_snapshot_removes_staged_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let worktree = dir.path().join("wt");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let maintenance = worktree.join(".thegn/maintenance");
+
+        let prepared = prepare_issue_snapshot(&worktree, "fresh").unwrap();
+        assert_eq!(std::fs::read_dir(&maintenance).unwrap().count(), 1);
+
+        drop(prepared);
+
+        assert_eq!(std::fs::read_dir(&maintenance).unwrap().count(), 0);
     }
 
     #[test]
