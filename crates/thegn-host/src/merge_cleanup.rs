@@ -433,6 +433,12 @@ fn git_input_with_pathspec_mode(
 ) -> Result<Vec<u8>, Refusal> {
     let mut command = util::git_cmd(root);
     #[cfg(test)]
+    TEST_GIT_CALLS.with(|calls| {
+        calls
+            .borrow_mut()
+            .push(args.iter().map(|arg| (*arg).to_owned()).collect());
+    });
+    #[cfg(test)]
     TEST_GIT_CONFIG.with(|config| {
         if let Some(path) = config.borrow().as_ref() {
             command
@@ -698,8 +704,13 @@ fn clean_with_authority(
             )));
         }
     }
-    let flags = git(path, &["ls-files", "-v", "-z"])?;
-    if flags.split(|b| *b == 0).any(|entry| {
+    // One index read answers both questions: `-v` prefixes each `--stage`
+    // record with its one-letter tag (`<tag> <mode> <oid> <stage>\t<path>`).
+    // Two separate `ls-files` children re-read the whole index on every one of
+    // the several cleanliness observations a single cleanup makes.
+    let index = git(path, &["ls-files", "-v", "--stage", "-z"])?;
+    let entries = || index.split(|b| *b == 0).filter(|entry| !entry.is_empty());
+    if entries().any(|entry| {
         entry
             .first()
             .is_some_and(|b| *b == b'S' || b.is_ascii_lowercase())
@@ -708,11 +719,11 @@ fn clean_with_authority(
             "skip-worktree/assume-unchanged entries make cleanliness unverified",
         ));
     }
-    let index = git(path, &["ls-files", "--stage", "-z"])?;
-    if index
-        .split(|b| *b == 0)
-        .any(|entry| entry.starts_with(b"160000 "))
-    {
+    if entries().any(|entry| {
+        entry
+            .get(2..)
+            .is_some_and(|rest| rest.starts_with(b"160000 "))
+    }) {
         return Err(unsafe_reason(
             "submodule worktrees require explicit cleanup",
         ));
@@ -1250,6 +1261,9 @@ mod tests;
 #[cfg(test)]
 thread_local! {
     static TEST_GIT_CONFIG: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    /// Argument vectors of every Git child this module spawned on this thread,
+    /// so tests can pin how many probes one observation costs.
+    static TEST_GIT_CALLS: std::cell::RefCell<Vec<Vec<String>>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// An empty, absolute directory used as the default `cfg(test)` PATH so no test
