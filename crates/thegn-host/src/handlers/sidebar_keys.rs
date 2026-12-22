@@ -1512,28 +1512,38 @@ impl SidebarState {
         self.toggle_pin_keys(keys, model, session)
     }
 
-    /// Toggle the pin state of these `pin_key`s and persist each flip. Shared
-    /// by the bulk `p` path above and the single-row context-menu entry.
+    /// Toggle the pin state of these `pin_key`s and persist the batch once.
+    /// Shared by the bulk `p` path above and the single-row context-menu entry.
     fn toggle_pin_keys(
         &mut self,
         keys: Vec<String>,
         model: &mut FrameModel,
         session: &crate::session::Session,
     ) -> SidebarOutcome {
+        // Bulk pins look each key up in a map and park removals as empty
+        // slots, compacting the ordered pin vector once at the end instead of
+        // scanning and shifting it per key.
+        let pins = std::mem::take(&mut self.view.pins);
+        let mut slots: Vec<Option<String>> = pins.into_iter().map(Some).collect();
+        let mut at: std::collections::HashMap<String, usize> = slots
+            .iter()
+            .enumerate()
+            .filter_map(|(i, key)| key.clone().map(|k| (k, i)))
+            .collect();
         let mut newly_added = Vec::new();
         for key in keys {
             if key.is_empty() {
                 continue;
             }
-            if let Some(pos) = self.view.pins.iter().position(|k| *k == key) {
-                self.view.pins.remove(pos);
-                // Unpinned is the default state: delete the key, don't tombstone.
-                self.unpersist(&format!("pin:{key}"));
+            if let Some(pos) = at.remove(&key) {
+                slots[pos] = None;
             } else {
-                newly_added.push(key.clone());
-                self.view.pins.push(key);
+                at.insert(key.clone(), slots.len());
+                slots.push(Some(key.clone()));
+                newly_added.push(key);
             }
         }
+        self.view.pins = slots.into_iter().flatten().collect();
         // Reindex the surviving pins atomically, and never recreate pins that
         // workspace removal already pruned from persistence.
         self.persist_pin_order(&newly_added);
@@ -3173,6 +3183,51 @@ mod tests {
         assert!(
             !sb.view.collapsed.contains("terminals"),
             "the TERMINALS heading must not be the target"
+        );
+    }
+
+    /// Bulk pin/unpin rewrites the persisted pin order once. A surviving
+    /// in-memory pin that workspace removal already pruned from the stored
+    /// document must stay unpersisted, and the final order must keep the
+    /// untouched pins first with new pins appended in toggle order.
+    #[test]
+    fn bulk_pin_toggle_preserves_order_and_excludes_pruned_pins() {
+        let _state = crate::testenv::IsolatedState::new();
+        crate::client_prefs::reset_for_test();
+        let mut sb = SidebarState::default();
+        sb.view.pins = vec![
+            "keep".into(),
+            "drop".into(),
+            "pruned-visible".into(),
+            "orphan".into(),
+        ];
+        crate::client_prefs::update(|prefs| {
+            prefs.sidebar.replace_pins(vec![
+                "keep".to_string(),
+                "drop".to_string(),
+                "pruned-visible".to_string(),
+            ]);
+        });
+
+        let session = crate::session::Session::default();
+        let mut model = crate::hydrate::build_initial_model(&session, None);
+        let outcome = sb.toggle_pin_keys(
+            vec![
+                "drop".into(),
+                "added-1".into(),
+                "pruned-visible".into(),
+                "added-2".into(),
+            ],
+            &mut model,
+            &session,
+        );
+        assert!(matches!(outcome, SidebarOutcome::Redraw));
+        assert_eq!(sb.view.pins, ["keep", "orphan", "added-1", "added-2"]);
+        let stored = crate::client_prefs::snapshot().sidebar.pins;
+        assert_eq!(
+            stored,
+            ["keep", "added-1", "added-2"],
+            "pruned-only pins must not be reintroduced when reordering"
         );
     }
 }
