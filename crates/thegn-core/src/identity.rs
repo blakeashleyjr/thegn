@@ -593,6 +593,19 @@ pub fn bound_in_order_checked(
     (out, unreadable)
 }
 
+/// The ui_state scope for an identity binding. A workspace bind needs a
+/// non-empty slug: storing under `identity:ws:` would bind nothing anyone reads.
+fn bind_scope(bind: Bind, worktree: &str, slug: Option<&str>) -> anyhow::Result<String> {
+    Ok(match bind {
+        Bind::Global => scope_global(),
+        Bind::Workspace => match slug {
+            Some(slug) if !slug.is_empty() => scope_ws(slug),
+            _ => anyhow::bail!("identity: a workspace binding needs a workspace slug"),
+        },
+        Bind::Worktree => scope_wt(worktree),
+    })
+}
+
 /// Bind `name` as the active identity at the given scope.
 pub fn set_active(
     db: &Db,
@@ -601,22 +614,14 @@ pub fn set_active(
     slug: Option<&str>,
     name: &str,
 ) -> anyhow::Result<()> {
-    let scope = match bind {
-        Bind::Global => scope_global(),
-        Bind::Workspace => scope_ws(slug.unwrap_or_default()),
-        Bind::Worktree => scope_wt(worktree),
-    };
+    let scope = bind_scope(bind, worktree, slug)?;
     db.set_ui_state(&scope, "active", name)?;
     Ok(())
 }
 
 /// Clear the active-identity binding at the given scope.
 pub fn clear_active(db: &Db, bind: Bind, worktree: &str, slug: Option<&str>) -> anyhow::Result<()> {
-    let scope = match bind {
-        Bind::Global => scope_global(),
-        Bind::Workspace => scope_ws(slug.unwrap_or_default()),
-        Bind::Worktree => scope_wt(worktree),
-    };
+    let scope = bind_scope(bind, worktree, slug)?;
     db.del_ui_state(&scope, "active")?;
     Ok(())
 }
@@ -921,6 +926,28 @@ mod tests {
 
         clear_active(&db, Bind::Worktree, "/wt", Some("repo")).unwrap();
         assert_eq!(active_name(&db, "/wt", Some("repo")).as_deref(), Some("g"));
+    }
+
+    #[test]
+    fn workspace_bind_without_a_slug_is_an_error() {
+        let db = crate::db::Db::open_memory().unwrap();
+        assert!(set_active(&db, Bind::Workspace, "/wt", None, "work").is_err());
+        assert!(set_active(&db, Bind::Workspace, "/wt", Some(""), "work").is_err());
+        assert_eq!(db.get_ui_state("identity:ws:", "active").unwrap(), None);
+        db.set_ui_state("identity:ws:", "active", "sentinel").unwrap();
+        assert!(clear_active(&db, Bind::Workspace, "/wt", None).is_err());
+        assert!(clear_active(&db, Bind::Workspace, "/wt", Some("")).is_err());
+        assert_eq!(
+            db.get_ui_state("identity:ws:", "active").unwrap().as_deref(),
+            Some("sentinel")
+        );
+        set_active(&db, Bind::Workspace, "/wt", Some("proj"), "work").unwrap();
+        assert_eq!(
+            db.get_ui_state("identity:ws:proj", "active")
+                .unwrap()
+                .as_deref(),
+            Some("work")
+        );
     }
 
     #[test]

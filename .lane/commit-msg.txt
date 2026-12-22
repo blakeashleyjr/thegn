@@ -1,1 +1,11 @@
-Use the current RootedDir::read_regular API for both anchored builder image digests, preserving the held-parent security behavior covered by the swap regression test.
+fix(core): close locale, identity binding, headroom, and delivery edge cases
+
+Handle LC_MESSAGES=C/POSIX as the portable default without a diagnostic,
+reject unreachable workspace identity bindings with no workspace slug after
+the bundle precedent, saturate headroom optional counters even when the
+decimal exceeds u64 instead of reading them as zero, and keep the rsync
+variant inside an ssh-stream delivery preference. Each fix has a focused
+regression test; the localization spec's portable-default scenario now names
+LC_MESSAGES.
+
+Refs: HUNT2-bug-core-58

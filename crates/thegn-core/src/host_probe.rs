@@ -95,8 +95,18 @@ pub fn parse_headroom(out: &str) -> Result<Headroom, String> {
         }
     }
     let num = |k: &str| -> Option<u64> { kv.get(k).and_then(|v| v.parse().ok()) };
-    // Counts are u32: an out-of-range value must not wrap to a small one.
-    let count = |k: &str| num(k).map(|v| u32::try_from(v).unwrap_or(u32::MAX));
+    // Counts are u32: an out-of-range value must not wrap to a small one,
+    // including a valid decimal too large for u64.
+    let count = |k: &str| -> Option<u32> {
+        let raw = kv.get(k)?.as_str();
+        match raw.parse::<u64>() {
+            Ok(value) => Some(u32::try_from(value).unwrap_or(u32::MAX)),
+            Err(_) if !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) => {
+                Some(u32::MAX)
+            }
+            Err(_) => None,
+        }
+    };
     let cpus = num("NPROC").ok_or("headroom: missing NPROC")?;
     let cpus = u32::try_from(cpus).map_err(|_| format!("headroom: NPROC={cpus} out of range"))?;
     if cpus == 0 {
@@ -107,12 +117,13 @@ pub fn parse_headroom(out: &str) -> Result<Headroom, String> {
     if mem_total_kb == 0 {
         return Err("headroom: MEM_TOTAL_KB=0".into());
     }
+    let load1_milli = count("LOAD1_MILLI");
     Ok(Headroom {
         cpus,
         mem_total_kb,
         mem_available_kb,
-        load1_milli: count("LOAD1_MILLI").unwrap_or(0),
-        load1_available: num("LOAD1_MILLI").is_some(),
+        load1_milli: load1_milli.unwrap_or(0),
+        load1_available: load1_milli.is_some(),
         disk_free_bytes: num("DISK_FREE").unwrap_or(0),
         containers_running: count("CONTAINERS").unwrap_or(0),
     })
@@ -286,12 +297,21 @@ mod tests {
             assert!(err.contains("NPROC"), "{err}");
             assert!(!err.contains("NPROC=0"), "{err}");
         }
-        // Optional counters saturate instead of wrapping to a small value.
+        // Optional counters saturate instead of wrapping to a small value,
+        // including valid decimals larger than u64.
         let h = parse_headroom(
             "NPROC=4\nMEM_TOTAL_KB=1\nMEM_AVAIL_KB=1\nLOAD1_MILLI=4294967297\nCONTAINERS=4294967297\n",
         )
         .unwrap();
         assert_eq!((h.load1_milli, h.containers_running), (u32::MAX, u32::MAX));
+        let h = parse_headroom(
+            "NPROC=4\nMEM_TOTAL_KB=1\nMEM_AVAIL_KB=1\nLOAD1_MILLI=18446744073709551616\nCONTAINERS=18446744073709551616\n",
+        )
+        .unwrap();
+        assert_eq!(
+            (h.load1_milli, h.load1_available, h.containers_running),
+            (u32::MAX, true, u32::MAX)
+        );
     }
 
     fn spec(cpu: u32, mem: u64) -> HostSpec {
