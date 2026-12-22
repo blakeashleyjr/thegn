@@ -180,15 +180,22 @@ fn read_failure(path: &str, code: i32, stderr: &[u8]) -> anyhow::Error {
     }
 }
 
-/// `path` as a shell word that a command can never take for an option: a
-/// relative path starting with `-` is prefixed with `./` (needed by `find`,
-/// which has no `--` for its starting points).
-fn path_operand(path: &str) -> String {
-    if path.starts_with('-') {
-        thegn_core::util::sh_quote(&format!("./{path}"))
+/// Normalize a nonempty relative path so a remote command sees a literal
+/// operand: prefixed with `./`, a name starting with `-`, `(`, or `!` cannot
+/// be parsed as an option or a GNU `find` expression token (`find` has no
+/// `--` for its starting points). Absolute and empty paths are unchanged.
+fn literal_path(path: &str) -> String {
+    if !path.is_empty() && !path.starts_with('/') {
+        format!("./{path}")
     } else {
-        thegn_core::util::sh_quote(path)
+        path.to_string()
     }
+}
+
+/// `path` as a shell word that a command can never take for an option or
+/// `find` expression token.
+fn path_operand(path: &str) -> String {
+    thegn_core::util::sh_quote(&literal_path(path))
 }
 
 /// Normalize a provider-exec argv into one shell script. The provisioning
@@ -425,7 +432,7 @@ impl SshShim {
     /// passes `max`, so a file that grows after it was sized cannot make the
     /// host buffer more than `max + 1` bytes.
     pub async fn read_limited(&self, path: &str, max: usize) -> Result<Vec<u8>> {
-        let p = thegn_core::util::sh_quote(path);
+        let p = path_operand(path);
         self.prepare_known_hosts()?;
         let mut argv = self.base_argv()?;
         argv.push("--".into());
@@ -530,8 +537,9 @@ impl SshShim {
 fn write_script(path: &str, data: &[u8], mode: &str) -> String {
     use base64::Engine;
 
-    let p = thegn_core::util::sh_quote(path);
-    let directory = std::path::Path::new(path)
+    let path = literal_path(path);
+    let p = thegn_core::util::sh_quote(&path);
+    let directory = std::path::Path::new(&path)
         .parent()
         .map(|d| d.to_string_lossy().into_owned())
         .filter(|d| !d.is_empty())
@@ -753,104 +761,87 @@ mod tests {
 
     #[cfg(unix)]
     struct FakeSsh {
-        _lock: std::sync::MutexGuard<'static, ()>,
         _dir: tempfile::TempDir,
-        original_path: Option<std::ffi::OsString>,
+        _state: thegn_core::testenv::IsolatedState,
     }
-
-    #[cfg(unix)]
-    impl Drop for FakeSsh {
-        fn drop(&mut self) {
-            // SAFETY: tests using the fake ssh are serialized by FAKE_SSH_LOCK.
-            unsafe {
-                if let Some(path) = self.original_path.take() {
-                    std::env::set_var("PATH", path);
-                } else {
-                    std::env::remove_var("PATH");
-                }
-            }
-        }
-    }
-
-    #[cfg(unix)]
-    static FAKE_SSH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[cfg(unix)]
     fn fake_ssh() -> FakeSsh {
         use std::os::unix::fs::PermissionsExt;
 
-        let lock = FAKE_SSH_LOCK.lock().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let executable = dir.path().join("ssh");
         std::fs::write(
             &executable,
-            "#!/bin/sh\nscript=$(cat)\ncase \"$script\" in\n  cat\\ *) printf 'file-bytes'; printf 'read warning\\n' >&2 ;;\n  find\\ *) case \"$script\" in *\"-printf '%y\\\\t%s\\\\t%f\\\\0'\"*) printf 'f\\t3\\tfoo\\000'; printf 'f\\t99\\tfrom-stderr\\000' >&2 ;; *) exit 97 ;; esac ;;\nesac\n",
+            "#!/bin/sh\nscript=$(cat)\ncase \"$script\" in\n  cat\\ *) printf 'file-bytes'; printf 'read warning\\n' >&2 ;;\n  find\\ *) case \"$script\" in *\"-printf '%y\\\\t%s\\\\t%f\\\\0'\"*) printf 'f\\t3\\tfoo\\000'; printf 'f\\t99\\tfrom-stderr\\000' >&2 ;; *) exit 97 ;; esac ;;\n  *) exit 97 ;;\nesac\n",
         )
         .unwrap();
         std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let original_path = std::env::var_os("PATH");
-        let mut path = dir.path().as_os_str().to_os_string();
-        path.push(":");
-        if let Some(original) = &original_path {
-            path.push(original);
-        }
-        // SAFETY: tests using the fake ssh are serialized by FAKE_SSH_LOCK.
-        unsafe { std::env::set_var("PATH", path) };
+        let path = format!(
+            "{}:{}",
+            dir.path().display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let state = thegn_core::testenv::IsolatedState::with_env(&[("PATH", &path)]);
         FakeSsh {
-            _lock: lock,
             _dir: dir,
-            original_path,
+            _state: state,
         }
     }
 
-    /// A fake `ssh` that ignores its arguments and runs the streamed script
-    /// with a real `/bin/sh -s` inside `workdir` (never the test's own cwd).
+    /// A fake `ssh` that admits only the fixture invocation and runs the
+    /// streamed script with a real `/bin/sh -s` inside `workdir` (never the
+    /// test's own cwd), with a deterministic C locale for diagnostics.
     #[cfg(unix)]
     fn local_exec_ssh(workdir: &std::path::Path) -> FakeSsh {
         use std::os::unix::fs::PermissionsExt;
 
-        let lock = FAKE_SSH_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = tempfile::tempdir().unwrap();
         let executable = dir.path().join("ssh");
+        let workdir = thegn_core::util::sh_quote(workdir.to_str().unwrap());
         std::fs::write(
             &executable,
             format!(
-                "#!/bin/sh\ncd {} || exit 98\nexec /bin/sh -s\n",
-                thegn_core::util::sh_quote(workdir.to_str().unwrap())
+                "#!/bin/sh\ncase \" $* \" in\n  *\" root@192.0.2.1 -- /bin/sh -s \"*) ;;\n  *) printf 'unexpected ssh invocation\\n' >&2; exit 97 ;;\nesac\ncd {workdir} || exit 98\nexport LC_ALL=C\nexec /bin/sh -s\n",
             ),
         )
         .unwrap();
         std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let original_path = std::env::var_os("PATH");
-        let mut path = dir.path().as_os_str().to_os_string();
-        path.push(":");
-        if let Some(original) = &original_path {
-            path.push(original);
-        }
-        // SAFETY: tests using the fake ssh are serialized by FAKE_SSH_LOCK.
-        unsafe { std::env::set_var("PATH", path) };
+        let path = format!(
+            "{}:{}",
+            dir.path().display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let state = thegn_core::testenv::IsolatedState::with_env(&[("PATH", &path)]);
         FakeSsh {
-            _lock: lock,
             _dir: dir,
-            original_path,
+            _state: state,
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn file_ops_never_take_a_dash_leading_path_for_an_option() {
         let work = tempfile::tempdir().unwrap();
         std::fs::write(work.path().join("-n"), b"payload").unwrap();
+        std::fs::write(work.path().join("-"), b"dashfile").unwrap();
         std::fs::create_dir(work.path().join("-sub")).unwrap();
         std::fs::write(work.path().join("-sub").join("inner"), b"abc").unwrap();
+        std::fs::create_dir(work.path().join("(")).unwrap();
+        std::fs::write(work.path().join("(").join("inside-paren"), b"p").unwrap();
+        std::fs::create_dir(work.path().join("!")).unwrap();
+        std::fs::write(work.path().join("!").join("inside-bang"), b"b").unwrap();
         std::fs::write(work.path().join("-victim"), b"x").unwrap();
+        std::fs::write(work.path().join("sentinel"), b"keep").unwrap();
         let _fake_ssh = local_exec_ssh(work.path());
         let shim = fake_shim();
 
         // `cat -n` would number an empty stdin and "succeed" with no bytes.
         assert_eq!(shim.read("-n").await.unwrap(), b"payload");
+        // `cat -- -` still reads stdin, not the file named `-`.
+        assert_eq!(shim.read("-").await.unwrap(), b"dashfile");
+        assert_eq!(shim.read_limited("-", 64).await.unwrap(), b"dashfile");
+        assert_eq!(shim.read_limited("-n", 64).await.unwrap(), b"payload");
         // `find -sub ...` is an unknown predicate, not a starting point.
         assert_eq!(
             shim.list_dir("-sub").await.unwrap(),
@@ -860,10 +851,39 @@ mod tests {
                 size: 3,
             }]
         );
+        // `find '('` and `find '!'` are expression tokens, not starting points.
+        assert_eq!(
+            shim.list_dir("(").await.unwrap(),
+            vec![crate::provider::FileEntry {
+                name: "inside-paren".into(),
+                is_dir: false,
+                size: 1,
+            }]
+        );
+        assert_eq!(
+            shim.list_dir("!").await.unwrap(),
+            vec![crate::provider::FileEntry {
+                name: "inside-bang".into(),
+                is_dir: false,
+                size: 1,
+            }]
+        );
         // `rm -rf -victim` is an invalid option and leaves the file behind.
         shim.delete("-victim").await.unwrap();
         assert!(!work.path().join("-victim").exists());
+        // `mkdir -p -parent` and a dash-leading mktemp template would fail.
+        shim.write("-parent/file", b"written", "600")
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read(work.path().join("-parent").join("file")).unwrap(),
+            b"written"
+        );
         assert!(work.path().join("-n").exists());
+        assert_eq!(
+            std::fs::read(work.path().join("sentinel")).unwrap(),
+            b"keep"
+        );
     }
 
     #[cfg(unix)]
