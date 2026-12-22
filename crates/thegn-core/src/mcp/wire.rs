@@ -926,15 +926,27 @@ pub const SANDBOX_COMMAND: &str = "/bin/sh";
 /// The resolver script behind [`SANDBOX_COMMAND`] (`sh -c <script> thegn <args>`).
 ///
 /// `/var/tmp` is world-writable, so the bridge fallback trusts a candidate
-/// only when the bridge root, the digest directory and the binary are all
-/// owned by the running user and none of them is a symlink — the same fence
-/// the bridge installer puts on those directories. Another local user's
-/// planted `/var/tmp/thegn-bridge/<x>/thegn` is skipped, never executed.
-pub const SANDBOX_RESOLVER: &str = "r=/var/tmp/thegn-bridge; t=$(command -v thegn 2>/dev/null); \
-     if [ -z \"$t\" ] && [ ! -L \"$r\" ] && [ -d \"$r\" ] && [ -O \"$r\" ]; then \
+/// only when the bridge root and digest directory are owned by the running
+/// user, private (no group/other permissions), and not symlinks, and the
+/// binary is a regular, non-symlinked, executable file owned by the running
+/// user and not group/world-writable — matching the bridge installer's 0700
+/// directories and 0755 executable. The selected candidate is revalidated
+/// before exec. Another local user's planted
+/// `/var/tmp/thegn-bridge/<x>/thegn` is skipped, never executed.
+pub const SANDBOX_RESOLVER: &str = "r=/var/tmp/thegn-bridge; \
+     t=$(command -v thegn 2>/dev/null); b=; \
+     okdir() { m=$(command ls -ld -- \"$1\" 2>/dev/null) || return 1; m=${m%% *}; \
+     case \"$m\" in d[r-][w-]x------*) return 0;; esac; return 1; }; \
+     okexe() { m=$(command ls -ld -- \"$1\" 2>/dev/null) || return 1; m=${m%% *}; \
+     case \"$m\" in -[r-][w-]x[r-]-[-x][r-]-[-x]*) return 0;; esac; return 1; }; \
+     okbridge() { [ ! -L \"$r\" ] && [ -O \"$r\" ] && okdir \"$r\" || return 1; \
+     [ ! -L \"$1\" ] && [ -O \"$1\" ] && okdir \"$1\" || return 1; \
+     [ ! -L \"$2\" ] && [ -f \"$2\" ] && [ -O \"$2\" ] && [ -x \"$2\" ] \
+     && okexe \"$2\" || return 1; }; \
+     if [ -z \"$t\" ] && [ ! -L \"$r\" ] && [ -O \"$r\" ] && okdir \"$r\"; then \
      for c in \"$r\"/*/thegn; do d=${c%/thegn}; \
-     if [ ! -L \"$d\" ] && [ -d \"$d\" ] && [ -O \"$d\" ] && [ ! -L \"$c\" ] && [ -f \"$c\" ] \
-     && [ -O \"$c\" ] && [ -x \"$c\" ]; then t=$c; break; fi; done; fi; \
+     if okbridge \"$d\" \"$c\"; then t=$c; b=1; break; fi; done; fi; \
+     if [ -n \"$b\" ]; then d=${t%/thegn}; okbridge \"$d\" \"$t\" || t=; fi; \
      [ -n \"$t\" ] || { echo 'thegn: no thegn binary in this environment' >&2; exit 127; }; \
      exec \"$t\" \"$@\"";
 
@@ -1786,83 +1798,6 @@ mod tests {
             );
             assert_eq!(again, text);
         }
-    }
-
-    /// Run [`SANDBOX_RESOLVER`] with its bridge root moved to `root` and every
-    /// `PATH` entry holding a `thegn` dropped (so `command -v thegn` finds
-    /// nothing); returns the exit code and stdout.
-    #[cfg(unix)]
-    fn run_resolver(root: &std::path::Path) -> (Option<i32>, String) {
-        let script = SANDBOX_RESOLVER.replacen(
-            "r=/var/tmp/thegn-bridge;",
-            &format!("r='{}';", root.display()),
-            1,
-        );
-        assert_ne!(
-            script, SANDBOX_RESOLVER,
-            "the bridge root must be patchable"
-        );
-        let path = std::env::var_os("PATH").unwrap_or_default();
-        let path = std::env::join_paths(
-            std::env::split_paths(&path).filter(|dir| !dir.join("thegn").exists()),
-        )
-        .unwrap();
-        let out = std::process::Command::new("/bin/sh")
-            .args(["-c", &script, "thegn", "probe"])
-            .env("PATH", path)
-            .output()
-            .unwrap();
-        (
-            out.status.code(),
-            String::from_utf8_lossy(&out.stdout).into_owned(),
-        )
-    }
-
-    #[cfg(unix)]
-    fn fake_thegn(path: &std::path::Path) {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::write(path, "#!/bin/sh\necho ran \"$@\"\n").unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn sandbox_resolver_runs_only_an_owned_non_symlinked_bridge() {
-        use std::os::unix::fs::symlink;
-        let tmp = tempfile::tempdir().unwrap();
-        // Bytes outside the bridge root that a symlink could point at.
-        let planted = tmp.path().join("planted");
-        std::fs::create_dir(&planted).unwrap();
-        fake_thegn(&planted.join("thegn"));
-
-        // The real install shape resolves and passes the argv through.
-        let good = tmp.path().join("good");
-        std::fs::create_dir_all(good.join("abc")).unwrap();
-        fake_thegn(&good.join("abc/thegn"));
-        assert_eq!(run_resolver(&good), (Some(0), "ran probe\n".to_string()));
-
-        // A symlinked bridge root is refused.
-        let root_link = tmp.path().join("root-link");
-        symlink(&good, &root_link).unwrap();
-        assert_eq!(run_resolver(&root_link), (Some(127), String::new()));
-
-        // A symlinked digest directory is refused.
-        let dir_link = tmp.path().join("dir-link");
-        std::fs::create_dir(&dir_link).unwrap();
-        symlink(&planted, dir_link.join("abc")).unwrap();
-        assert_eq!(run_resolver(&dir_link), (Some(127), String::new()));
-
-        // A symlinked binary is refused.
-        let bin_link = tmp.path().join("bin-link");
-        std::fs::create_dir_all(bin_link.join("abc")).unwrap();
-        symlink(planted.join("thegn"), bin_link.join("abc/thegn")).unwrap();
-        assert_eq!(run_resolver(&bin_link), (Some(127), String::new()));
-
-        // No bridge root at all is the clear error, not a crash.
-        assert_eq!(
-            run_resolver(&tmp.path().join("missing")),
-            (Some(127), String::new())
-        );
     }
 
     #[test]

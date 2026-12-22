@@ -2208,9 +2208,21 @@ entry after validation cannot redirect bytes into the provider upload.
 
 - **WHEN** a Sprites or Vercel environment syncs agent settings during
   provisioning
-- **THEN** thegn removes only its marked MCP entries because the in-environment
-  agent has no scoped control endpoint; the host remains responsible for
-  dispatch and reporting, and user-owned MCP entries are preserved
+- **THEN** thegn removes only its marked MCP entries for agents other than pi
+  because the in-environment agent has no scoped control endpoint; the host
+  remains responsible for dispatch and reporting, and user-owned MCP entries
+  are preserved
+
+#### Scenario: Remote pi settings use the fenced in-environment resolver
+
+- **WHEN** a Sprites or Vercel environment provisions pi 1.8.0 or later
+- **THEN** its thegn-managed MCP entries run through the in-sandbox resolver
+  instead of a host path, while user-owned entries are preserved
+- **AND** the resolver runs `thegn` from `PATH`, else falls back to
+  `/var/tmp/thegn-bridge` only when the bridge root and digest directory are
+  owned by the agent's user, private (no group or world permissions), and not
+  symlinks, and the binary is owned by the agent's user, regular, executable,
+  not a symlink, and not group- or world-writable
 
 #### Scenario: A remote placement never receives a host provider home path
 
