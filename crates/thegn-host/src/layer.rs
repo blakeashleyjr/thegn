@@ -75,14 +75,21 @@ fn dim_bg(c: ColorAttribute, bg0: SrgbaTuple) -> ColorAttribute {
 /// 💻 🌐 🚀 📁 📂 …). Terminals render these from a color emoji font that
 /// ignores the SGR foreground, so the dim/shadow remap — which only recolors —
 /// can't darken them; the icon shines at full brightness through the backdrop.
-/// `repaint_rect` blanks these instead. Bounded to `U+1F000..=U+1FAFF` so the
-/// BMP symbols the chrome draws as *monochrome* text (box-drawing, arrows,
-/// bullets/dots, ✓ ✗ ⚠ ✉ …) and astral CJK ideographs keep dimming by color.
-fn is_color_emoji(glyph: &str) -> bool {
-    matches!(
-        glyph.chars().next().map(|c| c as u32),
-        Some(0x1F000..=0x1FAFF)
-    )
+/// `repaint_rect` blanks these instead. Covers `U+1F000..=U+1FAFF`, any glyph
+/// carrying the emoji presentation selector (VS16, `U+FE0F`), and the BMP
+/// symbol blocks' emoji-presentation characters (✋ ✅ ⚡ ➕ ⭐ …), which
+/// terminals draw two cells wide from the color font. The BMP symbols the
+/// chrome draws as *monochrome* text (box-drawing, arrows, bullets/dots,
+/// ✓ ✗ ⚠ ✉ …) are one cell wide, so they — and astral CJK ideographs — keep
+/// dimming by color.
+fn is_color_emoji(glyph: &str, width: usize) -> bool {
+    let Some(first) = glyph.chars().next().map(|c| c as u32) else {
+        return false;
+    };
+    matches!(first, 0x1F000..=0x1FAFF)
+        || glyph.contains('\u{FE0F}')
+        // U+2329/U+232A are wide CJK angle brackets, not emoji.
+        || (width >= 2 && matches!(first, 0x2190..=0x2BFF) && !matches!(first, 0x2329 | 0x232A))
 }
 
 /// One row-run of repainted cells with shared attributes.
@@ -130,7 +137,7 @@ fn repaint_rect(
                 // Clamp to the rect edge in case the rect bisects a wide glyph.
                 let w = cell.width().max(1).min(end - x);
                 let raw = cell.str();
-                let glyph: Cow<str> = if is_color_emoji(raw) || cell.width() > w {
+                let glyph: Cow<str> = if is_color_emoji(raw, cell.width()) || cell.width() > w {
                     // Color emoji ignore the remapped fg (they'd stay bright), and
                     // a wide glyph clipped by the rect edge can't render in the
                     // room left — blank either to its width so the backdrop dims.
@@ -473,6 +480,46 @@ mod tests {
         );
         // Emoji gone (blanked to its 2-col width), label stays put — no shift.
         assert_eq!(row_text(&mut s, 0), "   shell    ");
+    }
+
+    #[test]
+    fn dim_blanks_bmp_emoji_presentation_glyphs_and_keeps_text_symbols() {
+        // ✋ and ⚡ are BMP code points with default emoji presentation: the
+        // terminal draws them two cells wide from the color font, so the fg
+        // remap can't darken them. ⚠ (text presentation, one cell) and ✓ are
+        // monochrome chrome symbols and keep dimming by color.
+        let mut s = surface_with_text(12, 1, "\u{270b}\u{26a1}\u{26a0}\u{2713}x");
+        assert_eq!(
+            row_text(&mut s, 0),
+            "\u{270b} \u{26a1} \u{26a0}\u{2713}x     "
+        );
+        dim_rect(
+            &mut s,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 12,
+                rows: 1,
+            },
+        );
+        assert_eq!(row_text(&mut s, 0), "    \u{26a0}\u{2713}x     ");
+
+        // VS16 forces emoji presentation onto a text-default symbol.
+        let mut vs16 = surface_with_text(6, 1, "\u{26a0}\u{fe0f}x");
+        dim_rect(
+            &mut vs16,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 6,
+                rows: 1,
+            },
+        );
+        assert!(
+            !row_text(&mut vs16, 0).contains('\u{26a0}'),
+            "an emoji-presentation sequence is blanked"
+        );
+        assert!(row_text(&mut vs16, 0).contains('x'));
     }
 
     #[test]
