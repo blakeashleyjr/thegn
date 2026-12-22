@@ -361,10 +361,15 @@ fn rule_matches(
             _ => return false, // no match, or an invalid pattern ⇒ rule inert
         }
     }
-    if let Some(min) = rule.min_priority.as_deref().and_then(Priority::parse)
-        && base_priority.rank() < min.rank()
-    {
-        return false;
+    if let Some(raw) = rule.min_priority.as_deref() {
+        let Some(min) = Priority::parse(raw) else {
+            // A present but unparseable selector is inert rather than a wildcard,
+            // so tolerant loading (repo overlays) cannot widen the rule.
+            return false;
+        };
+        if base_priority.rank() < min.rank() {
+            return false;
+        }
     }
     if !rule.modes.is_empty() && !rule.modes.iter().any(|m| m == &ctx.active_mode) {
         return false;
