@@ -527,11 +527,19 @@ fn refill_allowed(tui_active: bool) -> bool {
     tui_active
 }
 
+/// The out-of-TUI refill hint. The suggested command is meant to be pasted
+/// into a shell, so the worktree path is shell-quoted: a path with spaces or
+/// shell metacharacters (`$(…)`, `;`, backticks) must stay one inert argument.
+fn pool_fill_hint(worktree: &str) -> String {
+    format!(
+        "warm pool for {worktree} is one spare short; the thegn TUI refills it, or run: thegn env pool-fill --worktree {}",
+        thegn_core::util::sh_quote(worktree)
+    )
+}
+
 pub fn refill_pool_after_claim(cfg: &Config, worktree: &str) {
     if !refill_allowed(thegn_core::msg::tui_active()) {
-        thegn_core::msg::info(&format!(
-            "warm pool for {worktree} is one spare short; the thegn TUI refills it, or run: thegn env pool-fill --worktree {worktree}"
-        ));
+        thegn_core::msg::info(&pool_fill_hint(worktree));
         return;
     }
     let cfg = cfg.clone();
@@ -1269,6 +1277,28 @@ mod tests {
     fn refill_skips_outside_the_tui() {
         assert!(!refill_allowed(false));
         assert!(refill_allowed(true));
+    }
+
+    #[test]
+    fn pool_fill_hint_shell_quotes_the_worktree_path() {
+        // A plain path stays readable.
+        assert!(
+            pool_fill_hint("/work/repo-wt")
+                .ends_with("thegn env pool-fill --worktree /work/repo-wt")
+        );
+        // Spaces and shell metacharacters must not split or execute when the
+        // suggested command is pasted into a shell.
+        let hostile = "/work/my repo/$(touch pwned);x`id`";
+        let hint = pool_fill_hint(hostile);
+        assert!(
+            hint.ends_with("thegn env pool-fill --worktree '/work/my repo/$(touch pwned);x`id`'"),
+            "worktree must be one single-quoted argument: {hint}"
+        );
+        let quote = pool_fill_hint("/work/it's");
+        assert!(
+            quote.ends_with(r"--worktree '/work/it'\''s'"),
+            "embedded single quote is escaped: {quote}"
+        );
     }
 
     #[test]
