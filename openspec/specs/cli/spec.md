@@ -717,6 +717,15 @@ require a current trusted pipeline gate attestation; worker-authored PASS and
 - **THEN** the verdict is not-ok with a trusted-gate refusal, and the row is
   unchanged
 
+#### Scenario: A contradictory failed gate citation is refused despite an attestation
+
+- **WHEN** `dispatch verify` runs against an artifact-bearing row whose report
+  claims PASS, cites a successful-looking `gate:` command and also cites a
+  `gate:` line recording an explicit failure, and a current trusted attestation
+  exists
+- **THEN** the verdict is not-ok refusing the report's gate evidence, and the
+  row is unchanged
+
 ### Requirement: Merge admission gives actionable pipeline guidance
 
 When merge admission refuses a worktree because of its newest pipeline row,
