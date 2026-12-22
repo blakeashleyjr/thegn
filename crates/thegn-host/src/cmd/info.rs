@@ -60,17 +60,11 @@ pub(crate) fn run_with_db(cfg: &Config, args: Args, config_path: PathBuf, db: &D
     }
 }
 
-pub(crate) fn gather(
-    cfg: &Config,
-    config_path: Option<PathBuf>,
-    target: &InfoTarget,
-    live: LiveFacts,
-) -> Result<InfoReport> {
-    let db = Db::open()?;
-    gather_with_db(cfg, config_path, target, live, &db)
-}
-
-fn gather_with_db(
+/// Build the report on the caller's connection. Callers that had to resolve a
+/// target already hold a `Db`, so taking that one keeps a report to a single
+/// `Db::open` (a second open holds another slot of the bounded connection gate
+/// and can wait on SQLite's busy timeout).
+pub(crate) fn gather_with_db(
     cfg: &Config,
     config_path: Option<PathBuf>,
     target: &InfoTarget,
@@ -309,6 +303,21 @@ fn daemon_sessions(
     }
 }
 
+/// Seed a workspace and one worktree in the isolated state database for Info
+/// tests in other modules. Kept here so the fixture writes live in a file the
+/// view-invalidation ratchet already pins.
+#[cfg(test)]
+pub(crate) fn seed_worktree_fixture() -> (tempfile::TempDir, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().display().to_string();
+    let db = Db::open().unwrap();
+    db.put_workspace(&root, "demo", "repo").unwrap();
+    db.put_worktree("demo/feat", &root, &root, "feat", None, None)
+        .unwrap();
+    drop(db);
+    (dir, root)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -353,7 +362,7 @@ mod tests {
         db.put_worktree("demo/feat", &root, &root, "feat", None, None)
             .unwrap();
 
-        let report = gather(
+        let report = gather_with_db(
             &Config::default(),
             None,
             &InfoTarget {
@@ -361,6 +370,7 @@ mod tests {
                 worktree: Some(root),
             },
             LiveFacts::default(),
+            &db,
         )
         .unwrap();
         assert_eq!(report.schema, 1);

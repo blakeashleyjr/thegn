@@ -542,12 +542,16 @@ impl ModelUpstream for AnthropicUpstream {
                     body_read_error,
                 });
             }
-            let mut openai =
-                translate::anthropic_to_openai_completion(&raw, &backend.model, now_unix())
-                    .context("translate anthropic response to openai")?;
+            let anthropic_response: serde_json::Value = serde_json::from_slice(&raw)
+                .context("translate anthropic response to openai")?;
+            let mut openai = translate::anthropic_to_openai_completion_from_value(
+                &anthropic_response,
+                &backend.model,
+                now_unix(),
+            );
             // Thread Anthropic cache-token counts into the OpenAI usage block so
             // accounting sees them (translate keeps only prompt/completion).
-            merge_anthropic_cache_tokens(&raw, &mut openai);
+            merge_anthropic_cache_tokens(&anthropic_response, &mut openai);
             Ok(BackendResponse {
                 status,
                 body: serde_json::to_vec(&openai)?,
@@ -571,11 +575,8 @@ impl ModelUpstream for AnthropicUpstream {
 /// Copies Anthropic `usage.cache_read_input_tokens` /
 /// `cache_creation_input_tokens` into the translated OpenAI `usage` object under
 /// the keys the router's usage parser reads.
-fn merge_anthropic_cache_tokens(anthropic_raw: &[u8], openai: &mut serde_json::Value) {
-    let Ok(a): Result<serde_json::Value, _> = serde_json::from_slice(anthropic_raw) else {
-        return;
-    };
-    let Some(usage) = a.get("usage") else { return };
+fn merge_anthropic_cache_tokens(anthropic: &serde_json::Value, openai: &mut serde_json::Value) {
+    let Some(usage) = anthropic.get("usage") else { return };
     let read = usage
         .get("cache_read_input_tokens")
         .and_then(|v| v.as_u64())
@@ -613,6 +614,7 @@ fn merge_anthropic_cache_tokens(anthropic_raw: &[u8], openai: &mut serde_json::V
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn anthropic_backend(name: &str, base_url: String) -> Backend {
         Backend {
@@ -1500,18 +1502,61 @@ mod tests {
 
     #[test]
     fn merges_anthropic_cache_tokens() {
-        let raw = br#"{"usage":{"input_tokens":10,"output_tokens":5,"cache_read_input_tokens":40,"cache_creation_input_tokens":7,"cache_creation":{"ephemeral_5m_input_tokens":3,"ephemeral_1h_input_tokens":4}}}"#;
+        let raw: serde_json::Value = serde_json::from_slice(
+            br#"{"usage":{"input_tokens":10,"output_tokens":5,"cache_read_input_tokens":40,"cache_creation_input_tokens":7,"cache_creation":{"ephemeral_5m_input_tokens":3,"ephemeral_1h_input_tokens":4}}}"#,
+        )
+        .unwrap();
         let mut openai = serde_json::json!({"usage":{"prompt_tokens":10,"completion_tokens":5}});
-        merge_anthropic_cache_tokens(raw, &mut openai);
+        merge_anthropic_cache_tokens(&raw, &mut openai);
         assert_eq!(openai["usage"]["cache_read_tokens"], 40);
         assert_eq!(openai["usage"]["cache_creation_tokens"], 7);
         assert_eq!(openai["usage"]["cache_write_5m_tokens"], 3);
         assert_eq!(openai["usage"]["cache_write_1h_tokens"], 4);
 
-        let raw_without_aggregate = br#"{"usage":{"input_tokens":10,"output_tokens":5,"cache_creation":{"ephemeral_5m_input_tokens":3}}}"#;
+        let raw_without_aggregate: serde_json::Value = serde_json::from_slice(
+            br#"{"usage":{"input_tokens":10,"output_tokens":5,"cache_creation":{"ephemeral_5m_input_tokens":3}}}"#,
+        )
+        .unwrap();
         let mut openai = serde_json::json!({"usage":{"prompt_tokens":13,"completion_tokens":5}});
-        merge_anthropic_cache_tokens(raw_without_aggregate, &mut openai);
+        merge_anthropic_cache_tokens(&raw_without_aggregate, &mut openai);
         assert_eq!(openai["usage"]["cache_write_5m_tokens"], 3);
         assert!(openai["usage"].get("cache_creation_tokens").is_none());
+    }
+
+    #[test]
+    fn shared_anthropic_response_preserves_cache_accounting() {
+        let anthropic: serde_json::Value = serde_json::from_slice(
+            br#"{
+                "id": "msg_1",
+                "stop_reason": "end_turn",
+                "content": [{"type": "text", "text": "hello"}],
+                "usage": {
+                    "input_tokens": 10,
+                    "output_tokens": 5,
+                    "cache_read_input_tokens": 40,
+                    "cache_creation_input_tokens": 7,
+                    "cache_creation": {
+                        "ephemeral_5m_input_tokens": 3,
+                        "ephemeral_1h_input_tokens": 4
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let mut openai = translate::anthropic_to_openai_completion_from_value(
+            &anthropic,
+            "claude-x",
+            1234,
+        );
+        merge_anthropic_cache_tokens(&anthropic, &mut openai);
+        assert_eq!(openai["choices"][0]["message"]["content"], json!("hello"));
+        // prompt = input 10 + aggregate creation 7 + cache read 40.
+        assert_eq!(openai["usage"]["prompt_tokens"], json!(57));
+        assert_eq!(openai["usage"]["completion_tokens"], json!(5));
+        assert_eq!(openai["usage"]["total_tokens"], json!(62));
+        assert_eq!(openai["usage"]["cache_read_tokens"], json!(40));
+        assert_eq!(openai["usage"]["cache_creation_tokens"], json!(7));
+        assert_eq!(openai["usage"]["cache_write_5m_tokens"], json!(3));
+        assert_eq!(openai["usage"]["cache_write_1h_tokens"], json!(4));
     }
 }

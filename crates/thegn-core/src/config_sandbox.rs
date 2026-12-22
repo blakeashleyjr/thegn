@@ -116,13 +116,16 @@ impl SandboxGitOverlay {
 /// sandboxes and provider provisioning unless
 /// [`SandboxGitConfig::admits_git_token`]. A token stored in a `gh`/`glab`
 /// config that arrives via `[sandbox.home]` dotfiles is not filtered.
+/// `OAUTH_TOKEN` is included because `glab` reads it as a GitLab token.
 pub const GIT_TOKEN_ENV: &[&str] = &[
     "GH_TOKEN",
     "GITHUB_TOKEN",
     "GH_ENTERPRISE_TOKEN",
     "GITHUB_ENTERPRISE_TOKEN",
     "GITLAB_TOKEN",
+    "GITLAB_ACCESS_TOKEN",
     "GL_TOKEN",
+    "OAUTH_TOKEN",
 ];
 
 impl SandboxGitConfig {

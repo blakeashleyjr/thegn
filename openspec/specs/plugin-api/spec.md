@@ -222,10 +222,11 @@ plugin's own directory and program (read-only), its private state directory
 (read-write) and the paths named by its `fs:/path` / `fs:rw:/path`
 capabilities bound back; a private network
 namespace unless it declares `network:any`; and its own PID namespace and
-session, dying with its launcher. For bwrap, a relative configured `cwd`
-SHALL resolve against the host working directory; the sandbox SHALL start the
-plugin in that directory and bind the resolved plugin start directory
-read-only. Admission and launch SHALL refuse such a plugin, naming the missing
+session, dying with its launcher. For a config-declared plugin, a relative
+configured `cwd` SHALL resolve against the host working directory; bwrap
+SHALL start the plugin in that directory and bind the resolved plugin start
+directory read-only, while sandbox-exec SHALL start there without adding a
+Seatbelt path grant. Admission and launch SHALL refuse such a plugin, naming the missing
 piece and the `trusted_native = true` escape hatch,
 when no sandbox backend is usable on the host or when it declares a capability
 the sandbox cannot enforce (a
@@ -237,17 +238,30 @@ manifest SHALL NOT grant trust.
 
 #### Scenario: bwrap resolves a relative plugin cwd
 
-- **WHEN** a sandboxed plugin configures a relative `cwd`
+- **WHEN** a config-declared sandboxed plugin configures a relative `cwd`
 - **THEN** bwrap resolves it against the host working directory and starts the
   plugin in the resolved directory
 - **AND** the resolved plugin start directory is bound read-only
+
+#### Scenario: sandbox-exec starts in a relative plugin cwd
+
+- **WHEN** a config-declared sandboxed plugin configures a relative `cwd`
+- **THEN** sandbox-exec starts the plugin in that directory resolved against
+  the host working directory
+- **AND** the relative `cwd` does not become an extra Seatbelt path grant
+- **AND** a resolved `cwd` overlapping a hidden control or private directory
+  is refused before launch
 
 For sandboxed plugins, manifest environment variables SHALL be applied only
 inside the operating-system sandbox. The outer launcher SHALL receive only the
 fixed ambient environment allowlist; Linux bwrap and macOS Seatbelt SHALL start
 a helper inside containment that applies manifest values before executing the
 plugin. Sandboxed manifests SHALL reject `LD_*` and `DYLD_*` environment keys
-because they configure dynamic loaders.
+because they configure dynamic loaders. The repo-targeting Git variables
+(`GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_COMMON_DIR`,
+`GIT_NAMESPACE`, `GIT_OBJECT_DIRECTORY`, `GIT_ALTERNATE_OBJECT_DIRECTORIES`)
+and `SSH_AUTH_SOCK` SHALL be removed from a sandboxed launch even when the
+manifest configures them.
 
 Every own path (the effective cwd, plugin directory and resolved program)
 SHALL be refused when it overlaps a hidden control or private directory or a
