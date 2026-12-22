@@ -769,6 +769,10 @@ fn glob_match_with_evaluations(pattern: &str, path: &str) -> (bool, usize) {
 }
 
 fn glob_match_inner(pat: &[u8], txt: &[u8], evaluations: &mut usize) -> bool {
+    fn is_boundary(bytes: &[u8], i: usize) -> bool {
+        i == bytes.len() || (bytes[i] & 0xc0) != 0x80
+    }
+
     fn match_from(
         pat: &[u8],
         txt: &[u8],
@@ -788,6 +792,12 @@ fn glob_match_inner(pat: &[u8], txt: &[u8], evaluations: &mut usize) -> bool {
             }
             match pat[pi] {
                 b'*' => {
+                    // Wildcards only start and stop on UTF-8 character
+                    // boundaries; a `?` must never be handed a continuation
+                    // byte (paths are valid UTF-8 from `&str`).
+                    if !is_boundary(txt, ti) {
+                        break false;
+                    }
                     let double = pi + 1 < pat.len() && pat[pi + 1] == b'*';
                     let mut after = pi + 1;
                     while after < pat.len() && pat[after] == b'*' {
@@ -800,16 +810,18 @@ fn glob_match_inner(pat: &[u8], txt: &[u8], evaluations: &mut usize) -> bool {
                         (tail.first() == Some(&b'/')
                             && match_from(pat, txt, after + 1, ti, memo, evaluations))
                             || (ti..=txt.len())
+                                .filter(|&k| is_boundary(txt, k))
                                 .any(|k| match_from(pat, txt, after, k, memo, evaluations))
                     } else {
                         (ti..=txt.len())
                             .take_while(|&k| k == ti || txt[k - 1] != b'/')
+                            .filter(|&k| is_boundary(txt, k))
                             .any(|k| match_from(pat, txt, after, k, memo, evaluations))
                     };
                     break matched;
                 }
                 b'?' => {
-                    if ti >= txt.len() || txt[ti] == b'/' {
+                    if ti >= txt.len() || txt[ti] == b'/' || !is_boundary(txt, ti) {
                         break false;
                     }
                     // One character, not one byte: step over a whole UTF-8
@@ -1618,6 +1630,13 @@ mod tests {
         assert!(glob_match("src/?.rs", "src/ü.rs"));
         assert!(!glob_match("a?c", "aééc"));
         assert!(!glob_match("*.rs", "src/main.py"));
+        // Wildcard backtracking stays on character boundaries and never lets
+        // `?` step across a `/` inside a multi-byte character's continuation.
+        assert!(!glob_match("src/*?b", "src/é/xyb"));
+        assert!(!glob_match("src/**?ZZ", "src/éab/ZZ"));
+        // Positive mixed `*`/`?` and `**`/`?` matches still consume whole chars.
+        assert!(glob_match("src/*?b", "src/éüb"));
+        assert!(glob_match("src/**/?b", "src/a/üb"));
     }
 
     #[test]

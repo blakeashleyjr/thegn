@@ -195,26 +195,32 @@ pub fn find_literal(line: &str, needle: &str) -> Option<(usize, usize)> {
 }
 
 /// Smart case for a regex query: whether `pattern` names an uppercase letter
-/// outside escape syntax. Escape letters (`\S`, `\W`, `\B`, `\pL`, `\p{Lu}`,
-/// `\x{1F}`) and the `P` of `(?P<name>…)` are syntax, not text to match, so
-/// they do not make the search case-sensitive.
+/// outside regex syntax. Escape letters (`\S`, `\W`, `\B`, `\pL`, `\p{Lu}`,
+/// `\x{1F}`), capture names (`(?P<Name>…)` / `(?<Name>…)`), and inline flag
+/// letters (`(?U)`) are syntax, not text to match, so they do not make the
+/// search case-sensitive. An uppercase letter inside a character class is
+/// literal text.
 fn regex_has_uppercase(pattern: &str) -> bool {
-    let mut chars = pattern.chars().peekable();
-    // The two characters before `ch`, to recognise the `(?` of `(?P<`.
-    let mut last = ['\0'; 2];
-    while let Some(ch) = chars.next() {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut i = 0;
+    let mut class_depth = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
         if ch == '\\' {
-            last = ['\0'; 2];
-            let Some(esc) = chars.next() else { break };
+            i += 1;
+            let Some(&esc) = chars.get(i) else { break };
+            i += 1;
             if matches!(esc, 'p' | 'P' | 'x' | 'u' | 'U') {
-                if chars.peek() == Some(&'{') {
-                    for inner in chars.by_ref() {
-                        if inner == '}' {
-                            break;
-                        }
+                if chars.get(i) == Some(&'{') {
+                    i += 1;
+                    while i < chars.len() && chars[i] != '}' {
+                        i += 1;
+                    }
+                    if i < chars.len() {
+                        i += 1;
                     }
                 } else if matches!(esc, 'p' | 'P') {
-                    chars.next();
+                    i += 1;
                 } else {
                     let digits = match esc {
                         'x' => 2,
@@ -222,7 +228,9 @@ fn regex_has_uppercase(pattern: &str) -> bool {
                         _ => 8,
                     };
                     for _ in 0..digits {
-                        if chars.next_if(char::is_ascii_hexdigit).is_none() {
+                        if chars.get(i).is_some_and(|c| c.is_ascii_hexdigit()) {
+                            i += 1;
+                        } else {
                             break;
                         }
                     }
@@ -230,14 +238,74 @@ fn regex_has_uppercase(pattern: &str) -> bool {
             }
             continue;
         }
-        if last == ['(', '?'] && ch == 'P' && chars.peek() == Some(&'<') {
-            last = ['\0'; 2];
+        if class_depth > 0 {
+            match ch {
+                '[' => class_depth += 1,
+                ']' => class_depth -= 1,
+                _ => {}
+            }
+            if ch.is_uppercase() {
+                return true;
+            }
+            i += 1;
             continue;
         }
-        last = [last[1], ch];
+        if ch == '[' {
+            class_depth = 1;
+            i += 1;
+            continue;
+        }
+        if ch == '(' && chars.get(i + 1) == Some(&'?') {
+            match chars.get(i + 2).copied() {
+                Some('P') if chars.get(i + 3) == Some(&'<') => {
+                    // Named capture `(?P<Name>...)`: the name is metadata.
+                    i += 4;
+                    while i < chars.len() && chars[i] != '>' {
+                        i += 1;
+                    }
+                    if i < chars.len() {
+                        i += 1;
+                    }
+                    continue;
+                }
+                Some('<') => {
+                    // Named capture `(?<Name>...)`: the name is metadata.
+                    i += 3;
+                    while i < chars.len() && chars[i] != '>' {
+                        i += 1;
+                    }
+                    if i < chars.len() {
+                        i += 1;
+                    }
+                    continue;
+                }
+                Some(':') => {
+                    // Non-capturing group `(?:...)`: scan its contents.
+                    i += 3;
+                    continue;
+                }
+                Some(_) => {
+                    // Inline flags `(?flags)` / `(?flags:...)`: flag letters
+                    // are metadata. Skip to the closing `)` or to the `:` that
+                    // starts the flagged expression.
+                    let mut j = i + 2;
+                    while j < chars.len() && chars[j] != ':' && chars[j] != ')' {
+                        j += 1;
+                    }
+                    if j < chars.len() {
+                        i = j + 1;
+                    } else {
+                        i += 2;
+                    }
+                    continue;
+                }
+                None => {}
+            }
+        }
         if ch.is_uppercase() {
             return true;
         }
+        i += 1;
     }
     false
 }
@@ -1380,6 +1448,31 @@ mod tests {
         assert_eq!(lines_of(&eng), ["Error: disk full"]);
         assert!(regex_has_uppercase(r"\x{1F}A"));
         assert!(!regex_has_uppercase(r"\x1F\u00E9\p{Lu}"));
+    }
+
+    #[test]
+    fn regex_smart_case_treats_class_uppercase_as_literal_text() {
+        let buf = buf_from(&["Perror", "perror"]);
+        let srcs: Vec<SearchSource<'_>> = vec![(1, "p", &buf)];
+        let mut eng = engine(SearchScope::Pane(1));
+        eng.set_mode(MatchMode::Regex, &srcs);
+        // The `P` is inside a character class, not `(?P<name>` metadata.
+        eng.set_query(r"[(?P<]error", &srcs);
+        assert_eq!(lines_of(&eng), ["Perror"]);
+    }
+
+    #[test]
+    fn regex_smart_case_ignores_capture_names_and_flags() {
+        let buf = buf_from(&["Error: disk full", "ERROR 42"]);
+        let srcs: Vec<SearchSource<'_>> = vec![(1, "p", &buf)];
+        let mut eng = engine(SearchScope::Pane(1));
+        eng.set_mode(MatchMode::Regex, &srcs);
+        // Capture names and inline flag letters are metadata, not matched text,
+        // so these lowercase patterns stay case-insensitive.
+        for query in [r"(?P<Word>error)", r"(?<Word>error)", r"(?U)error"] {
+            eng.set_query(query, &srcs);
+            assert_eq!(eng.matches().len(), 2, "{query}");
+        }
     }
 
     #[test]
