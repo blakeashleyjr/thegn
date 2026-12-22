@@ -76,7 +76,8 @@ fn below_dot_git(p: &std::path::Path) -> &std::path::Path {
 /// files, `COMMIT_EDITMSG` — never match, so they can never drive a refresh
 /// loop no matter what new files git starts writing.
 pub(crate) fn is_git_state_path(p: &std::path::Path) -> bool {
-    let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    let tail = below_dot_git(p);
+    let name = tail.file_name().and_then(|s| s.to_str()).unwrap_or("");
     if name.ends_with(".lock") {
         // The transient `*.lock` git writes while preparing a ref/HEAD update;
         // react to the final write that replaces it, not the lock churn.
@@ -84,8 +85,10 @@ pub(crate) fn is_git_state_path(p: &std::path::Path) -> bool {
     }
     // `logs/HEAD` (reflog) is appended on commit/checkout/reset/merge/rebase;
     // `refs/…` + `packed-refs` move on branch/tag updates; the rebase-* dirs
-    // and *_HEAD pseudo-refs track an in-progress sequencer operation.
-    below_dot_git(p).components().any(|c| {
+    // and *_HEAD pseudo-refs track an in-progress sequencer operation. The
+    // basename comes from the normalized tail so a worktree directory named
+    // `HEAD` or `packed-refs` is not mistaken for the state file.
+    tail.components().any(|c| {
         matches!(
             c.as_os_str().to_str(),
             Some("refs") | Some("logs") | Some("rebase-merge") | Some("rebase-apply")
@@ -108,14 +111,15 @@ pub(crate) fn is_git_state_path(p: &std::path::Path) -> bool {
 /// superset ("some ref moved", not specifically `main`) since the heal is a
 /// guarded, idempotent no-op whenever the checkout is already coherent.
 pub(crate) fn is_ref_move_path(p: &std::path::Path) -> bool {
-    let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    let tail = below_dot_git(p);
+    let name = tail.file_name().and_then(|s| s.to_str()).unwrap_or("");
     if name.ends_with(".lock") {
         return false; // react to the final write, not the lock churn
     }
     if name == "packed-refs" {
         return true;
     }
-    let comps: Vec<&str> = below_dot_git(p)
+    let comps: Vec<&str> = tail
         .components()
         .filter_map(|c| c.as_os_str().to_str())
         .collect();
@@ -150,10 +154,11 @@ pub(crate) fn is_remote_ref_path(p: &std::path::Path) -> bool {
 /// Commits on a branch move `refs/heads/…`, not `HEAD`, so this stays rare;
 /// detached-HEAD churn (a rebase) resolves to `NoPr` without a network call.
 pub(crate) fn is_head_move_path(p: &std::path::Path) -> bool {
-    let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    let tail = below_dot_git(p);
+    let name = tail.file_name().and_then(|s| s.to_str()).unwrap_or("");
     name == "HEAD"
         && in_dot_git(p)
-        && !below_dot_git(p)
+        && !tail
             .components()
             .any(|c| c.as_os_str() == "logs")
 }
@@ -739,7 +744,7 @@ mod tests {
             Path::new("/repo"),
             ignore::gitignore::Gitignore::empty(),
         );
-        for name in ["refs", "logs", "rebase-merge", "feat"] {
+        for name in ["refs", "logs", "rebase-merge", "packed-refs", "HEAD", "feat"] {
             let at = |rel: &str| PathBuf::from(format!("/repo/.git/worktrees/{name}/{rel}"));
             let rel = |rel: &str| git_state_relative_path(&at(rel), &roots);
             assert!(!is_git_state_path(&at("index")), "{name}");
@@ -752,6 +757,30 @@ mod tests {
             assert!(is_git_state_path(&at("logs/HEAD")), "{name}");
             assert!(is_head_move_path(&rel("HEAD")), "{name}");
             assert!(!is_head_move_path(&rel("logs/HEAD")), "{name}");
+        }
+        // The worktree directory itself is not the special state file it is
+        // named after: creating/removing it must not look like a ref/HEAD move.
+        for name in ["packed-refs", "HEAD"] {
+            let event = PathBuf::from(format!("/repo/.git/worktrees/{name}"));
+            let rel = git_state_relative_path(&event, &roots);
+            assert!(!is_git_state_path(&event), "{name} dir");
+            assert!(
+                !watcher_path_triggers_refresh(&event, &roots, &ig),
+                "{name} dir"
+            );
+            assert!(!is_ref_move_path(&rel), "{name} dir");
+            assert!(!is_head_move_path(&rel), "{name} dir");
+            // Real state files inside that directory still count.
+            let head = event.join("HEAD");
+            assert!(is_git_state_path(&head), "{name} dir HEAD");
+            assert!(
+                watcher_path_triggers_refresh(&head, &roots, &ig),
+                "{name} dir HEAD"
+            );
+            assert!(
+                is_head_move_path(&git_state_relative_path(&head, &roots)),
+                "{name} dir HEAD"
+            );
         }
         // The shared `.git/worktrees` bookkeeping is not a ref move either.
         assert!(!is_ref_move_path(Path::new("/repo/.git/worktrees/refs")));

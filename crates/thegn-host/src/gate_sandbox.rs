@@ -371,11 +371,15 @@ pub(crate) fn scrub_sealed_env(command: &mut std::process::Command, keep: &[(Str
         }
     }
     command.env_clear();
-    let inherited = std::env::vars_os().filter(|(key, _)| !removed.contains(key));
-    for (key, value) in inherited.chain(explicit) {
+    for (key, value) in std::env::vars_os().chain(explicit) {
         if key.to_str().is_some_and(|k| sealed_env_allowed(k, &keep)) {
             command.env(&key, &value);
         }
+    }
+    // Apply removals after restoring so the platform's own key equality
+    // handles case-insensitive Windows environment keys.
+    for key in removed {
+        command.env_remove(key);
     }
 }
 
@@ -1006,16 +1010,51 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test-only: waits on a short-lived test child, never on the event loop"
+    )]
     fn the_sealed_env_scrub_keeps_a_removed_variable_removed() {
-        // PATH is allowlisted and set in any test process: a caller that
-        // removed it must not have the scrub copy it back from the parent.
-        assert!(std::env::var_os("PATH").is_some(), "fixture needs PATH");
+        let output =
+            std::process::Command::new(std::env::current_exe().expect("test executable path"))
+                .args([
+                    "--exact",
+                    "gate_sandbox::tests::the_sealed_env_scrub_keeps_a_removed_variable_removed_child_probe",
+                    "--nocapture",
+                ])
+                .env_clear()
+                .env("THEGN_SEALED_ENV_PROBE", "run")
+                .env("PATH", "/bin:/usr/bin")
+                .output()
+                .expect("start isolated sealed-env probe");
+        assert!(
+            output.status.success(),
+            "isolated sealed-env probe failed: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+
+    #[test]
+    fn the_sealed_env_scrub_keeps_a_removed_variable_removed_child_probe() {
+        if std::env::var_os("THEGN_SEALED_ENV_PROBE").is_none() {
+            return;
+        }
+        // The parent always supplies an inherited allowlisted PATH; on Windows
+        // env_remove matches case-insensitively, so remove it with a different
+        // spelling to prove the scrub does too.
+        let removed_key = if cfg!(windows) { "path" } else { "PATH" };
         let mut command = std::process::Command::new("true");
-        command.env_remove("PATH").env("THEGN_GATE", "1");
+        command.env_remove(removed_key).env("THEGN_GATE", "1");
         scrub_sealed_env(&mut command, &[]);
         let path = command
             .get_envs()
-            .find(|(key, _)| *key == std::ffi::OsStr::new("PATH"))
+            .find(|(key, _)| {
+                if cfg!(windows) {
+                    key.to_string_lossy().eq_ignore_ascii_case("path")
+                } else {
+                    *key == std::ffi::OsStr::new("PATH")
+                }
+            })
             .and_then(|(_, value)| value);
         assert_eq!(path, None, "a removed variable stays removed");
         assert!(command.get_envs().any(|(key, value)| {
