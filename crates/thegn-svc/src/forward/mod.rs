@@ -207,9 +207,10 @@ where
 /// `container`.
 pub fn resolve_container_runtime(container: &str) -> Result<(Vec<String>, BTreeSet<u16>)> {
     let container = container.to_string();
+    let probe_container = container.clone();
     let command = ss_probe_cmd();
     let outcomes = probe_runtimes(likely_runtimes(), move |runtime| {
-        classify_probe(exec_in(runtime, &container, &command))
+        classify_probe(exec_in(runtime, &probe_container, &command))
     });
     pick_runtime(&container, outcomes)
 }

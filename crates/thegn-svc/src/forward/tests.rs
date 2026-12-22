@@ -158,6 +158,8 @@ fn probe_runtimes_marks_a_refused_worker_unknown_and_keeps_other_workers_joined(
         std::sync::Condvar::new(),
     ));
     let first_started_worker = std::sync::Arc::clone(&first_started_lock);
+    let first_started_spawner = std::sync::Arc::clone(&first_started_lock);
+    let first_started_probe = std::sync::Arc::clone(&first_started);
     let spawns = std::cell::Cell::new(0usize);
     let runtimes = vec![
         runtime(&["podman"]),
@@ -169,7 +171,7 @@ fn probe_runtimes_marks_a_refused_worker_unknown_and_keeps_other_workers_joined(
         runtimes,
         move |probed| {
             if probed.prefix == names(&["podman"]) {
-                first_started.store(true, Ordering::SeqCst);
+                first_started_probe.store(true, Ordering::SeqCst);
                 let (lock, condvar) = &*first_started_worker;
                 *lock.lock().unwrap() = true;
                 condvar.notify_all();
@@ -186,7 +188,7 @@ fn probe_runtimes_marks_a_refused_worker_unknown_and_keeps_other_workers_joined(
             }
             // Refuse only after the earlier worker has actually started, so the
             // call also proves that started workers are joined and reported.
-            let (lock, condvar) = &*first_started_lock;
+            let (lock, condvar) = &*first_started_spawner;
             let started = lock.lock().unwrap();
             let (_started, _) = condvar
                 .wait_timeout_while(started, std::time::Duration::from_secs(2), |started| {
