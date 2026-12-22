@@ -10,6 +10,8 @@
 //! `player · state · title · artist · album · length_secs · position_secs ·
 //! shuffle · loop · volume(0–100)`.
 
+use std::borrow::Cow;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use crate::MediaError;
@@ -39,19 +41,35 @@ pub(crate) fn pick_active(
     }
 }
 
+/// Run every app read concurrently, then fold the results in priority order.
+pub(crate) async fn pick_active_concurrent<Fut>(
+    reads: Vec<(&'static str, Fut)>,
+) -> Result<Option<(&'static str, String)>, MediaError>
+where
+    Fut: std::future::Future<Output = Result<Option<String>, MediaError>>,
+{
+    let results = futures::future::join_all(
+        reads
+            .into_iter()
+            .map(|(app, read)| async move { (app, read.await) }),
+    )
+    .await;
+    pick_active(results)
+}
+
 pub(crate) fn parse_line(line: &str) -> Result<MediaState, MediaError> {
-    let encoded_fields: Vec<&str> = line.split(SEP).collect();
-    if encoded_fields.len() != FIELDS {
+    let field_count = line.split(SEP).count();
+    if field_count != FIELDS {
         return Err(MediaError::Backend(format!(
             "malformed AppleScript metadata record ({} fields)",
-            encoded_fields.len()
+            field_count
         )));
     }
-    let f = encoded_fields
-        .into_iter()
-        .map(unescape_field)
-        .collect::<Result<Vec<_>, _>>()?;
-    let get = |i: usize| f.get(i).map(|s| s.trim()).unwrap_or("");
+    let mut fields: [Cow<'_, str>; FIELDS] = std::array::from_fn(|_| Cow::Borrowed(""));
+    for (slot, field) in fields.iter_mut().zip(line.split(SEP)) {
+        *slot = unescape_field(field)?;
+    }
+    let get = |i: usize| fields.get(i).map(|s| s.trim()).unwrap_or("");
 
     // Music.app reports seconds (real); Spotify's ms are divided in the script.
     let length = get(5)
@@ -92,7 +110,10 @@ pub(crate) fn parse_line(line: &str) -> Result<MediaState, MediaError> {
     })
 }
 
-fn unescape_field(s: &str) -> Result<String, MediaError> {
+fn unescape_field(s: &str) -> Result<Cow<'_, str>, MediaError> {
+    if !s.contains('\\') {
+        return Ok(Cow::Borrowed(s));
+    }
     let mut unescaped = String::with_capacity(s.len());
     let mut chars = s.chars();
     while let Some(ch) = chars.next() {
@@ -110,7 +131,7 @@ fn unescape_field(s: &str) -> Result<String, MediaError> {
             }
         }
     }
-    Ok(unescaped)
+    Ok(Cow::Owned(unescaped))
 }
 
 pub(crate) fn loop_body(app: &str, mode: LoopMode) -> Result<&'static str, MediaError> {
@@ -130,7 +151,17 @@ pub(crate) fn loop_body(app: &str, mode: LoopMode) -> Result<&'static str, Media
     }
 }
 
-pub(crate) fn read_script(app: &str) -> String {
+pub(crate) fn read_script(app: &str) -> Cow<'static, str> {
+    static SPOTIFY: OnceLock<String> = OnceLock::new();
+    static MUSIC: OnceLock<String> = OnceLock::new();
+    match app {
+        "Spotify" => Cow::Borrowed(SPOTIFY.get_or_init(|| build_read_script(app)).as_str()),
+        "Music" => Cow::Borrowed(MUSIC.get_or_init(|| build_read_script(app)).as_str()),
+        _ => Cow::Owned(build_read_script(app)),
+    }
+}
+
+fn build_read_script(app: &str) -> String {
     // Spotify reports `duration` in ms and uses `shuffling`/`repeating`; Music
     // reports `duration` in seconds and uses `shuffle enabled`/`song repeat`.
     let (duration_expr, shuffle_expr, repeat_expr) = if app == "Spotify" {
@@ -175,22 +206,40 @@ return """#
 }
 
 fn parse_bool(s: &str) -> Option<bool> {
-    match s.to_ascii_lowercase().as_str() {
-        "true" | "on" | "yes" => Some(true),
-        "false" | "off" | "no" => Some(false),
-        _ => None,
+    if s.eq_ignore_ascii_case("true")
+        || s.eq_ignore_ascii_case("on")
+        || s.eq_ignore_ascii_case("yes")
+    {
+        Some(true)
+    } else if s.eq_ignore_ascii_case("false")
+        || s.eq_ignore_ascii_case("off")
+        || s.eq_ignore_ascii_case("no")
+    {
+        Some(false)
+    } else {
+        None
     }
 }
 
 /// Music.app `song repeat` is `off`/`one`/`all`; Spotify `repeating` is a bare
 /// boolean (`true` ⇒ whole-context repeat).
 fn parse_loop(s: &str) -> Option<LoopMode> {
-    match s.to_ascii_lowercase().as_str() {
-        "" => None,
-        "one" | "track" => Some(LoopMode::Track),
-        "all" | "playlist" | "true" => Some(LoopMode::Playlist),
-        "off" | "false" | "none" => Some(LoopMode::None),
-        _ => None,
+    if s.is_empty() {
+        None
+    } else if s.eq_ignore_ascii_case("one") || s.eq_ignore_ascii_case("track") {
+        Some(LoopMode::Track)
+    } else if s.eq_ignore_ascii_case("all")
+        || s.eq_ignore_ascii_case("playlist")
+        || s.eq_ignore_ascii_case("true")
+    {
+        Some(LoopMode::Playlist)
+    } else if s.eq_ignore_ascii_case("off")
+        || s.eq_ignore_ascii_case("false")
+        || s.eq_ignore_ascii_case("none")
+    {
+        Some(LoopMode::None)
+    } else {
+        None
     }
 }
 
@@ -307,6 +356,51 @@ mod tests {
     }
 
     #[test]
+    fn unescape_field_borrows_plain_fields_and_owns_decoded_escapes() {
+        let plain = "plain title";
+        match unescape_field(plain).unwrap() {
+            Cow::Borrowed(field) => {
+                assert_eq!(field, plain);
+                assert!(std::ptr::eq(field.as_ptr(), plain.as_ptr()));
+            }
+            Cow::Owned(_) => panic!("plain field should borrow from the input"),
+        }
+
+        let escaped = r"title\\with\usep";
+        let decoded = unescape_field(escaped).unwrap();
+        assert!(matches!(&decoded, Cow::Owned(_)));
+        let expected = format!("title\\with{SEP}ep");
+        assert_eq!(decoded.as_ref(), expected.as_str());
+    }
+
+    #[test]
+    fn boolean_and_loop_tokens_match_case_insensitively() {
+        for token in ["true", "TRUE", "True", "on", "ON", "On", "yes", "YES", "Yes"] {
+            assert_eq!(parse_bool(token), Some(true));
+        }
+        for token in ["false", "FALSE", "False", "off", "OFF", "Off", "no", "NO", "No"] {
+            assert_eq!(parse_bool(token), Some(false));
+        }
+        assert_eq!(parse_bool("WEIRD"), None);
+
+        for token in ["one", "ONE", "One", "track", "TRACK", "Track"] {
+            assert_eq!(parse_loop(token), Some(LoopMode::Track));
+        }
+        for token in [
+            "all", "ALL", "All", "playlist", "PLAYLIST", "Playlist", "true", "TRUE", "True",
+        ] {
+            assert_eq!(parse_loop(token), Some(LoopMode::Playlist));
+        }
+        for token in [
+            "off", "OFF", "Off", "false", "FALSE", "False", "none", "NONE", "None",
+        ] {
+            assert_eq!(parse_loop(token), Some(LoopMode::None));
+        }
+        assert_eq!(parse_loop(""), None);
+        assert_eq!(parse_loop("WEIRD"), None);
+    }
+
+    #[test]
     fn malformed_escape_rejects_the_record() {
         for bad_field in ["bad\\", "bad\\q"] {
             let line = format!(
@@ -323,6 +417,41 @@ mod tests {
             assert!(script.contains("on esc(v)"));
             assert_eq!(script.matches("my esc(").count(), FIELDS);
         }
+    }
+
+    #[test]
+    fn read_script_reuses_the_cached_script_for_the_same_app() {
+        for app in ["Spotify", "Music"] {
+            let first = read_script(app);
+            let second = read_script(app);
+            assert!(
+                std::ptr::eq(first.as_ptr(), second.as_ptr()),
+                "{app} read script was rebuilt instead of reused"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn active_reads_run_concurrently_and_keep_priority_order() {
+        async fn read(
+            barrier: std::sync::Arc<tokio::sync::Barrier>,
+            response: &'static str,
+        ) -> Result<Option<String>, MediaError> {
+            barrier.wait().await;
+            Ok(Some(response.to_owned()))
+        }
+
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+        let spotify = read(barrier.clone(), "Spotify\u{1f}playing");
+        let music = read(barrier.clone(), "Music\u{1f}playing");
+        let picked = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            pick_active_concurrent(vec![("Spotify", spotify), ("Music", music)]),
+        )
+        .await
+        .expect("app reads must overlap instead of running one after another")
+        .unwrap();
+        assert_eq!(picked, Some(("Spotify", "Spotify\u{1f}playing".to_owned())));
     }
 
     #[test]

@@ -38,6 +38,7 @@ mod compute;
 mod control;
 mod hibernate;
 mod host;
+mod idempotency;
 mod intent;
 mod model_proxy;
 mod notification;
@@ -76,8 +77,13 @@ pub use control::{
 };
 pub use hibernate::{HibernationRow, HibernationStore, PaneHibernationRow};
 pub use host::HostStore;
+pub use idempotency::IdempotencyStore;
 pub use intent::{IntentRow, IntentStore};
-pub use model_proxy::{ModelProxyBudgetStateRow, ModelProxyRequestRow, ModelProxyStore};
+pub use model_proxy::{
+    ModelProxyAttemptHold, ModelProxyAttemptReceipt, ModelProxyBudgetStateRow,
+    ModelProxyLedgerRequest, ModelProxyReceiptAdjustment, ModelProxyRequestRow,
+    ModelProxyScopeAllocation, ModelProxyScopeBalance, ModelProxyStore, ModelProxySubmission,
+};
 pub use notification::{NotificationStore, UsageAlertWrite};
 pub use placement::{
     HealthMarker, HostCapacityRow, PlacementEventRow, PlacementStore, ReserveOutcome, TenancyMode,

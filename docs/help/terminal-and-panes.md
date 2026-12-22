@@ -281,6 +281,10 @@ something thegn shows you for a companion to open; neither is a link handler.
   reports the path and the timespan it covers. It is honestly a tail — only what
   the `[replay]` budget still holds — and fails with a clear message when replay
   is disabled or the pane has nothing recorded.
+- In the native graphical client, **export-cast** asks before saving a separate
+  copy of the replay or the selected pane's history. Cancel leaves the recordings directory untouched;
+  confirming after the shown replay has changed or closed reports a failure
+  without writing.
 
 [[copy-and-select]] covers all of this properly, including scrollback,
 registers, and what happens over ssh.
@@ -312,6 +316,10 @@ files under your home directory.
 - **quit** — close the UI; daemon-backed panes keep running.
 - **Quit and kill sessions** (`quit-kill`) — the explicit "I'm done":
   ends the sessions too.
+
+When a restored or crashed pane shows the bottom relaunch prompt, credential-
+shaped command arguments are redacted on screen. Pressing `Enter` still replays
+the original command line.
 
 Only the first two are things you reach for daily; `quit-kill` has no
 default chord and lives in the palette. [[daemon-and-sessions]] explains

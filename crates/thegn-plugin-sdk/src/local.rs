@@ -5,19 +5,42 @@ use std::path::{Path, PathBuf};
 /// Injectable so plugins can test credentials without a desktop secret service.
 /// No plaintext file fallback is provided.
 pub trait CredentialStore {
+    /// Loads the secret for `account`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the secret is absent or the credential store is unavailable.
     fn load(&self, account: &str) -> Result<String>;
+    /// Stores `secret` for `account`, replacing any previous value.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the store is unavailable or refuses the write.
     fn save(&self, account: &str, secret: &str) -> Result<()>;
+    /// Deletes the secret for `account`; deleting an absent secret succeeds.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the store is unavailable or refuses the deletion.
     fn remove(&self, account: &str) -> Result<()>;
 }
+/// OS credential store namespaced by a service name.
+#[derive(Debug, Clone)]
 pub struct OsCredentialStore {
     service: String,
 }
 impl OsCredentialStore {
+    /// Creates a store whose entries are grouped under `service`.
     pub fn new(service: impl Into<String>) -> Self {
         Self {
             service: service.into(),
         }
     }
+    /// Loads a secret, returning `None` when no matching entry exists.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the account or service is invalid or the store is unavailable.
     pub fn load_optional(&self, account: &str) -> Result<Option<String>> {
         match self.entry(account)?.get_password() {
             Ok(secret) => Ok(Some(secret)),
@@ -51,9 +74,18 @@ impl CredentialStore for OsCredentialStore {
     }
 }
 
+/// Opens validated authorization URLs in the user's browser.
 pub trait Browser {
+    /// Opens an HTTPS URL in the user's browser.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the URL is refused (including URLs with embedded
+    /// credentials) or no browser could be started.
     fn open(&self, url: &url::Url) -> Result<()>;
 }
+/// The platform's URL opener. It accepts only HTTPS URLs with a host.
+#[derive(Debug, Clone, Copy, Default)]
 pub struct OsBrowser;
 fn report_browser_diagnostic(message: &str) {
     match writeln!(std::io::stderr().lock(), "{message}") {
@@ -145,10 +177,17 @@ impl Browser for OsBrowser {
 
 /// Plugin-owned private data, rooted at a host-assigned directory. Filenames
 /// are single components; this is intentionally not a general filesystem API.
+#[derive(Debug)]
 pub struct PrivateState {
     dir: thegn_core::fsperm::PrivateDir,
 }
 impl PrivateState {
+    /// Opens the directory assigned by the host in `THEGN_PLUGIN_STATE_DIR`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the variable is unset or the directory cannot be opened
+    /// privately.
     pub fn from_host() -> Result<Self> {
         // Keep this literal aligned with the host contract without depending on
         // thegn-svc, which is deliberately outside the plugin SDK dependency set.
@@ -156,6 +195,11 @@ impl PrivateState {
             .ok_or_else(|| anyhow::anyhow!("host omitted plugin state directory"))?;
         Self::new(PathBuf::from(root))
     }
+    /// Opens `root` as an owner-only directory, creating it when missing.
+    ///
+    /// # Errors
+    ///
+    /// Fails when `root` is invalid or cannot be created or opened privately.
     pub fn new(root: PathBuf) -> Result<Self> {
         if !root.is_absolute() {
             bail!("plugin state directory must be absolute");
@@ -174,6 +218,7 @@ impl PrivateState {
             .context("create private plugin state directory")?;
         Ok(Self { dir })
     }
+    /// Returns the directory path for diagnostics.
     pub fn root(&self) -> &Path {
         self.dir.path()
     }
@@ -207,11 +252,19 @@ impl PrivateState {
             || name
                 .get(..".secret.tmp-".len())
                 .is_some_and(|prefix| prefix.eq_ignore_ascii_case(".secret.tmp-"))
+            || name
+                .get(..".thegn-tmp-".len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(".thegn-tmp-"))
         {
             bail!("invalid private-state filename");
         }
         Ok(())
     }
+    /// Reads `name`, returning `None` when the file does not exist.
+    ///
+    /// # Errors
+    ///
+    /// Fails for an invalid name, non-regular file, oversized file, or I/O error.
     pub fn read(&self, name: &str, limit: usize) -> Result<Option<Vec<u8>>> {
         Self::check_name(name)?;
         let file = match self.dir.open_regular_nofollow(name) {
@@ -227,6 +280,11 @@ impl PrivateState {
         }
         Ok(Some(bytes))
     }
+    /// Atomically replaces `name` with `bytes`, using owner-only permissions.
+    ///
+    /// # Errors
+    ///
+    /// Fails for an oversized value, invalid name, non-regular file, or I/O error.
     pub fn write(&self, name: &str, bytes: &[u8], limit: usize) -> Result<()> {
         if bytes.len() > limit {
             bail!("private-state value exceeds size limit");
@@ -244,6 +302,11 @@ impl PrivateState {
     }
     /// Keep a stable lock file for the lifetime of the process. Never unlink a
     /// locked file: another process could otherwise lock a replacement inode.
+    ///
+    /// # Errors
+    ///
+    /// Fails for an invalid name, when the lock file cannot be opened, or when
+    /// another process already holds the lease.
     pub fn lease(&self, name: &str) -> Result<ProcessLease> {
         Self::check_name(name)?;
         let file = self.dir.open_or_create_regular_nofollow(name)?;
@@ -253,6 +316,8 @@ impl PrivateState {
     }
 }
 
+/// Exclusive lease on a [`PrivateState`] file, held until dropped.
+#[derive(Debug)]
 pub struct ProcessLease {
     _file: std::fs::File,
 }
@@ -305,6 +370,8 @@ mod tests {
             "cache*name",
             ".secret.tmp-1-2-3",
             ".SECRET.TMP-1-2-3",
+            ".thegn-tmp-1-2-3",
+            ".THEGN-TMP-1-2-3",
         ] {
             assert!(state.read(name, 100).is_err());
             assert!(state.write(name, b"value", 100).is_err());

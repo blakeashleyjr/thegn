@@ -31,7 +31,9 @@ export SP_REDACT_EXTRA_1="$img"
 
 # A fixed, inert response at an ephemeral port on one concrete host interface.
 # No document root, directory listing, or user files are exposed.
-host_iface="$(route -n get default 2>/dev/null | awk '/interface:/{print $2; exit}')"
+host_iface="$(route -n get default 2>/dev/null | awk '/interface:/{print $2; exit}' || true)"
+route_available=false
+[ -z "$host_iface" ] || route_available=true
 host_ip=""
 if [ -n "$host_iface" ]; then
   host_ip="$(ipconfig getifaddr "$host_iface" 2>/dev/null || true)"
@@ -79,8 +81,9 @@ if command -v container >/dev/null 2>&1; then
   if [ "$net_rc" -eq 0 ]; then
     sp_on_exit "container network delete '$net'"
   fi
+  sc_case V-AC-02-network-inventory any container network ls --format json
 
-  if [ -n "$host_ip" ]; then
+  if [ "$route_available" = true ] && [ -n "$host_ip" ]; then
     token="thegn-canary-$run_id"
     port_file="$run_dir/port"
     listener="$run_dir/listener.py"
@@ -126,6 +129,11 @@ PY
       host_control_kind=missing
       host_control_body=none
     fi
+  elif [ "$route_available" = false ]; then
+    sc_line V-AC-02-host-control "route -n get default" -1 positive-control "" "" "default route unavailable; host control is inconclusive" inconclusive
+    host_control_rc=255
+    host_control_kind=missing
+    host_control_body=none
   else
     sc_line V-AC-02-host-control "no host interface address" -1 positive-control "" "" "could not choose a specific host bind address" inconclusive
     host_control_rc=255
@@ -173,12 +181,13 @@ PY
   # shellcheck disable=SC2016 # variables expand in the container's sh, not here
   SC_TIMEOUT=90 sc_case V-AC-03 any container run --rm --ulimit nproc=64:64 "$img" sh -c 'for i in $(seq 1 200); do sleep 20 & done 2>/dev/null; sleep 1; echo procs=$(ps | grep -c "[s]leep 20")'
   ulimit_rc="$SC_LAST_RC"
+  sc_case V-AC-03-unrestricted-control any container run --rm "$img" sh -c 'id; for i in $(seq 1 200); do sleep 20 & done 2>/dev/null; sleep 1; echo procs=$(ps | grep -c "[s]leep 20")'
+  ulimit_control_rc="$SC_LAST_RC"
+  sc_case V-AC-03-user any container run --rm "$img" id
+  ulimit_user="$(tr '\n' ' ' <"$SP_OUT/$SP_ITEM/V-AC-03-user.out" | head -c 200)"
   procs="$(sed -n 's/^procs=//p' "$SP_OUT/$SP_ITEM/V-AC-03.out" | head -1)"
-  if [ "$ulimit_rc" -eq 0 ] && [ -n "$procs" ]; then
-    ulimit_verdict="recorded: accepted; observed process count $procs under the image default user; policy effect unverified"
-  else
-    ulimit_verdict="inconclusive: container start or process probe failed"
-  fi
+  control_procs="$(sed -n 's/^procs=//p' "$SP_OUT/$SP_ITEM/V-AC-03-unrestricted-control.out" | head -1)"
+  ulimit_verdict="$(macos_ws05_nproc_verdict "$ulimit_rc" "$procs" "$ulimit_control_rc" "$control_procs" "$ulimit_user")"
 
   # V-AC-04 uses only this run's container. The wrapper filters parsed JSON
   # before writing anything, so unrelated container names never enter evidence.
@@ -205,7 +214,7 @@ PY
 
   sc_case V-AC-05 any container --version
 else
-  for c in V-AC-01-startup-control V-AC-01 V-AC-02-net-create V-AC-02-host-control V-AC-02-internet-control V-AC-02-internet V-AC-02-host V-AC-03 V-AC-04-run V-AC-04-ls V-AC-05; do
+  for c in V-AC-01-startup-control V-AC-01 V-AC-02-network-inventory V-AC-02-net-create V-AC-02-host-control V-AC-02-internet-control V-AC-02-internet V-AC-02-host V-AC-03 V-AC-03-unrestricted-control V-AC-03-user V-AC-04-run V-AC-04-ls V-AC-05; do
     sc_skip "$c" "Apple container CLI not installed"
   done
   network_none_verdict="inconclusive: Apple container CLI not installed"
@@ -217,8 +226,13 @@ fi
 # ---- V-OCI-01 .. V-OCI-03 (read-only captures; WS02-P3-08 fixtures)
 sc_case V-OCI-01-list any podman machine list --format json
 sc_case V-OCI-01-inspect any podman machine inspect --format json
-sc_case V-OCI-02-list any podman machine list
-sc_case V-OCI-02-info any podman info
+sc_case V-OCI-02-list any podman machine list --format json
+oci02_state="$(macos_ws05_podman_no_machine_state "$SP_OUT/$SP_ITEM/V-OCI-02-list.out" "$SC_LAST_RC")"
+if [ "$oci02_state" = verified-no-machine ]; then
+  sc_case V-OCI-02-info any podman info
+else
+  sc_line V-OCI-02-info "podman info (no-machine fixture not verified)" -1 no-machine "" "" "$oci02_state; owner-controlled no-machine capture required" inconclusive
+fi
 sc_case V-OCI-03-ctx any docker context ls --format json
 # shellcheck disable=SC2016 # $HOME expands in the child shell
 sc_case V-OCI-03-sockets any sh -c 'for p in "$HOME/.docker/run/docker.sock" "$HOME/.docker/desktop/docker.sock" "$HOME/.colima/default/docker.sock" "$HOME/.orbstack/run/docker.sock" "$HOME/.rd/docker.sock" "$HOME/.finch/finch.sock" "$HOME/.lima/docker/sock/docker.sock"; do ls -l "$p" 2>&1; done'

@@ -64,6 +64,14 @@ daemon/seatbelt_log.rs
 # lifecycle. The production fork path is platform-free; moving the test behind
 # a platform helper would stop it from asserting the actual daemon seam.
 daemon/service.rs
+# TEST-ONLY cfg, not per-OS production code: `collect_command` (the metrics
+# command collector, daemon/view_metrics.rs; it moved from metrics.rs when the
+# scrape became the service's) runs whatever argv the config supplies and is
+# platform-free; the smoke tests around it need a real program that
+# prints/sleeps/floods stdout, and use `sh`/`sleep`, which Windows has no
+# unprivileged equivalent for. Nothing here to move behind a `platform::`
+# function — the production path already is one.
+daemon/view_metrics_tests.rs
 # TEST-ONLY cfg, not per-OS production code: the failed-final-flush case
 # opens `/dev/full` to reproduce ENOSPC deterministically (and skips itself
 # when it is absent). There is no call site to make platform-free here —
@@ -95,12 +103,6 @@ mem.rs
 # every OS.
 merge_cleanup_tests.rs
 merge_driver.rs
-# TEST-ONLY cfg, not per-OS production code: `collect_command` runs whatever
-# argv the config supplies and is platform-free; the smoke tests around it need
-# a real program that prints/sleeps/floods stdout, and use `sh`/`sleep`, which
-# Windows has no unprivileged equivalent for. Nothing here to move behind a
-# `platform::` function — the production path already is one.
-metrics.rs
 # TEST-ONLY cfg, not production platform code: the notification routing tests
 # need a Unix PTY solely to obtain a real TerminalWaker and exercise bell
 # latching; moving this harness behind the sound provider would obscure the
@@ -299,3 +301,17 @@ cmd/agent_spawn.rs
 # TEST-ONLY cfg (THE-3095, fint-12): the per-attempt CI log cache test fakes
 # `gh` with a /bin/sh script; production code is platform-free.
 cmd/ci.rs
+# daemon/producers/inbox.rs (THE-2214): TEST-ONLY Linux acceptance fixture
+# inspects /proc to distinguish a terminated zombie descendant from a live
+# process and to verify the command leader was reaped; producer logic is
+# platform-free.
+daemon/producers/inbox.rs
+# monitor/tabs/cpu/cpu_view_tests.rs (THE-844): TEST-ONLY cfg(not(linux))
+# proves the unsupported frequency collector reports NotOnThisOs through
+# coverage and both renderers; the renderer itself is platform-free.
+monitor/tabs/cpu/cpu_view_tests.rs
+# repo_index.rs (THE-376): TEST-ONLY cfg(unix) fixtures build non-UTF-8 and
+# newline/tab-bearing file names, which need std::os::unix::ffi or are not
+# legal Windows names. Production validation adds one cfg!(windows) rule
+# (backslash/drive-letter paths) evaluated as data, not a #[cfg] arm.
+repo_index.rs

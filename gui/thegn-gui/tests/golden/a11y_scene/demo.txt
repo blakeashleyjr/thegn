@@ -1,0 +1,77 @@
+window "thegn"
+  status "Keyboard mode" [live] = "Normal"
+  group "Masthead"
+    button "Open command palette" (actionable)
+    button "Enter TUI mode" (actionable)
+    button "Toggle sidebar" [expanded] (actionable)
+    button "Toggle details panel" [expanded] (actionable)
+  group "Sidebar"
+    tree "Projects, worktrees and sessions"
+      treeitem "Project muse, 2 worktrees" [expanded] (actionable)
+        treeitem "Worktree main, 0 live sessions" (actionable)
+          button "New session in worktree main" (actionable)
+          treeitem "Session cargo · test-9d0c, Exited" (actionable)
+        treeitem "Worktree feat/agent-session, 1 live session" (actionable)
+          button "New session in worktree feat/agent-session" (actionable)
+          treeitem "Session zsh · shell-0001, Live" (actionable)
+      treeitem "Project thegn, 3 worktrees" [expanded] (actionable)
+        treeitem "Worktree main, 1 live session" (actionable)
+          button "New session in worktree main" (actionable)
+          treeitem "Session btop · top-a1b2, Live" (actionable)
+        treeitem "Worktree tg/merry-stream, 2 live sessions" [selected] (actionable)
+          button "New session in worktree tg/merry-stream" (actionable)
+          treeitem "Session claude · agent-2c91, Active" (actionable)
+          treeitem "Session cargo · build-7f3a, Live" (actionable)
+        treeitem "Worktree tg/quiet-river, 1 live session" (actionable)
+          button "New session in worktree tg/quiet-river" (actionable)
+          treeitem "Session tail · logs-55e0, Live" (actionable)
+  tablist "Tabs"
+    tab "cargo · build-7f3a" [selected] (actionable)
+    button "Close tab cargo · build-7f3a" (actionable)
+    button "New tab" (actionable)
+  group "Terminal panes"
+    group "Terminal: cargo · build-7f3a" [focused] (actionable) -- "Observer terminal: output is readable; keyboard input is not sent to this program."
+      button "Pane interaction mode: observer, keys do not reach the program" (actionable)
+      button "Fit terminal to pane, cargo · build-7f3a" (actionable)
+      button "Split pane right, cargo · build-7f3a" (actionable)
+      button "Split pane down, cargo · build-7f3a" (actionable)
+      button "Close pane, cargo · build-7f3a" (actionable)
+      log "cargo · build-7f3a output" [focused] (29 lines)
+        | $ cargo build --release
+        |    Compiling proc-macro2 v0.20.2
+        |    Compiling unicode-ident v0.6.8
+        |    Compiling quote v0.28.10
+      text "Cursor at row 16, column 1"
+  group "Details panel"
+    text "Worktree panel"
+    button "Open full diff…" (actionable)
+    button "Fetch" (actionable)
+    button "Pull" (actionable)
+    button "Push" (actionable)
+    button "Unstage all" [disabled] -- "unavailable: this daemon has no git index controls (git-index.v1)"
+    button "gui/thegn-gui/src/app.rs, unstaged modified" (actionable)
+    button "Stage gui/thegn-gui/src/app.rs" (actionable)
+    button "gui/thegn-gui/src/view.rs, unstaged modified" (actionable)
+    button "Stage gui/thegn-gui/src/view.rs" (actionable)
+    button "gui/thegn-gui/src/layout.rs, staged added" (actionable)
+    button "Unstage gui/thegn-gui/src/layout.rs" [disabled]
+    button "gui/web/index.html, untracked" (actionable)
+    button "Stage gui/web/index.html" (actionable)
+    button "Pull request #2171, feat(gui): native client shell, draft" (actionable)
+    button "ci / lint, success" (actionable)
+    button "ci / test, in_progress" (actionable)
+    button "ci / smoke, queued" (actionable)
+    text "WORKTREE"
+    text "tg/merry-stream"
+    text "/home/demo/code/thegn/merry-stream"
+    text "CHANGES"
+    text "1 staged · 3 unstaged"
+    text "· M gui/thegn-gui/src/app.rs"
+    text "+"
+    ... 14 more text lines
+  group "Status bar"
+    text "build-7f3a  100×30"
+    text "OBSERVER NORMAL"
+  group "Resize handles"
+    splitter "Resize sidebar" (actionable)
+    splitter "Resize details panel" (actionable)

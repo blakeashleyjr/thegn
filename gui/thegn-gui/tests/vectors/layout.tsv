@@ -1,0 +1,43 @@
+# Keyboard layout vectors: what the platform reported for a key press -> the bytes the program
+# receives. Goes through `thegn_gui::keys::resolve` (the layer that decides TEXT vs CHORD:
+# AltGr, Windows' Ctrl+Alt, macOS Option, Ctrl on a non-Latin layout, dead keys) and then through
+# `App::update(UiEvent::Key)` into a normal-mode interactive pane (`tests/input_vectors.rs`).
+#
+# Columns (TAB-separated):
+#   host     mac | windows | other        (thegn_gui::keys::Host)
+#   meta     1 when `option_as_meta` is set, else 0
+#   mods     - or a + joined list of shift ctrl alt altgr super   (the modifiers in force)
+#   key      the logical key: char:<c> | char:space | Enter | Tab | ... | - (a dead/compose result)
+#   text     the text the layout committed (`-` for none; `space` for " ")
+#   phys     the US-layout character of the PHYSICAL key (`-` when unknown)
+#   expect   bytes in lowercase hex, or `-` when the app consumes the press. `xfail:<expect>` marks a
+#            KNOWN BUG: the vector states the right answer, the test requires that the app still
+#            gets it wrong (so fixing the bug fails the test until the marker is removed)
+#   source   why
+other	0	altgr	char:\	\	-	5c	German AltGr+ß types a backslash. AltGr is a layer, not a chord: it types its character, never ESC-prefixed
+other	0	altgr	char:@	@	-	40	AltGr+q types @. AltGr is a layer, not a chord: it types its character, never ESC-prefixed
+other	0	altgr	char:ą	ą	-	c485	Polish AltGr+a types ą. AltGr is a layer, not a chord: it types its character, never ESC-prefixed
+other	0	altgr	char:{	{	-	7b	German AltGr+7 types {. AltGr is a layer, not a chord: it types its character, never ESC-prefixed
+other	0	altgr	char:~	~	-	7e	AltGr+] types ~
+windows	0	ctrl+alt	char:@	@	-	40	Windows reports AltGr as Ctrl+Alt; with committed text it is the layer, not Ctrl+Alt
+windows	0	ctrl+alt+altgr	char:\	\	-	5c	Windows AltGr: Control + Alt + AltGraph all set
+mac	0	alt	char:¬	¬	l	c2ac	macOS Option types characters (Option+L is ¬) as in every Mac terminal
+mac	0	alt	char:ß	ß	s	c39f	Option+S is ß
+mac	1	alt	char:¬	¬	l	1b6c	option_as_meta: Option+L is ESC l (the physical letter, not the glyph)
+mac	1	alt	char:b	b	b	1b62	option_as_meta: Alt+b = backward-word
+other	0	alt	char:b	b	b	1b62	Alt+b is ESC-prefixed on Linux/Windows
+other	0	ctrl	char:с	-	c	03	Cyrillic layout: Ctrl+С is Ctrl+C (the physical key), so 0x03
+other	0	ctrl	char:ф	-	a	01	Cyrillic layout: Ctrl+Ф is Ctrl+A
+other	0	ctrl	char:c	-	c	03	Ctrl+c
+other	0	ctrl+shift	char:C	-	c	-	Ctrl+Shift+C is copy: the Ctrl+Shift family is reserved and never sent (G8 bug 5, fixed)
+other	0	-	-	é	-	c3a9	a dead-key / compose result arrives as text only
+other	0	-	-	ñ	-	c3b1	compose result
+other	0	shift	char:A	A	a	41	Shift is already in the text
+other	0	shift	Tab	-	-	1b5b5a	Shift+Tab is CSI Z
+other	0	-	char:space	space	-	20	Space
+other	0	ctrl	char:space	-	-	00	Ctrl+Space is NUL
+other	0	alt	Backspace	-	-	1b7f	Alt+Backspace
+other	0	ctrl	Backspace	-	-	08	Ctrl+Backspace is BS
+other	0	alt	Enter	-	-	1b0d	Alt+Enter
+other	0	-	char:-	-	-	2d	minus
+other	0	altgr	char:€	€	-	e282ac	AltGr+E types the euro sign
