@@ -80,6 +80,21 @@ pub fn heading_for_section(headings: &[(usize, String)], key: &str, label: &str)
     })
 }
 
+/// The loop's shared registry once it has loaded, else a fresh build for
+/// `cfg`. Building parses and validates every embedded page, so event-loop
+/// callers reuse the registry they already hold (rebuilt on config reload)
+/// instead of building their own copy on each palette open or topic jump.
+pub fn loaded_or_build(
+    reg: &Arc<HelpRegistry>,
+    cfg: &thegn_core::config::Config,
+) -> Arc<HelpRegistry> {
+    if reg.page("index").is_some() {
+        Arc::clone(reg)
+    } else {
+        Arc::new(pages::registry_logged(cfg))
+    }
+}
+
 /// Open the overlay at the page for whatever has focus right now.
 pub fn open(
     reg: &Arc<HelpRegistry>,
@@ -171,6 +186,23 @@ mod tests {
             7
         );
         assert_eq!(anchor_at(&headings, 1), None);
+    }
+
+    #[test]
+    fn loaded_registry_is_reused_instead_of_rebuilt() {
+        let cfg = thegn_core::config::Config::default();
+        let (reg, errors) =
+            HelpRegistry::build(&["---\nid: index\ntitle: Probe\n---\n# Probe\n"], &[]);
+        assert!(errors.is_empty(), "{errors:?}");
+        let loaded = Arc::new(reg);
+        let reused = loaded_or_build(&loaded, &cfg);
+        assert!(Arc::ptr_eq(&reused, &loaded), "a loaded registry is shared");
+        assert!(reused.page("keybindings").is_none(), "no rebuild happened");
+
+        let empty = Arc::new(HelpRegistry::default());
+        let built = loaded_or_build(&empty, &cfg);
+        assert!(!Arc::ptr_eq(&built, &empty));
+        assert!(built.page("index").is_some() && built.page("keybindings").is_some());
     }
 
     #[test]

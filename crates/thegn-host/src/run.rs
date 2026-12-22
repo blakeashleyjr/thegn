@@ -26144,8 +26144,12 @@ async fn event_loop<T: Terminal>(
                                     dirty = true;
                                     continue;
                                 } else if let Some(page) = key.strip_prefix("help:") {
-                                    let registry =
-                                        crate::help::pages::registry_logged(&current_config);
+                                    // Reuse the loop's registry: rebuilding parses
+                                    // every embedded page on the event loop.
+                                    let registry = crate::help::loaded_or_build(
+                                        &help_registry,
+                                        &current_config,
+                                    );
                                     if registry.page(page).is_some() {
                                         let badge = crate::keymap::chord_hint_for_mode_with_layers(
                                             "help",
@@ -26154,7 +26158,7 @@ async fn event_loop<T: Terminal>(
                                         )
                                         .unwrap_or_else(|| "help".to_string());
                                         help_overlay = Some(crate::help::HelpOverlay::new(
-                                            std::sync::Arc::new(registry),
+                                            registry,
                                             page.to_string(),
                                             badge,
                                         ));
@@ -30876,7 +30880,12 @@ async fn event_loop<T: Terminal>(
                                 let (generation, rows) = palette_db_cache.begin(
                                     key.clone(),
                                     run_palette_db::PaletteRows::Items(
-                                        crate::palette::build_palette_seed(&session, &cfg, &issues),
+                                        crate::palette::build_palette_seed(
+                                            &session,
+                                            &cfg,
+                                            &issues,
+                                            &help_registry,
+                                        ),
                                     ),
                                 );
                                 let run_palette_db::PaletteRows::Items(mut items) = rows else {
