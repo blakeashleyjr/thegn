@@ -39,6 +39,8 @@ pub fn recipe_name(recipe: Recipe) -> &'static str {
     match recipe {
         Recipe::CargoBuild => "cargo-build",
         Recipe::CargoTest => "cargo-test",
+        Recipe::CargoClippy => "cargo-clippy",
+        Recipe::CargoNextest => "cargo-nextest",
     }
 }
 
@@ -348,7 +350,12 @@ mod tests {
     #[test]
     fn a_pinned_spec_is_valid_for_every_recipe_and_carries_the_deadline() {
         let digest = Digest::of(b"tree");
-        for recipe in [Recipe::CargoBuild, Recipe::CargoTest] {
+        for recipe in [
+            Recipe::CargoBuild,
+            Recipe::CargoTest,
+            Recipe::CargoClippy,
+            Recipe::CargoNextest,
+        ] {
             let spec = pinned_spec("sprites-ci", recipe, &digest, Duration::from_secs(90)).unwrap();
             assert_eq!(spec.runner.as_deref(), Some("sprites-ci"));
             assert_eq!(spec.recipe, Some(recipe));

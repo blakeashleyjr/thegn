@@ -1,0 +1,4 @@
+window "thegn"
+  dialog "Discard changes?" [modal] -- "This cannot be undone. 1 file in /home/demo/code/thegn/main will be discarded: src/main.rs (tracked: restored from HEAD; refused if it has staged changes)"
+    button "Cancel" [focused, default] (actionable)
+    button "Discard file" (actionable)

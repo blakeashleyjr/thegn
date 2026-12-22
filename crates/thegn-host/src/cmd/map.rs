@@ -38,12 +38,18 @@ pub fn run(
         emit_json(&serde_json::json!({
             "worktree": root.to_string_lossy(),
             "has_indexable_files": load.has_ts_files,
+            "available": load.unavailable.is_none(),
+            "message": load.unavailable.as_ref().map(ToString::to_string),
             "partial": load.map.partial(),
             "total": load.map.total(),
             "shown": rows.len(),
             "rows": rows,
         }))?;
         return Ok(());
+    }
+
+    if let Some(message) = load.unavailable {
+        anyhow::bail!("semantic map unavailable: {message}");
     }
 
     if !load.has_ts_files {

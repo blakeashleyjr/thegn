@@ -746,6 +746,21 @@ fn sync_accounts(
     sync_accounts_with_generation(db, cfg, from, to, force, None, notify).changed()
 }
 
+/// Refresh the configured provider cache before a daemon calendar view reads
+/// it. This deliberately reuses the TUI's provider router, TTL and admission
+/// policy; the view builder does not fork a second provider implementation.
+pub(crate) fn sync_for_view(db: &Db, cfg: &CalendarConfig) {
+    let home = home_zone(cfg);
+    let today = chrono::Utc::now().with_timezone(&home).date_naive();
+    let Ok((from, to)) = horizon(cfg, today) else {
+        return;
+    };
+    let outcome = sync_accounts_with_generation(db, cfg, from, to, false, None, &mut |_| {});
+    if let Some(accounts) = outcome.coalesced_accounts() {
+        wait_for_accounts(accounts, from, to);
+    }
+}
+
 fn sync_accounts_with_generation(
     db: &Db,
     cfg: &CalendarConfig,

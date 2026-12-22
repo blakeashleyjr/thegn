@@ -48,7 +48,9 @@ fn checked_offset(stdout: &str) -> Result<u64, String> {
         .map_err(|_| format!("offset query: unparsable size {answer:?}"))
 }
 
-/// Remote staging directory for in-flight archives.
+/// Remote staging directory for in-flight archives. The commands that create
+/// it and the archive run under `umask 077`: the local cache is owner-only, so
+/// the copy on a shared host must not be readable by its other users.
 const REMOTE_STAGE_DIR: &str = "$HOME/.cache/thegn/oci";
 /// No byte progress for this long ⇒ the transfer is stalled: kill + retryable.
 const STALL_LIMIT: Duration = Duration::from_secs(120);
@@ -239,7 +241,7 @@ pub(super) fn ssh_stream(
                     // || echo 0` turned that rejection into a silent offset of
                     // 0 — which re-appends a file that was already complete.
                     &format!(
-                        "mkdir -p -- {} && \
+                        "umask 077 && mkdir -p -- {} && \
                          if [ -f {} ]; then size=$(wc -c < {}) || exit $?; \
                          printf '%s\\n' \"$size\"; else printf '0\\n'; fi",
                         remote_parent_expr(&remote_partial),
@@ -280,20 +282,7 @@ pub(super) fn ssh_stream(
     }
 
     // Verify the assembled archive before anything trusts it.
-    let out = runner
-        .exec(
-            &format!(
-                "sha256sum -- {} | awk '{{print $1}}'",
-                remote_path_expr(&remote_partial)
-            ),
-            Duration::from_secs(300),
-        )
-        .map_err(|f| f.cerr("verify"))?;
-    if !out.ok {
-        return Err(out.cerr("verify"));
-    }
-    let remote_sha = Digest::from_hex(out.stdout.trim().lines().last().unwrap_or("").trim())
-        .map_err(|e| format!("verify: {e}"))?;
+    let remote_sha = sha256_file_remote(runner, &remote_partial)?;
     if remote_sha != archive_sha {
         // Corrupt assembly: discard so the retry restarts clean — retryable by
         // construction (the next attempt streams a fresh archive).
@@ -354,8 +343,10 @@ fn cat_append_with_limit(
     stall_limit: Duration,
 ) -> Result<(), ClassifiedErr> {
     use std::process::{Command, Stdio};
-    let argv =
-        runner.control_shell_argv(&format!("cat -- >> {}", remote_path_expr(remote_partial)));
+    let argv = runner.control_shell_argv(&format!(
+        "umask 077 && cat -- >> {}",
+        remote_path_expr(remote_partial)
+    ));
     let mut command = Command::new(&argv[0]);
     command
         .args(&argv[1..])
@@ -767,7 +758,14 @@ impl TransferStderr {
                             reader_permanent_255.store(true, Ordering::Relaxed);
                         }
                         if evidence.len() > 128 {
-                            evidence.drain(..evidence.len() - 64);
+                            // Cut on a character boundary: the lossy decode can
+                            // hold multi-byte text (localized or non-ASCII
+                            // stderr), and `String::drain` panics inside one.
+                            let mut cut = evidence.len() - 64;
+                            while !evidence.is_char_boundary(cut) {
+                                cut += 1;
+                            }
+                            evidence.drain(..cut);
                         }
                         let Ok(mut tail) = kept.lock() else { break };
                         tail.extend_from_slice(&buf[..n]);
@@ -865,7 +863,7 @@ fn rsync_append(
     total: u64,
     progress: &mut dyn FnMut(u64, Option<u64>),
 ) -> Result<(), ClassifiedErr> {
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
     let Placement::Ssh(p) = runner.placement() else {
         return Err("rsync delivery needs an ssh reach".into());
     };
@@ -877,19 +875,32 @@ fn rsync_append(
     // The remote path is under $HOME — rsync expands it remotely when
     // unquoted relative; strip the $HOME/ prefix into a relative path.
     let remote_rel = remote_partial.replace("$HOME/", "");
-    let mut command = Command::new("rsync");
+    let mut command = rsync_command(&ssh_cmd, tar, &rsync_remote(p, &remote_rel));
     command
-        .arg("--partial")
-        .arg("--inplace")
-        .arg("--info=progress2")
-        .arg("-e")
-        .arg(&ssh_cmd)
-        .arg(tar)
-        .arg(rsync_remote(p, &remote_rel))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     supervise_rsync_command(&mut command, total, progress, STALL_LIMIT)
+}
+
+/// The rsync invocation, pinned to the C locale. rsync groups the
+/// `--info=progress2` byte counter with the locale's separator (`1.234.567`
+/// where the decimal point is a comma); the progress reader only understands
+/// comma groups, so a localized counter would never appear to advance and the
+/// stall watchdog would kill a healthy transfer. The C locale also keeps the
+/// ssh and rsync diagnostics the error classifier matches in English.
+fn rsync_command(ssh_cmd: &str, tar: &Path, remote: &str) -> std::process::Command {
+    let mut command = std::process::Command::new("rsync");
+    command
+        .env("LC_ALL", "C")
+        .arg("--partial")
+        .arg("--inplace")
+        .arg("--info=progress2")
+        .arg("-e")
+        .arg(ssh_cmd)
+        .arg(tar)
+        .arg(remote);
+    command
 }
 
 fn parse_rsync_progress(line: &[u8]) -> Option<u64> {
@@ -972,6 +983,34 @@ fn rsync_remote(placement: &thegn_core::placement::SshPlacement, path: &str) -> 
     format!("{}:{path}", placement.file_transfer_host())
 }
 
+/// sha256 of a remote file with a bounded command deadline.
+fn sha256_file_remote(runner: &OciRunner, remote_path: &str) -> Result<Digest, ClassifiedErr> {
+    let out = runner
+        .exec(
+            &format!("sha256sum < {}", remote_path_expr(remote_path)),
+            Duration::from_secs(300),
+        )
+        .map_err(|f| f.cerr("verify"))?;
+    if !out.ok {
+        return Err(out.cerr("verify"));
+    }
+    Digest::from_hex(out.stdout.split_whitespace().next().unwrap_or(""))
+        .map_err(|e| ClassifiedErr::permanent(format!("verify: {e}")))
+}
+
+fn discard_remote_file(runner: &OciRunner, remote_path: &str, label: &str) -> Result<(), String> {
+    let out = runner
+        .exec(
+            &format!("rm -f -- {}", remote_path_expr(remote_path)),
+            Duration::from_secs(30),
+        )
+        .map_err(|f| f.msg(label))?;
+    if !out.ok {
+        return Err(out.msg(label));
+    }
+    Ok(())
+}
+
 /// Public seam kept for reuse by future volume-tarball delivery: stream any
 /// staged file to the host with offset resume (the image path above).
 pub fn stream_archive_over_ssh(
@@ -986,9 +1025,10 @@ pub fn stream_archive_over_ssh(
     let out = runner
         .exec(
             &format!(
-                "mkdir -p -- {parent_expr} && \
+                "umask 077 && mkdir -p -- {parent_expr} && \
                  if [ -f {path_expr} ]; then size=$(wc -c < {path_expr}) || exit $?; \
-                 printf '%s\\n' \"$size\"; else printf '0\\n'; fi"
+                 printf 'present\\n%s\\n' \"$size\"; \
+                 else printf 'missing\\n0\\n'; fi"
             ),
             Duration::from_secs(30),
         )
@@ -1009,32 +1049,58 @@ fn stream_archive_from_probe(
     if !out.ok {
         return Err(out.msg("offset query"));
     }
-    let path_expr = remote_path_expr(remote_path);
+    let mut destination_exists = out.stdout.lines().next() == Some("present");
     let mut offset = checked_offset(&out.stdout)?;
+    let local_sha = sha256_file_local(local)?;
+    let mut used_clean_resend = false;
     if offset > total {
         // A stale, longer file from a different source: it can never become
         // this file by appending, so restart clean rather than report done.
-        let out = runner
-            .exec(&format!("rm -f -- {path_expr}"), Duration::from_secs(30))
-            .map_err(|f| f.msg("stale remote discard"))?;
-        if !out.ok {
-            return Err(out.msg("stale remote discard"));
-        }
+        discard_remote_file(runner, remote_path, "stale remote discard")?;
+        destination_exists = false;
         offset = 0;
+        used_clean_resend = true;
     }
-    if offset == total {
-        if total == 0 {
-            let out = runner
-                .exec(&format!(": > {path_expr}"), Duration::from_secs(30))
-                .map_err(|f| f.msg("empty destination creation"))?;
-            if !out.ok {
-                return Err(out.msg("empty destination creation"));
-            }
+    if offset == total && (total > 0 || destination_exists) {
+        if sha256_file_remote(runner, remote_path).map_err(|error| error.msg)? == local_sha {
+            progress(total, Some(total));
+            return Ok(());
         }
-        progress(total, Some(total));
+        discard_remote_file(runner, remote_path, "mismatched remote discard")?;
+        offset = 0;
+        used_clean_resend = true;
+    }
+    if offset < total || total == 0 {
+        cat_append(runner, local, remote_path, offset, total, progress).map_err(|e| e.msg)?;
+    }
+    if sha256_file_remote(runner, remote_path).map_err(|error| error.msg)? == local_sha {
+        if total == 0 {
+            progress(0, Some(0));
+        }
         return Ok(());
     }
-    cat_append(runner, local, remote_path, offset, total, progress).map_err(|e| e.msg)
+    if used_clean_resend {
+        discard_remote_file(runner, remote_path, "unverified resend discard")?;
+        return Err("verify: clean resend hash mismatch".into());
+    }
+
+    // A resumed prefix may have been corrupted. Discard it and make one clean
+    // transfer attempt before returning a checksum failure.
+    discard_remote_file(runner, remote_path, "corrupt remote discard")?;
+    cat_append(runner, local, remote_path, 0, total, progress).map_err(|e| e.msg)?;
+    let resent_sha = sha256_file_remote(runner, remote_path).map_err(|error| error.msg)?;
+    if resent_sha != local_sha {
+        discard_remote_file(runner, remote_path, "unverified resend discard")?;
+        return Err(format!(
+            "verify: clean resend hash mismatch (want {}, got {})",
+            local_sha.short(),
+            resent_sha.short()
+        ));
+    }
+    if total == 0 {
+        progress(0, Some(0));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1138,6 +1204,35 @@ mod tests {
             thegn_core::transport_error::ErrorClass::Permanent
         );
         assert!(error.msg.contains("latest diagnostic"), "{}", error.msg);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stderr_tail_survives_multibyte_text_across_the_evidence_window() {
+        // 202 bytes whose trim point (len - 64) lands inside a two-byte
+        // character; the unfixed trim panicked the stderr reader there, which
+        // stopped the drain and lost every later diagnostic.
+        let noise = format!("a{}b", "\u{e9}".repeat(100));
+        let mut command = fake_command(&format!(
+            "printf '%s' '{noise}' >&2; sleep 0.1; \\
+             printf 'latest diagnostic\\n' >&2; exit 1"
+        ));
+        let error =
+            supervise_rsync_command(&mut command, 0, &mut |_, _| {}, Duration::from_secs(30))
+                .expect_err("fake rsync exits unsuccessfully");
+        assert!(error.msg.contains("latest diagnostic"), "{}", error.msg);
+    }
+
+    #[test]
+    fn rsync_command_pins_the_c_locale_for_its_progress_counter() {
+        let command = rsync_command("ssh", Path::new("/tmp/image.tar"), "build-host-1:x.partial");
+        let locale = command
+            .get_envs()
+            .find(|(key, _)| *key == std::ffi::OsStr::new("LC_ALL"))
+            .and_then(|(_, value)| value);
+        assert_eq!(locale, Some(std::ffi::OsStr::new("C")));
+        // A localized counter is exactly what the reader cannot follow.
+        assert_eq!(parse_rsync_progress(b"1,234,567"), Some(1_234_567));
     }
 
     #[cfg(unix)]
@@ -1859,6 +1954,71 @@ mod tests {
     }
 
     #[test]
+    fn stream_archive_over_ssh_replaces_a_same_size_mismatch() {
+        let dir = tmpdir("same-size-mismatch");
+        let src = dir.join("src.bin");
+        let payload = b"verified archive bytes".to_vec();
+        std::fs::write(&src, &payload).unwrap();
+        let dst = dir.join("dst.tar");
+        std::fs::write(&dst, vec![9u8; payload.len()]).unwrap();
+
+        stream_archive_over_ssh(
+            &local_runner(),
+            &src,
+            &dst.to_string_lossy(),
+            &mut |_, _| {},
+        )
+        .expect("same-size mismatch is replaced");
+
+        assert_eq!(std::fs::read(&dst).unwrap(), payload);
+    }
+
+    #[test]
+    fn stream_archive_over_ssh_resumes_a_valid_shorter_prefix() {
+        let dir = tmpdir("valid-short-prefix");
+        let src = dir.join("src.bin");
+        let payload = b"verified archive bytes".to_vec();
+        std::fs::write(&src, &payload).unwrap();
+        let dst = dir.join("dst.tar");
+        std::fs::write(&dst, &payload[..8]).unwrap();
+        let witness = dir.join("partial-witness");
+        std::fs::hard_link(&dst, &witness).unwrap();
+
+        stream_archive_over_ssh(
+            &local_runner(),
+            &src,
+            &dst.to_string_lossy(),
+            &mut |_, _| {},
+        )
+        .expect("valid prefix resumes");
+
+        assert_eq!(std::fs::read(&dst).unwrap(), payload);
+        assert_eq!(std::fs::read(&witness).unwrap(), payload);
+    }
+
+    #[test]
+    fn stream_archive_over_ssh_restarts_from_zero_for_a_corrupt_prefix() {
+        let dir = tmpdir("corrupt-short-prefix");
+        let src = dir.join("src.bin");
+        let payload = b"verified archive bytes".to_vec();
+        std::fs::write(&src, &payload).unwrap();
+        let dst = dir.join("dst.tar");
+        let mut corrupt_prefix = payload[..8].to_vec();
+        corrupt_prefix[0] ^= 0xff;
+        std::fs::write(&dst, corrupt_prefix).unwrap();
+
+        stream_archive_over_ssh(
+            &local_runner(),
+            &src,
+            &dst.to_string_lossy(),
+            &mut |_, _| {},
+        )
+        .expect("corrupt prefix is discarded and resent");
+
+        assert_eq!(std::fs::read(&dst).unwrap(), payload);
+    }
+
+    #[test]
     fn stream_archive_over_ssh_treats_destination_as_literal_shell_path() {
         let dir = tmpdir("literal-destination");
         let src = dir.join("src.bin");
@@ -1881,6 +2041,92 @@ mod tests {
         assert_eq!(std::fs::read(&neighbor).unwrap(), b"keep me".to_vec());
     }
 
+    /// The staged copy lands on a host other users may share: neither the
+    /// staging directory nor the archive may be group/world accessible.
+    #[cfg(unix)]
+    #[test]
+    fn stream_archive_over_ssh_creates_owner_only_destination() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tmpdir("private-destination");
+        let src = dir.join("src.bin");
+        std::fs::write(&src, b"archive bytes").unwrap();
+        let stage = dir.join("stage");
+        let dst = stage.join("archive.tar");
+
+        stream_archive_over_ssh(
+            &local_runner(),
+            &src,
+            &dst.to_string_lossy(),
+            &mut |_, _| {},
+        )
+        .expect("fresh destination is streamed");
+
+        assert_eq!(std::fs::read(&dst).unwrap(), b"archive bytes".to_vec());
+        for path in [&stage, &dst] {
+            let mode = std::fs::metadata(path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o077, 0, "{path:?} has mode {mode:o}");
+        }
+    }
+
+    #[test]
+    fn stream_archive_over_ssh_verifies_destination_with_backslash_and_newline() {
+        let dir = tmpdir("escaped-destination");
+        let src = dir.join("src.bin");
+        let payload = b"replacement archive".to_vec();
+        std::fs::write(&src, &payload).unwrap();
+        let dst = format!("{}\\\narchive.tar", dir.display());
+        std::fs::write(&dst, vec![9u8; payload.len() + 1]).unwrap();
+
+        stream_archive_over_ssh(&local_runner(), &src, &dst, &mut |_, _| {})
+            .expect("escaped literal destination is replaced and verified");
+
+        assert_eq!(std::fs::read(&dst).unwrap(), payload);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stream_archive_over_ssh_hashes_the_exact_non_utf8_source_path() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let dir = tmpdir("non-utf8-source");
+        let src = dir.join(std::ffi::OsString::from_vec(b"source-\xff.bin".to_vec()));
+        let payload = b"source at the original non-UTF-8 path".to_vec();
+        std::fs::write(&src, &payload).unwrap();
+        let dst = dir.join("dst.tar");
+
+        stream_archive_over_ssh(
+            &local_runner(),
+            &src,
+            &dst.to_string_lossy(),
+            &mut |_, _| {},
+        )
+        .expect("exact non-UTF-8 source path is hashed and transferred");
+
+        assert_eq!(std::fs::read(&dst).unwrap(), payload);
+    }
+
+    #[test]
+    fn stream_archive_over_ssh_hashes_a_dash_prefixed_relative_source() {
+        let dir = tmpdir("dash-source");
+        let src = PathBuf::from(format!("-tg-stream-source-{}.bin", std::process::id()));
+        let payload = b"source whose relative name starts with a dash".to_vec();
+        std::fs::write(&src, &payload).unwrap();
+        let dst = dir.join("dst.tar");
+
+        let result = stream_archive_over_ssh(
+            &local_runner(),
+            &src,
+            &dst.to_string_lossy(),
+            &mut |_, _| {},
+        );
+        let transferred = std::fs::read(&dst);
+        let cleanup = std::fs::remove_file(&src);
+
+        result.expect("dash-prefixed source is passed as a literal pathname");
+        assert_eq!(transferred.unwrap(), payload);
+        cleanup.expect("temporary relative source is removed");
+    }
+
     #[test]
     fn stream_archive_over_ssh_replaces_stale_destination_with_empty_file() {
         let dir = tmpdir("empty-source");
@@ -1889,15 +2135,42 @@ mod tests {
         let dst = dir.join("dst.tar");
         std::fs::write(&dst, b"old nonempty archive").unwrap();
 
+        let mut done_at = None;
         stream_archive_over_ssh(
             &local_runner(),
             &src,
             &dst.to_string_lossy(),
-            &mut |_, _| {},
+            &mut |done, total| done_at = Some((done, total)),
         )
         .expect("empty source replaces stale destination");
 
         assert_eq!(std::fs::read(&dst).unwrap(), Vec::<u8>::new());
+        assert_eq!(done_at, Some((0, Some(0))));
+
+        let witness = dir.join("empty-witness");
+        std::fs::hard_link(&dst, &witness).unwrap();
+        #[cfg(unix)]
+        let original_identity = {
+            use std::os::unix::fs::MetadataExt;
+            let metadata = std::fs::metadata(&dst).unwrap();
+            (metadata.dev(), metadata.ino())
+        };
+        let mut reused_completion = None;
+        stream_archive_over_ssh(
+            &local_runner(),
+            &src,
+            &dst.to_string_lossy(),
+            &mut |done, total| reused_completion = Some((done, total)),
+        )
+        .expect("matching empty destination is reused");
+        assert_eq!(reused_completion, Some((0, Some(0))));
+        assert_eq!(std::fs::read(&witness).unwrap(), Vec::<u8>::new());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let metadata = std::fs::metadata(&dst).unwrap();
+            assert_eq!((metadata.dev(), metadata.ino()), original_identity);
+        }
     }
 
     #[test]
@@ -1993,6 +2266,14 @@ mod tests {
         assert!(ticks > 0);
 
         // Complete file already there: a no-op that still reports completion.
+        let witness = dir.join("complete-witness");
+        std::fs::hard_link(&dst, &witness).unwrap();
+        #[cfg(unix)]
+        let original_identity = {
+            use std::os::unix::fs::MetadataExt;
+            let metadata = std::fs::metadata(&dst).unwrap();
+            (metadata.dev(), metadata.ino())
+        };
         let mut done_at = None;
         stream_archive_over_ssh(
             &local_runner(),
@@ -2005,5 +2286,12 @@ mod tests {
         .expect("idempotent re-run");
         assert_eq!(done_at, Some(payload.len() as u64));
         assert_eq!(std::fs::read(&dst).unwrap(), payload, "not double-appended");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let metadata = std::fs::metadata(&dst).unwrap();
+            assert_eq!((metadata.dev(), metadata.ino()), original_identity);
+        }
+        assert_eq!(std::fs::read(&witness).unwrap(), payload);
     }
 }

@@ -77,12 +77,7 @@ impl GitHubIssuesBackend {
             Err(RunError::Cancelled) => Err(IssueError::Subprocess("gh call cancelled".into())),
             Err(RunError::Exit { code, stderr }) => {
                 let msg = gh_run::redact(&stderr);
-                let lower = stderr.to_ascii_lowercase();
-                if lower.contains("gh auth login")
-                    || lower.contains("http 401")
-                    || lower.contains("authentication")
-                    || lower.contains("not logged in")
-                {
+                if is_auth_failure_stderr(&stderr) {
                     Err(IssueError::Auth(msg))
                 } else {
                     let code = code.map_or_else(|| "signal".to_owned(), |c| c.to_string());
@@ -213,6 +208,26 @@ const LOCAL_LOOKUP_LIMITS: Limits = Limits {
     max_stderr: 4 * 1024,
 };
 
+/// Whether `gh` stderr reports a definite authentication failure rather than
+/// a timeout or a transient transport/API error.
+fn is_auth_failure_stderr(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("gh auth login")
+        || lower.contains("http 401")
+        || lower.contains("authentication")
+        || lower.contains("not logged in")
+}
+
+/// Whether a `gh auth status --hostname` run proves the host has no usable
+/// authentication. Timeouts, I/O errors and other nonzero exits can be
+/// transient network failures and must be retried for later remotes.
+fn auth_status_confirms_no_auth(err: &RunError) -> bool {
+    match err {
+        RunError::Exit { stderr, .. } => is_auth_failure_stderr(stderr),
+        _ => false,
+    }
+}
+
 /// The non-github.com host `gh` would resolve the repository in `dir` to, or
 /// `None` (github.com, or nothing usable) to keep the default. Uses
 /// `git remote -v`, which applies Git URL rewrites like `gh`'s remote reader,
@@ -221,6 +236,14 @@ const LOCAL_LOOKUP_LIMITS: Limits = Limits {
 async fn worktree_remote_host(
     dir: &std::path::Path,
     gh_program: Option<&std::ffi::OsStr>,
+) -> Option<String> {
+    worktree_remote_host_with_ssh(dir, gh_program, std::ffi::OsStr::new("ssh")).await
+}
+
+async fn worktree_remote_host_with_ssh(
+    dir: &std::path::Path,
+    gh_program: Option<&std::ffi::OsStr>,
+    ssh_program: &std::ffi::OsStr,
 ) -> Option<String> {
     // `git_cmd` scrubs inherited GIT_DIR & co so the lookup reads `dir`'s repo.
     let mut git = thegn_core::util::git_cmd(dir);
@@ -231,13 +254,28 @@ async fn worktree_remote_host(
     let resolved_output = gh_run::run(git, LOCAL_LOOKUP_LIMITS)
         .await
         .unwrap_or_default();
+    // Remotes commonly share one host (origin, upstream and forks). Remember
+    // only definitive unauthenticated-host answers (not timeouts or transient
+    // errors), and only after `ssh -G` resolved an SSH alias, so a failed
+    // resolution is retried for later remotes. An SSH name may be an
+    // `ssh_config` alias, so it is compared exactly.
+    let mut rejected: Vec<(String, bool)> = Vec::new();
     for url in pick_gh_remote_candidates(&remote_output, &resolved_output) {
         let (mut host, ssh) = match remote_url_host(&url) {
             Some(remote) => remote,
             None => continue,
         };
+        let probe = if ssh {
+            (host.clone(), true)
+        } else {
+            (host.to_ascii_lowercase(), false)
+        };
+        if rejected.contains(&probe) {
+            continue;
+        }
+        let mut probe_host_resolved = !ssh;
         if ssh {
-            let mut cmd = Command::new("ssh");
+            let mut cmd = Command::new(ssh_program);
             cmd.args(["-G", "--", &host]).current_dir(dir);
             if let Ok(out) = gh_run::run(cmd, LOCAL_LOOKUP_LIMITS).await
                 && let Some(resolved) = out
@@ -247,6 +285,7 @@ async fn worktree_remote_host(
                     .filter(|h| !h.is_empty())
             {
                 host = resolved.to_owned();
+                probe_host_resolved = true;
             }
         }
         let mut cmd = match gh_program {
@@ -259,8 +298,15 @@ async fn worktree_remote_host(
             host.to_ascii_lowercase().as_str(),
             "github.com" | "ssh.github.com"
         );
-        if host_is_default || gh_run::run(cmd, LOCAL_LOOKUP_LIMITS).await.is_ok() {
+        if host_is_default {
             return normalize_remote_host(&host);
+        }
+        match gh_run::run(cmd, LOCAL_LOOKUP_LIMITS).await {
+            Ok(_) => return normalize_remote_host(&host),
+            Err(err) if probe_host_resolved && auth_status_confirms_no_auth(&err) => {
+                rejected.push(probe);
+            }
+            Err(_) => {}
         }
     }
     None

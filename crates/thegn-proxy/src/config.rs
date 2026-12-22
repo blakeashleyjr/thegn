@@ -86,7 +86,7 @@ pub fn build(cfg: &ModelProxyConfig) -> Result<ProxyConfig> {
             .collect(),
     };
 
-    let last_resort = cfg.last_resort || cfg.routes.iter().any(|r| r.last_resort);
+    let last_resort = cfg.last_resort;
 
     Ok(ProxyConfig {
         listen,
@@ -411,6 +411,38 @@ mod tests {
         let pc = build(&c).unwrap();
         // The reserved provider's lane is dropped.
         assert!(pc.routes[0].priority.is_empty());
+    }
+
+    #[test]
+    fn route_last_resort_stays_per_route() {
+        let mut c = base_cfg();
+        c.providers.push(ProviderEntry {
+            name: "local".into(),
+            base_url: "http://127.0.0.1:11434/v1".into(),
+            subscription: true,
+            ..Default::default()
+        });
+        c.routes.push(RouteEntry {
+            name: "standard".into(),
+            backends: vec![RouteBackend {
+                provider: "local".into(),
+                model: "m1".into(),
+            }],
+            last_resort: true,
+            ..Default::default()
+        });
+        c.routes.push(RouteEntry {
+            name: "free".into(),
+            backends: vec![RouteBackend {
+                provider: "local".into(),
+                model: "m2".into(),
+            }],
+            ..Default::default()
+        });
+        let runtime = build(&c).unwrap();
+        assert!(!runtime.last_resort);
+        assert!(runtime.routes[0].last_resort);
+        assert!(!runtime.routes[1].last_resort);
     }
 
     #[test]

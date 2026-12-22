@@ -27,12 +27,12 @@ gauge is amber in the overlay and the panel too:
   the peaking account when several accounts are visible. Click it, or select it
   and press Enter, to open the overlay.
 - **`Alt-u`** (or the palette's _AI account usage_, action `open-usage`) opens
-  the overlay: accounts grouped in `[usage] providers` order, with each
-  provider's accounts sorted by highest usage first. Every reported window has
-  a 24-cell bar, percent, reset countdown, and identity facts. Stale rows are
-  dimmed and marked with their last successful fetch age. When every Claude
-  account is consent-off, the group collapses to one banner explaining how to
-  enable live fetch.
+  the overlay. Its overview uses one row per account, sorted globally by the
+  peak window's usage; loading and unavailable accounts follow reporting
+  accounts. Each row shows the account, provider, plan/state, peak window,
+  compact gauge, percentage, and reset. Stale rows are dimmed and include
+  their last successful fetch age. When every Claude account is consent-off,
+  a banner explains how to enable live fetch.
 - **System ▸ Usage** in the panel is the docked version. It widens: at the
   resting width one row per account showing its worst limit, at half width
   every limit, and at full width the account's identity as a single facts line
@@ -40,9 +40,8 @@ gauge is amber in the overlay and the panel too:
   `7-day window`, `5-hour window` — rather than provider shorthand. `r`
   re-gathers now instead of waiting out the poll interval.
 
-Accounts stay grouped in provider order, while the accounts within each group
-sort by usage and state; a hotter account moves to the top of its group.
-Press `t` in the overlay to show or hide accounts listed in `[usage] hidden`
+The System ▸ Usage panel retains configured provider grouping. Press `t` in the
+overlay to show or hide accounts listed in `[usage] hidden`
 for this session. Entries can be account labels or credential-home paths; the
 list is not changed by the toggle. When live fetch is off, press `n` in the
 overlay to review and confirm the one-time consent. Choosing `y` saves
@@ -106,12 +105,16 @@ it excludes one home, it doesn't say where the harness lives.
 
 ## Where the numbers come from
 
-**Codex** usage comes from the documented `account/rateLimits/read` RPC of the
-local `codex app-server`. thegn selects the app-server account with that
-account's configured `CODEX_HOME`; it does not inspect Codex credentials or
-contact OpenAI itself. Signed-out, missing, or unavailable app-server data is
-shown as unknown. OpenAI documents app-server authentication for local and
-open-source apps, not commercial or hosted services.
+**Codex** usage first comes from the latest local `token_count` rate-limit
+event in each admitted home under `CODEX_HOME`. The parser uses only quota
+windows and cumulative token counters; it does not put prompts, responses, or
+other session contents into the usage view. A window without `used_percent` is
+unknown, never zero. When local rollout data has no usable quota window,
+`[usage] allow_network = true` permits the documented `account/rateLimits/read`
+RPC through the local `codex app-server`. thegn does not inspect Codex
+credentials or contact OpenAI directly. OpenAI documents app-server
+authentication for local and open-source apps, not commercial or hosted
+services.
 
 **Claude** usage comes from the documented Claude Code status-line JSON. A
 status-line command receives the session JSON on stdin. Configure that command
@@ -230,6 +233,8 @@ transcripts)` when transcript data was omitted and the totals are a lower bound.
 empty `accounts`) and exits 0. JSON includes account identifiers (`email`,
 `org`) and the credential-home path (`home`); treat it as private machine and
 account metadata. It does not include credentials or transcript contents.
+The CLI gathers local sources when invoked; it is not the cached-only
+`usage.snapshot` control capability.
 
 ## Model-proxy spend
 

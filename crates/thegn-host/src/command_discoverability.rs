@@ -50,6 +50,7 @@ const ROOT_COVERAGE: &[(&str, &str)] = &[
     ("forward", "THE-2518"),
     ("sandbox-argv", "internal: provider invocation diagnostic"),
     ("events", "internal: event stream transport"),
+    ("views", "internal: view-topic inspection for the native client"),
     ("serve", "THE-2524 Connections"),
     ("session", "THE-2524 Connections"),
     ("attach", "THE-2524 Connections"),

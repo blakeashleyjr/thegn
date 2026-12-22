@@ -93,6 +93,12 @@ list SHALL remain capped. Clicking a visible workspace, worktree, or pane row
 SHALL perform its existing worktree focus action using the row's position in
 the scrolled table.
 
+#### Scenario: Folded worktrees without per-pane totals
+
+- **WHEN** the popup has no per-pane totals and folds worktrees that have no
+  reading
+- **THEN** the summary row SHALL call them unsampled, not idle
+
 #### Scenario: Portable process-tree totals include hidden descendants
 
 - **WHEN** a pane-owned process has descendants outside the displayed process
@@ -172,6 +178,13 @@ value, or an error. Failed reads of AMD GPU busy and memory-usage values MUST
 clear those values so stale data is not presented as a fresh sample.
 Threshold alerts on an absent metric MUST never fire and MUST never report
 recovery.
+
+#### Scenario: CPU frequency has no supported current reading
+
+- **WHEN** the platform has no shared CPU frequency reader, or no discovered
+  policy reports a current frequency
+- **THEN** the frequency surface shows its unavailable marker
+- **AND** it never substitutes zero or an unrelated CPU frequency value
 
 ### Requirement: Paging histories use only space occupied by visible sections
 

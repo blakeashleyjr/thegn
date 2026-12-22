@@ -1,0 +1,75 @@
+# Server image
+
+## ADDED Requirements
+
+### Requirement: Versioned server image
+
+The Nix flake SHALL expose a transferable Linux OCI archive as
+`.#thegn-server-image` on x86_64 Linux and Apple silicon macOS. The macOS output
+SHALL use a Linux builder and produce an archive that native Podman can load.
+The image SHALL contain the Iroh-enabled glibc `thegn`, the static
+`thegn-musl` worker discoverable as `/bin/thegn-musl`, git, gh, an SSH client,
+CA certificates, and tini. The image tag SHALL match the workspace version for
+the admitted release tag. The server process SHALL run as uid 1000 and use
+`/data` as its XDG state home.
+
+#### Scenario: Build the server image
+
+- **WHEN** a Linux builder or the Mac-accessible Linux-builder output builds
+  `.#thegn-server-image`
+- **THEN** the result is a loadable OCI archive tagged with the workspace
+  version and includes the server, discoverable bridge, and runtime tools
+
+### Requirement: Release-train image artifact
+
+The release train SHALL build the OCI archive from the immutable commit
+admitted for the release tag and retain it as an artifact. The artifact
+metadata SHALL bind its release tag, image version, archive digest, and commit
+to that admitted identity. The host-parameterized publication path SHALL
+consume that artifact and SHALL refuse a requested publication tag that does
+not match the artifact's admitted release tag.
+
+#### Scenario: Tagged release build
+
+- **WHEN** the release workflow admits a version tag and builds its release
+  artifacts
+- **THEN** it also retains a versioned server image archive and metadata for
+  that tag and admitted commit
+
+#### Scenario: Host publication dry run
+
+- **WHEN** a host recipe supplies a registry repository, admitted release tag,
+  and downloaded image artifact with dry-run enabled
+- **THEN** the publisher verifies and loads the archive and tags it for the
+  host registry without pushing
+
+### Requirement: Supervised server process
+
+The image entrypoint SHALL create a fresh private `XDG_RUNTIME_DIR` for each
+start with mode 0700, run the server as uid 1000 with `/data` as
+`XDG_STATE_HOME`, and forward host-supplied serve options after
+`--no-pair-url`. Startup SHALL print its endpoint without printing a pairing
+credential. The entrypoint SHALL supervise the server, forward termination
+signals, exit successfully after graceful termination, and return a non-zero
+status when `thegn serve` exits unsuccessfully.
+
+#### Scenario: Server exits
+
+- **WHEN** the supervised `thegn serve` process exits unsuccessfully
+- **THEN** the container exits unsuccessfully
+
+#### Scenario: Graceful termination
+
+- **WHEN** the container receives SIGTERM while the server is running
+- **THEN** the entrypoint forwards the signal and the container exits
+  successfully after the server shuts down
+
+### Requirement: Host-selected publication target
+
+The image publication recipe SHALL accept a complete registry image reference
+from the caller and push the release-tagged image to that reference.
+
+#### Scenario: Host recipe selects registry
+
+- **WHEN** a host recipe supplies its versioned registry reference
+- **THEN** the publication recipe tags and pushes the built server image there

@@ -1,54 +1,51 @@
-# Tasks — scannable usage overlay
+# Tasks — scannable usage dashboard
 
-## 1. Pure presentation logic
+## 1. Compact overview
 
-- [x] 1.1 Extract a unit-testable section builder: (accounts, history, tokens,
-      expanded set) → sections; compact one-row-per-account default using
-      `peak_window()`; worst-first sort with loading/unavailable last.
-      Shipped as `thegn_core::usage_view::build` (worst-first, `peak_only`
-      compact mode) projected by `usage_sections` in
-      `crates/thegn-host/src/detail/usage_dash.rs`. The per-account expanded
-      set was not built (see 2.1).
-- [x] 1.2 Tests: sort order, compact row shape, expansion round-trip,
-      loading/unavailable placement, token block collapsed by default.
-      Shipped subset: `order_is_worst_first_across_states_and_keeps_discovery_order`
-      and `build_peak_only_takes_the_peak_window_not_the_first`
-      (`usage_view.rs`); `worst_account_leads_with_a_loud_label_and_unavailable_sinks`
-      (`usage_dash.rs`). Expansion round-trip and collapsed token block are
-      not covered (no expansion state exists).
+- [x] 1.1 Build one selectable overview row per account, using peak-window
+      metrics and global worst-first ordering; preserve provider grouping for
+      the Providers tab when it lands.
+- [x] 1.2 Add a regression for a non-first peak window, displayed percentage,
+      and account row order across providers.
+- [ ] 1.3 Add loading/unavailable overlay-height, narrow-width rendered-content,
+      and normal-width rendered-content assertions.
 
-## 2. Overlay + panel wiring (thegn-host)
+## 2. Detail and navigation
 
-- [ ] 2.1 Expansion state on the usage overlay (beside `sel`); toggle key per
-      the detail-overlay convention; aligned gauge column; abbreviated home in
-      compact, full in expanded facts.
-      NOT shipped: the overlay always shows every window (`peak_only: false`,
-      `usage_dash.rs`); no expansion state or toggle key.
-- [x] 2.2 System ▸ Usage panel section reuses the shared compact row builder.
-      Shipped: `panel/sections/usage.rs` calls `usage_view::build` with
-      `peak_only: !ctx.deep()`.
+- [ ] 2.1 Add Overview, Providers, and History tab state with keyboard and mouse
+      navigation, active account, range, source, and freshness indicators.
+- [ ] 2.2 Add stable-identity account expansion/collapse and preserve selection
+      and expansion through refresh; show abbreviated home compactly and full
+      facts when expanded.
+- [ ] 2.3 Keep token rollup collapsed by default and expose its model breakdown
+      on expansion.
+- [ ] 2.4 Keep forecastless available history visible with labeled limit and
+      history graphs; compare only compatible units.
+- [ ] 2.5 Verify navigation and widths on macOS and update affected e2e
+      snapshots where required.
 
-## 3. Snapshot verb
+## 3. Codex source
 
-<!-- Open: capability-surface work (scoped `usage.snapshot` read surface,
-     `thegn usage --json` from cached state, MCP listing). -->
+- [x] 3.1 Read quota windows and cumulative token counters from admitted local
+      Codex rollout events without consent; omit windows with missing usage
+      percentages and keep rollout contents out of the usage model.
+- [ ] 3.2 Cover multiple admitted homes, duplicate sessions, stale and missing
+      data, collection errors, and content exclusion through gather and modal.
 
-- [ ] 3.1 `usage.snapshot` capability row (Read): Verb + `required_scope` arm +
-      `cap(...)` + `ControlApi` method + HTTP route; gRPC mirror or recorded
-      `SURFACE_GAPS` entry; catalog ratchet tests green.
-- [x] 3.2 `thegn usage [--json] [--tokens]`: plain aligned table default, full
-      payload JSON via the one-emitter convention; CLI gather must remain
-      offline even when UI network consent is enabled. Network-only providers
-      report unavailable rather than fetching with saved credentials. Done in
-      `crates/thegn-host/src/cmd/usage.rs` (b150, offline policy tightened in
-      this lane).
-- [ ] 3.3 MCP: the snapshot tool lists under read scope on the write-tools
-      branch's gating.
+## 4. Cached snapshot capability
 
-## 4. Docs + gates
+- [ ] 4.1 Add the read-scoped `usage.snapshot` capability and its control
+      projections; resolve remote parity under THE-98.
+- [ ] 4.2 Change `thegn usage --json` to read cached state only and include
+      explicit freshness/state without credentials or session contents.
+- [ ] 4.3 Test scope gating, no gather/provider fetch on reads, privacy, and
+      cache invalidation.
 
-- [ ] 4.1 Update `docs/help/ai-usage.md`: compact/expanded views, the toggle
-      key, the CLI verb (help ratchet: new action ids claimed and mentioned).
-- [ ] 4.2 If the overlay's frame changes are visible to muse baselines,
-      re-record affected e2e snapshots with `just e2e-update` (review diffs).
-- [ ] 4.3 Run `just ci` once at the end (includes openspec validate).
+## 5. Documentation and gates
+
+- [ ] 5.1 Document actual tab/selection/expansion keys, cached JSON semantics,
+      freshness, and private metadata fields in `docs/help/ai-usage.md`.
+- [x] 5.2 Reconcile Codex local-source behavior and the tabbed dashboard
+      requirements in the OpenSpec proposal, design, and specs.
+- [ ] 5.3 Run the regular build, test, macOS, and snapshot gates centrally;
+      these remain pending in this lane.

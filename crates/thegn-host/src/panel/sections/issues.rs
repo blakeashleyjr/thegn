@@ -1134,6 +1134,7 @@ mod tests {
             ..Default::default()
         };
         let full_ctx = SectionCtx {
+            pipeline_lane: None,
             model: &crate::chrome::FrameModel {
                 panel: data.clone(),
                 ..Default::default()
@@ -1157,6 +1158,7 @@ mod tests {
             ..Default::default()
         };
         let normal_ctx = SectionCtx {
+            pipeline_lane: None,
             model: &crate::chrome::FrameModel {
                 panel: data,
                 ..Default::default()
@@ -1187,6 +1189,7 @@ mod tests {
             ..Default::default()
         };
         let rows = content(&SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 150,
@@ -1227,6 +1230,7 @@ mod tests {
                 ..Default::default()
             };
             let ctx = SectionCtx {
+                pipeline_lane: None,
                 model: &model,
                 ui: &ui,
                 cols: 60,
@@ -1293,6 +1297,7 @@ mod tests {
             ..Default::default()
         };
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 150,
@@ -1339,6 +1344,7 @@ mod tests {
                     ..Default::default()
                 };
                 let ctx = SectionCtx {
+                    pipeline_lane: None,
                     model: &model,
                     ui: &ui,
                     cols,
@@ -1421,6 +1427,7 @@ mod tests {
                 ..Default::default()
             };
             let rows = content(&SectionCtx {
+                pipeline_lane: None,
                 model: &model,
                 ui: &ui,
                 cols,
@@ -1473,6 +1480,7 @@ mod tests {
                 ..Default::default()
             };
             let rendered = content(&SectionCtx {
+                pipeline_lane: None,
                 model: &model,
                 ui: &ui,
                 cols,
@@ -1536,6 +1544,7 @@ mod tests {
             ..Default::default()
         };
         let rendered = content(&SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 150,
@@ -1639,6 +1648,7 @@ mod tests {
             ..Default::default()
         };
         let rows = content(&SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 60,
@@ -1685,6 +1695,7 @@ mod tests {
             ..Default::default()
         };
         let text = rendered_text(&content(&SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 60,
@@ -1714,6 +1725,7 @@ mod tests {
             ..Default::default()
         };
         let text = rendered_text(&content(&SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 60,
@@ -1771,6 +1783,7 @@ mod tests {
         };
         assert!(crate::handlers::tracker::apply_detail(&mut ui, load));
         let text = rendered_text(&content(&SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 60,
@@ -1789,6 +1802,7 @@ mod tests {
             detail: Err("tracker http: 503".into()),
         });
         let text = rendered_text(&content(&SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 80,
@@ -1813,6 +1827,7 @@ mod tests {
             ..Default::default()
         };
         let text = rendered_text(&content(&SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 39,
@@ -1859,6 +1874,7 @@ mod tests {
                 ..Default::default()
             };
             let text = rendered_text(&content(&SectionCtx {
+                pipeline_lane: None,
                 model: &model,
                 ui: &ui,
                 cols,
@@ -1909,6 +1925,7 @@ mod tests {
                 ..Default::default()
             };
             let text = rendered_text(&content(&SectionCtx {
+                pipeline_lane: None,
                 model: &model,
                 ui: &ui,
                 cols,
@@ -1950,6 +1967,7 @@ mod tests {
                 ..Default::default()
             };
             let text = rendered_text(&content(&SectionCtx {
+                pipeline_lane: None,
                 model: &model,
                 ui: &ui,
                 cols,
@@ -1985,6 +2003,7 @@ mod tests {
         // glyph + space + "◈ " (2 columns) + "ENG-1" + space + 10-column title.
         let cols = 1 + 1 + 2 + 5 + 1 + 10;
         let text = rendered_text(&content(&SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols,

@@ -98,11 +98,16 @@ impl Fixture {
         stdout: Option<Stdio>,
     ) -> Output {
         let command = self.command(binary, args, config, profile_env);
-        self.execute(command, stdout, None)
+        self.execute(command, stdout, None, None)
             .expect("static child must finish")
     }
     pub fn run_command(&mut self, command: Command) -> Output {
-        self.execute(command, None, None)
+        self.execute(command, None, None, None)
+            .expect("static child must finish")
+    }
+    pub fn run_command_with_stdin(&mut self, mut command: Command, input: &[u8]) -> Output {
+        command.stdin(Stdio::piped());
+        self.execute(command, None, None, Some(input))
             .expect("static child must finish")
     }
     fn execute(
@@ -110,6 +115,7 @@ impl Fixture {
         mut command: Command,
         stdout: Option<Stdio>,
         expect_blocked: Option<Duration>,
+        input: Option<&[u8]>,
     ) -> Option<Output> {
         self.serial += 1;
         let out_path = self.path("outputs").join(format!("{}-stdout", self.serial));
@@ -119,6 +125,14 @@ impl Fixture {
             .stdout(stdout.unwrap_or_else(|| Stdio::from(out)))
             .stderr(File::create(&err_path).unwrap());
         let mut child = OwnedChild::spawn(&mut command, Arc::clone(&self.root));
+        if let Some(input) = input {
+            use std::io::Write;
+            child
+                .take_stdin()
+                .expect("static child stdin pipe")
+                .write_all(input)
+                .expect("write static child stdin");
+        }
         // Command also owns Stdio handles; close these before strict root cleanup.
         drop(command);
         let until = Instant::now() + expect_blocked.unwrap_or(DEADLINE);
