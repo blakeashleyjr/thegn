@@ -1206,9 +1206,17 @@ pub fn keep_cfg_mount(existing: &[Mount], m: &Mount) -> bool {
     {
         return false;
     }
+    // A parent covers `m` only when it already shows `m`'s host path at `m`'s
+    // destination. A remap (`~/data:/data:ro`) is not shadowed by the `$HOME`
+    // bind that happens to contain its source: dropping it would leave the
+    // requested destination missing in the guest.
     let parent = existing
         .iter()
-        .filter(|e| mpath.starts_with(&e.host))
+        .filter(|e| {
+            mpath
+                .strip_prefix(&e.host)
+                .is_ok_and(|rel| m_dest == std::path::Path::new(&e.dest).join(rel))
+        })
         .max_by_key(|e| e.host.len());
     match parent {
         None => true,
@@ -1220,11 +1228,19 @@ pub fn keep_cfg_mount(existing: &[Mount], m: &Mount) -> bool {
 /// with `ro`, `rw`, and `cache` variants — into a [`Mount`]. `~/`-prefixed
 /// paths are tilde-expanded so the spec is a valid filesystem path (bwrap does
 /// no shell expansion). Extracted from `sandbox.rs` (god-file ratchet ceiling).
+/// Production callers go through `parse_mount_checked`; this unchecked form is
+/// kept for tests that pin the lenient field mapping.
+#[cfg(test)]
 pub(crate) fn parse_mount(spec: &str) -> Mount {
-    // "host", "host:ro", or "host:dest" / "host:dest:ro".
     // Paths starting with "~/" are expanded to the real home directory so the
     // mount spec is valid as a filesystem path (bwrap does not do shell expansion).
-    let expand = |p: &str| crate::util::expand_tilde(p);
+    parse_mount_with(spec, crate::util::expand_tilde)
+}
+
+/// `parse_mount` with an explicit tilde expander, so a caller validating
+/// against a given home gets paths expanded against that same home.
+fn parse_mount_with(spec: &str, expand: impl Fn(&str) -> String) -> Mount {
+    // "host", "host:ro", or "host:dest" / "host:dest:ro".
     let parts: Vec<&str> = spec.split(':').collect();
     match parts.as_slice() {
         [host] => Mount {
@@ -1371,7 +1387,7 @@ fn parse_mount_checked_with(
             return Err(MountSpecError::RelativeDest(dest.to_string()));
         }
     }
-    Ok(parse_mount(spec))
+    Ok(parse_mount_with(spec, expand))
 }
 
 /// Return the parsed host source and guest destination for a configured mount.
@@ -3459,6 +3475,34 @@ mod tests {
     }
 
     #[test]
+    fn keep_cfg_mount_keeps_read_only_remap_of_path_under_ro_home() {
+        // `~/data:/data:ro` names a source inside the read-only `$HOME` bind,
+        // but the guest only sees it at `/home/u/data`; `/data` must still be
+        // bound or the requested destination is missing.
+        let existing = [Mount {
+            host: "/home/u".into(),
+            dest: "/home/u".into(),
+            ro: true,
+            cache: false,
+        }];
+        let remap = Mount {
+            host: "/home/u/data".into(),
+            dest: "/data".into(),
+            ro: true,
+            cache: false,
+        };
+        assert!(keep_cfg_mount(&existing, &remap));
+        // The path-preserving spelling is still covered by the `$HOME` bind.
+        let same_path = Mount {
+            host: "/home/u/data".into(),
+            dest: "/home/u/data".into(),
+            ro: true,
+            cache: false,
+        };
+        assert!(!keep_cfg_mount(&existing, &same_path));
+    }
+
+    #[test]
     fn keep_cfg_mount_rw_file_overmounts_ro_parent() {
         // A read-write *existing file* strictly under a read-only parent is kept
         // (bwrap overmounts the existing inode). Use a real file under a
@@ -3501,6 +3545,22 @@ mod tests {
         assert_eq!(mount.host, expected);
         assert_eq!(mount.dest, expected);
         assert!(!mount.ro);
+    }
+
+    #[test]
+    fn checked_mount_host_expands_against_the_given_home() {
+        // The diagnostic form validates against `home`; the path it returns
+        // must be expanded against that same home, not the process `$HOME`.
+        let home = Path::new("/build-host-1/acct");
+        assert_eq!(
+            checked_mount_host("~/.gnupg:ro", home),
+            Some(PathBuf::from("/build-host-1/acct/.gnupg"))
+        );
+        assert_eq!(
+            checked_mount_host("~/src:/work:rw", home),
+            Some(PathBuf::from("/build-host-1/acct/src"))
+        );
+        assert_eq!(checked_mount_host("relative/path", home), None);
     }
 
     #[test]
