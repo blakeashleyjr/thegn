@@ -726,4 +726,58 @@ mod tests {
             assert_eq!(reply["error"]["data"], json!({ "reason": "policy" }));
         }
     }
+
+    #[test]
+    #[cfg(unix)]
+    fn crashed_upstream_respawns_after_cooldown_with_stable_tool_table() {
+        use super::super::upstream::Upstream;
+        use super::super::upstream::breaker_timeout_tests::{SERVER_MODE, fake_server_argv};
+        use super::Aggregate;
+        use thegn_core::mcp::proxy::breaker::BreakerConfig;
+
+        let up = Upstream::spawn(
+            "fx",
+            &fake_server_argv(),
+            &BTreeMap::from([(SERVER_MODE.to_string(), "crash-after-call".to_string())]),
+            vec!["*".into()],
+            BreakerConfig {
+                failure_threshold: 1,
+                cooldown_ms: 60,
+            },
+            Duration::from_secs(2),
+        )
+        .expect("fake upstream handshake succeeds");
+        let mut hub = Hub {
+            upstreams: vec![up],
+            aggregate: Aggregate::default(),
+            reports: vec![running_report("fx")],
+            reserved_names: vec!["fx".into()],
+            request_timeout: Duration::from_secs(2),
+        };
+        hub.rebuild_aggregate();
+        let list_request = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" });
+        let before = hub.handle(&list_request).expect("tools/list response");
+
+        let call = |id| json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": { "name": "fx__echo", "arguments": {} },
+        });
+        let first = hub.handle(&call(2)).expect("first call response");
+        assert!(first.get("result").is_some(), "{first}");
+        let second = hub.handle(&call(3)).expect("second call response");
+        assert_eq!(second["error"]["code"], -32000);
+        let third = hub.handle(&call(4)).expect("third call response");
+        assert!(third["error"]["message"].as_str().unwrap().contains("circuit breaker open"));
+
+        std::thread::sleep(Duration::from_millis(100));
+        let fourth = hub.handle(&call(5)).expect("respawned call response");
+        assert!(fourth.get("result").is_some(), "{fourth}");
+        assert_eq!(hub.handle(&list_request).expect("tools/list response"), before);
+        let report = hub.reports(super::super::now_ms());
+        let upstream = report.iter().find(|r| r.name == "fx").expect("fx report");
+        assert_eq!(upstream.breaker, "closed");
+        assert!(upstream.health_age_ms.is_some());
+    }
 }

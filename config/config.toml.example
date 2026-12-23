@@ -1587,7 +1587,6 @@ command = "aider --model sonnet"
 
 # [mcp_proxy]                       # hub tuning (inert until a server opts in)
 # enabled             = true        # master switch
-# health_interval_secs = 30         # upstream health-check cadence (0 = off)
 # failure_threshold   = 3           # consecutive failures before the breaker opens
 # cooldown_secs       = 30          # open→half-open probe delay
 # request_timeout_secs = 30         # per-call timeout counted against the breaker

@@ -46,6 +46,11 @@ enum RpcFail {
     Rpc(i32, String, Option<Value>),
 }
 
+struct LaunchSpec {
+    argv: Vec<String>,
+    env: BTreeMap<String, String>,
+}
+
 struct ChildGuard(Option<Child>);
 
 impl ChildGuard {
@@ -89,6 +94,7 @@ impl Drop for ChildGuard {
 pub struct Upstream {
     pub name: String,
     child: Child,
+    launch: Option<LaunchSpec>,
     stdin: ChildStdin,
     rx: Receiver<Value>,
     next_id: u64,
@@ -114,45 +120,16 @@ impl Upstream {
         breaker_cfg: BreakerConfig,
         timeout: Duration,
     ) -> Result<Upstream, String> {
-        let wrapped = thegn_core::sandbox_cpucap::wrap_background_argv(argv.to_vec());
-        let Some((prog, rest)) = wrapped.split_first() else {
-            return Err(format!("upstream `{name}` has no launch command"));
+        let spec = LaunchSpec {
+            argv: argv.to_vec(),
+            env: env.clone(),
         };
-        let mut cmd = Command::new(prog);
-        cmd.args(rest);
-        // Minimal base env + only the declared (resolved) env — a compromised
-        // upstream must not inherit the daemon's whole environment.
-        cmd.env_clear();
-        for key in UPSTREAM_BASE_ENV {
-            if let Ok(v) = std::env::var(key) {
-                cmd.env(key, v);
-            }
-        }
-        for (k, v) in env {
-            cmd.env(k, v);
-        }
-        cmd.stdin(Stdio::piped());
-        cmd.stdout(Stdio::piped());
-        cmd.stderr(Stdio::inherit());
-
-        let child = cmd
-            .spawn()
-            .map_err(|e| format!("spawn upstream `{name}` ({prog}): {e}"))?;
-        // Reader thread: one parsed JSON message per line onto the channel.
-        let (tx, rx) = channel::<Value>();
-        let (child, stdin, _reader) = start_reader_owned(child, move |stdout| {
-            thegn_core::thread_name::try_spawn_named("thegn-mcp-up", move || {
-                // Utility: this pump's lag lands on deadline-enforced MCP tool calls (a
-                // miss is a breaker-feeding transport failure), not on background scrapes.
-                crate::platform::qos::set_self(crate::platform::qos::Qos::Utility);
-                pump_responses(stdout, &tx);
-            })
-            .map_err(|e| e.to_string())
-        })?;
+        let (child, stdin, rx) = launch(name, &spec)?;
 
         let mut up = Upstream {
             name: name.to_string(),
-            child: child.into_child()?,
+            child,
+            launch: Some(spec),
             stdin,
             rx,
             next_id: 0,
@@ -176,10 +153,57 @@ impl Upstream {
         self.breaker.state(now_ms)
     }
 
-    /// Milliseconds since the last health check, if any.
+    /// Milliseconds since the upstream last answered a request, if ever.
     pub fn health_age_ms(&self) -> Option<i64> {
         self.health_checked_at
             .map(|t| thegn_core::time_policy::saturating_i64(t.elapsed().as_millis()))
+    }
+
+    fn child_exited(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(Some(_)))
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "reap an exited/failed upstream in the synchronous shim before respawn"
+    )]
+    fn kill_and_reap(&mut self) {
+        if let Err(error) = self.child.kill() {
+            tracing::debug!(target: "thegn::mcp_proxy", upstream = %self.name, %error, "could not kill upstream");
+        }
+        if let Err(error) = self.child.wait() {
+            tracing::debug!(target: "thegn::mcp_proxy", upstream = %self.name, %error, "could not reap upstream");
+        }
+    }
+
+    fn respawn(&mut self) -> Result<(), String> {
+        let Some(spec) = self.launch.as_ref() else {
+            return Err("no launch recipe".into());
+        };
+        self.kill_and_reap();
+        let (child, stdin, rx) = launch(&self.name, spec)?;
+        self.child = child;
+        self.stdin = stdin;
+        self.rx = rx;
+        let advertised = self.tools.clone();
+        if let Err(error) = self.handshake() {
+            self.kill_and_reap();
+            return Err(error);
+        }
+        if self.tools != advertised {
+            tracing::warn!(
+                target: "thegn::mcp_proxy",
+                upstream = %self.name,
+                "respawned upstream advertises a different tool list; keeping the advertised table until reload"
+            );
+            self.tools = advertised;
+        }
+        tracing::info!(
+            target: "thegn::mcp_proxy",
+            upstream = %self.name,
+            "respawned exited upstream"
+        );
+        Ok(())
     }
 
     fn handshake(&mut self) -> Result<(), String> {
@@ -198,6 +222,7 @@ impl Upstream {
         // MCP requires this notification after a successful initialize.
         self.notify("notifications/initialized", json!({}))?;
         self.refresh_tools()?;
+        self.health_checked_at = Some(Instant::now());
         Ok(())
     }
 
@@ -210,25 +235,6 @@ impl Upstream {
         let changed = list != self.tools;
         self.tools = list;
         Ok(changed)
-    }
-
-    /// A cheap liveness probe for the health tick: a `tools/list` round-trip,
-    /// driving the breaker. `now_ms` is sampled before the request; transport
-    /// failures use a fresh timestamp when the request completes.
-    #[expect(
-        dead_code,
-        reason = "reserved: unwired mcp-proxy capability, wire-or-remove tracked in THE-16 follow-up"
-    )]
-    pub fn health_check(&mut self, _now_ms: i64) {
-        self.health_checked_at = Some(Instant::now());
-        match self.rpc("tools/list", json!({})) {
-            Ok(list) => {
-                self.tools = list;
-                self.breaker.on_success();
-            }
-            Err(RpcFail::Rpc(..)) => self.breaker.on_success(), // answered ⇒ alive
-            Err(RpcFail::Transport(_)) => self.breaker.on_failure(crate::mcp_proxy::now_ms()),
-        }
     }
 
     /// Forward a `tools/call` to the upstream, honoring the breaker. Returns the
@@ -244,12 +250,22 @@ impl Upstream {
             let (code, message) = route::breaker_open_error(&self.name);
             return Err((code, message, None));
         }
+        if self.child_exited() && let Err(e) = self.respawn() {
+            self.breaker.on_failure(crate::mcp_proxy::now_ms());
+            return Err((
+                -32000,
+                format!("upstream `{}` failed: respawn: {e}", self.name),
+                None,
+            ));
+        }
         match self.rpc("tools/call", json!({ "name": tool, "arguments": args })) {
             Ok(result) => {
+                self.health_checked_at = Some(Instant::now());
                 self.breaker.on_success();
                 Ok(result)
             }
             Err(RpcFail::Rpc(code, msg, data)) => {
+                self.health_checked_at = Some(Instant::now());
                 // The upstream answered — alive, but the call errored. Forward it.
                 self.breaker.on_success();
                 Err((code, msg, data))
@@ -328,6 +344,42 @@ impl Upstream {
             .and_then(|_| self.stdin.flush())
             .map_err(|e| e.to_string())
     }
+}
+
+fn launch(name: &str, spec: &LaunchSpec) -> Result<(Child, ChildStdin, Receiver<Value>), String> {
+    let wrapped = thegn_core::sandbox_cpucap::wrap_background_argv(spec.argv.clone());
+    let Some((prog, rest)) = wrapped.split_first() else {
+        return Err(format!("upstream `{name}` has no launch command"));
+    };
+    let mut cmd = Command::new(prog);
+    cmd.args(rest);
+    // Minimal base env + only the declared (resolved) env — a compromised
+    // upstream must not inherit the daemon's whole environment.
+    cmd.env_clear();
+    for key in UPSTREAM_BASE_ENV {
+        if let Ok(v) = std::env::var(key) {
+            cmd.env(key, v);
+        }
+    }
+    for (k, v) in &spec.env {
+        cmd.env(k, v);
+    }
+    cmd.stdin(Stdio::piped());
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::inherit());
+
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("spawn upstream `{name}` ({prog}): {e}"))?;
+    let (tx, rx) = channel::<Value>();
+    let (child, stdin, _reader) = start_reader_owned(child, move |stdout| {
+        thegn_core::thread_name::try_spawn_named("thegn-mcp-up", move || {
+            crate::platform::qos::set_self(crate::platform::qos::Qos::Utility);
+            pump_responses(stdout, &tx);
+        })
+        .map_err(|e| e.to_string())
+    })?;
+    Ok((child.into_child()?, stdin, rx))
 }
 
 /// The reader thread's loop: parse the child's stdout one JSON message per
@@ -437,6 +489,7 @@ pub(super) fn upstream_with_reply(reply: Value) -> Upstream {
     Upstream {
         name: "scripted".into(),
         child,
+        launch: None,
         stdin,
         rx,
         next_id: 0,
@@ -513,6 +566,7 @@ mod tests {
         let mut upstream = Upstream {
             name: "test".into(),
             child,
+            launch: None,
             stdin,
             rx,
             next_id: 0,
@@ -563,6 +617,7 @@ mod tests {
         let mut upstream = Upstream {
             name: "test".into(),
             child,
+            launch: None,
             stdin,
             rx,
             next_id: 0,
@@ -642,6 +697,7 @@ mod tests {
         let mut upstream = Upstream {
             name: "test".into(),
             child,
+            launch: None,
             stdin,
             rx: channel().1,
             next_id: 0,
@@ -695,6 +751,21 @@ mod tests {
             (-32000, "overflow".into(), None)
         );
     }
+
+    #[test]
+    #[cfg(unix)]
+    fn respawn_without_launch_recipe_fails_and_feeds_breaker() {
+        let mut upstream = super::upstream_with_reply(Value::Null);
+        upstream.kill_and_reap();
+
+        let result = upstream.call_tool("run", &Value::Null, crate::mcp_proxy::now_ms());
+
+        assert!(matches!(
+            result,
+            Err((-32000, message, None)) if message.contains("respawn: no launch recipe")
+        ));
+        assert_eq!(upstream.breaker.failures(), 1);
+    }
 }
 
 fn cancellation_notification(id: u64) -> Value {
@@ -720,14 +791,8 @@ fn parse_rpc_error(err: &Value) -> (i32, String, Option<Value>) {
 }
 
 impl Drop for Upstream {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "reaping an already-killed child in the shim/CLI process — off-loop, and returns immediately"
-    )]
     fn drop(&mut self) {
-        // best-effort: kill the child; the reader thread then sees EOF and exits.
-        let _ = self.child.kill();
-        let _ = self.child.wait(); // best-effort: teardown: the child may already have exited or been reaped
+        self.kill_and_reap();
     }
 }
 
@@ -753,21 +818,39 @@ mod base_env_tests {
 }
 
 #[cfg(test)]
-mod breaker_timeout_tests {
+pub(super) mod breaker_timeout_tests {
     use super::Upstream;
     use std::collections::BTreeMap;
     use std::io::{BufRead, Write};
     use std::time::{Duration, Instant};
     use thegn_core::mcp::proxy::breaker::BreakerConfig;
 
-    const SERVER_MODE: &str = "THEGN_MCP_PROXY_TEST_SERVER";
+    pub(in crate::mcp_proxy) const SERVER_MODE: &str = "THEGN_MCP_PROXY_TEST_SERVER";
+
+    pub(in crate::mcp_proxy) fn fake_server_argv() -> Vec<String> {
+        let executable = std::env::current_exe().expect("test executable path");
+        // libtest names omit the crate (`thegn::`) that `module_path!` starts with.
+        let module = module_path!()
+            .split_once("::")
+            .map_or(module_path!(), |(_, rest)| rest);
+        let child_test = format!("{module}::fake_mcp_server");
+        vec![
+            executable.to_string_lossy().into_owned(),
+            "--exact".into(),
+            child_test,
+            "--ignored".into(),
+            "--nocapture".into(),
+        ]
+    }
 
     #[test]
     #[ignore = "child process fixture for tool_call_timeout_opens_cooldown_at_completion"]
     fn fake_mcp_server() {
-        if std::env::var_os(SERVER_MODE).is_none() {
+        let mode = std::env::var(SERVER_MODE).ok();
+        if mode.is_none() {
             return;
         }
+        let mut calls = 0;
         let stdin = std::io::stdin();
         let mut stdout = std::io::stdout().lock();
         for line in stdin.lock().lines() {
@@ -785,10 +868,22 @@ mod breaker_timeout_tests {
                     "result": { "protocolVersion": "2024-11-05", "capabilities": {},
                                 "serverInfo": { "name": "fixture", "version": "1" } }
                 }),
+                Some("tools/list") if mode.as_deref() == Some("crash-after-call") => serde_json::json!({
+                    "jsonrpc": "2.0", "id": id, "result": { "tools": [{ "name": "echo", "inputSchema": { "type": "object" } }] }
+                }),
                 Some("tools/list") => serde_json::json!({
                     "jsonrpc": "2.0", "id": id, "result": { "tools": [] }
                 }),
                 // Leave calls unanswered so the parent observes a transport timeout.
+                Some("tools/call") if mode.as_deref() == Some("crash-after-call") => {
+                    calls += 1;
+                    if calls == 2 {
+                        std::process::exit(0);
+                    }
+                    serde_json::json!({
+                        "jsonrpc": "2.0", "id": id, "result": { "content": [{ "type": "text", "text": "ok" }] }
+                    })
+                }
                 Some("tools/call") => continue,
                 _ => continue,
             };
@@ -800,19 +895,7 @@ mod breaker_timeout_tests {
 
     #[test]
     fn tool_call_timeout_opens_cooldown_at_completion() {
-        let executable = std::env::current_exe().expect("test executable path");
-        // libtest names omit the crate (`thegn::`) that `module_path!` starts with.
-        let module = module_path!()
-            .split_once("::")
-            .map_or(module_path!(), |(_, rest)| rest);
-        let child_test = format!("{module}::fake_mcp_server");
-        let argv = vec![
-            executable.to_string_lossy().into_owned(),
-            "--exact".into(),
-            child_test,
-            "--ignored".into(),
-            "--nocapture".into(),
-        ];
+        let argv = fake_server_argv();
         let mut upstream = Upstream::spawn(
             "fixture",
             &argv,
