@@ -1001,14 +1001,29 @@ pub fn which_pathbuf(cmd: &str) -> Option<PathBuf> {
     let paths = std::env::var_os("PATH")?;
     let pathext = std::env::var_os("PATHEXT");
     let names = executable_file_names(cmd, host_os() == HostOs::Windows, pathext.as_deref());
-    let cwd = std::env::current_dir().ok()?;
-    which_in_by(&paths, &names, is_executable_file).map(|path| {
-        if path.is_absolute() {
-            path
-        } else {
-            cwd.join(path)
-        }
+    which_in_by_from(&paths, &names, is_executable_file, || {
+        std::env::current_dir().ok()
     })
+}
+
+/// `which_in_by` with a relative hit anchored at the current directory.
+///
+/// The current directory is consulted only for a relative hit: thegn's own
+/// working directory can be a worktree that was since removed, and that must
+/// not make a lookup through absolute `PATH` entries fail. A relative hit with
+/// no readable current directory is `None`, since it names nothing reliable.
+fn which_in_by_from(
+    paths: &std::ffi::OsStr,
+    names: &[OsString],
+    usable: impl Fn(&Path) -> bool,
+    cwd: impl FnOnce() -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    let path = which_in_by(paths, names, usable)?;
+    if path.is_absolute() {
+        Some(path)
+    } else {
+        cwd().map(|cwd| cwd.join(path))
+    }
 }
 
 /// Pure form of [`which_path`] over an explicit `PATH` value.
@@ -1271,9 +1286,22 @@ const DELETED_EXE_MARKER: &str = " (deleted)";
 /// to `Command::new` fails with `ENOENT`, and `canonicalize` fails too. Pure —
 /// the unit-test seam for [`self_exe_path`] / [`self_exe`].
 pub fn strip_deleted_exe_marker(exe: &Path) -> Option<PathBuf> {
-    exe.to_str()
-        .and_then(|s| s.strip_suffix(DELETED_EXE_MARKER))
-        .map(PathBuf::from)
+    // Compare native bytes, not UTF-8: a binary under a non-UTF-8 directory
+    // still gets the marker appended, and `to_str` would miss it.
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        exe.as_os_str()
+            .as_bytes()
+            .strip_suffix(DELETED_EXE_MARKER.as_bytes())
+            .map(|stripped| PathBuf::from(std::ffi::OsStr::from_bytes(stripped)))
+    }
+    #[cfg(not(unix))]
+    {
+        exe.to_str()
+            .and_then(|s| s.strip_suffix(DELETED_EXE_MARKER))
+            .map(PathBuf::from)
+    }
 }
 
 /// Resolve a raw `current_exe()` result to an on-disk path, deciding existence
@@ -4068,6 +4096,19 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn strips_the_deleted_marker_from_a_non_utf8_path() {
+        use std::os::unix::ffi::OsStrExt;
+        let raw = std::ffi::OsStr::from_bytes(b"/opt/caf\xe9/thegn (deleted)");
+        assert_eq!(
+            strip_deleted_exe_marker(Path::new(raw)),
+            Some(PathBuf::from(std::ffi::OsStr::from_bytes(
+                b"/opt/caf\xe9/thegn"
+            )))
+        );
+    }
+
     #[test]
     fn resolve_exe_path_prefers_the_live_path() {
         let live = PathBuf::from("/opt/thegn/bin/thegn");
@@ -5415,6 +5456,37 @@ mod tests {
         );
         std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert_eq!(which_path_in("thegn-probe-tool", &path), None);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn which_lookup_through_absolute_path_survives_a_missing_cwd() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let tool = temp.path().join("thegn-cwdless-tool");
+        std::fs::write(&tool, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = std::env::join_paths([temp.path()]).unwrap();
+        let names = [OsString::from("thegn-cwdless-tool")];
+        // A deleted working directory makes `current_dir()` fail; an absolute
+        // PATH entry must still resolve without it.
+        assert_eq!(
+            which_in_by_from(&path, &names, is_executable_file, || None),
+            Some(tool)
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn which_lookup_anchors_a_relative_hit_at_the_cwd_only_when_known() {
+        let rel = std::ffi::OsStr::new("relative-bin");
+        let names = [OsString::from("thegn-relative-tool")];
+        let usable = |p: &Path| p == Path::new("relative-bin/thegn-relative-tool");
+        assert_eq!(
+            which_in_by_from(rel, &names, usable, || Some(PathBuf::from("/anchor"))),
+            Some(PathBuf::from("/anchor/relative-bin/thegn-relative-tool"))
+        );
+        assert_eq!(which_in_by_from(rel, &names, usable, || None), None);
     }
 
     #[test]
