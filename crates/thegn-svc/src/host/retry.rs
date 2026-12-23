@@ -26,8 +26,9 @@ pub(crate) fn master_hygiene(placement: &Placement) {
     let Placement::Ssh(p) = placement else {
         return;
     };
-    // Connection sharing off for this host (Windows, long path): no master.
-    let Some(sock) = control_path(&p.host, p.port) else {
+    // Connection sharing off for this target (Windows, jump host, long path):
+    // no master.
+    let Some(sock) = control_path(&p.mux_key()) else {
         return;
     };
     master_hygiene_at("ssh", &sock, &p.host, CONTROL_TIMEOUT);
@@ -36,7 +37,8 @@ pub(crate) fn master_hygiene(placement: &Placement) {
 /// [`master_hygiene`] for one control socket, with the ssh binary and the
 /// per-command deadline explicit (tests substitute a wedged fake `ssh`).
 fn master_hygiene_at(ssh_bin: &str, sock: &Path, host: &str, timeout: Duration) {
-    if !sock.exists() {
+    let before = socket_identity(sock);
+    if before.is_none() {
         return; // nothing to check; ssh will build a fresh master
     }
     let control = |op: &str| {
@@ -57,9 +59,33 @@ fn master_hygiene_at(ssh_bin: &str, sock: &Path, host: &str, timeout: Duration) 
     }
     // Dead or wedged: ask it to exit (unblocks a half-dead master process),
     // then unlink the socket so ControlMaster=auto starts clean.
+    // Re-check the inode before each destructive step: another process may have
+    // replaced a dead master with a fresh one while `-O check` ran.
     // best-effort: a failure here just means the next exec reports the error.
+    if socket_identity(sock) != before {
+        return;
+    }
     let _ = control("exit"); // best-effort: ask the master to exit; failure is fine (see above)
+    if socket_identity(sock) != before {
+        return;
+    }
     let _ = std::fs::remove_file(sock); // best-effort: stale socket may already be gone
+}
+
+/// (device, inode) of the socket, or `None` when nothing is on disk.
+#[cfg(unix)]
+fn socket_identity(sock: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(sock)
+        .ok()
+        .map(|m| (m.dev(), m.ino()))
+}
+
+/// Presence only: connection sharing is off on Windows, so no socket is ever
+/// checked there.
+#[cfg(not(unix))]
+fn socket_identity(sock: &Path) -> Option<(u64, u64)> {
+    std::fs::symlink_metadata(sock).ok().map(|_| (0, 0))
 }
 
 #[cfg(test)]
@@ -111,5 +137,70 @@ mod tests {
             started.elapsed()
         );
         assert!(!sock.exists(), "a wedged master's socket is cleared");
+    }
+
+    #[test]
+    fn hygiene_probes_the_control_path_in_the_ssh_argv() {
+        // Regression: hygiene keyed the socket by host and port only, while
+        // ssh bound a path its own config could rewrite.
+        let mut p = SshPlacement::plain("u@build-host-1".into(), 22, false, TransportKind::Ssh);
+        p.ssh_config = Some("/lima/ssh.config".into());
+        p.identity = Some("/id".into());
+        let Some(sock) = control_path(&p.mux_key()) else {
+            return; // sharing is off here (Windows, a long THEGN_DIR)
+        };
+        let argv = Placement::Ssh(p).control_argv(&["true".into()]);
+        let paths: Vec<_> = argv
+            .iter()
+            .filter(|a| a.starts_with("ControlPath="))
+            .collect();
+        assert_eq!(paths, [&format!("ControlPath={}", sock.display())]);
+    }
+
+    /// Run hygiene against a fake ssh that logs each `-O` op and, on `op`,
+    /// replaces the socket the way a peer's fresh master would. Returns the ops.
+    #[cfg(unix)]
+    fn hygiene_with_a_peer_rebuilding_on(op: &str) -> (bool, String) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("ssh-0123456789abcdef");
+        let log = dir.path().join("log");
+        std::fs::write(&sock, b"").unwrap();
+        let fake_ssh = dir.path().join("ssh");
+        // Create then rename: `rm` first could hand the new file the old inode.
+        std::fs::write(
+            &fake_ssh,
+            format!(
+                "#!/bin/sh\necho \"$4\" >> '{log}'\n\
+                 if [ \"$4\" = {op} ]; then : > '{sock}.new'; mv '{sock}.new' '{sock}'; fi\n\
+                 exit 1\n",
+                log = log.display(),
+                sock = sock.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        master_hygiene_at(
+            &fake_ssh.to_string_lossy(),
+            &sock,
+            "u@build-host-1",
+            Duration::from_secs(5),
+        );
+        (sock.exists(), std::fs::read_to_string(&log).unwrap())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hygiene_leaves_a_socket_a_peer_rebuilt() {
+        // Rebuilt during the check: neither asked to exit nor unlinked.
+        assert_eq!(
+            hygiene_with_a_peer_rebuilding_on("check"),
+            (true, "check\n".to_string())
+        );
+        // Rebuilt during the exit: not unlinked.
+        assert_eq!(
+            hygiene_with_a_peer_rebuilding_on("exit"),
+            (true, "check\nexit\n".to_string())
+        );
     }
 }

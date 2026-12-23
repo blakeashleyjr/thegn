@@ -92,11 +92,7 @@ impl SshTarget {
     /// [`crate::placement::SshPlacement::ssh_base`], so a placement and a target
     /// built from the same host produce the same command.
     pub fn ssh_base(&self, batch: bool) -> Vec<String> {
-        let mux = if self.jump_host.is_some() {
-            ControlMux::Off(MuxOffReason::JumpHost)
-        } else {
-            control_mux(&self.host, self.port)
-        };
+        let mux = control_mux(&self.mux_key());
         let mut v = ssh_base_with(self.port, self.forward_agent, batch, &mux);
         if let Some(cfg) = &self.ssh_config {
             v.extend(["-F".to_string(), cfg.clone()]);
@@ -110,18 +106,46 @@ impl SshTarget {
         v.extend(self.extra_args.iter().cloned());
         v
     }
+
+    /// The connection-sharing key: every field that decides which ssh master
+    /// this target may use.
+    pub fn mux_key(&self) -> MuxKey<'_> {
+        MuxKey {
+            host: &self.host,
+            port: self.port,
+            ssh_config: self.ssh_config.as_deref(),
+            identity: self.identity.as_deref(),
+            jump_host: self.jump_host.as_deref(),
+            extra_args: &self.extra_args,
+        }
+    }
+}
+
+/// Everything that decides which ssh master a call may share: two calls share
+/// a ControlMaster only when every field is equal. Per-session settings (agent
+/// forwarding, batch mode) are left out, so a pane and the control plane keep
+/// sharing one master.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MuxKey<'a> {
+    /// Verbatim host string: `user@host` or a bare host.
+    pub host: &'a str,
+    pub port: u16,
+    /// `-F`.
+    pub ssh_config: Option<&'a str>,
+    /// `-i`.
+    pub identity: Option<&'a str>,
+    /// `-J`.
+    pub jump_host: Option<&'a str>,
+    pub extra_args: &'a [String],
 }
 
 /// Whether ssh connection sharing (ControlMaster) is used for one host.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ControlMux {
-    /// Share one master: `template` is the readable ControlPath handed to ssh
-    /// (`ssh-%r@%h:%p`), `concrete` its expansion for this host (master
-    /// hygiene, doctor).
-    Auto {
-        template: PathBuf,
-        concrete: PathBuf,
-    },
+    /// Share one master over the socket at `path`: the literal ControlPath
+    /// handed to ssh (no `%` tokens), and so also the socket that master
+    /// hygiene and doctor probe.
+    Auto { path: PathBuf },
     /// No sharing: `ControlMaster=no`, `ControlPath=none`.
     Off(MuxOffReason),
 }
@@ -129,8 +153,7 @@ pub enum ControlMux {
 /// Why connection sharing is off.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MuxOffReason {
-    /// Win32-OpenSSH has no ControlMaster, and the template's `:` is not a
-    /// valid Windows path character.
+    /// Win32-OpenSSH has no ControlMaster.
     WindowsOpenSsh,
     /// The socket path would exceed [`SUN_PATH_BUDGET`].
     PathTooLong,
@@ -139,7 +162,7 @@ pub enum MuxOffReason {
     UnsafePath,
     /// The caller knows no host (the bare [`ssh_base`] wrapper).
     NoHost,
-    /// A jump route is not part of the destination-keyed ControlPath.
+    /// A jump route: thegn does not share masters through a bastion.
     JumpHost,
 }
 
@@ -161,21 +184,53 @@ impl MuxOffReason {
 /// binding, and 2 bytes of margin. Stricter than Linux's 108.
 pub const SUN_PATH_BUDGET: usize = 84;
 
-/// The multiplexing decision for `user`@`host`:`port` on `os`, with sockets
-/// under `run_dir`. Pure. Windows is always off; on Unix a concrete socket
-/// path over [`SUN_PATH_BUDGET`] bytes is off (warned once per process),
-/// otherwise the readable template is used.
+/// The socket file name for `key`: `ssh-` plus 16 hex digits of a SHA-256 over
+/// every field. Each field is written as a tag byte, its length and its bytes
+/// (an absent option writes nothing), so different keys never encode alike.
+/// The name must not change between processes or builds.
+fn control_socket_name(key: &MuxKey<'_>) -> String {
+    use sha2::{Digest as _, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(b"thegn-ssh-mux-v1\0");
+    let mut field = |tag: u8, value: &str| {
+        hasher.update([tag]);
+        hasher.update((value.len() as u64).to_le_bytes());
+        hasher.update(value.as_bytes());
+    };
+    field(b'h', key.host);
+    field(b'p', &key.port.to_string());
+    if let Some(ssh_config) = key.ssh_config {
+        field(b'F', ssh_config);
+    }
+    if let Some(identity) = key.identity {
+        field(b'i', identity);
+    }
+    if let Some(jump_host) = key.jump_host {
+        field(b'J', jump_host);
+    }
+    for arg in key.extra_args {
+        field(b'x', arg);
+    }
+    let hex = util::hex_lower(hasher.finalize());
+    format!("ssh-{}", &hex[..16])
+}
+
+/// The multiplexing decision for `key` on `os`, with sockets under `run_dir`.
+/// Pure. Off on Windows, through a jump host, under a run dir ssh would
+/// mangle, and when the socket path is over [`SUN_PATH_BUDGET`] bytes (warned
+/// once per process).
 pub fn control_mux_on(
     os: crate::sandbox_backend::HostOs,
     run_dir: &Path,
-    user: &str,
-    host: &str,
-    port: u16,
+    key: &MuxKey<'_>,
 ) -> ControlMux {
     if os == crate::sandbox_backend::HostOs::Windows {
         return ControlMux::Off(MuxOffReason::WindowsOpenSsh);
     }
-    // The template rides as one `-o ControlPath=…` word, which ssh tokenizes
+    if key.jump_host.is_some() {
+        return ControlMux::Off(MuxOffReason::JumpHost);
+    }
+    // The path rides as one `-o ControlPath=…` word, which ssh tokenizes
     // (whitespace, quotes, backslashes) and expands (`%`, `~`, `${…}`): such
     // a run dir would make every multiplexed call fail, so share nothing instead.
     let unsafe_for_ssh = run_dir.to_str().is_none_or(|text| {
@@ -189,50 +244,39 @@ pub fn control_mux_on(
     if unsafe_for_ssh {
         return ControlMux::Off(MuxOffReason::UnsafePath);
     }
-    let concrete = run_dir.join(format!("ssh-{user}@{host}:{port}"));
-    if concrete.as_os_str().len() > SUN_PATH_BUDGET {
+    let path = run_dir.join(control_socket_name(key));
+    if path.as_os_str().len() > SUN_PATH_BUDGET {
         static LONG_PATH_WARN: std::sync::Once = std::sync::Once::new();
         LONG_PATH_WARN.call_once(|| {
             tracing::warn!(
                 target: "thegn::ssh",
-                host,
+                host = key.host,
                 budget = SUN_PATH_BUDGET,
                 "ssh control socket path too long; connection sharing is off"
             );
         });
         return ControlMux::Off(MuxOffReason::PathTooLong);
     }
-    ControlMux::Auto {
-        template: run_dir.join("ssh-%r@%h:%p"),
-        concrete,
-    }
+    ControlMux::Auto { path }
 }
 
-/// [`control_mux_on`] for this host: `user_at_host` is `user@host` or a bare
-/// host (the local `$USER` stands in for `%r`, as ssh's own expansion does in
-/// the common case), sockets under `<thegn_dir>/run`.
-pub fn control_mux(user_at_host: &str, port: u16) -> ControlMux {
-    let (user, bare_host) = match user_at_host.split_once('@') {
-        Some((u, h)) => (u.to_string(), h),
-        None => (std::env::var("USER").unwrap_or_default(), user_at_host),
-    };
+/// [`control_mux_on`] for this host, with sockets under `<thegn_dir>/run`.
+pub fn control_mux(key: &MuxKey<'_>) -> ControlMux {
     control_mux_on(
         crate::sandbox_backend::host_os(),
         &util::thegn_dir().join("run"),
-        &user,
-        bare_host,
-        port,
+        key,
     )
 }
 
 /// The ssh options for a multiplexing decision.
 pub fn mux_args(mux: &ControlMux, persist_secs: u64) -> Vec<String> {
     match mux {
-        ControlMux::Auto { template, .. } => vec![
+        ControlMux::Auto { path } => vec![
             "-o".into(),
             "ControlMaster=auto".into(),
             "-o".into(),
-            format!("ControlPath={}", template.display()),
+            format!("ControlPath={}", path.display()),
             "-o".into(),
             format!("ControlPersist={persist_secs}"),
         ],
@@ -292,9 +336,9 @@ pub fn ssh_base_with(port: u16, forward_agent: bool, batch: bool, mux: &ControlM
     // at startup, but a headless CLI (`thegn host provision`, `pr`, `diff`, …)
     // can run before that ever happens — ensure it once so ssh can bind the socket
     // (otherwise ControlMaster fails with "cannot bind to path … No such file").
-    if let ControlMux::Auto { template, .. } = mux {
+    if let ControlMux::Auto { path } = mux {
         static RUN_DIR_ONCE: std::sync::Once = std::sync::Once::new();
-        let rd = template
+        let rd = path
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_else(|| util::thegn_dir().join("run"));
@@ -307,21 +351,14 @@ pub fn ssh_base_with(port: u16, forward_agent: bool, batch: bool, mux: &ControlM
     v
 }
 
-/// The concrete ControlMaster socket path for a `user@host` + port pair —
-/// the expansion of the `ssh-%r@%h:%p` template ssh binds. Used by master
-/// hygiene (`ssh -O check` / stale-socket unlink); must stay in lockstep with
-/// [`control_mux`]'s ControlPath.
+/// The ControlMaster socket path ssh is given for this target, verbatim (no
+/// `%` expansion), so master hygiene probes exactly the socket ssh binds.
 ///
-/// `host` may be `user@host` or a bare host; ssh expands `%r` to the *remote
-/// user*, which for a bare host is the local username — matching ssh's own
-/// expansion there would require resolving ssh_config, so callers pass the
-/// same `user@host` string they hand to ssh and we mirror the common case.
-///
-/// `None` when connection sharing is off for this host ([`control_mux`]):
+/// `None` when connection sharing is off for this target ([`control_mux`]):
 /// there is no socket to check or clear.
-pub fn control_path(host: &str, port: u16) -> Option<PathBuf> {
-    match control_mux(host, port) {
-        ControlMux::Auto { concrete, .. } => Some(concrete),
+pub fn control_path(key: &MuxKey<'_>) -> Option<PathBuf> {
+    match control_mux(key) {
+        ControlMux::Auto { path } => Some(path),
         ControlMux::Off(_) => None,
     }
 }
@@ -2201,6 +2238,18 @@ mod tests {
         }
     }
 
+    /// A mux key with every ssh knob unset.
+    fn key(host: &str, port: u16) -> MuxKey<'_> {
+        MuxKey {
+            host,
+            port,
+            ssh_config: None,
+            identity: None,
+            jump_host: None,
+            extra_args: &[],
+        }
+    }
+
     #[test]
     fn jump_host_disables_destination_only_control_socket() {
         let mut target = SshTarget::plain("user@127.0.0.1".into(), 60022, false);
@@ -2214,7 +2263,7 @@ mod tests {
     fn ssh_base_has_keepalives_and_multiplexing() {
         // A real (short) run dir: the Auto arm creates it once.
         let dir = tempfile::tempdir().unwrap();
-        let mux = control_mux_on(HostOs::Linux, dir.path(), "u", "h", 22);
+        let mux = control_mux_on(HostOs::Linux, dir.path(), &key("u@h", 22));
         assert!(matches!(mux, ControlMux::Auto { .. }), "{mux:?}");
         let joined = ssh_base_with(22, false, true, &mux).join(" ");
         // Keepalives (the flaky-link hardening) ride every control-plane ssh.
@@ -2227,7 +2276,8 @@ mod tests {
         assert!(joined.contains("-o ControlMaster=auto"), "{joined}");
         assert!(joined.contains("-o ControlPersist="), "{joined}");
         assert!(joined.contains("ControlPath="), "{joined}");
-        assert!(joined.contains("ssh-%r@%h:%p"), "{joined}");
+        // A literal path: ssh has nothing to expand after reading its config.
+        assert!(!joined.contains('%'), "{joined}");
     }
 
     #[test]
@@ -2243,45 +2293,144 @@ mod tests {
 
     #[test]
     fn windows_mux_off_and_no_colon_path() {
-        let mux = control_mux_on(HostOs::Windows, &short_run(), "u", "h", 22);
+        let mux = control_mux_on(HostOs::Windows, &short_run(), &key("u@h", 22));
         assert_eq!(mux, ControlMux::Off(MuxOffReason::WindowsOpenSsh));
         let joined = ssh_base_with(22, false, true, &mux).join(" ");
         assert!(joined.contains("-o ControlMaster=no"), "{joined}");
         assert!(joined.contains("-o ControlPath=none"), "{joined}");
-        assert!(!joined.contains("%r@%h:%p"), "{joined}");
     }
 
     #[test]
     fn long_run_dir_disables_mux() {
-        // A 90-byte socket path: over the 84-byte budget.
+        // A 94-byte socket path: over the 84-byte budget.
         let run = PathBuf::from(format!("/{}", "d".repeat(72)));
-        let mux = control_mux_on(HostOs::Linux, &run, "user", "host", 22);
+        let mux = control_mux_on(HostOs::Linux, &run, &key("user@host", 22));
         assert_eq!(mux, ControlMux::Off(MuxOffReason::PathTooLong));
         let joined = mux_args(&mux, 300).join(" ");
         assert!(joined.contains("ControlMaster=no"), "{joined}");
         // A path of exactly the budget still multiplexes.
-        let exact = PathBuf::from(format!("/{}", "d".repeat(SUN_PATH_BUDGET - 1 - 17)));
-        let concrete = exact.join("ssh-user@host:22");
-        assert_eq!(concrete.as_os_str().len(), SUN_PATH_BUDGET);
-        assert!(matches!(
-            control_mux_on(HostOs::MacOs, &exact, "user", "host", 22),
-            ControlMux::Auto { .. }
-        ));
+        // `/` + dirs + `/` + a 20-byte socket name.
+        let exact = PathBuf::from(format!("/{}", "d".repeat(SUN_PATH_BUDGET - 1 - 1 - 20)));
+        let mux = control_mux_on(HostOs::MacOs, &exact, &key("user@host", 22));
+        let ControlMux::Auto { path } = mux else {
+            panic!("{mux:?}");
+        };
+        assert_eq!(path.as_os_str().len(), SUN_PATH_BUDGET);
+        // One byte more does not.
+        let over = PathBuf::from(format!("/{}", "d".repeat(SUN_PATH_BUDGET - 1 - 20)));
+        assert_eq!(
+            control_mux_on(HostOs::MacOs, &over, &key("user@host", 22)),
+            ControlMux::Off(MuxOffReason::PathTooLong)
+        );
     }
 
     #[test]
-    fn short_path_keeps_readable_template() {
-        let mux = control_mux_on(HostOs::Linux, &short_run(), "u", "h", 2222);
-        assert_eq!(
-            mux,
-            ControlMux::Auto {
-                template: PathBuf::from("/r/ssh-%r@%h:%p"),
-                concrete: PathBuf::from("/r/ssh-u@h:2222"),
-            }
-        );
+    fn short_path_uses_literal_hashed_path() {
+        let mux = control_mux_on(HostOs::Linux, &short_run(), &key("u@h", 2222));
+        let ControlMux::Auto { path } = &mux else {
+            panic!("{mux:?}");
+        };
+        assert_eq!(path.parent(), Some(Path::new("/r")));
         let joined = mux_args(&mux, 300).join(" ");
-        assert!(joined.contains("ControlPath=/r/ssh-%r@%h:%p"), "{joined}");
+        assert!(
+            joined.contains(&format!("ControlPath={}", path.display())),
+            "{joined}"
+        );
+        assert!(!joined.contains('%'), "{joined}");
         assert!(joined.contains("ControlPersist=300"), "{joined}");
+    }
+
+    #[test]
+    fn mux_path_differs_by_identity_and_ssh_config() {
+        let extra = ["-o".to_string(), "User=x".to_string()];
+        let base = key("u@h", 22);
+        let keys = [
+            base,
+            MuxKey {
+                identity: Some("/a"),
+                ..base
+            },
+            MuxKey {
+                identity: Some("/b"),
+                ..base
+            },
+            MuxKey {
+                ssh_config: Some("/lima/ssh.config"),
+                ..base
+            },
+            MuxKey {
+                jump_host: Some("bastion"),
+                ..base
+            },
+            MuxKey {
+                extra_args: &extra,
+                ..base
+            },
+            key("u@h", 2222),
+            key("v@h", 22),
+            key("h", 22),
+        ];
+        let names: std::collections::BTreeSet<_> = keys.iter().map(control_socket_name).collect();
+        assert_eq!(names.len(), keys.len(), "{names:?}");
+    }
+
+    #[test]
+    fn mux_path_is_stable_for_the_same_target() {
+        let target = || SshTarget {
+            ssh_config: Some("/lima/ssh.config".into()),
+            identity: Some("/id".into()),
+            extra_args: vec!["-o".into(), "User=x".into()],
+            ..SshTarget::plain("u@h".into(), 22, false)
+        };
+        // Per-session settings do not split the master.
+        let forwarding = SshTarget {
+            forward_agent: true,
+            ..target()
+        };
+        let name = control_socket_name(&target().mux_key());
+        assert_eq!(name, control_socket_name(&forwarding.mux_key()));
+        // Pinned: a changed encoding strands every live master.
+        assert_eq!(name, "ssh-a66a078fecb877a8");
+    }
+
+    #[test]
+    fn mux_encoding_is_unambiguous() {
+        let base = key("u@h", 22);
+        let joined = ["ab".to_string()];
+        let split = ["a".to_string(), "b".to_string()];
+        assert_ne!(
+            control_socket_name(&MuxKey {
+                extra_args: &joined,
+                ..base
+            }),
+            control_socket_name(&MuxKey {
+                extra_args: &split,
+                ..base
+            }),
+        );
+        assert_ne!(
+            control_socket_name(&MuxKey {
+                identity: Some("x"),
+                ..base
+            }),
+            control_socket_name(&MuxKey {
+                ssh_config: Some("x"),
+                ..base
+            }),
+        );
+    }
+
+    #[test]
+    fn jump_host_key_is_off() {
+        // Hygiene and doctor get no socket to probe for a jump route.
+        let jump = MuxKey {
+            jump_host: Some("bastion"),
+            ..key("u@h", 22)
+        };
+        assert_eq!(
+            control_mux_on(HostOs::Linux, &short_run(), &jump),
+            ControlMux::Off(MuxOffReason::JumpHost)
+        );
     }
 
     #[test]
@@ -2299,7 +2448,7 @@ mod tests {
             "/srv/~/run",
             "/srv/${HOME}/run",
         ] {
-            let mux = control_mux_on(HostOs::Linux, Path::new(run), "u", "h", 22);
+            let mux = control_mux_on(HostOs::Linux, Path::new(run), &key("u@h", 22));
             assert_eq!(mux, ControlMux::Off(MuxOffReason::UnsafePath), "{run:?}");
             let joined = mux_args(&mux, 300).join(" ");
             assert!(joined.contains("ControlPath=none"), "{joined}");
@@ -2310,13 +2459,16 @@ mod tests {
     #[test]
     fn control_path_none_when_off() {
         // Mirrors `control_path`: Some iff the decision is Auto.
-        let auto = control_mux_on(HostOs::Linux, &short_run(), "u", "h", 22);
-        let off = control_mux_on(HostOs::Windows, &short_run(), "u", "h", 22);
+        let auto = control_mux_on(HostOs::Linux, &short_run(), &key("u@h", 22));
+        let off = control_mux_on(HostOs::Windows, &short_run(), &key("u@h", 22));
         let path_of = |mux: &ControlMux| match mux {
-            ControlMux::Auto { concrete, .. } => Some(concrete.clone()),
+            ControlMux::Auto { path } => Some(path.clone()),
             ControlMux::Off(_) => None,
         };
-        assert_eq!(path_of(&auto), Some(PathBuf::from("/r/ssh-u@h:22")));
+        let path = path_of(&auto).expect("sharing is on");
+        assert_eq!(path.parent(), Some(Path::new("/r")));
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.starts_with("ssh-") && name.len() == 20, "{name}");
         assert_eq!(path_of(&off), None);
         assert_eq!(
             MuxOffReason::WindowsOpenSsh.as_str(),
@@ -2325,24 +2477,11 @@ mod tests {
     }
 
     #[test]
-    fn control_path_expands_the_template() {
+    fn control_path_lives_in_the_run_dir() {
         // On a real host the decision depends on `thegn_dir()`'s length and
-        // the OS; when sharing is on, the path mirrors ssh's %r@%h:%p.
-        if let Some(p) = control_path("targe@ageless-studio", 22) {
-            assert!(
-                p.to_string_lossy()
-                    .ends_with("run/ssh-targe@ageless-studio:22"),
-                "{}",
-                p.display()
-            );
+        // the OS; when sharing is on, the socket is under the run dir.
+        if let Some(p) = control_path(&key("user@build-host-1", 22)) {
             assert_eq!(p.parent(), Some(util::thegn_dir().join("run").as_path()));
-        }
-        if let Some(p) = control_path("u@h", 2222) {
-            assert!(
-                p.to_string_lossy().ends_with("run/ssh-u@h:2222"),
-                "{}",
-                p.display()
-            );
         }
     }
 
@@ -2351,7 +2490,7 @@ mod tests {
         let target = SshTarget::plain("u@h".into(), 22, false);
         let joined = target.ssh_base(true).join(" ");
         // The target goes through the host-aware decision, never `NoHost`.
-        let expected = control_mux("u@h", 22);
+        let expected = control_mux(&target.mux_key());
         assert_ne!(expected, ControlMux::Off(MuxOffReason::NoHost));
         for arg in mux_args(&expected, 0)
             .iter()

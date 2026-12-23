@@ -6411,8 +6411,8 @@ fn master_status(placement: &thegn_core::placement::Placement) -> String {
     let thegn_core::placement::Placement::Ssh(p) = placement else {
         return String::new();
     };
-    let sock = match thegn_core::remote::control_mux(&p.host, p.port) {
-        thegn_core::remote::ControlMux::Auto { concrete, .. } => concrete,
+    let sock = match thegn_core::remote::control_mux(&p.mux_key()) {
+        thegn_core::remote::ControlMux::Auto { path } => path,
         thegn_core::remote::ControlMux::Off(reason) => {
             return format!("  (multiplexing off: {})", reason.as_str());
         }
