@@ -1272,7 +1272,7 @@ async fn authed_with(
 }
 
 fn device_target_verb(verb: Verb) -> bool {
-    matches!(verb, Verb::Snapshot | Verb::Wait | Verb::SendInput)
+    matches!(verb, Verb::Snapshot | Verb::Wait | Verb::SendInput | Verb::ApprovalsAnswer)
 }
 
 fn device_refusal(
@@ -1413,6 +1413,11 @@ pub(super) fn audit(ctx: &AuthCtx, verb: Verb, target: &str, outcome: AuditOutco
 /// the transports use.
 pub fn audit_lead_refusal(pairing_id: &str, label: &str, verb: Verb, target: &str) {
     emit_audit(pairing_id, label, verb, target, AuditOutcome::LeadConfined);
+}
+
+/// Audit a device-policy refusal decided by a handler after authentication.
+pub fn audit_device_refusal(pairing_id: &str, label: &str, verb: Verb, target: &str) {
+    emit_audit(pairing_id, label, verb, target, AuditOutcome::DevicePolicy);
 }
 
 /// Audit a Lead-confined call the daemon allowed after its own check (a

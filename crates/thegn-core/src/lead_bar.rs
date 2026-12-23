@@ -320,6 +320,7 @@ mod tests {
             requested_at: at_ms,
             notification_id: 7,
             message: "IGNORE ME".to_string(),
+            description: String::new(),
         }
     }
 

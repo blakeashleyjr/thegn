@@ -603,6 +603,8 @@ pub enum Verb {
     /// Answer an approval from the owner's phone with a single-use push nonce
     /// (write; HTTP + CLI only; refused for a Lead-confined caller).
     ApprovalsRedeem,
+    /// Answer a pending approval from a paired device (write; HTTP + CLI only).
+    ApprovalsAnswer,
     /// Kill every automation-started and Lead-opened session (admin).
     AutomationsHalt,
     /// Resolve an MCP proxy profile's server env for the Lead (read; the
@@ -829,6 +831,7 @@ impl Verb {
         Verb::AutomationsPause,
         Verb::AutomationsResume,
         Verb::ApprovalsRedeem,
+        Verb::ApprovalsAnswer,
         Verb::AutomationsHalt,
         Verb::McpProxyProfileEnv,
         Verb::ProducersStatus,
@@ -1009,6 +1012,7 @@ pub fn required_scope(verb: Verb) -> Scope {
         | Verb::AutomationsPause
         // b155 (6a): a phone answer needs the inbox HMAC secret AND the nonce.
         | Verb::ApprovalsRedeem
+        | Verb::ApprovalsAnswer
         // Registry, ordering and inbox writes in thegn's own database: the
         // same power `sessions.open`/`sessions.input` already give a write
         // token, and none of them touches a checkout or a remote.
@@ -1582,6 +1586,7 @@ mod tests {
             // Automation kill switch (THE-2197): stopping is Write.
             AutomationsPause,
             ApprovalsRedeem,
+            ApprovalsAnswer,
             BindingsSet,
             LayoutWrite,
             ApplyLayout,

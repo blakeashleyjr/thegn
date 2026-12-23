@@ -624,6 +624,12 @@ pub const CATALOG: &[HostCapability] = &[
         SurfaceSet::of(&[Surface::Http, Surface::Cli]),
         "Answer an approval with a single-use push nonce (phone; never MCP or plugin)",
     ),
+    cap(
+        "approvals.answer",
+        Verb::ApprovalsAnswer,
+        SurfaceSet::of(&[Surface::Http, Surface::Cli]),
+        "Answer a pending approval from a paired device (device only; never MCP or plugin)",
+    ),
     // b155 (6f): the operator's kill switch. Admin, HTTP + CLI only.
     cap(
         "automations.halt",
@@ -2571,6 +2577,7 @@ mod tests {
         use crate::control::{Scope, required_scope};
         for (cap, scope) in [
             ("approvals.redeem", Scope::Write),
+            ("approvals.answer", Scope::Write),
             ("automations.halt", Scope::Admin),
             ("mcp_proxy.profile_env", Scope::Read),
         ] {
