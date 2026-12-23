@@ -25,7 +25,7 @@ impl IrohPromotion {
             self.0.notify.notify_one();
         }
         #[cfg(not(feature = "iroh"))]
-        drop(was_promoted);
+        let _ = was_promoted;
     }
 
     #[cfg(feature = "iroh")]

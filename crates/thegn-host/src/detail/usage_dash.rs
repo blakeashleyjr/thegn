@@ -673,7 +673,7 @@ fn metric_cells(r: &MetricRow, stale: bool) -> Vec<Cell> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use thegn_core::usage::UsageWindow;
+    use thegn_core::usage::{UsageReason, UsageWindow};
 
     fn cfg() -> UsageConfig {
         UsageConfig {
@@ -1348,7 +1348,7 @@ mod tests {
 #[cfg(test)]
 mod usage_actions_regressions {
     use super::*;
-    use thegn_core::usage::UsageWindow;
+    use thegn_core::usage::{UsageReason, UsageWindow};
 
     fn cfg() -> UsageConfig {
         UsageConfig {
