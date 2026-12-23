@@ -1,4 +1,0 @@
-test(monitor): cover saturated worktree heading
-
-Add a regression through the legacy heading renderer using cache-representable sizes, and record the Disk fill-projection spec mismatch for reconciliation.
-Refs: THE-123
