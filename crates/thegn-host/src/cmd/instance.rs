@@ -362,6 +362,193 @@ pub fn exec_command(instance: Instance, mut args: Vec<OsString>) -> Result<()> {
     })
 }
 
+/// The instance this running process serves, from the resolved channel (which
+/// already honours the `THEGN_CHANNEL` aliases, case and the build default).
+fn running_instance() -> Instance {
+    match crate::channel_state::current() {
+        thegn_core::channel::Channel::Dev => Instance::Dev,
+        thegn_core::channel::Channel::Stable => Instance::Stable,
+    }
+}
+
+/// The selected instance's exports, plus any explicit state/config roots the
+/// running daemon itself was started with (its own identity wins over the
+/// layout default), plus `THEGN_INSTANCE`.
+fn exports_with(
+    instance: Instance,
+    target: &Target,
+    own: &dyn Fn(&str) -> Option<String>,
+) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = target
+        .exports
+        .iter()
+        .map(|(key, value)| ((*key).to_owned(), value.to_string_lossy().into_owned()))
+        .collect();
+    for key in ["XDG_STATE_HOME", "THEGN_DIR", "THEGN_CONFIG_DIR"] {
+        if let Some(value) = own(key).filter(|value| Path::new(value).is_absolute()) {
+            out.retain(|(existing, _)| existing.as_str() != key);
+            out.push((key.to_owned(), value));
+        }
+    }
+    out.push((
+        thegn_core::instance::INSTANCE_NAME_VAR.to_owned(),
+        instance_name(instance).to_owned(),
+    ));
+    out
+}
+
+/// The exact environment a pane, agent or hook of the running instance gets.
+pub(crate) fn current_exports() -> Result<Vec<(String, String)>> {
+    let instance = running_instance();
+    let target = Target::resolve(instance)?;
+    Ok(exports_with(instance, &target, &|key| env::var(key).ok()))
+}
+
+/// The same exports, logging and returning nothing when the installation
+/// cannot be resolved: a launch then carries no routing rather than a stale one.
+pub(crate) fn current_exports_or_empty() -> Vec<(String, String)> {
+    current_exports().unwrap_or_else(|error| {
+        tracing::warn!(
+            target: "thegn::instance",
+            %error,
+            "instance environment unresolved; launching without it"
+        );
+        Vec::new()
+    })
+}
+
+/// Static zsh integration directory (its `.zshenv` restores the instance after
+/// rc files); `None` when it cannot be written.
+fn zsh_integration_dir() -> Option<PathBuf> {
+    let dir = thegn_core::util::xdg_state_home()
+        .join("thegn")
+        .join("shell-integration")
+        .join("zsh");
+    std::fs::create_dir_all(&dir).ok()?;
+    let file = dir.join(".zshenv");
+    let current = std::fs::read_to_string(&file).ok();
+    if current.as_deref() != Some(thegn_core::instance::ZSH_INTEGRATION_ZSHENV) {
+        std::fs::write(&file, thegn_core::instance::ZSH_INTEGRATION_ZSHENV).ok()?;
+    }
+    Some(dir)
+}
+
+/// Compose a launch's argv and environment from scratch. `inherited` is the
+/// allowlist-filtered host environment; every instance routing variable is
+/// removed from it and from `overlay`, then `exports` are installed, and a
+/// local shell (possibly behind benign wrappers) is rewritten to restore them
+/// after its rc files. Remote and confining launchers get no exports.
+pub(crate) fn compose_launch(
+    argv: &[String],
+    inherited: Vec<(String, String)>,
+    overlay: &[(String, String)],
+    exports: &[(String, String)],
+    zdotdir: &dyn Fn() -> Option<PathBuf>,
+) -> (Vec<String>, Vec<(String, String)>) {
+    use thegn_core::instance::{
+        LaunchKind, classify_launch, compose_launch_env, program_name, shell_entry,
+    };
+    let kind = classify_launch(argv);
+    let mut exports: Vec<(String, String)> = if kind == LaunchKind::Isolated {
+        Vec::new()
+    } else {
+        exports.to_vec()
+    };
+    // The launch may pin the exact build that dispatched it (an agent's
+    // `THEGN_BIN`) so a worker calls back into that build; only an absolute
+    // path is honoured.
+    let pinned_bin = overlay
+        .iter()
+        .rev()
+        .find(|(key, value)| key.as_str() == "THEGN_BIN" && Path::new(value).is_absolute())
+        .map(|(_, value)| value.clone());
+    if let Some(bin) = pinned_bin
+        && !exports.is_empty()
+    {
+        exports.retain(|(key, _)| key.as_str() != "THEGN_BIN");
+        exports.push(("THEGN_BIN".to_owned(), bin));
+    }
+    let exports = exports.as_slice();
+    let mut env = compose_launch_env(inherited, overlay, exports);
+    let LaunchKind::Shell(index) = kind else {
+        return (argv.to_vec(), env);
+    };
+    if exports.is_empty() {
+        return (argv.to_vec(), env);
+    }
+    let current = |env: &[(String, String)], key: &str| {
+        env.iter()
+            .rev()
+            .find(|(existing, _)| existing.as_str() == key)
+            .map(|(_, value)| value.clone())
+    };
+    let zdir = (argv.get(index).map(|word| program_name(word)) == Some("zsh"))
+        .then_some(zdotdir)
+        .and_then(|provider| provider());
+    let entry = shell_entry(
+        argv,
+        index,
+        exports,
+        current(&env, "PROMPT_COMMAND").as_deref(),
+        zdir.as_deref(),
+        current(&env, "ZDOTDIR")
+            .or_else(|| current(&env, "HOME"))
+            .as_deref(),
+    );
+    for (key, value) in entry.env {
+        env.retain(|(existing, _)| *existing != key);
+        env.push((key, value));
+    }
+    (entry.argv, env)
+}
+
+/// `compose_launch` for the running instance, from the host environment.
+pub(crate) fn pane_launch(
+    argv: &[String],
+    inherited: Vec<(String, String)>,
+    overlay: &[(String, String)],
+) -> (Vec<String>, Vec<(String, String)>) {
+    compose_launch(
+        argv,
+        inherited,
+        overlay,
+        &current_exports_or_empty(),
+        &zsh_integration_dir,
+    )
+}
+
+/// The complete child environment for a launch built from scratch (the Lead
+/// harness): curated host infrastructure, the selected instance and the
+/// launch's own `overlay`, nothing else.
+pub(crate) fn clean_command_env(
+    argv: &[String],
+    overlay: &[(String, String)],
+) -> Vec<(String, String)> {
+    pane_launch(argv, thegn_core::util::host_base_env(), overlay).1
+}
+
+/// Strip stale instance routing from an inheriting `command` and install the
+/// selected instance when `install` (queued agent commands, which keep their
+/// credential inheritance rules). Launch context variables are left to the
+/// caller.
+pub(crate) fn apply_to_command(command: &mut Command, install: bool) {
+    for key in INSTANCE_VARS {
+        if !thegn_core::instance::LAUNCH_CONTEXT_VARS.contains(key) {
+            command.env_remove(key);
+        }
+    }
+    for key in [
+        thegn_core::instance::INSTANCE_NAME_VAR,
+        thegn_core::instance::REASSERT_VAR,
+        thegn_core::instance::ZDOTDIR_USER_VAR,
+    ] {
+        command.env_remove(key);
+    }
+    if install {
+        command.envs(current_exports_or_empty());
+    }
+}
+
 pub fn run_action(action: &Action) -> Result<()> {
     match action {
         Action::Env {
@@ -866,6 +1053,167 @@ mod tests {
                 "",
                 literal,
             ]
+        );
+    }
+
+    fn pair(key: &str, value: &str) -> (String, String) {
+        (key.to_owned(), value.to_owned())
+    }
+
+    fn value<'a>(env: &'a [(String, String)], key: &str) -> Option<&'a str> {
+        env.iter()
+            .rev()
+            .find(|(existing, _)| existing == key)
+            .map(|(_, value)| value.as_str())
+    }
+
+    #[test]
+    fn exports_name_the_instance_and_prefer_the_daemons_own_roots() {
+        let home = fixture_home();
+        let target = Target::new(Instance::Dev, &home, None).unwrap();
+        let own_state = home.join("own-state");
+        let own_state_text = own_state.to_string_lossy().into_owned();
+        let exports = exports_with(Instance::Dev, &target, &|key| {
+            (key == "XDG_STATE_HOME").then(|| own_state_text.clone())
+        });
+        assert_eq!(value(&exports, "THEGN_INSTANCE"), Some("dev"));
+        assert_eq!(value(&exports, "XDG_STATE_HOME"), Some(own_state_text.as_str()));
+        assert_eq!(value(&exports, "THEGN_CHANNEL"), Some("dev"));
+        assert!(value(&exports, "HOME").is_some());
+        assert!(Path::new(value(&exports, "THEGN_BIN").unwrap()).is_absolute());
+        let stable = Target::new(Instance::Stable, &home, None).unwrap();
+        let stable = exports_with(Instance::Stable, &stable, &|_| None);
+        assert_eq!(value(&stable, "THEGN_INSTANCE"), Some("stable"));
+        assert_eq!(value(&stable, "THEGN_CHANNEL"), None);
+    }
+
+    #[test]
+    fn launch_env_is_built_from_the_allowlist_plus_the_selected_instance_only() {
+        let home = fixture_home();
+        let ambient = vec![
+            pair("PATH", "/usr/bin"),
+            pair("RANDOM_AMBIENT", "leak"),
+            pair("AWS_SECRET_ACCESS_KEY", "leak"),
+            pair("THEGN_ROUTE_TOKEN", "poison"),
+            pair("THEGN_CONTROL_TOKEN", "poison"),
+            pair("THEGN_PROFILE", "poison"),
+            pair("XDG_STATE_HOME", "/poison"),
+            pair("XDG_CONFIG_HOME", "/poison"),
+        ];
+        for (instance, name) in [(Instance::Stable, "stable"), (Instance::Dev, "dev")] {
+            let target = Target::new(instance, &home, None).unwrap();
+            let exports = exports_with(instance, &target, &|_| None);
+            let inherited = thegn_core::util::filter_host_env(ambient.clone(), &[]);
+            let overlay = vec![pair("THEGN_SESSION_ID", "agent-1"), pair("THEGN_DIR", "/poison")];
+            let (argv, env) = compose_launch(
+                &["claude".to_owned(), "--print".to_owned()],
+                inherited,
+                &overlay,
+                &exports,
+                &|| None,
+            );
+            assert_eq!(argv, ["claude", "--print"]);
+            assert_eq!(value(&env, "THEGN_INSTANCE"), Some(name));
+            assert_eq!(value(&env, "THEGN_SESSION_ID"), Some("agent-1"));
+            for gone in [
+                "RANDOM_AMBIENT",
+                "AWS_SECRET_ACCESS_KEY",
+                "THEGN_ROUTE_TOKEN",
+                "THEGN_CONTROL_TOKEN",
+                "THEGN_PROFILE",
+                "XDG_CONFIG_HOME",
+            ] {
+                assert_eq!(value(&env, gone), None, "{name}: {gone}");
+            }
+            let state = exports_with(instance, &target, &|_| None);
+            assert_eq!(value(&env, "XDG_STATE_HOME"), value(&state, "XDG_STATE_HOME"));
+            assert_eq!(value(&env, "THEGN_DIR"), value(&state, "THEGN_DIR"));
+        }
+    }
+
+    #[test]
+    fn remote_and_confining_launchers_get_no_instance_exports() {
+        let home = fixture_home();
+        let target = Target::new(Instance::Dev, &home, None).unwrap();
+        let exports = exports_with(Instance::Dev, &target, &|_| None);
+        for argv in [
+            vec!["ssh".to_owned(), "host".to_owned()],
+            vec!["bwrap".to_owned(), "--".to_owned(), "bash".to_owned()],
+        ] {
+            let inherited = vec![pair("THEGN_CONTROL_TOKEN", "poison")];
+            let (out, env) = compose_launch(&argv, inherited, &[], &exports, &|| None);
+            assert_eq!(out, argv);
+            assert_eq!(value(&env, "THEGN_CONTROL_TOKEN"), None);
+            assert_eq!(value(&env, "THEGN_INSTANCE"), None);
+            assert_eq!(value(&env, "XDG_STATE_HOME"), None);
+            assert_eq!(value(&env, thegn_core::instance::REASSERT_VAR), None);
+        }
+    }
+
+    #[test]
+    fn a_wrapped_shell_is_rewritten_at_the_shell_not_the_wrapper() {
+        let home = fixture_home();
+        let target = Target::new(Instance::Dev, &home, None).unwrap();
+        let exports = exports_with(Instance::Dev, &target, &|_| None);
+        let argv: Vec<String> = ["systemd-run", "--scope", "--", "bash", "-lc", "echo hi"]
+            .map(str::to_owned)
+            .to_vec();
+        let (out, env) = compose_launch(&argv, Vec::new(), &[], &exports, &|| None);
+        assert_eq!(out[..5], argv[..5]);
+        assert!(out[5].starts_with("if [ -z "), "{:?}", out[5]);
+        assert!(out[5].ends_with("\necho hi"), "{:?}", out[5]);
+        assert!(value(&env, thegn_core::instance::REASSERT_VAR).is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_real_shell_restores_dev_after_an_rc_resets_state_and_path_and_keeps_prompt_hooks() {
+        let home = tempfile::tempdir().unwrap();
+        let target = Target::new(
+            Instance::Dev,
+            home.path(),
+            Some(OsStr::new("/stable/bin:/usr/bin:/bin")),
+        )
+        .unwrap();
+        let exports = exports_with(Instance::Dev, &target, &|_| None);
+        let inherited = vec![
+            pair("PATH", "/stable/bin:/usr/bin:/bin"),
+            pair("THEGN_CONTROL_TOKEN", "poison"),
+            pair("PROMPT_COMMAND", "echo prior"),
+        ];
+        let argv = vec!["bash".to_owned(), "-i".to_owned()];
+        let (out, env) = compose_launch(&argv, inherited, &[], &exports, &|| None);
+        assert_eq!(out, argv);
+        let hook = value(&env, "PROMPT_COMMAND").unwrap();
+        assert!(hook.ends_with("\necho prior"), "{hook}");
+        // What a home-manager style rc does, followed by the first prompt's
+        // hook (twice: it must be idempotent), under `set -u`.
+        let script = format!(
+            "set -u; XDG_STATE_HOME='{stable}/.local/state'; PATH=/stable/bin:\"$PATH\"; \
+             THEGN_ROUTE_TOKEN=stale; export XDG_STATE_HOME PATH THEGN_ROUTE_TOKEN; \
+             eval \"${{THEGN_ENV_REASSERT-}}\"; eval \"${{THEGN_ENV_REASSERT-}}\"; \
+             printf '%s|%s|%s|%s|%s' \"$XDG_STATE_HOME\" \"${{PATH%%:*}}\" \
+             \"${{THEGN_ROUTE_TOKEN-unset}}\" \"$THEGN_INSTANCE\" \"${{THEGN_CONTROL_TOKEN-unset}}\"",
+            stable = home.path().display()
+        );
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "real-shell regression fixture is isolated from the event loop"
+        )]
+        let output = std::process::Command::new("/bin/sh")
+            .args(["-c", &script])
+            .env_clear()
+            .envs(env)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            format!(
+                "{}|{}|unset|dev|unset",
+                home.path().join(".thegn-devel/state").display(),
+                home.path().join(".thegn-devel/bin").display()
+            )
         );
     }
 }

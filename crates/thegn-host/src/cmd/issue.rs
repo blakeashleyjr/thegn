@@ -167,6 +167,14 @@ pub(crate) fn handoff_state_home() -> std::path::PathBuf {
 }
 
 pub(crate) fn host_handoff_state_home() -> std::path::PathBuf {
+    // The instance-owned root outranks XDG_STATE_HOME, exactly as the sealed
+    // sandbox's handoff validator resolves it (THE-4034).
+    if let Some(path) = std::env::var_os(thegn_core::util::THEGN_STATE_DIR_ENV)
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.is_absolute())
+    {
+        return path;
+    }
     let xdg = std::env::var_os("XDG_STATE_HOME").filter(|value| !value.is_empty());
     let configured = if cfg!(windows) {
         xdg.or_else(|| std::env::var_os("LOCALAPPDATA"))

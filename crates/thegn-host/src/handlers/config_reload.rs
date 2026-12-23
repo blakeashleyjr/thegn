@@ -688,6 +688,7 @@ mod tests {
         for edit in [
             "[usage]\nallow_network = true\n",
             "[usage]\nprofile_roots = [\"/synthetic/usage-root\"]\n",
+            "[usage]\ncodex_homes = [\"/synthetic/codex-home\"]\n",
             "[[usage.accounts]]\nname = \"synthetic\"\nprovider = \"codex\"\ndir = \"/synthetic/account\"\n",
         ] {
             let old = Config::default();

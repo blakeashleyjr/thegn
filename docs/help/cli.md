@@ -191,7 +191,7 @@ For `issues.comment` and `issues.update`, include `account` and, when needed,
 the client sends both in the route's query string on the POST request.
 For example, `folders.assign` assigns or clears a worktree's repo-local sidebar
 folder (`folder` name, or `clear: true`) through `api call` (Git scope), HTTP,
-gRPC, MCP (`folders_assign`, needs `--scopes git`), or plugin `host.call`.
+MCP (`folders_assign`, needs `--scopes git`), or plugin `host.call`.
 `thegn mcp serve` also exposes two additive write tools: `merge_add`
 enqueues a worktree's branch on the merge queue (`worktree` optional,
 defaulting to the server's resolved worktree; needs `--scopes git`), and `notify_push` pushes a tray notification
@@ -543,9 +543,11 @@ remove`, `post_destroy`, and DB cleanup. `--yes` skips only the confirmation
 prompt. A failed Git or provider file pull still keeps the sandbox and row; use
 `--discard-sandbox` to explicitly accept losing unpulled commits or uncommitted
 changes. Without `--yes`, that option prompts with the sandbox name and what
-will be lost. Deprecated `--force` aliases `--yes --discard-sandbox` and warns
-on stderr. The combined flags retain the legacy hook-veto override and offline
-remote branch resolution. Repo hooks are still warn-only.
+will be lost. Local uncommitted and untracked files are kept; Git refuses
+removal unless `--discard-changes` is passed. Deprecated `--force` aliases
+`--yes --discard-sandbox --discard-changes` and warns on stderr. The combined
+flags retain the legacy hook-veto override and offline remote branch resolution.
+Repo hooks are still warn-only.
 `<target>` is a path or a branch; a short name such as `fix-parser` also matches the
 branch `<branch_prefix>fix-parser` (for example `tg/fix-parser`) when no branch is literally
 that name, and several matches are refused as ambiguous. In ordinary mode, a local
@@ -801,7 +803,7 @@ fetch when `[ci] log_cache_runs` is greater than zero: concurrent callers wait
 for the first request, then use its cached log instead of starting another
 provider call. With caching off, a waiting caller fetches after the first
 request finishes. A wait that reaches 120 seconds is refused as unavailable
-(HTTP 503 or gRPC `unavailable`) with a message asking you to retry shortly.
+(HTTP 503) with a message asking you to retry shortly.
 Different jobs do not wait on one another. The daemon also runs at most two
 provider log fetches at once; a cache-missing request waits up to 30 seconds
 for a slot and is then refused as busy (`unavailable`).
@@ -1348,17 +1350,17 @@ lease name; use it with `--lease` on Lead mutations. TTL is bounded to
 acquisition fails closed while any live legacy-key lease remains; old dispatch
 bindings stay attached to their legacy key.
 
-The `[pipeline.transport_retry]` budget is stored on each dispatch row and
-counted once per run. It survives daemon restarts without exceeding the
-configured budget; a human re-drive starts a fresh budget. If a stage launch
-cannot bind its session to its dispatch row, the worker is stopped and the
+The `[pipeline.transport_retry]` budget plumbing is stored on each dispatch
+row, but transport retry is inert and off by default until typed exit
+categories land (LD-38): every nonzero worker exit parks for a human. See
+`pipeline-board`. If a stage launch cannot bind its session to its dispatch row, the worker is stopped and the
 launch is refused.
 The daemon also trusts the dispatch row when deciding whether an unbound launch
 is a pipeline stage: it stops and refuses a stage row or a vanished row even if
 the client did not mark the launch as a stage. `dispatch set-status --force` on
 a missing row reports `missing_row`, including with `--json`.
 
-`session open --resume-work` and the daemon's transport retry carry the same
+`session open --resume-work` carries the same
 stage configuration digest as a fresh stage dispatch. If the stage or agent was
 edited after the prompt was rendered, the launch is refused as changed between
 claim and launch. A launch-id-bound pipeline stage launch without a digest is

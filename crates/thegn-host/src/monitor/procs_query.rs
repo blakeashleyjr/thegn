@@ -310,9 +310,11 @@ fn matches_term(term: &Term, row: &impl QueryRow) -> Option<bool> {
         Term::Not(term) => matches_term(term, row).map(|matched| !matched),
         Term::Ignored => None,
         Term::Field { field, op, value } => match (field, value) {
+            // The sampled value is an f32, so round the typed value to f32 too:
+            // `cpu=12.3` must match a 12.3f32 row, which f64 equality never does.
             (Field::Cpu, Value::Number(expected)) => row
                 .cpu_pct()
-                .map(|actual| compare(f64::from(actual), *expected, *op)),
+                .map(|actual| compare(f64::from(actual), cpu_threshold(*expected), *op)),
             (Field::Mem, Value::Number(expected)) => row
                 .rss_bytes()
                 .map(|actual| compare(actual as f64, *expected, *op)),
@@ -432,6 +434,18 @@ fn number_matches(number: u32, predicate: impl FnOnce(&str) -> bool) -> bool {
     std::str::from_utf8(&digits[start..]).is_ok_and(predicate)
 }
 
+/// Round a typed CPU threshold to f32 precision, but keep the f64 value when
+/// rounding would change its class: a nonzero threshold that underflows to
+/// zero, or one outside the f32 range that overflows to infinity.
+fn cpu_threshold(expected: f64) -> f64 {
+    let narrowed = expected as f32;
+    if narrowed.is_finite() && (narrowed != 0.0 || expected == 0.0) {
+        f64::from(narrowed)
+    } else {
+        expected
+    }
+}
+
 fn compare(actual: f64, expected: f64, op: Op) -> bool {
     match op {
         Op::Contains | Op::Equal => actual.total_cmp(&expected) == Ordering::Equal,
@@ -521,6 +535,52 @@ mod tests {
             pane: None,
             wt: None,
         }
+    }
+
+    #[test]
+    fn cpu_equality_matches_an_f32_sample() {
+        let r = FakeRow {
+            cpu: Some(12.3),
+            ..row()
+        };
+        assert!(Query::parse("cpu=12.3").matches(&r));
+        assert!(Query::parse("cpu:12.3").matches(&r));
+        assert!(!Query::parse("cpu=12.4").matches(&r));
+    }
+
+    #[test]
+    fn cpu_inequalities_use_f32_precision_at_a_fractional_boundary() {
+        let r = FakeRow {
+            cpu: Some(12.3),
+            ..row()
+        };
+        assert!(Query::parse("cpu>=12.3").matches(&r));
+        assert!(Query::parse("cpu<=12.3").matches(&r));
+        assert!(!Query::parse("cpu>12.3").matches(&r));
+        assert!(!Query::parse("cpu<12.3").matches(&r));
+        assert!(Query::parse("cpu>12.2").matches(&r));
+        assert!(Query::parse("cpu<12.4").matches(&r));
+    }
+
+    #[test]
+    fn cpu_tiny_or_huge_thresholds_keep_their_class() {
+        let zero = FakeRow {
+            cpu: Some(0.0),
+            ..row()
+        };
+        assert!(!Query::parse("cpu>=1e-50").matches(&zero));
+        assert!(!Query::parse("cpu=1e-50").matches(&zero));
+        assert!(!Query::parse("cpu:1e-50").matches(&zero));
+        assert!(!Query::parse("cpu>1e-50").matches(&zero));
+        assert!(Query::parse("cpu<=1e-50").matches(&zero));
+        assert!(Query::parse("cpu<1e-50").matches(&zero));
+        assert!(Query::parse("cpu=0").matches(&zero));
+        let r = FakeRow {
+            cpu: Some(12.3),
+            ..row()
+        };
+        assert!(Query::parse("cpu<1e50").matches(&r));
+        assert!(!Query::parse("cpu>=1e50").matches(&r));
     }
 
     #[test]

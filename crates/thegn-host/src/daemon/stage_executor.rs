@@ -138,6 +138,11 @@ fn note_spawn() {
 }
 
 /// Start the executor when the supervisor is enabled and stages exist.
+///
+/// The `enabled(&cfg)` install gate and the validation permit count read the
+/// boot config (restart-only). Each stage launch reads the reloaded config
+/// through `view_config::current`; the planner and landing paths still use the
+/// boot snapshot in `Handles::cfg` (deferred, THE-4109 follow-up).
 pub(crate) fn install(svc: Arc<DaemonService>, cfg: Arc<Config>) {
     if !enabled(&cfg) {
         return;
@@ -159,17 +164,16 @@ pub(crate) fn install(svc: Arc<DaemonService>, cfg: Arc<Config>) {
             thegn_core::config::OnFloorMiss::Fail,
         ))
     });
-    let launch_cfg = Arc::clone(&cfg);
     let launch_rt = rt.clone();
     let launch_svc = Arc::clone(&svc);
     let launch: StageLauncher = Arc::new(move |request| {
-        let launch_cfg = Arc::clone(&launch_cfg);
         let launch_rt = launch_rt.clone();
         let launch_svc = Arc::clone(&launch_svc);
         Box::pin(async move {
             let Some(launch_id) = crate::daemon::stage_launch::mint_launch_id() else {
                 anyhow::bail!("no entropy for a stage launch id");
             };
+            let launch_cfg = crate::daemon::view_config::current(&launch_svc);
             let reserved = launch_svc
                 .launches
                 .lock()

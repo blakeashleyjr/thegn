@@ -23,11 +23,17 @@ use super::LOG;
 static INFLIGHT: AtomicBool = AtomicBool::new(false);
 static WATCH_PENDING: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
+/// Pick this submission's trigger. A queued watch path still inside its
+/// debounce window (`debounced`) stays queued for a later submission but does
+/// not claim this one: otherwise a parked watch would turn every submission
+/// into a refused Watch round, and a pending kick (a new worktree's first
+/// count) or a sweep would wait until some later event happened to arrive.
 fn select_trigger(
     watch: bool,
     active: Option<&str>,
     gate: &super::DueGate,
     pending: &Mutex<Vec<String>>,
+    debounced: impl Fn(&str) -> bool,
 ) -> (RoundTrigger, Option<String>) {
     let mut pending = pending
         .lock()
@@ -38,8 +44,8 @@ fn select_trigger(
     {
         pending.push(active.to_owned());
     }
-    if !pending.is_empty() {
-        (RoundTrigger::Watch, Some(pending.remove(0)))
+    if let Some(index) = pending.iter().position(|path| !debounced(path)) {
+        (RoundTrigger::Watch, Some(pending.remove(index)))
     } else if gate.take_kick() {
         (RoundTrigger::Kick, None)
     } else {
@@ -97,32 +103,29 @@ pub(crate) fn spawn_scan_with_generation(
     let now = thegn_core::util::now();
     let fp = loc_fingerprint(&cfg);
     let gate_revision = super::LOC_GATE.revision();
-    // A pump coalesced with a watch event is a Watch round; the gate stays
-    // open, so the next pump still sweeps. Kick versus Pump is told apart by
+    // A pump coalesced with an eligible (not debounced) watch event is a Watch
+    // round; the gate stays open, so the next pump still sweeps. Kick versus Pump is told apart by
     // the gate's kick latch, never by a new `RefreshKind` variant.
     let active = super::active_key(active.as_deref());
-    let (trigger, watch_path) =
-        select_trigger(watch, active.as_deref(), &super::LOC_GATE, &WATCH_PENDING);
-    if !super::LOC_GATE.admit(now, fp, trigger) {
-        return;
-    }
-    if trigger == RoundTrigger::Watch
-        && let Some(active) = watch_path.as_deref()
-    {
+    // The watch pre-gate: a path counted inside its debounce window stays
+    // queued without a DB open, and this submission falls through to a kick or
+    // pump instead.
+    let (trigger, watch_path) = {
         let memo = ACTIVE_COUNTED
             .get_or_init(|| Mutex::new(HashMap::new()))
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if watch_recently_counted(&memo, active, now, watch_window_secs(&cfg)) {
-            restore_refused_trigger(
-                trigger,
-                crate::sched::Admission::Saturated,
-                &super::LOC_GATE,
-                &WATCH_PENDING,
-                Some(active),
-            );
-            return;
-        }
+        let window = watch_window_secs(&cfg);
+        select_trigger(
+            watch,
+            active.as_deref(),
+            &super::LOC_GATE,
+            &WATCH_PENDING,
+            |path| watch_recently_counted(&memo, path, now, window),
+        )
+    };
+    if !super::LOC_GATE.admit(now, fp, trigger) {
+        return;
     }
 
     let retry_watch_path = watch_path.clone();
@@ -513,7 +516,7 @@ mod tests {
     fn a_refused_watch_round_keeps_its_change_trigger() {
         let gate = super::super::DueGate::new();
         let pending = Mutex::new(Vec::new());
-        let (trigger, path) = select_trigger(true, Some("/wt/a"), &gate, &pending);
+        let (trigger, path) = select_trigger(true, Some("/wt/a"), &gate, &pending, |_| false);
         restore_refused_trigger(
             trigger,
             crate::sched::Admission::Saturated,
@@ -522,11 +525,11 @@ mod tests {
             path.as_deref(),
         );
         assert_eq!(
-            select_trigger(false, Some("/wt/b"), &gate, &pending),
+            select_trigger(false, Some("/wt/b"), &gate, &pending, |_| false),
             (RoundTrigger::Watch, Some("/wt/a".to_string()))
         );
         assert_eq!(
-            select_trigger(false, Some("/wt/b"), &gate, &pending),
+            select_trigger(false, Some("/wt/b"), &gate, &pending, |_| false),
             (RoundTrigger::Pump, None)
         );
     }
@@ -535,7 +538,7 @@ mod tests {
     fn saturated_watch_recounts_its_original_path_after_a_plain_pump() {
         let gate = super::super::DueGate::new();
         let pending = Mutex::new(Vec::new());
-        let (trigger, path) = select_trigger(true, Some("/wt/a"), &gate, &pending);
+        let (trigger, path) = select_trigger(true, Some("/wt/a"), &gate, &pending, |_| false);
         restore_refused_trigger(
             trigger,
             crate::sched::Admission::Saturated,
@@ -543,7 +546,7 @@ mod tests {
             &pending,
             path.as_deref(),
         );
-        let (trigger, path) = select_trigger(false, Some("/wt/b"), &gate, &pending);
+        let (trigger, path) = select_trigger(false, Some("/wt/b"), &gate, &pending, |_| false);
         assert_eq!(trigger, RoundTrigger::Watch);
         assert_eq!(path.as_deref(), Some("/wt/a"));
 
@@ -567,34 +570,60 @@ mod tests {
         ));
     }
 
+    /// Behaviour deliberately changed: a debounced watch no longer claims the
+    /// submission as a refused Watch round. It stays queued, keeps its
+    /// original worktree across a tab switch, and is taken once its window
+    /// has passed.
     #[test]
     fn early_watch_retry_keeps_original_worktree_through_debounce_and_switch() {
         let gate = super::super::DueGate::new();
         let pending = Mutex::new(Vec::new());
         let mut memo: HashMap<String, i64> = [("/wt/a".to_string(), NOW - 5)].into_iter().collect();
-        let (trigger, path) = select_trigger(true, Some("/wt/a"), &gate, &pending);
-        restore_refused_trigger(
-            trigger,
-            crate::sched::Admission::Saturated,
-            &gate,
-            &pending,
-            path.as_deref(),
-        );
-        let (trigger, path) = select_trigger(false, Some("/wt/b"), &gate, &pending);
-        assert_eq!(trigger, RoundTrigger::Watch);
-        let watch_path = path.as_deref().unwrap();
+        let debounced = |memo: &HashMap<String, i64>, now: i64| {
+            let memo = memo.clone();
+            move |path: &str| watch_recently_counted(&memo, path, now, 60)
+        };
+        let (trigger, path) =
+            select_trigger(true, Some("/wt/a"), &gate, &pending, debounced(&memo, NOW));
+        assert_eq!((trigger, path), (RoundTrigger::Pump, None));
         memo.insert("/wt/b".to_string(), NOW);
-        assert!(watch_recently_counted(&memo, watch_path, NOW, 60));
-        restore_refused_trigger(
-            trigger,
-            crate::sched::Admission::Saturated,
+        let (trigger, path) =
+            select_trigger(false, Some("/wt/b"), &gate, &pending, debounced(&memo, NOW));
+        assert_eq!((trigger, path), (RoundTrigger::Pump, None));
+        let (retry, retry_path) = select_trigger(
+            false,
+            Some("/wt/b"),
             &gate,
             &pending,
-            Some(watch_path),
+            debounced(&memo, NOW + 60),
         );
-        let (retry, retry_path) = select_trigger(false, Some("/wt/b"), &gate, &pending);
         assert_eq!(retry, RoundTrigger::Watch);
         assert_eq!(retry_path.as_deref(), Some("/wt/a"));
+    }
+
+    /// Regression: a watch parked in its debounce window used to win every
+    /// submission and be refused, so a pending kick (a new worktree's first
+    /// count) was never consumed until some later event arrived.
+    #[test]
+    fn a_debounced_watch_does_not_starve_a_pending_kick() {
+        let gate = super::super::DueGate::new();
+        let pending = Mutex::new(vec!["/wt/a".to_string()]);
+        gate.kick();
+        let memo: HashMap<String, i64> = [("/wt/a".to_string(), NOW - 5)].into_iter().collect();
+        let (trigger, path) = select_trigger(false, Some("/wt/a"), &gate, &pending, |p| {
+            watch_recently_counted(&memo, p, NOW, 60)
+        });
+        assert_eq!((trigger, path), (RoundTrigger::Kick, None));
+        assert_eq!(
+            *pending.lock().unwrap(),
+            ["/wt/a"],
+            "the debounced watch stays queued for a later submission"
+        );
+        let (trigger, path) = select_trigger(false, Some("/wt/a"), &gate, &pending, |p| {
+            watch_recently_counted(&memo, p, NOW + 60, 60)
+        });
+        assert_eq!(trigger, RoundTrigger::Watch);
+        assert_eq!(path.as_deref(), Some("/wt/a"));
     }
 
     #[test]
@@ -602,7 +631,7 @@ mod tests {
         let gate = super::super::DueGate::new();
         let pending = Mutex::new(Vec::new());
         gate.kick();
-        let (trigger, path) = select_trigger(false, None, &gate, &pending);
+        let (trigger, path) = select_trigger(false, None, &gate, &pending, |_| false);
         assert_eq!(trigger, RoundTrigger::Kick);
         restore_refused_trigger(
             trigger,
@@ -613,7 +642,7 @@ mod tests {
         );
 
         assert_eq!(
-            select_trigger(false, None, &gate, &pending).0,
+            select_trigger(false, None, &gate, &pending, |_| false).0,
             RoundTrigger::Kick
         );
     }
