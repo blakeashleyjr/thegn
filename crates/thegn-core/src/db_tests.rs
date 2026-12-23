@@ -4083,6 +4083,81 @@ fn mark_notifications_read_for_worktree_is_scoped_to_that_path() {
     assert_eq!(unread[0].worktree_path, "/wt/b");
 }
 
+fn count_commits(db: &mut Db) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let commits = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&commits);
+    db.conn_mut()
+        .commit_hook(Some(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            false
+        }))
+        .unwrap();
+    commits
+}
+
+#[test]
+fn ack_attention_many_acks_and_retires_every_target_in_one_commit() {
+    use std::sync::atomic::Ordering;
+    let mut db = db();
+    for (path, session) in [("/wt/a", "sa"), ("/wt/b", "sb"), ("/wt/c", "sc")] {
+        db.put_notification("test_failed", "", "n", path).unwrap();
+        db.put_session_attention(&hand(session, path, "b", 100))
+            .unwrap();
+    }
+    let targets = vec![
+        ("/wt/a".to_string(), "\"x\"".to_string(), Some(1), 1u64),
+        ("/wt/b".to_string(), "\"x\"".to_string(), Some(2), 1u64),
+    ];
+    let commits = count_commits(&mut db);
+    db.ack_attention_many(&targets).unwrap();
+    assert_eq!(
+        commits.load(Ordering::SeqCst),
+        1,
+        "the whole batch commits once, not once per row"
+    );
+    assert_eq!(db.list_attention_acks().unwrap().len(), 2);
+    let unread = db.get_unread_notifications().unwrap();
+    assert_eq!(unread.len(), 1);
+    assert_eq!(unread[0].worktree_path, "/wt/c");
+    let hands: Vec<String> = db
+        .list_session_attention()
+        .unwrap()
+        .into_iter()
+        .map(|r| r.session)
+        .collect();
+    assert_eq!(hands, vec!["sc"], "only the untargeted hand stays up");
+}
+
+#[test]
+fn mark_notifications_read_many_marks_only_the_given_ids_in_one_commit() {
+    use std::sync::atomic::Ordering;
+    let mut db = db();
+    for (msg, path) in [("a", "/wt/a"), ("b", "/wt/b"), ("c", "/wt/c")] {
+        db.put_notification("test_failed", "", msg, path).unwrap();
+    }
+    let all = db.get_unread_notifications().unwrap();
+    assert_eq!(all.len(), 3);
+    let keep = all
+        .iter()
+        .find(|n| n.worktree_path == "/wt/c")
+        .map(|n| n.id)
+        .unwrap();
+    let dismiss: Vec<i64> = all.iter().filter(|n| n.id != keep).map(|n| n.id).collect();
+    assert_eq!(dismiss.len(), 2);
+    let commits = count_commits(&mut db);
+    db.mark_notifications_read_many(&dismiss).unwrap();
+    assert_eq!(
+        commits.load(Ordering::SeqCst),
+        1,
+        "the whole batch commits once, not once per id"
+    );
+    let unread = db.get_unread_notifications().unwrap();
+    assert_eq!(unread.len(), 1);
+    assert_eq!(unread[0].id, keep);
+}
+
 #[test]
 fn prune_notifications_drops_old_read_keeps_unread_and_recent() {
     let db = db();

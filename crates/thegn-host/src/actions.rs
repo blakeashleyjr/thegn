@@ -2476,9 +2476,8 @@ impl CiActionCtx<'_> {
         let optimistic = ids.clone();
         tokio::task::spawn_blocking(move || {
             if let Ok(db) = thegn_core::db::Db::open() {
-                for id in ids {
-                    let _ = db.mark_notification_read(id); // best-effort: DB is a cache
-                }
+                // best-effort: DB is a cache
+                let _ = db.mark_notifications_read_many(&ids);
             }
             crate::hydrate_feed::commit_notification_write(epoch);
             if tx.send(RefreshKind::Model).is_ok() {
@@ -2526,19 +2525,12 @@ impl CiActionCtx<'_> {
         let waker = self.waker.clone();
         tokio::task::spawn_blocking(move || {
             if let Ok(db) = thegn_core::db::Db::open() {
-                for (path, reason, since, episode) in &targets {
-                    // best-effort: DB is a cache
-                    let _ = db.put_attention_ack(path, reason, *since, *episode);
-                    // The worktree's inbox rows are the same item seen from the
-                    // other side; leaving them unread made a quieted needs-you
-                    // entry reappear under Alerts with the ⚑ count unchanged.
-                    let _ = db.mark_notifications_read_for_worktree(path); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
-                    // Same item from the other side: a quieted needs-you worktree
-                    // must also lower its live raised hand, or the demand returns
-                    // on the very next hydration.
-                    // best-effort: DB is a cache
-                    let _ = db.clear_session_attention_for_worktree(path);
-                }
+                // One transaction for the whole batch: per target it acks, marks
+                // the worktree's inbox rows read (else a quieted needs-you entry
+                // reappears under Alerts) and lowers its live raised hand (else
+                // the demand returns on the next hydration).
+                // best-effort: DB is a cache
+                let _ = db.ack_attention_many(&targets);
             }
             if tx.send(RefreshKind::Model).is_ok() {
                 let _ = waker.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path

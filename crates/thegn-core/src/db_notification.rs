@@ -1086,6 +1086,36 @@ pub type ReapDispatchSnapshot = (
 );
 
 impl Db {
+    /// Mark every id in `ids` read inside one transaction (one commit instead
+    /// of one autocommit per id). Unknown ids are skipped.
+    pub fn mark_notifications_read_many(&self, ids: &[i64]) -> Result<()> {
+        self.transaction(|db| {
+            for id in ids {
+                db.mark_notification_read(*id)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Quiet a batch of worktrees inside one transaction: for each
+    /// `(worktree_path, reason, since, episode)` put the attention ack, mark the
+    /// worktree's inbox rows read and lower its live session hands.
+    pub fn ack_attention_many(
+        &self,
+        targets: &[(String, String, Option<i64>, crate::attention::Episode)],
+    ) -> Result<()> {
+        self.transaction(|db| {
+            for (path, reason, since, episode) in targets {
+                db.put_attention_ack(path, reason, *since, *episode)?;
+                db.mark_notifications_read_for_worktree(path)?;
+                db.clear_session_attention_for_worktree(path)?;
+            }
+            Ok(())
+        })
+    }
+}
+
+impl Db {
     /// List the unbounded dispatch roster for tests and non-display callers.
     /// Display paths should use [`Self::list_dispatch_roster_window`]. This
     /// projection never reads or decodes note and report bodies.

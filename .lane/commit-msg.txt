@@ -1,1 +1,8 @@
-Adapt the session lane to the merged APIs: use RootedDir's pinned child cleanup for staged issue snapshots and convert stage prompt errors into anyhow errors on retry rendering. Added a regression test for cleanup of an abandoned staged snapshot. Build and tests were not run per lane instructions.
+test(core): make the attention batch tests detect per-row commits
+
+Seed live session hands for every worktree and assert only the targeted ones
+are cleared. Install a commit hook and assert one commit per batch. The
+notification batch test now dismisses two of three rows and checks the
+remaining unread id.
+
+Refs: THE-3816
