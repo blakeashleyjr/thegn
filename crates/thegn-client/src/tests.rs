@@ -1633,26 +1633,24 @@ fn send_decodes_the_reply_and_names_the_cap_on_failure() {
 }
 
 #[test]
-fn call_cap_refuses_unknown_and_parameterised_caps() {
-    let (t, log) = Scripted::http(vec![Ok(HttpResponse {
-        status: 200,
-        body: br#"{"queued":true}"#.to_vec(),
-    })]);
+fn call_cap_refuses_what_it_cannot_route_and_fills_path_parameters() {
+    let (t, log) = Scripted::http(vec![ok(r#"{"queued":true}"#), ok(r#"{"killed":true}"#)]);
     let client = crate::Client::new(t);
-    for (cap, why) in [
-        ("no.such_cap", "unknown capability"),
-        (
-            "sessions.kill",
-            "route has a path parameter; use its typed builder",
-        ),
-        ("views.subscribe", "capability is a stream, not a request"),
+    for (cap, req) in [
+        ("no.such_cap", serde_json::json!({})),
+        ("views.subscribe", serde_json::json!({})),
+        ("sessions.kill", serde_json::json!({})),
+        ("sessions.kill", serde_json::json!({"s": ".."})),
     ] {
-        assert_eq!(
-            block_on(client.call_cap(cap, &(), CallOptions::default())),
-            Err(ClientError::InvalidRequestOption(why)),
+        assert!(
+            matches!(
+                block_on(client.call_cap(cap, &req, CallOptions::default())),
+                Err(ClientError::InvalidRequest(_))
+            ),
             "{cap}"
         );
     }
+    assert!(block_on(client.kill_session("")).is_err());
     assert!(log.lock().unwrap().requests.is_empty(), "nothing was sent");
 
     let body = thegn_proto::control_dto::MergeBody {
@@ -1660,10 +1658,64 @@ fn call_cap_refuses_unknown_and_parameterised_caps() {
     };
     let reply = block_on(client.call_cap("merge.add", &body, CallOptions::default())).unwrap();
     assert_eq!(reply["queued"], true);
+    let killed = serde_json::json!({"s": "s1"});
+    block_on(client.call_cap("sessions.kill", &killed, CallOptions::default())).unwrap();
     let log = log.lock().unwrap();
     assert_eq!(log.requests[0].path, "/v1/merge/add");
     assert_eq!(
         log.requests[0].body.as_deref(),
         Some(&br#"{"worktree":"/w"}"#[..])
     );
+    assert_eq!(
+        (log.requests[1].method, log.requests[1].path.as_str()),
+        ("DELETE", "/v1/sessions/s1")
+    );
+}
+
+fn guarded_spec() -> thegn_proto::control_dto::OpenSpec {
+    thegn_proto::control_dto::OpenSpec {
+        secret_env_file_path: Some("/state/thegn/sandbox-env/pane.env".into()),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn an_acknowledged_open_is_returned() {
+    let (t, log) = Scripted::http(vec![ok(
+        r#"{"id":"s1","worktree":null,"program":"sh","cwd":null,"rows":1,"cols":1,
+            "created_at_ms":0,"attached_clients":0,"lease_expires_at":null,
+            "honoured":["secret_env_file_path"]}"#,
+    )]);
+    let client = crate::Client::new(t);
+    let req = api::sessions_open(&guarded_spec()).unwrap();
+    let info = block_on(client.send(&req, CallOptions::default())).unwrap();
+    assert_eq!(info.honoured, ["secret_env_file_path"]);
+    assert_eq!(log.lock().unwrap().requests.len(), 1);
+}
+
+#[test]
+fn an_unacknowledged_open_is_refused_and_its_session_killed() {
+    let reply = r#"{"id":"s1","program":"sh"}"#;
+    let (t, log) = Scripted::http(vec![
+        ok(reply),
+        ok(r#"{"killed":true}"#),
+        ok(reply),
+        ok(r#"{"killed":true}"#),
+    ]);
+    let client = crate::Client::new(t);
+    let refused = block_on(client.open_session(&guarded_spec())).unwrap_err();
+    assert!(matches!(refused, ClientError::DaemonSkew(_)), "{refused}");
+    let generic = block_on(client.call_cap(
+        "sessions.open",
+        &guarded_spec(),
+        CallOptions::default(),
+    ));
+    assert!(matches!(generic, Err(ClientError::DaemonSkew(_))));
+    let log = log.lock().unwrap();
+    for kill in [&log.requests[1], &log.requests[3]] {
+        assert_eq!(
+            (kill.method, kill.path.as_str()),
+            ("DELETE", "/v1/sessions/s1")
+        );
+    }
 }

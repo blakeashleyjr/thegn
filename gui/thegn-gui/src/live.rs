@@ -550,7 +550,7 @@ pub async fn run(
             NetCmd::Kill { session } => {
                 let ctx = ctx.clone();
                 spawn(Box::pin(async move {
-                    let request = Ok(api::sessions_kill(&session));
+                    let request = api::sessions_kill(&session, &());
                     let killed = calls::once_typed(&ctx, request, calls::Budget::Quick).await;
                     if let Err(e) = &killed {
                         calls::announce_unknown(&ctx, e, Affects::Sessions, "kill session");
@@ -1084,8 +1084,15 @@ async fn read_placement_inspect(ctx: Rc<Ctx>, req: u64, worktree: String) {
 
 /// `POST /v1/sessions` under the slow budget: opening starts a process.
 async fn open_session(ctx: &Ctx, spec: &OpenSpec) -> Result<SessionInfo, ClientError> {
-    calls::once_typed(ctx, api::sessions_open(spec), calls::Budget::Slow)
+    // The roster row is read leniently here; the send path has already refused
+    // an open the daemon did not acknowledge.
+    let request = api::sessions_open(spec).map(ApiRequest::untyped);
+    calls::once_typed(ctx, request, calls::Budget::Slow)
         .await
+        .and_then(|reply| {
+            serde_json::from_value::<SessionInfo>(reply)
+                .map_err(|e| ClientError::InvalidResponse(format!("sessions.open: {e}")))
+        })
         .inspect_err(|e| calls::announce_unknown(ctx, e, Affects::Sessions, "open session"))
 }
 

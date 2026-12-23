@@ -28,7 +28,9 @@ crates/thegn-proto/src/control_dto.rs::SandboxProfileQuery
 crates/thegn-proto/src/control_dto.rs::SearchQueryReq
 crates/thegn-proto/src/control_dto.rs::SearchReplaceReq
 crates/thegn-proto/src/control_dto.rs::ShareStartReq
+crates/thegn-proto/src/control_dto.rs::SessionSearchQuery
 crates/thegn-proto/src/control_dto.rs::ShareStopReq
+crates/thegn-proto/src/control_dto.rs::ZoneListReq
 crates/thegn-proto/src/control_dto.rs::SidebarReorderReq
 crates/thegn-proto/src/control_dto.rs::WorkspaceAddReq
 crates/thegn-proto/src/control_dto.rs::WorkspaceRemoveReq

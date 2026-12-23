@@ -420,7 +420,8 @@ pub(super) async fn review_fetch(ctx: Rc<Ctx>, surface: ReviewSurface, worktree:
         let runs = api::ci_runs(&CiRunsQuery {
             worktree: worktree.clone(),
             limit: Some(100),
-        });
+        })
+        .map(ApiRequest::untyped);
         put(
             &mut data,
             "checks",
@@ -469,7 +470,8 @@ pub(super) async fn review_logs(
         run,
         job,
         tail_lines: Some(2000),
-    });
+    })
+    .map(ApiRequest::untyped);
     let result = read_typed(&ctx, "check log", request, Budget::Read)
         .await
         .map_err(|e| describe(&e));

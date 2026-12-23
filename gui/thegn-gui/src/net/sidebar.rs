@@ -237,6 +237,13 @@ mod tests {
         (req.path, req.body.expect("a body"))
     }
 
+    /// The catalog path of `cap`.
+    fn route(cap: &str) -> String {
+        thegn_client::api::route_path(cap)
+            .unwrap_or_else(|| panic!("{cap} has no route"))
+            .into()
+    }
+
     #[test]
     fn only_the_verbs_the_daemon_has_go_without_the_feature() {
         let plain = SidebarCmd::CreateWorktree {
@@ -286,7 +293,7 @@ mod tests {
         assert_eq!(
             sent(&plain),
             (
-                "/v1/worktrees".into(),
+                route("worktrees.create"),
                 json!({"repo": "/r", "branch": "tg/x", "issue": null, "env_name": null})
             ),
             "no base or template key"
@@ -301,7 +308,7 @@ mod tests {
         assert_eq!(
             sent(&full),
             (
-                "/v1/worktrees".into(),
+                route("worktrees.create"),
                 json!({
                     "repo": "/r", "branch": "x", "base": "dev", "template": "hotfix",
                     "issue": null, "env_name": null
@@ -319,7 +326,7 @@ mod tests {
         assert_eq!(
             sent(&file),
             (
-                "/v1/worktrees/folder".into(),
+                route("folders.assign"),
                 json!({"worktree": "/w", "folder": "wip", "clear": false})
             )
         );
@@ -330,7 +337,7 @@ mod tests {
         assert_eq!(
             sent(&unfile),
             (
-                "/v1/worktrees/folder".into(),
+                route("folders.assign"),
                 json!({"worktree": "/w", "folder": null, "clear": true})
             ),
             "clearing is explicit, never an absent folder"
@@ -351,7 +358,6 @@ mod tests {
                     path: "/r/x".into(),
                     delete_files: true,
                 },
-                "/v1/worktrees/remove",
                 "worktrees.remove",
             ),
             (
@@ -359,31 +365,24 @@ mod tests {
                     target: RenameTarget::Worktree("/r/x".into()),
                     to: "b".into(),
                 },
-                "/v1/worktrees/rename",
                 "worktrees.rename",
             ),
-            (
-                SidebarCmd::Move(m),
-                "/v1/sidebar/reorder",
-                "sidebar.reorder",
-            ),
+            (SidebarCmd::Move(m), "sidebar.reorder"),
             (
                 SidebarCmd::AddProject {
                     path: "/p/app".into(),
                 },
-                "/v1/workspaces",
                 "workspaces.add",
             ),
             (
                 SidebarCmd::RemoveProject {
                     root: "/p/app".into(),
                 },
-                "/v1/workspaces/remove",
                 "workspaces.remove",
             ),
         ];
-        for (cmd, route, verb) in &routed {
-            assert_eq!((sent(cmd).0.as_str(), cmd.verb()), (*route, *verb));
+        for (cmd, verb) in &routed {
+            assert_eq!((sent(cmd).0, cmd.verb()), (route(verb), *verb));
         }
         let moved = sent(&routed[2].0).1;
         assert_eq!(

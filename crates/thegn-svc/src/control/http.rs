@@ -2329,20 +2329,7 @@ fn device_visible_sessions(
         .collect()
 }
 
-#[derive(Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct SessionSearchQuery {
-    pub query: String,
-    #[serde(default = "default_search_scope")]
-    pub scope: String,
-    #[serde(default)]
-    pub regex: bool,
-    pub worktree: Option<String>,
-}
-
-fn default_search_scope() -> String {
-    "workspace".to_string()
-}
+pub use thegn_core::control_dto::SessionSearchQuery;
 
 pub(super) async fn search_sessions(
     State(state): State<ControlState>,

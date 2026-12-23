@@ -5,9 +5,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use base64::Engine as _;
-use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use thegn_proto::control_dto::OpenSpec;
 use thegn_proto::control_wire::FeedFilter;
+use thegn_proto::open_fields::{OpenField, OpenSpecSecurity, check_honoured};
 use thegn_proto::view::{TopicId, ViewReply};
 
 use crate::api::{self, ApiRequest};
@@ -377,12 +379,47 @@ impl Client {
                 "idempotency key must contain printable ASCII",
             ));
         }
+        // The daemon-skew rule: a `sessions.open` carrying a security field
+        // the daemon does not acknowledge is refused, whichever door sent it.
+        // A body that is not an `OpenSpec` is one the daemon rejects too.
+        let sent = match body {
+            Some(body) if method == "POST" && path == "/v1/sessions" => OpenSpec::deserialize(body)
+                .map(|spec| spec.security_fields())
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
         let bytes = self.call_with(method, path, body, options).await?;
-        if bytes.is_empty() {
-            return Ok(serde_json::Value::Null);
+        let reply = if bytes.is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::from_slice(&bytes)
+                .map_err(|e| ClientError::InvalidResponse(format!("response body: {e}")))?
+        };
+        if !sent.is_empty() {
+            self.refuse_on_skew(&sent, &reply).await?;
         }
-        serde_json::from_slice(&bytes)
-            .map_err(|e| ClientError::InvalidResponse(format!("response body: {e}")))
+        Ok(reply)
+    }
+
+    /// Accept an open reply that acknowledges every field in `sent`; otherwise
+    /// kill the session it opened and refuse.
+    async fn refuse_on_skew(
+        &self,
+        sent: &[OpenField],
+        reply: &serde_json::Value,
+    ) -> Result<(), ClientError> {
+        let honoured: Vec<String> = reply
+            .get("honoured")
+            .and_then(|value| Vec::<String>::deserialize(value).ok())
+            .unwrap_or_default();
+        let Err(skew) = check_honoured(sent, &honoured) else {
+            return Ok(());
+        };
+        if let Some(id) = reply.get("id").and_then(serde_json::Value::as_str) {
+            // best-effort: the refusal stands whether or not the kill lands.
+            let _killed = self.kill_session(id).await;
+        }
+        Err(ClientError::DaemonSkew(skew))
     }
 
     /// Send a request built by [`crate::api`] and decode its answer.
@@ -397,10 +434,11 @@ impl Client {
         req.decode(reply)
     }
 
-    /// Call any routed capability by id, untyped: `req` is the query of a
-    /// `GET` and the JSON body of anything else. For a capability
-    /// [`crate::api`] has no builder for. An unknown id, a stream, or a route
-    /// with a path parameter is refused before anything is sent.
+    /// Call any routed capability by id, untyped, under the daemon's generic
+    /// routing rules: path parameters are taken from `req` by name, and the
+    /// rest is the query or the JSON body as the route declares. An unknown id,
+    /// a stream, or a missing or unsafe path parameter is refused before
+    /// anything is sent.
     pub async fn call_cap(
         &self,
         cap: &str,
@@ -421,20 +459,22 @@ impl Client {
     }
 
     /// `POST /v1/sessions` — open a fresh session; answers its roster row.
-    pub async fn open_session(
-        &self,
-        spec: &thegn_proto::control_dto::OpenSpec,
-    ) -> Result<SessionInfo, ClientError> {
-        let body = self.call("POST", "/v1/sessions".into(), Some(spec)).await?;
-        serde_json::from_slice(&body)
+    /// Refused ([`ClientError::DaemonSkew`]) when the daemon did not
+    /// acknowledge a security field of `spec`.
+    pub async fn open_session(&self, spec: &OpenSpec) -> Result<SessionInfo, ClientError> {
+        let body = serde_json::to_value(spec)
+            .map_err(|e| ClientError::InvalidRequest(format!("open spec: {e}")))?;
+        let reply = self
+            .call_json("POST", "/v1/sessions".into(), Some(&body))
+            .await?;
+        SessionInfo::deserialize(reply)
             .map_err(|e| ClientError::InvalidResponse(format!("opened session: {e}")))
     }
 
     /// `DELETE /v1/sessions/{session}` — kill the session's process.
     pub async fn kill_session(&self, session: &str) -> Result<(), ClientError> {
-        self.call::<()>("DELETE", format!("/v1/sessions/{}", escape(session)), None)
-            .await
-            .map(drop)
+        let req = api::sessions_kill(session, &())?;
+        self.call::<()>(req.method, req.path, None).await.map(drop)
     }
 
     /// `GET /v1/git/status?worktree=…` — `{"files":[{"code","path"}…]}`.
