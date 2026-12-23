@@ -242,6 +242,28 @@ another readable lane for the same issue and stage.
 - **WHEN** a Write-scoped caller invokes `approvals.resolve`
 - **THEN** the call is refused for insufficient scope
 
+### Requirement: Outward approvals show sanitized previews and bounded issue ids
+
+An outward approval (`issues.comment` or `issues.update`) SHALL show the owner a
+trusted description of the form `<cap> on <target>: <excerpt>`, built from the
+call itself rather than the requester's reason. In both the description and the
+`outward:<target>` issue id, terminal-sensitive controls and selected format
+characters (bidi overrides and isolates, zero-width marks, line and paragraph
+separators) SHALL be replaced with spaces, and the issue id SHALL be bounded to
+fit the approval id length limit. The shared sanitizer deliberately preserves
+joiners and ordinary RTL letters, so it does not replace every Unicode format
+character or guarantee that all text displays in stored order. The approval
+digest SHALL still bind the original, unsanitized target and body, so any
+change to either is a different approval.
+
+#### Scenario: A hostile target or comment is sanitized in the approval preview
+
+- **WHEN** the Lead requests an outward approval whose target or comment carries
+  a control character, bidi override, zero-width mark, or line separator
+- **THEN** the owner-facing preview and `outward:` issue id replace those
+  characters with spaces, the preview and id stay bounded, and the digest still
+  changes if the original target or body changes
+
 ### Requirement: notifications.ack preserves approval requests
 
 `notifications.ack` SHALL NOT mark an approval-request row (an

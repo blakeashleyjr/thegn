@@ -239,7 +239,11 @@ control parameters for compatibility; recognized multi-digit ConEmu command
 IDs `10`, `11`, and `12` SHALL also remain reserved. Other numeric text, such as
 `42`, SHALL be treated as notification text. An abandoned OSC payload that
 encounters a fresh `ESC ]` introducer SHALL be discarded and scanning SHALL
-resume at that new introducer.
+resume at that new introducer. CAN (`0x18`) or SUB (`0x1a`) SHALL cancel an OSC
+payload that has not yet been dispatched, discarding any attention signal it
+would have raised and returning to normal scanning. Other C0 controls inside an
+otherwise valid OSC attention payload SHALL be discarded rather than recorded
+as notification text.
 
 #### Scenario: A raised hand marks the worktree needs-you and leaves the inbox empty
 
@@ -265,6 +269,20 @@ resume at that new introducer.
 - **WHEN** an unterminated OSC payload is followed by a fresh `ESC ]` and a
   complete attention signal
 - **THEN** the abandoned payload is discarded and the fresh signal is recorded
+
+#### Scenario: CAN or SUB cancels an OSC attention payload and scanning recovers
+
+- **WHEN** an unterminated OSC attention payload encounters CAN or SUB, is
+  followed by ordinary output ending in `BEL`, and then a complete attention
+  signal
+- **THEN** the cancelled payload raises no attention signal, and the later
+  complete signal is recorded
+
+#### Scenario: C0 controls inside an attention payload are dropped
+
+- **WHEN** a complete OSC attention payload contains other C0 control bytes
+  such as `\r` or `\n`
+- **THEN** those bytes are discarded from the recorded notification body
 
 #### Scenario: Answering the agent lowers the hand
 

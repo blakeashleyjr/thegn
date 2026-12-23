@@ -65,15 +65,19 @@ pub fn sweep_eligible(age_secs: u64, keep_hours: u64) -> bool {
 /// via the remote `$HOME` while single-quoting the rest.
 ///
 /// `~/.cache/thegn/paste` → `"$HOME"/'.cache/thegn/paste'`; an absolute or
-/// relative literal is single-quoted whole. The remainder is never expanded by
-/// the remote shell, so a dir with spaces, `$(…)`, backticks or `;` cannot break
-/// out of the intended path.
+/// relative literal is single-quoted whole. A relative literal starting with
+/// `-` is prefixed with `./` first, so `mkdir`, `chmod` and `cd` never read it
+/// as an option (including the special `cd -` operand). The remainder is never
+/// expanded by the remote shell, so a dir with spaces, `$(…)`, backticks or `;`
+/// cannot break out of the intended path.
 pub fn remote_dir_expr(dir: &str) -> String {
     let dir = dir.trim();
     if dir == "~" {
         "\"$HOME\"".to_string()
     } else if let Some(rest) = dir.strip_prefix("~/") {
         format!("\"$HOME\"/{}", util::sh_quote(rest))
+    } else if dir.starts_with('-') {
+        util::sh_quote(&format!("./{dir}"))
     } else {
         util::sh_quote(dir)
     }
@@ -177,6 +181,9 @@ mod tests {
         // no expansion, no break-out.
         assert_eq!(remote_dir_expr("~/my paste"), "\"$HOME\"/'my paste'");
         assert_eq!(remote_dir_expr("/tmp/$(rm -rf x)"), "'/tmp/$(rm -rf x)'");
+        // A leading-dash relative dir must not reach mkdir/chmod/cd as an option.
+        assert_eq!(remote_dir_expr("-drop"), "./-drop");
+        assert_eq!(remote_dir_expr("-"), "./-");
     }
 
     #[test]
@@ -267,6 +274,38 @@ mod tests {
         let printed = String::from_utf8(out.stdout).unwrap();
         let expected = worktree.canonicalize().unwrap().join("paste/img-1-ab.png");
         assert_eq!(std::path::Path::new(printed.trim_end()), expected);
+    }
+
+    /// A leading-dash relative dir is a directory name, not an option, and
+    /// resolves to its physical path under the worktree.
+    #[cfg(unix)]
+    #[test]
+    fn remote_script_handles_leading_dash_relative_dir() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let worktree = tempfile::tempdir().unwrap();
+        let script = remote_drop_script("-drop", "img-1-ab.png", 24, 3);
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg(&script)
+            .current_dir(worktree.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(b"png").unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let printed = String::from_utf8(out.stdout).unwrap();
+        let printed = std::path::Path::new(printed.trim_end());
+        let expected = worktree
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("-drop/img-1-ab.png");
+        assert_eq!(printed, expected);
+        assert_eq!(std::fs::read(printed).unwrap(), b"png");
     }
 
     /// A failed directory resolution must stop before `cat`.
