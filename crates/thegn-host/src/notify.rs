@@ -470,6 +470,10 @@ pub fn record(
 /// Record a notification and emit its configured transient routes without
 /// depending on a compositor waker. Headless producers use this path; inbox
 /// clients observe the durable row through the normal notification store.
+///
+/// [`record`] already emits every authorized transient channel exactly once,
+/// so this must not emit them again (a second emit doubled the sound job,
+/// toast and push for every headless reminder).
 pub(crate) fn record_headless(
     db: &thegn_core::db::Db,
     state: &NotifyState,
@@ -478,13 +482,7 @@ pub(crate) fn record_headless(
     message: &str,
     worktree: &str,
 ) -> (RouteDecision, Option<i64>) {
-    let (decision, row) = record(db, state, kind, source_ref, message, worktree);
-    state.emit_sound(&decision);
-    if decision.toast {
-        state.emit_toast(message, decision.effective_priority);
-    }
-    state.emit_push(&decision, kind, source_ref, message, "", worktree);
-    (decision, row)
+    record(db, state, kind, source_ref, message, worktree)
 }
 
 /// Record a notification whose retry state depends on a durable inbox row.
@@ -864,6 +862,48 @@ mod tests {
         );
         let emit_error = emitted.expect_err("failed emit write must remain an error");
         assert!(format!("{emit_error:#}").contains("no such table: notifications"));
+    }
+
+    /// Regression: `record_headless` used to call `record` (which emits the
+    /// transient channels) and then emit sound, toast and push a second time.
+    #[cfg(unix)]
+    #[test]
+    fn record_headless_emits_each_transient_channel_once() {
+        use thegn_core::config::NotificationRule;
+
+        let mut cfg = NotificationsConfig::default();
+        cfg.rules.push(NotificationRule {
+            kind: Some("calendar_reminder".into()),
+            // Narrow to this test's source: the process-global state is shared
+            // with concurrent calendar reminder tests.
+            source: Some("cal:headless".into()),
+            route: Some(vec!["inbox".into(), "toast".into()]),
+            ..Default::default()
+        });
+        let (state, _waker, _fixture) = test_state(cfg);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        state.set_toast_tx(tx);
+        let db = thegn_core::db::Db::open_memory().unwrap();
+
+        let (decision, row) = record_headless(
+            &db,
+            &state,
+            "calendar_reminder",
+            "cal:headless",
+            "standup now",
+            "",
+        );
+        assert!(decision.toast, "the rule must route to the toast channel");
+        assert!(row.is_some());
+        let mut toasts = 0;
+        while let Ok(kind) = rx.try_recv() {
+            if matches!(&kind, crate::hydrate::RefreshKind::Toast { message, .. }
+                if message.contains("standup now"))
+            {
+                toasts += 1;
+            }
+        }
+        assert_eq!(toasts, 1, "a headless notification must toast exactly once");
     }
 
     #[cfg(unix)]
