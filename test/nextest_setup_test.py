@@ -3,6 +3,7 @@
 
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import tomllib
@@ -64,13 +65,16 @@ class NextestSetupTests(unittest.TestCase):
 
         self.assertEqual(result.returncode, 0, result.stderr.decode())
         lines = (tmpdir / "env").read_text(encoding="utf-8").splitlines()
-        self.assertEqual(len(lines), 3)
+        self.assertEqual(len(lines), 6)
         self.assertTrue(lines[0].startswith("XDG_STATE_HOME="))
         state_dir = Path(lines[0].removeprefix("XDG_STATE_HOME="))
         self.assertEqual(state_dir.parent, tmpdir)
         self.assertTrue(state_dir.name.startswith("thegn-nextest-state."))
         self.assertEqual(lines[1], "THEGN_SANDBOX_BACKEND=none")
         self.assertEqual(lines[2], "RUST_MIN_STACK=8388608")
+        self.assertEqual(lines[3], f"GIT_CONFIG_GLOBAL={state_dir}/gitconfig")
+        self.assertEqual(lines[4], "GIT_CONFIG_NOSYSTEM=1")
+        self.assertEqual(lines[5], "GIT_TERMINAL_PROMPT=0")
         self.assertTrue(state_dir.is_dir())
 
     def test_stale_dirs_are_still_swept(self):
@@ -90,8 +94,89 @@ class NextestSetupTests(unittest.TestCase):
         created_dirs = list(tmpdir.glob("thegn-nextest-state.*"))
         self.assertEqual(len(created_dirs), 2)
         env_lines = (tmpdir / "env").read_text(encoding="utf-8").splitlines()
-        self.assertEqual(len(env_lines), 3)
+        self.assertEqual(len(env_lines), 6)
         self.assertEqual(env_lines[1], "THEGN_SANDBOX_BACKEND=none")
+
+    def test_isolates_global_git_config(self):
+        tmpdir = self.temporary_directory()
+
+        result = run(setup_command(), tmpdir)
+
+        self.assertEqual(result.returncode, 0, result.stderr.decode())
+        env_lines = (tmpdir / "env").read_text(encoding="utf-8").splitlines()
+        setup_env = dict(line.split("=", 1) for line in env_lines)
+        state_dir = Path(setup_env["XDG_STATE_HOME"])
+        gitconfig = Path(setup_env["GIT_CONFIG_GLOBAL"])
+        self.assertEqual(setup_env["GIT_CONFIG_NOSYSTEM"], "1")
+        self.assertEqual(setup_env["GIT_TERMINAL_PROMPT"], "0")
+        self.assertEqual(gitconfig.relative_to(state_dir), Path("gitconfig"))
+        self.assertTrue(gitconfig.is_file())
+        gitconfig_text = gitconfig.read_text(encoding="utf-8")
+        self.assertNotIn("gpgsign", gitconfig_text)
+        self.assertNotIn("hooksPath", gitconfig_text)
+
+        git = shutil.which("git")
+        if git is None:
+            self.skipTest("git is unavailable; global config file was checked")
+        for key, expected in (
+            ("user.email", "test@thegn.invalid"),
+            ("init.defaultBranch", "main"),
+        ):
+            with self.subTest(key=key):
+                config_result = subprocess.run(
+                    [git, "config", "--file", str(gitconfig), "--get", key],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(config_result.returncode, 0, config_result.stderr)
+                self.assertEqual(config_result.stdout.strip(), expected)
+
+    def test_global_gitconfig_overrides_hostile_home(self):
+        git = shutil.which("git")
+        if git is None:
+            self.skipTest("git is unavailable")
+        tmpdir = self.temporary_directory()
+        fake_home = tmpdir / "home"
+        fake_home.mkdir()
+        (fake_home / ".gitconfig").write_text(
+            "[commit]\n\tgpgsign = true\n[core]\n\thooksPath = /nonexistent\n",
+            encoding="utf-8",
+        )
+
+        result = run(setup_command(), tmpdir)
+
+        self.assertEqual(result.returncode, 0, result.stderr.decode())
+        setup_env = dict(
+            line.split("=", 1)
+            for line in (tmpdir / "env").read_text(encoding="utf-8").splitlines()
+        )
+        repo = tmpdir / "repo"
+        repo.mkdir()
+        env = os.environ.copy()
+        env.update(setup_env)
+        env["HOME"] = str(fake_home)
+        init_result = subprocess.run(
+            [git, "init", "-q"],
+            cwd=repo,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(init_result.returncode, 0, init_result.stderr)
+        commit_result = subprocess.run(
+            [git, "commit", "--allow-empty", "-qm", "x"],
+            cwd=repo,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(commit_result.returncode, 0, commit_result.stderr)
 
     def test_mktemp_failure_still_fails(self):
         parent = self.temporary_directory()
