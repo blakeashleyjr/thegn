@@ -398,6 +398,9 @@ pub struct DaemonFeatures {
     pub shares_v1: bool,
     /// Monthly calendar projections (`calendar.v1`).
     pub calendar_v1: bool,
+    /// The plugin runtime's `plugins` topic: counters and status-bar
+    /// segments (`plugins.v1`).
+    pub plugins_v1: bool,
 }
 
 impl DaemonFeatures {
@@ -416,6 +419,7 @@ impl DaemonFeatures {
     pub const PIPELINE_V1: &'static str = "pipeline.v1";
     pub const SHARES_V1: &'static str = "shares.v1";
     pub const CALENDAR_V1: &'static str = "calendar.v1";
+    pub const PLUGINS_V1: &'static str = "plugins.v1";
 
     /// Read a greeting's feature list.
     pub fn from_hello(features: &[String]) -> Self {
@@ -433,6 +437,7 @@ impl DaemonFeatures {
             pipeline_v1: has(Self::PIPELINE_V1),
             shares_v1: has(Self::SHARES_V1),
             calendar_v1: has(Self::CALENDAR_V1),
+            plugins_v1: has(Self::PLUGINS_V1),
         }
     }
 }

@@ -7,7 +7,7 @@ use thegn_svc::control::{
     ForkSpec, GitDiffQuery, GitDiscardReq, GitStageLinesReq, GitSyncReq, InfoQuery,
     NotifyMarkAllReadReq, OpenSpec, PoolTargetReq, PrQueueAddReq, PrQueueRefreshReq,
     SandboxProfileSetReq, ShareStartReq, ShareStopReq, SidebarReorderReq, WorkspaceAddReq,
-    WorkspaceRemoveReq, WorktreeCreateReq, WorktreeRemoveReq,
+    WorkspaceRemoveReq, WorktreeCreateReq, WorktreeRemoveReq, ZoneAssignReq,
 };
 
 /// Every audited Catalog action has one explicit dispatch row. This is kept
@@ -21,6 +21,7 @@ const CATALOG_DISPATCH: &[(&str, &str)] = &[
     ("git-pull", "git.sync"),
     ("git-push", "git.sync"),
     ("mark-all-read", "notify.mark_all_read"),
+    ("merge-drain", "merge.drain"),
     ("move-item-down", "sidebar.reorder"),
     ("move-item-up", "sidebar.reorder"),
     ("move-worktree-to-folder", "folders.assign"),
@@ -43,6 +44,7 @@ const CATALOG_DISPATCH: &[(&str, &str)] = &[
     ("switch-identity", "bindings.set"),
     ("warm-pool-decrement", "pool.target_adjust"),
     ("warm-pool-increment", "pool.target_adjust"),
+    ("zone-assign", "zones.assign"),
 ];
 
 /// The audited `(route, target)` of `id`, from the one process-wide table the
@@ -84,6 +86,8 @@ fn has_catalog_dispatch(target: &str) -> bool {
             | "info.get"
             | "pr_queue.add"
             | "pr_queue.refresh"
+            | "merge.drain"
+            | "zones.assign"
     )
 }
 
@@ -533,6 +537,28 @@ pub(crate) async fn invoke(
                 }
                 value(api.bindings_set(typed).await?)?
             }
+            // The daemon's drain request validates its own shape; the action
+            // only supplies the focused worktree when the caller named none.
+            "merge.drain" => {
+                let mut args = action_object(&req)?;
+                if args.get("worktree").is_none()
+                    && let Some(worktree) = &req.worktree
+                {
+                    args["worktree"] = worktree.clone().into();
+                }
+                api.merge_drain(args).await?
+            }
+            // Same explicit assign-or-clear check as `POST /v1/zones/assign`,
+            // before the daemon is asked.
+            "zones.assign" => {
+                let typed = action_args_with::<ZoneAssignReq>(
+                    &req,
+                    "repo",
+                    req.path.as_deref().or(req.worktree.as_deref()),
+                )?;
+                typed.action()?;
+                value(api.zone_assign(typed).await?)?
+            }
             _ => {
                 return Err(ControlError::Internal(anyhow::anyhow!(
                     "action dispatch target {target} is not implemented"
@@ -617,6 +643,72 @@ mod tests {
         for id in rows.keys() {
             assert!(specs.contains(id), "route audit names unknown action {id}");
         }
+    }
+
+    #[test]
+    fn action_route_audit_is_sorted_by_id() {
+        let ids: Vec<&str> = include_str!("../../../../test/action-routes.tsv")
+            .lines()
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .map(|l| l.split('\t').next().unwrap_or(""))
+            .collect();
+        assert_eq!(ids.len(), crate::keymap::ACTION_SPECS.len());
+        if let Some(pair) = ids.windows(2).find(|w| w[0] >= w[1]) {
+            panic!(
+                "test/action-routes.tsv is not strictly sorted by id: {} before {}",
+                pair[0], pair[1]
+            );
+        }
+    }
+
+    /// Actions `actions.invoke` can run: the Catalog rows with a dispatch arm
+    /// plus `new-terminal`. Raise the floor when a route moves to Catalog;
+    /// never lower it.
+    const IMPLEMENTED_FLOOR: usize = 32;
+
+    /// The audited actions still waiting on a daemon verb (one per verb of the
+    /// E2-E10 lanes). A lane that lands a verb removes its id here and raises
+    /// [`IMPLEMENTED_FLOOR`].
+    const CATALOG_MISSING: &[&str] = &[
+        "branch-from-issue",
+        "clone-open",
+        "connect-root",
+        "integrate",
+        "jump-lead",
+        "new-environment",
+        "paste-image",
+        "pr-review-task-handle",
+        "retry-pullbacks",
+        "save-layout",
+        "setup-wizard",
+        "sweep-merged",
+        "toolchain-install",
+    ];
+
+    #[test]
+    fn the_invokable_count_never_shrinks_and_missing_verbs_are_pinned() {
+        let actions = list().unwrap().actions;
+        let invokable = actions.iter().filter(|a| a.invokable).count();
+        assert!(
+            invokable >= IMPLEMENTED_FLOOR,
+            "{invokable} invokable actions, floor {IMPLEMENTED_FLOOR}"
+        );
+        let mut missing_sorted: Vec<&str> = actions
+            .iter()
+            .filter(|a| matches!(a.route, ActionRouteKind::CatalogMissing))
+            .map(|a| a.id.as_str())
+            .collect();
+        missing_sorted.sort_unstable();
+        assert_eq!(missing_sorted, CATALOG_MISSING);
+        let targets: std::collections::HashSet<_> = CATALOG_MISSING
+            .iter()
+            .map(|id| route_of(id).unwrap().1)
+            .collect();
+        assert_eq!(
+            targets.len(),
+            CATALOG_MISSING.len(),
+            "one CatalogMissing row per missing verb"
+        );
     }
 
     #[test]
@@ -723,7 +815,12 @@ mod tests {
         );
     }
 
-    struct ActionApi;
+    /// `seen` records the arguments of the verbs whose reply would not show
+    /// them (`merge.drain`, `zones.assign`).
+    #[derive(Default)]
+    struct ActionApi {
+        seen: std::sync::Mutex<Vec<(&'static str, serde_json::Value)>>,
+    }
 
     impl ControlApi for ActionApi {
         fn detach_attachment<'a>(
@@ -899,6 +996,30 @@ mod tests {
         ) -> BoxFuture<'_, ControlResult<()>> {
             Box::pin(async { Ok(()) })
         }
+
+        fn merge_drain(
+            &self,
+            req: serde_json::Value,
+        ) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
+            self.seen.lock().unwrap().push(("merge.drain", req));
+            Box::pin(async { Ok(serde_json::json!({"started": true})) })
+        }
+
+        fn zone_assign(
+            &self,
+            req: ZoneAssignReq,
+        ) -> BoxFuture<'_, ControlResult<thegn_svc::control::ZoneAssignReply>> {
+            self.seen
+                .lock()
+                .unwrap()
+                .push(("zones.assign", serde_json::to_value(&req).unwrap()));
+            Box::pin(async move {
+                Ok(thegn_svc::control::ZoneAssignReply {
+                    repo: req.repo,
+                    zone: req.zone,
+                })
+            })
+        }
     }
 
     fn req(id: &str, worktree: Option<&str>, args: serde_json::Value) -> ActionInvokeReq {
@@ -913,7 +1034,7 @@ mod tests {
 
     #[tokio::test]
     async fn catalog_mutating_families_and_session_route_dispatch_happily() {
-        let api = ActionApi;
+        let api = ActionApi::default();
         let git = invoke(
             &api,
             req("git-push", Some("/work/tree"), serde_json::json!({})),
@@ -972,7 +1093,7 @@ mod tests {
 
     #[tokio::test]
     async fn invoke_refuses_local_host_only_and_missing_catalog_and_rejects_unknown_ids() {
-        let api = ActionApi;
+        let api = ActionApi::default();
         for (id, expected) in [
             ("help", thegn_svc::control::ControlErrorCode::ActionLocal),
             (
@@ -1008,5 +1129,38 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(bad.code(), thegn_svc::control::ControlErrorCode::BadRequest);
+    }
+
+    #[tokio::test]
+    async fn merge_drain_and_zone_assign_dispatch_to_their_verbs() {
+        let api = ActionApi::default();
+        let drained = invoke(
+            &api,
+            req("merge-drain", Some("/w"), serde_json::Value::Null),
+        )
+        .await
+        .unwrap();
+        assert_eq!(drained.result["started"], true);
+        let mut assign = req("zone-assign", None, serde_json::json!({"zone": "dev"}));
+        assign.path = Some("/r".into());
+        let assigned = invoke(&api, assign).await.unwrap();
+        assert_eq!(assigned.result["repo"], "/r");
+        assert_eq!(assigned.result["zone"], "dev");
+        let mut neither = req("zone-assign", None, serde_json::json!({}));
+        neither.path = Some("/r".into());
+        let refused = invoke(&api, neither).await.unwrap_err();
+        assert_eq!(
+            refused.code(),
+            thegn_svc::control::ControlErrorCode::BadRequest
+        );
+        let seen = api.seen.lock().unwrap();
+        assert_eq!(seen.len(), 2, "the refused assign never reached the API");
+        assert_eq!(
+            seen[0],
+            ("merge.drain", serde_json::json!({"worktree": "/w"}))
+        );
+        assert_eq!(seen[1].0, "zones.assign");
+        assert_eq!(seen[1].1["repo"], "/r");
+        assert_eq!(seen[1].1["zone"], "dev");
     }
 }

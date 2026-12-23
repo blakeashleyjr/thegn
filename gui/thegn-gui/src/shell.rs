@@ -1816,18 +1816,28 @@ impl Shell {
     /// Set the system clipboard (a user copy or an allowed OSC 52 store).
     fn write_clipboard(&mut self, text: String) {
         #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-        if let Some(t) = &self.clip_thread {
-            t.write(text);
+        {
+            // The worker posts the outcome notice; a missing or dead worker
+            // is an error the user must see, not a silent drop.
+            let written = self.clip_thread.as_ref().is_some_and(|t| t.write(text));
+            if let Some(notice) = clipboard::write_dispatch_notice(written) {
+                // Through the event loop so it takes the `UiEvent::Notice` path
+                // (dedupe reset, status-bar damage, toast) like a worker result.
+                // best-effort: the loop is gone only while exiting.
+                let _ = self.proxy.send_event(UserEvent::Notice(notice));
+            }
         }
         #[cfg(target_arch = "wasm32")]
         {
             // The copy keystroke is the user gesture the browser wants.
             let proxy = self.proxy.clone();
             wasm_bindgen_futures::spawn_local(async move {
-                if let Err(e) = outbound::write_clipboard(&text).await {
-                    // best-effort: the loop is gone only while the page unloads.
-                    let _ = proxy.send_event(UserEvent::Notice(format!("copy: {e}")));
-                }
+                let chars = text.chars().count();
+                let result = outbound::write_clipboard(&text)
+                    .await
+                    .map_err(|e| e.to_string());
+                // best-effort: the loop is gone only while the page unloads.
+                let _ = proxy.send_event(UserEvent::Notice(clipboard::write_notice(result, chars)));
             });
         }
         #[cfg(any(target_os = "ios", target_os = "android"))]
