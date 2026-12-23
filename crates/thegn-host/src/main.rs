@@ -437,8 +437,10 @@ pub struct Cli {
     #[arg(long, global = true, value_name = "NAME")]
     pub profile: Option<String>,
 
-    /// Connect the interactive TUI to a remote daemon at this origin.
-    #[arg(long, global = true, value_name = "ORIGIN")]
+    /// Connect the interactive TUI to a remote daemon: an origin
+    /// (`https://host`, `host:port`, token from `THEGN_CONNECT_TOKEN`) or a
+    /// saved direct peer (`peer:NAME`). Falls back to `THEGN_CONNECT`.
+    #[arg(long, global = true, value_name = "ORIGIN|peer:NAME")]
     pub connect: Option<String>,
 
     /// A non-interactive subcommand. With none, launch the compositor.
@@ -2568,6 +2570,11 @@ fn run_main(error_policy: &mut StartupErrorPolicy) -> anyhow::Result<()> {
     let admitted = admit_configuration(&cli, thegn_core::db::MigrationActor::Controller, false)?;
     // `[sandbox.git]` protects an explicit merge target (see provider_git).
     crate::provider_git::install_merge_target_lookup(admitted.config());
+    // Resolve the remote selection (`--connect`, `THEGN_CONNECT`, or the
+    // `THEGN_CONTROL_ADDR` alias) once, before the alternate screen: panes and
+    // the view stream both read this answer, and a bad origin, a missing token
+    // or an unusable `peer:NAME` profile is a plain error here.
+    crate::control_handle::install_connect_selection(cli.connect.as_deref())?;
     let result = rt.block_on(run::main(cli, admitted, admission_t0));
     // Drain queued best-effort DB writes (yank registers, panel ui_state) before
     // exit. The writer is its own std thread, so it outlives the runtime and this

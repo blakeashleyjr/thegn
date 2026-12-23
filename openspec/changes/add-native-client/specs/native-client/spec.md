@@ -22,10 +22,41 @@ local daemon or in-process service when authentication or connection fails.
   required scope
 - **THEN** the TUI reports the failure and does not connect to a local service
 
-#### Scenario: No remote origin is selected
+#### Scenario: No remote selection is provided
 
-- **WHEN** neither `--connect` nor `THEGN_CONNECT` names an origin
+- **WHEN** neither `--connect` nor `THEGN_CONNECT` names an origin or peer,
+  and the `THEGN_CONTROL_ADDR` + `THEGN_CONTROL_TOKEN` alias is unset
 - **THEN** the TUI follows its configured local daemon or in-process route
+
+### Requirement: The terminal UI resolves one remote selection for panes and views
+
+The terminal UI SHALL resolve its remote selection once per process, before the
+terminal enters the alternate screen, with this precedence: `--connect`, then
+`THEGN_CONNECT`, then the `THEGN_CONTROL_ADDR` + `THEGN_CONTROL_TOKEN` alias.
+The value `peer:NAME` SHALL select the direct Iroh peer profile `NAME` saved by
+`thegn pair direct redeem`, using the profile's endpoint and token. A profile
+whose token reference is not keyring- or file-backed (for example `env:`) MUST
+be refused. Panes and the view stream MUST use the same resolved selection.
+
+#### Scenario: A saved Iroh peer is selected
+
+- **WHEN** the user starts `thegn --connect peer:NAME` and a valid profile
+  `NAME` exists
+- **THEN** panes and the view stream both reach that peer over Iroh
+
+#### Scenario: A peer profile cannot be used
+
+- **WHEN** the profile is missing, malformed, or stores an `env:` token
+  reference, or the build lacks the Iroh transport
+- **THEN** thegn exits before the UI opens with an error naming the peer and
+  the fix
+
+#### Scenario: A remote service lacks the view features
+
+- **WHEN** the selected remote service does not advertise `views.v1` or
+  `sidebar.v1`
+- **THEN** the TUI refuses the view stream with a message naming each missing
+  feature and the thegn version the server needs
 
 ### Requirement: The graphical client is a paired thin client
 

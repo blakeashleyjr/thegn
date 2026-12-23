@@ -2383,6 +2383,7 @@ fn run_quit_body(
             crate::handlers::daemon_lifecycle::kill_daemon_sessions_blocking(
                 panes,
                 daemon_cfg,
+                crate::cmd::session::selected_control_addr(),
                 std::time::Duration::from_secs(3),
             );
         }
