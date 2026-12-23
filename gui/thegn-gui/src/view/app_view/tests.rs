@@ -523,3 +523,335 @@ fn a_new_revision_without_the_focused_stop_moves_focus_to_the_first() {
     st.key(&next, OKey::Close);
     assert_eq!(st.focus(), Some(&Stop::Accept("only".into())));
 }
+
+fn view_of(json: &str) -> AppView {
+    AppView::from_json(json).expect("JSON")
+}
+
+fn card() -> Rect {
+    Rect::new(0.0, 0.0, 400.0, 200.0)
+}
+
+#[test]
+fn input_acts_only_on_the_view_that_was_drawn() {
+    let on = view_of(
+        r#"{"revision": 1, "root": {"kind": "actions", "id": "a", "actions": [{"id": "stop", "label": "Stop"}]}}"#,
+    );
+    let off = view_of(
+        r#"{"revision": 2, "root": {"kind": "actions", "id": "a", "actions": [{"id": "stop", "label": "Stop", "disabled": true}]}}"#,
+    );
+    let gone =
+        view_of(r#"{"revision": 2, "root": {"kind": "actions", "id": "a", "actions": []}}"#);
+    let mut h = Harness::new(1.0);
+    let mut st = AppViewState::default();
+    let trace = paint(&mut h, &on, &mut st, card());
+    let (x, y) = at(&trace, "Stop");
+    // Revision 2 has arrived and is not drawn yet: the old rectangle is
+    // aimed at nothing.
+    assert_eq!(st.click(&off, x, y), None, "disabled in revision 2");
+    assert_eq!(st.click(&gone, x, y), None, "removed in revision 2");
+    assert_eq!(st.key(&off, OKey::Enter), None);
+    assert_eq!(st.key(&gone, OKey::Enter), None);
+    assert!(
+        matches!(st.click(&on, x, y), Some(AppEvent::Action { action, .. }) if action == "stop"),
+        "the view that was drawn still answers"
+    );
+    // Once drawn, the new revision has no button there.
+    paint(&mut h, &off, &mut st, card());
+    assert_eq!(st.click(&off, x, y), None);
+    paint(&mut h, &gone, &mut st, card());
+    assert_eq!(st.click(&gone, x, y), None);
+}
+
+#[test]
+fn a_changed_confirmation_is_not_accepted_by_a_click_on_the_old_one() {
+    let ask = |what: &str, revision: u32| {
+        view_of(&format!(
+            r#"{{"revision": {revision}, "root": {{"kind": "confirm", "id": "c", "message": "{what}", "accept": "Delete"}}}}"#
+        ))
+    };
+    let (first, second) = (
+        ask("Delete the cache?", 1),
+        ask("Delete the whole project?", 2),
+    );
+    let mut h = Harness::new(1.0);
+    let mut st = AppViewState::default();
+    let trace = paint(&mut h, &first, &mut st, card());
+    let (x, y) = at(&trace, "Delete");
+    assert_eq!(st.click(&second, x, y), None, "another question, not drawn");
+    assert_eq!(st.key(&second, OKey::Enter), None);
+    let trace = paint(&mut h, &second, &mut st, card());
+    let (x, y) = at(&trace, "Delete");
+    assert_eq!(
+        st.click(&second, x, y),
+        Some(AppEvent::Confirm { widget: "c".into() })
+    );
+}
+
+#[test]
+fn a_reordered_list_does_not_aim_a_click_at_another_row() {
+    let list = |items: &str, revision: u32| {
+        view_of(&format!(
+            r#"{{"revision": {revision}, "root": {{"kind": "list", "id": "l", "title": "L", "items": [{items}]}}}}"#
+        ))
+    };
+    let one = r#"{"id": "one", "label": "One"}"#;
+    let two = r#"{"id": "two", "label": "Two"}"#;
+    let (before, after) = (
+        list(&format!("{one},{two}"), 1),
+        list(&format!("{two},{one}"), 2),
+    );
+    let mut h = Harness::new(1.0);
+    let mut st = AppViewState::default();
+    let trace = paint(&mut h, &before, &mut st, card());
+    let (x, y) = at(&trace, "Two");
+    assert_eq!(st.click(&after, x, y), None, "reordered, not drawn yet");
+    let trace = paint(&mut h, &after, &mut st, card());
+    assert_eq!(
+        st.click(&after, x, y),
+        Some(AppEvent::Select {
+            widget: "l".into(),
+            items: vec!["one".into()]
+        }),
+        "the row painted there now is One"
+    );
+    let (x, y) = at(&trace, "Two");
+    assert_eq!(
+        st.click(&after, x, y),
+        Some(AppEvent::Select {
+            widget: "l".into(),
+            items: vec!["two".into()]
+        })
+    );
+}
+
+fn account_form(scope: &str, instance: &str, value: &str, revision: u32) -> AppView {
+    view_of(&format!(
+        r#"{{"revision": {revision}, "state_scope": "{scope}", "root": {{"kind": "form", "id": "f", "instance": "{instance}", "title": "Account", "submit": "Save", "fields": [{{"id": "name", "label": "Name", "kind": "text", "value": "{value}"}}]}}}}"#
+    ))
+}
+
+#[test]
+fn edits_stay_with_their_state_scope_and_form_instance() {
+    let mut h = Harness::new(1.0);
+    let mut st = AppViewState::default();
+    let a1 = account_form("account-a", "one", "Ann", 1);
+    paint(&mut h, &a1, &mut st, card());
+    assert_eq!(
+        st.key(&a1, OKey::Edit(Edit::Insert("x".into()))),
+        Some(AppEvent::Edit {
+            widget: "f".into(),
+            field: "name".into(),
+            value: "Annx".into()
+        })
+    );
+    // A new revision of the same scope and instance keeps the edit.
+    let a2 = account_form("account-a", "one", "Ann", 2);
+    paint(&mut h, &a2, &mut st, card());
+    assert_eq!(st.value(&a2, "f", "name").as_deref(), Some("Annx"));
+    // Another account, same widget and field ids: its own value, and what is
+    // submitted is its own.
+    let b = account_form("account-b", "one", "Bob", 3);
+    paint(&mut h, &b, &mut st, card());
+    assert_eq!(st.value(&b, "f", "name").as_deref(), Some("Bob"));
+    assert_eq!(
+        st.key(&b, OKey::Enter),
+        Some(AppEvent::Submit {
+            widget: "f".into(),
+            values: vec![("name".into(), "Bob".into())]
+        })
+    );
+    // Back in the first scope nothing of the old edit is left.
+    paint(&mut h, &a1, &mut st, card());
+    assert_eq!(st.value(&a1, "f", "name").as_deref(), Some("Ann"));
+    // A replacement form instance in one scope starts from the plugin's value.
+    st.key(&a1, OKey::Edit(Edit::Insert("y".into())));
+    let c = account_form("account-a", "two", "Cy", 4);
+    paint(&mut h, &c, &mut st, card());
+    assert_eq!(st.value(&c, "f", "name").as_deref(), Some("Cy"));
+    assert_eq!(
+        st.key(&c, OKey::Enter),
+        Some(AppEvent::Submit {
+            widget: "f".into(),
+            values: vec![("name".into(), "Cy".into())]
+        })
+    );
+}
+
+#[test]
+fn controls_stay_inside_their_widget_and_a_hidden_confirmation_cannot_be_accepted() {
+    let mut h = Harness::new(1.0);
+    let side_by_side = view_of(
+        r#"{"revision": 1, "root": {"kind": "split", "id": "s", "children": [
+          {"kind": "confirm", "id": "c", "message": "Sure?", "accept": "Yes, delete everything for good"},
+          {"kind": "text", "id": "t", "title": "", "text": "Neighbour"}]}}"#,
+    );
+    let rect = Rect::new(0.0, 0.0, 300.0, 200.0);
+    let mut st = AppViewState::default();
+    paint(&mut h, &side_by_side, &mut st, rect);
+    let accept = st
+        .targets
+        .iter()
+        .find(|(_, t)| matches!(t, Target::Stop(Stop::Accept(_))))
+        .map(|(r, _)| *r)
+        .expect("the accept button is drawn");
+    assert!(
+        accept.x >= 0.0 && accept.x + accept.w <= 150.0,
+        "the button stays in the confirmation's half: {accept:?}"
+    );
+    let y = accept.y + accept.h / 2.0;
+    assert_eq!(
+        st.click(&side_by_side, 200.0, y),
+        None,
+        "a press over the neighbour is not the confirmation's"
+    );
+    // Whatever the width, no target leaves the rectangle the view was given.
+    for w in [40.0, 90.0, 140.0, 220.0] {
+        let rect = Rect::new(10.0, 5.0, w, 300.0);
+        for v in [gallery(), side_by_side.clone()] {
+            let mut st = AppViewState::default();
+            paint(&mut h, &v, &mut st, rect);
+            for (r, t) in &st.targets {
+                assert!(
+                    r.x >= rect.x - 0.01
+                        && r.y >= rect.y - 0.01
+                        && r.x + r.w <= rect.x + rect.w + 0.01
+                        && r.y + r.h <= rect.y + rect.h + 0.01,
+                    "{t:?} at {r:?} is outside {rect:?}"
+                );
+            }
+        }
+    }
+    // A confirmation too short for its prompt and button draws neither, and
+    // so cannot be accepted from the keyboard either.
+    let confirm = view_of(
+        r#"{"revision": 1, "root": {"kind": "confirm", "id": "c", "message": "Delete?", "accept": "Yes"}}"#,
+    );
+    let mut st = AppViewState::default();
+    paint(&mut h, &confirm, &mut st, Rect::new(0.0, 0.0, 300.0, 30.0));
+    assert!(st.targets.is_empty(), "no button was drawn");
+    assert_eq!(st.focus(), None);
+    assert_eq!(st.key(&confirm, OKey::Enter), None);
+    assert_eq!(
+        AppViewState::stops(&confirm),
+        [Stop::Accept("c".into())],
+        "it is a stop of the view, but not a reachable one"
+    );
+}
+
+#[test]
+fn a_collapsed_branch_keeps_its_selected_children_and_reports_them() {
+    let view = gallery();
+    let mut h = Harness::new(1.0);
+    let mut st = AppViewState::default();
+    let selected = h.tokens.roles.selected;
+    paint(&mut h, &view, &mut st, wide());
+    let base = h.quads_of(selected);
+    st.key(&view, OKey::Down);
+    assert_eq!(
+        st.key(&view, OKey::Space),
+        Some(AppEvent::Select {
+            widget: "navigation".into(),
+            items: vec!["berlin".into()]
+        })
+    );
+    st.key(&view, OKey::Top);
+    assert_eq!(
+        st.key(&view, OKey::Left),
+        Some(AppEvent::Expand {
+            widget: "navigation".into(),
+            node: "group".into(),
+            expanded: false
+        })
+    );
+    paint(&mut h, &view, &mut st, wide());
+    assert_eq!(h.quads_of(selected), base, "Berlin is hidden, not shown");
+    // Selecting the collapsed parent reports Berlin too: it is still selected.
+    assert_eq!(
+        st.key(&view, OKey::Space),
+        Some(AppEvent::Select {
+            widget: "navigation".into(),
+            items: vec!["group".into(), "berlin".into()]
+        })
+    );
+    paint(&mut h, &view, &mut st, wide());
+    assert_eq!(h.quads_of(selected), base + 1, "only the parent is visible");
+    // Expanding shows the selection the plugin was told about.
+    assert_eq!(
+        st.key(&view, OKey::Right),
+        Some(AppEvent::Expand {
+            widget: "navigation".into(),
+            node: "group".into(),
+            expanded: true
+        })
+    );
+    paint(&mut h, &view, &mut st, wide());
+    assert_eq!(h.quads_of(selected), base + 2, "parent and Berlin");
+    assert_eq!(st.selected("navigation"), ["berlin", "group"]);
+    // A row that no longer exists is not kept.
+    let smaller = view_of(
+        r#"{"revision": 2, "root": {"kind": "tree", "id": "navigation", "title": "L", "multiple": true, "items": [
+          {"id": "group", "label": "Group", "expanded": true}]}}"#,
+    );
+    paint(&mut h, &smaller, &mut st, wide());
+    assert_eq!(st.selected("navigation"), ["group"]);
+}
+
+#[test]
+fn backspace_removes_a_whole_emoji_sequence() {
+    let view = gallery();
+    let mut st = AppViewState::default();
+    st.key(&view, OKey::Tab);
+    st.key(&view, OKey::Tab);
+    assert_eq!(
+        st.focus(),
+        Some(&Stop::Field("editor".into(), "name".into()))
+    );
+    assert_eq!(
+        st.key(&view, OKey::Edit(Edit::Backspace)),
+        Some(AppEvent::Edit {
+            widget: "editor".into(),
+            field: "name".into(),
+            value: "Caf\u{e9} ".into()
+        }),
+        "the woman-technologist sequence goes in one press"
+    );
+    assert_eq!(
+        cluster_start("a\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}"),
+        1
+    );
+    assert_eq!(cluster_start("e\u{301}"), 0);
+    assert_eq!(cluster_start("ab"), 1);
+    assert_eq!(cluster_start(""), 0);
+}
+
+#[test]
+fn an_integer_field_takes_a_minus_sign_only_first() {
+    let view = AppView::from_json(ODD).expect("JSON");
+    let at_field = || AppViewState {
+        focus: Some(Stop::Field("f".into(), "n".into())),
+        ..AppViewState::default()
+    };
+    let edit = |value: &str| {
+        Some(AppEvent::Edit {
+            widget: "f".into(),
+            field: "n".into(),
+            value: value.into(),
+        })
+    };
+    let mut st = at_field();
+    assert_eq!(
+        st.key(&view, OKey::Edit(Edit::Insert("--1".into()))),
+        edit("-1")
+    );
+    let mut st = at_field();
+    assert_eq!(
+        st.key(&view, OKey::Edit(Edit::Insert("1-2".into()))),
+        edit("12")
+    );
+    assert_eq!(
+        st.key(&view, OKey::Edit(Edit::Insert("-".into()))),
+        None,
+        "a sign after digits is refused"
+    );
+}

@@ -16,7 +16,9 @@
 //! Turning those events into the plugin wire's interaction events is the
 //! host transport's job, and so is not done here.
 
-use std::collections::{BTreeSet, HashMap};
+pub mod gallery;
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde_json::Value;
 use thegn_gfx::Rect;
@@ -38,6 +40,10 @@ const PAGE: usize = 10;
 /// One app view, as this renderer draws it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppView {
+    /// The plugin's namespace for the state attached to this view (an account,
+    /// a document). Local state is kept across revisions of one scope and
+    /// dropped when the scope changes.
+    pub state_scope: String,
     /// The plugin's revision of this view.
     pub revision: u64,
     /// The status line drawn under the widgets (may be empty).
@@ -199,6 +205,9 @@ pub enum Widget {
     Form {
         /// Identity.
         id: String,
+        /// Tells repeated instances of one form apart: edits belong to one
+        /// instance and are not carried to another.
+        instance: String,
         /// Heading.
         title: String,
         /// Inputs.
@@ -364,6 +373,7 @@ impl AppView {
     /// Decode a view from an already parsed JSON value.
     pub fn from_value(v: &Value) -> Self {
         Self {
+            state_scope: text_of(v, "state_scope"),
             revision: v.get("revision").and_then(Value::as_u64).unwrap_or(0),
             status: text_of(v, "status"),
             root: Widget::from_value(v.get("root").unwrap_or(&Value::Null), 0),
@@ -440,6 +450,7 @@ impl Widget {
             },
             "form" => Self::Form {
                 id,
+                instance: text_of(v, "instance"),
                 title: text_of(v, "title"),
                 fields: array(v, "fields").iter().map(field_of).collect(),
                 submit: text_of(v, "submit"),
@@ -627,11 +638,12 @@ pub enum AppEvent {
     },
 }
 
-/// What a click at a recorded rectangle means.
+/// What a click at a recorded rectangle means. Rows are named by identity, not
+/// position: a reordered list must not aim a click at another row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Target {
     Stop(Stop),
-    Row { widget: String, index: usize },
+    Row { widget: String, row: String },
     Disclose { widget: String, node: String },
 }
 
@@ -648,14 +660,29 @@ struct RowRef {
 }
 
 /// The interactive state of one rendered app view.
-#[derive(Debug, Default)]
+///
+/// Input is aimed at what was drawn. [`draw`] records the view it painted, the
+/// controls it actually painted and where; a key or click arriving for any
+/// other view (a revision that has not been painted yet) is ignored rather
+/// than aimed at a control the user never saw. Before the first [`draw`] a
+/// view's logical stops stand in for the painted ones.
+#[derive(Clone, Debug, Default)]
 pub struct AppViewState {
+    /// The `state_scope` the state below belongs to.
+    scope: Option<String>,
     focus: Option<Stop>,
     cursor: HashMap<String, usize>,
     selected: HashMap<String, BTreeSet<String>>,
     expanded: HashMap<(String, String), bool>,
-    values: HashMap<(String, String), String>,
+    /// `(form, instance, field)` to the user's edit.
+    values: HashMap<(String, String, String), String>,
     targets: Vec<(Rect, Target)>,
+    /// The view the last [`draw`] painted.
+    drawn: Option<AppView>,
+    /// The rectangle the last [`draw`] was given.
+    bounds: Rect,
+    /// The focus stops the last [`draw`] painted in full.
+    painted: HashSet<Stop>,
 }
 
 fn widget_by_id<'a>(view: &'a AppView, id: &str) -> Option<&'a Widget> {
@@ -666,6 +693,49 @@ fn widget_by_id<'a>(view: &'a AppView, id: &str) -> Option<&'a Widget> {
 
 fn inside(r: Rect, x: f32, y: f32) -> bool {
     x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h
+}
+
+/// The part of `a` that is also in `b` (empty when they do not meet).
+fn clip(a: Rect, b: Rect) -> Rect {
+    let x0 = a.x.max(b.x);
+    let y0 = a.y.max(b.y);
+    let x1 = (a.x + a.w).min(b.x + b.w);
+    let y1 = (a.y + a.h).min(b.y + b.h);
+    Rect::new(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
+}
+
+/// Marks that attach to the character before them: never a place to cut.
+fn extends(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0300}'..='\u{036f}'
+            | '\u{1ab0}'..='\u{1aff}'
+            | '\u{200d}'
+            | '\u{20d0}'..='\u{20ff}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{1f3fb}'..='\u{1f3ff}'
+            | '\u{e0020}'..='\u{e007f}'
+    )
+}
+
+/// The byte offset where the last user-perceived character of `s` starts: a
+/// base character with the marks that attach to it, and a joined sequence
+/// (emoji linked by zero-width joiners) as one.
+fn cluster_start(s: &str) -> usize {
+    let mut at = s.len();
+    loop {
+        let Some((i, c)) = s[..at].char_indices().next_back() else {
+            return 0;
+        };
+        at = i;
+        if extends(c) {
+            continue;
+        }
+        match s[..at].char_indices().next_back() {
+            Some((j, '\u{200d}')) => at = j,
+            _ => return at,
+        }
+    }
 }
 
 impl AppViewState {
@@ -730,28 +800,138 @@ impl AppViewState {
             .unwrap_or_default()
     }
 
-    /// The current value of a field: the user's edit, else the plugin's.
+    /// The current value of a field: the user's edit (of this form instance),
+    /// else the plugin's.
     pub fn value(&self, view: &AppView, form: &str, field: &str) -> Option<String> {
-        if let Some(v) = self.values.get(&(form.to_owned(), field.to_owned())) {
-            return Some(v.clone());
-        }
         match widget_by_id(view, form)? {
-            Widget::Form { fields, .. } => fields
-                .iter()
-                .find(|f| f.id == field)
-                .map(|f| f.value.clone()),
+            Widget::Form {
+                instance, fields, ..
+            } => {
+                let f = fields.iter().find(|f| f.id == field)?;
+                Some(self.value_in(form, instance, f))
+            }
             _ => None,
         }
     }
 
+    /// A field's current value, the form's instance already known.
+    fn value_in(&self, form: &str, instance: &str, f: &Field) -> String {
+        self.values
+            .get(&(form.to_owned(), instance.to_owned(), f.id.clone()))
+            .cloned()
+            .unwrap_or_else(|| f.value.clone())
+    }
+
+    /// Whether input may act on `view`: it is the view that was painted last
+    /// (or nothing has been painted yet).
+    fn is_current(&self, view: &AppView) -> bool {
+        self.drawn.as_ref().is_none_or(|d| d == view)
+    }
+
+    /// Take `view` as the one the state belongs to: a new `state_scope` starts
+    /// from nothing, and what no longer exists in the view (a form instance, a
+    /// row, a tree node) is forgotten, so an edit or a selection can never be
+    /// carried to something else with the same ids.
+    fn adopt(&mut self, view: &AppView) {
+        let moved = self
+            .scope
+            .as_deref()
+            .is_some_and(|scope| scope != view.state_scope);
+        if moved {
+            *self = Self::default();
+        }
+        self.scope = Some(view.state_scope.clone());
+        let mut all = Vec::new();
+        view.root.walk(&mut all);
+        let mut rows: HashMap<&str, BTreeSet<&str>> = HashMap::new();
+        let mut fields: HashSet<(&str, &str, &str)> = HashSet::new();
+        for w in all {
+            match w {
+                Widget::List { id, items, .. } => {
+                    rows.entry(id.as_str())
+                        .or_insert_with(|| items.iter().map(|i| i.id.as_str()).collect());
+                }
+                Widget::Table { id, rows: rs, .. } => {
+                    rows.entry(id.as_str())
+                        .or_insert_with(|| rs.iter().map(|r| r.id.as_str()).collect());
+                }
+                Widget::Tree { id, items, .. } => {
+                    rows.entry(id.as_str())
+                        .or_insert_with(|| items.iter().map(|n| n.id.as_str()).collect());
+                }
+                Widget::Form {
+                    id,
+                    instance,
+                    fields: fs,
+                    ..
+                } => {
+                    for f in fs {
+                        fields.insert((id.as_str(), instance.as_str(), f.id.as_str()));
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.selected.retain(|w, set| {
+            let Some(have) = rows.get(w.as_str()) else {
+                return false;
+            };
+            set.retain(|i| have.contains(i.as_str()));
+            !set.is_empty()
+        });
+        self.expanded
+            .retain(|(t, n), _| rows.get(t.as_str()).is_some_and(|h| h.contains(n.as_str())));
+        self.cursor.retain(|w, _| rows.contains_key(w.as_str()));
+        self.values
+            .retain(|(f, i, fld), _| fields.contains(&(f.as_str(), i.as_str(), fld.as_str())));
+    }
+
+    /// The stops input can reach now: the view's, and once it has been
+    /// painted only those painted in full.
+    fn live_stops(&self, view: &AppView) -> Vec<Stop> {
+        let mut stops = Self::stops(view);
+        if self.drawn.is_some() {
+            stops.retain(|s| self.painted.contains(s));
+        }
+        stops
+    }
+
     /// Keep the focus on a stop that still exists (a new revision may have
     /// removed it), else the first one.
-    fn sync(&mut self, view: &AppView) -> Vec<Stop> {
-        let stops = Self::stops(view);
+    fn repair_focus(&mut self, stops: &[Stop]) {
         if !self.focus.as_ref().is_some_and(|f| stops.contains(f)) {
             self.focus = stops.first().cloned();
         }
+    }
+
+    fn sync(&mut self, view: &AppView) -> Vec<Stop> {
+        let stops = self.live_stops(view);
+        self.repair_focus(&stops);
         stops
+    }
+
+    /// Everything the box shows that input can change, as one comparable
+    /// string: a change is a new frame.
+    pub fn stamp(&self) -> String {
+        let cursor: BTreeMap<_, _> = self.cursor.iter().collect();
+        let selected: BTreeMap<_, _> = self.selected.iter().collect();
+        let expanded: BTreeMap<_, _> = self.expanded.iter().collect();
+        let values: BTreeMap<_, _> = self.values.iter().collect();
+        format!(
+            "{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
+            self.scope, self.focus, cursor, selected, expanded, values
+        )
+    }
+
+    /// Record a click target, cut to the rectangle the view was drawn in.
+    /// `false` (and nothing recorded) when none of it is inside.
+    fn push_target(&mut self, r: Rect, t: Target) -> bool {
+        let r = clip(r, self.bounds);
+        if r.is_empty() {
+            return false;
+        }
+        self.targets.push((r, t));
+        true
     }
 
     fn is_expanded(&self, tree: &str, n: &Node) -> bool {
@@ -765,6 +945,12 @@ impl AppViewState {
     /// hidden). A node whose parent does not exist is shown at the top; a
     /// parent cycle is cut, never followed.
     fn rows(&self, w: &Widget) -> Vec<RowRef> {
+        self.rows_with(w, false)
+    }
+
+    /// [`Self::rows`], or with `all` every branch of a tree opened (the whole
+    /// of the widget in row order, hidden rows included).
+    fn rows_with(&self, w: &Widget, all: bool) -> Vec<RowRef> {
         match w {
             Widget::List { items, .. } => items
                 .iter()
@@ -806,7 +992,7 @@ impl AppViewState {
                         .iter()
                         .filter(|c| c.parent.as_deref() == Some(n.id.as_str()))
                         .collect();
-                    let open = self.is_expanded(id, n);
+                    let open = all || self.is_expanded(id, n);
                     out.push(RowRef {
                         id: n.id.clone(),
                         label: n.label.clone(),
@@ -850,12 +1036,16 @@ impl AppViewState {
             set.insert(row.id.clone());
         }
         let set = set.clone();
+        // Every selected row that still exists, the ones a collapsed branch
+        // hides included: the selection the plugin hears is the selection
+        // that is kept, and expanding the branch shows the same one.
         Some(AppEvent::Select {
             widget: id,
-            items: rows
-                .iter()
+            items: self
+                .rows_with(w, true)
+                .into_iter()
                 .filter(|r| set.contains(&r.id))
-                .map(|r| r.id.clone())
+                .map(|r| r.id)
                 .collect(),
         })
     }
@@ -906,9 +1096,23 @@ impl AppViewState {
         }
     }
 
-    fn set_value(&mut self, form: &str, field: &str, value: String) -> AppEvent {
-        self.values
-            .insert((form.to_owned(), field.to_owned()), value.clone());
+    /// The instance of the form `form` in `view` (empty for none).
+    fn instance_of(view: &AppView, form: &str) -> String {
+        match widget_by_id(view, form) {
+            Some(Widget::Form { instance, .. }) => instance.clone(),
+            _ => String::new(),
+        }
+    }
+
+    fn set_value(&mut self, view: &AppView, form: &str, field: &str, value: String) -> AppEvent {
+        self.values.insert(
+            (
+                form.to_owned(),
+                Self::instance_of(view, form),
+                field.to_owned(),
+            ),
+            value.clone(),
+        );
         AppEvent::Edit {
             widget: form.to_owned(),
             field: field.to_owned(),
@@ -932,7 +1136,7 @@ impl AppViewState {
         match f.kind {
             FieldKind::Toggle => {
                 let next = if cur == "true" { "false" } else { "true" };
-                Some(self.set_value(form, &f.id, next.into()))
+                Some(self.set_value(view, form, &f.id, next.into()))
             }
             FieldKind::Choice => {
                 let open: Vec<&Choice> = f.choices.iter().filter(|c| !c.disabled).collect();
@@ -947,7 +1151,7 @@ impl AppViewState {
                     (None, _) => 0,
                 };
                 let value = open.get(next)?.value.clone();
-                (value != cur).then(|| self.set_value(form, &f.id, value))
+                (value != cur).then(|| self.set_value(view, form, &f.id, value))
             }
             _ => None,
         }
@@ -969,16 +1173,35 @@ impl AppViewState {
         })
     }
 
-    /// Press a button stop (or the field's own activation).
+    /// Press a button stop (or the field's own activation). The button must
+    /// still be there and enabled in `view`: a stop is never trusted on its
+    /// own.
     fn press(&mut self, view: &AppView, stop: &Stop) -> Option<AppEvent> {
         match stop {
-            Stop::Action(w, a) => Some(AppEvent::Action {
-                widget: w.clone(),
-                action: a.clone(),
-            }),
+            Stop::Action(w, a) => {
+                let actions: &[Action] = match widget_by_id(view, w)? {
+                    Widget::Actions { actions, .. }
+                    | Widget::Table { actions, .. }
+                    | Widget::Tree { actions, .. } => actions.as_slice(),
+                    _ => return None,
+                };
+                actions
+                    .iter()
+                    .any(|x| x.id == *a && !x.disabled)
+                    .then(|| AppEvent::Action {
+                        widget: w.clone(),
+                        action: a.clone(),
+                    })
+            }
             Stop::Submit(w) => self.submit(view, w),
-            Stop::Accept(w) => Some(AppEvent::Confirm { widget: w.clone() }),
-            Stop::Cancel(w) => Some(AppEvent::Cancel { widget: w.clone() }),
+            Stop::Accept(w) => matches!(widget_by_id(view, w)?, Widget::Confirm { .. })
+                .then(|| AppEvent::Confirm { widget: w.clone() }),
+            Stop::Cancel(w) => match widget_by_id(view, w)? {
+                Widget::Progress {
+                    cancel: Some(a), ..
+                } if !a.disabled => Some(AppEvent::Cancel { widget: w.clone() }),
+                _ => None,
+            },
             Stop::Field(form, field) => {
                 let f = Self::field(view, form, field)?.clone();
                 self.step_field(view, form, &f, true)
@@ -993,6 +1216,10 @@ impl AppViewState {
     /// a button or submits the form of a single-line field; typing edits the
     /// focused text field.
     pub fn key(&mut self, view: &AppView, k: OKey) -> Option<AppEvent> {
+        if !self.is_current(view) {
+            return None;
+        }
+        self.adopt(view);
         let stops = self.sync(view);
         let focus = self.focus.clone()?;
         match (&focus, k) {
@@ -1053,8 +1280,12 @@ impl AppViewState {
                     OKey::Edit(Edit::Insert(s)) if editable => self.type_text(view, form, &f, &s),
                     OKey::Edit(Edit::Backspace) if editable => {
                         let mut v = self.value(view, form, field).unwrap_or_default();
-                        v.pop()?;
-                        Some(self.set_value(form, field, v))
+                        if v.is_empty() {
+                            return None;
+                        }
+                        // A whole character: an emoji sequence goes in one.
+                        v.truncate(cluster_start(&v));
+                        Some(self.set_value(view, form, field, v))
                     }
                     _ => None,
                 }
@@ -1079,24 +1310,40 @@ impl AppViewState {
             .collect();
         let mut v = self.value(view, form, &f.id).unwrap_or_default();
         let typed: String = match f.kind {
-            FieldKind::Integer => typed
-                .chars()
-                .filter(|c| c.is_ascii_digit() || (*c == '-' && v.is_empty()))
-                .collect(),
+            // Digits, and a minus sign only as the very first character of
+            // what the field would then hold.
+            FieldKind::Integer => {
+                let mut kept = String::new();
+                for c in typed.chars() {
+                    if c.is_ascii_digit() || (c == '-' && v.is_empty() && kept.is_empty()) {
+                        kept.push(c);
+                    }
+                }
+                kept
+            }
             _ => typed,
         };
         if typed.is_empty() {
             return None;
         }
         v.push_str(&typed);
-        Some(self.set_value(form, &f.id, v))
+        Some(self.set_value(view, form, &f.id, v))
     }
 
     /// A primary click at `(x, y)`, in the coordinates [`draw`] was given.
     /// Focuses what is under it and acts as Space would there: selects a row,
     /// folds a tree branch, flips a toggle, presses a button.
+    ///
+    /// A click acts only on the view that was drawn, and only on a control
+    /// that is still there, enabled and painted: the rectangles it reads were
+    /// recorded for that view, so another revision's click is ignored until it
+    /// has been drawn.
     pub fn click(&mut self, view: &AppView, x: f32, y: f32) -> Option<AppEvent> {
-        self.sync(view);
+        if !self.is_current(view) {
+            return None;
+        }
+        self.adopt(view);
+        let live = self.sync(view);
         let target = self
             .targets
             .iter()
@@ -1105,11 +1352,15 @@ impl AppViewState {
             .map(|(_, t)| t.clone())?;
         match target {
             Target::Stop(stop) => {
+                if !live.contains(&stop) {
+                    return None;
+                }
                 self.focus = Some(stop.clone());
                 self.press(view, &stop)
             }
-            Target::Row { widget, index } => {
+            Target::Row { widget, row } => {
                 let w = widget_by_id(view, &widget)?.clone();
+                let index = self.rows(&w).iter().position(|r| r.id == row)?;
                 self.focus = Some(Stop::Rows(widget.clone()));
                 self.cursor.insert(widget, index);
                 self.select(&w, index)
@@ -1130,22 +1381,35 @@ impl AppViewState {
 
 /// Draw `view` into `rect`, recording the click targets [`AppViewState::click`]
 /// reads. A rectangle too small for a widget draws less of it, never more.
+///
+/// It also records what it painted: the view, and the focus stops that were
+/// drawn in full. Only those can take input afterwards, so a control the
+/// layout left out (a confirmation that did not fit) cannot be activated
+/// from the keyboard.
 pub fn draw(p: &mut Painter<'_>, rect: Rect, view: &AppView, st: &mut AppViewState) {
+    st.adopt(view);
     st.targets.clear();
-    st.sync(view);
-    if rect.is_empty() {
-        return;
+    st.painted.clear();
+    st.drawn = None;
+    st.bounds = rect;
+    // The first frame of a view highlights a stop that exists in it.
+    let logical = AppViewState::stops(view);
+    st.repair_focus(&logical);
+    if !rect.is_empty() {
+        let mut body = rect;
+        if !view.status.is_empty() {
+            let h = row_h(p).min(body.h);
+            let style = p.style(Type::Caption);
+            let color = p.roles().text_3;
+            let y = body.y + body.h - h;
+            p.text_fit(&view.status, &style, body.x, y, h, body.w, color);
+            body.h -= h;
+        }
+        draw_widget(p, st, &view.root, body);
     }
-    let mut body = rect;
-    if !view.status.is_empty() {
-        let h = row_h(p).min(body.h);
-        let style = p.style(Type::Caption);
-        let color = p.roles().text_3;
-        let y = body.y + body.h - h;
-        p.text_fit(&view.status, &style, body.x, y, h, body.w, color);
-        body.h -= h;
-    }
-    draw_widget(p, st, &view.root, body);
+    st.drawn = Some(view.clone());
+    let painted = st.live_stops(view);
+    st.repair_focus(&painted);
 }
 
 fn row_h(p: &Painter<'_>) -> f32 {
@@ -1193,18 +1457,22 @@ fn frame(p: &mut Painter<'_>, r: Rect, title: &str, focus: bool) -> Rect {
     c
 }
 
-/// A button; records its target. Returns its width.
+/// A button in `at` (its left edge, top and height; its width is what the
+/// label needs, cut to `at.w`); records its target and, when it takes focus,
+/// that it was painted. Returns its width, 0 when there is no room for one.
 fn button(
     p: &mut Painter<'_>,
     st: &mut AppViewState,
-    x: f32,
-    y: f32,
-    h: f32,
+    at: Rect,
     label: &str,
     stop: Option<Stop>,
 ) -> f32 {
     let style = p.style(Type::Label);
-    let w = p.measure(label, &style) + p.sp(space::MD) * 2.0;
+    let w = (p.measure(label, &style) + p.sp(space::MD) * 2.0).min(at.w);
+    if w < p.sp(space::MD) * 2.0 || at.h <= 0.0 {
+        return 0.0;
+    }
+    let (x, y, h) = (at.x, at.y, at.h);
     let r = Rect::new(x, y, w, h);
     let roles = p.roles();
     let on = stop.is_some();
@@ -1222,7 +1490,9 @@ fn button(
         if focused(st, &stop) {
             p.focus_ring(r, radius::SM);
         }
-        st.targets.push((r, Target::Stop(stop)));
+        if st.push_target(r, Target::Stop(stop.clone())) {
+            st.painted.insert(stop);
+        }
     }
     w
 }
@@ -1241,11 +1511,13 @@ fn action_row(
     let mut x = c.x;
     for a in actions {
         let style = p.style(Type::Label);
-        if x + p.measure(&a.label, &style) + p.sp(space::MD) * 2.0 > c.x + c.w {
+        let avail = c.x + c.w - x;
+        // A button that does not fit whole is left out, not cut.
+        if p.measure(&a.label, &style) + p.sp(space::MD) * 2.0 > avail {
             break;
         }
         let stop = (!a.disabled).then(|| Stop::Action(widget.to_owned(), a.id.clone()));
-        x += button(p, st, x, y, h, &a.label, stop) + gap;
+        x += button(p, st, Rect::new(x, y, avail, h), &a.label, stop) + gap;
     }
 }
 
@@ -1304,10 +1576,11 @@ fn draw_widget(p: &mut Painter<'_>, st: &mut AppViewState, w: &Widget, r: Rect) 
         }
         Widget::Form {
             id,
+            instance,
             title,
             fields,
             submit,
-        } => draw_form(p, st, id, title, fields, submit, r),
+        } => draw_form(p, st, (id, instance), title, fields, submit, r),
         Widget::Actions { id, actions } => {
             let h = row_h(p).min(r.h);
             action_row(p, st, id, actions, r, r.y, h);
@@ -1334,7 +1607,13 @@ fn draw_widget(p: &mut Painter<'_>, st: &mut AppViewState, w: &Widget, r: Rect) 
                 } else {
                     accept.as_str()
                 };
-                button(p, st, c.x, y, rh, label, Some(Stop::Accept(id.clone())));
+                button(
+                    p,
+                    st,
+                    Rect::new(c.x, y, c.w, rh),
+                    label,
+                    Some(Stop::Accept(id.clone())),
+                );
             }
         }
         Widget::Progress {
@@ -1386,7 +1665,7 @@ fn draw_widget(p: &mut Painter<'_>, st: &mut AppViewState, w: &Widget, r: Rect) 
                 } else {
                     a.label.as_str()
                 };
-                button(p, st, c.x, by, rh, label, stop);
+                button(p, st, Rect::new(c.x, by, c.w, rh), label, stop);
             }
         }
         Widget::Unsupported { id, kind, summary } => {
@@ -1493,6 +1772,9 @@ fn draw_rows(
         c.y += rh;
         c.h -= rh;
     }
+    if c.w > 0.0 && c.h >= rh {
+        st.painted.insert(stop);
+    }
     let rows = st.rows(w);
     if rows.is_empty() {
         if c.h >= rh {
@@ -1520,25 +1802,30 @@ fn draw_rows(
         } else {
             roles.text
         };
-        st.targets.push((
+        st.push_target(
             band,
             Target::Row {
                 widget: id.to_owned(),
-                index: i,
+                row: row.id.clone(),
             },
-        ));
+        );
         if cols.is_empty() {
+            let right = c.x + c.w;
             let mut x = c.x + p.sp(space::XS) + f32::from(row.depth) * indent;
-            if let Some(open) = row.branch {
+            if let Some(open) = row.branch
+                && x < right
+            {
+                // The disclosure mark and its target stop at the widget's
+                // edge, however deep the node is nested.
                 let mark = if open { "\u{25be}" } else { "\u{25b8}" };
-                let mw = p.text(mark, &style, x, y, rh, roles.text_2);
-                st.targets.push((
-                    Rect::new(x, y, mw.max(indent), rh),
+                let mw = p.text_fit(mark, &style, x, y, rh, right - x, roles.text_2);
+                st.push_target(
+                    Rect::new(x, y, mw.max(indent).min(right - x), rh),
                     Target::Disclose {
                         widget: id.to_owned(),
                         node: row.id.clone(),
                     },
-                ));
+                );
             }
             if matches!(w, Widget::Tree { .. }) {
                 x += indent;
@@ -1571,7 +1858,7 @@ fn draw_rows(
 fn draw_form(
     p: &mut Painter<'_>,
     st: &mut AppViewState,
-    id: &str,
+    (id, instance): (&str, &str),
     title: &str,
     fields: &[Field],
     submit: &str,
@@ -1597,7 +1884,7 @@ fn draw_form(
             return;
         }
         let stop = Stop::Field(id.to_owned(), f.id.clone());
-        let value = st.value_in(id, f);
+        let value = st.value_in(id, instance, f);
         let muted = f.disabled || f.read_only;
         let lc = if f.disabled {
             roles.text_off
@@ -1625,21 +1912,24 @@ fn draw_form(
                 let on = value == "true";
                 let d = p.line(Type::Body).min(rh);
                 let check = Rect::new(bx + pad, y + (rh - d) / 2.0, d, d);
-                if on {
-                    p.rquad(check, roles.accent, roles.accent, p.hair(), radius::XS);
-                } else {
-                    p.outline(check, roles.border, radius::XS);
+                // The box and its word stay inside the field's own box.
+                if pad + d <= boxr.w {
+                    if on {
+                        p.rquad(check, roles.accent, roles.accent, p.hair(), radius::XS);
+                    } else {
+                        p.outline(check, roles.border, radius::XS);
+                    }
+                    let word = if on { "On" } else { "Off" };
+                    p.text_fit(
+                        word,
+                        &body,
+                        check.x + d + pad,
+                        y,
+                        rh,
+                        (tw - d - pad).max(0.0),
+                        vc,
+                    );
                 }
-                let word = if on { "On" } else { "Off" };
-                p.text_fit(
-                    word,
-                    &body,
-                    check.x + d + pad,
-                    y,
-                    rh,
-                    (tw - d - pad).max(0.0),
-                    vc,
-                );
             }
             FieldKind::Choice => {
                 let shown = f
@@ -1656,8 +1946,11 @@ fn draw_form(
                 }
             }
         }
+        if !f.disabled && !boxr.is_empty() {
+            st.painted.insert(stop.clone());
+        }
         if !muted {
-            st.targets.push((boxr, Target::Stop(stop)));
+            st.push_target(boxr, Target::Stop(stop));
         }
         y += h;
         for (note, color) in [(&f.error, roles.error.fg), (&f.helper, roles.text_3)] {
@@ -1674,9 +1967,7 @@ fn draw_form(
         button(
             p,
             st,
-            c.x + lw,
-            y,
-            rh,
+            Rect::new(c.x + lw, y, (c.w - lw).max(0.0), rh),
             label,
             Some(Stop::Submit(id.to_owned())),
         );
@@ -1688,16 +1979,6 @@ fn field_label(f: &Field) -> String {
         format!("{} *", f.label)
     } else {
         f.label.clone()
-    }
-}
-
-impl AppViewState {
-    /// A field's current value without looking the form up again.
-    fn value_in(&self, form: &str, f: &Field) -> String {
-        self.values
-            .get(&(form.to_owned(), f.id.clone()))
-            .cloned()
-            .unwrap_or_else(|| f.value.clone())
     }
 }
 

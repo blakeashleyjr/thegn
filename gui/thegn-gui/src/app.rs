@@ -2009,6 +2009,8 @@ impl App {
                 let shares_new = f.shares_v1 && !self.daemon_features.shares_v1;
                 let plugins_new = f.plugins_v1 && !self.daemon_features.plugins_v1;
                 let search_new = f.search_v1 && !self.daemon_features.search_v1;
+                let plugins_were_served =
+                    self.daemon_features.plugins_v1 && self.daemon_features.views_v1;
                 self.daemon_features = f;
                 let mut arm_calendar = false;
                 if let Some(crate::surfaces::Overlay::Search(state)) = &mut self.surfaces.overlay {
@@ -2026,7 +2028,7 @@ impl App {
                 if first {
                     self.follow_widget_topics(fx);
                 }
-                self.on_plugins_feature(first, plugins_new, fx);
+                self.on_plugins_feature(first, plugins_new, plugins_were_served, fx);
                 if review_new && let Some(worktree) = &self.subscribed_panel {
                     fx.push(Effect::Net(NetCmd::Subscribe(Topic::Panel {
                         worktree: worktree.clone(),
@@ -2758,6 +2760,7 @@ impl App {
             | UiAction::OpenMonitor
             | UiAction::OpenPipelineBoard
             | UiAction::OpenShares
+            | UiAction::OpenPluginGallery
             | UiAction::OpenCalendar
             | UiAction::SetupWizard
             | UiAction::ThemeBuilderOpen
@@ -3245,6 +3248,7 @@ impl App {
             UiAction::OpenMonitor,
             UiAction::OpenPipelineBoard,
             UiAction::OpenShares,
+            UiAction::OpenPluginGallery,
             UiAction::OpenCalendar,
             UiAction::SetupWizard,
             UiAction::ThemeBuilderOpen,

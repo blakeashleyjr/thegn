@@ -1,8 +1,13 @@
-test(core): make the attention batch tests detect per-row commits
+fix(gui): reach the AppView gallery and harden the renderer's input
 
-Seed live session hands for every worktree and assert only the targeted ones
-are cleared. Install a commit hook and assert one commit per batch. The
-notification batch test now dismisses two of three rows and checks the
-remaining unread id.
+Add a `gui-plugin-gallery` action and overlay that draws the host gallery
+fixture and routes keys and presses to the renderer. Input now acts only on
+the view last drawn and on controls actually painted; targets name rows by
+id and are clipped to the widget; state follows `state_scope` and form
+`instance`; hidden selected rows stay reported; Backspace removes a whole
+emoji sequence and an integer field takes a leading minus only. Losing
+`plugins.v1` or `views.v1` clears the status-bar segments and unfollows the
+topic. Span-slot colour mapping is deferred (the topic is plain text) and
+the spec says so.
 
-Refs: THE-3816
+Refs: THE-3991

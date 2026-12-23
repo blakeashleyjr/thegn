@@ -175,6 +175,9 @@ pub enum Overlay {
     Media(media::MediaPanelState),
     /// A recorded GUI session, replayed read-only.
     Replay(Box<replay::ReplayState>),
+    /// The plugin app gallery: the widget fixture drawn by the app-view
+    /// renderer, with its own keyboard and pointer handling.
+    Gallery(Box<crate::view::app_view::gallery::GalleryState>),
 }
 
 impl Overlay {
@@ -201,6 +204,7 @@ impl Overlay {
             Self::SetupWizard(_) => geom::Kind::SetupWizard,
             Self::Media(_) => geom::Kind::Media,
             Self::Replay(_) => geom::Kind::Replay,
+            Self::Gallery(_) => geom::Kind::Gallery,
         }
     }
 
@@ -247,6 +251,9 @@ impl Overlay {
                     .put(&format!("{:?}", s.snapshot));
             }
             Self::Replay(s) => {
+                h.put(&s.stamp());
+            }
+            Self::Gallery(s) => {
                 h.put(&s.stamp());
             }
         }

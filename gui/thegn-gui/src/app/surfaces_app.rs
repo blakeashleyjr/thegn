@@ -303,8 +303,27 @@ impl App {
     }
 
     /// A streaming daemon that gains `plugins.v1` after the first greeting
-    /// needs the follow that `follow_widget_topics` skipped.
-    pub(super) fn on_plugins_feature(&self, first: bool, newly: bool, fx: &mut Vec<Effect>) {
+    /// needs the follow that `follow_widget_topics` skipped. One that stops
+    /// serving plugin views (`plugins.v1` or `views.v1` gone) takes the
+    /// segments it published with it: the topic is unfollowed and its body
+    /// dropped, so a clock or build segment cannot stay on screen frozen.
+    /// Regaining the feature follows again through the same two paths.
+    pub(super) fn on_plugins_feature(
+        &mut self,
+        first: bool,
+        newly: bool,
+        were_served: bool,
+        fx: &mut Vec<Effect>,
+    ) {
+        let served = self.daemon_features.plugins_v1 && self.daemon_features.views_v1;
+        if were_served && !served {
+            fx.push(Effect::Net(NetCmd::Unsubscribe(Topic::Plugins)));
+            self.told_unreadable.remove(&Topic::Plugins);
+            if self.store.remove(&Topic::Plugins) {
+                self.on_view_gone(&Topic::Plugins);
+            }
+            return;
+        }
         if newly && !first && self.daemon_features.views_v1 {
             fx.push(Effect::Net(NetCmd::Subscribe(Topic::Plugins)));
         }
@@ -696,6 +715,9 @@ impl App {
             // A replay opens from a loaded recording (`enter_replay`), never
             // from a bare toggle.
             Kind::Replay => return,
+            Kind::Gallery => Overlay::Gallery(Box::new(
+                crate::view::app_view::gallery::GalleryState::open(),
+            )),
         };
         self.open_overlay(o);
         self.pipeline_arm();
@@ -785,6 +807,7 @@ impl App {
                 }
             }
             UiAction::OpenUsage => self.toggle_overlay(Kind::Usage),
+            UiAction::OpenPluginGallery => self.toggle_overlay(Kind::Gallery),
             UiAction::OpenMonitor => self.toggle_overlay(Kind::Monitor),
             UiAction::MediaOpenPanel => {
                 self.toggle_overlay(Kind::Media);
@@ -1205,6 +1228,20 @@ impl App {
             self.replay_key(k, maybe_ok, fx);
             return;
         }
+        // The gallery: Esc closes it, every other key is the renderer's.
+        if matches!(self.surfaces.overlay, Some(Overlay::Gallery(_))) {
+            match maybe_ok {
+                Some(keys::OKey::Close) => self.close_overlay(),
+                Some(ok) => {
+                    if let Some(Overlay::Gallery(gallery)) = &mut self.surfaces.overlay {
+                        gallery.key(ok);
+                    }
+                }
+                None => {}
+            }
+            self.input_chrome();
+            return;
+        }
         if matches!(self.surfaces.overlay, Some(Overlay::Media(_))) {
             if matches!(maybe_ok, Some(keys::OKey::Close)) {
                 self.close_overlay();
@@ -1406,6 +1443,7 @@ impl App {
             | Some(Overlay::ThemeBuilder(_))
             | Some(Overlay::Media(_))
             | Some(Overlay::Replay(_))
+            | Some(Overlay::Gallery(_))
             | Some(Overlay::Pipeline(_))
             | Some(Overlay::Shares(_))
             | Some(Overlay::SetupWizard(_))
@@ -1723,6 +1761,17 @@ impl App {
         }
         if self.surfaces.overlay.is_none() {
             return false;
+        }
+        // The gallery's body is the renderer's: a press there is the
+        // renderer's click, at the pointer, on what it last drew.
+        if left
+            && matches!(h, Hit::Surface(SurfaceHit::Page))
+            && let Some(Overlay::Gallery(gallery)) = &mut self.surfaces.overlay
+        {
+            let (x, y) = self.pointer;
+            gallery.click(x, y);
+            self.input_chrome();
+            return true;
         }
         match h {
             Hit::PaletteOutside => self.close_overlay(),
@@ -2085,6 +2134,7 @@ impl App {
             Some(Kind::SetupWizard) => geom::LIST_ROW_H,
             Some(Kind::Media) => geom::LIST_ROW_H,
             Some(Kind::Replay) => geom::LIST_ROW_H,
+            Some(Kind::Gallery) => geom::LIST_ROW_H,
             None => return false,
         };
         // Rows to move: a notch is three rows, a touchpad's pixels are exact;
@@ -2223,7 +2273,12 @@ impl App {
                     search_page = Some(state.results.len());
                 }
             }
-            Some(Overlay::SetupWizard(_) | Overlay::Media(_) | Overlay::Replay(_)) => {}
+            Some(
+                Overlay::SetupWizard(_)
+                | Overlay::Media(_)
+                | Overlay::Replay(_)
+                | Overlay::Gallery(_),
+            ) => {}
             Some(Overlay::Launch(state)) => {
                 let count = state.filtered().len();
                 state.selected = (state.selected as isize + delta)
