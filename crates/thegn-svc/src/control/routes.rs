@@ -1000,7 +1000,7 @@ mod tests {
                     );
                 }
                 let surfaces = capability
-                    .surfaces
+                    .surfaces()
                     .names()
                     .into_iter()
                     .filter(|surface| {

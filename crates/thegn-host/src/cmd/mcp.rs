@@ -1630,6 +1630,17 @@ async fn fetch_state(
                 .await
                 .map_err(|e| e.to_string())
         }
+        // THE-3965: greeting, view snapshot and native action registry go
+        // through the shared capability → route spine; the daemon applies the
+        // same per-verb scope and topic checks as for any HTTP caller.
+        "hello" | "views.get" | "actions.list" | "actions.invoke" => {
+            let params = args.as_object().cloned().unwrap_or_default();
+            let c = client.map_err(|_| NO_DAEMON.to_string())?;
+            let (method, path, body) = thegn_svc::control::routes::build_call(cap, params)?;
+            c.call_raw(method, &path, body)
+                .await
+                .map_err(|e| e.to_string())
+        }
         "automations.list" => {
             let c = client.map_err(|_| NO_DAEMON.to_string())?;
             let rules = c.automations_list().await.map_err(|e| e.to_string())?;
@@ -2377,6 +2388,10 @@ mod tests {
         "workers.list",
         "workers.status",
         "workers.transcript",
+        // THE-3965: greeting, view snapshot and native action registry.
+        "hello",
+        "views.get",
+        "actions.list",
     ];
 
     #[test]
@@ -2563,7 +2578,7 @@ mod tests {
             sorted(READ_CAPS.to_vec()),
             "--scopes read"
         );
-        assert_eq!(READ_CAPS.len(), 33);
+        assert_eq!(READ_CAPS.len(), 36);
     }
 
     #[test]

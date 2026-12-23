@@ -6,9 +6,11 @@ Every external door projects `thegn_core::capability::CATALOG`
 1. **Verb**: add a `Verb` variant in `crates/thegn-core/src/control.rs`, its
    scope in `required_scope`, and the variant in `Verb::ALL`.
 2. **Catalog row** in `crates/thegn-core/src/capability.rs`: stable
-   `<domain>.<action>` id, the verb, a one-line summary, and the surfaces it
-   belongs on (`SurfaceSet::ALL`, `OPERATOR` for admin, `STREAMING` for
-   attach-style feeds).
+   `<domain>.<action>` id, the verb and a one-line summary. `cap(..)` claims
+   every surface by default; a row that genuinely belongs on fewer doors says
+   why with `.restricted(SurfaceSet::of(..), "reason")` (`OPERATOR` for admin,
+   `STREAMING` for attach-style feeds). `restricted_rows_state_a_reason` fails
+   on a narrowing without a reason, and `thegn api coverage` shows it.
 3. **`ControlApi` method** (`crates/thegn-svc/src/control/mod.rs`; default to
    `Unimplemented` if transport-only impls can't serve it) and its
    `DaemonService` implementation (off the render loop — DB on
@@ -18,9 +20,11 @@ Every external door projects `thegn_core::capability::CATALOG`
    `api_calls_mirror_routes` fails without it; with it, `thegn api call`
    and the CLI surface (`cli_control_caps()` derives from the table) work
    with zero client code), a gRPC method + `GRPC_CAPS` entry, the MCP tool
-   - `MCP_STATE_CAPS`. **Plugins need no per-verb code** — a non-streaming row
-     listing `Surface::Plugin` is dispatched generically off the `API_CALLS`
-     spine (`plugin_host_call_caps()` is derived from the catalog). Anything you
+   - `MCP_STATE_CAPS`. **Plugins need no per-verb code or tag** — every routed,
+     non-admin, non-streaming row is dispatched generically off the
+     `API_CALLS` spine and gated by the plugin's scopes
+     (`plugin_host_call_caps()` is derived from the catalog); keep a row off
+     plugins only by adding it to `PLUGIN_EXCLUSIONS` with a reason. Anything you
      do not implement yet is a `SURFACE_GAPS` entry with a reason **and a
      matching `<id>\t<surface>\t<reason>` line in
      `test/surface-gaps-ratchet.txt`** (`just ratchet-update` regenerates the

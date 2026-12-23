@@ -327,13 +327,16 @@ pub(crate) fn host_call_check(spec: &PluginSpec, cap: &str) -> Result<(), RpcErr
             format!("unknown capability {cap}"),
         ));
     };
-    if !row
-        .surfaces
-        .contains(thegn_core::capability::Surface::Plugin)
+    // Plugin reachability is scope-based (THE-3965): every routed row the
+    // catalog does not exclude, with its reason. `merge.add` is excluded too,
+    // but keeps its own scope-checked `Denied` answer below so its audit
+    // records the target it was refused for.
+    if row.verb != thegn_core::control::Verb::MergeAdd
+        && let Some(why) = row.plugin_exclusion()
     {
         return Err(RpcError::new(
             RpcErrorCode::Unsupported,
-            format!("{cap} is not exposed on the plugin surface"),
+            format!("{cap} is not exposed on the plugin surface: {why}"),
         ));
     }
     let need = thegn_core::control::required_scope(row.verb);
@@ -2725,7 +2728,8 @@ type DispatchFuture = std::pin::Pin<
 /// route spine (the same one `thegn api call` uses) and perform it over the
 /// control socket, reusing the CLI's discovery + client
 /// (`cmd::session::connect`). No per-verb code — a newly routed catalog verb
-/// listing `Surface::Plugin` is callable the moment its route lands.
+/// is plugin-callable (scope-gated) the moment its route lands, unless the
+/// catalog names a plugin exclusion for it.
 async fn dispatch_one(
     cfg: &thegn_core::config::Config,
     cap: &str,
@@ -3697,17 +3701,35 @@ mod tests {
                     .and_then(Capability::parse)
             })
             .collect::<Vec<_>>();
+        // Declare the plugin-reachable control rows the scopes allow, within
+        // the manifest quota a real plugin is held to: `merge.add` first (a
+        // plugin exclusion, declared to exercise its dedicated denial), then
+        // rows whose scope is granted exactly, then rows a wider scope implies.
+        let mut control: Vec<_> = thegn_core::capability::CATALOG
+            .iter()
+            .filter(|row| {
+                row.surfaces()
+                    .contains(thegn_core::capability::Surface::Plugin)
+                    || row.verb == thegn_core::control::Verb::MergeAdd
+            })
+            .filter(|row| {
+                thegn_core::control::ScopeSet::of(&scopes)
+                    .allows(thegn_core::control::required_scope(row.verb))
+            })
+            .collect();
+        control.sort_by_key(|row| {
+            (
+                row.verb != thegn_core::control::Verb::MergeAdd,
+                !scopes.contains(&thegn_core::control::required_scope(row.verb)),
+                row.id.as_str(),
+            )
+        });
+        control.truncate(
+            thegn_core::plugin_api::MAX_MANIFEST_CAPABILITIES.saturating_sub(capabilities.len()),
+        );
         capabilities.extend(
-            thegn_core::capability::CATALOG
-                .iter()
-                .filter(|row| {
-                    row.surfaces
-                        .contains(thegn_core::capability::Surface::Plugin)
-                })
-                .filter(|row| {
-                    thegn_core::control::ScopeSet::of(&scopes)
-                        .allows(thegn_core::control::required_scope(row.verb))
-                })
+            control
+                .into_iter()
                 .filter_map(|row| Capability::parse(&format!("control:{}", row.id))),
         );
         capabilities.sort_by(|a, b| a.as_str().cmp(b.as_str()));

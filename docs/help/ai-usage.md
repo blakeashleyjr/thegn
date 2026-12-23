@@ -354,6 +354,22 @@ apply, so a caller cannot grant itself more authority by changing a tool call.
 | `merge_add`                 | `git`   | Enqueue a worktree's branch                      |
 | `merge_drain`               | `git`   | Start the merge-queue drain for a repository     |
 
+### Greeting, views and native actions
+
+These tools reach the same control routes as `thegn api call` and need a
+running daemon. Plugins can call the same capabilities through `host.call`
+when their `scopes` allow it.
+
+| Tool             | Scope   | What it does                                                    |
+| ---------------- | ------- | --------------------------------------------------------------- |
+| `hello`          | `read`  | The service greeting: label, protocol version, features, scopes |
+| `views_get`      | `read`  | One view topic's current body (`topic`, e.g. `sessions`)        |
+| `actions_list`   | `read`  | Native actions with their routes, contexts and default chords   |
+| `actions_invoke` | `write` | Invoke a native action by `id`, with optional target and `args` |
+
+`views_get` refuses a topic containing `/ ? # %` or equal to `.` or `..`. The
+audit log records the shape of `actions_invoke` arguments, never their content.
+
 ### The overview reply
 
 `overview.get` takes `{ "workspace": "<repo root>", "limit": 50 }`, both

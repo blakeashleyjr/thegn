@@ -367,6 +367,69 @@ pub const STATE_TOOLS: &[StateToolSpec] = &[
                       label and granted scopes. Requires a running daemon.",
         args: &[],
     },
+    // THE-3965: the greeting, the view snapshot and the native action
+    // registry, scope-gated like every other tool.
+    StateToolSpec {
+        cap: "hello",
+        description: "The control service's greeting: server label, protocol version, \
+                      features and the caller's scopes. Read-only; requires a running daemon.",
+        args: &[],
+    },
+    StateToolSpec {
+        cap: "views.get",
+        description: "Read one view topic's current body (sessions, worktrees, panel, \
+                      status, …) without subscribing. Read-only; requires a running daemon.",
+        args: &[ArgSpec {
+            name: "topic",
+            kind: ArgKind::String,
+            required: true,
+            description: "View topic id, e.g. `sessions` or `worktrees`",
+        }],
+    },
+    StateToolSpec {
+        cap: "actions.list",
+        description: "List native actions with their audited dispatch routes, contexts, \
+                      whether each is invokable, and default chords. Read-only; requires a \
+                      running daemon.",
+        args: &[],
+    },
+    StateToolSpec {
+        cap: "actions.invoke",
+        description: "Invoke an audited Catalog or Session native action by id (see \
+                      `actions_list`). Write-scoped; requires a running daemon.",
+        args: &[
+            ArgSpec {
+                name: "id",
+                kind: ArgKind::String,
+                required: true,
+                description: "Action id from `actions_list`",
+            },
+            ArgSpec {
+                name: "worktree",
+                kind: ArgKind::String,
+                required: false,
+                description: "Target worktree path, for worktree-context actions",
+            },
+            ArgSpec {
+                name: "session",
+                kind: ArgKind::String,
+                required: false,
+                description: "Target session id, for session-context actions",
+            },
+            ArgSpec {
+                name: "path",
+                kind: ArgKind::String,
+                required: false,
+                description: "Target path, for path-context actions",
+            },
+            ArgSpec {
+                name: "args",
+                kind: ArgKind::Object,
+                required: false,
+                description: "Action arguments, matching the action's published schema",
+            },
+        ],
+    },
     StateToolSpec {
         cap: "ci.runs",
         description: "List cached CI runs and their bounded job metadata for a worktree. \
@@ -1744,6 +1807,11 @@ pub const MCP_STATE_CAPS: &[&str] = &[
     "pr.status",
     "leases.list",
     "me",
+    // THE-3965: greeting, view snapshot and native action registry.
+    "hello",
+    "views.get",
+    "actions.list",
+    "actions.invoke",
     "ci.runs",
     "ci.logs",
     "calendar.events",
@@ -2355,6 +2423,20 @@ fn validate_semantics(cap: &str, args: &Value) -> Result<(), String> {
         | "workers.cancel" => {
             crate::worker_api::validate_id(args.get("id").and_then(Value::as_str).unwrap_or(""))?;
         }
+        // The topic fills one URL path segment of `GET /v1/views/{topic}`.
+        "views.get" => {
+            let topic = args.get("topic").and_then(Value::as_str).unwrap_or("");
+            if topic.trim().is_empty()
+                || topic == "."
+                || topic == ".."
+                || topic.contains(['/', '?', '#', '%'])
+            {
+                return Err("`topic` must be a single non-empty view topic id".into());
+            }
+        }
+        "actions.invoke" if !non_empty("id") => {
+            return Err("`id` must be a non-empty string".into());
+        }
         _ => {}
     }
     Ok(())
@@ -2404,6 +2486,14 @@ pub fn redact_for_audit(cap: &str, args: &Value) -> Value {
             if let Some(v) = out.get("prompt").and_then(Value::as_str) {
                 let digest = text_digest(v);
                 out.insert("prompt".to_string(), json!(digest));
+            }
+        }
+        // Native action arguments are free-form (they can carry typed text):
+        // audit their shape, never their content.
+        "actions.invoke" => {
+            if let Some(v) = out.get("args").filter(|v| !v.is_null()) {
+                let digest = text_digest(&v.to_string());
+                out.insert("args".to_string(), json!(digest));
             }
         }
         "workers.send" => {
@@ -3791,6 +3881,71 @@ mod tests {
     }
 
     #[test]
+    fn greeting_views_and_actions_are_scope_gated_tools() {
+        // THE-3965: hello / views.get / actions.list are read tools,
+        // actions.invoke needs write — the scope table decides, not a tag.
+        let read_only: Vec<&'static str> = MCP_STATE_CAPS
+            .iter()
+            .copied()
+            .filter(|cap| lookup(cap).is_some_and(|c| scope_of(c) == Scope::Read))
+            .collect();
+        let r = StateRouter::new(read_only, |cap, args| Ok(json!({"cap": cap, "args": args})));
+        let names: Vec<String> = r
+            .tool_entries()
+            .iter()
+            .map(|e| e["name"].as_str().unwrap().to_string())
+            .collect();
+        for listed in ["hello", "views_get", "actions_list"] {
+            assert!(
+                names.iter().any(|n| n == listed),
+                "{listed} listed for read"
+            );
+        }
+        assert!(!names.iter().any(|n| n == "actions_invoke"));
+        assert!(r.call("hello", &json!({})).unwrap().is_ok());
+        assert!(
+            r.call("views_get", &json!({"topic": "sessions"}))
+                .unwrap()
+                .is_ok()
+        );
+        assert!(r.call("actions_list", &json!({})).unwrap().is_ok());
+        let (code, msg) = r
+            .call("actions_invoke", &json!({"id": "worktree.refresh"}))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(code, -32001);
+        assert!(msg.contains("scope `write`"), "{msg}");
+
+        let w = StateRouter::new(all_caps(), |_, _| Ok(json!({"ok": true})));
+        assert!(
+            w.call(
+                "actions_invoke",
+                &json!({"id": "worktree.refresh", "args": {}})
+            )
+            .unwrap()
+            .is_ok()
+        );
+        for bad in [
+            json!({"topic": ""}),
+            json!({"topic": "a/b"}),
+            json!({"topic": ".."}),
+        ] {
+            let (code, _) = w.call("views_get", &bad).unwrap().unwrap_err();
+            assert_eq!(code, -32602, "{bad}");
+        }
+        let (code, _) = w
+            .call("actions_invoke", &json!({"id": " "}))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(code, -32602);
+        let audited = redact_for_audit(
+            "actions.invoke",
+            &json!({"id": "x", "args": {"text": "secret words"}}),
+        );
+        assert!(!audited.to_string().contains("secret words"), "{audited}");
+    }
+
+    #[test]
     fn call_unknown_tool_is_not_mine() {
         let r = StateRouter::new(all_caps(), |_, _| Ok(json!(null)));
         assert!(r.call("read_doc", &json!({})).is_none());
@@ -3904,8 +4059,12 @@ mod tests {
             "workers.list",
             "workers.status",
             "workers.transcript",
+            "hello",
+            "views.get",
+            "actions.list",
         ];
         let write = [
+            "actions.invoke",
             "editor.open",
             "notify.push",
             "sessions.open",
